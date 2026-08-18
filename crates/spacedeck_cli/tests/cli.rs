@@ -1,0 +1,173 @@
+//! CLI contract tests.
+//!
+//! These exercise the binary the way an agent would: with `--json`, without a
+//! terminal, and checking the exit code rather than the prose. They deliberately
+//! use no network — every host here is either invalid or never contacted.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+const CONFIG: &str = r#"
+[defaults]
+max_concurrent = 4
+connect_timeout = "2s"
+
+[limits]
+max_hosts_per_op = 4
+
+[hosts.edge]
+addr = "edge"
+tags = ["gpu", "work"]
+gpus = 1
+
+[hosts."ghost[1-2]"]
+addr = "ghost[1-2].invalid"
+tags = ["work"]
+
+[hosts.vault]
+tags = ["no-exec"]
+
+[groups]
+work = ["edge", "ghost[1-2]"]
+"#;
+
+fn config_path() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("spacedeck-cli-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.toml");
+    std::fs::write(&path, CONFIG).unwrap();
+    path
+}
+
+fn spacedeck(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_spacedeck"))
+        .env("SPACEDECK_CONFIG", config_path())
+        .args(args)
+        .output()
+        .expect("failed to run the spacedeck binary")
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn config_check_describes_the_inventory_and_exits_zero() {
+    let out = spacedeck(&["config", "check"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(stdout(&out).contains("4 host(s)"));
+}
+
+#[test]
+fn config_hosts_lists_only_hosts_the_expression_selects() {
+    let out = spacedeck(&["config", "hosts", "--on", "%gpu"]);
+    let text = stdout(&out);
+    assert!(text.contains("edge"));
+    assert!(!text.contains("ghost1"));
+}
+
+#[test]
+fn a_no_exec_host_is_absent_from_the_all_group() {
+    let out = spacedeck(&["config", "hosts", "--on", "@all"]);
+    let text = stdout(&out);
+    assert!(text.contains("edge"));
+    assert!(
+        !text.contains("vault"),
+        "a no-exec host must not appear in @all: {text}"
+    );
+}
+
+#[test]
+fn a_host_outside_the_inventory_is_a_usage_error() {
+    let out = spacedeck(&["run", "--on", "stranger", "--", "true"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not in the inventory"));
+}
+
+#[test]
+fn plan_shows_the_wire_command_without_executing_anything() {
+    let out = spacedeck(&["run", "--on", "@work", "--plan", "--", "echo", "hi"]);
+    assert_eq!(out.status.code(), Some(0));
+    let text = stdout(&out);
+    assert!(text.contains("would run on 3 host(s)"));
+    // The rendered command must be the encoded form, not the bare script.
+    assert!(text.contains("SPACEDECK_SCRIPT_B64="));
+    assert!(text.contains("base64 -d"));
+}
+
+#[test]
+fn plan_json_carries_the_schema_key_and_the_host_list() {
+    let out = spacedeck(&["--json", "run", "--on", "edge", "--plan", "--", "true"]);
+    let body: serde_json::Value = serde_json::from_str(stdout(&out).trim()).unwrap();
+    assert_eq!(body["schema"], "spacedeck/v1");
+    assert_eq!(body["plan"]["hosts"][0], "edge");
+    assert_eq!(body["plan"]["argv"][0], "true");
+}
+
+#[test]
+fn every_element_of_argv_is_preserved_as_one_argument() {
+    let out = spacedeck(&[
+        "run",
+        "--on",
+        "edge",
+        "--plan",
+        "--",
+        "echo",
+        "two words",
+        "$(id)",
+    ]);
+    let text = stdout(&out);
+    assert!(text.contains(r#"[1] "two words""#));
+    assert!(text.contains(r#"[2] "$(id)""#));
+}
+
+#[test]
+fn exceeding_the_blast_radius_cap_is_refused_before_anything_runs() {
+    // max_hosts_per_op is 4 in the test config; @all is 3 exec-able hosts, so
+    // widen it past the cap with an explicit rangeset.
+    let out = spacedeck(&[
+        "--unsafe-any-host",
+        "run",
+        "--on",
+        "node[1-9]",
+        "--",
+        "true",
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("max_hosts_per_op"));
+}
+
+#[test]
+fn unreachable_hosts_report_exit_three_when_none_could_be_reached() {
+    let out = spacedeck(&["run", "--on", "ghost[1-2]", "--timeout", "3s", "--", "true"]);
+    assert_eq!(out.status.code(), Some(3));
+}
+
+#[test]
+fn the_json_error_shape_is_still_json_when_the_command_fails() {
+    let out = spacedeck(&["--json", "run", "--on", "stranger", "--", "true"]);
+    assert_eq!(out.status.code(), Some(2));
+    let body: serde_json::Value = serde_json::from_str(stdout(&out).trim()).unwrap();
+    assert_eq!(body["schema"], "spacedeck/v1");
+    assert_eq!(body["ok"], false);
+    assert!(body["error"].is_string());
+}
+
+#[test]
+fn config_init_never_imports_a_wildcard_as_a_grant() {
+    let dir = std::env::temp_dir().join(format!("spacedeck-init-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ssh = dir.join("ssh_config");
+    std::fs::write(
+        &ssh,
+        "Host edge\n  HostName edge.example\nHost *\n  ForwardAgent yes\n",
+    )
+    .unwrap();
+    let out = spacedeck(&["config", "init", "--ssh-config", ssh.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0));
+    let text = stdout(&out);
+    assert!(text.contains("[hosts.\"edge\"]"));
+    assert!(text.contains("# [hosts.\"*\"]"));
+}

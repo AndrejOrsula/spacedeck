@@ -1,0 +1,45 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/spacedeck_core", # fleet model, transport, exec — no UI deps
+    "crates/spacedeck",      # facade: re-exports, feature wiring
+    "crates/spacedeck_cli",  # binary `spacedeck`
+]
+
+[workspace.package]
+version = "0.1.0"
+authors = ["Andrej Orsula <orsula.andrej@gmail.com>"]
+edition = "2021"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/AndrejOrsula/spacedeck"
+readme = "README.md"
+keywords = ["ssh", "fleet", "cluster", "orchestration"]
+categories = ["command-line-utilities"]
+
+[workspace.dependencies]
+spacedeck = { path = "crates/spacedeck", version = "0.1.0" }
+spacedeck_core = { path = "crates/spacedeck_core", version = "0.1.0" }
+
+base64 = { version = "0.23", default-features = false, features = ["std"] }
+clap = { version = "4.6", features = ["derive", "wrap_help"] }
+futures = "0.3"
+russh = "0.63.0-beta.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "time", "io-util", "sync", "process"] }
+toml = "1.1"
+tracing = "0.1"
+ulid = "3.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+todo = "warn"

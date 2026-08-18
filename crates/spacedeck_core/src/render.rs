@@ -1,0 +1,469 @@
+//! Turning an argv array into something a remote shell will execute intact.
+//!
+//! This module is the foundation everything else stands on,
+//! and it exists because two separate parsers sit between a spacedeck command
+//! and the process that finally runs it.
+//!
+//! The inner parser is the `sh` that executes the rendered script. It is
+//! handled by [`sh_quote`], which wraps every argv element in single quotes so
+//! that a parameter value containing spaces, `$`, backticks or a semicolon is
+//! data rather than syntax.
+//!
+//! The outer parser is the login shell, and it is the one that is easy to
+//! forget. SSH's `exec` request is defined as running `$SHELL -c '<string>'`,
+//! so the target's login shell always parses the command string first. That
+//! shell is frequently not POSIX: measured against a real fish login shell, a
+//! command containing `\\` came back with the pair silently halved, which
+//! corrupts any regex, Windows path or JSON argument. tcsh — a BSD default —
+//! has no `'\''` idiom at all, so every command containing a quote is a hard
+//! parse error.
+//!
+//! The fix is not more escaping. It is to make the command string contain
+//! nothing any shell disagrees about: the script travels base64-encoded, so the
+//! variable part of the wire command uses only `A-Za-z0-9+/=`, and the fixed
+//! part contains no single quote, no backslash, no backtick and no `!` — the
+//! four things whose meaning differs between sh, bash, zsh, fish and tcsh.
+//! See [`WireCommand`].
+
+use std::fmt::Write as _;
+
+use base64::Engine as _;
+
+/// Name of the environment variable carrying the encoded script to the target.
+pub const SCRIPT_ENV_VAR: &str = "SPACEDECK_SCRIPT_B64";
+
+/// The fixed shell fragment that decodes and runs the script.
+///
+/// Every character here is deliberate. It is wrapped in single quotes by
+/// [`WireCommand::render`], and it contains no single quote of its own, so
+/// every shell that exists passes it through untouched. It also contains no
+/// `!`, which csh and tcsh would otherwise treat as history expansion *inside*
+/// single quotes.
+const DECODE_AND_RUN: &str = r#"eval "$(printf %s "$SPACEDECK_SCRIPT_B64" | base64 -d)""#;
+
+/// Quotes one argv element for POSIX `sh`.
+///
+/// The result is always a single shell word. Single quotes make every byte
+/// literal except the single quote itself, which is emitted by closing the
+/// quoted run, adding an escaped quote, and reopening — the standard `'\''`
+/// idiom.
+///
+/// An empty argument renders as `''` rather than as nothing, which is the
+/// difference between passing an empty argument and passing no argument.
+#[must_use]
+pub fn sh_quote(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('\'');
+    for ch in arg.chars() {
+        if ch == '\'' {
+            out.push_str(r"'\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Renders an argv array into one `sh` command line.
+///
+/// Every element is quoted, so no element can be re-split and no element can
+/// introduce syntax. This is what makes a matrix axis value safe even when it
+/// originates from an agent.
+pub fn render_argv<S: AsRef<str>>(argv: &[S]) -> String {
+    argv.iter()
+        .map(|a| sh_quote(a.as_ref()))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A command to run on a target, before it is encoded for the wire.
+///
+/// Rendering produces a `sh` script rather than a bare command line because the
+/// working directory and the environment have to be established first, and
+/// because `set -e` should abort before the payload runs if any of that fails.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Script {
+    /// Directory to enter before running the command.
+    ///
+    /// Rendered as a quoted `cd`, so a path containing spaces is fine. A
+    /// leading `~` is *not* expanded — quoting defeats tilde expansion, which
+    /// is the intended trade: an unexpanded tilde fails loudly, whereas an
+    /// unquoted path containing a space fails silently and strangely. Callers
+    /// wanting a home-relative path should resolve it against the probed home
+    /// directory first.
+    pub cwd: Option<String>,
+    /// Environment assignments applied before the command runs.
+    ///
+    /// These are *not* for secrets. An SSH exec's command string becomes the
+    /// remote process's `/proc/<pid>/cmdline`, which is world-readable (mode
+    /// 0444, against 0400 for `environ`), so on a shared host every other user
+    /// can read it. Secret values travel as channel data on stdin instead,
+    /// which the encoding in [`WireCommand`] deliberately leaves free.
+    pub env: Vec<(String, String)>,
+    /// The command to run, as an argv array. Element zero is the program.
+    pub argv: Vec<String>,
+}
+
+impl Script {
+    /// Creates a script that runs `argv` with no directory or environment
+    /// changes.
+    pub fn new<S: Into<String>, I: IntoIterator<Item = S>>(argv: I) -> Self {
+        Self {
+            cwd: None,
+            env: Vec::new(),
+            argv: argv.into_iter().map(Into::into).collect(),
+        }
+    }
+
+    /// Sets the working directory.
+    #[must_use]
+    pub fn with_cwd<S: Into<String>>(mut self, cwd: S) -> Self {
+        self.cwd = Some(cwd.into());
+        self
+    }
+
+    /// Adds one environment assignment.
+    #[must_use]
+    pub fn with_env<K: Into<String>, V: Into<String>>(mut self, key: K, value: V) -> Self {
+        self.env.push((key.into(), value.into()));
+        self
+    }
+
+    /// Renders the script as POSIX `sh` source.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RenderError::EmptyArgv`] when there is no command to run, and
+    /// [`RenderError::InvalidEnvName`] when an environment variable name is not
+    /// a portable name — a name containing `=` or a shell metacharacter would
+    /// otherwise turn an assignment into a second command.
+    pub fn render(&self) -> Result<String, RenderError> {
+        if self.argv.is_empty() {
+            return Err(RenderError::EmptyArgv);
+        }
+        let mut out = String::new();
+        out.push_str("set -e\n");
+        if let Some(cwd) = &self.cwd {
+            let _ = writeln!(out, "cd -- {}", sh_quote(cwd));
+        }
+        for (key, value) in &self.env {
+            if !is_portable_env_name(key) {
+                return Err(RenderError::InvalidEnvName { name: key.clone() });
+            }
+            let _ = writeln!(out, "export {}={}", key, sh_quote(value));
+        }
+        let _ = writeln!(out, "exec {}", render_argv(&self.argv));
+        Ok(out)
+    }
+}
+
+/// Returns whether `name` is a portable environment variable name.
+///
+/// Portable means what POSIX calls a name: an initial letter or underscore
+/// followed by letters, digits and underscores. Anything else is rejected
+/// rather than escaped, because there is no correct way to `export` it.
+fn is_portable_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Errors produced while rendering a script.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RenderError {
+    /// The argv array was empty, so there is no command to run.
+    ///
+    /// The caller passed no command. Nothing was sent to any host.
+    #[error("cannot render a script with an empty argv array")]
+    EmptyArgv,
+    /// An environment variable name is not a portable POSIX name.
+    ///
+    /// Fix the manifest or the `--env` flag; the name cannot be escaped into
+    /// something `export` accepts.
+    #[error("environment variable name {name:?} is not a portable POSIX name")]
+    InvalidEnvName {
+        /// The offending name.
+        name: String,
+    },
+}
+
+/// How a rendered script is packaged for the SSH `exec` request.
+///
+/// The resulting command string is what the *login shell* on the target parses,
+/// so it is built to be parsed identically by every shell rather than to be
+/// correct under POSIX rules that fish and tcsh do not follow.
+///
+/// The delivery deliberately does not use `… | sh`. That form would hand the
+/// script to the shell on file descriptor 0, and fd 0 is spoken for: it is the
+/// SSH channel, which carries the environment payload including any secrets.
+/// Passing the encoded script through the environment instead leaves
+/// stdin free for its real job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireCommand {
+    /// The command that decodes base64 on the target, as an argv array.
+    ///
+    /// Defaults to `base64 -d`. It is configurable because the spelling is not
+    /// universal — capability probing is what settles it per host, the
+    /// same way it settles `sha256sum` against `shasum -a 256`.
+    pub decoder: Vec<String>,
+}
+
+impl Default for WireCommand {
+    fn default() -> Self {
+        Self {
+            decoder: vec!["base64".to_owned(), "-d".to_owned()],
+        }
+    }
+}
+
+impl WireCommand {
+    /// Encodes a rendered script into the string to hand to SSH `exec`.
+    #[must_use]
+    pub fn render(&self, script: &str) -> String {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(script.as_bytes());
+        let decoder = self.decoder.join(" ");
+        let run = DECODE_AND_RUN.replace("base64 -d", &decoder);
+        format!("env {SCRIPT_ENV_VAR}={encoded} sh -c '{run}'")
+    }
+
+    /// Encodes a [`Script`] in one step.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any [`RenderError`] from [`Script::render`].
+    pub fn render_script(&self, script: &Script) -> Result<String, RenderError> {
+        Ok(self.render(&script.render()?))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use std::process::Command;
+
+    use super::*;
+
+    #[test]
+    fn quoting_wraps_an_ordinary_word_in_single_quotes() {
+        assert_eq!(sh_quote("hello"), "'hello'");
+    }
+
+    #[test]
+    fn quoting_an_empty_argument_yields_an_empty_word_rather_than_nothing() {
+        assert_eq!(sh_quote(""), "''");
+    }
+
+    #[test]
+    fn quoting_closes_and_reopens_around_an_embedded_single_quote() {
+        assert_eq!(sh_quote("it's"), r"'it'\''s'");
+    }
+
+    #[test]
+    fn quoting_leaves_a_backslash_alone_because_single_quotes_are_literal() {
+        assert_eq!(sh_quote(r"a\b"), r"'a\b'");
+    }
+
+    /// The rendered script is only half the job; these run the real thing.
+    fn run_sh(script: &str) -> String {
+        let out = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(script)
+            .output()
+            .expect("failed to spawn /bin/sh");
+        assert!(
+            out.status.success(),
+            "script failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    #[test]
+    fn a_hostile_argument_survives_the_round_trip_through_a_real_shell() {
+        // Each of these breaks at least one naive escaping scheme.
+        let hostile = [
+            "plain",
+            "with space",
+            "it's",
+            r"back\slash",
+            r"double\\slash",
+            "$(id -un)",
+            "`id -un`",
+            "semi;colon",
+            "pipe|char",
+            "new\nline",
+            "star*glob",
+            "quote\"dquote",
+            "tilde~home",
+            "!bang",
+            "unicode-ü-λ",
+            "",
+        ];
+        for arg in hostile {
+            let script = Script::new(["printf", "%s", arg]).render().unwrap();
+            let got = run_sh(&script);
+            assert_eq!(got, arg, "argument {arg:?} did not survive rendering");
+        }
+    }
+
+    #[test]
+    fn an_argument_cannot_inject_a_second_command() {
+        let script = Script::new(["printf", "%s", "; echo INJECTED"])
+            .render()
+            .unwrap();
+        let got = run_sh(&script);
+        assert_eq!(got, "; echo INJECTED");
+        assert!(!got.contains("INJECTED\n"));
+    }
+
+    #[test]
+    fn rendering_rejects_an_empty_argv_array() {
+        let empty: Vec<String> = Vec::new();
+        assert_eq!(Script::new(empty).render(), Err(RenderError::EmptyArgv));
+    }
+
+    #[test]
+    fn rendering_rejects_an_environment_name_that_would_become_a_second_command() {
+        let script = Script::new(["true"]).with_env("BAD;echo hi", "1");
+        assert!(matches!(
+            script.render(),
+            Err(RenderError::InvalidEnvName { .. })
+        ));
+    }
+
+    #[test]
+    fn the_environment_reaches_the_command_intact() {
+        let script = Script::new(["sh", "-c", "printf %s \"$GREETING\""])
+            .with_env("GREETING", "hello 'world'")
+            .render()
+            .unwrap();
+        assert_eq!(run_sh(&script), "hello 'world'");
+    }
+
+    #[test]
+    fn the_working_directory_is_applied_before_the_command_runs() {
+        let script = Script::new(["pwd"]).with_cwd("/tmp").render().unwrap();
+        assert_eq!(run_sh(&script).trim(), "/tmp");
+    }
+
+    // ---- the wire encoding ----------------------------------------
+
+    /// The characters whose meaning differs between sh, bash, zsh, fish and
+    /// tcsh. If none of them appears, no shell can disagree about the string.
+    const SHELL_HOSTILE: [char; 4] = ['\\', '`', '!', '$'];
+
+    #[test]
+    fn the_encoded_payload_uses_only_the_base64_alphabet() {
+        let script = Script::new(["echo", r#"\\ ` ! $ ' " ;"#]).render().unwrap();
+        let wire = WireCommand::default().render(&script);
+        let payload = wire
+            .split_once(&format!("{SCRIPT_ENV_VAR}="))
+            .unwrap()
+            .1
+            .split_once(' ')
+            .unwrap()
+            .0;
+        assert!(
+            payload
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '='),
+            "payload left the base64 alphabet: {payload}"
+        );
+    }
+
+    #[test]
+    fn the_fixed_prefix_contains_nothing_shells_disagree_about() {
+        // The single-quoted fragment is what every shell must pass through
+        // untouched, so it may not contain a single quote of its own, and it
+        // may not contain csh history expansion or backslash escapes.
+        assert!(!DECODE_AND_RUN.contains('\''));
+        for hostile in ['\\', '`', '!'] {
+            assert!(
+                !DECODE_AND_RUN.contains(hostile),
+                "fixed prefix contains {hostile:?}, which not every shell treats literally"
+            );
+        }
+        // `$` is present and intended: it is inside single quotes, where every
+        // shell leaves it alone, and it is the target `sh` that expands it.
+        assert!(DECODE_AND_RUN.contains('$'));
+        assert!(SHELL_HOSTILE.contains(&'$'));
+    }
+
+    #[test]
+    fn the_wire_command_does_not_occupy_standard_input() {
+        // `… | sh` would put the script on fd 0, which belongs to the env
+        // payload. The encoding must not introduce such a pipe into
+        // the launched shell.
+        let wire = WireCommand::default().render("true\n");
+        assert!(!wire.contains("| sh"));
+        assert!(wire.contains("sh -c"));
+    }
+
+    /// Runs a wire command through a named login shell, skipping when that
+    /// shell is not installed.
+    fn run_through_login_shell(shell: &str, wire: &str) -> Option<String> {
+        let out = Command::new(shell).arg("-c").arg(wire).output().ok()?;
+        assert!(
+            out.status.success(),
+            "{shell} failed on the wire command: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    #[test]
+    fn a_hostile_argument_survives_a_posix_login_shell() {
+        let arg = r"a\\b 'c' $(id) `id` ;|&!";
+        let script = Script::new(["printf", "%s", arg]).render().unwrap();
+        let wire = WireCommand::default().render(&script);
+        let got = run_through_login_shell("/bin/sh", &wire).expect("/bin/sh must exist");
+        assert_eq!(got, arg);
+    }
+
+    #[test]
+    fn a_hostile_argument_survives_a_fish_login_shell() {
+        // This is the measurement rests on. fish halves `\\` in a bare
+        // command string; going through the encoding it must not.
+        let arg = r"a\\b 'c' $(id) `id` ;|&!";
+        let script = Script::new(["printf", "%s", arg]).render().unwrap();
+        let wire = WireCommand::default().render(&script);
+        let Some(got) = run_through_login_shell("fish", &wire) else {
+            eprintln!("skipping: fish is not installed");
+            return;
+        };
+        assert_eq!(got, arg, "fish mangled the command string");
+    }
+
+    #[test]
+    fn a_hostile_argument_survives_a_tcsh_login_shell() {
+        let arg = r"a\\b 'c' $(id) `id` ;|&";
+        let script = Script::new(["printf", "%s", arg]).render().unwrap();
+        let wire = WireCommand::default().render(&script);
+        let Some(got) = run_through_login_shell("tcsh", &wire) else {
+            eprintln!("skipping: tcsh is not installed");
+            return;
+        };
+        assert_eq!(got, arg, "tcsh mangled the command string");
+    }
+
+    #[test]
+    fn the_naive_unencoded_form_is_the_thing_that_actually_breaks() {
+        // Guards the reasoning rather than the code: if a future change makes
+        // the plain rendered script survive fish, the encoding could be
+        // reconsidered. Today it does not, and this test says so out loud.
+        let arg = r"a\\b";
+        let script = Script::new(["printf", "%s", arg]).render().unwrap();
+        let Some(got) = run_through_login_shell("fish", &script) else {
+            eprintln!("skipping: fish is not installed");
+            return;
+        };
+        assert_ne!(
+            got, arg,
+            "fish no longer mangles unencoded POSIX escaping; revisit this behavior"
+        );
+    }
+}

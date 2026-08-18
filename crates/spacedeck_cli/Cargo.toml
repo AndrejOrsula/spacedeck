@@ -1,0 +1,31 @@
+[package]
+name = "spacedeck_cli"
+description = "Command-line interface for spacedeck"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "spacedeck"
+path = "src/main.rs"
+
+[dependencies]
+spacedeck.workspace = true
+
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

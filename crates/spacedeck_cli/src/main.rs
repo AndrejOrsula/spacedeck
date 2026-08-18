@@ -1,0 +1,394 @@
+//! The `spacedeck` binary.
+//!
+//! Every command has a `--json` twin emitting the same serde types the core API
+//! uses, and no command ever prompts when stdout is not a terminal.
+
+mod config_file;
+mod output;
+
+use std::process::ExitCode as ProcessExitCode;
+use std::time::Duration;
+
+use clap::{Args, Parser, Subcommand};
+use spacedeck::contract::{Envelope, ExitCode, HostResult, Summary};
+use spacedeck::exec::{run, run_streamed, RunOptions};
+use spacedeck::hostset::Allowlist;
+use spacedeck::ssh::{HostKeyPolicy, SshTransport};
+use spacedeck::{HostSet, Inventory, Script, WireCommand};
+use tokio::sync::mpsc;
+
+/// Command deck for a personal compute fleet.
+// Global flags are bools by nature; grouping them into a struct would only
+// move the same fields one level down.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Parser)]
+#[command(name = "spacedeck", version, about, long_about = None)]
+struct Cli {
+    /// Path to the configuration file.
+    ///
+    /// Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`.
+    #[arg(long, global = true, value_name = "PATH")]
+    config: Option<std::path::PathBuf>,
+
+    /// Emit machine-readable output.
+    #[arg(long, global = true)]
+    json: bool,
+
+    /// Operate on hosts that are not in the inventory.
+    ///
+    /// The inventory is the allowlist, so this widens the blast radius past
+    /// what the configuration sanctions. Deliberately absent from the MCP face.
+    #[arg(long, global = true)]
+    unsafe_any_host: bool,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Run a command on a set of hosts.
+    Run(RunArgs),
+    /// Check transport-level reachability, and nothing else.
+    Ping(PingArgs),
+    /// Inspect and validate the configuration.
+    #[command(subcommand)]
+    Config(ConfigCommand),
+}
+
+// Command-line flags are bools by nature; grouping them would only move the
+// same fields one level down.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Args)]
+struct RunArgs {
+    /// Host-set expression, such as `@work`, `queue[1-10]` or `%gpu!edge`.
+    #[arg(long, value_name = "SET")]
+    on: String,
+
+    /// Emit one NDJSON object per line as output arrives, rather than folding
+    /// at the end.
+    #[arg(long, conflicts_with = "collect")]
+    stream: bool,
+
+    /// Gather all output and fold identical answers together. The default.
+    #[arg(long)]
+    collect: bool,
+
+    /// Print every host's output separately instead of folding identical ones.
+    #[arg(long)]
+    no_fold: bool,
+
+    /// Give up on a host after this long, e.g. `30s`.
+    #[arg(long, value_name = "DURATION")]
+    timeout: Option<String>,
+
+    /// Retry a host that was unreachable this many times.
+    #[arg(long, default_value_t = 0)]
+    retries: u32,
+
+    /// Most hosts to operate on at once.
+    #[arg(long, value_name = "N")]
+    max_concurrent: Option<usize>,
+
+    /// Show what would run, and exit.
+    #[arg(long)]
+    plan: bool,
+
+    /// The command, after `--`. Its argv is preserved exactly.
+    #[arg(last = true, required = true, num_args = 1..)]
+    argv: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct PingArgs {
+    /// Host-set expression. Defaults to `@all`.
+    #[arg(long, value_name = "SET", default_value = "@all")]
+    on: String,
+
+    /// Accept and record the key of a host that has none yet.
+    ///
+    /// A host whose key *changed* is still refused.
+    #[arg(long)]
+    accept_new: bool,
+}
+
+#[derive(Debug, Subcommand)]
+enum ConfigCommand {
+    /// Validate the configuration and report what it describes.
+    Check,
+    /// List the inventory hosts.
+    Hosts {
+        /// Host-set expression to filter by.
+        #[arg(long, value_name = "SET", default_value = "@all")]
+        on: String,
+    },
+    /// Print the configuration as spacedeck understands it.
+    Print,
+    /// Propose an inventory from `~/.ssh/config`.
+    Init {
+        /// Where to read SSH configuration from.
+        #[arg(long, value_name = "PATH")]
+        ssh_config: Option<std::path::PathBuf>,
+    },
+}
+
+fn main() -> ProcessExitCode {
+    let cli = Cli::parse();
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("spacedeck: could not start the async runtime: {e}");
+            return ProcessExitCode::from(2);
+        }
+    };
+    let code = runtime.block_on(dispatch(cli));
+    ProcessExitCode::from(u8::try_from(i32::from(code)).unwrap_or(2))
+}
+
+async fn dispatch(cli: Cli) -> ExitCode {
+    match run_command(&cli).await {
+        Ok(code) => code,
+        Err(message) => {
+            if cli.json {
+                let body = serde_json::json!({
+                    "schema": spacedeck::contract::SCHEMA,
+                    "ok": false,
+                    "error": message,
+                });
+                println!("{body}");
+            } else {
+                eprintln!("spacedeck: {message}");
+            }
+            ExitCode::Usage
+        }
+    }
+}
+
+async fn run_command(cli: &Cli) -> Result<ExitCode, String> {
+    match &cli.command {
+        Command::Run(args) => cmd_run(cli, args).await,
+        Command::Ping(args) => cmd_ping(cli, args).await,
+        Command::Config(sub) => cmd_config(cli, sub),
+    }
+}
+
+/// Loads the inventory, or explains why it could not.
+fn load(cli: &Cli) -> Result<(spacedeck::Config, Inventory), String> {
+    let path = config_file::path(cli.config.as_deref())?;
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("could not read {}: {e}", path.display()))?;
+    Inventory::from_toml(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn allowlist(cli: &Cli) -> Allowlist {
+    if cli.unsafe_any_host {
+        Allowlist::Bypassed
+    } else {
+        Allowlist::Enforced
+    }
+}
+
+fn parse_duration(raw: &str) -> Result<Duration, String> {
+    config_file::parse_duration(raw)
+        .ok_or_else(|| format!("could not read {raw:?} as a duration; try \"30s\" or \"500ms\""))
+}
+
+fn transport(config: &spacedeck::Config, accept_new: bool) -> SshTransport {
+    let user = config
+        .defaults
+        .user
+        .clone()
+        .or_else(|| std::env::var("USER").ok())
+        .unwrap_or_else(|| "root".to_owned());
+    let policy = if accept_new {
+        HostKeyPolicy::AcceptNew
+    } else {
+        HostKeyPolicy::Strict
+    };
+    SshTransport::from_user_config(user)
+        .with_host_key_policy(policy)
+        .with_connect_timeout(config.defaults.connect_timeout)
+}
+
+async fn cmd_run(cli: &Cli, args: &RunArgs) -> Result<ExitCode, String> {
+    let (config, inventory) = load(cli)?;
+    let set = HostSet::resolve(&args.on, &inventory, allowlist(cli)).map_err(|e| e.to_string())?;
+    let hosts = resolve_hosts(&set, &inventory, &config)?;
+
+    let script = Script::new(args.argv.clone());
+    let wire = WireCommand::default();
+
+    if args.plan {
+        let rendered = wire
+            .render_script(&script)
+            .map_err(|e| format!("could not render the command: {e}"))?;
+        output::plan(cli.json, &hosts, &args.argv, &rendered);
+        return Ok(ExitCode::Success);
+    }
+
+    let options = RunOptions {
+        max_concurrent: args
+            .max_concurrent
+            .unwrap_or(config.defaults.max_concurrent),
+        timeout: match &args.timeout {
+            Some(raw) => parse_duration(raw)?,
+            None => config.defaults.command_timeout,
+        },
+        retries: args.retries,
+        ..RunOptions::default()
+    };
+
+    let transport = transport(&config, false);
+
+    // `--stream` is defined as the NDJSON shape: a single envelope
+    // cannot express a stream without buffering until completion, which is the
+    // one thing stream mode exists to avoid.
+    let results = if args.stream {
+        let (tx, mut rx) = mpsc::channel(256);
+        let printer = tokio::spawn(async move {
+            while let Some(event) = rx.recv().await {
+                output::stream_event(&event);
+            }
+        });
+        let results = run_streamed(&transport, &hosts, &script, &wire, &options, tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        let _ = printer.await;
+        return Ok(Summary::of(&results).exit_code());
+    } else {
+        run(&transport, &hosts, &script, &wire, &options)
+            .await
+            .map_err(|e| e.to_string())?
+    };
+
+    let code = Summary::of(&results).exit_code();
+    report(cli, "run", results, args.no_fold);
+    Ok(code)
+}
+
+async fn cmd_ping(cli: &Cli, args: &PingArgs) -> Result<ExitCode, String> {
+    let (config, inventory) = load(cli)?;
+    let set = HostSet::resolve(&args.on, &inventory, allowlist(cli)).map_err(|e| e.to_string())?;
+    let hosts = resolve_hosts(&set, &inventory, &config)?;
+
+    let transport = transport(&config, args.accept_new);
+    let options = RunOptions {
+        max_concurrent: config.defaults.max_concurrent,
+        timeout: config.defaults.connect_timeout,
+        ..RunOptions::default()
+    };
+    // `true` is the cheapest thing that proves a session opened and a command
+    // ran; ping is deliberately transport-level only.
+    let results = run(
+        &transport,
+        &hosts,
+        &Script::new(["true"]),
+        &WireCommand::default(),
+        &options,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    report(cli, "ping", results, true);
+    Ok(ExitCode::Success)
+}
+
+fn cmd_config(cli: &Cli, sub: &ConfigCommand) -> Result<ExitCode, String> {
+    match sub {
+        ConfigCommand::Check => {
+            let (config, inventory) = load(cli)?;
+            output::check(cli.json, &config, &inventory);
+            Ok(ExitCode::Success)
+        }
+        ConfigCommand::Hosts { on } => {
+            let (config, inventory) = load(cli)?;
+            let set =
+                HostSet::resolve(on, &inventory, allowlist(cli)).map_err(|e| e.to_string())?;
+            let hosts = resolve_hosts(&set, &inventory, &config)?;
+            output::hosts(cli.json, &hosts);
+            Ok(ExitCode::Success)
+        }
+        ConfigCommand::Print => {
+            let (config, _) = load(cli)?;
+            let text = toml::to_string_pretty(&config)
+                .map_err(|e| format!("could not render the configuration: {e}"))?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&config)
+                        .map_err(|e| format!("could not render the configuration: {e}"))?
+                );
+            } else {
+                print!("{text}");
+            }
+            Ok(ExitCode::Success)
+        }
+        ConfigCommand::Init { ssh_config } => {
+            let path = ssh_config
+                .clone()
+                .unwrap_or_else(config_file::default_ssh_config);
+            let text = std::fs::read_to_string(&path)
+                .map_err(|e| format!("could not read {}: {e}", path.display()))?;
+            let proposal = config_file::propose_inventory(&text);
+            print!("{}", proposal.rendered);
+            eprintln!(
+                "spacedeck: proposed {} host(s); {} entry/entries were left commented out \
+                 because an uncurated import would put them inside @all",
+                proposal.accepted, proposal.skipped
+            );
+            Ok(ExitCode::Success)
+        }
+    }
+}
+
+/// Maps resolved names onto inventory hosts, honouring the blast-radius cap.
+fn resolve_hosts(
+    set: &HostSet,
+    inventory: &Inventory,
+    config: &spacedeck::Config,
+) -> Result<Vec<spacedeck::Host>, String> {
+    if set.is_empty() {
+        return Err("the host set matched no hosts".to_owned());
+    }
+    if set.len() > config.limits.max_hosts_per_op {
+        return Err(format!(
+            "{} hosts exceeds limits.max_hosts_per_op = {}",
+            set.len(),
+            config.limits.max_hosts_per_op
+        ));
+    }
+    Ok(set
+        .hosts()
+        .iter()
+        .map(|name| {
+            inventory
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| spacedeck::Host {
+                    name: name.clone(),
+                    addr: name.clone(),
+                    peer_addr: None,
+                    tags: Vec::new(),
+                    gpus: 0,
+                    slots: 1,
+                    strict_gpu: false,
+                    path: None,
+                })
+        })
+        .collect())
+}
+
+fn report(cli: &Cli, command: &str, results: Vec<HostResult>, no_fold: bool) {
+    if cli.json {
+        let envelope = Envelope::new(command, results);
+        match serde_json::to_string(&envelope) {
+            Ok(text) => println!("{text}"),
+            Err(e) => eprintln!("spacedeck: could not serialise the result: {e}"),
+        }
+    } else {
+        output::human(&results, no_fold);
+    }
+}

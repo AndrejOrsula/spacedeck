@@ -1,0 +1,23 @@
+[package]
+name = "spacedeck"
+description = "Command deck for a personal compute fleet"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = ["system"]
+# Re-exported from spacedeck_core; see that crate for what it gates.
+system = ["spacedeck_core/system"]
+
+[dependencies]
+spacedeck_core.workspace = true
+
+[lints]
+workspace = true

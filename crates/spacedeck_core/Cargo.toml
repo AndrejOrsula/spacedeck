@@ -1,0 +1,35 @@
+[package]
+name = "spacedeck_core"
+description = "Fleet model, transport and execution core for spacedeck"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = []
+# OS-dependent code — russh, tokio networking, process handling — lives behind
+# this feature, so the crate without it is wasm32-unknown-unknown-clean and can
+# still supply the model types a WASM frontend renders.
+system = ["dep:tokio", "dep:russh", "dep:futures"]
+
+[dependencies]
+base64.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+tracing.workspace = true
+ulid.workspace = true
+
+futures = { workspace = true, optional = true }
+russh = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+
+[lints]
+workspace = true

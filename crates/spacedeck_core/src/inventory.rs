@@ -1,0 +1,650 @@
+//! The inventory: what the fleet is, and what each host may be asked to do.
+//!
+//! The inventory is also the allowlist (03, security model), so a host that is
+//! not described here cannot be operated on without an explicit override. That
+//! is why `config init` imports `~/.ssh/config` as *proposals* rather than
+//! grants: an uncurated import would put `github.com` inside `@all`.
+
+use std::collections::{BTreeMap, HashMap};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::hostset::{expand_rangeset, HostCatalog, HostSetError};
+
+/// The tag that removes a host from `@all` and from every exec verb.
+///
+/// Used for hosts that are in the inventory only so `sync` can reach them —
+/// the university clusters, which are sync-only scope.
+pub const NO_EXEC_TAG: &str = "no-exec";
+
+/// A parsed `config.toml`, before host patterns are expanded.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// Client-wide defaults.
+    #[serde(default)]
+    pub defaults: Defaults,
+    /// Blast-radius caps.
+    #[serde(default)]
+    pub limits: Limits,
+    /// Host specifications, keyed by name or rangeset pattern.
+    #[serde(default)]
+    pub hosts: BTreeMap<String, HostSpec>,
+    /// Named groups, each a list of host names or rangeset patterns.
+    #[serde(default)]
+    pub groups: BTreeMap<String, Vec<String>>,
+}
+
+/// Client-wide defaults.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Defaults {
+    /// Login user, when neither the inventory nor `~/.ssh/config` says.
+    #[serde(default)]
+    pub user: Option<String>,
+    /// In-flight SSH operations per command.
+    #[serde(default = "default_max_concurrent")]
+    pub max_concurrent: usize,
+    /// How long to wait for a connection before calling a host unreachable.
+    #[serde(default = "default_connect_timeout", with = "duration_str")]
+    pub connect_timeout: Duration,
+    /// How long a remote command may run; zero means unlimited.
+    #[serde(default = "default_command_timeout", with = "duration_str")]
+    pub command_timeout: Duration,
+    /// Telemetry cache lifetime.
+    #[serde(default = "default_sampler_ttl", with = "duration_str")]
+    pub sampler_ttl: Duration,
+    /// Environment variable names lifted from the client environment into job
+    /// environments.
+    ///
+    /// Values travel as channel data on stdin, never in argv.
+    #[serde(default)]
+    pub env_passthrough: Vec<String>,
+}
+
+impl Default for Defaults {
+    fn default() -> Self {
+        Self {
+            user: None,
+            max_concurrent: default_max_concurrent(),
+            connect_timeout: default_connect_timeout(),
+            command_timeout: default_command_timeout(),
+            sampler_ttl: default_sampler_ttl(),
+            env_passthrough: Vec::new(),
+        }
+    }
+}
+
+fn default_max_concurrent() -> usize {
+    16
+}
+fn default_connect_timeout() -> Duration {
+    Duration::from_secs(15)
+}
+fn default_command_timeout() -> Duration {
+    Duration::ZERO
+}
+fn default_sampler_ttl() -> Duration {
+    Duration::from_secs(5)
+}
+
+/// Blast-radius caps. A face may lower these, never raise them.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Limits {
+    /// Most hosts one operation may touch.
+    ///
+    /// Must exceed the fleet size, or `@all` fails by default.
+    #[serde(default = "default_max_hosts_per_op")]
+    pub max_hosts_per_op: usize,
+    /// Most jobs a manifest may expand to.
+    #[serde(default = "default_max_jobs_per_manifest")]
+    pub max_jobs_per_manifest: usize,
+    /// Most jobs from one manifest that may run at once.
+    #[serde(default = "default_max_running_per_manifest")]
+    pub max_running_per_manifest: usize,
+    /// Cap on zero-slot coordinator jobs per host.
+    #[serde(default = "default_max_tenants")]
+    pub max_tenants: usize,
+    /// Host count at or below which the MCP face skips plan-then-confirm.
+    #[serde(default = "default_autoconfirm_max_hosts")]
+    pub autoconfirm_max_hosts: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_hosts_per_op: default_max_hosts_per_op(),
+            max_jobs_per_manifest: default_max_jobs_per_manifest(),
+            max_running_per_manifest: default_max_running_per_manifest(),
+            max_tenants: default_max_tenants(),
+            autoconfirm_max_hosts: default_autoconfirm_max_hosts(),
+        }
+    }
+}
+
+fn default_max_hosts_per_op() -> usize {
+    64
+}
+fn default_max_jobs_per_manifest() -> usize {
+    256
+}
+fn default_max_running_per_manifest() -> usize {
+    8
+}
+fn default_max_tenants() -> usize {
+    4
+}
+fn default_autoconfirm_max_hosts() -> usize {
+    2
+}
+
+/// One `[hosts.*]` block, as written.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostSpec {
+    /// How *this client* reaches the host: a name, a tailscale name, an IP, or
+    /// an `~/.ssh/config` Host alias. May itself be a rangeset.
+    #[serde(default)]
+    pub addr: Option<String>,
+    /// How *other targets* reach the host, for gang rendezvous.
+    ///
+    /// This is a genuinely different question from `addr`: the client may reach
+    /// the Queues over a tailnet while the workers must use `192.0.2.0/24`.
+    #[serde(default)]
+    pub peer_addr: Option<String>,
+    /// Free-form labels, selectable as `%tag` and constrainable as `require`.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Number of GPUs, used to derive the default slot count.
+    #[serde(default)]
+    pub gpus: Option<u32>,
+    /// Schedulable capacity. Defaults to the GPU count where GPUs exist, else 1.
+    #[serde(default)]
+    pub slots: Option<u32>,
+    /// Refuse a slot when a foreign GPU process is present, rather than warning.
+    #[serde(default)]
+    pub strict_gpu: bool,
+    /// PATH for payloads, which run under `sh` and so source no rc file.
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
+/// One concrete host, after pattern expansion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Host {
+    /// Inventory name — what a host-set expression matches.
+    pub name: String,
+    /// How this client connects.
+    pub addr: String,
+    /// How other targets connect, when it differs.
+    pub peer_addr: Option<String>,
+    /// Labels.
+    pub tags: Vec<String>,
+    /// GPU count.
+    pub gpus: u32,
+    /// Schedulable slots.
+    pub slots: u32,
+    /// Whether a foreign GPU process blocks placement.
+    pub strict_gpu: bool,
+    /// Payload PATH, when set.
+    pub path: Option<String>,
+}
+
+impl Host {
+    /// Whether this host is excluded from `@all` and from exec verbs.
+    #[must_use]
+    pub fn is_no_exec(&self) -> bool {
+        self.tags.iter().any(|t| t == NO_EXEC_TAG)
+    }
+}
+
+/// An expanded, validated inventory.
+#[derive(Debug, Clone, Default)]
+pub struct Inventory {
+    hosts: Vec<Host>,
+    index: HashMap<String, usize>,
+    groups: BTreeMap<String, Vec<String>>,
+}
+
+/// Errors produced while building an inventory.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum InventoryError {
+    /// A host pattern and its `addr` pattern expand to different counts.
+    ///
+    /// `[hosts."queue[1-10]"]` with `addr = "queue[1-3]…"` is a typo, and
+    /// guessing which address belongs to which host would be worse than
+    /// refusing.
+    #[error(
+        "host pattern {pattern:?} expands to {hosts} hosts but its {field} pattern \
+         expands to {addrs}; the two must match one to one"
+    )]
+    PatternArityMismatch {
+        /// The `[hosts.*]` key.
+        pattern: String,
+        /// Which field disagreed — `addr` or `peer_addr`.
+        field: &'static str,
+        /// How many hosts the key expands to.
+        hosts: usize,
+        /// How many addresses the field expands to.
+        addrs: usize,
+    },
+    /// Two `[hosts.*]` blocks expand to the same host name.
+    #[error("host {name:?} is defined more than once (from patterns {first:?} and {second:?})")]
+    DuplicateHost {
+        /// The colliding name.
+        name: String,
+        /// The pattern that defined it first.
+        first: String,
+        /// The pattern that redefined it.
+        second: String,
+    },
+    /// A group names a host that no `[hosts.*]` block defines.
+    ///
+    /// The inventory is the allowlist, so this fails `config check` rather than
+    /// silently refusing the host at run time.
+    #[error("group {group:?} names host {host:?}, which is not defined in [hosts.*]")]
+    GroupNamesUnknownHost {
+        /// The group.
+        group: String,
+        /// The undefined host.
+        host: String,
+    },
+    /// A pattern in the inventory could not be expanded.
+    #[error("in host pattern: {0}")]
+    Pattern(#[from] HostSetError),
+    /// The configuration file could not be parsed.
+    #[error("could not parse configuration: {message}")]
+    Parse {
+        /// The parser's message.
+        message: String,
+    },
+}
+
+impl Inventory {
+    /// Expands and validates a [`Config`] into an inventory.
+    ///
+    /// # Errors
+    ///
+    /// See [`InventoryError`]. Every variant is a configuration mistake that is
+    /// better caught by `config check` than at fan-out time.
+    pub fn from_config(config: &Config) -> Result<Self, InventoryError> {
+        let mut hosts: Vec<Host> = Vec::new();
+        let mut index: HashMap<String, usize> = HashMap::new();
+        let mut origin: HashMap<String, String> = HashMap::new();
+
+        for (pattern, spec) in &config.hosts {
+            let names = expand_rangeset(pattern)?;
+            let addrs = expand_field(pattern, "addr", spec.addr.as_deref(), &names)?;
+            let peers = match spec.peer_addr.as_deref() {
+                Some(p) => expand_field(pattern, "peer_addr", Some(p), &names)?
+                    .into_iter()
+                    .map(Some)
+                    .collect(),
+                None => vec![None; names.len()],
+            };
+
+            for ((name, addr), peer) in names.into_iter().zip(addrs).zip(peers) {
+                if let Some(first) = origin.get(&name) {
+                    return Err(InventoryError::DuplicateHost {
+                        name,
+                        first: first.clone(),
+                        second: pattern.clone(),
+                    });
+                }
+                origin.insert(name.clone(), pattern.clone());
+                let gpus = spec.gpus.unwrap_or(0);
+                // One key everywhere: GPUs feed slots, they are not a
+                // parallel concept. A GPU-less host is a first-class host with
+                // plain concurrency slots.
+                let slots = spec.slots.unwrap_or(if gpus > 0 { gpus } else { 1 });
+                index.insert(name.clone(), hosts.len());
+                hosts.push(Host {
+                    name,
+                    addr,
+                    peer_addr: peer,
+                    tags: spec.tags.clone(),
+                    gpus,
+                    slots,
+                    strict_gpu: spec.strict_gpu,
+                    path: spec.path.clone(),
+                });
+            }
+        }
+
+        let groups = config.groups.clone();
+        let inventory = Self {
+            hosts,
+            index,
+            groups,
+        };
+        inventory.validate_groups()?;
+        Ok(inventory)
+    }
+
+    /// Parses a `config.toml` and expands it in one step.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InventoryError::Parse`] for malformed TOML, plus anything
+    /// [`Inventory::from_config`] can return.
+    pub fn from_toml(text: &str) -> Result<(Config, Self), InventoryError> {
+        let config: Config = toml::from_str(text).map_err(|e| InventoryError::Parse {
+            message: e.to_string(),
+        })?;
+        let inventory = Self::from_config(&config)?;
+        Ok((config, inventory))
+    }
+
+    fn validate_groups(&self) -> Result<(), InventoryError> {
+        for (group, members) in &self.groups {
+            for member in members {
+                for host in expand_rangeset(member)? {
+                    if !self.index.contains_key(&host) {
+                        return Err(InventoryError::GroupNamesUnknownHost {
+                            group: group.clone(),
+                            host,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Every host, in inventory order.
+    #[must_use]
+    pub fn hosts(&self) -> &[Host] {
+        &self.hosts
+    }
+
+    /// Looks a host up by inventory name.
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<&Host> {
+        self.index.get(name).and_then(|i| self.hosts.get(*i))
+    }
+
+    /// The defined group names.
+    pub fn group_names(&self) -> impl Iterator<Item = &str> {
+        self.groups.keys().map(String::as_str)
+    }
+}
+
+impl HostCatalog for Inventory {
+    fn all_hosts(&self) -> Vec<String> {
+        self.hosts
+            .iter()
+            .filter(|h| !h.is_no_exec())
+            .map(|h| h.name.clone())
+            .collect()
+    }
+
+    fn group(&self, name: &str) -> Option<Vec<String>> {
+        self.groups.get(name).cloned()
+    }
+
+    fn hosts_with_tag(&self, tag: &str) -> Vec<String> {
+        self.hosts
+            .iter()
+            .filter(|h| h.tags.iter().any(|t| t == tag))
+            .map(|h| h.name.clone())
+            .collect()
+    }
+
+    fn is_known(&self, host: &str) -> bool {
+        self.index.contains_key(host)
+    }
+}
+
+/// Expands an address-shaped field so it lines up with the host names.
+///
+/// When the field is absent, each host addresses itself by name — which is what
+/// makes `[hosts.edge]` with no `addr` mean "connect to the `ssh_config` alias
+/// `edge`".
+fn expand_field(
+    pattern: &str,
+    field: &'static str,
+    value: Option<&str>,
+    names: &[String],
+) -> Result<Vec<String>, InventoryError> {
+    let Some(value) = value else {
+        return Ok(names.to_vec());
+    };
+    let expanded = expand_rangeset(value)?;
+    if expanded.len() == names.len() {
+        return Ok(expanded);
+    }
+    // A single literal shared by one host is the ordinary case; a single
+    // literal shared by many hosts is a mistake worth naming, because it would
+    // silently point five machines at one address.
+    if expanded.len() == 1 && names.len() == 1 {
+        return Ok(expanded);
+    }
+    Err(InventoryError::PatternArityMismatch {
+        pattern: pattern.to_owned(),
+        field,
+        hosts: names.len(),
+        addrs: expanded.len(),
+    })
+}
+
+/// Serde helper for durations written as `"15s"`, `"250ms"`, `"2m"` or `"0"`.
+mod duration_str {
+    use std::time::Duration;
+
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(d: &Duration, s: S) -> Result<S::Ok, S::Error> {
+        if d.is_zero() {
+            return s.serialize_str("0");
+        }
+        let ms = d.as_millis();
+        if ms % 1000 == 0 {
+            s.serialize_str(&format!("{}s", ms / 1000))
+        } else {
+            s.serialize_str(&format!("{ms}ms"))
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
+        let raw = String::deserialize(d)?;
+        parse(&raw).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "expected a duration such as \"15s\", \"250ms\", \"2m\" or \"0\", got {raw:?}"
+            ))
+        })
+    }
+
+    pub(super) fn parse(raw: &str) -> Option<Duration> {
+        let raw = raw.trim();
+        if raw == "0" {
+            return Some(Duration::ZERO);
+        }
+        let (digits, unit) = raw.split_at(raw.find(|c: char| !c.is_ascii_digit())?);
+        let value: u64 = digits.parse().ok()?;
+        match unit {
+            "ms" => Some(Duration::from_millis(value)),
+            "s" => Some(Duration::from_secs(value)),
+            "m" => Some(Duration::from_secs(value * 60)),
+            "h" => Some(Duration::from_secs(value * 3600)),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::hostset::{Allowlist, HostSet};
+
+    const SAMPLE: &str = r#"
+[defaults]
+max_concurrent = 8
+connect_timeout = "10s"
+
+[limits]
+max_hosts_per_op = 32
+
+[hosts.edge]
+addr = "edge"
+tags = ["gpu", "x86_64", "work"]
+gpus = 1
+
+[hosts."queue[1-3]"]
+addr = "queue[1-3].tailnet.ts.net"
+peer_addr = "192.0.2.[1-3]"
+tags = ["gpu", "aarch64", "queue"]
+gpus = 1
+
+[hosts.nas]
+addr = "nas.example.invalid"
+tags = ["storage"]
+slots = 2
+
+[hosts.hpc1-cluster]
+tags = ["no-exec", "hpc"]
+
+[groups]
+queues = ["queue[1-3]"]
+work = ["edge"]
+"#;
+
+    fn sample() -> Inventory {
+        Inventory::from_toml(SAMPLE).unwrap().1
+    }
+
+    #[test]
+    fn a_rangeset_host_key_expands_into_one_host_each() {
+        let inv = sample();
+        assert!(inv.get("queue1").is_some());
+        assert!(inv.get("queue3").is_some());
+        assert!(inv.get("queue4").is_none());
+    }
+
+    #[test]
+    fn addresses_expand_in_lockstep_with_host_names() {
+        let inv = sample();
+        assert_eq!(inv.get("queue2").unwrap().addr, "queue2.tailnet.ts.net");
+        assert_eq!(
+            inv.get("queue2").unwrap().peer_addr.as_deref(),
+            Some("192.0.2.2")
+        );
+    }
+
+    #[test]
+    fn a_host_without_an_address_addresses_itself_by_name() {
+        let inv = sample();
+        assert_eq!(inv.get("hpc1-cluster").unwrap().addr, "hpc1-cluster");
+    }
+
+    #[test]
+    fn an_address_pattern_of_the_wrong_arity_is_refused_rather_than_guessed() {
+        let text = r#"
+[hosts."queue[1-3]"]
+addr = "queue[1-2].net"
+"#;
+        assert!(matches!(
+            Inventory::from_toml(text),
+            Err(InventoryError::PatternArityMismatch {
+                field: "addr",
+                hosts: 3,
+                addrs: 2,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn slots_default_to_the_gpu_count_where_gpus_exist() {
+        let inv = sample();
+        assert_eq!(inv.get("edge").unwrap().slots, 1);
+    }
+
+    #[test]
+    fn a_gpu_less_host_is_first_class_with_plain_concurrency_slots() {
+        let inv = sample();
+        let nas = inv.get("nas").unwrap();
+        assert_eq!(nas.gpus, 0);
+        assert_eq!(nas.slots, 2);
+    }
+
+    #[test]
+    fn a_no_exec_host_is_excluded_from_the_all_group() {
+        let inv = sample();
+        assert!(inv.get("hpc1-cluster").is_some());
+        assert!(!inv.all_hosts().iter().any(|h| h == "hpc1-cluster"));
+    }
+
+    #[test]
+    fn a_group_naming_an_undefined_host_fails_the_check() {
+        let text = r#"
+[hosts.edge]
+[groups]
+work = ["edge", "ghost"]
+"#;
+        assert!(matches!(
+            Inventory::from_toml(text),
+            Err(InventoryError::GroupNamesUnknownHost { host, .. }) if host == "ghost"
+        ));
+    }
+
+    #[test]
+    fn two_patterns_expanding_onto_the_same_host_are_refused() {
+        let text = r#"
+[hosts."queue[1-2]"]
+addr = "queue[1-2]"
+[hosts.queue1]
+addr = "queue1"
+"#;
+        assert!(matches!(
+            Inventory::from_toml(text),
+            Err(InventoryError::DuplicateHost { name, .. }) if name == "queue1"
+        ));
+    }
+
+    #[test]
+    fn durations_parse_in_the_units_the_config_documents() {
+        assert_eq!(duration_str::parse("0"), Some(Duration::ZERO));
+        assert_eq!(duration_str::parse("15s"), Some(Duration::from_secs(15)));
+        assert_eq!(
+            duration_str::parse("250ms"),
+            Some(Duration::from_millis(250))
+        );
+        assert_eq!(duration_str::parse("2m"), Some(Duration::from_secs(120)));
+        assert_eq!(duration_str::parse("1h"), Some(Duration::from_secs(3600)));
+        assert_eq!(duration_str::parse("nope"), None);
+    }
+
+    #[test]
+    fn defaults_apply_when_the_config_omits_them() {
+        let (config, _) = Inventory::from_toml("[hosts.edge]\n").unwrap();
+        assert_eq!(config.defaults.max_concurrent, 16);
+        assert_eq!(config.limits.max_hosts_per_op, 64);
+        assert!(config.defaults.command_timeout.is_zero());
+    }
+
+    #[test]
+    fn an_unknown_configuration_key_is_reported_rather_than_ignored() {
+        let text = "[hosts.edge]\naddrr = \"edge\"\n";
+        assert!(matches!(
+            Inventory::from_toml(text),
+            Err(InventoryError::Parse { .. })
+        ));
+    }
+
+    #[test]
+    fn the_inventory_resolves_host_set_expressions() {
+        let inv = sample();
+        let set = HostSet::resolve("@queues!queue2,edge", &inv, Allowlist::Enforced).unwrap();
+        assert_eq!(set.hosts(), ["queue1", "queue3", "edge"]);
+    }
+
+    #[test]
+    fn tag_selection_reads_the_inventory_tags() {
+        let inv = sample();
+        let set = HostSet::resolve("%aarch64", &inv, Allowlist::Enforced).unwrap();
+        assert_eq!(set.hosts(), ["queue1", "queue2", "queue3"]);
+    }
+}

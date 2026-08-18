@@ -1,0 +1,579 @@
+//! Host-set expressions: rangesets, groups, tags, unions and exclusions.
+//!
+//! A host set is what every fleet verb takes as `--on`. The syntax is the one
+//! clush and pdsh users already know:
+//!
+//! | Form | Meaning |
+//! |------|---------|
+//! | `edge` | one host by name |
+//! | `queue[1-10]` | a rangeset, expanded to `queue1` … `queue10` |
+//! | `lab[01-05]` | the same, and `node[01-10]` keeps its zero padding |
+//! | `@queues` | a group defined in the inventory |
+//! | `@all` | every inventory host not tagged `no-exec` |
+//! | `%gpu` | every host carrying the tag `gpu` |
+//! | `a,b` | union, evaluated left to right |
+//! | `a!b` | difference, evaluated left to right |
+//!
+//! Order is preserved rather than sorted, because placement depends on it:
+//! rank 0 of a gang lands on the first host of the result, so `edge,@queues`
+//! and `@queues,edge` are deliberately different answers.
+//!
+//! Tag syntax has exactly two forms and they are not interchangeable. `%tag`
+//! selects hosts *here*, inside a host-set expression. `require = ["tag"]`
+//! constrains placement inside a manifest. A manifest wanting an arch lane
+//! writes the latter.
+
+use std::collections::HashSet;
+
+/// The inventory facts a host-set expression needs to resolve.
+///
+/// This is a trait rather than a concrete type so the algebra stays independent
+/// of how an inventory is stored or parsed, and so it can be tested against a
+/// fake catalog with no configuration file in sight.
+pub trait HostCatalog {
+    /// Every host eligible for `@all` — that is, every inventory host not
+    /// tagged `no-exec`.
+    fn all_hosts(&self) -> Vec<String>;
+    /// The members of a named group, or `None` when no such group exists.
+    fn group(&self, name: &str) -> Option<Vec<String>>;
+    /// Every host carrying `tag`, in inventory order.
+    fn hosts_with_tag(&self, tag: &str) -> Vec<String>;
+    /// Whether `host` is defined in the inventory.
+    ///
+    /// The inventory doubles as the allowlist, so this is what stops a typo
+    /// from becoming an operation against an unintended machine.
+    fn is_known(&self, host: &str) -> bool;
+}
+
+/// How strictly a resolved host set is checked against the inventory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Allowlist {
+    /// Every resolved host must exist in the inventory.
+    ///
+    /// This is the default, and it is a security property rather than a
+    /// convenience: the inventory is the allowlist.
+    #[default]
+    Enforced,
+    /// Accept hosts that are not in the inventory.
+    ///
+    /// Reachable from the CLI as `--unsafe-any-host`, and deliberately absent
+    /// from the MCP face, where an agent must not be able to widen its own
+    /// blast radius.
+    Bypassed,
+}
+
+/// Errors produced while resolving a host-set expression.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum HostSetError {
+    /// The expression was empty or contained an empty term.
+    ///
+    /// Usually a stray comma. Nothing was executed.
+    #[error("empty host-set expression")]
+    Empty,
+    /// A rangeset bracket was never closed.
+    #[error("unclosed '[' in host-set pattern {pattern:?}")]
+    UnclosedBracket {
+        /// The pattern as written.
+        pattern: String,
+    },
+    /// A range bound was not a number, or the range ran backwards.
+    #[error("invalid range {range:?} in host-set pattern {pattern:?}")]
+    InvalidRange {
+        /// The offending `a-b` fragment.
+        range: String,
+        /// The pattern it appeared in.
+        pattern: String,
+    },
+    /// The expression expands to more hosts than the cap allows.
+    ///
+    /// Almost always a typo such as `node[1-100000]`. Nothing was executed.
+    #[error("host-set pattern {pattern:?} expands to more than {cap} hosts")]
+    TooLarge {
+        /// The pattern that blew the cap.
+        pattern: String,
+        /// The cap that was exceeded.
+        cap: usize,
+    },
+    /// A group referenced by the expression is not defined in the inventory.
+    #[error("unknown group {name:?}")]
+    UnknownGroup {
+        /// The group name, without its leading `@`.
+        name: String,
+    },
+    /// A host resolved by the expression is not in the inventory allowlist.
+    #[error("host {host:?} is not in the inventory; pass --unsafe-any-host to override")]
+    UnknownHost {
+        /// The host that is not in the inventory.
+        host: String,
+    },
+}
+
+/// The largest number of hosts a single rangeset may expand to.
+///
+/// This is a guard against a typo, not a fleet-size limit; blast radius is
+/// capped separately by `limits.max_hosts_per_op`.
+pub const EXPANSION_CAP: usize = 4096;
+
+/// Expands a rangeset pattern such as `queue[1-4,6]` into concrete names.
+///
+/// Zero padding is preserved: `node[08-10]` yields `node08`, `node09`,
+/// `node10`. Several bracket groups compose, so `rack[1-2]node[1-2]` yields
+/// four names. A pattern with no bracket is returned unchanged, which is what
+/// makes a plain host name a degenerate rangeset rather than a special case.
+///
+/// # Errors
+///
+/// Returns [`HostSetError::UnclosedBracket`] for a missing `]`,
+/// [`HostSetError::InvalidRange`] for a non-numeric or backwards bound, and
+/// [`HostSetError::TooLarge`] when the expansion exceeds [`EXPANSION_CAP`].
+pub fn expand_rangeset(pattern: &str) -> Result<Vec<String>, HostSetError> {
+    let mut out = Vec::new();
+    expand_into(pattern, pattern, &mut out)?;
+    Ok(out)
+}
+
+fn expand_into(pattern: &str, original: &str, out: &mut Vec<String>) -> Result<(), HostSetError> {
+    let Some(open) = pattern.find('[') else {
+        out.push(pattern.to_owned());
+        return Ok(());
+    };
+    let Some(close_rel) = pattern[open..].find(']') else {
+        return Err(HostSetError::UnclosedBracket {
+            pattern: original.to_owned(),
+        });
+    };
+    let close = open + close_rel;
+    let prefix = &pattern[..open];
+    let body = &pattern[open + 1..close];
+    let suffix = &pattern[close + 1..];
+
+    for item in body.split(',') {
+        let item = item.trim();
+        if item.is_empty() {
+            return Err(HostSetError::InvalidRange {
+                range: item.to_owned(),
+                pattern: original.to_owned(),
+            });
+        }
+        for value in expand_range_item(item, original)? {
+            if out.len() >= EXPANSION_CAP {
+                return Err(HostSetError::TooLarge {
+                    pattern: original.to_owned(),
+                    cap: EXPANSION_CAP,
+                });
+            }
+            expand_into(&format!("{prefix}{value}{suffix}"), original, out)?;
+        }
+    }
+    Ok(())
+}
+
+/// Expands one comma-separated item of a bracket body: `7` or `1-4`.
+fn expand_range_item(item: &str, original: &str) -> Result<Vec<String>, HostSetError> {
+    let invalid = || HostSetError::InvalidRange {
+        range: item.to_owned(),
+        pattern: original.to_owned(),
+    };
+    let Some((lo_s, hi_s)) = item.split_once('-') else {
+        if !item.chars().all(|c| c.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        return Ok(vec![item.to_owned()]);
+    };
+    if !lo_s.chars().all(|c| c.is_ascii_digit()) || !hi_s.chars().all(|c| c.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    let (Ok(lo), Ok(hi)) = (lo_s.parse::<u64>(), hi_s.parse::<u64>()) else {
+        return Err(invalid());
+    };
+    if hi < lo {
+        return Err(invalid());
+    }
+    if usize::try_from(hi - lo).unwrap_or(usize::MAX) >= EXPANSION_CAP {
+        return Err(HostSetError::TooLarge {
+            pattern: original.to_owned(),
+            cap: EXPANSION_CAP,
+        });
+    }
+    // Padding is taken from the written width of the low bound, which is how
+    // `node[08-10]` keeps its two digits.
+    let width = if lo_s.starts_with('0') { lo_s.len() } else { 0 };
+    Ok((lo..=hi).map(|n| format!("{n:0width$}")).collect())
+}
+
+/// A resolved, ordered, de-duplicated set of host names.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HostSet {
+    hosts: Vec<String>,
+}
+
+impl HostSet {
+    /// Resolves a host-set expression against an inventory.
+    ///
+    /// Terms are combined strictly left to right: `,` unions and `!` subtracts.
+    /// `@queues,edge!queue3` therefore means "the queues and edge, minus
+    /// queue3", and the reading never depends on precedence rules a user would
+    /// have to memorise.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HostSetError::UnknownGroup`] for an undefined `@group`,
+    /// [`HostSetError::UnknownHost`] when a resolved host is outside the
+    /// inventory and `allowlist` is [`Allowlist::Enforced`], plus any error
+    /// from [`expand_rangeset`].
+    pub fn resolve<C: HostCatalog + ?Sized>(
+        expr: &str,
+        catalog: &C,
+        allowlist: Allowlist,
+    ) -> Result<Self, HostSetError> {
+        let expr = expr.trim();
+        if expr.is_empty() {
+            return Err(HostSetError::Empty);
+        }
+
+        let mut hosts: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+
+        for (op, term) in split_terms(expr) {
+            let term = term.trim();
+            if term.is_empty() {
+                return Err(HostSetError::Empty);
+            }
+            let resolved = resolve_term(term, catalog)?;
+            match op {
+                Op::Union => {
+                    for host in resolved {
+                        if seen.insert(host.clone()) {
+                            hosts.push(host);
+                        }
+                    }
+                }
+                Op::Difference => {
+                    let drop: HashSet<String> = resolved.into_iter().collect();
+                    hosts.retain(|h| !drop.contains(h));
+                    seen.retain(|h| !drop.contains(h));
+                }
+            }
+        }
+
+        if allowlist == Allowlist::Enforced {
+            for host in &hosts {
+                if !catalog.is_known(host) {
+                    return Err(HostSetError::UnknownHost { host: host.clone() });
+                }
+            }
+        }
+
+        Ok(Self { hosts })
+    }
+
+    /// Builds a host set from already-resolved names, preserving order and
+    /// dropping duplicates.
+    pub fn from_hosts<S: Into<String>, I: IntoIterator<Item = S>>(hosts: I) -> Self {
+        let mut seen = HashSet::new();
+        Self {
+            hosts: hosts
+                .into_iter()
+                .map(Into::into)
+                .filter(|h| seen.insert(h.clone()))
+                .collect(),
+        }
+    }
+
+    /// The resolved host names, in expression order.
+    #[must_use]
+    pub fn hosts(&self) -> &[String] {
+        &self.hosts
+    }
+
+    /// The number of resolved hosts.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.hosts.len()
+    }
+
+    /// Whether the set resolved to no hosts at all.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.hosts.is_empty()
+    }
+
+    /// Consumes the set, yielding the host names.
+    #[must_use]
+    pub fn into_hosts(self) -> Vec<String> {
+        self.hosts
+    }
+}
+
+impl IntoIterator for HostSet {
+    type Item = String;
+    type IntoIter = std::vec::IntoIter<String>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.hosts.into_iter()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Op {
+    Union,
+    Difference,
+}
+
+/// Splits an expression into `(operator, term)` pairs, left to right.
+///
+/// The separators are only recognised outside brackets, so `queue[1,2]` stays
+/// one term rather than becoming two.
+fn split_terms(expr: &str) -> Vec<(Op, &str)> {
+    let mut terms = Vec::new();
+    let mut op = Op::Union;
+    let mut start = 0;
+    let mut depth = 0usize;
+    for (idx, ch) in expr.char_indices() {
+        match ch {
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            ',' | '!' if depth == 0 => {
+                terms.push((op, &expr[start..idx]));
+                op = if ch == ',' { Op::Union } else { Op::Difference };
+                start = idx + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    terms.push((op, &expr[start..]));
+    terms
+}
+
+fn resolve_term<C: HostCatalog + ?Sized>(
+    term: &str,
+    catalog: &C,
+) -> Result<Vec<String>, HostSetError> {
+    if let Some(group) = term.strip_prefix('@') {
+        if group == "all" {
+            return Ok(catalog.all_hosts());
+        }
+        return catalog
+            .group(group)
+            .ok_or_else(|| HostSetError::UnknownGroup {
+                name: group.to_owned(),
+            })
+            .and_then(|members| {
+                // Group members are themselves patterns, so `queues =
+                // ["queue[1-10]"]` works without the inventory pre-expanding.
+                let mut out = Vec::new();
+                for member in members {
+                    out.extend(expand_rangeset(&member)?);
+                }
+                Ok(out)
+            });
+    }
+    if let Some(tag) = term.strip_prefix('%') {
+        return Ok(catalog.hosts_with_tag(tag));
+    }
+    expand_rangeset(term)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    /// A catalog standing in for a parsed inventory.
+    struct FakeCatalog;
+
+    impl HostCatalog for FakeCatalog {
+        fn all_hosts(&self) -> Vec<String> {
+            ["edge", "relay01", "queue1", "queue2", "queue3", "nas"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        }
+        fn group(&self, name: &str) -> Option<Vec<String>> {
+            match name {
+                "queues" => Some(vec!["queue[1-3]".to_owned()]),
+                "work" => Some(vec!["edge".to_owned(), "relay01".to_owned()]),
+                _ => None,
+            }
+        }
+        fn hosts_with_tag(&self, tag: &str) -> Vec<String> {
+            match tag {
+                "gpu" => vec!["edge".to_owned(), "queue1".to_owned()],
+                _ => Vec::new(),
+            }
+        }
+        fn is_known(&self, host: &str) -> bool {
+            self.all_hosts().iter().any(|h| h == host) || host == "hidden"
+        }
+    }
+
+    fn resolve(expr: &str) -> Vec<String> {
+        HostSet::resolve(expr, &FakeCatalog, Allowlist::Enforced)
+            .unwrap()
+            .into_hosts()
+    }
+
+    #[test]
+    fn a_plain_name_is_a_degenerate_rangeset() {
+        assert_eq!(expand_rangeset("edge").unwrap(), ["edge"]);
+    }
+
+    #[test]
+    fn a_rangeset_expands_over_its_bounds() {
+        assert_eq!(
+            expand_rangeset("queue[1-4]").unwrap(),
+            ["queue1", "queue2", "queue3", "queue4"]
+        );
+    }
+
+    #[test]
+    fn a_rangeset_accepts_a_mixed_list() {
+        assert_eq!(
+            expand_rangeset("queue[1-2,5]").unwrap(),
+            ["queue1", "queue2", "queue5"]
+        );
+    }
+
+    #[test]
+    fn a_rangeset_keeps_the_zero_padding_it_was_written_with() {
+        assert_eq!(
+            expand_rangeset("node[08-10]").unwrap(),
+            ["node08", "node09", "node10"]
+        );
+    }
+
+    #[test]
+    fn a_rangeset_expands_around_a_suffix() {
+        assert_eq!(
+            expand_rangeset("queue[1-2].tailnet.ts.net").unwrap(),
+            ["queue1.tailnet.ts.net", "queue2.tailnet.ts.net"]
+        );
+    }
+
+    #[test]
+    fn several_bracket_groups_compose() {
+        assert_eq!(
+            expand_rangeset("rack[1-2]node[1-2]").unwrap(),
+            ["rack1node1", "rack1node2", "rack2node1", "rack2node2"]
+        );
+    }
+
+    #[test]
+    fn an_unclosed_bracket_is_an_error_rather_than_a_literal() {
+        assert!(matches!(
+            expand_rangeset("queue[1-4"),
+            Err(HostSetError::UnclosedBracket { .. })
+        ));
+    }
+
+    #[test]
+    fn a_backwards_range_is_an_error() {
+        assert!(matches!(
+            expand_rangeset("queue[4-1]"),
+            Err(HostSetError::InvalidRange { .. })
+        ));
+    }
+
+    #[test]
+    fn a_non_numeric_range_is_an_error() {
+        assert!(matches!(
+            expand_rangeset("queue[a-c]"),
+            Err(HostSetError::InvalidRange { .. })
+        ));
+    }
+
+    #[test]
+    fn an_absurd_range_is_refused_instead_of_allocated() {
+        assert!(matches!(
+            expand_rangeset("node[1-99999]"),
+            Err(HostSetError::TooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn a_group_expands_through_its_member_patterns() {
+        assert_eq!(resolve("@queues"), ["queue1", "queue2", "queue3"]);
+    }
+
+    #[test]
+    fn the_all_group_is_built_in() {
+        assert_eq!(resolve("@all").len(), 6);
+    }
+
+    #[test]
+    fn a_tag_selects_hosts_carrying_it() {
+        assert_eq!(resolve("%gpu"), ["edge", "queue1"]);
+    }
+
+    #[test]
+    fn a_union_preserves_the_order_it_was_written_in() {
+        assert_eq!(
+            resolve("edge,@queues"),
+            ["edge", "queue1", "queue2", "queue3"]
+        );
+        assert_eq!(
+            resolve("@queues,edge"),
+            ["queue1", "queue2", "queue3", "edge"]
+        );
+    }
+
+    #[test]
+    fn a_union_drops_duplicates_without_reordering() {
+        assert_eq!(
+            resolve("edge,@queues,edge"),
+            ["edge", "queue1", "queue2", "queue3"]
+        );
+    }
+
+    #[test]
+    fn an_exclusion_subtracts_from_what_came_before() {
+        assert_eq!(resolve("@queues!queue2"), ["queue1", "queue3"]);
+    }
+
+    #[test]
+    fn exclusion_and_union_are_evaluated_left_to_right() {
+        // (queues - queue2) + edge
+        assert_eq!(resolve("@queues!queue2,edge"), ["queue1", "queue3", "edge"]);
+        // queues + (edge - edge) => the edge added after the exclusion stays
+        assert_eq!(resolve("@queues,edge!edge"), ["queue1", "queue2", "queue3"]);
+    }
+
+    #[test]
+    fn a_separator_inside_brackets_does_not_split_the_expression() {
+        assert_eq!(resolve("queue[1,3]"), ["queue1", "queue3"]);
+    }
+
+    #[test]
+    fn an_undefined_group_is_named_in_the_error() {
+        assert!(matches!(
+            HostSet::resolve("@nope", &FakeCatalog, Allowlist::Enforced),
+            Err(HostSetError::UnknownGroup { name }) if name == "nope"
+        ));
+    }
+
+    #[test]
+    fn a_host_outside_the_inventory_is_refused_by_default() {
+        assert!(matches!(
+            HostSet::resolve("stranger", &FakeCatalog, Allowlist::Enforced),
+            Err(HostSetError::UnknownHost { host }) if host == "stranger"
+        ));
+    }
+
+    #[test]
+    fn the_allowlist_can_be_bypassed_deliberately() {
+        let set = HostSet::resolve("stranger", &FakeCatalog, Allowlist::Bypassed).unwrap();
+        assert_eq!(set.hosts(), ["stranger"]);
+    }
+
+    #[test]
+    fn an_empty_expression_is_an_error_rather_than_an_empty_fleet() {
+        assert_eq!(
+            HostSet::resolve("  ", &FakeCatalog, Allowlist::Enforced),
+            Err(HostSetError::Empty)
+        );
+        assert_eq!(
+            HostSet::resolve("edge,,relay01", &FakeCatalog, Allowlist::Enforced),
+            Err(HostSetError::Empty)
+        );
+    }
+}
