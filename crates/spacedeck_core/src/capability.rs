@@ -1,0 +1,567 @@
+//! First-contact capability probing.
+//!
+//! The launch recipe needs things that are not POSIX. `setsid` is util-linux,
+//! absent on macOS and the BSDs. `base64 -d` is spelled `-D` on older BSD
+//! userlands. `sha256sum` is `shasum -a 256` elsewhere. `/proc` does not exist
+//! outside Linux. Assuming any of them turns a documented capability into a
+//! runtime surprise on the first host that lacks it.
+//!
+//! Two of the probes are less obvious and matter more:
+//!
+//! * **Is `$HOME` shared?** NFS-mounted home directories are the norm on
+//!   university and lab fleets — the reference inventory's own `lab[01-05]`
+//!   block is exactly that shape. A shared `$HOME` without host scoping would
+//!   collapse five machines into one slot tree and make every host declare
+//!   every other host's jobs lost.
+//!
+//! * **Will logind reap the session?** `KillUserProcesses=yes` without
+//!   lingering enabled means `setsid` does not save a job: the process does not
+//!   escape the systemd session cgroup, so every "detached" job dies at
+//!   disconnect. That is the default on RHEL-lineage and on centrally-managed
+//!   university hosts. The remedy is `loginctl enable-linger`, and the probe
+//!   reports it rather than letting jobs vanish at 2 a.m.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::inventory::Host;
+use crate::render::WireCommand;
+use crate::transport::{Transport, TransportError};
+
+/// The probe, as POSIX `sh`.
+///
+/// Every line emits `key=value` and nothing else, so a partially-supported host
+/// yields a partial answer rather than a parse failure. Nothing here writes to
+/// the filesystem, and the only process it starts is a `true`.
+pub const PROBE_SCRIPT: &str = r#"
+echo "uname=$(uname -sm 2>/dev/null)"
+echo "host=$(uname -n 2>/dev/null)"
+command -v sh >/dev/null 2>&1 && echo "sh=yes" || echo "sh=no"
+command -v setsid >/dev/null 2>&1 && echo "setsid=yes" || echo "setsid=no"
+setsid --wait true >/dev/null 2>&1 && echo "setsid_wait=yes" || echo "setsid_wait=no"
+if printf aGk= | base64 -d >/dev/null 2>&1; then echo "base64=-d"
+elif printf aGk= | base64 -D >/dev/null 2>&1; then echo "base64=-D"
+else echo "base64=none"; fi
+if command -v sha256sum >/dev/null 2>&1; then echo "sha256=sha256sum"
+elif command -v shasum >/dev/null 2>&1; then echo "sha256=shasum -a 256"
+else echo "sha256=none"; fi
+[ -d /proc/self ] && echo "proc=yes" || echo "proc=no"
+echo "machine_id=$(cat /etc/machine-id 2>/dev/null || cat /var/lib/dbus/machine-id 2>/dev/null || uname -n 2>/dev/null)"
+echo "boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
+echo "home_fstype=$(stat -f -c %T "$HOME" 2>/dev/null)"
+echo "home_dev=$(df -P "$HOME" 2>/dev/null | tail -1 | cut -d' ' -f1)"
+echo "linger=$(loginctl show-user "$(id -u)" --property=Linger 2>/dev/null | cut -d= -f2)"
+echo "kill_user_processes=$(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager KillUserProcesses 2>/dev/null | awk '{print $2}')"
+echo "kill_user_conf=$(grep -h '^ *KillUserProcesses' /etc/systemd/logind.conf /etc/systemd/logind.conf.d/*.conf 2>/dev/null | tail -1 | cut -d= -f2 | tr -d ' ')"
+command -v nvidia-smi >/dev/null 2>&1 && echo "gpu=nvidia" || echo "gpu=none"
+echo "nproc=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)"
+echo "path=$PATH"
+echo "home=$HOME"
+"#;
+
+/// Whether a host can carry detached jobs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobSupport {
+    /// The full two-session launch recipe works here.
+    Supported,
+    /// Jobs work, but with a weaker guarantee that `--plan` must state.
+    Degraded,
+    /// Detached jobs are refused by default.
+    ///
+    /// Not a failure to try harder at: without a second session the supervisor
+    /// shares the payload's process group, so `kill -KILL -<pgid>` destroys the
+    /// status writer — the exact defect the two-session recipe exists to fix.
+    /// `--allow-degraded` opts in, and cancellation then walks the process tree
+    /// by parent pid instead of killing the group.
+    Unsupported,
+}
+
+/// What one host can do, as measured rather than assumed.
+// The bools are independent facts about a machine, not a state machine; folding
+// them into sub-structs would obscure that each is one probe answer.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Capabilities {
+    /// `uname -sm`.
+    pub uname: String,
+    /// The host's own idea of its name.
+    pub hostname: String,
+    /// Whether `setsid` exists.
+    pub has_setsid: bool,
+    /// Whether `setsid --wait` works.
+    ///
+    /// Without it the supervisor cannot simply `wait`: a forking `setsid` makes
+    /// `$!` name a process that exits immediately, so the supervisor would
+    /// record `exited:0` milliseconds in while the payload runs on, releasing
+    /// the slot under a live GPU job.
+    pub setsid_wait: bool,
+    /// The flag this host's `base64` uses to decode, or `None` if it has none.
+    pub base64_decode_flag: Option<String>,
+    /// The argv that computes a SHA-256 here.
+    pub sha256: Option<Vec<String>>,
+    /// Whether `/proc` is present.
+    pub has_proc: bool,
+    /// Stable per-machine identifier; the state root is keyed on this.
+    pub machine_id: Option<String>,
+    /// Boot identifier, the other half of the pgid-reuse guard.
+    pub boot_id: Option<String>,
+    /// Filesystem type of `$HOME`, when it could be determined.
+    pub home_fstype: Option<String>,
+    /// The device `$HOME` lives on.
+    pub home_device: Option<String>,
+    /// Whether `$HOME` looks like a network filesystem.
+    pub home_shared: bool,
+    /// Whether lingering is enabled for this user.
+    pub lingering: bool,
+    /// Whether logind kills user processes at logout.
+    pub kill_user_processes: Option<bool>,
+    /// GPU tooling detected, if any.
+    pub gpu_tool: Option<String>,
+    /// Visible processor count.
+    pub nproc: u32,
+    /// The PATH a payload would see.
+    pub path: String,
+    /// The remote home directory.
+    pub home: String,
+}
+
+impl Capabilities {
+    /// Parses the probe's `key=value` output.
+    ///
+    /// Unknown keys are ignored so a newer probe can be read by an older
+    /// client, and missing keys leave their defaults, so a host that answered
+    /// half the questions still yields a usable answer.
+    #[must_use]
+    pub fn parse(stdout: &str) -> Self {
+        let mut fields: BTreeMap<&str, &str> = BTreeMap::new();
+        for line in stdout.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                fields.insert(k.trim(), v.trim());
+            }
+        }
+        let get = |k: &str| fields.get(k).copied().unwrap_or_default();
+        let yes = |k: &str| get(k) == "yes";
+        let some = |k: &str| {
+            let v = get(k);
+            if v.is_empty() || v == "none" {
+                None
+            } else {
+                Some(v.to_owned())
+            }
+        };
+
+        let home_fstype = some("home_fstype");
+        let home_device = some("home_dev");
+        let home_shared = looks_shared(home_fstype.as_deref(), home_device.as_deref());
+
+        // The runtime value from logind wins; the configuration file is only
+        // consulted when the bus is unavailable.
+        let kill_user_processes = match get("kill_user_processes") {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => match get("kill_user_conf") {
+                "yes" => Some(true),
+                "no" => Some(false),
+                _ => None,
+            },
+        };
+
+        Self {
+            uname: get("uname").to_owned(),
+            hostname: get("host").to_owned(),
+            has_setsid: yes("setsid"),
+            setsid_wait: yes("setsid_wait"),
+            base64_decode_flag: some("base64"),
+            sha256: some("sha256")
+                .map(|s| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>()),
+            has_proc: yes("proc"),
+            machine_id: some("machine_id"),
+            boot_id: some("boot_id"),
+            home_fstype,
+            home_device,
+            home_shared,
+            lingering: get("linger") == "yes",
+            kill_user_processes,
+            gpu_tool: some("gpu"),
+            nproc: get("nproc").parse().unwrap_or(1),
+            path: get("path").to_owned(),
+            home: get("home").to_owned(),
+        }
+    }
+
+    /// Whether this host can carry detached jobs, and how well.
+    #[must_use]
+    pub fn job_support(&self) -> JobSupport {
+        if !self.has_setsid || !self.has_proc {
+            return JobSupport::Unsupported;
+        }
+        // logind reaping is not a "works with caveats" case: without lingering
+        // the job simply dies at disconnect.
+        if self.kill_user_processes == Some(true) && !self.lingering {
+            return JobSupport::Unsupported;
+        }
+        if !self.setsid_wait {
+            return JobSupport::Degraded;
+        }
+        JobSupport::Supported
+    }
+
+    /// A [`WireCommand`] using this host's own `base64` spelling.
+    #[must_use]
+    pub fn wire_command(&self) -> WireCommand {
+        match &self.base64_decode_flag {
+            Some(flag) => WireCommand {
+                decoder: vec!["base64".to_owned(), flag.clone()],
+            },
+            None => WireCommand::default(),
+        }
+    }
+
+    /// Everything an operator should be told about this host.
+    ///
+    /// Each entry names the consequence, not just the observation, because
+    /// "`$HOME` is on NFS" is not actionable and "five hosts would share one
+    /// slot tree" is.
+    #[must_use]
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.base64_decode_flag.is_none() {
+            out.push(
+                "no working base64 decoder: spacedeck cannot deliver a script to this host at all"
+                    .to_owned(),
+            );
+        }
+        if !self.has_setsid {
+            out.push(
+                "no setsid: jobs are unsupported here. run, ping, status and sync still work; \
+                 --allow-degraded opts into tree-walk cancellation"
+                    .to_owned(),
+            );
+        }
+        if self.has_setsid && !self.setsid_wait {
+            out.push(
+                "setsid has no --wait: the supervisor must wait on the payload's own readiness \
+                 signal instead, which is a weaker guarantee"
+                    .to_owned(),
+            );
+        }
+        if !self.has_proc {
+            out.push(
+                "no /proc: liveness cannot be established, so a job could not be distinguished \
+                 from a vanished one"
+                    .to_owned(),
+            );
+        }
+        if self.kill_user_processes == Some(true) && !self.lingering {
+            out.push(
+                "logind kills user processes at logout and lingering is off, so a detached job \
+                 dies at disconnect. run `loginctl enable-linger` on this host"
+                    .to_owned(),
+            );
+        }
+        if self.home_shared {
+            out.push(format!(
+                "$HOME looks shared ({}): the state root is keyed on machine id so this is \
+                 handled, but job env files sit on the network at rest, so keep the state \
+                 directory out of every sync profile",
+                self.home_fstype.as_deref().unwrap_or("network filesystem")
+            ));
+        }
+        if self.machine_id.is_none() {
+            out.push(
+                "no stable machine id: the host-scoped state root falls back to the hostname, \
+                 which is weaker if hostnames are reused"
+                    .to_owned(),
+            );
+        }
+        out
+    }
+}
+
+/// Whether a filesystem type or device name indicates a network filesystem.
+fn looks_shared(fstype: Option<&str>, device: Option<&str>) -> bool {
+    const NETWORK_FS: [&str; 9] = [
+        "nfs", "nfs4", "cifs", "smb2", "smb3", "lustre", "gpfs", "beegfs", "afs",
+    ];
+    if let Some(fstype) = fstype {
+        let lower = fstype.to_ascii_lowercase();
+        if NETWORK_FS.iter().any(|f| lower.contains(f)) {
+            return true;
+        }
+    }
+    // `server:/export` is what every NFS mount's device column looks like.
+    if let Some(device) = device {
+        if device.contains(':') || device.starts_with("//") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Probes one host.
+///
+/// # Errors
+///
+/// Propagates transport failures; an unreachable host cannot be probed, and
+/// pretending otherwise would cache a wrong answer.
+pub async fn probe(transport: &dyn Transport, host: &Host) -> Result<Capabilities, TransportError> {
+    // The probe itself is delivered with the default decoder, because its whole
+    // purpose is to discover which decoder this host has. If that fails, the
+    // BSD spelling is tried once before giving up.
+    let attempts = [
+        WireCommand::default(),
+        WireCommand {
+            decoder: vec!["base64".to_owned(), "-D".to_owned()],
+        },
+    ];
+    let mut last: Option<TransportError> = None;
+    for wire in attempts {
+        match transport.exec(host, &wire.render(PROBE_SCRIPT), None).await {
+            Ok(out) if out.stdout.contains("uname=") => {
+                return Ok(Capabilities::parse(&out.stdout))
+            }
+            Ok(_) => {}
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| TransportError::ExecFailed {
+        host: host.name.clone(),
+        message: "the capability probe produced no recognisable output".to_owned(),
+    }))
+}
+
+/// One host's probe result, ready to report.
+#[derive(Debug, Clone, Serialize)]
+pub struct HostCapabilities {
+    /// Inventory name.
+    pub host: String,
+    /// What was measured, when the probe succeeded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Capabilities>,
+    /// Job support classification.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jobs: Option<JobSupport>,
+    /// Consequences an operator should know about.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    /// Why the probe failed, when it did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Probes every host, with bounded concurrency.
+pub async fn probe_all(
+    transport: &dyn Transport,
+    hosts: &[Host],
+    max_concurrent: usize,
+) -> Vec<HostCapabilities> {
+    use std::sync::Arc;
+    use tokio::sync::Semaphore;
+
+    let permits = Arc::new(Semaphore::new(max_concurrent.max(1)));
+    let tasks = hosts.iter().map(|host| {
+        let permits = Arc::clone(&permits);
+        async move {
+            let _permit = permits.acquire().await;
+            match probe(transport, host).await {
+                Ok(caps) => HostCapabilities {
+                    host: host.name.clone(),
+                    jobs: Some(caps.job_support()),
+                    warnings: caps.warnings(),
+                    capabilities: Some(caps),
+                    error: None,
+                },
+                Err(e) => HostCapabilities {
+                    host: host.name.clone(),
+                    capabilities: None,
+                    jobs: None,
+                    warnings: Vec::new(),
+                    error: Some(e.to_string()),
+                },
+            }
+        }
+    });
+    futures::future::join_all(tasks).await
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::transport::LocalTransport;
+
+    const LINUX: &str = "\
+uname=Linux x86_64
+host=edge
+sh=yes
+setsid=yes
+setsid_wait=yes
+base64=-d
+sha256=sha256sum
+proc=yes
+machine_id=0ba87995b8474f18aa3247f3398085f8
+boot_id=de87c45a-bc60-4ddd-88aa-2cd2a8a15365
+home_fstype=ext2/ext3
+home_dev=/dev/nvme0n1p2
+linger=no
+kill_user_processes=false
+kill_user_conf=
+gpu=nvidia
+nproc=32
+path=/usr/bin:/bin
+home=/home/user
+";
+
+    const MACOS: &str = "\
+uname=Darwin arm64
+host=laptop
+sh=yes
+setsid=no
+setsid_wait=no
+base64=-D
+sha256=shasum -a 256
+proc=no
+machine_id=
+boot_id=
+home_fstype=
+home_dev=/dev/disk1s1
+linger=
+kill_user_processes=
+kill_user_conf=
+gpu=none
+nproc=10
+path=/usr/bin:/bin
+home=/Users/fixture
+";
+
+    const UNIVERSITY: &str = "\
+uname=Linux x86_64
+host=lab03
+setsid=yes
+setsid_wait=yes
+base64=-d
+sha256=sha256sum
+proc=yes
+machine_id=aaaa
+boot_id=bbbb
+home_fstype=nfs4
+home_dev=fileserver:/export/home
+linger=no
+kill_user_processes=true
+gpu=nvidia
+nproc=16
+path=/usr/bin
+home=/home/user
+";
+
+    #[test]
+    fn a_linux_host_with_util_linux_supports_jobs() {
+        let c = Capabilities::parse(LINUX);
+        assert!(c.has_setsid);
+        assert!(c.setsid_wait);
+        assert_eq!(c.base64_decode_flag.as_deref(), Some("-d"));
+        assert_eq!(c.job_support(), JobSupport::Supported);
+        assert!(c.warnings().is_empty(), "{:?}", c.warnings());
+    }
+
+    #[test]
+    fn a_host_without_setsid_is_unsupported_for_jobs_rather_than_degraded() {
+        let c = Capabilities::parse(MACOS);
+        assert!(!c.has_setsid);
+        assert_eq!(c.job_support(), JobSupport::Unsupported);
+        assert!(c.warnings().iter().any(|w| w.contains("no setsid")));
+    }
+
+    #[test]
+    fn the_coreutils_spelling_is_read_from_the_host_not_assumed() {
+        let c = Capabilities::parse(MACOS);
+        assert_eq!(c.base64_decode_flag.as_deref(), Some("-D"));
+        assert_eq!(
+            c.sha256.as_deref(),
+            Some(["shasum".to_owned(), "-a".to_owned(), "256".to_owned()].as_slice())
+        );
+        assert_eq!(c.wire_command().decoder, ["base64", "-D"]);
+    }
+
+    #[test]
+    fn an_nfs_home_is_detected_from_either_the_type_or_the_device() {
+        let c = Capabilities::parse(UNIVERSITY);
+        assert!(c.home_shared);
+        assert!(c
+            .warnings()
+            .iter()
+            .any(|w| w.contains("$HOME looks shared")));
+
+        // The device column alone is enough, which matters because `stat -f`
+        // is not universal.
+        assert!(looks_shared(None, Some("fileserver:/export/home")));
+        assert!(looks_shared(Some("nfs4"), None));
+        assert!(!looks_shared(Some("ext2/ext3"), Some("/dev/nvme0n1p2")));
+    }
+
+    #[test]
+    fn logind_reaping_without_lingering_makes_jobs_unsupported() {
+        let c = Capabilities::parse(UNIVERSITY);
+        assert_eq!(c.kill_user_processes, Some(true));
+        assert!(!c.lingering);
+        assert_eq!(c.job_support(), JobSupport::Unsupported);
+        assert!(c
+            .warnings()
+            .iter()
+            .any(|w| w.contains("loginctl enable-linger")));
+    }
+
+    #[test]
+    fn the_runtime_logind_value_wins_over_the_configuration_file() {
+        let text = "kill_user_processes=false\nkill_user_conf=yes\n";
+        assert_eq!(Capabilities::parse(text).kill_user_processes, Some(false));
+        let text = "kill_user_processes=\nkill_user_conf=yes\n";
+        assert_eq!(Capabilities::parse(text).kill_user_processes, Some(true));
+    }
+
+    #[test]
+    fn setsid_without_wait_is_degraded_rather_than_unsupported() {
+        let text = "setsid=yes\nsetsid_wait=no\nproc=yes\nbase64=-d\n";
+        let c = Capabilities::parse(text);
+        assert_eq!(c.job_support(), JobSupport::Degraded);
+    }
+
+    #[test]
+    fn a_partial_answer_still_parses() {
+        let c = Capabilities::parse("uname=Linux x86_64\n");
+        assert_eq!(c.uname, "Linux x86_64");
+        assert!(!c.has_setsid);
+    }
+
+    #[test]
+    fn an_unknown_key_from_a_newer_probe_is_ignored() {
+        let c = Capabilities::parse("uname=X\nsomething_new=42\n");
+        assert_eq!(c.uname, "X");
+    }
+
+    #[tokio::test]
+    async fn the_probe_script_runs_and_answers_on_this_machine() {
+        // The probe has to survive a real shell, not just a fixture.
+        let host = Host {
+            name: "local".to_owned(),
+            addr: "local".to_owned(),
+            peer_addr: None,
+            tags: Vec::new(),
+            gpus: 0,
+            slots: 1,
+            strict_gpu: false,
+            path: None,
+        };
+        let caps = probe(&LocalTransport::new(), &host).await.unwrap();
+        assert!(!caps.uname.is_empty(), "the probe returned no uname");
+        assert!(caps.nproc >= 1);
+        assert!(!caps.home.is_empty());
+        // Whatever this machine is, the classification must be one of the three.
+        assert!(matches!(
+            caps.job_support(),
+            JobSupport::Supported | JobSupport::Degraded | JobSupport::Unsupported
+        ));
+    }
+}

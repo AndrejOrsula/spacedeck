@@ -12,15 +12,20 @@
 //! types only, which keeps it clean for `wasm32-unknown-unknown` so a browser
 //! frontend can render the same model types it would receive over HTTP.
 
+pub mod audit;
 pub mod contract;
 pub mod hostset;
 pub mod inventory;
 pub mod render;
 
 #[cfg(feature = "system")]
+pub mod capability;
+#[cfg(feature = "system")]
 pub mod exec;
 #[cfg(feature = "system")]
 pub mod ssh;
+#[cfg(feature = "system")]
+pub mod telemetry;
 #[cfg(feature = "system")]
 pub mod transport;
 

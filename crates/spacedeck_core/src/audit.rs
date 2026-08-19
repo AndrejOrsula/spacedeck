@@ -1,0 +1,310 @@
+//! The audit trail (03, security model).
+//!
+//! Every mutating action appends one line to
+//! `~/.local/state/spacedeck/audit.jsonl`: who, through which face, what,
+//! where, when, and how it turned out. The file is append-only NDJSON so it can
+//! be tailed, rotated by ordinary tools, and read by something that was written
+//! before the field it does not recognise existed.
+//!
+//! Secret values never appear here. Job environment values travel on stdin and
+//! are written to a mode-0600 file on the target; the audit record
+//! names the variables at most, never their contents.
+
+use std::fmt::Write as _;
+use std::fs::OpenOptions;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::contract::Summary;
+
+/// Which interface performed the action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Face {
+    /// The command-line interface.
+    Cli,
+    /// The MCP server.
+    Mcp,
+    /// The terminal cockpit.
+    Tui,
+    /// The HTTP surface.
+    Server,
+}
+
+/// One audit record.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuditEntry {
+    /// Schema identifier, matching the rest of the machine-readable surface.
+    pub schema: String,
+    /// Milliseconds since the Unix epoch.
+    pub at_unix_ms: u64,
+    /// The same instant as an RFC 3339 timestamp in UTC, for humans.
+    pub at: String,
+    /// Which face issued it.
+    pub face: Face,
+    /// The local user.
+    pub actor: String,
+    /// The verb.
+    pub action: String,
+    /// The host set as written, before expansion.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on: Option<String>,
+    /// The hosts it actually reached.
+    pub hosts: Vec<String>,
+    /// The argv, element by element.
+    ///
+    /// Recorded as an array rather than a joined string, because the array is
+    /// what was executed; joining it would record something that never ran.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub argv: Vec<String>,
+    /// Counts, when the action produced any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<Summary>,
+    /// Whether the action was only planned.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plan_only: bool,
+}
+
+impl AuditEntry {
+    /// Builds a record stamped with the current time and user.
+    #[must_use]
+    pub fn new(face: Face, action: impl Into<String>) -> Self {
+        let at_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        Self {
+            schema: crate::contract::SCHEMA.to_owned(),
+            at_unix_ms,
+            at: rfc3339_utc(at_unix_ms / 1000),
+            face,
+            actor: std::env::var("USER")
+                .or_else(|_| std::env::var("LOGNAME"))
+                .unwrap_or_else(|_| "unknown".to_owned()),
+            action: action.into(),
+            on: None,
+            hosts: Vec::new(),
+            argv: Vec::new(),
+            summary: None,
+            plan_only: false,
+        }
+    }
+
+    /// Records the host-set expression as the user wrote it.
+    #[must_use]
+    pub fn on(mut self, expression: impl Into<String>) -> Self {
+        self.on = Some(expression.into());
+        self
+    }
+
+    /// Records the hosts reached.
+    #[must_use]
+    pub fn hosts<S: Into<String>, I: IntoIterator<Item = S>>(mut self, hosts: I) -> Self {
+        self.hosts = hosts.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Records the argv.
+    #[must_use]
+    pub fn argv<S: Into<String>, I: IntoIterator<Item = S>>(mut self, argv: I) -> Self {
+        self.argv = argv.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Records the outcome counts.
+    #[must_use]
+    pub fn summary(mut self, summary: Summary) -> Self {
+        self.summary = Some(summary);
+        self
+    }
+
+    /// Marks the record as a plan that executed nothing.
+    #[must_use]
+    pub fn plan_only(mut self) -> Self {
+        self.plan_only = true;
+        self
+    }
+}
+
+/// An append-only audit file.
+#[derive(Debug, Clone)]
+pub struct AuditLog {
+    path: PathBuf,
+}
+
+impl AuditLog {
+    /// Opens the log at an explicit path.
+    #[must_use]
+    pub fn at(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    /// The conventional location, `~/.local/state/spacedeck/audit.jsonl`.
+    #[must_use]
+    pub fn default_path() -> Option<PathBuf> {
+        let base = std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("state"))
+            })?;
+        Some(base.join("spacedeck").join("audit.jsonl"))
+    }
+
+    /// Opens the conventional log, if a home directory can be determined.
+    #[must_use]
+    pub fn discover() -> Option<Self> {
+        Self::default_path().map(Self::at)
+    }
+
+    /// Where this log writes.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Appends one record.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying I/O error. Callers should treat a failure to
+    /// audit as worth reporting but not worth aborting a completed action over:
+    /// the action already happened, and swallowing the error silently is what
+    /// makes an audit trail untrustworthy.
+    pub fn append(&self, entry: &AuditEntry) -> std::io::Result<()> {
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut line = serde_json::to_string(entry)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        line.push('\n');
+        // One write of one line, opened O_APPEND, so concurrent clients
+        // interleave records rather than corrupting each other's.
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
+        file.write_all(line.as_bytes())
+    }
+}
+
+/// Formats Unix seconds as an RFC 3339 UTC timestamp.
+///
+/// Written out rather than pulled in: a date dependency for one line of output
+/// is not a trade worth making, and the civil-from-days conversion is a settled
+/// algorithm.
+#[must_use]
+pub fn rfc3339_utc(unix_seconds: u64) -> String {
+    let days = unix_seconds / 86_400;
+    let secs_of_day = unix_seconds % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    let mut out = String::with_capacity(20);
+    let _ = write!(
+        out,
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        secs_of_day / 3600,
+        (secs_of_day % 3600) / 60,
+        secs_of_day % 60
+    );
+    out
+}
+
+/// Howard Hinnant's `civil_from_days`, for days since the Unix epoch.
+fn civil_from_days(days_since_epoch: u64) -> (u64, u64, u64) {
+    let z = days_since_epoch + 719_468;
+    let era = z / 146_097;
+    let doe = z % 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn temp_log() -> AuditLog {
+        let dir = std::env::temp_dir().join(format!(
+            "spacedeck-audit-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        AuditLog::at(dir.join("audit.jsonl"))
+    }
+
+    #[test]
+    fn a_record_is_one_line_of_json() {
+        let log = temp_log();
+        let entry = AuditEntry::new(Face::Cli, "run")
+            .on("@work")
+            .hosts(["edge", "queue1"])
+            .argv(["uname", "-m"])
+            .summary(Summary {
+                total: 2,
+                ok: 2,
+                ..Summary::default()
+            });
+        log.append(&entry).unwrap();
+
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        let parsed: AuditEntry = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!(parsed.action, "run");
+        assert_eq!(parsed.hosts, ["edge", "queue1"]);
+        assert_eq!(parsed.argv, ["uname", "-m"]);
+        assert_eq!(parsed.on.as_deref(), Some("@work"));
+    }
+
+    #[test]
+    fn appending_never_rewrites_what_is_already_there() {
+        let log = temp_log();
+        for n in 0..5 {
+            log.append(&AuditEntry::new(Face::Cli, format!("action{n}")))
+                .unwrap();
+        }
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        assert_eq!(text.lines().count(), 5);
+        assert!(text.contains("action0"));
+        assert!(text.contains("action4"));
+    }
+
+    #[test]
+    fn the_argv_is_recorded_as_an_array_because_that_is_what_ran() {
+        let log = temp_log();
+        log.append(&AuditEntry::new(Face::Cli, "run").argv(["echo", "two words", "$(id)"]))
+            .unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(std::fs::read_to_string(log.path()).unwrap().trim()).unwrap();
+        assert_eq!(value["argv"][1], "two words");
+        assert_eq!(value["argv"][2], "$(id)");
+    }
+
+    #[test]
+    fn a_plan_is_recorded_as_having_executed_nothing() {
+        let entry = AuditEntry::new(Face::Cli, "run").plan_only();
+        let value = serde_json::to_value(&entry).unwrap();
+        assert_eq!(value["plan_only"], true);
+    }
+
+    #[test]
+    fn timestamps_convert_to_the_dates_they_are_known_to_mean() {
+        assert_eq!(rfc3339_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(rfc3339_utc(1_000_000_000), "2001-09-09T01:46:40Z");
+        // A leap day, which is where a naive conversion goes wrong.
+        assert_eq!(rfc3339_utc(1_709_164_800), "2024-02-29T00:00:00Z");
+        assert_eq!(rfc3339_utc(1_735_689_599), "2024-12-31T23:59:59Z");
+    }
+
+    #[test]
+    fn every_record_carries_the_schema_key_like_the_rest_of_the_surface() {
+        let entry = AuditEntry::new(Face::Mcp, "submit");
+        assert_eq!(entry.schema, crate::contract::SCHEMA);
+    }
+}

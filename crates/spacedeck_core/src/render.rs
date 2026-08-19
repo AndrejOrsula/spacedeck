@@ -394,6 +394,39 @@ mod tests {
     }
 
     #[test]
+    fn environment_values_are_recoverable_from_the_remote_command_line() {
+        // This is a boundary stated in executable form, not a bug enshrined.
+        //
+        // The wire command becomes the remote process's /proc/<pid>/cmdline,
+        // which is mode 0444 — world-readable — and base64 is encoding, not
+        // secrecy. So anything placed in `Script::env` can be read by every
+        // other user on that host after a single `base64 -d`.
+        //
+        // That is precisely why routes secret values over stdin instead,
+        // and why this field is for PATH and similar. The stdin path arrives
+        // with the job engine in Until then, this test exists so the hazard
+        // is rediscovered here rather than on a shared lab machine.
+        let script = Script::new(["true"]).with_env("EXAMPLE_TOKEN", "hunter2");
+        let wire = WireCommand::default().render_script(&script).unwrap();
+        let payload = wire
+            .split_once(&format!("{SCRIPT_ENV_VAR}="))
+            .unwrap()
+            .1
+            .split_once(' ')
+            .unwrap()
+            .0;
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(payload)
+            .unwrap();
+        let decoded = String::from_utf8(decoded).unwrap();
+        assert!(
+            decoded.contains("hunter2"),
+            "if this no longer holds, the secret path changed and the \
+             stdin mechanism may now be in use: update the docs on Script::env"
+        );
+    }
+
+    #[test]
     fn the_wire_command_does_not_occupy_standard_input() {
         // `… | sh` would put the script on fd 0, which belongs to the env
         // payload. The encoding must not introduce such a pipe into

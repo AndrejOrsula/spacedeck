@@ -368,14 +368,21 @@ pub fn fold_hosts(hosts: &[String]) -> String {
     for host in hosts {
         let digits = host.len() - host.trim_end_matches(|c: char| c.is_ascii_digit()).len();
         if digits == 0 {
-            literals.push(host.clone());
-            order.push(host.clone());
+            // A repeated name must not be printed twice. Callers normally hand
+            // in a de-duplicated HostSet, but folding is public and should not
+            // rely on someone else having been careful.
+            if !literals.contains(host) {
+                literals.push(host.clone());
+                order.push(host.clone());
+            }
             continue;
         }
         let (prefix, number) = host.split_at(host.len() - digits);
         let Ok(value) = number.parse::<u64>() else {
-            literals.push(host.clone());
-            order.push(host.clone());
+            if !literals.contains(host) {
+                literals.push(host.clone());
+                order.push(host.clone());
+            }
             continue;
         };
         // Padded and unpadded names are different families: `node08` must not
@@ -481,6 +488,12 @@ mod tests {
     #[test]
     fn folding_leaves_a_name_without_digits_alone() {
         let hosts: Vec<String> = ["edge", "relay01"].into_iter().map(str::to_owned).collect();
+        assert_eq!(fold_hosts(&hosts), "edge,relay01");
+    }
+
+    #[test]
+    fn a_repeated_name_folds_to_one_entry() {
+        let hosts = vec!["edge".to_owned(), "edge".to_owned(), "relay01".to_owned()];
         assert_eq!(fold_hosts(&hosts), "edge,relay01");
     }
 

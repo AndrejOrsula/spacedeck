@@ -1,7 +1,9 @@
 //! Human-facing rendering. The machine-facing shapes live in
 //! [`spacedeck::contract`] and are printed verbatim.
 
+use spacedeck::capability::{HostCapabilities, JobSupport};
 use spacedeck::contract::{fold_results, HostResult, HostStatus, StreamEvent, Summary};
+use spacedeck::telemetry::HostSample;
 use spacedeck::{Config, Host, Inventory};
 
 /// Prints per-host results, folding identical answers unless told not to.
@@ -96,7 +98,7 @@ pub fn plan(json: bool, hosts: &[Host], argv: &[String], rendered: &str) {
 }
 
 /// Reports what the configuration describes and what is doubtful about it.
-pub fn check(json: bool, config: &Config, inventory: &Inventory) {
+pub fn check(json: bool, config: &Config, inventory: &Inventory, probed: &[HostCapabilities]) {
     let hosts = inventory.hosts();
     let gpu_hosts = hosts.iter().filter(|h| h.gpus > 0).count();
     let no_exec = hosts.iter().filter(|h| h.is_no_exec()).count();
@@ -122,6 +124,7 @@ pub fn check(json: bool, config: &Config, inventory: &Inventory) {
                 "hosts_without_peer_addr": missing_peer,
             },
             "limits": config.limits,
+            "probed": probed,
         });
         println!("{body}");
         return;
@@ -156,10 +159,42 @@ pub fn check(json: bool, config: &Config, inventory: &Inventory) {
             "      addr says how this client connects; peers may need a different route entirely."
         );
     }
-    println!(
-        "\nnot yet checked: capability probing (setsid, coreutils spellings, shared $HOME, \
-         logind lingering). That is first-contact probing, and it needs the hosts."
-    );
+
+    if probed.is_empty() {
+        println!("\ncapabilities: not probed (--no-probe). Job support is unknown until they are.");
+        return;
+    }
+
+    println!("\ncapabilities (first contact):");
+    for entry in probed {
+        match (&entry.capabilities, &entry.jobs) {
+            (Some(caps), Some(jobs)) => {
+                let label = match jobs {
+                    JobSupport::Supported => "jobs: supported",
+                    JobSupport::Degraded => "jobs: degraded",
+                    JobSupport::Unsupported => "jobs: unsupported",
+                };
+                println!(
+                    "  {:<16} {:<22} {label}{}",
+                    entry.host,
+                    caps.uname,
+                    caps.gpu_tool
+                        .as_deref()
+                        .filter(|g| *g != "none")
+                        .map(|g| format!("  gpu: {g}"))
+                        .unwrap_or_default()
+                );
+            }
+            _ => println!(
+                "  {:<16} unreachable: {}",
+                entry.host,
+                entry.error.as_deref().unwrap_or("unknown reason")
+            ),
+        }
+        for warning in &entry.warnings {
+            println!("      - {warning}");
+        }
+    }
 }
 
 /// Lists inventory hosts.
@@ -185,4 +220,117 @@ pub fn hosts(json: bool, hosts: &[Host]) {
             h.name, h.addr, h.slots, h.gpus, tags
         );
     }
+}
+
+/// Renders the fleet snapshot, or its GPU-focused twin.
+pub fn status(json: bool, samples: &[HostSample], gpus_only: bool) {
+    if json {
+        let body = serde_json::json!({
+            "schema": spacedeck::contract::SCHEMA,
+            "ok": samples.iter().all(|s| s.reachable),
+            "command": if gpus_only { "gpus" } else { "status" },
+            "hosts": samples,
+            "summary": {
+                "total": samples.len(),
+                "reachable": samples.iter().filter(|s| s.reachable).count(),
+                "unreachable": samples.iter().filter(|s| !s.reachable).count(),
+            }
+        });
+        println!("{body}");
+        return;
+    }
+
+    if samples.is_empty() {
+        println!("no hosts matched");
+        return;
+    }
+
+    if gpus_only {
+        println!("HOST           #   GPU                            MEMORY   UTIL  TEMP  PROCS");
+        for s in samples {
+            for gpu in &s.gpus {
+                println!(
+                    "{:<14} {:<3} {:<26} {:>4}/{:<5} {:>5}% {:>4}C  {}",
+                    s.host,
+                    gpu.index,
+                    truncate(&gpu.name, 26),
+                    gpu.memory_used_mb,
+                    gpu.memory_total_mb,
+                    gpu.utilization_pct,
+                    gpu.temperature_c,
+                    s.gpu_processes
+                );
+            }
+        }
+        return;
+    }
+
+    println!("HOST           REACH            LOAD    MEM  DISKFREE  SLOTS  GPU");
+    for s in samples {
+        if !s.reachable {
+            println!(
+                "{:<14} {:<12} {}",
+                s.host,
+                "unreachable",
+                s.error.as_deref().unwrap_or("")
+            );
+            continue;
+        }
+        let load = s
+            .load
+            .map_or_else(|| "-".to_owned(), |l| format!("{:.2}", l[0]));
+        let mem = s
+            .memory_used_pct()
+            .map_or_else(|| "-".to_owned(), |p| format!("{p}%"));
+        let disk = s
+            .disk_available_kb
+            .map_or_else(|| "-".to_owned(), human_kib);
+        let gpu = if s.gpus.is_empty() {
+            "-".to_owned()
+        } else {
+            format!(
+                "{}x {} ({} proc)",
+                s.gpus.len(),
+                truncate(&s.gpus[0].name, 20),
+                s.gpu_processes
+            )
+        };
+        let age = if s.age_ms > 0 {
+            format!(" (cached {}ms)", s.age_ms)
+        } else {
+            String::new()
+        };
+        println!(
+            "{:<14} {:<12} {:>8} {:>6} {:>9} {:>6}  {gpu}{age}",
+            s.host, "ok", load, mem, disk, s.slots
+        );
+    }
+}
+
+fn truncate(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.to_owned();
+    }
+    text.chars()
+        .take(width.saturating_sub(1))
+        .collect::<String>()
+        + "…"
+}
+
+/// Renders kibibytes the way an operator reads them.
+fn human_kib(kb: u64) -> String {
+    const UNITS: [(&str, u64); 4] = [
+        ("T", 1024 * 1024 * 1024),
+        ("G", 1024 * 1024),
+        ("M", 1024),
+        ("K", 1),
+    ];
+    for (suffix, factor) in UNITS {
+        if kb >= factor {
+            #[allow(clippy::cast_precision_loss)]
+            let value = kb as f64 / factor as f64;
+            return format!("{value:.0}{suffix}");
+        }
+    }
+    format!("{kb}K")
 }

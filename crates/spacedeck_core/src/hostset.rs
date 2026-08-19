@@ -134,6 +134,17 @@ pub fn expand_rangeset(pattern: &str) -> Result<Vec<String>, HostSetError> {
 
 fn expand_into(pattern: &str, original: &str, out: &mut Vec<String>) -> Result<(), HostSetError> {
     let Some(open) = pattern.find('[') else {
+        // The cap is checked here, at the only place a name is actually
+        // produced. Checking it in the loop above instead made it approximate:
+        // a nested pattern could add a whole inner expansion between two
+        // checks, so `rack[1-64]node[1-64]` sailed past a cap of 4096 by
+        // landing on it exactly.
+        if out.len() >= EXPANSION_CAP {
+            return Err(HostSetError::TooLarge {
+                pattern: original.to_owned(),
+                cap: EXPANSION_CAP,
+            });
+        }
         out.push(pattern.to_owned());
         return Ok(());
     };
@@ -156,12 +167,6 @@ fn expand_into(pattern: &str, original: &str, out: &mut Vec<String>) -> Result<(
             });
         }
         for value in expand_range_item(item, original)? {
-            if out.len() >= EXPANSION_CAP {
-                return Err(HostSetError::TooLarge {
-                    pattern: original.to_owned(),
-                    cap: EXPANSION_CAP,
-                });
-            }
             expand_into(&format!("{prefix}{value}{suffix}"), original, out)?;
         }
     }
@@ -479,6 +484,26 @@ mod tests {
         assert!(matches!(
             expand_rangeset("queue[a-c]"),
             Err(HostSetError::InvalidRange { .. })
+        ));
+    }
+
+    #[test]
+    fn a_composed_rangeset_is_capped_where_names_are_made_not_where_ranges_are() {
+        // Exactly the cap is allowed: EXPANSION_CAP is the largest expansion,
+        // not the first refused one.
+        assert_eq!(expand_rangeset("rack[1-64]node[1-64]").unwrap().len(), 4096);
+
+        // Over the cap must fail. Every individual range here is tiny, so this
+        // only holds if the count is checked where a name is produced. The
+        // previous version checked it in the range loop instead, where a whole
+        // inner expansion could slip in between two checks.
+        assert!(matches!(
+            expand_rangeset("rack[1-100]node[1-100]"),
+            Err(HostSetError::TooLarge { .. })
+        ));
+        assert!(matches!(
+            expand_rangeset("a[1-9]b[1-9]c[1-9]d[1-9]"),
+            Err(HostSetError::TooLarge { .. })
         ));
     }
 

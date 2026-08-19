@@ -8,6 +8,7 @@
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
+use std::sync::OnceLock;
 
 const CONFIG: &str = r#"
 [defaults]
@@ -33,12 +34,20 @@ tags = ["no-exec"]
 work = ["edge", "ghost[1-2]"]
 "#;
 
-fn config_path() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("spacedeck-cli-test-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("config.toml");
-    std::fs::write(&path, CONFIG).unwrap();
-    path
+/// The shared test configuration, written exactly once.
+///
+/// `cargo test` runs these concurrently in one process, so writing the same
+/// path from every test raced: a test could read a half-written file. Writing
+/// it once behind a `OnceLock` removes the race rather than making it rarer.
+fn config_path() -> &'static PathBuf {
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("spacedeck-cli-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, CONFIG).unwrap();
+        path
+    })
 }
 
 fn spacedeck(args: &[&str]) -> Output {
@@ -55,9 +64,15 @@ fn stdout(out: &Output) -> String {
 
 #[test]
 fn config_check_describes_the_inventory_and_exits_zero() {
-    let out = spacedeck(&["config", "check"]);
+    let out = spacedeck(&["config", "check", "--no-probe"]);
     assert_eq!(out.status.code(), Some(0));
     assert!(stdout(&out).contains("4 host(s)"));
+}
+
+#[test]
+fn config_check_says_when_it_has_not_probed_rather_than_implying_it_did() {
+    let out = spacedeck(&["config", "check", "--no-probe"]);
+    assert!(stdout(&out).contains("not probed"));
 }
 
 #[test]
@@ -146,6 +161,19 @@ fn unreachable_hosts_report_exit_three_when_none_could_be_reached() {
 }
 
 #[test]
+fn ping_reports_unreachability_in_its_exit_code() {
+    // The point of ping is the answer, and the exit code is where a script
+    // reads it. This exited 0 for a completely dead fleet until 2026-08-19.
+    let out = spacedeck(&["ping", "--on", "ghost[1-2]"]);
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "all hosts unreachable must be exit 3, got {:?}",
+        out.status.code()
+    );
+}
+
+#[test]
 fn the_json_error_shape_is_still_json_when_the_command_fails() {
     let out = spacedeck(&["--json", "run", "--on", "stranger", "--", "true"]);
     assert_eq!(out.status.code(), Some(2));
@@ -157,7 +185,12 @@ fn the_json_error_shape_is_still_json_when_the_command_fails() {
 
 #[test]
 fn config_init_never_imports_a_wildcard_as_a_grant() {
-    let dir = std::env::temp_dir().join(format!("spacedeck-init-{}", std::process::id()));
+    // Its own directory, so it cannot collide with another test's fixture.
+    let dir = std::env::temp_dir().join(format!(
+        "spacedeck-init-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     let ssh = dir.join("ssh_config");
     std::fs::write(

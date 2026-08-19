@@ -15,6 +15,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -201,13 +202,32 @@ pub enum HostKeyPolicy {
     AcceptNew,
 }
 
+/// A live session, shared by every exec that targets the same host.
+type Session = Arc<client::Handle<KeyVerifier>>;
+
+/// One host's slot in the pool.
+///
+/// The outer map is locked only long enough to hand out this cell, so two
+/// different hosts never serialise against each other; the cell itself is
+/// locked only while connecting, so two execs to the *same* host share one
+/// handshake instead of racing to open two.
+type SessionCell = Arc<tokio::sync::Mutex<Option<Session>>>;
+
 /// A russh-backed [`Transport`].
+///
+/// Connections are pooled for the lifetime of this value: one multiplexed
+/// connection per host, with a channel per exec. A short-lived CLI call still
+/// pays one handshake per host, because there is nothing to amortise across —
+/// the reuse matters to processes that live, like a draining submit, the TUI,
+/// or a telemetry sampler polling on a timer.
 pub struct SshTransport {
     config: Arc<client::Config>,
     ssh_config: SshConfigFile,
     default_user: String,
     policy: HostKeyPolicy,
     connect_timeout: Duration,
+    sessions: tokio::sync::Mutex<HashMap<String, SessionCell>>,
+    connections_opened: AtomicUsize,
 }
 
 impl std::fmt::Debug for SshTransport {
@@ -234,6 +254,8 @@ impl SshTransport {
             default_user,
             policy: HostKeyPolicy::Strict,
             connect_timeout: Duration::from_secs(15),
+            sessions: tokio::sync::Mutex::new(HashMap::new()),
+            connections_opened: AtomicUsize::new(0),
         }
     }
 
@@ -262,6 +284,93 @@ impl SshTransport {
     #[must_use]
     pub fn resolve(&self, host: &Host) -> ResolvedTarget {
         self.ssh_config.resolve(&host.addr, &self.default_user)
+    }
+
+    /// How many SSH connections this transport has opened.
+    ///
+    /// Exposed because "the pool works" is otherwise unobservable, and an
+    /// untested pool is indistinguishable from no pool.
+    #[must_use]
+    pub fn connections_opened(&self) -> usize {
+        self.connections_opened.load(Ordering::Relaxed)
+    }
+
+    /// Returns a live session for `host`, connecting if there is not one.
+    async fn session(&self, host: &Host) -> Result<Session, TransportError> {
+        let cell: SessionCell = {
+            let mut map = self.sessions.lock().await;
+            Arc::clone(map.entry(host.name.clone()).or_default())
+        };
+        let mut guard = cell.lock().await;
+        if let Some(existing) = guard.as_ref() {
+            if !existing.is_closed() {
+                return Ok(Arc::clone(existing));
+            }
+        }
+        let fresh = Arc::new(self.connect(host).await?);
+        *guard = Some(Arc::clone(&fresh));
+        Ok(fresh)
+    }
+
+    /// Drops a host's pooled session, so the next exec reconnects.
+    async fn forget(&self, host: &str) {
+        if let Some(cell) = self.sessions.lock().await.get(host) {
+            *cell.lock().await = None;
+        }
+    }
+
+    /// Opens and authenticates one connection.
+    async fn connect(&self, host: &Host) -> Result<client::Handle<KeyVerifier>, TransportError> {
+        let target = self.resolve(host);
+        let name = host.name.clone();
+        let verifier = KeyVerifier {
+            host: target.hostname.clone(),
+            port: target.port,
+            policy: self.policy,
+        };
+
+        let connecting = client::connect(
+            Arc::clone(&self.config),
+            (target.hostname.as_str(), target.port),
+            verifier,
+        );
+        let mut session = match tokio::time::timeout(self.connect_timeout, connecting).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                return Err(TransportError::Unreachable {
+                    host: name,
+                    message: e.to_string(),
+                })
+            }
+            Err(_) => {
+                return Err(TransportError::Unreachable {
+                    host: name,
+                    message: format!("no answer within {} ms", self.connect_timeout.as_millis()),
+                })
+            }
+        };
+
+        authenticate(&mut session, &target, &name).await?;
+        self.connections_opened.fetch_add(1, Ordering::Relaxed);
+        Ok(session)
+    }
+
+    /// Closes every pooled connection.
+    pub async fn close(&self) {
+        let cells: Vec<SessionCell> = self
+            .sessions
+            .lock()
+            .await
+            .values()
+            .map(Arc::clone)
+            .collect();
+        for cell in cells {
+            if let Some(session) = cell.lock().await.take() {
+                let _ = session
+                    .disconnect(Disconnect::ByApplication, "", "en")
+                    .await;
+            }
+        }
     }
 }
 
@@ -310,93 +419,78 @@ impl Transport for SshTransport {
         stdin: Option<&'a [u8]>,
     ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         Box::pin(async move {
-            let target = self.resolve(host);
-            let name = host.name.clone();
-
-            let verifier = KeyVerifier {
-                host: target.hostname.clone(),
-                port: target.port,
-                policy: self.policy,
-            };
-
-            let connect = client::connect(
-                Arc::clone(&self.config),
-                (target.hostname.as_str(), target.port),
-                verifier,
-            );
-            let mut session = match tokio::time::timeout(self.connect_timeout, connect).await {
-                Ok(Ok(s)) => s,
-                Ok(Err(e)) => {
-                    return Err(TransportError::Unreachable {
-                        host: name,
-                        message: e.to_string(),
-                    })
+            // A pooled session can have died since it was last used — the peer
+            // rebooted, a NAT dropped the flow, sshd was restarted. One retry
+            // on a fresh connection distinguishes "stale handle" from "host is
+            // gone" without making the caller think about it.
+            match self.exec_once(host, command, stdin).await {
+                Err(TransportError::ExecFailed { .. }) => {
+                    self.forget(&host.name).await;
+                    self.exec_once(host, command, stdin).await
                 }
-                Err(_) => {
-                    return Err(TransportError::Unreachable {
-                        host: name,
-                        message: format!(
-                            "no answer within {} ms",
-                            self.connect_timeout.as_millis()
-                        ),
-                    })
-                }
-            };
+                other => other,
+            }
+        })
+    }
+}
 
-            authenticate(&mut session, &target, &name).await?;
+impl SshTransport {
+    /// One attempt, on whatever session the pool provides.
+    async fn exec_once(
+        &self,
+        host: &Host,
+        command: &str,
+        stdin: Option<&[u8]>,
+    ) -> Result<ExecOutcome, TransportError> {
+        let session = self.session(host).await?;
 
-            let mut channel =
-                session
-                    .channel_open_session()
-                    .await
-                    .map_err(|e| TransportError::ExecFailed {
-                        host: name.clone(),
-                        message: e.to_string(),
-                    })?;
-            channel
-                .exec(true, command)
+        let mut channel =
+            session
+                .channel_open_session()
                 .await
                 .map_err(|e| TransportError::ExecFailed {
-                    host: name.clone(),
+                    host: host.name.clone(),
                     message: e.to_string(),
                 })?;
+        channel
+            .exec(true, command)
+            .await
+            .map_err(|e| TransportError::ExecFailed {
+                host: host.name.clone(),
+                message: e.to_string(),
+            })?;
 
-            if let Some(bytes) = stdin {
-                // The environment payload, including any secrets, travels here
-                // and nowhere else.
-                let _ = channel.data(bytes).await;
-            }
-            let _ = channel.eof().await;
+        if let Some(bytes) = stdin {
+            // The environment payload, including any secrets, travels here and
+            // nowhere else.
+            let _ = channel.data(bytes).await;
+        }
+        let _ = channel.eof().await;
 
-            let mut stdout = Vec::new();
-            let mut stderr = Vec::new();
-            let mut exit = None;
-            while let Some(msg) = channel.wait().await {
-                match msg {
-                    ChannelMsg::Data { ref data } => stdout.extend_from_slice(data),
-                    ChannelMsg::ExtendedData { ref data, ext } => {
-                        // ext 1 is stderr; anything else is not something this
-                        // client asked for.
-                        if ext == 1 {
-                            stderr.extend_from_slice(data);
-                        }
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut exit = None;
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                ChannelMsg::Data { ref data } => stdout.extend_from_slice(data),
+                ChannelMsg::ExtendedData { ref data, ext } => {
+                    // ext 1 is stderr; anything else is not something this
+                    // client asked for.
+                    if ext == 1 {
+                        stderr.extend_from_slice(data);
                     }
-                    ChannelMsg::ExitStatus { exit_status } => {
-                        exit = i32::try_from(exit_status).ok();
-                    }
-                    _ => {}
                 }
+                ChannelMsg::ExitStatus { exit_status } => {
+                    exit = i32::try_from(exit_status).ok();
+                }
+                _ => {}
             }
+        }
 
-            let _ = session
-                .disconnect(Disconnect::ByApplication, "", "en")
-                .await;
-
-            Ok(ExecOutcome {
-                exit,
-                stdout: String::from_utf8_lossy(&stdout).into_owned(),
-                stderr: String::from_utf8_lossy(&stderr).into_owned(),
-            })
+        Ok(ExecOutcome {
+            exit,
+            stdout: String::from_utf8_lossy(&stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
         })
     }
 }
@@ -587,6 +681,76 @@ Host *
         assert_eq!(t.identity_files.len(), 1);
         assert!(t.identity_files[0].is_absolute());
         assert!(t.identity_files[0].ends_with(".ssh/id_queue"));
+    }
+
+    /// Live tests, against a real sshd. Ignored by default and env-gated, per
+    /// the testing strategy: the mock is the fast path, a real server is the
+    /// proof, and neither should make an offline `cargo test` fail.
+    ///
+    /// Run with: `SPACEDECK_LIVE_HOST=<alias> cargo test --features system -- --ignored`
+    fn live_host() -> Option<Host> {
+        let addr = std::env::var("SPACEDECK_LIVE_HOST").ok()?;
+        Some(Host {
+            name: "live".to_owned(),
+            addr,
+            peer_addr: None,
+            tags: Vec::new(),
+            gpus: 0,
+            slots: 1,
+            strict_gpu: false,
+            path: None,
+        })
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a real sshd; set SPACEDECK_LIVE_HOST"]
+    async fn several_commands_to_one_host_share_a_single_connection() {
+        let Some(host) = live_host() else {
+            eprintln!("skipping: SPACEDECK_LIVE_HOST is not set");
+            return;
+        };
+        let user = std::env::var("USER").unwrap_or_else(|_| "root".to_owned());
+        let transport = SshTransport::from_user_config(user);
+        let wire = crate::render::WireCommand::default();
+
+        for expected in 1..=3 {
+            let script = crate::render::Script::new(["printf", "%s", "hello"]);
+            let out = transport
+                .exec(&host, &wire.render_script(&script).unwrap(), None)
+                .await
+                .unwrap();
+            assert_eq!(out.stdout, "hello");
+            assert_eq!(
+                transport.connections_opened(),
+                1,
+                "call {expected} opened a second connection; the pool is not reusing"
+            );
+        }
+        transport.close().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a real sshd; set SPACEDECK_LIVE_HOST"]
+    async fn concurrent_commands_to_one_host_still_share_one_connection() {
+        let Some(host) = live_host() else {
+            eprintln!("skipping: SPACEDECK_LIVE_HOST is not set");
+            return;
+        };
+        let user = std::env::var("USER").unwrap_or_else(|_| "root".to_owned());
+        let transport = SshTransport::from_user_config(user);
+        let wire = crate::render::WireCommand::default();
+        let script = crate::render::Script::new(["printf", "%s", "x"]);
+        let command = wire.render_script(&script).unwrap();
+
+        // Eight execs launched together must not each open their own session:
+        // the cell lock is what makes them queue behind one handshake.
+        let calls = (0..8).map(|_| transport.exec(&host, &command, None));
+        let results = futures::future::join_all(calls).await;
+        for r in results {
+            assert_eq!(r.unwrap().stdout, "x");
+        }
+        assert_eq!(transport.connections_opened(), 1);
+        transport.close().await;
     }
 
     #[test]

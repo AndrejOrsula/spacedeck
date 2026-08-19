@@ -10,10 +10,13 @@ use std::process::ExitCode as ProcessExitCode;
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
+use spacedeck::audit::{AuditEntry, AuditLog, Face};
+use spacedeck::capability;
 use spacedeck::contract::{Envelope, ExitCode, HostResult, Summary};
 use spacedeck::exec::{run, run_streamed, RunOptions};
 use spacedeck::hostset::Allowlist;
 use spacedeck::ssh::{HostKeyPolicy, SshTransport};
+use spacedeck::telemetry::Sampler;
 use spacedeck::{HostSet, Inventory, Script, WireCommand};
 use tokio::sync::mpsc;
 
@@ -47,6 +50,10 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Fleet snapshot: reachability, load, capacity.
+    Status(StatusArgs),
+    /// GPU-focused view of the same data. GPU-less hosts are simply absent.
+    Gpus(StatusArgs),
     /// Run a command on a set of hosts.
     Run(RunArgs),
     /// Check transport-level reachability, and nothing else.
@@ -100,6 +107,17 @@ struct RunArgs {
 }
 
 #[derive(Debug, Args)]
+struct StatusArgs {
+    /// Host-set expression. Defaults to `@all`.
+    #[arg(long, value_name = "SET", default_value = "@all")]
+    on: String,
+
+    /// Show only hosts that look like placement candidates.
+    #[arg(long)]
+    free: bool,
+}
+
+#[derive(Debug, Args)]
 struct PingArgs {
     /// Host-set expression. Defaults to `@all`.
     #[arg(long, value_name = "SET", default_value = "@all")]
@@ -115,7 +133,13 @@ struct PingArgs {
 #[derive(Debug, Subcommand)]
 enum ConfigCommand {
     /// Validate the configuration and report what it describes.
-    Check,
+    Check {
+        /// Skip first-contact capability probing and only check the file.
+        ///
+        /// Probing needs the hosts; this is what to use offline.
+        #[arg(long)]
+        no_probe: bool,
+    },
     /// List the inventory hosts.
     Hosts {
         /// Host-set expression to filter by.
@@ -169,9 +193,11 @@ async fn dispatch(cli: Cli) -> ExitCode {
 
 async fn run_command(cli: &Cli) -> Result<ExitCode, String> {
     match &cli.command {
+        Command::Status(args) => cmd_status(cli, args, false).await,
+        Command::Gpus(args) => cmd_status(cli, args, true).await,
         Command::Run(args) => cmd_run(cli, args).await,
         Command::Ping(args) => cmd_ping(cli, args).await,
-        Command::Config(sub) => cmd_config(cli, sub),
+        Command::Config(sub) => cmd_config(cli, sub).await,
     }
 }
 
@@ -226,6 +252,13 @@ async fn cmd_run(cli: &Cli, args: &RunArgs) -> Result<ExitCode, String> {
             .render_script(&script)
             .map_err(|e| format!("could not render the command: {e}"))?;
         output::plan(cli.json, &hosts, &args.argv, &rendered);
+        record(
+            &AuditEntry::new(Face::Cli, "run")
+                .on(&args.on)
+                .hosts(hosts.iter().map(|h| h.name.clone()))
+                .argv(args.argv.clone())
+                .plan_only(),
+        );
         return Ok(ExitCode::Success);
     }
 
@@ -264,9 +297,50 @@ async fn cmd_run(cli: &Cli, args: &RunArgs) -> Result<ExitCode, String> {
             .map_err(|e| e.to_string())?
     };
 
-    let code = Summary::of(&results).exit_code();
+    let summary = Summary::of(&results);
+    record(
+        &AuditEntry::new(Face::Cli, "run")
+            .on(&args.on)
+            .hosts(hosts.iter().map(|h| h.name.clone()))
+            .argv(args.argv.clone())
+            .summary(summary),
+    );
+    let code = summary.exit_code();
     report(cli, "run", results, args.no_fold);
     Ok(code)
+}
+
+async fn cmd_status(cli: &Cli, args: &StatusArgs, gpus_only: bool) -> Result<ExitCode, String> {
+    let (config, inventory) = load(cli)?;
+    let set = HostSet::resolve(&args.on, &inventory, allowlist(cli)).map_err(|e| e.to_string())?;
+    let hosts = resolve_hosts(&set, &inventory, &config)?;
+
+    let transport = transport(&config, false);
+    let sampler = Sampler::new(config.defaults.sampler_ttl);
+    let mut taken = sampler
+        .sample(&transport, &hosts, config.defaults.max_concurrent)
+        .await;
+
+    if gpus_only {
+        // A host without GPUs is absent rather than an error.
+        taken.retain(|s| !s.gpus.is_empty());
+    }
+    if args.free {
+        taken.retain(spacedeck::telemetry::HostSample::looks_free);
+    }
+
+    let unreachable = taken.iter().filter(|s| !s.reachable).count();
+    output::status(cli.json, &taken, gpus_only);
+
+    Ok(if taken.is_empty() {
+        ExitCode::Success
+    } else if unreachable == taken.len() {
+        ExitCode::TotalFailure
+    } else if unreachable > 0 {
+        ExitCode::PartialFailure
+    } else {
+        ExitCode::Success
+    })
 }
 
 async fn cmd_ping(cli: &Cli, args: &PingArgs) -> Result<ExitCode, String> {
@@ -292,15 +366,32 @@ async fn cmd_ping(cli: &Cli, args: &PingArgs) -> Result<ExitCode, String> {
     .await
     .map_err(|e| e.to_string())?;
 
+    // ping's whole purpose is to answer "can I reach these", so the exit code
+    // has to carry that answer. Returning Success unconditionally made `ping`
+    // useless to a script or an agent: a fleet that was entirely down still
+    // reported success.
+    let code = Summary::of(&results).exit_code();
     report(cli, "ping", results, true);
-    Ok(ExitCode::Success)
+    Ok(code)
 }
 
-fn cmd_config(cli: &Cli, sub: &ConfigCommand) -> Result<ExitCode, String> {
+async fn cmd_config(cli: &Cli, sub: &ConfigCommand) -> Result<ExitCode, String> {
     match sub {
-        ConfigCommand::Check => {
+        ConfigCommand::Check { no_probe } => {
             let (config, inventory) = load(cli)?;
-            output::check(cli.json, &config, &inventory);
+            let probed = if *no_probe {
+                Vec::new()
+            } else {
+                let hosts: Vec<spacedeck::Host> = inventory
+                    .hosts()
+                    .iter()
+                    .filter(|h| !h.is_no_exec())
+                    .cloned()
+                    .collect();
+                let transport = transport(&config, false);
+                capability::probe_all(&transport, &hosts, config.defaults.max_concurrent).await
+            };
+            output::check(cli.json, &config, &inventory, &probed);
             Ok(ExitCode::Success)
         }
         ConfigCommand::Hosts { on } => {
@@ -354,11 +445,13 @@ fn resolve_hosts(
         return Err("the host set matched no hosts".to_owned());
     }
     if set.len() > config.limits.max_hosts_per_op {
-        return Err(format!(
-            "{} hosts exceeds limits.max_hosts_per_op = {}",
-            set.len(),
-            config.limits.max_hosts_per_op
-        ));
+        // The core owns this message. Writing a second one here is how the two
+        // drift, and the variant was otherwise dead code.
+        return Err(spacedeck::exec::ExecError::TooManyHosts {
+            count: set.len(),
+            cap: config.limits.max_hosts_per_op,
+        }
+        .to_string());
     }
     Ok(set
         .hosts()
@@ -379,6 +472,20 @@ fn resolve_hosts(
                 })
         })
         .collect())
+}
+
+/// Appends one audit record, reporting a failure without aborting.
+///
+/// The action has already happened by the time this runs. Swallowing an audit
+/// failure silently is what makes an audit trail untrustworthy, so it is said
+/// out loud — but it is not a reason to fail a command that succeeded.
+fn record(entry: &AuditEntry) {
+    let Some(log) = AuditLog::discover() else {
+        return;
+    };
+    if let Err(e) = log.append(entry) {
+        eprintln!("spacedeck: could not write the audit record: {e}");
+    }
 }
 
 fn report(cli: &Cli, command: &str, results: Vec<HostResult>, no_fold: bool) {
