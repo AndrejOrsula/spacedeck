@@ -25,8 +25,10 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "system")]
 use crate::inventory::Host;
 use crate::render::WireCommand;
+#[cfg(feature = "system")]
 use crate::transport::{Transport, TransportError};
 
 /// The probe, as POSIX `sh`.
@@ -306,6 +308,7 @@ fn looks_shared(fstype: Option<&str>, device: Option<&str>) -> bool {
 ///
 /// Propagates transport failures; an unreachable host cannot be probed, and
 /// pretending otherwise would cache a wrong answer.
+#[cfg(feature = "system")]
 pub async fn probe(transport: &dyn Transport, host: &Host) -> Result<Capabilities, TransportError> {
     // The probe itself is delivered with the default decoder, because its whole
     // purpose is to discover which decoder this host has. If that fails, the
@@ -352,6 +355,8 @@ pub struct HostCapabilities {
 }
 
 /// Probes every host, with bounded concurrency.
+#[cfg(feature = "system")]
+#[cfg(feature = "system")]
 pub async fn probe_all(
     transport: &dyn Transport,
     hosts: &[Host],
@@ -390,6 +395,7 @@ pub async fn probe_all(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    #[cfg(feature = "system")]
     use crate::transport::LocalTransport;
 
     const LINUX: &str = "\
@@ -541,6 +547,7 @@ home=/home/user
         assert_eq!(c.uname, "X");
     }
 
+    #[cfg(feature = "system")]
     #[tokio::test]
     async fn the_probe_script_runs_and_answers_on_this_machine() {
         // The probe has to survive a real shell, not just a fixture.

@@ -15,14 +15,19 @@
 //! MCP session, a `status --watch` — share one probe stream and the targets
 //! never see fan-out amplification.
 
+#[cfg(feature = "system")]
 use std::collections::HashMap;
+#[cfg(feature = "system")]
 use std::sync::Mutex;
+#[cfg(feature = "system")]
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use crate::inventory::Host;
+#[cfg(feature = "system")]
 use crate::render::WireCommand;
+#[cfg(feature = "system")]
 use crate::transport::Transport;
 
 /// The telemetry probe, as POSIX `sh`.
@@ -219,6 +224,7 @@ impl HostSample {
 }
 
 /// A cached, TTL-bounded view of the fleet.
+#[cfg(feature = "system")]
 ///
 /// N viewers cost one probe stream: the cache is what makes a TUI, an MCP
 /// subscription and a `--watch` share work rather than multiply it.
@@ -228,6 +234,7 @@ pub struct Sampler {
     cache: Mutex<HashMap<String, (Instant, HostSample)>>,
 }
 
+#[cfg(feature = "system")]
 impl Sampler {
     /// Creates a sampler with the given cache lifetime.
     #[must_use]
@@ -301,6 +308,7 @@ impl Sampler {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    #[cfg(feature = "system")]
     use crate::transport::LocalTransport;
 
     fn host(name: &str, slots: u32, gpus: u32) -> Host {
@@ -397,6 +405,7 @@ gpu_procs=1
         assert_eq!(s.error.as_deref(), Some("timed out"));
     }
 
+    #[cfg(feature = "system")]
     #[tokio::test]
     async fn the_sample_script_runs_and_answers_on_this_machine() {
         let sampler = Sampler::new(Duration::from_secs(5));
@@ -408,6 +417,7 @@ gpu_procs=1
         assert!(taken[0].uptime_s.is_some() || taken[0].load.is_some());
     }
 
+    #[cfg(feature = "system")]
     #[tokio::test]
     async fn a_second_look_inside_the_ttl_is_served_from_cache() {
         let sampler = Sampler::new(Duration::from_secs(60));
@@ -427,6 +437,7 @@ gpu_procs=1
         assert_eq!(third[0].age_ms, 0, "invalidate must force a fresh probe");
     }
 
+    #[cfg(feature = "system")]
     #[tokio::test]
     async fn an_expired_entry_is_probed_again() {
         let sampler = Sampler::new(Duration::from_millis(1));

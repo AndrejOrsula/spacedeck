@@ -11,9 +11,20 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[lib]
+name = "spacedeck_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "spacedeck"
 path = "src/main.rs"
+# The binary is named `spacedeck` and so is the facade's library, so rustdoc
+# writes both to `target/doc/spacedeck/index.html` and one silently overwrites
+# the other (cargo#6313). Nothing is lost by excluding the binary: it is a shim,
+# and everything it calls is documented under `spacedeck_cli`. The user-facing
+# documentation of the command line is `docs/reference/cli.md`, generated from
+# this crate's own `Cli` type.
+doc = false
 
 [dependencies]
 spacedeck.workspace = true

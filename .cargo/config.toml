@@ -1,0 +1,14 @@
+# Cargo configuration for this workspace.
+#
+# The `dev` alias is the whole entry point to `crates/spacedeck_dev`, the crate
+# that writes and drift-checks the generated reference pages (03
+# "Engineering baseline"):
+#
+#   cargo dev generate-all --mode write     # regenerate (developer)
+#   cargo dev generate-all --mode check     # fail on drift (CI)
+#   cargo dev generate-all --mode dry-run   # print to stdout
+#
+# `--bin spacedeck_dev` is explicit so the alias keeps working when the crate
+# grows a second binary, and `--` separates cargo's arguments from the tool's.
+[alias]
+dev = "run --package spacedeck_dev --bin spacedeck_dev --"

@@ -1,0 +1,452 @@
+//! The `errors` generator: `docs/reference/errors.md`.
+//!
+//! Two things a caller needs and cannot get from rustdoc in one place: what
+//! spacedeck's process exit code means, and what each error variant says when it
+//! fires. The source of truth is the enums themselves — their `thiserror`
+//! messages and their doc comments.
+//!
+//! **Why a source parse and not reflection.** A `#[error("…")]` message is a
+//! compile-time template. At runtime only its *rendered* form exists, and only
+//! for a variant somebody constructed: `Display` can show the message for one
+//! concrete host name, but nothing can recover the template with `{host}` still
+//! in it, which is what a catalog has to print. `syn` reads the registry the
+//! code already keeps.
+//!
+//! Fail-closed: a variant with no `#[error]` attribute, an `#[error]` that is
+//! neither a string literal nor `transparent`, a variant with no doc comment,
+//! and a named enum that is not in the file it is supposed to be in all stop the
+//! run. The doc-comment rule is the "doc comment per variant stating when it
+//! fires" made enforceable rather than aspirational.
+
+use crate::error::{Error, Result};
+use crate::generated_doc::{repo_root, GeneratedDoc};
+use std::fmt::Write as _;
+use syn::{Attribute, Expr, ExprLit, Fields, Item, ItemEnum, Lit, Meta, Variant};
+
+/// This generator's name, for fail-closed error messages.
+const GENERATOR: &str = "errors";
+
+/// The exit-code enum, which is not an error type but is what a script reads.
+const EXIT_CODES: (&str, &str) = ("crates/spacedeck_core/src/contract.rs", "ExitCode");
+
+/// Every error enum on the page, in the order a reader meets them: what the
+/// command line rejects first, then what the fleet model rejects, then what the
+/// network does.
+const ERROR_ENUMS: &[(&str, &str, &str)] = &[
+    (
+        "crates/spacedeck_core/src/inventory.rs",
+        "InventoryError",
+        "spacedeck_core::inventory",
+    ),
+    (
+        "crates/spacedeck_core/src/hostset.rs",
+        "HostSetError",
+        "spacedeck_core::hostset",
+    ),
+    (
+        "crates/spacedeck_core/src/render.rs",
+        "RenderError",
+        "spacedeck_core::render",
+    ),
+    (
+        "crates/spacedeck_core/src/exec.rs",
+        "ExecError",
+        "spacedeck_core::exec",
+    ),
+    (
+        "crates/spacedeck_core/src/transport.rs",
+        "TransportError",
+        "spacedeck_core::transport",
+    ),
+];
+
+/// Generates the error and exit-code reference page.
+#[derive(Debug)]
+pub struct ErrorCatalog;
+
+impl GeneratedDoc for ErrorCatalog {
+    fn path(&self) -> &'static str {
+        "docs/reference/errors.md"
+    }
+
+    fn label(&self) -> &'static str {
+        "errors"
+    }
+
+    fn render(&self) -> Result<String> {
+        let mut out = String::new();
+        render_exit_codes(&mut out)?;
+        for (path, name, module) in ERROR_ENUMS {
+            render_error_enum(&mut out, path, name, module)?;
+        }
+        Ok(out.trim_end().to_owned())
+    }
+}
+
+/// Writes the exit-code table.
+fn render_exit_codes(out: &mut String) -> Result<()> {
+    let (path, name) = EXIT_CODES;
+    let declaration = find_enum(path, name)?;
+
+    let _ = writeln!(out, "## Exit codes\n");
+    let _ = writeln!(
+        out,
+        "The exit code classifies the *fan-out*, never a remote command's own \
+         status: a remote exit code is per-host data in the results. A query \
+         that succeeded exits 0 whatever it found.\n"
+    );
+    let _ = writeln!(out, "| Code | Name | Meaning |");
+    let _ = writeln!(out, "|------|------|---------|");
+
+    for variant in &declaration.variants {
+        let code = match &variant.discriminant {
+            Some((
+                _,
+                Expr::Lit(ExprLit {
+                    lit: Lit::Int(n), ..
+                }),
+            )) => n.base10_digits().to_owned(),
+            _ => {
+                return Err(Error::unclassifiable(
+                    GENERATOR,
+                    format!(
+                        "{name}::{} has no literal discriminant; the exit code cannot be \
+                         determined from the source",
+                        variant.ident
+                    ),
+                ))
+            }
+        };
+        let meaning = doc_comment(&variant.attrs).ok_or_else(|| {
+            Error::unclassifiable(
+                GENERATOR,
+                format!("{name}::{} has no doc comment", variant.ident),
+            )
+        })?;
+        let _ = writeln!(
+            out,
+            "| `{code}` | `{}` | {} |",
+            variant.ident,
+            escape(&meaning)
+        );
+    }
+    out.push('\n');
+    Ok(())
+}
+
+/// Writes one error enum's table.
+fn render_error_enum(out: &mut String, path: &str, name: &str, module: &str) -> Result<()> {
+    let declaration = find_enum(path, name)?;
+
+    let _ = writeln!(out, "## `{name}`\n");
+    if let Some(about) = doc_comment(&declaration.attrs) {
+        let _ = writeln!(out, "{about}\n");
+    }
+    let _ = writeln!(out, "Declared in `{module}` (`{path}`).\n");
+    let _ = writeln!(out, "| Variant | Message | When it fires |");
+    let _ = writeln!(out, "|---------|---------|---------------|");
+
+    for variant in &declaration.variants {
+        let message = error_message(name, variant)?;
+        let when = doc_comment(&variant.attrs).ok_or_else(|| {
+            Error::unclassifiable(
+                GENERATOR,
+                format!(
+                    "{name}::{} has no doc comment; each variant needs one stating when it fires",
+                    variant.ident
+                ),
+            )
+        })?;
+        let _ = writeln!(
+            out,
+            "| `{}{}` | {message} | {} |",
+            variant.ident,
+            field_shape(&variant.fields),
+            escape(&when)
+        );
+    }
+    out.push('\n');
+    Ok(())
+}
+
+/// Parses `path` and returns the enum called `name`.
+fn find_enum(path: &str, name: &str) -> Result<ItemEnum> {
+    let text = std::fs::read_to_string(repo_root().join(path)).map_err(|io| Error::io(path, io))?;
+    let parsed = syn::parse_file(&text).map_err(|error| {
+        Error::unclassifiable(GENERATOR, format!("{path} does not parse: {error}"))
+    })?;
+    parsed
+        .items
+        .into_iter()
+        .find_map(|item| match item {
+            Item::Enum(declaration) if declaration.ident == name => Some(declaration),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            Error::unclassifiable(
+                GENERATOR,
+                format!("{path} declares no enum called `{name}`; has it moved?"),
+            )
+        })
+}
+
+/// The `#[error(…)]` message template, rendered for a table cell.
+fn error_message(enum_name: &str, variant: &Variant) -> Result<String> {
+    let attribute = variant
+        .attrs
+        .iter()
+        .find(|attr| attr.path().is_ident("error"))
+        .ok_or_else(|| {
+            Error::unclassifiable(
+                GENERATOR,
+                format!(
+                    "{enum_name}::{} has no `#[error(…)]` message",
+                    variant.ident
+                ),
+            )
+        })?;
+
+    // `#[error(transparent)]` — the wrapped error supplies the text, so there is
+    // no template to print and saying so is the honest answer.
+    if let Meta::List(list) = &attribute.meta {
+        let tokens = list.tokens.to_string();
+        if tokens.trim() == "transparent" {
+            return Ok("*(the wrapped error's own message)*".to_owned());
+        }
+    }
+
+    let mut template = None;
+    attribute
+        .parse_nested_meta(|meta| {
+            if let Ok(value) = meta.value() {
+                if let Ok(Lit::Str(literal)) = value.parse::<Lit>() {
+                    template = Some(literal.value());
+                }
+            }
+            Ok(())
+        })
+        .ok();
+
+    if template.is_none() {
+        // The common form: `#[error("…")]`, a bare literal rather than a
+        // `key = value`, which `parse_nested_meta` does not see.
+        template = attribute
+            .parse_args::<ExprLit>()
+            .ok()
+            .and_then(|literal| match literal.lit {
+                Lit::Str(text) => Some(text.value()),
+                _ => None,
+            });
+    }
+
+    template
+        .map(|text| format!("`{}`", escape(&text)))
+        .ok_or_else(|| {
+            Error::unclassifiable(
+                GENERATOR,
+                format!(
+                "{enum_name}::{}'s `#[error(…)]` is neither a string literal nor `transparent`; \
+                 the message template cannot be recovered",
+                variant.ident
+            ),
+            )
+        })
+}
+
+/// How a variant carries its context, for the variant column.
+fn field_shape(fields: &Fields) -> String {
+    match fields {
+        Fields::Unit => String::new(),
+        Fields::Unnamed(unnamed) => format!("({})", vec!["…"; unnamed.unnamed.len()].join(", ")),
+        Fields::Named(fields) => {
+            let names: Vec<String> = fields
+                .named
+                .iter()
+                .filter_map(|field| field.ident.as_ref().map(ToString::to_string))
+                .collect();
+            format!(" {{ {} }}", names.join(", "))
+        }
+    }
+}
+
+/// The doc comment on an item, as one paragraph-preserving string.
+fn doc_comment(attrs: &[Attribute]) -> Option<String> {
+    let lines: Vec<String> = attrs
+        .iter()
+        .filter(|attr| attr.path().is_ident("doc"))
+        .filter_map(|attr| match &attr.meta {
+            Meta::NameValue(pair) => match &pair.value {
+                Expr::Lit(ExprLit {
+                    lit: Lit::Str(text),
+                    ..
+                }) => Some(text.value().trim().to_owned()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+
+    if lines.is_empty() {
+        return None;
+    }
+    // A blank doc line is a paragraph break; everything else joins with a space,
+    // the way rustdoc renders it.
+    let joined = lines
+        .join("\n")
+        .split("\n\n")
+        .map(|paragraph| paragraph.replace('\n', " ").trim().to_owned())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    Some(delink(&joined)).filter(|text| !text.is_empty())
+}
+
+/// Strips rustdoc intra-doc links, which are not links anywhere but rustdoc.
+///
+/// ``[`HostResult`]`` renders on a Markdown page as a broken reference link, so
+/// the brackets come off and the text stays. A real `[text](url)` link is left
+/// alone — and so is anything inside a code span, because ``[hosts."queue[1-10]"]``
+/// is a TOML table header that appears verbatim in one of these doc comments,
+/// and a naive strip turns it into nonsense.
+fn delink(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut index = 0;
+    let mut in_code = false;
+
+    while index < chars.len() {
+        let current = chars[index];
+        if current == '`' {
+            in_code = !in_code;
+        } else if current == '[' && !in_code {
+            if let Some(close) = closing_bracket(&chars, index) {
+                if !matches!(chars.get(close + 1), Some('(' | '[')) {
+                    out.extend(&chars[index + 1..close]);
+                    index = close + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(current);
+        index += 1;
+    }
+    out
+}
+
+/// The index of the `]` closing the `[` at `open`, ignoring code spans.
+fn closing_bracket(chars: &[char], open: usize) -> Option<usize> {
+    let mut in_code = false;
+    for (index, current) in chars.iter().enumerate().skip(open + 1) {
+        match current {
+            '`' => in_code = !in_code,
+            ']' if !in_code => return Some(index),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Makes a string safe inside a Markdown table cell.
+fn escape(text: &str) -> String {
+    text.trim()
+        .replace('|', "\\|")
+        .replace("\n\n", "<br><br>")
+        .replace('\n', " ")
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn page() -> String {
+        ErrorCatalog.render().unwrap()
+    }
+
+    #[test]
+    fn every_declared_error_enum_reaches_the_page() {
+        let rendered = page();
+        for (_, name, _) in ERROR_ENUMS {
+            assert!(
+                rendered.contains(&format!("## `{name}`")),
+                "{name} is missing from the generated page"
+            );
+        }
+    }
+
+    #[test]
+    fn the_exit_code_table_carries_the_numbers_a_script_reads() {
+        let rendered = page();
+        for code in ["| `0` |", "| `1` |", "| `2` |", "| `3` |", "| `4` |"] {
+            assert!(rendered.contains(code), "{code} is missing: {rendered}");
+        }
+    }
+
+    #[test]
+    fn a_message_template_keeps_its_placeholder() {
+        // The whole reason this is a source parse rather than reflection: the
+        // rendered form of this message would carry a host name, not `{host}`.
+        assert!(
+            page().contains("could not reach {host}"),
+            "the template lost its placeholder, which means it was rendered rather than read"
+        );
+    }
+
+    #[test]
+    fn a_transparent_variant_says_so_instead_of_inventing_a_message() {
+        assert!(page().contains("*(the wrapped error's own message)*"));
+    }
+
+    #[test]
+    fn a_variant_without_an_error_attribute_stops_the_run() {
+        let declaration: ItemEnum = syn::parse_str("enum E { /// doc\n Bare }").unwrap();
+        let error = error_message("E", &declaration.variants[0]).unwrap_err();
+        assert!(error.to_string().contains("has no `#[error(…)]` message"));
+    }
+
+    #[test]
+    fn a_multi_paragraph_doc_comment_keeps_its_break() {
+        let declaration: ItemEnum =
+            syn::parse_str("enum E { /// first\n ///\n /// second\n V }").unwrap();
+        let text = doc_comment(&declaration.variants[0].attrs).unwrap();
+        assert_eq!(text, "first\n\nsecond");
+        assert_eq!(escape(&text), "first<br><br>second");
+    }
+
+    #[test]
+    fn a_missing_enum_is_an_error_rather_than_an_empty_section() {
+        let error = find_enum(EXIT_CODES.0, "NoSuchEnum").unwrap_err();
+        assert!(error.to_string().contains("has it moved?"), "{error}");
+    }
+
+    #[test]
+    fn a_rustdoc_intra_doc_link_loses_its_brackets_but_keeps_its_text() {
+        assert_eq!(
+            delink("see [`HostResult`] for that"),
+            "see `HostResult` for that"
+        );
+        assert_eq!(delink("[`crate::x::Y`]"), "`crate::x::Y`");
+    }
+
+    #[test]
+    fn a_real_markdown_link_survives_delinking() {
+        assert_eq!(delink("[docs](errors.md)"), "[docs](errors.md)");
+    }
+
+    #[test]
+    fn a_bracket_inside_a_code_span_is_not_a_link() {
+        // This exact string is in `InventoryError`'s doc comment, and the naive
+        // strip turned it into `hosts."queue[1-10]"` — a TOML table header with
+        // its brackets removed, which is not the syntax it is documenting.
+        let source = r#"`[hosts."queue[1-10]"]` with `addr` is a typo"#;
+        assert_eq!(delink(source), source);
+    }
+
+    #[test]
+    fn no_intra_doc_link_survives_onto_the_page() {
+        let rendered = page();
+        assert!(
+            !rendered.contains("[`"),
+            "an intra-doc link reached the page, where it renders as a broken link"
+        );
+    }
+}

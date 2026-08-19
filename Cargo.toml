@@ -4,6 +4,7 @@ members = [
     "crates/spacedeck_core", # fleet model, transport, exec — no UI deps
     "crates/spacedeck",      # facade: re-exports, feature wiring
     "crates/spacedeck_cli",  # binary `spacedeck`
+    "crates/spacedeck_dev",  # `cargo dev`: writes and drift-checks docs/reference/
 ]
 
 [workspace.package]
@@ -27,8 +28,14 @@ futures = "0.3"
 russh = "0.63.0-beta.1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+# Source parsing for the generated reference pages. A `#[error("…")]` message is
+# a compile-time attribute template — `Display` renders it, nothing recovers it —
+# so the error catalog reads the enums rather than reflecting over them. `visit`
+# is for the environment generator: an `env::var` call sits inside a function
+# body, so collecting call sites means walking expressions, not items.
+syn = { version = "2.0", features = ["full", "extra-traits", "visit"] }
 thiserror = "2.0"
-tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "time", "io-util", "sync", "process"] }
+tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "time", "io-util", "sync", "process", "signal"] }
 toml = "1.1"
 tracing = "0.1"
 ulid = "3.0"

@@ -18,14 +18,18 @@ pub mod hostset;
 pub mod inventory;
 pub mod render;
 
-#[cfg(feature = "system")]
+// `capability` and `telemetry` are model modules: their types are what a
+// browser frontend renders, so they must exist without the `system` feature.
+// Only the parts that reach a host — the probes themselves — are gated, inside
+// each module. Putting the whole module behind the feature made the types
+// unreachable in exactly the build the split exists for.
 pub mod capability;
+pub mod telemetry;
+
 #[cfg(feature = "system")]
 pub mod exec;
 #[cfg(feature = "system")]
 pub mod ssh;
-#[cfg(feature = "system")]
-pub mod telemetry;
 #[cfg(feature = "system")]
 pub mod transport;
 

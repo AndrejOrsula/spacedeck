@@ -5,10 +5,16 @@
 //! its configuration file: what host name does this alias mean, as which user,
 //! on which port, with which key.
 //!
+//! `ProxyJump` is honoured for a single hop: the bastion's session carries a
+//! `direct-tcpip` channel, and the target's SSH handshake happens inside it, so
+//! the bastion never sees the credentials used on the far side. One bastion
+//! connection serves every host behind it. Chained jumps are refused rather
+//! than half-implemented.
+//!
 //! Two honest limits, stated here rather than discovered later:
 //!
-//! * `ProxyJump` and `Match` blocks are parsed but not yet acted on. A host
-//!   reachable only through a jump host will not connect.
+//! * `Match` blocks are parsed as far as being skipped; their conditions are
+//!   not evaluated.
 //! * Connection reuse is per client process, and a short-lived CLI call gets
 //!   none. A persistent multiplexer would be a daemon, which is barred, and
 //!   russh cannot attach to OpenSSH's `ControlMaster` sockets.
@@ -39,6 +45,8 @@ pub struct SshConfigEntry {
     pub port: Option<u16>,
     /// `IdentityFile` entries, in order.
     pub identity_files: Vec<String>,
+    /// `ProxyJump`, when set. The literal `none` disables an inherited one.
+    pub proxy_jump: Option<String>,
 }
 
 /// A parsed SSH configuration file.
@@ -59,6 +67,48 @@ pub struct ResolvedTarget {
     pub port: u16,
     /// Candidate private key paths, in preference order.
     pub identity_files: Vec<PathBuf>,
+    /// The bastion to reach this host through, if any.
+    pub proxy_jump: Option<JumpSpec>,
+}
+
+/// A parsed `ProxyJump` target.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct JumpSpec {
+    /// The bastion's host or alias.
+    pub host: String,
+    /// The login user, when the spec named one.
+    pub user: Option<String>,
+    /// The port, when the spec named one.
+    pub port: Option<u16>,
+}
+
+impl JumpSpec {
+    /// Parses `[user@]host[:port]`.
+    ///
+    /// Returns `None` for the literal `none`, which is how OpenSSH cancels a
+    /// `ProxyJump` inherited from a more general block.
+    #[must_use]
+    pub fn parse(spec: &str) -> Option<Self> {
+        let spec = spec.trim();
+        if spec.is_empty() || spec.eq_ignore_ascii_case("none") {
+            return None;
+        }
+        // Only the first hop is honoured; see the note on SshTransport.
+        let first = spec.split(',').next()?.trim();
+        let (user, rest) = match first.split_once('@') {
+            Some((u, r)) => (Some(u.to_owned()), r),
+            None => (None, first),
+        };
+        let (host, port) = match rest.rsplit_once(':') {
+            Some((h, p)) => (h, p.parse().ok()),
+            None => (rest, None),
+        };
+        Some(Self {
+            host: host.to_owned(),
+            user,
+            port,
+        })
+    }
 }
 
 impl SshConfigFile {
@@ -107,6 +157,11 @@ impl SshConfigFile {
                         e.identity_files.push(unquote(value));
                     }
                 }
+                "proxyjump" => {
+                    if let Some(e) = entries.last_mut() {
+                        e.proxy_jump = Some(unquote(value));
+                    }
+                }
                 _ => {}
             }
         }
@@ -132,6 +187,7 @@ impl SshConfigFile {
         let mut hostname = None;
         let mut user = None;
         let mut port = None;
+        let mut proxy_jump: Option<String> = None;
         let mut identity_files: Vec<String> = Vec::new();
 
         for entry in &self.entries {
@@ -147,6 +203,9 @@ impl SshConfigFile {
             if port.is_none() {
                 port = entry.port;
             }
+            if proxy_jump.is_none() {
+                proxy_jump.clone_from(&entry.proxy_jump);
+            }
             identity_files.extend(entry.identity_files.iter().cloned());
         }
 
@@ -155,6 +214,7 @@ impl SshConfigFile {
             user: user.unwrap_or_else(|| default_user.to_owned()),
             port: port.unwrap_or(22),
             identity_files: identity_files.iter().map(|p| expand_tilde(p)).collect(),
+            proxy_jump: proxy_jump.as_deref().and_then(JumpSpec::parse),
         }
     }
 }
@@ -227,6 +287,7 @@ pub struct SshTransport {
     policy: HostKeyPolicy,
     connect_timeout: Duration,
     sessions: tokio::sync::Mutex<HashMap<String, SessionCell>>,
+    jump_sessions: tokio::sync::Mutex<HashMap<String, Session>>,
     connections_opened: AtomicUsize,
 }
 
@@ -255,6 +316,7 @@ impl SshTransport {
             policy: HostKeyPolicy::Strict,
             connect_timeout: Duration::from_secs(15),
             sessions: tokio::sync::Mutex::new(HashMap::new()),
+            jump_sessions: tokio::sync::Mutex::new(HashMap::new()),
             connections_opened: AtomicUsize::new(0),
         }
     }
@@ -319,10 +381,120 @@ impl SshTransport {
         }
     }
 
-    /// Opens and authenticates one connection.
+    /// Opens and authenticates one connection to an inventory host.
     async fn connect(&self, host: &Host) -> Result<client::Handle<KeyVerifier>, TransportError> {
         let target = self.resolve(host);
-        let name = host.name.clone();
+        self.connect_to(&target, &host.name).await
+    }
+
+    /// Connects to a resolved target, through a bastion when one is configured.
+    async fn connect_to(
+        &self,
+        target: &ResolvedTarget,
+        label: &str,
+    ) -> Result<client::Handle<KeyVerifier>, TransportError> {
+        let Some(jump) = &target.proxy_jump else {
+            return self.connect_direct(target, label).await;
+        };
+
+        // One bastion connection serves every host behind it, so a fleet of
+        // ten machines behind one jump host costs one extra handshake rather
+        // than ten.
+        let bastion = self.jump_session(jump).await?;
+
+        // A direct-tcpip channel on the bastion is the transport for the real
+        // session: the target's SSH handshake happens inside it, so the bastion
+        // never sees the credentials used on the far side.
+        let channel = bastion
+            .channel_open_direct_tcpip(
+                target.hostname.clone(),
+                u32::from(target.port),
+                "127.0.0.1".to_owned(),
+                0,
+            )
+            .await
+            .map_err(|e| TransportError::Unreachable {
+                host: label.to_owned(),
+                message: format!("bastion {} could not reach it: {e}", jump.host),
+            })?;
+
+        let verifier = KeyVerifier {
+            host: target.hostname.clone(),
+            port: target.port,
+            policy: self.policy,
+        };
+        let connecting =
+            client::connect_stream(Arc::clone(&self.config), channel.into_stream(), verifier);
+        let mut session = match tokio::time::timeout(self.connect_timeout, connecting).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                return Err(TransportError::Unreachable {
+                    host: label.to_owned(),
+                    message: format!("through bastion {}: {e}", jump.host),
+                })
+            }
+            Err(_) => {
+                return Err(TransportError::Unreachable {
+                    host: label.to_owned(),
+                    message: format!(
+                        "no answer through bastion {} within {} ms",
+                        jump.host,
+                        self.connect_timeout.as_millis()
+                    ),
+                })
+            }
+        };
+
+        authenticate(&mut session, target, label).await?;
+        self.connections_opened.fetch_add(1, Ordering::Relaxed);
+        Ok(session)
+    }
+
+    /// Returns a live session to a bastion, connecting if there is not one.
+    async fn jump_session(&self, jump: &JumpSpec) -> Result<Session, TransportError> {
+        let key = format!(
+            "{}@{}:{}",
+            jump.user.as_deref().unwrap_or(""),
+            jump.host,
+            jump.port.unwrap_or(0)
+        );
+        if let Some(existing) = self.jump_sessions.lock().await.get(&key) {
+            if !existing.is_closed() {
+                return Ok(Arc::clone(existing));
+            }
+        }
+
+        let mut resolved = self.ssh_config.resolve(&jump.host, &self.default_user);
+        if let Some(user) = &jump.user {
+            resolved.user.clone_from(user);
+        }
+        if let Some(port) = jump.port {
+            resolved.port = port;
+        }
+        // A bastion reached through another bastion is not supported. Refusing
+        // is better than recursing: chained jumps are rare, and a silent
+        // partial implementation would fail somewhere less obvious.
+        if resolved.proxy_jump.is_some() {
+            return Err(TransportError::ExecFailed {
+                host: jump.host.clone(),
+                message: "chained ProxyJump is not supported; only one bastion hop".to_owned(),
+            });
+        }
+
+        let session = Arc::new(self.connect_direct(&resolved, &jump.host).await?);
+        self.jump_sessions
+            .lock()
+            .await
+            .insert(key, Arc::clone(&session));
+        Ok(session)
+    }
+
+    /// Opens a plain TCP connection and authenticates on it.
+    async fn connect_direct(
+        &self,
+        target: &ResolvedTarget,
+        label: &str,
+    ) -> Result<client::Handle<KeyVerifier>, TransportError> {
         let verifier = KeyVerifier {
             host: target.hostname.clone(),
             port: target.port,
@@ -338,19 +510,19 @@ impl SshTransport {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => {
                 return Err(TransportError::Unreachable {
-                    host: name,
+                    host: label.to_owned(),
                     message: e.to_string(),
                 })
             }
             Err(_) => {
                 return Err(TransportError::Unreachable {
-                    host: name,
+                    host: label.to_owned(),
                     message: format!("no answer within {} ms", self.connect_timeout.as_millis()),
                 })
             }
         };
 
-        authenticate(&mut session, &target, &name).await?;
+        authenticate(&mut session, target, label).await?;
         self.connections_opened.fetch_add(1, Ordering::Relaxed);
         Ok(session)
     }
@@ -750,6 +922,104 @@ Host *
             assert_eq!(r.unwrap().stdout, "x");
         }
         assert_eq!(transport.connections_opened(), 1);
+        transport.close().await;
+    }
+
+    #[test]
+    fn a_proxy_jump_spec_parses_its_three_forms() {
+        assert_eq!(
+            JumpSpec::parse("bastion"),
+            Some(JumpSpec {
+                host: "bastion".to_owned(),
+                user: None,
+                port: None
+            })
+        );
+        assert_eq!(
+            JumpSpec::parse("jump@bastion:2222"),
+            Some(JumpSpec {
+                host: "bastion".to_owned(),
+                user: Some("jump".to_owned()),
+                port: Some(2222)
+            })
+        );
+        // `none` is how OpenSSH cancels a ProxyJump inherited from a broader
+        // block, so it must not become a host called "none".
+        assert_eq!(JumpSpec::parse("none"), None);
+        assert_eq!(JumpSpec::parse(""), None);
+    }
+
+    #[test]
+    fn only_the_first_hop_of_a_chained_proxy_jump_is_taken() {
+        let spec = JumpSpec::parse("first,second,third").unwrap();
+        assert_eq!(spec.host, "first");
+    }
+
+    #[test]
+    fn proxy_jump_is_resolved_from_the_configuration() {
+        let cfg = SshConfigFile::parse(
+            "Host inner\n  HostName 192.0.2.1\n  ProxyJump bastion.example\nHost direct\n  HostName 10.0.0.6\n",
+        );
+        let inner = cfg.resolve("inner", "me");
+        assert_eq!(
+            inner.proxy_jump,
+            Some(JumpSpec {
+                host: "bastion.example".to_owned(),
+                user: None,
+                port: None
+            })
+        );
+        assert!(cfg.resolve("direct", "me").proxy_jump.is_none());
+    }
+
+    #[test]
+    fn a_wildcard_proxy_jump_can_be_cancelled_per_host() {
+        let cfg = SshConfigFile::parse(
+            "Host gateway-free\n  ProxyJump none\nHost *\n  ProxyJump bastion\n",
+        );
+        // First-obtained-value: the specific `none` wins and disables it.
+        assert!(cfg.resolve("gateway-free", "me").proxy_jump.is_none());
+        assert_eq!(
+            cfg.resolve("anything-else", "me")
+                .proxy_jump
+                .map(|j| j.host),
+            Some("bastion".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a real sshd; set SPACEDECK_LIVE_HOST"]
+    async fn a_command_runs_through_a_bastion() {
+        // Uses the live host as both bastion and target: the session to it
+        // carries a direct-tcpip channel back to its own sshd, and the real
+        // session is negotiated inside that. Two hops, one machine.
+        let Some(addr) = std::env::var("SPACEDECK_LIVE_HOST").ok() else {
+            eprintln!("skipping: SPACEDECK_LIVE_HOST is not set");
+            return;
+        };
+        let user = std::env::var("USER").unwrap_or_else(|_| "root".to_owned());
+        let config = SshConfigFile::parse(&format!(
+            "Host through-bastion\n  HostName 127.0.0.1\n  ProxyJump {addr}\n"
+        ));
+        let transport =
+            SshTransport::new(config, user).with_host_key_policy(HostKeyPolicy::AcceptNew);
+        let host = Host {
+            name: "through-bastion".to_owned(),
+            addr: "through-bastion".to_owned(),
+            peer_addr: None,
+            tags: Vec::new(),
+            gpus: 0,
+            slots: 1,
+            strict_gpu: false,
+            path: None,
+        };
+        let wire = crate::render::WireCommand::default()
+            .render_script(&crate::render::Script::new(["printf", "%s", "tunnelled"]))
+            .unwrap();
+        let out = transport.exec(&host, &wire, None).await.unwrap();
+        assert_eq!(out.stdout, "tunnelled");
+        // Two connections: one to the bastion, one through it.
+        assert_eq!(transport.connections_opened(), 2);
         transport.close().await;
     }
 

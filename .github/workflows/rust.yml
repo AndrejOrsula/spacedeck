@@ -1,0 +1,89 @@
+name: Rust
+
+on:
+  push:
+    branches:
+      - main
+      - dev
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: "${{ github.workflow }} @ ${{ github.event.pull_request.head.label || github.head_ref || github.ref }}"
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  MSRV: "1.85"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    # A bound, because the default is GitHub's six hours: a hung job holds a
+    # runner and reports nothing until then. Generous against the observed cost,
+    # so it fires on a hang rather than on a slow runner.
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.MSRV }}
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name == 'push' }}
+
+      - name: format
+        run: cargo fmt --all --check
+
+      - name: clippy
+        run: cargo clippy --workspace --all-features --all-targets -- -D warnings
+
+      - name: test
+        run: cargo test --workspace --all-features
+
+      - name: doc
+        run: cargo doc --workspace --all-features --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+      # The reference pages are generated, never hand-maintained. This
+      # step is what makes that true: a page that has drifted from the code it
+      # describes fails the build, naming the page and the first differing line.
+      - name: reference pages are current
+        run: cargo dev generate-all --mode check
+
+  wasm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.MSRV }}
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name == 'push' }}
+
+      # The `system`-gated split exists so a browser frontend can render the
+      # same model types it receives over HTTP. Being precise about what this
+      # buys: under WASM the core provides *types, not transport*. The assertion
+      # is only worth having if it builds the exact feature set the WASM
+      # frontend selects, which today is the default — no `system`.
+      #
+      # This job has already earned its place once: `capability` and `telemetry`
+      # were behind the feature in their entirety, so `Capabilities`,
+      # `HostSample` and `GpuSample` did not exist in precisely the build the
+      # split was for.
+      - name: the core is wasm-clean without the system feature
+        run: cargo check -p spacedeck_core --target wasm32-unknown-unknown --no-default-features

@@ -225,7 +225,10 @@ impl Envelope {
 ///
 /// The `type` discriminator is the first thing a consumer reads, and the
 /// variants are additive within v1.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Not `Eq`: a telemetry sample carries load averages, and floats have no
+/// total equality.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StreamEvent {
     /// One line of output from one host.
@@ -252,6 +255,13 @@ pub enum StreamEvent {
         status: HostStatus,
         /// Wall-clock duration.
         duration_ms: u64,
+    },
+    /// One host's telemetry at one tick of `status --watch`.
+    Sample {
+        /// Schema identifier.
+        schema: String,
+        /// The measurement.
+        sample: crate::telemetry::HostSample,
     },
     /// The final object of every stream.
     Summary {
@@ -285,6 +295,15 @@ impl StreamEvent {
             exit: result.exit,
             status: result.status,
             duration_ms: result.duration_ms,
+        }
+    }
+
+    /// Builds a [`StreamEvent::Sample`].
+    #[must_use]
+    pub fn sample(sample: crate::telemetry::HostSample) -> Self {
+        Self::Sample {
+            schema: SCHEMA.to_owned(),
+            sample,
         }
     }
 
@@ -621,6 +640,7 @@ mod tests {
         for event in [
             StreamEvent::line("a", Stream::Stderr, "x"),
             StreamEvent::host_done(&HostResult::ok("a", 0, String::new(), 1)),
+            StreamEvent::sample(crate::telemetry::HostSample::default()),
             StreamEvent::summary(Summary::default()),
         ] {
             assert_eq!(serde_json::to_value(&event).unwrap()["schema"], SCHEMA);

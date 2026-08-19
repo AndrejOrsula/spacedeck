@@ -1,0 +1,46 @@
+[package]
+name = "spacedeck_dev"
+description = "Internal developer tooling: writes and drift-checks spacedeck's generated reference documentation"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+# Internal tooling: this crate generates the repository's reference pages and is
+# never released. It is reached through the `cargo dev` alias in
+# `.cargo/config.toml`, never as a dependency of anything shipped.
+publish = false
+
+[[bin]]
+name = "spacedeck_dev"
+path = "src/main.rs"
+# Documented, deliberately. This crate is nothing but its binary, so `doc =
+# false` would put the `GeneratedDoc` contract — the thing every future
+# generator is written against — outside `cargo doc --workspace -D warnings`,
+# and a broken link in it would never be caught.
+doc = true
+
+[dependencies]
+# The CLI reference walks the *real* command line through
+# `clap::CommandFactory`, which is why `spacedeck_cli` has a library target at
+# all. A path dependency rather than a workspace one: nothing published depends
+# on `spacedeck_cli`, and this crate is `publish = false` so it needs no version
+# requirement.
+spacedeck_cli = { path = "../spacedeck_cli" }
+
+# This crate's own command line — and, more importantly, the same `clap` the CLI
+# resolves to. `CommandFactory` hands back a `clap::Command`, so a mismatched
+# major would be a type error rather than a silent bug; the requirement is
+# `spacedeck_cli`'s verbatim through the workspace entry.
+clap = { workspace = true }
+serde = { workspace = true }
+syn = { workspace = true }
+thiserror = { workspace = true }
+# The environment catalog: descriptions cannot be recovered from a call site, so
+# they are curated in `environment.toml` and cross-checked against what the
+# source actually reads.
+toml = { workspace = true }
+
+[lints]
+workspace = true

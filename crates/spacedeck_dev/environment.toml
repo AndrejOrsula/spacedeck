@@ -1,0 +1,72 @@
+# The curated half of `docs/reference/environment.md`.
+#
+# A call site knows a variable's name and nothing else, so the prose lives here
+# and the *set* of variables lives in the code. The generator refuses to run
+# when the two disagree in either direction: a variable read by the code and
+# missing here stops the run, and so does an entry here that nothing reads.
+#
+# scope    user      | part of the tool's surface
+#          developer | a knob for working on spacedeck itself
+# origin   read      | spacedeck reads it from its own environment
+#          set       | spacedeck puts it into another process's environment;
+#                      needs `declared_by`, the file whose `const` names it
+
+[vars.SPACEDECK_CONFIG]
+scope = "user"
+origin = "read"
+summary = """
+Path to the configuration file. Checked before `$XDG_CONFIG_HOME/spacedeck/config.toml`, \
+and overridden by `--config`."""
+
+[vars.XDG_CONFIG_HOME]
+scope = "user"
+origin = "read"
+summary = """
+Where the configuration lives, when `$SPACEDECK_CONFIG` is unset. Falls back to \
+`$HOME/.config`."""
+
+[vars.XDG_STATE_HOME]
+scope = "user"
+origin = "read"
+summary = """
+Where the audit log lives (`spacedeck/audit.jsonl`). Falls back to \
+`$HOME/.local/state`."""
+
+[vars.HOME]
+scope = "user"
+origin = "read"
+summary = """
+Resolves `~` in the configuration, `~/.ssh/config` for host resolution, and the \
+XDG fallbacks above. Nothing is read from `$HOME` when it is unset; the paths \
+that need it are simply unavailable."""
+
+[vars.USER]
+scope = "user"
+origin = "read"
+summary = """
+The SSH login name, when neither `defaults.user` nor the host's `ssh_config` \
+entry supplies one. Also the actor recorded in the audit log."""
+
+[vars.LOGNAME]
+scope = "user"
+origin = "read"
+summary = "The audit log's actor, when `$USER` is unset."
+
+[vars.SPACEDECK_SCRIPT_B64]
+scope = "user"
+origin = "set"
+declared_by = "crates/spacedeck_core/src/render.rs"
+summary = """
+The wire protocol carries the base64-encoded `sh` script to the remote \
+host in the exec environment, because SSH exec is `$SHELL -c` and a login shell \
+parses the command string before `sh` ever sees it. Set on the remote process, \
+never read from spacedeck's own environment. Secret values never travel here — \
+argv is world-readable through `/proc/<pid>/cmdline`, so they go on stdin."""
+
+[vars.SPACEDECK_LIVE_HOST]
+scope = "developer"
+origin = "read"
+summary = """
+An SSH alias to run the `#[ignore]`d live tests against: \
+`SPACEDECK_LIVE_HOST=<alias> cargo test --features system -- --ignored`. \
+Unset, those tests skip."""

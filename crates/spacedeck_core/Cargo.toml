@@ -16,7 +16,7 @@ default = []
 # OS-dependent code — russh, tokio networking, process handling — lives behind
 # this feature, so the crate without it is wasm32-unknown-unknown-clean and can
 # still supply the model types a WASM frontend renders.
-system = ["dep:tokio", "dep:russh", "dep:futures"]
+system = ["dep:tokio", "dep:russh", "dep:futures", "dep:ulid"]
 
 [dependencies]
 base64.workspace = true
@@ -25,11 +25,17 @@ serde_json.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 tracing.workspace = true
-ulid.workspace = true
 
 futures = { workspace = true, optional = true }
 russh = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
+# Job IDs, and gated because *minting* one needs randomness: `ulid` pulls
+# `rand` and then `getrandom`, which refuses to build for
+# wasm32-unknown-unknown without an explicitly chosen backend. Ungated, this one
+# unused dependency made the whole wasm-clean claim false — the CI job that
+# builds the core for wasm is what found it. A browser renders job IDs it
+# received as strings; it never mints one.
+ulid = { workspace = true, optional = true }
 
 [lints]
 workspace = true

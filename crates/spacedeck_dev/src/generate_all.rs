@@ -1,0 +1,60 @@
+//! The `generate-all` task: every generator, one run, one report.
+
+use crate::error::Result;
+use crate::generated_doc::{run_one, GeneratedDoc, Mode, Outcome};
+use crate::generators::{
+    cli::CliReference, environment::EnvironmentReference, errors::ErrorCatalog,
+};
+
+/// Every generated page, in the order they appear under `docs/reference/`.
+///
+/// This list is the registry: a generator that is not here does not run, and a
+/// page it would have written stays stale without anything noticing. Adding one
+/// is one line.
+pub fn generators() -> Vec<Box<dyn GeneratedDoc>> {
+    vec![
+        Box::new(CliReference),
+        Box::new(EnvironmentReference),
+        Box::new(ErrorCatalog),
+    ]
+}
+
+/// Runs every generator, reporting each outcome.
+///
+/// Every generator runs even after one fails under [`Mode::Check`], so a single
+/// invocation reports every drifted page rather than the first. The first error
+/// is returned once they are all done.
+///
+/// # Errors
+///
+/// The first failure, after every generator has had its turn.
+pub fn generate_all(mode: Mode) -> Result<()> {
+    let mut first_error = None;
+
+    for doc in generators() {
+        match run_one(doc.as_ref(), mode) {
+            Ok(outcome) => report(doc.as_ref(), outcome),
+            Err(error) => {
+                eprintln!("{}: FAILED\n{error}", doc.path());
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+    }
+
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// One line per page, so a `--mode write` run says what it touched.
+fn report(doc: &dyn GeneratedDoc, outcome: Outcome) {
+    let verb = match outcome {
+        Outcome::Unchanged => "unchanged",
+        Outcome::Updated => "written",
+        Outcome::Printed => return,
+    };
+    println!("{}: {verb}", doc.path());
+}
