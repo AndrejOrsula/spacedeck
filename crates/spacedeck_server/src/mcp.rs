@@ -5,13 +5,19 @@
 //! not also get. The safety rails live in [`crate::state`], shared with the HTTP
 //! face, so the rule cannot drift between them.
 //!
-//! # What is not here yet
+//! # The session tools, and what they are for
 //!
-//! `list_sessions` and `peek_session` need the session adapter, which
-//! waits on a zellij version the reference fleet has not been upgraded to.
-//! Named in the MCP spec and deliberately absent rather than stubbed: a tool that exists
-//! and does nothing is worse for an agent than a tool that is missing, because
-//! absence is discoverable and a lie is not.
+//! `list_sessions` and `peek_session` were the two the MCP spec names that stayed absent
+//! rather than stubbed. They are here now: the session adapter turned out not
+//! to need the zellij upgrade it had been parked behind, because 0.42.1 already
+//! answers `list-sessions` and `dump-screen` against a session that is not the
+//! current one.
+//!
+//! Both are read-only and neither is behind the plan-then-confirm rail, which
+//! is a deliberate line rather than an oversight: a peek cannot move the focus
+//! of whoever is sitting at that machine and cannot send it a key. What it can
+//! do is show an agent that somebody is already working on a host before it
+//! asks for that host's GPUs.
 
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::model::{Implementation, ProtocolVersion, ServerCapabilities, ServerInfo};
@@ -62,6 +68,26 @@ pub struct JobStatusArgs {
     pub manifest_id: Option<String>,
     /// Host-set expression to search. Defaults to `@all`.
     pub hosts: Option<String>,
+}
+
+/// Arguments for `list_sessions`.
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct ListSessionsArgs {
+    /// Host-set expression to search. Defaults to `@all`.
+    pub hosts: Option<String>,
+}
+
+/// Arguments for `peek_session`.
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct PeekSessionArgs {
+    /// The host the session is on.
+    pub host: String,
+    /// The session name, as `list_sessions` reported it.
+    pub session: String,
+    /// How many lines of the pane to return. Defaults to 200.
+    pub lines: Option<u32>,
+    /// Which multiplexer, when one name exists in both. Usually unnecessary.
+    pub backend: Option<String>,
 }
 
 /// Arguments for `job_logs`.
@@ -190,6 +216,115 @@ impl Spacedeck {
         Ok(Json(json!({
             "schema": spacedeck::contract::SCHEMA,
             "candidates": candidates,
+        })))
+    }
+
+    /// Terminal sessions per host: who is working where, and on what.
+    ///
+    /// Sessions are a person's interactive presence, not spacedeck jobs. This
+    /// is how an agent answers "is somebody already on that machine" before
+    /// asking for its GPUs.
+    #[rmcp::tool(annotations(read_only_hint = true))]
+    async fn list_sessions(
+        &self,
+        Parameters(args): Parameters<ListSessionsArgs>,
+    ) -> Result<Json<Value>, ErrorData> {
+        let hosts = self.hosts(args.hosts.as_deref().unwrap_or("@all"))?;
+        let client = JobClient::new(self.transport());
+
+        let mut sessions = Vec::new();
+        let mut unreachable = 0usize;
+        for host in &hosts {
+            match client.sessions(host).await {
+                Ok(found) => {
+                    for session in found {
+                        sessions.push(json!({
+                            "host": host.name,
+                            "backend": session.backend.as_str(),
+                            "name": session.name,
+                            "created_unix": session.created_unix,
+                            "attached": session.attached,
+                            "windows": session.windows,
+                            "exited": session.exited,
+                        }));
+                    }
+                }
+                // A host that cannot be reached is counted rather than dropped:
+                // "no sessions anywhere" and "I could not look at four
+                // machines" mean different things to whoever asked.
+                Err(_) => unreachable += 1,
+            }
+        }
+        Ok(Json(json!({
+            "schema": spacedeck::contract::SCHEMA,
+            "sessions": sessions,
+            "summary": { "total": sessions.len(), "unreachable": unreachable },
+        })))
+    }
+
+    /// The text a session is currently showing, without attaching to it.
+    ///
+    /// Read-only in both backends, which is what makes it safe to hand an
+    /// agent with no plan-then-confirm rail: it cannot move the focus of
+    /// whoever is sitting at that machine, and it cannot send it a key.
+    ///
+    /// What comes back is the session's *focused pane*, not its whole layout —
+    /// neither multiplexer offers a version-independent way to ask for one
+    /// pane, and getting there by sending focus commands would stop this being
+    /// read-only.
+    #[rmcp::tool(annotations(read_only_hint = true))]
+    async fn peek_session(
+        &self,
+        Parameters(args): Parameters<PeekSessionArgs>,
+    ) -> Result<Json<Value>, ErrorData> {
+        let hosts = self.hosts(&args.host)?;
+        let host = hosts.first().ok_or_else(|| {
+            ErrorData::invalid_params(format!("{} matched no host", args.host), None)
+        })?;
+        let hint = match args.backend.as_deref() {
+            None => None,
+            Some(text) => Some(spacedeck::session::Backend::parse(text).ok_or_else(|| {
+                ErrorData::invalid_params(format!("{text:?} is not a known backend"), None)
+            })?),
+        };
+
+        let client = JobClient::new(self.transport());
+        // Resolved by listing rather than by making the caller name a
+        // multiplexer: an agent knows the session name it was told about.
+        let sessions = client
+            .sessions(host)
+            .await
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        let found = sessions
+            .iter()
+            .filter(|s| s.name == args.session)
+            .find(|s| hint.is_none_or(|want| s.backend == want))
+            .ok_or_else(|| {
+                ErrorData::invalid_params(
+                    spacedeck::session::SessionError::NoSuchSession {
+                        name: args.session.clone(),
+                        host: host.name.clone(),
+                    }
+                    .to_string(),
+                    None,
+                )
+            })?;
+
+        let pane = client
+            .peek(
+                host,
+                found.backend,
+                &args.session,
+                args.lines.unwrap_or(200),
+            )
+            .await
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        Ok(Json(json!({
+            "schema": spacedeck::contract::SCHEMA,
+            "host": host.name,
+            "session": args.session,
+            "backend": found.backend.as_str(),
+            "text": String::from_utf8_lossy(&pane),
         })))
     }
 

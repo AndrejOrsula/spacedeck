@@ -18,6 +18,7 @@
 mod config_file;
 mod job_cmds;
 mod output;
+mod session_cmds;
 
 use std::process::ExitCode as ProcessExitCode;
 use std::time::Duration;
@@ -97,6 +98,15 @@ enum Command {
     Serve(ServeArgs),
     /// Attach supervision to a running gang.
     Watch(job_cmds::WatchArgs),
+    /// List the terminal sessions on each host.
+    Sessions(session_cmds::SessionsArgs),
+    /// Read a session's visible pane without attaching to it.
+    Peek(session_cmds::PeekArgs),
+    /// Follow a session's pane, printing it when it changes.
+    #[command(name = "watch-session")]
+    WatchSession(session_cmds::WatchSessionArgs),
+    /// Print the command that attaches a terminal to a session.
+    Attach(session_cmds::AttachArgs),
     /// Inspect and validate the configuration.
     #[command(subcommand)]
     Config(ConfigCommand),
@@ -350,6 +360,25 @@ async fn run_command(cli: &Cli) -> Result<ExitCode, String> {
         Command::Watch(args) => {
             let hosts = hosts_matching(cli, &args.on)?;
             job_cmds::watch(cli, args, &hosts).await
+        }
+        // The session verbs are read-only, so they use the plain resolver: a
+        // host tagged `no-exec` is somewhere not to *run* things, not somewhere
+        // to pretend nobody is working.
+        Command::Sessions(args) => {
+            let hosts = hosts_matching(cli, &args.on)?;
+            session_cmds::list(cli, args, &hosts).await
+        }
+        Command::Peek(args) => {
+            let hosts = hosts_matching(cli, "@all")?;
+            session_cmds::peek(cli, args, &hosts).await
+        }
+        Command::WatchSession(args) => {
+            let hosts = hosts_matching(cli, "@all")?;
+            session_cmds::watch_session(cli, args, &hosts).await
+        }
+        Command::Attach(args) => {
+            let hosts = hosts_matching(cli, "@all")?;
+            session_cmds::attach(cli, args, &hosts).await
         }
         Command::Sync(args) => {
             let (config, _) = load(cli)?;

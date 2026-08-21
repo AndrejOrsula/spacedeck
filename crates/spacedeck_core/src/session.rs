@@ -1,0 +1,645 @@
+//! The session layer: listing and reading terminal multiplexer sessions.
+//!
+//! A spacedeck *job* is detached, tracked work with a paper trail. A *session*
+//! is a person's interactive presence on a machine. They are different things
+//! and this module never confuses them: nothing here starts, kills or reshapes
+//! a session, and every operation is read-only.
+//!
+//! # The adapter, and why it is not notional
+//!
+//! The design put the session verbs behind an adapter from day one, on the grounds
+//! that the reference deployment is zellij-native while the wider audience is
+//! tmux-majority. An adapter with one implementation is a claim rather than a
+//! fact, so both are here: a host is asked what it has, and it answers for
+//! everything it has. The reference host runs zellij *and* several tmux
+//! sessions at once, which is the case a single-backend design gets wrong.
+//!
+//! No verb, no error message and no output field names a multiplexer except as
+//! data. `sessions` lists sessions; the `backend` column says where each came
+//! from.
+//!
+//! # What the design said needed 0.44, and does not
+//!
+//! Older notes recorded `dump-screen` as a zellij 0.44 feature, which is why the session layer
+//! sat unbuilt behind a version upgrade. Measured against the 0.42.1 actually
+//! installed: `zellij list-sessions --no-formatting` and
+//! `zellij --session <name> action dump-screen <file>` both work, the second
+//! against a session that is not the current one. The upgrade is still worth
+//! doing for `attach` over HTTPS; it was never needed for this.
+//!
+//! # One honest limitation
+//!
+//! zellij's `dump-screen` dumps the *focused pane* of a session, not the whole
+//! layout — there is no version-independent way to ask for a specific pane, and
+//! inventing one by sending focus commands would make a read-only verb change
+//! what the person at the keyboard is looking at. tmux's `capture-pane` has the
+//! same shape. A peek is therefore "what that session is showing", which is the
+//! question an agent is usually asking anyway.
+
+use std::fmt::Write as _;
+
+use serde::{Deserialize, Serialize};
+
+use crate::render::sh_quote;
+
+/// Which multiplexer a session belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Backend {
+    /// zellij.
+    Zellij,
+    /// tmux.
+    Tmux,
+}
+
+impl Backend {
+    /// The adapter's own spelling, as it appears in output and in arguments.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Zellij => "zellij",
+            Self::Tmux => "tmux",
+        }
+    }
+
+    /// Parses the spelling back.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "zellij" => Some(Self::Zellij),
+            "tmux" => Some(Self::Tmux),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for Backend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One multiplexer session on one host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Session {
+    /// Which multiplexer it belongs to.
+    pub backend: Backend,
+    /// Its name, as the multiplexer reports it.
+    pub name: String,
+    /// When it was created, in Unix seconds, where that can be determined.
+    ///
+    /// tmux reports a timestamp. zellij reports an age, which is turned into a
+    /// timestamp using the target's own clock — taken from the same round trip,
+    /// so a client whose clock is wrong does not corrupt the answer.
+    pub created_unix: Option<u64>,
+    /// Whether a client is attached to it right now.
+    pub attached: bool,
+    /// How many windows or tabs it holds, where the backend says.
+    pub windows: Option<u32>,
+    /// Whether the session has exited and is only resurrectable.
+    ///
+    /// zellij keeps exited sessions listed so they can be brought back. They
+    /// are not somewhere work is running, and saying so is the difference
+    /// between a fleet that looks busy and one that is.
+    pub exited: bool,
+}
+
+/// Errors from the session layer.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SessionError {
+    /// A `<host>/<session>` argument had no slash.
+    #[error("{text:?} is not <host>/<session>; peek and watch-session need both halves")]
+    MalformedTarget {
+        /// What was given.
+        text: String,
+    },
+    /// A session name could not be used.
+    ///
+    /// Names reach this layer from agents and HTTP requests, and they become
+    /// arguments to a command on a target. They are quoted rather than
+    /// interpolated, so this refuses only what a multiplexer could not
+    /// have produced in the first place.
+    #[error("session name {name:?} contains a control character, which no multiplexer produces")]
+    MalformedName {
+        /// The offending name.
+        name: String,
+    },
+    /// The named session is not on that host.
+    #[error("no session {name:?} on {host}; `spacedeck sessions --on {host}` lists what is there")]
+    NoSuchSession {
+        /// The name asked for.
+        name: String,
+        /// The host asked.
+        host: String,
+    },
+    /// The peek produced something that was not the expected shape.
+    #[error("cannot read the pane dump from {host}: {reason}")]
+    MalformedPeek {
+        /// The host.
+        host: String,
+        /// What was wrong.
+        reason: String,
+    },
+}
+
+/// Splits a `<host>/<session>` argument.
+///
+/// The split is on the *first* slash: a host name cannot contain one, and a
+/// session name conceivably can.
+///
+/// # Errors
+///
+/// [`SessionError::MalformedTarget`] when there is no slash.
+pub fn split_target(text: &str) -> Result<(&str, &str), SessionError> {
+    text.split_once('/')
+        .filter(|(host, session)| !host.is_empty() && !session.is_empty())
+        .ok_or_else(|| SessionError::MalformedTarget {
+            text: text.to_owned(),
+        })
+}
+
+/// Checks a session name before it becomes an argument.
+///
+/// # Errors
+///
+/// [`SessionError::MalformedName`] for a name containing a control character.
+pub fn check_name(name: &str) -> Result<(), SessionError> {
+    if name.is_empty() || name.chars().any(char::is_control) {
+        return Err(SessionError::MalformedName {
+            name: name.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// The script that lists every session on a host, from every backend it has.
+///
+/// One exec, whatever is installed. A host with neither multiplexer answers
+/// with its clock and nothing else, which is a complete answer rather than an
+/// error — "no sessions" and "no zellij" are the same thing to a caller asking
+/// what is running.
+///
+/// tmux's fields are emitted structured, because `-F` already gives a Unix
+/// timestamp and there is nothing to guess. zellij's line is passed through
+/// verbatim for [`parse_list`] to read, because its human age format is exactly
+/// the sort of thing that should be parsed somewhere testable rather than in
+/// `sed`.
+///
+/// The session *name* is last on every line. A name containing a tab would
+/// otherwise shift every field after it; last, it can only be itself.
+#[must_use]
+pub fn list_script() -> String {
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "printf 'now\\t%s\\n' \"$(date +%s 2>/dev/null || echo 0)\""
+    );
+    // tmux exits non-zero when there is no server, which is the ordinary state
+    // of a machine nobody is sitting at — not a failure to report.
+    let _ = writeln!(s, "if command -v tmux >/dev/null 2>&1; then");
+    let _ = writeln!(
+        s,
+        "  tmux list-sessions -F 'tmux\t#{{session_created}}\t#{{session_attached}}\t\
+         #{{session_windows}}\t#{{session_name}}' 2>/dev/null || true"
+    );
+    let _ = writeln!(s, "fi");
+    let _ = writeln!(s, "if command -v zellij >/dev/null 2>&1; then");
+    let _ = writeln!(
+        s,
+        "  zellij list-sessions --no-formatting 2>/dev/null | sed 's/^/zellij\t/' || true"
+    );
+    let _ = writeln!(s, "fi");
+    s
+}
+
+/// Parses [`list_script`] output.
+///
+/// `fallback_now` is used only when the target could not report its own clock,
+/// which is why it is a parameter rather than a call to the local one: a
+/// zellij age is relative to the *target's* present, and mixing in the client's
+/// clock is how a session acquires a creation time in the future.
+#[must_use]
+pub fn parse_list(stdout: &str, fallback_now: u64) -> Vec<Session> {
+    let mut now = fallback_now;
+    for line in stdout.lines() {
+        if let Some(rest) = line.strip_prefix("now\t") {
+            if let Ok(parsed) = rest.trim().parse::<u64>() {
+                if parsed > 0 {
+                    now = parsed;
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        let line = line.trim_end_matches(['\r', '\n']);
+        if let Some(rest) = line.strip_prefix("tmux\t") {
+            if let Some(session) = parse_tmux_line(rest) {
+                out.push(session);
+            }
+        } else if let Some(rest) = line.strip_prefix("zellij\t") {
+            if let Some(session) = parse_zellij_line(rest, now) {
+                out.push(session);
+            }
+        }
+    }
+    out.sort_by(|a, b| (a.backend, &a.name).cmp(&(b.backend, &b.name)));
+    out
+}
+
+/// `<created>\t<attached>\t<windows>\t<name…>`.
+fn parse_tmux_line(rest: &str) -> Option<Session> {
+    let mut fields = rest.splitn(4, '\t');
+    let created = fields.next()?.trim().parse::<u64>().ok();
+    let attached = fields.next()?.trim() != "0";
+    let windows = fields.next()?.trim().parse::<u32>().ok();
+    // Whatever is left, tabs included. A name is the last field precisely so
+    // that it cannot be mistaken for the start of another one.
+    let name = fields.next()?.to_owned();
+    if name.is_empty() {
+        return None;
+    }
+    Some(Session {
+        backend: Backend::Tmux,
+        name,
+        created_unix: created,
+        attached,
+        windows,
+        exited: false,
+    })
+}
+
+/// `name [Created 27days 20h 47m 3s ago] (current)`, and its variants.
+fn parse_zellij_line(rest: &str, now: u64) -> Option<Session> {
+    let rest = rest.trim_end();
+    let open = rest.find(" [Created ")?;
+    let name = rest[..open].trim().to_owned();
+    if name.is_empty() {
+        return None;
+    }
+    let after = &rest[open + " [Created ".len()..];
+    let close = after.find(" ago]")?;
+    let age = parse_age(&after[..close]);
+    let suffix = &after[close + " ago]".len()..];
+
+    Some(Session {
+        backend: Backend::Zellij,
+        name,
+        created_unix: age.map(|secs| now.saturating_sub(secs)),
+        // zellij's `(current)` marks the session this very command is running
+        // inside, which is a stronger statement than "someone is attached" —
+        // but it is the only attachment signal the listing gives.
+        attached: suffix.contains("(current)"),
+        windows: None,
+        // An exited session is listed so it can be resurrected. It is not
+        // somewhere work is running, and a fleet view that cannot tell the
+        // difference reports idle machines as busy.
+        exited: suffix.contains("EXITED"),
+    })
+}
+
+/// Reads zellij's human age — `27days 20h 47m 3s` — as seconds.
+///
+/// Written out because the format is a sequence of number-and-unit pairs with
+/// no separator convention worth trusting, and because getting it wrong shows
+/// up as a session created in the future rather than as an error.
+fn parse_age(text: &str) -> Option<u64> {
+    let mut total: u64 = 0;
+    let mut digits = String::new();
+    let mut unit = String::new();
+    let mut saw_any = false;
+
+    let flush = |digits: &mut String, unit: &mut String, total: &mut u64| -> bool {
+        if digits.is_empty() {
+            unit.clear();
+            return false;
+        }
+        let value: u64 = digits.parse().unwrap_or(0);
+        let multiplier = match unit.trim_end_matches('s') {
+            "day" | "d" => 86_400,
+            "h" | "hour" => 3_600,
+            "m" | "min" | "minute" => 60,
+            "" | "sec" | "second" => 1,
+            _ => 0,
+        };
+        *total = total.saturating_add(value.saturating_mul(multiplier));
+        digits.clear();
+        unit.clear();
+        true
+    };
+
+    for ch in text.chars() {
+        if ch.is_ascii_digit() {
+            if !unit.is_empty() {
+                saw_any |= flush(&mut digits, &mut unit, &mut total);
+            }
+            digits.push(ch);
+        } else if ch.is_ascii_alphabetic() {
+            unit.push(ch);
+        } else {
+            saw_any |= flush(&mut digits, &mut unit, &mut total);
+        }
+    }
+    saw_any |= flush(&mut digits, &mut unit, &mut total);
+    saw_any.then_some(total)
+}
+
+/// The script that reads a session's visible pane, without attaching to it.
+///
+/// Read-only in both backends, and deliberately so: a verb an agent can call
+/// must not be able to move the focus of whoever is sitting at that machine.
+///
+/// The bytes come back base64-encoded for the same reason a job's log does — a
+/// pane is full of escape sequences and box-drawing characters, and the
+/// transport hands back text.
+#[must_use]
+pub fn peek_script(backend: Backend, name: &str, lines: u32) -> String {
+    let quoted = sh_quote(name);
+    let mut s = String::new();
+    match backend {
+        Backend::Tmux => {
+            // `-p` prints to stdout; nothing is attached and no state changes.
+            let _ = writeln!(s, "printf 'data='");
+            let _ = writeln!(
+                s,
+                "tmux capture-pane -p -t {quoted} 2>/dev/null | tail -n {lines} | base64 | tr -d '\\n'"
+            );
+            let _ = writeln!(s, "printf '\\n'");
+        }
+        Backend::Zellij => {
+            // zellij dumps to a file rather than to stdout, so this needs a
+            // scratch path — created private, read once, and removed whether or
+            // not the dump worked. A pane holds whatever the person was
+            // looking at, which is not something to leave in `/tmp` at 0644.
+            let _ = writeln!(s, "umask 077");
+            let _ = writeln!(
+                s,
+                "SD_T=$(mktemp 2>/dev/null || echo \"${{TMPDIR:-/tmp}}/spacedeck-peek.$$\")"
+            );
+            let _ = writeln!(
+                s,
+                "zellij --session {quoted} action dump-screen \"$SD_T\" >/dev/null 2>&1 || true"
+            );
+            let _ = writeln!(s, "printf 'data='");
+            let _ = writeln!(
+                s,
+                "tail -n {lines} \"$SD_T\" 2>/dev/null | base64 | tr -d '\\n'"
+            );
+            let _ = writeln!(s, "printf '\\n'");
+            let _ = writeln!(s, "rm -f \"$SD_T\" 2>/dev/null || true");
+        }
+    }
+    s
+}
+
+/// Parses [`peek_script`] output into the pane's bytes.
+///
+/// # Errors
+///
+/// [`SessionError::MalformedPeek`] when the response carries no `data=` line or
+/// its payload is not base64.
+pub fn parse_peek(stdout: &str, host: &str) -> Result<Vec<u8>, SessionError> {
+    use base64::Engine as _;
+
+    let encoded = stdout
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("data="))
+        .ok_or_else(|| SessionError::MalformedPeek {
+            host: host.to_owned(),
+            reason: "the response carried no pane data".to_owned(),
+        })?;
+    base64::engine::general_purpose::STANDARD
+        .decode(encoded.trim())
+        .map_err(|e| SessionError::MalformedPeek {
+            host: host.to_owned(),
+            reason: e.to_string(),
+        })
+}
+
+/// The command a person would run to attach, printed rather than performed.
+///
+/// Attaching hands a terminal to an interactive client, which is the one thing
+/// spacedeck does not own end to end. Printing the exact line is the
+/// honest form: it works whether or not this process has a terminal, it can be
+/// copied, and it does not pretend that a fleet tool can multiplex a TTY it was
+/// never given.
+#[must_use]
+pub fn attach_command(backend: Backend, addr: &str, session: &str) -> Vec<String> {
+    let mut argv = vec![
+        "ssh".to_owned(),
+        "-t".to_owned(),
+        addr.to_owned(),
+        backend.as_str().to_owned(),
+        "attach".to_owned(),
+    ];
+    match backend {
+        // tmux spells the target with `-t`; zellij takes it positionally.
+        Backend::Tmux => {
+            argv.push("-t".to_owned());
+            argv.push(session.to_owned());
+        }
+        Backend::Zellij => argv.push(session.to_owned()),
+    }
+    argv
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    /// Synthetic `tmux` and `zellij` listings exercise both parser formats.
+    const REAL_LISTING: &str = "now\t1700000000\ntmux\t1699999900\t0\t1\tsample-tmux-one\ntmux\t1699999800\t1\t3\tsample-tmux-two\nzellij\tsample-zellij-active [Created 27days 20h 48m 49s ago] (current)\nzellij\tsample-zellij-idle [Created 2s ago] \n";
+
+    #[test]
+    fn a_synthetic_listing_from_both_backends_parses() {
+        let sessions = parse_list(REAL_LISTING, 0);
+        assert_eq!(sessions.len(), 4);
+
+        // Sorted by backend then name, so two runs of `sessions` on an
+        // unchanged host print the same thing in the same order.
+        assert_eq!(sessions[0].backend, Backend::Zellij);
+        assert_eq!(sessions[0].name, "sample-zellij-active");
+        assert!(sessions[0].attached, "(current) is an attachment");
+        assert!(!sessions[0].exited);
+        // Synthetic relative age exercises every Zellij duration unit.
+        let age = 27 * 86_400 + 20 * 3_600 + 48 * 60 + 49;
+        assert_eq!(sessions[0].created_unix, Some(1_700_000_000 - age));
+
+        assert_eq!(sessions[1].name, "sample-zellij-idle");
+        assert_eq!(sessions[1].created_unix, Some(1_700_000_000 - 2));
+        assert!(!sessions[1].attached);
+
+        assert_eq!(sessions[2].backend, Backend::Tmux);
+        assert_eq!(sessions[2].name, "sample-tmux-one");
+        assert_eq!(sessions[2].created_unix, Some(1_699_999_900));
+        assert!(!sessions[2].attached);
+        assert_eq!(sessions[2].windows, Some(1));
+
+        assert!(sessions[3].attached, "session_attached=1 is attached");
+        assert_eq!(sessions[3].windows, Some(3));
+    }
+
+    #[test]
+    fn an_exited_zellij_session_is_not_a_running_one() {
+        // zellij keeps exited sessions listed so they can be resurrected. A
+        // fleet view that cannot tell the difference reports idle machines as
+        // busy, which is the opposite of what a scheduler wants to hear.
+        let sessions = parse_list(
+            "now\t100\nzellij\told [Created 5s ago] (EXITED - attach to resurrect)\n",
+            0,
+        );
+        assert_eq!(sessions.len(), 1);
+        assert!(sessions[0].exited);
+        assert!(!sessions[0].attached);
+    }
+
+    #[test]
+    fn a_host_with_no_multiplexer_answers_rather_than_failing() {
+        // "No sessions" and "no zellij installed" are the same answer to the
+        // question being asked, and neither is an error.
+        assert!(parse_list("now\t100\n", 0).is_empty());
+        assert!(parse_list("", 0).is_empty());
+    }
+
+    #[test]
+    fn the_targets_clock_is_used_and_never_this_machines() {
+        // A zellij age is relative to the target's present. Mixing in the
+        // client's clock gives sessions creation times in the future, which is
+        // the sort of wrong that looks like a bug in the multiplexer.
+        let sessions = parse_list("now\t5000\nzellij\ta [Created 1000s ago] \n", 99);
+        assert_eq!(sessions[0].created_unix, Some(4_000));
+        // Only with no answer from the target does the fallback apply.
+        let sessions = parse_list("zellij\ta [Created 10s ago] \n", 99);
+        assert_eq!(sessions[0].created_unix, Some(89));
+    }
+
+    #[test]
+    fn a_session_name_containing_a_tab_cannot_shift_the_other_fields() {
+        // Which is why the name is last. It is a hostile case rather than a
+        // likely one, but the cost of being right about it is field ordering.
+        let sessions = parse_list("now\t100\ntmux\t50\t0\t2\tone\ttwo\n", 0);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].name, "one\ttwo");
+        assert_eq!(sessions[0].created_unix, Some(50));
+        assert_eq!(sessions[0].windows, Some(2));
+    }
+
+    #[test]
+    fn ages_parse_in_every_shape_zellij_writes_them() {
+        assert_eq!(parse_age("2s"), Some(2));
+        assert_eq!(parse_age("47m 3s"), Some(47 * 60 + 3));
+        assert_eq!(parse_age("20h 47m 3s"), Some(20 * 3_600 + 47 * 60 + 3));
+        assert_eq!(parse_age("1day 1h"), Some(86_400 + 3_600));
+        assert_eq!(parse_age("27days 20h"), Some(27 * 86_400 + 20 * 3_600));
+        // Nothing numeric is not an age of zero; it is not an age.
+        assert_eq!(parse_age(""), None);
+        assert_eq!(parse_age("just now"), None);
+    }
+
+    #[test]
+    fn a_peek_never_attaches_and_never_moves_anybody_s_focus() {
+        // The whole reason this verb is safe for an agent to call. `-p` prints;
+        // `dump-screen` writes a file. Neither joins the session, and neither
+        // sends it a key.
+        let tmux = peek_script(Backend::Tmux, "work", 50);
+        assert!(tmux.contains("capture-pane -p"), "{tmux}");
+        assert!(!tmux.contains("attach"), "{tmux}");
+        assert!(!tmux.contains("send-keys"), "{tmux}");
+
+        let zellij = peek_script(Backend::Zellij, "work", 50);
+        assert!(zellij.contains("action dump-screen"), "{zellij}");
+        assert!(!zellij.contains("attach"), "{zellij}");
+        assert!(!zellij.contains("write-chars"), "{zellij}");
+        // The scratch file holds whatever the person was looking at.
+        assert!(zellij.contains("umask 077"), "{zellij}");
+        assert!(zellij.contains("rm -f"), "{zellij}");
+    }
+
+    #[test]
+    fn a_session_name_is_quoted_and_never_interpolated() {
+        // Names reach here from agents and from HTTP requests.
+        let script = peek_script(Backend::Tmux, "work; rm -rf ~", 10);
+        assert!(script.contains(r"'work; rm -rf ~'"), "{script}");
+        let script = peek_script(Backend::Zellij, "it's", 10);
+        assert!(script.contains(r"'it'\''s'"), "{script}");
+    }
+
+    #[test]
+    fn every_generated_script_parses_as_posix_sh() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let parses = |script: &str| {
+            let mut child = Command::new("sh")
+                .arg("-n")
+                .stdin(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(script.as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            if !out.status.success() {
+                eprintln!(
+                    "{}\n--- script ---\n{script}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            out.status.success()
+        };
+        assert!(parses(&list_script()));
+        assert!(parses(&peek_script(Backend::Tmux, "a", 10)));
+        assert!(parses(&peek_script(Backend::Zellij, "a", 10)));
+    }
+
+    #[test]
+    fn a_target_needs_both_halves() {
+        assert_eq!(split_target("edge/work").unwrap(), ("edge", "work"));
+        // First slash: a host name has none, a session name might.
+        assert_eq!(split_target("edge/a/b").unwrap(), ("edge", "a/b"));
+        assert!(split_target("edge").is_err());
+        assert!(split_target("/work").is_err());
+        assert!(split_target("edge/").is_err());
+    }
+
+    #[test]
+    fn the_attach_line_is_the_one_a_person_would_have_typed() {
+        assert_eq!(
+            attach_command(Backend::Zellij, "edge", "work"),
+            vec!["ssh", "-t", "edge", "zellij", "attach", "work"]
+        );
+        // tmux spells its target with a flag; getting this wrong prints a line
+        // that looks right and does not work.
+        assert_eq!(
+            attach_command(Backend::Tmux, "queue1", "run"),
+            vec!["ssh", "-t", "queue1", "tmux", "attach", "-t", "run"]
+        );
+    }
+
+    #[test]
+    fn a_name_with_a_control_character_is_refused() {
+        assert!(check_name("work").is_ok());
+        assert!(check_name("").is_err());
+        assert!(check_name("a\nb").is_err());
+    }
+
+    #[test]
+    fn a_pane_survives_the_round_trip_as_bytes() {
+        use base64::Engine as _;
+
+        // A pane is escape sequences and box drawing, not text.
+        let pane = b"\x1b[1mheader\x1b[0m\n\xe2\x94\x82 body \xe2\x94\x82\n";
+        let encoded = base64::engine::general_purpose::STANDARD.encode(pane);
+        assert_eq!(
+            parse_peek(&format!("data={encoded}\n"), "edge").unwrap(),
+            pane
+        );
+        assert!(parse_peek("nothing here\n", "edge").is_err());
+    }
+}

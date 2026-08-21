@@ -157,10 +157,31 @@ template, and when it fires.
 
 `spacedeck mcp --stdio` for a local agent, or `/mcp` on a running
 `spacedeck serve` for a remote one. Same tools either way:
-`fleet_status`, `free_slots`, `job_status`, `job_logs`, `sync_plan` (read-only),
-and `run`, `submit`, `job_cancel`, `sync` (each behind plan-then-confirm).
+`fleet_status`, `free_slots`, `job_status`, `job_logs`, `list_sessions`,
+`peek_session`, `sync_plan` (read-only), and `run`, `submit`, `job_cancel`,
+`sync` (each behind plan-then-confirm).
 
-Two tools named in the design are deliberately **absent** rather than stubbed:
-`list_sessions` and `peek_session` need a session layer that is not built yet. A
-tool that exists and does nothing is worse for you than one that is missing,
-because absence is discoverable and a lie is not.
+## Sessions are not jobs
+
+A job is detached work with a paper trail. A **session** is a person's
+interactive presence on a machine — a zellij or tmux session they left running.
+`list_sessions` and `peek_session` exist so you can tell the difference before
+you act:
+
+```console
+$ spacedeck --json sessions --on @all
+$ spacedeck --json peek edge/experiment --lines 50
+```
+
+Both are read-only and neither needs a plan token. A peek cannot move the focus
+of whoever is at that keyboard and cannot send it a key — which is exactly why
+it is safe to hand you, and why it is worth calling before you ask a host for
+its GPUs. `attached: true` and a fresh `created_unix` mean somebody is there.
+
+`peek` returns the session's **focused pane**, not its whole layout. Neither
+multiplexer offers a version-independent way to ask for a specific pane, and
+getting to one by sending focus commands would stop this being read-only.
+
+`spacedeck attach <host>[/<session>]` prints the `ssh -t …` line rather than
+running it. Attaching hands a terminal to an interactive client, which is the
+one thing spacedeck does not own end to end.

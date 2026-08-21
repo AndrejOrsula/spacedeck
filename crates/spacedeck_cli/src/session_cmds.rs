@@ -1,0 +1,402 @@
+//! The session verbs: `sessions`, `peek`, `watch-session`, `attach`.
+//!
+//! Sessions are a person's interactive presence on a machine; jobs are detached
+//! work with a paper trail. The verb names keep them apart on purpose —
+//! `watch-session` follows a pane, `watch` supervises a gang, and the architecture asks for
+//! two names because they are two things.
+//!
+//! Everything here is read-only except `attach`, which does not act at all: it
+//! prints the command a person would have typed, or spawns it when asked. That
+//! is the one place spacedeck hands a terminal to something else and stops
+//! being in charge of it.
+
+use std::io::Write as _;
+use std::time::Duration;
+
+use clap::Args;
+use spacedeck::inventory::Host;
+use spacedeck::jobs::JobClient;
+use spacedeck::session::{self, Backend, Session};
+
+use crate::ExitCode;
+
+/// How much of a pane one peek returns, in lines.
+const DEFAULT_PEEK_LINES: u32 = 200;
+
+/// How often `watch-session` re-reads a pane.
+const WATCH_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Arguments for `sessions`.
+#[derive(Debug, Args)]
+pub struct SessionsArgs {
+    /// Host-set expression. Defaults to `@all`.
+    #[arg(long, value_name = "SET", default_value = "@all")]
+    pub on: String,
+}
+
+/// Arguments for `peek`.
+#[derive(Debug, Args)]
+pub struct PeekArgs {
+    /// The session, as `<host>/<session>`.
+    #[arg(value_name = "HOST/SESSION")]
+    pub target: String,
+
+    /// How many lines of the pane to return.
+    #[arg(long, value_name = "N", default_value_t = DEFAULT_PEEK_LINES)]
+    pub lines: u32,
+
+    /// Which multiplexer, when a host has the same name in both.
+    ///
+    /// Rarely needed: the session is found by listing, and a name that is
+    /// unambiguous needs no help.
+    #[arg(long, value_name = "NAME")]
+    pub backend: Option<String>,
+}
+
+/// Arguments for `watch-session`.
+#[derive(Debug, Args)]
+pub struct WatchSessionArgs {
+    /// The session, as `<host>/<session>`.
+    #[arg(value_name = "HOST/SESSION")]
+    pub target: String,
+
+    /// How many lines of the pane to return.
+    #[arg(long, value_name = "N", default_value_t = DEFAULT_PEEK_LINES)]
+    pub lines: u32,
+
+    /// Which multiplexer, when a host has the same name in both.
+    #[arg(long, value_name = "NAME")]
+    pub backend: Option<String>,
+}
+
+/// Arguments for `attach`.
+#[derive(Debug, Args)]
+pub struct AttachArgs {
+    /// The session, as `<host>` or `<host>/<session>`.
+    #[arg(value_name = "HOST[/SESSION]")]
+    pub target: String,
+
+    /// Run the printed command instead of printing it.
+    #[arg(long)]
+    pub exec: bool,
+}
+
+/// `spacedeck sessions`.
+///
+/// # Errors
+///
+/// Inventory or transport failures.
+pub async fn list(
+    cli: &crate::Cli,
+    _args: &SessionsArgs,
+    hosts: &[Host],
+) -> Result<ExitCode, String> {
+    let transport = crate::transport_for(cli)?;
+    let client = JobClient::new(&transport);
+
+    let mut rows: Vec<(String, Session)> = Vec::new();
+    let mut unreachable = 0usize;
+    for host in hosts {
+        match client.sessions(host).await {
+            Ok(sessions) => {
+                for session in sessions {
+                    rows.push((host.name.clone(), session));
+                }
+            }
+            Err(_) => unreachable += 1,
+        }
+    }
+
+    if cli.json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema": spacedeck::contract::SCHEMA,
+                "ok": true,
+                "command": "sessions",
+                "results": rows.iter().map(|(host, s)| serde_json::json!({
+                    "host": host,
+                    "backend": s.backend.as_str(),
+                    "name": s.name,
+                    "created_unix": s.created_unix,
+                    "attached": s.attached,
+                    "windows": s.windows,
+                    "exited": s.exited,
+                })).collect::<Vec<_>>(),
+                "summary": {
+                    "total": rows.len(),
+                    "unreachable": unreachable,
+                },
+            })
+        );
+    } else {
+        if rows.is_empty() {
+            println!("no sessions");
+        }
+        for (host, s) in &rows {
+            // An exited session is listed by zellij so it can be resurrected.
+            // Printing it the same as a live one is how a fleet looks busy
+            // when it is idle.
+            let state = if s.exited {
+                "exited"
+            } else if s.attached {
+                "attached"
+            } else {
+                "detached"
+            };
+            let windows = s.windows.map_or_else(|| "-".to_owned(), |n| n.to_string());
+            println!(
+                "{host}/{:<24}  {:<7}  {state:<8}  {windows:>3} window(s)",
+                s.name,
+                s.backend.as_str()
+            );
+        }
+        if unreachable > 0 {
+            println!("{unreachable} host(s) unreachable");
+        }
+    }
+    Ok(if unreachable > 0 && rows.is_empty() {
+        ExitCode::TotalFailure
+    } else {
+        ExitCode::Success
+    })
+}
+
+/// Finds the host and backend a named session lives on.
+///
+/// The listing is what resolves it, rather than the caller being made to say
+/// which multiplexer: a person knows the name of the thing they left running,
+/// not which tool is holding it.
+async fn locate(
+    client: &JobClient<'_>,
+    hosts: &[Host],
+    host_name: &str,
+    session_name: &str,
+    hint: Option<Backend>,
+) -> Result<(Host, Backend), String> {
+    let host = hosts
+        .iter()
+        .find(|h| h.name == host_name)
+        .ok_or_else(|| format!("{host_name} is not in the host set"))?;
+    let sessions = client.sessions(host).await.map_err(|e| e.to_string())?;
+    let found = sessions
+        .iter()
+        .filter(|s| s.name == session_name)
+        .find(|s| hint.is_none_or(|want| s.backend == want));
+    match found {
+        Some(session) => Ok((host.clone(), session.backend)),
+        None => Err(session::SessionError::NoSuchSession {
+            name: session_name.to_owned(),
+            host: host_name.to_owned(),
+        }
+        .to_string()),
+    }
+}
+
+fn backend_hint(raw: Option<&str>) -> Result<Option<Backend>, String> {
+    match raw {
+        None => Ok(None),
+        Some(text) => Backend::parse(text)
+            .map(Some)
+            .ok_or_else(|| format!("{text:?} is not a known session backend")),
+    }
+}
+
+/// `spacedeck peek`.
+///
+/// # Errors
+///
+/// A malformed target, an unknown session, or a transport failure.
+pub async fn peek(cli: &crate::Cli, args: &PeekArgs, hosts: &[Host]) -> Result<ExitCode, String> {
+    let (host_name, session_name) =
+        session::split_target(&args.target).map_err(|e| e.to_string())?;
+    let hint = backend_hint(args.backend.as_deref())?;
+    let transport = crate::transport_for(cli)?;
+    let client = JobClient::new(&transport);
+    let (host, backend) = locate(&client, hosts, host_name, session_name, hint).await?;
+
+    let pane = client
+        .peek(&host, backend, session_name, args.lines)
+        .await
+        .map_err(|e| e.to_string())?;
+    emit(cli, host_name, session_name, backend, &pane);
+    Ok(ExitCode::Success)
+}
+
+/// `spacedeck watch-session`.
+///
+/// Re-reads the pane and prints it when it has changed. A pane is a screen
+/// rather than a log — it is rewritten in place — so there is no offset to
+/// advance and no way to send "the new part". Printing only on a change is what
+/// keeps that from being a flood.
+///
+/// # Errors
+///
+/// As [`peek`].
+pub async fn watch_session(
+    cli: &crate::Cli,
+    args: &WatchSessionArgs,
+    hosts: &[Host],
+) -> Result<ExitCode, String> {
+    let (host_name, session_name) =
+        session::split_target(&args.target).map_err(|e| e.to_string())?;
+    let hint = backend_hint(args.backend.as_deref())?;
+    let transport = crate::transport_for(cli)?;
+    let client = JobClient::new(&transport);
+    let (host, backend) = locate(&client, hosts, host_name, session_name, hint).await?;
+
+    let mut last: Option<Vec<u8>> = None;
+    loop {
+        match client.peek(&host, backend, session_name, args.lines).await {
+            Ok(pane) => {
+                if last.as_ref() != Some(&pane) {
+                    emit(cli, host_name, session_name, backend, &pane);
+                    last = Some(pane);
+                }
+            }
+            // A session that ends is the ordinary end of a watch, not an error
+            // to shout about — but it does end the watch, because there is
+            // nothing left to read.
+            Err(error) => {
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "schema": spacedeck::contract::SCHEMA,
+                            "type": "summary",
+                            "ok": false,
+                            "error": error.to_string(),
+                        })
+                    );
+                } else {
+                    eprintln!("spacedeck: {error}");
+                }
+                return Ok(ExitCode::PartialFailure);
+            }
+        }
+        tokio::time::sleep(WATCH_INTERVAL).await;
+    }
+}
+
+/// Prints one pane, as NDJSON or as the bytes themselves.
+///
+/// The human form writes the raw bytes to stdout rather than a lossy string: a
+/// pane is escape sequences and box drawing, and rewriting it as UTF-8 with
+/// replacement characters turns a readable screen into rubble.
+fn emit(cli: &crate::Cli, host: &str, name: &str, backend: Backend, pane: &[u8]) {
+    if cli.json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema": spacedeck::contract::SCHEMA,
+                "type": "pane",
+                "host": host,
+                "session": name,
+                "backend": backend.as_str(),
+                "text": String::from_utf8_lossy(pane),
+            })
+        );
+    } else {
+        let mut out = std::io::stdout();
+        let _ = out.write_all(pane);
+        let _ = out.write_all(b"\n");
+        let _ = out.flush();
+    }
+}
+
+/// `spacedeck attach`.
+///
+/// Prints the command rather than performing it. Attaching hands a terminal to
+/// an interactive client, which is the one thing spacedeck does not own end to
+/// end: the printed line works whether or not this process has a TTY, it
+/// can be copied into a different terminal, and it does not pretend a fleet
+/// tool can multiplex a TTY it was never given. `--exec` spawns it for the
+/// common case where the caller does have one.
+///
+/// # Errors
+///
+/// A malformed target, an unknown session, or a transport failure.
+pub async fn attach(
+    cli: &crate::Cli,
+    args: &AttachArgs,
+    hosts: &[Host],
+) -> Result<ExitCode, String> {
+    let transport = crate::transport_for(cli)?;
+    let client = JobClient::new(&transport);
+
+    // `<host>` alone means "whatever is there", which is the ordinary way a
+    // person reaches for a machine they left something running on.
+    let (host_name, wanted) = match args.target.split_once('/') {
+        Some((host, session)) => (host, Some(session)),
+        None => (args.target.as_str(), None),
+    };
+    let host = hosts
+        .iter()
+        .find(|h| h.name == host_name)
+        .ok_or_else(|| format!("{host_name} is not in the host set"))?;
+
+    let sessions = client.sessions(host).await.map_err(|e| e.to_string())?;
+    // An exited session is not somewhere to attach; offering it would produce a
+    // command that fails for a reason the listing already knew.
+    let attachable: Vec<&Session> = sessions.iter().filter(|s| !s.exited).collect();
+    let chosen = match wanted {
+        Some(name) => attachable.iter().find(|s| s.name == name).copied(),
+        None => attachable.first().copied(),
+    };
+    let Some(target) = chosen else {
+        return Err(match wanted {
+            Some(name) => session::SessionError::NoSuchSession {
+                name: name.to_owned(),
+                host: host_name.to_owned(),
+            }
+            .to_string(),
+            None => format!("no live session on {host_name}"),
+        });
+    };
+
+    let line = session::attach_command(target.backend, &host.addr, &target.name);
+    if cli.json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema": spacedeck::contract::SCHEMA,
+                "ok": true,
+                "command": "attach",
+                "host": host_name,
+                "session": target.name,
+                "backend": target.backend.as_str(),
+                "argv": line,
+                "executed": args.exec,
+            })
+        );
+    } else if !args.exec {
+        println!("{}", line.join(" "));
+    }
+
+    if args.exec {
+        // Replaces this process, so the interactive client owns the terminal
+        // outright. Anything less — a child, a pipe — is how an attach ends up
+        // with a mangled TTY on exit.
+        let error = exec_replacing(&line);
+        return Err(format!("could not run {}: {error}", line.join(" ")));
+    }
+    Ok(ExitCode::Success)
+}
+
+#[cfg(unix)]
+fn exec_replacing(argv: &[String]) -> std::io::Error {
+    use std::os::unix::process::CommandExt as _;
+
+    std::process::Command::new(&argv[0]).args(&argv[1..]).exec()
+}
+
+#[cfg(not(unix))]
+fn exec_replacing(argv: &[String]) -> std::io::Error {
+    match std::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .status()
+    {
+        Ok(_) => std::io::Error::other("the attach client exited"),
+        Err(error) => error,
+    }
+}

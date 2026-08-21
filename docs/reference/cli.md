@@ -51,6 +51,10 @@ $ spacedeck [OPTIONS] <COMMAND>
 | [`spacedeck tui`](#spacedeck-tui) | Open the terminal cockpit |
 | [`spacedeck serve`](#spacedeck-serve) | Serve the HTTP API and the web cockpit |
 | [`spacedeck watch`](#spacedeck-watch) | Attach supervision to a running gang |
+| [`spacedeck sessions`](#spacedeck-sessions) | List the terminal sessions on each host |
+| [`spacedeck peek`](#spacedeck-peek) | Read a session's visible pane without attaching to it |
+| [`spacedeck watch-session`](#spacedeck-watch-session) | Follow a session's pane, printing it when it changes |
+| [`spacedeck attach`](#spacedeck-attach) | Print the command that attaches a terminal to a session |
 | [`spacedeck config`](#spacedeck-config) | Inspect and validate the configuration |
 
 ### `spacedeck status`
@@ -351,6 +355,75 @@ $ spacedeck watch [OPTIONS] <GANG-ID>
 | `<GANG-ID>` | The gang's name, as its `[manifest] name` gives it<br><br>Required. |
 | `--on <SET>` | Host-set expression to search. Defaults to `@all`<br><br>Default: `@all` |
 | `--interval <SECS>` | Seconds between polls<br><br>Default: `2` |
+| `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
+| `--json` | Emit machine-readable output<br><br>Default: `false` |
+| `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
+| `-h, --help` | Print help (see a summary with '-h') |
+
+### `spacedeck sessions`
+
+List the terminal sessions on each host
+
+```console
+$ spacedeck sessions [OPTIONS]
+```
+
+| Option | Description |
+|--------|-------------|
+| `--on <SET>` | Host-set expression. Defaults to `@all`<br><br>Default: `@all` |
+| `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
+| `--json` | Emit machine-readable output<br><br>Default: `false` |
+| `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
+| `-h, --help` | Print help (see a summary with '-h') |
+
+### `spacedeck peek`
+
+Read a session's visible pane without attaching to it
+
+```console
+$ spacedeck peek [OPTIONS] <HOST/SESSION>
+```
+
+| Option | Description |
+|--------|-------------|
+| `<HOST/SESSION>` | The session, as `<host>/<session>`<br><br>Required. |
+| `--lines <N>` | How many lines of the pane to return<br><br>Default: `200` |
+| `--backend <NAME>` | Which multiplexer, when a host has the same name in both.<br><br>Rarely needed: the session is found by listing, and a name that is unambiguous needs no help. |
+| `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
+| `--json` | Emit machine-readable output<br><br>Default: `false` |
+| `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
+| `-h, --help` | Print help (see a summary with '-h') |
+
+### `spacedeck watch-session`
+
+Follow a session's pane, printing it when it changes
+
+```console
+$ spacedeck watch-session [OPTIONS] <HOST/SESSION>
+```
+
+| Option | Description |
+|--------|-------------|
+| `<HOST/SESSION>` | The session, as `<host>/<session>`<br><br>Required. |
+| `--lines <N>` | How many lines of the pane to return<br><br>Default: `200` |
+| `--backend <NAME>` | Which multiplexer, when a host has the same name in both |
+| `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
+| `--json` | Emit machine-readable output<br><br>Default: `false` |
+| `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
+| `-h, --help` | Print help (see a summary with '-h') |
+
+### `spacedeck attach`
+
+Print the command that attaches a terminal to a session
+
+```console
+$ spacedeck attach [OPTIONS] <HOST[/SESSION]>
+```
+
+| Option | Description |
+|--------|-------------|
+| `<HOST[/SESSION]>` | The session, as `<host>` or `<host>/<session>`<br><br>Required. |
+| `--exec` | Run the printed command instead of printing it<br><br>Default: `false` |
 | `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |

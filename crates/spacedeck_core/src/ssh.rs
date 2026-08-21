@@ -1047,6 +1047,70 @@ Host *
 
     #[tokio::test]
     #[ignore = "needs a real sshd; set SPACEDECK_LIVE_HOST"]
+    async fn sessions_are_listed_and_peeked_over_ssh() {
+        // the session layer against a real machine. The reference host runs zellij *and*
+        // several tmux sessions, which is the case that makes the adapter
+        // worth having rather than a place to put one implementation.
+        let Some(host) = live_host() else {
+            eprintln!("skipping: SPACEDECK_LIVE_HOST is not set");
+            return;
+        };
+        let user = std::env::var("USER").unwrap_or_else(|_| "root".to_owned());
+        let transport = SshTransport::from_user_config(user);
+        let client = crate::jobs::JobClient::new(&transport);
+
+        let sessions = client.sessions(&host).await.unwrap();
+        if sessions.is_empty() {
+            eprintln!("skipping the peek: the live host has no sessions");
+            return;
+        }
+
+        // Whatever the host has, it must be self-consistent: a name, a backend
+        // that round-trips through its own spelling, and a creation time that
+        // is not in the future.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        for session in &sessions {
+            assert!(!session.name.is_empty());
+            assert_eq!(
+                crate::session::Backend::parse(session.backend.as_str()),
+                Some(session.backend)
+            );
+            if let Some(created) = session.created_unix {
+                // Allow a minute of clock skew between the two machines; a
+                // session created hours from now means the age parser is wrong.
+                assert!(
+                    created <= now + 60,
+                    "session {} was created in the future",
+                    session.name
+                );
+            }
+        }
+
+        // And a peek reads a pane without joining anything. A live session may
+        // legitimately be showing nothing, so this asserts on the round trip
+        // rather than on the content.
+        let live = sessions.iter().find(|s| !s.exited).unwrap();
+        client
+            .peek(&host, live.backend, &live.name, 20)
+            .await
+            .unwrap();
+
+        // The listing is still there afterwards, with the same session in it —
+        // a peek that had attached, resized or killed something would show up
+        // here.
+        let after = client.sessions(&host).await.unwrap();
+        assert!(
+            after
+                .iter()
+                .any(|s| s.name == live.name && s.backend == live.backend),
+            "peeking changed what the host reports"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a real sshd; set SPACEDECK_LIVE_HOST"]
     async fn a_job_survives_the_whole_round_trip_over_ssh() {
         // The one test that exercises the job recipe through the transport it
         // was designed for. The local lifecycle suite covers the semantics; what

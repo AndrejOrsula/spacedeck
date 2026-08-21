@@ -54,6 +54,9 @@ pub enum JobClientError {
     /// A response could not be parsed.
     #[error(transparent)]
     Job(#[from] crate::job::JobError),
+    /// The session layer refused, or could not read what came back.
+    #[error(transparent)]
+    Session(#[from] crate::session::SessionError),
     /// The host cannot carry detached jobs, and the caller did not opt in.
     ///
     /// Not something to try harder at: without a second session the supervisor
@@ -417,6 +420,67 @@ impl<'a> JobClient<'a> {
                 Err(error)
             }
         }
+    }
+
+    /// Lists the multiplexer sessions on one host.
+    ///
+    /// Sessions are not jobs and this method changes nothing: it is here rather
+    /// than in a client of its own because the probe cache, the wire encoding
+    /// and the connection pool are all already here, and a second client would
+    /// mean a second probe of every host to learn the same three facts.
+    ///
+    /// # Errors
+    ///
+    /// [`JobClientError::Transport`] for anything the network did.
+    pub async fn sessions(
+        &self,
+        host: &Host,
+    ) -> Result<Vec<crate::session::Session>, JobClientError> {
+        let context = self.context(host).await?;
+        let out = self
+            .exec(
+                host,
+                &context,
+                "sessions",
+                &crate::session::list_script(),
+                None,
+            )
+            .await?;
+        // The fallback clock is this machine's, and it is used only when the
+        // target could not report its own — which is why it is passed in
+        // rather than reached for inside the parser.
+        Ok(crate::session::parse_list(&out, now_unix()))
+    }
+
+    /// Reads a session's visible pane without attaching to it.
+    ///
+    /// Read-only in both backends. An agent calling this cannot move the focus
+    /// of whoever is sitting at that machine, which is the property that makes
+    /// it safe to expose over MCP without a plan-then-confirm rail.
+    ///
+    /// # Errors
+    ///
+    /// [`JobClientError::Session`] for a name no multiplexer could have made or
+    /// a response that is not a pane, [`JobClientError::Transport`] otherwise.
+    pub async fn peek(
+        &self,
+        host: &Host,
+        backend: crate::session::Backend,
+        name: &str,
+        lines: u32,
+    ) -> Result<Vec<u8>, JobClientError> {
+        crate::session::check_name(name)?;
+        let context = self.context(host).await?;
+        let out = self
+            .exec(
+                host,
+                &context,
+                "peek",
+                &crate::session::peek_script(backend, name, lines),
+                None,
+            )
+            .await?;
+        Ok(crate::session::parse_peek(&out, &host.name)?)
     }
 
     /// Polls one host: every job in its active index, plus any named extras.
@@ -1057,6 +1121,17 @@ fn release_script(slots: &[String], id: &JobId) -> String {
         let _ = writeln!(s, "rmdir {quoted} 2>/dev/null || true");
     }
     s
+}
+
+/// This machine's clock, in Unix seconds.
+///
+/// Only ever a *fallback*: a session's age is relative to the target's present,
+/// so the target reports its own clock in the same round trip and this is what
+/// is used when it could not.
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// The current time as RFC 3339, to the second.
