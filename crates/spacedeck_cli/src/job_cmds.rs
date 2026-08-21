@@ -274,14 +274,19 @@ pub async fn submit(
         .map_err(|e| format!("could not read {}: {e}", args.manifest.display()))?;
     let manifest =
         Manifest::from_toml(&text).map_err(|e| format!("{}: {e}", args.manifest.display()))?;
-    let planned = manifest
-        .expand(limits.max_jobs_per_manifest)
-        .map_err(|e| format!("{}: {e}", args.manifest.display()))?;
-
     let expression = args
         .on
         .clone()
         .unwrap_or_else(|| manifest.manifest.on.clone());
+
+    if manifest.manifest.kind == spacedeck::manifest::ManifestKind::Gang {
+        let hosts = hosts_for(&expression)?;
+        return submit_gang(cli, args, &manifest, &text, &hosts, hosts_for).await;
+    }
+
+    let planned = manifest
+        .expand(limits.max_jobs_per_manifest)
+        .map_err(|e| format!("{}: {e}", args.manifest.display()))?;
     let hosts = hosts_for(&expression)?;
 
     if args.plan {
@@ -1189,4 +1194,329 @@ fn axes_key(axes: &std::collections::BTreeMap<String, String>) -> String {
         .map(|(k, v)| format!("{k}={v}"))
         .collect::<Vec<_>>()
         .join("\u{1f}")
+}
+
+/// Prints the rank-to-host map and the peer addresses before anything launches.
+///
+/// The peer map is printed *before* launch on purpose. A wrong peer address
+/// does not fail — the gang starts and hangs at rendezvous, and the design guarantees
+/// spacedeck cannot see why — so this is the last moment anyone can notice.
+fn show_admission(
+    cli: &crate::Cli,
+    manifest: &Manifest,
+    plan: &spacedeck::gang::GangPlan,
+    admission: &spacedeck::gang::Admission,
+) {
+    if cli.json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema": spacedeck::contract::SCHEMA,
+                "ok": true,
+                "command": "submit",
+                "kind": "gang",
+                "gang": manifest.manifest.name,
+                "world_size": admission.world_size,
+                "asked_for": plan.workers,
+                "coord": format!("{}:{}", admission.coord_addr, admission.coord_port),
+                "peers": admission.peers,
+                "assignments": admission.assignments.iter().map(|a| serde_json::json!({
+                    "rank": a.rank,
+                    "host": a.host,
+                    "local_rank": a.local_rank,
+                    "slots": a.slots,
+                })).collect::<Vec<_>>(),
+            })
+        );
+        return;
+    }
+    println!(
+        "gang {} — {} rank(s) admitted of {} asked for",
+        manifest.manifest.name, admission.world_size, plan.workers
+    );
+    for assignment in &admission.assignments {
+        println!(
+            "  rank {:>2} -> {:<12} local_rank={} slots={}",
+            assignment.rank, assignment.host, assignment.local_rank, assignment.slots
+        );
+    }
+    println!("  coord {}:{}", admission.coord_addr, admission.coord_port);
+    println!("  peers {}", admission.peers.join(", "));
+}
+
+/// `spacedeck submit` for a gang manifest.
+///
+/// Admission is all-or-nothing, so this is a different shape from the matrix
+/// path: place every rank or place none, then launch what was admitted with its
+/// rendezvous environment.
+async fn submit_gang(
+    cli: &crate::Cli,
+    args: &SubmitArgs,
+    manifest: &Manifest,
+    args_manifest_text: &str,
+    hosts: &[Host],
+    hosts_for: &dyn Fn(&str) -> Result<Vec<Host>, String>,
+) -> Result<ExitCode, String> {
+    use spacedeck::gang::{GangPlan, OnWorkerExit};
+
+    let plan = GangPlan::from_manifest(manifest).map_err(|e| e.to_string())?;
+    manifest
+        .validate()
+        .map_err(|e| format!("{}: {e}", args.manifest.display()))?;
+
+    let transport = crate::transport_for(cli)?;
+    let client = JobClient::new(&transport);
+
+    // Capacity comes from the hosts, exactly as it does for a matrix.
+    let mut candidates = Vec::with_capacity(hosts.len());
+    for host in hosts {
+        // An unreachable host contributes no capacity rather than failing
+        // the admission: it is simply not a candidate this round.
+        let free = client.occupancy(host).await.map_or(0, |o| o.free());
+        candidates.push((host.clone(), free));
+    }
+
+    // Host-set resolution stays in the CLI; the planner only ever asks whether
+    // a given host satisfies a given expression.
+    let satisfies = |expression: &str, host: &Host| {
+        hosts_for(expression).is_ok_and(|matched| matched.iter().any(|h| h.name == host.name))
+    };
+    let admission = plan
+        .admit(&candidates, &satisfies)
+        .map_err(|e| e.to_string())?;
+
+    show_admission(cli, manifest, &plan, &admission);
+    if args.plan {
+        return Ok(ExitCode::Success);
+    }
+
+    // Store the manifest before launching, not after: `watch` needs it to
+    // supervise, and a gang launched with a `kill` policy that nothing can
+    // supervise is the failure this whole path exists to avoid.
+    if let Some(home) = spacedeck::token::home(&manifest.manifest.name, hosts) {
+        if client
+            .store_manifest(home, &manifest.manifest.name, args_manifest_text)
+            .await
+            .is_err()
+            && !cli.json
+        {
+            eprintln!(
+                "spacedeck: could not store the manifest on {}; `watch` will not find this gang",
+                home.name
+            );
+        }
+    }
+
+    let launched = client
+        .launch_gang(
+            hosts,
+            &plan,
+            &admission,
+            &manifest.manifest.name,
+            manifest
+                .manifest
+                .log_cap_bytes
+                .unwrap_or(spacedeck::launch::DEFAULT_LOG_CAP_BYTES),
+            args.allow_degraded,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if cli.json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema": spacedeck::contract::SCHEMA,
+                "ok": true,
+                "command": "submit",
+                "kind": "gang",
+                "gang": manifest.manifest.name,
+                "launched": launched.iter().map(|(rank, host, id)| serde_json::json!({
+                    "rank": rank, "host": host, "job_id": id,
+                })).collect::<Vec<_>>(),
+                "supervised": args.drain,
+                "note": if plan.on_worker_exit == OnWorkerExit::Kill && !args.drain {
+                    "on_worker_exit = \"kill\" needs a live client; run `spacedeck watch` \
+                     or this gang is unsupervised"
+                } else {
+                    ""
+                },
+            })
+        );
+    } else {
+        for (rank, host, id) in &launched {
+            println!("placed  rank {rank}  {host}  {id}");
+        }
+        if plan.on_worker_exit == OnWorkerExit::Kill && !args.drain {
+            // Stated rather than implied: with nobody polling, there is nobody
+            // to notice a worker dying at 2 a.m. and nobody to act.
+            println!(
+                "warning: on_worker_exit = \"kill\" needs a live client to enforce it. \
+                 This gang is unsupervised until someone runs `spacedeck watch {}`.",
+                manifest.manifest.name
+            );
+        }
+    }
+    Ok(ExitCode::Success)
+}
+
+/// Arguments for `watch`.
+#[derive(Debug, Args)]
+pub struct WatchArgs {
+    /// The gang's name, as its `[manifest] name` gives it.
+    #[arg(value_name = "GANG-ID")]
+    pub gang_id: String,
+
+    /// Host-set expression to search. Defaults to `@all`.
+    #[arg(long, value_name = "SET", default_value = "@all")]
+    pub on: String,
+
+    /// Seconds between polls.
+    #[arg(long, value_name = "SECS", default_value_t = 2)]
+    pub interval: u64,
+}
+
+/// Prints what happened to the workers that ended, and what the policy will do.
+fn report_deaths(
+    cli: &crate::Cli,
+    gang_id: &str,
+    dead: &[&(String, spacedeck::JobMeta, spacedeck::job::JobStatus)],
+    policy: spacedeck::gang::OnWorkerExit,
+) {
+    use spacedeck::gang::OnWorkerExit;
+
+    for (host, meta, status) in dead {
+        let event = match policy {
+            OnWorkerExit::Kill => "worker_exited (killing the gang)",
+            OnWorkerExit::Notify => "worker_exited (survivors left running)",
+            OnWorkerExit::Ignore => "worker_exited (ignored)",
+        };
+        if cli.json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "schema": spacedeck::contract::SCHEMA,
+                    "type": "worker_exited",
+                    "gang_id": gang_id,
+                    "job_id": meta.job_id,
+                    "host": host,
+                    "rank": meta.axes.get("rank"),
+                    "status": status.to_string(),
+                    "policy": format!("{policy:?}"),
+                })
+            );
+        } else {
+            println!(
+                "{event}: rank {} on {host} is {status}",
+                meta.axes.get("rank").map_or("?", String::as_str)
+            );
+        }
+    }
+}
+
+/// `spacedeck watch` — attaches supervision to a running gang.
+///
+/// Supervision is client-attached, and that is a limitation rather than an
+/// implementation detail. The design forbids a health RPC into the application and
+/// The design forbids a daemon on the target, so with nobody polling there is nobody
+/// to notice a worker dying at 2 a.m. and nobody to act on it. `on_worker_exit`
+/// means "while someone is watching", and this is the someone.
+///
+/// # Errors
+///
+/// When the gang cannot be found on any host in the set.
+pub async fn watch(cli: &crate::Cli, args: &WatchArgs, hosts: &[Host]) -> Result<ExitCode, String> {
+    use spacedeck::gang::{GangPlan, OnWorkerExit};
+
+    let transport = crate::transport_for(cli)?;
+    let client = JobClient::new(&transport);
+
+    let Some((found_on, text)) = client
+        .find_manifest(hosts, &args.gang_id)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        return Err(format!(
+            "no stored manifest {:?} on any host matching {}",
+            args.gang_id, args.on
+        ));
+    };
+    let manifest = Manifest::from_toml(&text).map_err(|e| e.to_string())?;
+    let plan = GangPlan::from_manifest(&manifest).map_err(|e| e.to_string())?;
+
+    if !cli.json {
+        println!(
+            "watching gang {} (read from {found_on}); policy on_worker_exit = {:?}",
+            args.gang_id, plan.on_worker_exit
+        );
+    }
+
+    let interval = std::time::Duration::from_secs(args.interval.max(1));
+    loop {
+        let members = client
+            .jobs_of_manifest(hosts, &args.gang_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        if members.is_empty() {
+            return Err(format!(
+                "gang {} has no jobs on that host set",
+                args.gang_id
+            ));
+        }
+
+        let dead: Vec<_> = members
+            .iter()
+            .filter(|(_, _, status)| status.is_terminal())
+            .collect();
+        let alive = members.len() - dead.len();
+
+        if dead.is_empty() {
+            tokio::time::sleep(interval).await;
+            continue;
+        }
+
+        report_deaths(cli, &args.gang_id, &dead, plan.on_worker_exit);
+
+        match plan.on_worker_exit {
+            OnWorkerExit::Kill => {
+                // A gang whose members are all finished is a gang that
+                // succeeded, not one to kill. The policy is about a worker
+                // dying *while others still run*.
+                if alive == 0 {
+                    if !cli.json {
+                        println!("gang {} is complete", args.gang_id);
+                    }
+                    return Ok(ExitCode::Success);
+                }
+                for (host_name, meta, status) in &members {
+                    if status.is_terminal() {
+                        continue;
+                    }
+                    if let Some(host) = hosts.iter().find(|h| &h.name == host_name) {
+                        let _ = client
+                            .cancel(
+                                host,
+                                &meta.job_id,
+                                spacedeck::launch::DEFAULT_KILL_GRACE_SECS,
+                            )
+                            .await;
+                    }
+                }
+                if !cli.json {
+                    println!("gang {} failed: {} survivor(s) killed", args.gang_id, alive);
+                }
+                return Ok(ExitCode::PartialFailure);
+            }
+            OnWorkerExit::Notify | OnWorkerExit::Ignore => {
+                if alive == 0 {
+                    return Ok(if members.iter().all(|(_, _, s)| s.is_success()) {
+                        ExitCode::Success
+                    } else {
+                        ExitCode::PartialFailure
+                    });
+                }
+                tokio::time::sleep(interval).await;
+            }
+        }
+    }
 }

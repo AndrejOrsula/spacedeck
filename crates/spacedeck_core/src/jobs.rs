@@ -768,6 +768,161 @@ impl<'a> JobClient<'a> {
         Ok(launch::parse_foreign_jobs(&out))
     }
 
+    /// Launches an admitted gang, rank by rank.
+    ///
+    /// Launching is **not atomic and the design says so**: admission is
+    /// all-or-nothing, but N workers are N independent SSH execs with no
+    /// two-phase commit. If one fails, the ranks already started are cancelled
+    /// unless the policy says to leave them — recorded as a defined state
+    /// rather than left as N orphans waiting on a `world_size` that will never
+    /// arrive.
+    ///
+    /// # Errors
+    ///
+    /// The first launch failure, after cleaning up whatever had started.
+    pub async fn launch_gang(
+        &self,
+        hosts: &[Host],
+        plan: &crate::gang::GangPlan,
+        admission: &crate::gang::Admission,
+        gang_id: &str,
+        log_cap_bytes: u64,
+        allow_degraded: bool,
+    ) -> Result<Vec<(u32, String, JobId)>, JobClientError> {
+        let mut launched: Vec<(u32, String, JobId)> = Vec::new();
+
+        for assignment in &admission.assignments {
+            let Some(host) = hosts.iter().find(|h| h.name == assignment.host) else {
+                continue;
+            };
+            let Some(requirement) = plan.ranks.iter().find(|r| r.rank == assignment.rank) else {
+                continue;
+            };
+
+            // Rank 0 gets a hostfile path; the others do not, because handing
+            // every worker a path only one of them has invites a confusing
+            // failure.
+            let hostfile = if assignment.rank == 0 {
+                self.context(host)
+                    .await
+                    .ok()
+                    .map(|c| format!("{}/hostfile", c.state_root.path()))
+            } else {
+                None
+            };
+
+            let mut vars = admission.rendezvous(gang_id, assignment.rank, plan.worker_port_base);
+            vars.insert("host".to_owned(), host.name.clone());
+            // The id is not minted until `submit`, so `{job_id}` resolves to the
+            // gang's id here rather than to nothing. A rank that names its own
+            // artifacts still gets something unique, because the rank is in the
+            // tag.
+            vars.insert(
+                "job_id".to_owned(),
+                format!("{gang_id}-r{}", assignment.rank),
+            );
+
+            let rendered =
+                match crate::manifest::render_job(&requirement.job, &plan.name, vars.clone()) {
+                    Ok(rendered) => rendered,
+                    Err(error) => {
+                        self.unwind_gang(hosts, &launched, plan).await;
+                        return Err(JobClientError::NoSuchJob {
+                            id: format!("{gang_id} rank {}", assignment.rank),
+                            host: host.name.clone(),
+                            message: error.to_string(),
+                        });
+                    }
+                };
+
+            let mut env = rendered.env;
+            for (key, value) in admission.environment(
+                gang_id,
+                assignment.rank,
+                plan.worker_port_base,
+                hostfile.as_deref(),
+            ) {
+                env.insert(key, value);
+            }
+
+            let request = SubmitRequest {
+                command: rendered.command,
+                cwd: rendered.cwd,
+                env,
+                tag: rendered
+                    .tag
+                    .or_else(|| Some(format!("{}-r{}", plan.name, assignment.rank))),
+                manifest_id: Some(plan.name.clone()),
+                axes: std::collections::BTreeMap::from([
+                    ("rank".to_owned(), assignment.rank.to_string()),
+                    ("role".to_owned(), requirement.role.to_string()),
+                ]),
+                slots: assignment.slots,
+                log_cap_bytes,
+                allow_degraded,
+            };
+
+            match self.submit(host, &request).await {
+                Ok(id) => launched.push((assignment.rank, host.name.clone(), id)),
+                Err(error) => {
+                    self.unwind_gang(hosts, &launched, plan).await;
+                    return Err(error);
+                }
+            }
+        }
+
+        // The hostfile lands after the launch rather than before, because it
+        // names the hosts that actually took ranks.
+        if let Some((_, host_name, _)) = launched.iter().find(|(rank, _, _)| *rank == 0) {
+            if let Some(host) = hosts.iter().find(|h| &h.name == host_name) {
+                let _ = self.write_hostfile(host, &admission.hostfile()).await;
+            }
+        }
+        Ok(launched)
+    }
+
+    /// Cancels the ranks that had started when a gang launch failed.
+    async fn unwind_gang(
+        &self,
+        hosts: &[Host],
+        launched: &[(u32, String, JobId)],
+        plan: &crate::gang::GangPlan,
+    ) {
+        if plan.on_worker_exit == crate::gang::OnWorkerExit::Ignore {
+            // The one policy that says to leave survivors alone means exactly
+            // that, including here.
+            return;
+        }
+        for (_, host_name, id) in launched {
+            if let Some(host) = hosts.iter().find(|h| &h.name == host_name) {
+                let _ = self
+                    .cancel(host, id, crate::launch::DEFAULT_KILL_GRACE_SECS)
+                    .await;
+            }
+        }
+    }
+
+    /// Writes rank 0's mpirun hostfile into the state root.
+    async fn write_hostfile(&self, host: &Host, contents: &str) -> Result<(), JobClientError> {
+        let context = self.context(host).await?;
+        let script = Script::new([
+            "sh",
+            "-c",
+            &format!(
+                "mkdir -p {root} && cat >{root}/hostfile",
+                root = crate::render::sh_quote(context.state_root.path())
+            ),
+        ]);
+        let command = context
+            .wire
+            .render_script(&script)
+            .map_err(|e| JobClientError::Launch(crate::launch::LaunchError::from(e)))?;
+        self.transport
+            .exec(host, &command, Some(contents.as_bytes()))
+            .await?;
+        Ok(())
+    }
+
     /// Reclaims every lease held by a job that is gone.
     ///
     /// Only the supervisor releases a lease in the normal case, because it

@@ -479,6 +479,12 @@ impl Manifest {
     fn vocabulary(&self) -> BTreeSet<String> {
         let mut set: BTreeSet<String> = BUILTIN_VARS.iter().map(|s| (*s).to_owned()).collect();
         set.extend(self.matrix.keys().cloned());
+        // A gang's rendezvous facts are only variables inside a gang, which is
+        // what lets a matrix manifest say "`{rank}` is a gang variable" rather
+        // than the less useful "unknown variable".
+        if self.manifest.kind == ManifestKind::Gang {
+            set.extend(GANG_VARS.iter().map(|s| (*s).to_owned()));
+        }
         set
     }
 
@@ -590,61 +596,75 @@ impl PlannedJob {
         let mut vars: BTreeMap<String, String> = self.axes.clone();
         vars.insert("job_id".to_owned(), job_id.to_owned());
         vars.insert("host".to_owned(), host.to_owned());
-
-        // The tag is resolved first and then joins the vocabulary, so a command
-        // can name its own job — the mechanism behind collision-free artifact
-        // paths (09/).
-        let tag = if let Some(template) = &manifest.job.tag {
-            let rendered = substitute(template, "tag", &vars)?;
-            vars.insert("tag".to_owned(), rendered.clone());
-            Some(rendered)
-        } else {
-            // A manifest with no tag still has to answer `{tag}`, because a
-            // command may reference it. The job id is the only label that is
-            // certainly unique, which is what a tag is for.
-            vars.insert("tag".to_owned(), job_id.to_owned());
-            None
-        };
-
-        let command = match manifest.job.command.as_ref() {
-            Some(Command::Argv(argv)) => RenderedCommand::Argv(
-                argv.iter()
-                    .enumerate()
-                    .map(|(i, element)| substitute(element, &format!("command[{i}]"), &vars))
-                    .collect::<Result<Vec<_>, _>>()?,
-            ),
-            Some(Command::Shell(text)) => {
-                RenderedCommand::Shell(substitute(text, "command", &vars)?)
-            }
-            None => {
-                return Err(ManifestError::NoCommand {
-                    name: manifest.manifest.name.clone(),
-                })
-            }
-        };
-
-        let cwd = manifest
-            .job
-            .cwd
-            .as_ref()
-            .map(|c| substitute(c, "cwd", &vars))
-            .transpose()?;
-
-        let mut env = BTreeMap::new();
-        for (key, value) in &manifest.job.env {
-            env.insert(
-                key.clone(),
-                substitute(value, &format!("env.{key}"), &vars)?,
-            );
-        }
-
-        Ok(RenderedJob {
-            cwd,
-            command,
-            env,
-            tag,
-        })
+        render_job(&manifest.job, &manifest.manifest.name, vars)
     }
+}
+
+/// Resolves one job specification against a variable set.
+///
+/// Shared by the matrix path and the gang path, which differ only in what they
+/// put in `vars` — axis values on one side, rendezvous facts on the other. One
+/// renderer means a template accepted by `--plan` cannot be rejected at launch
+/// by a second, subtly different one.
+///
+/// # Errors
+///
+/// [`ManifestError::UnknownVariable`], [`ManifestError::UnbalancedBrace`] or
+/// [`ManifestError::NoCommand`].
+pub fn render_job(
+    spec: &JobSpec,
+    manifest_name: &str,
+    mut vars: BTreeMap<String, String>,
+) -> Result<RenderedJob, ManifestError> {
+    // The tag is resolved first and then joins the vocabulary, so a command can
+    // name its own job — the mechanism behind collision-free artifact paths.
+    let tag = if let Some(template) = &spec.tag {
+        let rendered = substitute(template, "tag", &vars)?;
+        vars.insert("tag".to_owned(), rendered.clone());
+        Some(rendered)
+    } else {
+        // A specification with no tag still has to answer `{tag}`, because a
+        // command may reference it.
+        let fallback = vars.get("job_id").cloned().unwrap_or_default();
+        vars.insert("tag".to_owned(), fallback);
+        None
+    };
+
+    let command = match spec.command.as_ref() {
+        Some(Command::Argv(argv)) => RenderedCommand::Argv(
+            argv.iter()
+                .enumerate()
+                .map(|(i, element)| substitute(element, &format!("command[{i}]"), &vars))
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        Some(Command::Shell(text)) => RenderedCommand::Shell(substitute(text, "command", &vars)?),
+        None => {
+            return Err(ManifestError::NoCommand {
+                name: manifest_name.to_owned(),
+            })
+        }
+    };
+
+    let cwd = spec
+        .cwd
+        .as_ref()
+        .map(|c| substitute(c, "cwd", &vars))
+        .transpose()?;
+
+    let mut env = BTreeMap::new();
+    for (key, value) in &spec.env {
+        env.insert(
+            key.clone(),
+            substitute(value, &format!("env.{key}"), &vars)?,
+        );
+    }
+
+    Ok(RenderedJob {
+        cwd,
+        command,
+        env,
+        tag,
+    })
 }
 
 /// Whether `name` is a portable environment variable name.

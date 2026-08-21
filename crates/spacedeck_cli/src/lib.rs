@@ -91,6 +91,8 @@ enum Command {
     Resume(job_cmds::ResumeArgs),
     /// Serve the MCP tool interface to callers.
     Mcp(McpArgs),
+    /// Attach supervision to a running gang.
+    Watch(job_cmds::WatchArgs),
     /// Inspect and validate the configuration.
     #[command(subcommand)]
     Config(ConfigCommand),
@@ -295,6 +297,10 @@ async fn run_command(cli: &Cli) -> Result<ExitCode, String> {
             job_cmds::resume(cli, args, &hosts, &config.limits).await
         }
         Command::Mcp(args) => cmd_mcp(cli, args).await,
+        Command::Watch(args) => {
+            let hosts = hosts_matching(cli, &args.on)?;
+            job_cmds::watch(cli, args, &hosts).await
+        }
         Command::Sync(args) => {
             let (config, _) = load(cli)?;
             let resolve = |expression: &str| hosts_matching(cli, expression);

@@ -59,6 +59,16 @@ const ERROR_ENUMS: &[(&str, &str, &str)] = &[
         "spacedeck_core::launch",
     ),
     (
+        "crates/spacedeck_core/src/gang.rs",
+        "GangError",
+        "spacedeck_core::gang",
+    ),
+    (
+        "crates/spacedeck_core/src/gang.rs",
+        "AdmissionFailure",
+        "spacedeck_core::gang",
+    ),
+    (
         "crates/spacedeck_core/src/plan.rs",
         "PlanError",
         "spacedeck_core::plan",

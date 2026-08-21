@@ -110,6 +110,32 @@ Declared in `spacedeck_core::launch` (`crates/spacedeck_core/src/launch.rs`).
 | `Metadata { message }` | `cannot serialise job metadata: {message}` | The job's own metadata could not be serialised. |
 | `TerminatorCollision { terminator }` | `the command contains the generated here-document terminator {terminator:?}` | A generated script would have contained its own here-document terminator.<br><br>Only reachable from the shell command form, where the user supplies raw text. Refused rather than escaped: a here-document has no escaping, so the alternative is a script that silently ends early. |
 
+## `GangError`
+
+Errors from gang planning.
+
+Declared in `spacedeck_core::gang` (`crates/spacedeck_core/src/gang.rs`).
+
+| Variant | Message | When it fires |
+|---------|---------|---------------|
+| `NotAGang { name }` | `manifest {name:?} is kind = "matrix"; gang planning needs kind = "gang"` | The manifest is not a gang. |
+| `NoWorkers { name }` | `gang {name:?} declares no workers` | `workers` was absent or zero. |
+| `QuorumTooLarge { name, min_workers, workers }` | `gang {name:?} wants a quorum of {min_workers} from only {workers} worker(s)` | `min_workers` exceeds `workers`. |
+| `BadRankKey { name, key }` | `gang {name:?} has a rank block keyed {key:?}, which is not a rank, `N..`, or `N..M`` | A `[rank.*]` key is not a rank or a rank range. |
+| `BadValue { name, key, value, accepted }` | `gang {name:?}: {key} = {value:?} is not one of {accepted}` | An enumerated value was not one of the accepted spellings. |
+
+## `AdmissionFailure`
+
+Why admission could not place a gang.
+
+Declared in `spacedeck_core::gang` (`crates/spacedeck_core/src/gang.rs`).
+
+| Variant | Message | When it fires |
+|---------|---------|---------------|
+| `BelowQuorum { admitted, needed }` | `only {admitted} of {needed} rank(s) could be placed; the gang waits rather than launching partially` | Fewer ranks could be placed than the quorum requires.<br><br>The gang waits whole rather than launching partially: a fragment sits forever on a `world_size` that will never arrive. |
+| `NoPeerAddress { host, addr }` | `host {host} has no peer_addr, and its addr {addr:?} is a bare name that other targets may not resolve; set peer_addr in the inventory` | An admitted host has no address other targets could use.<br><br>Refused rather than attempted, because the alternative is a gang that launches and hangs at rendezvous with no spacedeck-visible cause. |
+| `RankUnplaceable { rank, constraint }` | `rank {rank} requires {constraint}, which no host with room satisfies; the gang waits rather than misplacing it` | A rank's hard placement constraint could not be met.<br><br>Hard on purpose: a `[rank.0] on = "edge"` that degrades to "anywhere" strands the coordinator on a Queue while the big GPU idles. |
+
 ## `PlanError`
 
 Errors from the plan store.

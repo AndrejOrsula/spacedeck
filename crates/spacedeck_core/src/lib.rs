@@ -22,6 +22,7 @@ pub mod render;
 // state is a type, and the target-side recipe is generated text. None of it
 // touches an operating system, which is what makes the whole engine testable
 // by reading what it produced rather than by running it somewhere.
+pub mod gang;
 pub mod job;
 pub mod launch;
 pub mod manifest;
