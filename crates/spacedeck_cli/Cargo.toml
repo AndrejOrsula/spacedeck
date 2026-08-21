@@ -28,6 +28,7 @@ doc = false
 
 [dependencies]
 spacedeck.workspace = true
+spacedeck_server.workspace = true
 
 clap.workspace = true
 serde.workspace = true

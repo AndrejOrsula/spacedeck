@@ -110,6 +110,33 @@ Declared in `spacedeck_core::launch` (`crates/spacedeck_core/src/launch.rs`).
 | `Metadata { message }` | `cannot serialise job metadata: {message}` | The job's own metadata could not be serialised. |
 | `TerminatorCollision { terminator }` | `the command contains the generated here-document terminator {terminator:?}` | A generated script would have contained its own here-document terminator.<br><br>Only reachable from the shell command form, where the user supplies raw text. Refused rather than escaped: a here-document has no escaping, so the alternative is a script that silently ends early. |
 
+## `PlanError`
+
+Errors from the plan store.
+
+Declared in `spacedeck_core::plan` (`crates/spacedeck_core/src/plan.rs`).
+
+| Variant | Message | When it fires |
+|---------|---------|---------------|
+| `Unknown { token }` | `plan token {token:?} is unknown, already used, or revoked` | No such token, or it has already been spent.<br><br>The two are deliberately one error: a token is one-shot, so "already used" and "never existed" are the same answer to the only question that matters — this call is not authorised. |
+| `Expired { token }` | `plan token {token:?} expired; make the plan again and re-read it` | The token was valid but is past its lifetime. |
+| `WrongAction { token, minted_for, offered_for }` | `plan token {token:?} was minted for {minted_for:?}, not {offered_for:?}` | The token was minted for a different verb. |
+| `Io { path, message }` | `cannot use the plan store at {path}: {message}` | The store could not be read or written. |
+
+## `SyncError`
+
+Errors from the sync layer.
+
+Declared in `spacedeck_core::sync` (`crates/spacedeck_core/src/sync.rs`).
+
+| Variant | Message | When it fires |
+|---------|---------|---------------|
+| `NoSuchProfile { name, known }` | `no sync profile named {name:?}; known profiles: {known}` | The named profile is not in the configuration. |
+| `Incomplete { name, direction, missing }` | `sync profile {name:?} is a {direction} but has no {missing}` | A profile is missing a key its direction requires. |
+| `MalformedEndpoint { name, field, value }` | `sync profile {name:?}: {field} = {value:?} is not <host-set>:<path>` | A remote endpoint is not `<host-set>:<path>`. |
+| `UnknownVariable { name, value, variable }` | `sync profile {name:?}: into = {value:?} uses {{{variable}}}, which is not a variable here (only {{host}} is)` | A pull profile's `into` uses a variable that does not exist. |
+| `NotRunnable { message }` | `could not run rsync: {message}` | `rsync` could not be started. |
+
 ## `JobError`
 
 Errors from the job layer.

@@ -25,6 +25,7 @@ pub mod render;
 pub mod job;
 pub mod launch;
 pub mod manifest;
+pub mod plan;
 pub mod sync;
 pub mod token;
 

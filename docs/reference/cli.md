@@ -47,6 +47,7 @@ $ spacedeck [OPTIONS] <COMMAND>
 | [`spacedeck cancel`](#spacedeck-cancel) | Stop a job |
 | [`spacedeck sync`](#spacedeck-sync) | Run a named sync profile |
 | [`spacedeck resume`](#spacedeck-resume) | Re-adopt a half-drained manifest |
+| [`spacedeck mcp`](#spacedeck-mcp) | Serve the MCP tool interface to callers |
 | [`spacedeck config`](#spacedeck-config) | Inspect and validate the configuration |
 
 ### `spacedeck status`
@@ -277,6 +278,22 @@ $ spacedeck resume [OPTIONS] <MANIFEST-ID>
 | `--plan` | Show what would be re-queued, and exit<br><br>Default: `false` |
 | `--allow-degraded` | Place onto hosts probed `degraded`<br><br>Default: `false` |
 | `--max-parallel <N>` | Most jobs from this manifest running at once |
+| `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
+| `--json` | Emit machine-readable output<br><br>Default: `false` |
+| `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
+| `-h, --help` | Print help (see a summary with '-h') |
+
+### `spacedeck mcp`
+
+Serve the MCP tool interface to callers
+
+```console
+$ spacedeck mcp [OPTIONS]
+```
+
+| Option | Description |
+|--------|-------------|
+| `--stdio` | Speak MCP over stdin and stdout. Currently the only transport.<br><br>There is deliberately no `--http` here: one HTTP listener, and it lives in `serve`.<br><br>Default: `false` |
 | `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |

@@ -89,6 +89,8 @@ enum Command {
     Sync(job_cmds::SyncArgs),
     /// Re-adopt a half-drained manifest.
     Resume(job_cmds::ResumeArgs),
+    /// Serve the MCP tool interface to callers.
+    Mcp(McpArgs),
     /// Inspect and validate the configuration.
     #[command(subcommand)]
     Config(ConfigCommand),
@@ -135,6 +137,17 @@ struct RunArgs {
     /// The command, after `--`. Its argv is preserved exactly.
     #[arg(last = true, required = true, num_args = 1..)]
     argv: Vec<String>,
+}
+
+/// Arguments for `mcp`.
+#[derive(Debug, Args)]
+struct McpArgs {
+    /// Speak MCP over stdin and stdout. Currently the only transport.
+    ///
+    /// There is deliberately no `--http` here: one HTTP listener, and it lives
+    /// in `serve`.
+    #[arg(long)]
+    stdio: bool,
 }
 
 #[derive(Debug, Args)]
@@ -281,6 +294,7 @@ async fn run_command(cli: &Cli) -> Result<ExitCode, String> {
             let hosts = hosts_matching(cli, &args.on)?;
             job_cmds::resume(cli, args, &hosts, &config.limits).await
         }
+        Command::Mcp(args) => cmd_mcp(cli, args).await,
         Command::Sync(args) => {
             let (config, _) = load(cli)?;
             let resolve = |expression: &str| hosts_matching(cli, expression);
@@ -288,6 +302,26 @@ async fn run_command(cli: &Cli) -> Result<ExitCode, String> {
         }
         Command::Config(sub) => cmd_config(cli, sub).await,
     }
+}
+
+async fn cmd_mcp(cli: &Cli, args: &McpArgs) -> Result<ExitCode, String> {
+    if !args.stdio {
+        return Err(
+            "pass --stdio; it is currently the only transport, and HTTP lives in `serve`"
+                .to_owned(),
+        );
+    }
+    let (config, inventory) = load(cli)?;
+    let transport = transport(&config, false);
+    let plans = spacedeck::plan::PlanStore::discover()
+        .ok_or_else(|| "no home directory, so there is nowhere to keep plan tokens".to_owned())?;
+    let server = spacedeck_server::Spacedeck::new(config, inventory, transport, plans);
+    // stdout is the protocol channel from here on, so nothing else may print to
+    // it — a stray line makes the transport unparseable to the client.
+    spacedeck_server::serve_stdio(server)
+        .await
+        .map_err(|e| format!("the MCP server stopped: {e}"))?;
+    Ok(ExitCode::Success)
 }
 
 /// Resolves a host-set expression against the configured inventory.
