@@ -81,10 +81,27 @@ fn meta(id: &JobId, slots: Vec<String>) -> JobMeta {
 /// Runs a script the way a target would: through the base64 wire form, with a
 /// payload on stdin.
 fn run_wire(script: &str, stdin: &[u8]) -> (String, i32) {
+    run_wire_with_path(script, stdin, None)
+}
+
+/// Runs the wire form, optionally with a directory prepended to `PATH`.
+///
+/// The `PATH` hook exists for one test, and for a reason worth stating: GNU
+/// `base64 -d` writes the bytes it managed to decode *before* it reports that
+/// its input was malformed, so a recipe that quietly corrupts its own base64
+/// still produces the right answer on the machine this suite runs on. Every
+/// other decoder — BSD, macOS, busybox — is entitled to buffer and fail. The
+/// only way to test the property rather than the platform is to put a strict
+/// decoder in front.
+fn run_wire_with_path(script: &str, stdin: &[u8], prepend: Option<&Path>) -> (String, i32) {
     let wire = WireCommand::default().render(script);
-    let mut child = Command::new("sh")
-        .arg("-c")
-        .arg(&wire)
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(&wire);
+    if let Some(dir) = prepend {
+        let existing = std::env::var("PATH").unwrap_or_default();
+        command.env("PATH", format!("{}:{existing}", dir.display()));
+    }
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -240,6 +257,92 @@ fn the_environment_arrives_as_data_and_never_as_code() {
     // The env file holds secrets and is the reason the launcher sets umask 077.
     let mode = std::os::unix::fs::MetadataExt::mode(&std::fs::metadata(dir.join("env")).unwrap());
     assert_eq!(mode & 0o077, 0, "env file is group- or world-readable");
+}
+
+#[test]
+fn an_environment_value_survives_whatever_its_base64_padding_is() {
+    // The regression this exists for: the payload split each record with
+    // `IFS='='`, and field splitting drops a single trailing delimiter — so
+    // every value whose length is not a multiple of three arrived with its
+    // base64 padding removed. GNU `base64 -d` emits the decoded bytes before it
+    // complains, which is the only reason the suite stayed green; a decoder
+    // that fails cleanly would have turned those values into empty strings,
+    // and the channel exists to carry secrets.
+    //
+    // One value per residue class, so the case that broke cannot be the case
+    // nobody covers: length % 3 of 0, 1 and 2 produce zero, two and one `=`.
+    let cases = [
+        ("PAD_NONE", "abc"),         // YWJj      — no padding
+        ("PAD_ONE", "ab"),           // YWI=      — one
+        ("PAD_TWO", "a"),            // YQ==      — two
+        ("PAD_LONG", "hello there"), // aGVsbG8gdGhlcmU= — one, on a longer value
+        ("PAD_EQUALS", "k=v=w"),     // a value that contains the delimiter itself
+    ];
+
+    let sandbox = Sandbox::new("padding");
+    let root = sandbox.state_root();
+    let id = job_id('P');
+
+    let print = cases
+        .iter()
+        .map(|(name, _)| format!("printf '%s\\n' \"${name}\""))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let mut spec = LaunchSpec::new(
+        root.clone(),
+        id.clone(),
+        RenderedCommand::Argv(vec!["sh".to_owned(), "-c".to_owned(), print]),
+        meta(&id, Vec::new()),
+    );
+    spec.log_cap_bytes = 0;
+    for (name, value) in cases {
+        spec.env.insert(name.to_owned(), value.to_owned());
+    }
+
+    // A decoder that refuses malformed input, which is what every base64 other
+    // than GNU's is entitled to be. Without it this test passes against the
+    // defect it exists to catch.
+    let bin = sandbox.home.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let shim = bin.join("base64");
+    std::fs::write(
+        &shim,
+        "#!/bin/sh\n\
+         # Strict base64: refuse input whose length is not a multiple of four,\n\
+         # rather than decoding what can be decoded and complaining afterwards.\n\
+         if [ \"$1\" = -d ] || [ \"$1\" = -D ]; then\n\
+         \x20 SD_IN=$(cat)\n\
+         \x20 SD_LEN=${#SD_IN}\n\
+         \x20 if [ $((SD_LEN % 4)) -ne 0 ]; then\n\
+         \x20   echo 'strict base64: invalid input' >&2; exit 1\n\
+         \x20 fi\n\
+         \x20 printf %s \"$SD_IN\" | /usr/bin/base64 -d\n\
+         else\n\
+         \x20 exec /usr/bin/base64 \"$@\"\n\
+         fi\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&shim, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+
+    let rendered = launch(&spec).unwrap();
+    let (stdout, code) = run_wire_with_path(&rendered.script, &rendered.stdin, Some(&bin));
+    assert_eq!(code, 0, "{stdout}");
+    assert_eq!(
+        await_terminal(&root, &id, Duration::from_secs(20)),
+        JobStatus::Exited(0)
+    );
+
+    let dir = PathBuf::from(root.job_dir(&id));
+    let expected = cases.iter().fold(String::new(), |mut acc, (_, value)| {
+        acc.push_str(value);
+        acc.push('\n');
+        acc
+    });
+    assert_eq!(
+        std::fs::read_to_string(dir.join("stdout.log")).unwrap(),
+        expected,
+        "an environment value did not survive the stdin channel"
+    );
 }
 
 #[test]

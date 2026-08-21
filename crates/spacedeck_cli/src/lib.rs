@@ -341,7 +341,7 @@ async fn run_command(cli: &Cli) -> Result<ExitCode, String> {
         }
         Command::Resume(args) => {
             let (config, _) = load(cli)?;
-            let hosts = hosts_matching(cli, &args.on)?;
+            let hosts = exec_hosts_matching(cli, &args.on)?;
             job_cmds::resume(cli, args, &hosts, &config.limits).await
         }
         Command::Mcp(args) => cmd_mcp(cli, args).await,
@@ -474,6 +474,19 @@ fn hosts_matching(cli: &Cli, expression: &str) -> Result<Vec<spacedeck::Host>, S
     resolve_hosts(&set, &inventory, &config)
 }
 
+/// Resolves a host set for a verb that will run something on every host in it.
+///
+/// The extra step over [`hosts_matching`] is the `no-exec` refusal. Queries
+/// about jobs, telemetry and sync keep seeing tagged hosts — the tag says
+/// "do not run things here", not "pretend this machine does not exist".
+fn exec_hosts_matching(cli: &Cli, expression: &str) -> Result<Vec<spacedeck::Host>, String> {
+    let hosts = hosts_matching(cli, expression)?;
+    if let Some(refusal) = spacedeck::inventory::no_exec_refusal(&hosts) {
+        return Err(refusal);
+    }
+    Ok(hosts)
+}
+
 /// The transport the job verbs use.
 ///
 /// A free function rather than a method because the job module has no reason to
@@ -486,7 +499,7 @@ fn transport_for(cli: &Cli) -> Result<SshTransport, String> {
 async fn cmd_submit(cli: &Cli, args: &job_cmds::SubmitArgs) -> Result<ExitCode, String> {
     let (config, _) = load(cli)?;
     let limits = config.limits.clone();
-    let resolve = |expression: &str| hosts_matching(cli, expression);
+    let resolve = |expression: &str| exec_hosts_matching(cli, expression);
     let code = job_cmds::submit(cli, args, &resolve, &limits).await?;
     record(
         &AuditEntry::new(Face::Cli, "submit")
@@ -538,6 +551,9 @@ async fn cmd_run(cli: &Cli, args: &RunArgs) -> Result<ExitCode, String> {
     let (config, inventory) = load(cli)?;
     let set = HostSet::resolve(&args.on, &inventory, allowlist(cli)).map_err(|e| e.to_string())?;
     let hosts = resolve_hosts(&set, &inventory, &config)?;
+    if let Some(refusal) = spacedeck::inventory::no_exec_refusal(&hosts) {
+        return Err(refusal);
+    }
 
     let script = Script::new(args.argv.clone());
     let wire = WireCommand::default();

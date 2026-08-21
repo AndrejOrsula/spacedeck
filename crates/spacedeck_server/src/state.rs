@@ -129,6 +129,24 @@ impl Spacedeck {
             .collect()
     }
 
+    /// Resolves a host set for a verb that will run something on every host.
+    ///
+    /// [`Self::hosts`] with the `no-exec` refusal added. The tag means "do not
+    /// run things here" and not "hide this machine", so the read-only tools
+    /// keep using the plain resolver — a tagged login node should still appear
+    /// in `fleet_status` and still be a sync destination.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::hosts`], plus [`FaceError::Refused`] naming the tagged hosts.
+    pub fn exec_hosts(&self, expression: &str) -> Result<Vec<Host>, FaceError> {
+        let hosts = self.hosts(expression)?;
+        match spacedeck::inventory::no_exec_refusal(&hosts) {
+            Some(refusal) => Err(FaceError::Refused(refusal)),
+            None => Ok(hosts),
+        }
+    }
+
     /// Appends one audit record, best effort.
     ///
     /// A failure to write the audit is worth reporting but not worth aborting a

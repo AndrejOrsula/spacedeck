@@ -364,7 +364,13 @@ async fn place_round(
         };
         let host_name = host.name.clone();
 
-        let rendered = match job.render(manifest, "sd-pending", &host_name) {
+        // Minted here rather than inside `submit`, because `{job_id}` and the
+        // `{tag}` that falls back to it are resolved *now*. Rendering against a
+        // placeholder gave every job in a sweep the same string, so a manifest
+        // using the documented idiom for collision-free artifact paths had all
+        // of its jobs write to one path and overwrite each other.
+        let id = crate::job::JobId::mint();
+        let rendered = match job.render(manifest, id.as_str(), &host_name) {
             Ok(rendered) => rendered,
             Err(error) => {
                 // A template failure is permanent for this job, so it leaves
@@ -385,6 +391,7 @@ async fn place_round(
             slots: job.slots,
             log_cap_bytes: options.log_cap_bytes,
             allow_degraded: options.allow_degraded,
+            id: Some(id),
         };
         match client.submit(host, &request).await {
             Ok(id) => {

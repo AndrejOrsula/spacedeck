@@ -263,6 +263,15 @@ pub fn launch(spec: &LaunchSpec) -> Result<Launch, LaunchError> {
     let _ = writeln!(s, "printf '%s\\n' {} >\"$SD_DIR/cmd\"", sh_quote(&cmd_json));
     let slots = spec.meta.slots.join("\n");
     let _ = writeln!(s, "printf '%s\\n' {} >\"$SD_DIR/slots\"", sh_quote(&slots));
+    // The label gets its own file so a poll can report it without reading
+    // `meta.json`. Reading the metadata is one round trip *per job*, which is
+    // exactly the cost the single-poll design exists to avoid, and `jobs`
+    // was paying it for every row it printed.
+    let _ = writeln!(
+        s,
+        "printf '%s\\n' {} >\"$SD_DIR/tag\"",
+        sh_quote(spec.meta.tag.as_deref().unwrap_or(""))
+    );
     let _ = writeln!(s, "printf '0\\n' >\"$SD_DIR/log_generation\"");
     let _ = writeln!(s, "printf 'launching\\n' >\"$SD_DIR/status\"");
     let _ = writeln!(s, ": >>\"$SD_DIR/stdout.log\"");
@@ -341,7 +350,18 @@ fn payload_script(spec: &LaunchSpec) -> Result<String, LaunchError> {
     // value, so a `$(...)` inside one cannot execute; sourcing the file would
     // have executed it, re-opening the injection hole the argv rule closes.
     let _ = writeln!(s, "if [ -s \"$SD_DIR/env\" ]; then");
-    let _ = writeln!(s, "  while IFS='=' read -r SD_K SD_V; do");
+    // Read the whole record and split it here, rather than letting `read` do it
+    // with `IFS='='`. Field splitting drops a single trailing delimiter, and a
+    // base64 value ends in `=` whenever its input length is not a multiple of
+    // three — so `IFS='='` silently ate the padding of most values. GNU
+    // `base64 -d` happens to emit the decoded bytes anyway before complaining,
+    // which is why this survived a passing test suite; a decoder that buffers
+    // and fails cleanly would have turned every such value into the empty
+    // string, secrets included. `IFS=` leaves the line exactly as it was.
+    let _ = writeln!(s, "  while IFS= read -r SD_REC; do");
+    let _ = writeln!(s, "    case \"$SD_REC\" in *=*) : ;; *) continue ;; esac");
+    let _ = writeln!(s, "    SD_K=\"${{SD_REC%%=*}}\"");
+    let _ = writeln!(s, "    SD_V=\"${{SD_REC#*=}}\"");
     let _ = writeln!(s, "    [ -n \"$SD_K\" ] || continue");
     // The trailing `printf X` and the `%X` strip preserve a value's own
     // trailing newlines, which command substitution would otherwise eat — and a
@@ -701,10 +721,17 @@ pub fn poll_script(state_root: &StateRoot, extra: &[JobId], scope: PollScope) ->
         s,
         "  case \"$SD_SP\" in ''|*[!0-9]*) : ;; *) kill -0 \"$SD_SP\" 2>/dev/null && SD_B=yes ;; esac"
     );
+    // The label is stripped of anything that would forge a field boundary. A
+    // tag is user-authored, and one containing a tab would otherwise turn one
+    // line into two fields the parser reads as something else.
     let _ = writeln!(
         s,
-        "  printf 'job\\t%s\\t%s\\t%s\\t%s,%s\\t%s\\n' \
-         \"$SD_JOB\" \"$SD_ST\" \"$SD_PG\" \"$SD_A\" \"$SD_B\" \"$SD_KEY\""
+        "  SD_TAG=$(tr -d '\\t\\r\\n' <\"$SD_D/tag\" 2>/dev/null || echo '')"
+    );
+    let _ = writeln!(
+        s,
+        "  printf 'job\\t%s\\t%s\\t%s\\t%s,%s\\t%s\\t%s\\n' \
+         \"$SD_JOB\" \"$SD_ST\" \"$SD_PG\" \"$SD_A\" \"$SD_B\" \"$SD_KEY\" \"$SD_TAG\""
     );
     let _ = writeln!(s, "}}");
     // The index for the cheap case, the retained job directories for the
@@ -1118,8 +1145,19 @@ pub fn parse_foreign_jobs(stdout: &str) -> (Vec<ForeignJob>, u32) {
 /// The text arrives base64-encoded in the script rather than through a
 /// here-document, because a manifest is user-authored and could contain any
 /// terminator this code might invent.
+///
+/// `decode_flag` is the spelling this host's `base64` decodes with, as the
+/// capability probe settled it. It is a parameter rather than a constant
+/// because it is `-D` on macOS and the older BSDs, and hard-coding `-d` here
+/// made `resume` fail on exactly those hosts — silently, because the old
+/// version announced `result=stored` whether or not anything had been.
 #[must_use]
-pub fn store_manifest_script(state_root: &StateRoot, manifest_id: &str, toml: &str) -> String {
+pub fn store_manifest_script(
+    state_root: &StateRoot,
+    manifest_id: &str,
+    toml: &str,
+    decode_flag: &str,
+) -> String {
     let encoded = base64::engine::general_purpose::STANDARD.encode(toml.as_bytes());
     let mut s = String::new();
     let _ = writeln!(
@@ -1128,13 +1166,20 @@ pub fn store_manifest_script(state_root: &StateRoot, manifest_id: &str, toml: &s
         sh_quote(&state_root.manifest_dir(manifest_id))
     );
     let _ = writeln!(s, "mkdir -p \"$SD_M\"");
+    // The announcement is inside the success branch. A store that reports
+    // itself stored when the decode failed leaves `resume` looking for a
+    // manifest nobody wrote, on a host that said it had one.
     let _ = writeln!(
         s,
-        "printf %s {} | base64 -d >\"$SD_M/manifest.toml.tmp\" \
-         && mv \"$SD_M/manifest.toml.tmp\" \"$SD_M/manifest.toml\"",
+        "if printf %s {} | base64 {decode_flag} >\"$SD_M/manifest.toml.tmp\" 2>/dev/null \
+         && mv \"$SD_M/manifest.toml.tmp\" \"$SD_M/manifest.toml\"; then",
         sh_quote(&encoded)
     );
-    let _ = writeln!(s, "printf 'result=stored\\n'");
+    let _ = writeln!(s, "  printf 'result=stored\\n'");
+    let _ = writeln!(s, "else");
+    let _ = writeln!(s, "  rm -f \"$SD_M/manifest.toml.tmp\" 2>/dev/null || true");
+    let _ = writeln!(s, "  printf 'result=failed\\n'");
+    let _ = writeln!(s, "fi");
     s
 }
 
@@ -1565,7 +1610,14 @@ mod tests {
         assert!(parses(&store_manifest_script(
             &root,
             "sweep",
-            "[manifest]\nname = \"x\"\n"
+            "[manifest]\nname = \"x\"\n",
+            "-d"
+        )));
+        assert!(parses(&store_manifest_script(
+            &root,
+            "sweep",
+            "[manifest]\nname = \"x\"\n",
+            "-D"
         )));
         assert!(parses(&read_manifest_script(&root, "sweep")));
     }
@@ -1592,7 +1644,7 @@ mod tests {
     fn a_stored_manifest_round_trips_through_its_encoding() {
         let root = StateRoot::new("/h", "m");
         let text = "[manifest]\nname = \"x\"\non = \"edge\"\n";
-        let script = store_manifest_script(&root, "x", text);
+        let script = store_manifest_script(&root, "x", text, "-d");
         // The text is encoded, never inlined: a manifest is user-authored and
         // could contain any here-document terminator this code might invent.
         assert!(!script.contains("[manifest]"), "{script}");
@@ -1602,6 +1654,71 @@ mod tests {
             Some(text)
         );
         assert!(parse_stored_manifest("result=absent\n").is_none());
+    }
+
+    #[test]
+    fn storing_a_manifest_uses_the_probed_decoder_and_admits_failure() {
+        // Two defects in one line, both of them only visible off Linux. The
+        // decoder was hard-coded to `-d` while the probe already knew some
+        // hosts spell it `-D`, and `result=stored` was printed unconditionally
+        // — so on macOS the store failed and reported success, and `resume`
+        // went looking for a manifest that had never been written.
+        let root = StateRoot::new("/h", "m");
+        let bsd = store_manifest_script(&root, "x", "[manifest]\n", "-D");
+        assert!(bsd.contains("base64 -D"), "{bsd}");
+        assert!(!bsd.contains("base64 -d"), "{bsd}");
+
+        let gnu = store_manifest_script(&root, "x", "[manifest]\n", "-d");
+        assert!(gnu.contains("base64 -d"), "{gnu}");
+
+        for script in [&gnu, &bsd] {
+            // The announcement is inside the success branch, and there is a
+            // branch to be inside.
+            assert!(script.contains("result=failed"), "{script}");
+            let stored = script.find("result=stored").unwrap();
+            let opens = script.find("if printf").unwrap();
+            let closes = script.rfind("\nfi").unwrap();
+            assert!(opens < stored && stored < closes, "{script}");
+        }
+    }
+
+    #[test]
+    fn a_manifest_store_actually_writes_what_it_was_given() {
+        // `sh -n` proves the script parses; this proves it does the thing.
+        let home = std::env::temp_dir().join(format!("spacedeck-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let root = StateRoot::new(home.to_str().unwrap(), "m");
+        let text = "[manifest]\nname = \"x\"\non = \"edge\"\n";
+
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(store_manifest_script(&root, "sweep", text, "-d"))
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).contains("result=stored"));
+        assert_eq!(
+            std::fs::read_to_string(
+                std::path::Path::new(&root.manifest_dir("sweep")).join("manifest.toml")
+            )
+            .unwrap(),
+            text
+        );
+
+        // A decoder spelling this host does not have fails, and says so rather
+        // than leaving a truncated file behind under a success report.
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(store_manifest_script(&root, "broken", text, "--not-a-flag"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("result=failed"), "{stdout}");
+        assert!(!std::path::Path::new(&root.manifest_dir("broken"))
+            .join("manifest.toml")
+            .exists());
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

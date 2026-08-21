@@ -133,6 +133,12 @@ The token is valid once, for one verb, and expires.
 - **Operate on a host that is not in the inventory.** The inventory is the
   allowlist. The CLI has `--unsafe-any-host`; the MCP and HTTP faces
   deliberately have no equivalent, and no argument produces one.
+- **Run anything on a host tagged `no-exec`.** `run` and `submit` refuse the
+  whole call and name the host, rather than quietly dropping it — a run that
+  looks complete and is not is the worse outcome. The tag is usually on a
+  shared login node where fanning a command out is against the site's policy.
+  Such a host is still a sync destination and still appears in `status`; there
+  is no flag that overrides this, because the fix is to edit the inventory.
 - **Exceed the configured caps.** `limits.max_hosts_per_op`,
   `max_jobs_per_manifest`, `max_running_per_manifest`. A call may ask for less
   than the configuration allows, never more.

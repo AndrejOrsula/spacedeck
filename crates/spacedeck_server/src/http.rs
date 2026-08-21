@@ -91,7 +91,14 @@ pub enum ServeError {
 pub fn is_private(addr: &SocketAddr) -> bool {
     match addr.ip() {
         std::net::IpAddr::V4(v4) => {
-            v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.octets()[0] == 100
+            let octets = v4.octets();
+            // Carrier-grade NAT is 100.64.0.0/**10**, which is where a Tailscale
+            // address lives — not 100.0.0.0/8. Testing only the first octet, as
+            // the first draft did, waved through 100.0.x and 100.128.x, both of
+            // which are ordinary routable internet, so the acknowledgement this
+            // function exists to demand was not being demanded.
+            let cgnat = octets[0] == 100 && (64..=127).contains(&octets[1]);
+            v4.is_loopback() || v4.is_private() || v4.is_link_local() || cgnat
         }
         std::net::IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
     }
@@ -461,7 +468,7 @@ async fn run(State(api): State<Api>, headers: HeaderMap, Json(body): Json<RunBod
     if body.command.is_empty() {
         return FaceError::Refused("command is empty".to_owned()).into_response();
     }
-    let hosts = match api.deck.hosts(&body.hosts) {
+    let hosts = match api.deck.exec_hosts(&body.hosts) {
         Ok(hosts) => hosts,
         Err(error) => return error.into_response(),
     };
@@ -621,9 +628,27 @@ mod tests {
     fn a_public_address_needs_saying_out_loud() {
         // This listener reaches every host in the inventory. Binding it to the
         // world by typing one flag wrong is not a mistake worth allowing.
-        for text in ["0.0.0.0:8080", "8.8.8.8:8080"] {
+        for text in [
+            "0.0.0.0:8080",
+            "8.8.8.8:8080",
+            // 100.64.0.0/**10**, not 100.0.0.0/8. Testing the first octet
+            // alone — which the first draft did — waved these through as if
+            // they were tailnet addresses. They are ordinary internet.
+            "100.0.0.1:8080",
+            "100.63.255.255:8080",
+            "100.128.0.1:8080",
+            "100.255.255.255:8080",
+        ] {
             let addr: SocketAddr = text.parse().unwrap();
             assert!(!is_private(&addr), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_carrier_grade_nat_range_is_its_real_boundaries() {
+        for text in ["100.64.0.0:1", "100.100.100.100:1", "100.127.255.255:1"] {
+            let addr: SocketAddr = text.parse().unwrap();
+            assert!(is_private(&addr), "{text}");
         }
     }
 

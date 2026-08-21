@@ -105,6 +105,39 @@ impl Transport for Flaky {
     }
 }
 
+/// A transport whose channel ends without an exit status once armed.
+///
+/// This is what a dropped connection looks like from the client's side: the
+/// bytes that arrived are a *prefix* of the answer, and nothing marks them as
+/// one. It is the only way to provoke the case, because a real `sh` always
+/// reports a status.
+struct Truncating {
+    inner: LocalTransport,
+    truncate: Arc<AtomicBool>,
+}
+
+impl Transport for Truncating {
+    fn exec<'a>(
+        &'a self,
+        host: &'a Host,
+        command: &'a str,
+        stdin: Option<&'a [u8]>,
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        let truncate = Arc::clone(&self.truncate);
+        let inner = self.inner.exec(host, command, stdin);
+        Box::pin(async move {
+            let mut outcome = inner.await?;
+            if truncate.load(Ordering::SeqCst) {
+                // Half the output, and no status — exactly what sshd leaves
+                // behind when the link drops mid-reply.
+                outcome.stdout.truncate(outcome.stdout.len() / 2);
+                outcome.exit = None;
+            }
+            Ok(outcome)
+        })
+    }
+}
+
 fn request(argv: &[&str]) -> SubmitRequest {
     SubmitRequest {
         command: RenderedCommand::Argv(argv.iter().map(|s| (*s).to_owned()).collect()),
@@ -582,4 +615,49 @@ async fn a_job_polled_during_its_launch_window_is_not_called_lost() {
         )
         .await;
     }
+}
+
+#[tokio::test]
+async fn a_truncated_answer_is_an_error_and_not_a_shorter_truth() {
+    // Every parser in the client reads its input as a complete answer, because
+    // for a command that ran to completion it is one. A dropped connection
+    // breaks that: the bytes that arrived are a prefix, and a prefix of a poll
+    // is a job that has silently vanished from the listing.
+    //
+    // The client used to treat a missing exit status as success — `Some(0) |
+    // None` — while `exec.rs` had always called the same thing a failure for
+    // `run`. One piece of evidence, read two ways.
+    let fixture = Fixture::new("truncated", 4);
+    let truncate = Arc::new(AtomicBool::new(false));
+    let transport = Truncating {
+        inner: LocalTransport::new(),
+        truncate: Arc::clone(&truncate),
+    };
+    let client = JobClient::new(&transport);
+
+    let id = client
+        .submit(&fixture.host, &request(&["sh", "-c", "sleep 5"]))
+        .await
+        .unwrap();
+    // The job really is there, and a whole answer says so.
+    let whole = client.poll(&fixture.host, &[]).await.unwrap();
+    assert!(whole.jobs.iter().any(|j| j.id == id));
+
+    truncate.store(true, Ordering::SeqCst);
+    let answer = client.poll(&fixture.host, &[]).await;
+    assert!(
+        answer.is_err(),
+        "a truncated poll reported {:?} as though it were the whole fleet's answer",
+        answer.map(|r| r.jobs.len())
+    );
+
+    // And a cancel does not come back `no_such_job` for a job that exists.
+    let answer = client.cancel(&fixture.host, &id, 1).await;
+    assert!(
+        answer.is_err(),
+        "a truncated cancel answered {answer:?} about a live job"
+    );
+
+    truncate.store(false, Ordering::SeqCst);
+    let _ = client.cancel(&fixture.host, &id, 5).await;
 }

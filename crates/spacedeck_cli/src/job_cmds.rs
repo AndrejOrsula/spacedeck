@@ -543,12 +543,17 @@ pub async fn list(cli: &crate::Cli, args: &JobsArgs, hosts: &[Host]) -> Result<E
                     if !args.all && status.is_terminal() {
                         continue;
                     }
-                    let tag = client
-                        .meta(host, &observation.id)
-                        .await
-                        .ok()
-                        .and_then(|m| m.tag);
-                    rows.push((host.name.clone(), observation.id.clone(), tag, status));
+                    // The label comes from the poll line. Reading `meta.json`
+                    // for it, which is what this did, cost one round trip per
+                    // job — sixteen jobs on a *loopback* host took 1.10 s
+                    // against a 0.15 s baseline, and the whole point is
+                    // that a host costs the same whatever it is running.
+                    rows.push((
+                        host.name.clone(),
+                        observation.id.clone(),
+                        observation.tag.clone(),
+                        status,
+                    ));
                 }
             }
             Err(_) => unreachable += 1,
@@ -748,12 +753,32 @@ pub async fn logs(cli: &crate::Cli, args: &LogArgs, hosts: &[Host]) -> Result<Ex
         }
         let progressed = slice.next_offset > offset;
         offset = slice.next_offset;
+        // One read covers `LOG_CHUNK_BYTES`, so a log larger than that needs
+        // several. Whether being behind is a reason to read again depends on
+        // who is asking.
+        let behind = progressed && offset < slice.size;
 
         if !args.follow {
-            break;
+            // A human typing `logs <id>` means the log, not its first quarter
+            // megabyte. This used to stop after one chunk, printing 256 KiB of
+            // a 1.7 MB log — ending mid-line, with no message and exit zero.
+            //
+            // `--json` keeps returning one slice per call: that is the shape
+            // documented for agents, which pass `next_offset` back and pay only
+            // for new bytes. Draining here would be a second, different answer
+            // to the same request.
+            if cli.json || !behind {
+                break;
+            }
+            continue;
         }
         if status.is_terminal() && !progressed {
             break;
+        }
+        // No pause while there is a backlog: sleeping between chunks made
+        // attaching to a long-running job's log take a second per 256 KiB.
+        if behind {
+            continue;
         }
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         status = client

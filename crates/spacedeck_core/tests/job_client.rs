@@ -397,6 +397,140 @@ tag = "s{seed}"
 }
 
 #[tokio::test]
+async fn every_drained_job_renders_its_own_id_and_not_a_placeholder() {
+    use spacedeck_core::schedule::{drain, DrainOptions};
+
+    // `{job_id}` is a documented template built-in, and the reason it exists is
+    // collision-free artifact paths. The drain loop used to render it against
+    // the literal `"sd-pending"`, because the real id was not minted until
+    // `submit` — so every job in a sweep resolved it to the same string, and a
+    // manifest following the documented idiom had all of its jobs write over
+    // one another. Nothing failed; the outputs were simply one job's.
+    //
+    // The manifest below sets no tag either, which exercises the second half of
+    // the same defect: with no tag, `{tag}` falls back to `{job_id}`.
+    let fixture = Fixture::new("jobid", 4);
+    let transport = LocalTransport::new();
+    let client = JobClient::new(&transport);
+
+    let manifest = Manifest::from_toml(
+        r#"
+[manifest]
+name = "ids"
+on = "sandbox"
+
+[matrix]
+seed = [0, 1, 2]
+
+[job]
+command = ["sh", "-c", "echo id={job_id} tag={tag}"]
+"#,
+    )
+    .unwrap();
+    let planned = manifest.expand(256).unwrap();
+
+    let recorder = Recorder::default();
+    let options = DrainOptions {
+        max_parallel: 8,
+        log_cap_bytes: 0,
+        poll_interval: Duration::from_millis(100),
+        ..DrainOptions::default()
+    };
+    let hosts = vec![fixture.host.clone()];
+    let report = drain(&client, &hosts, &manifest, &planned, &options, &recorder)
+        .await
+        .unwrap();
+    assert_eq!(report.finished.len(), 3, "{:?}", report.unplaced);
+
+    for outcome in &report.finished {
+        let slice = client
+            .log(&fixture.host, &outcome.id, false, 0, 4096)
+            .await
+            .unwrap();
+        let text = slice.text().trim().to_owned();
+        assert_eq!(
+            text,
+            format!("id={} tag={}", outcome.id, outcome.id),
+            "the job rendered an id that is not its own"
+        );
+    }
+
+    // Distinctness is the property the artifact-path idiom actually depends on,
+    // and it is worth asserting separately: three jobs agreeing on one id would
+    // satisfy every check above if the ids were also what was launched.
+    let mut ids: Vec<String> = report.finished.iter().map(|o| o.id.to_string()).collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 3, "two jobs shared an id");
+}
+
+#[tokio::test]
+async fn one_poll_carries_every_label_so_listing_costs_no_extra_round_trips() {
+    // The property is that a host costs the same whatever it is running,
+    // and the poll script honours it — but `jobs` then read every job's
+    // `meta.json` to fill the label column, which is one round trip per job.
+    // Sixteen jobs on a *loopback* host measured 1.10 s against a 0.15 s
+    // baseline; on a real link it is a round trip each, forever.
+    let fixture = Fixture::new("tags", 8);
+    let transport = LocalTransport::new();
+    let client = JobClient::new(&transport);
+
+    let mut expected = Vec::new();
+    for n in 0..4 {
+        let tag = format!("point-{n}");
+        let request = SubmitRequest {
+            command: RenderedCommand::Argv(vec!["true".to_owned()]),
+            tag: Some(tag.clone()),
+            slots: 1,
+            log_cap_bytes: 0,
+            ..SubmitRequest::default()
+        };
+        let id = client.submit(&fixture.host, &request).await.unwrap();
+        expected.push((id, tag));
+    }
+
+    // One poll. Not one per job.
+    let report = client
+        .poll_scoped(&fixture.host, &[], spacedeck_core::launch::PollScope::All)
+        .await
+        .unwrap();
+
+    for (id, tag) in &expected {
+        let observation = report
+            .jobs
+            .iter()
+            .find(|j| &j.id == id)
+            .expect("the job is in the poll");
+        assert_eq!(
+            observation.tag.as_deref(),
+            Some(tag.as_str()),
+            "the poll did not carry the label"
+        );
+    }
+
+    // A job with no label reports none rather than an empty string, so a caller
+    // can tell "unlabelled" from "labelled with nothing".
+    let plain = client
+        .submit(
+            &fixture.host,
+            &SubmitRequest {
+                command: RenderedCommand::Argv(vec!["true".to_owned()]),
+                slots: 1,
+                log_cap_bytes: 0,
+                ..SubmitRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    let report = client
+        .poll_scoped(&fixture.host, &[], spacedeck_core::launch::PollScope::All)
+        .await
+        .unwrap();
+    let observation = report.jobs.iter().find(|j| j.id == plain).unwrap();
+    assert_eq!(observation.tag, None);
+}
+
+#[tokio::test]
 async fn a_drain_never_exceeds_a_host_s_capacity() {
     use spacedeck_core::schedule::{drain, DrainOptions, SilentObserver};
 

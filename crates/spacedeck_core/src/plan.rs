@@ -187,12 +187,21 @@ impl PlanStore {
             path: self.dir.display().to_string(),
             message: e.to_string(),
         };
-        std::fs::create_dir_all(&self.dir).map_err(io)?;
+        crate::statedir::create_private_dir(&self.dir).map_err(io)?;
         let body = serde_json::to_string(&plan).map_err(|e| PlanError::Io {
             path: self.dir.display().to_string(),
             message: e.to_string(),
         })?;
-        std::fs::write(&path, body).map_err(io)?;
+        // Owner-only: a pending plan is the full payload of a mutating call —
+        // the command, the hosts, the manifest — sitting on disk until someone
+        // confirms it. On a shared `$HOME`, which the reference inventory has,
+        // the ambient umask made that readable by every other account.
+        {
+            use std::io::Write as _;
+
+            let mut file = crate::statedir::open_private(&path, false).map_err(io)?;
+            file.write_all(body.as_bytes()).map_err(io)?;
+        }
         Ok(plan)
     }
 

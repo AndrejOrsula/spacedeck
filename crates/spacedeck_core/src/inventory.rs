@@ -220,6 +220,45 @@ impl Host {
     }
 }
 
+/// The `no-exec` hosts in a resolved set, in the order they appear.
+///
+/// Excluding the tagged hosts from `@all` is not enough on its own, and for a
+/// long time it was all that happened: `run --on %hpc` and `run --on lab01`
+/// both reached hosts the operator had marked as somewhere not to run things,
+/// while `config check` printed "refused by run/submit" underneath. The tag is
+/// most often on a shared login node, where fanning a command out is against
+/// the site's policy rather than merely unwise.
+///
+/// Callers *refuse* rather than filter. Silently dropping a host somebody named
+/// on the command line produces a run that looks complete and is not; the whole
+/// value of the tag is that it says something out loud.
+#[must_use]
+pub fn no_exec_hosts(hosts: &[Host]) -> Vec<&str> {
+    hosts
+        .iter()
+        .filter(|h| h.is_no_exec())
+        .map(|h| h.name.as_str())
+        .collect()
+}
+
+/// The refusal message for a set containing `no-exec` hosts, if it does.
+///
+/// One message, shared by every face, so the CLI and the MCP server cannot
+/// drift into refusing on different grounds or with different wording.
+#[must_use]
+pub fn no_exec_refusal(hosts: &[Host]) -> Option<String> {
+    let named = no_exec_hosts(hosts);
+    if named.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{} is tagged {NO_EXEC_TAG}, so it is visible to sync and status but \
+         will not run commands; drop it from the host set, or remove the tag \
+         in the inventory if that is no longer true",
+        named.join(", ")
+    ))
+}
+
 /// An expanded, validated inventory.
 #[derive(Debug, Clone, Default)]
 pub struct Inventory {
@@ -599,6 +638,25 @@ addr = "queue[1-2].net"
         let inv = sample();
         assert!(inv.get("hpc1-cluster").is_some());
         assert!(!inv.all_hosts().iter().any(|h| h == "hpc1-cluster"));
+    }
+
+    #[test]
+    fn naming_a_no_exec_host_directly_is_refused_rather_than_obeyed() {
+        // Leaving it out of `@all` was, for a long time, the only thing the tag
+        // did — so `run --on hpc1-cluster` and `run --on %hpc` both went ahead
+        // while `config check` printed "refused by run/submit" underneath. The
+        // tag is usually on a shared login node, where fanning a command out is
+        // against the site's policy rather than merely a bad idea.
+        let inv = sample();
+        let tagged = inv.get("hpc1-cluster").cloned().unwrap();
+        let plain = inv.get("edge").cloned().unwrap();
+
+        assert!(no_exec_refusal(std::slice::from_ref(&plain)).is_none());
+        let refusal = no_exec_refusal(&[plain, tagged]).expect("a tagged host must be refused");
+        // The message names the host, because "some host in your set" sends the
+        // reader back to the inventory to work out which.
+        assert!(refusal.contains("hpc1-cluster"), "{refusal}");
+        assert!(refusal.contains(NO_EXEC_TAG), "{refusal}");
     }
 
     #[test]

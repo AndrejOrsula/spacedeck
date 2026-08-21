@@ -11,7 +11,6 @@
 //! names the variables at most, never their contents.
 
 use std::fmt::Write as _;
-use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -174,17 +173,17 @@ impl AuditLog {
     /// makes an audit trail untrustworthy.
     pub fn append(&self, entry: &AuditEntry) -> std::io::Result<()> {
         if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
+            crate::statedir::create_private_dir(parent)?;
         }
         let mut line = serde_json::to_string(entry)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         line.push('\n');
         // One write of one line, opened O_APPEND, so concurrent clients
-        // interleave records rather than corrupting each other's.
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
+        // interleave records rather than corrupting each other's. Owner-only,
+        // for the same reason the target-side recipe sets `umask 077`: this
+        // file is a record of every command run against the fleet, and a
+        // shared `$HOME` is a case the inventory already contains.
+        let mut file = crate::statedir::open_private(&self.path, true)?;
         file.write_all(line.as_bytes())
     }
 }

@@ -27,6 +27,7 @@ pub mod job;
 pub mod launch;
 pub mod manifest;
 pub mod plan;
+pub mod statedir;
 pub mod sync;
 pub mod token;
 

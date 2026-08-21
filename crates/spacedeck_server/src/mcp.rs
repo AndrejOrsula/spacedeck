@@ -349,7 +349,7 @@ impl Spacedeck {
         if args.command.is_empty() {
             return Err(ErrorData::invalid_params("command is empty", None));
         }
-        let hosts = self.hosts(&args.hosts)?;
+        let hosts = self.exec_hosts(&args.hosts)?;
         let names: Vec<String> = hosts.iter().map(|h| h.name.clone()).collect();
         let summary = format!(
             "run {:?} on {} host(s): {}",
@@ -435,7 +435,7 @@ impl Spacedeck {
             .hosts
             .clone()
             .unwrap_or_else(|| manifest.manifest.on.clone());
-        let hosts = self.hosts(&expression)?;
+        let hosts = self.exec_hosts(&expression)?;
         let names: Vec<String> = hosts.iter().map(|h| h.name.clone()).collect();
 
         // The plan names the job set, not the placement: placement is

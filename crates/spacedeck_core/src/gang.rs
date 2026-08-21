@@ -192,6 +192,25 @@ pub enum AdmissionFailure {
         /// What it asked for.
         constraint: String,
     },
+    /// Rank 0 could not be placed, so there is nothing for the others to
+    /// rendezvous with.
+    ///
+    /// Quorum counts ranks, and a coordinator is one rank among them — so a
+    /// gang whose workers all fit and whose coordinator does not passed the
+    /// quorum test and launched. Every survivor was then told to dial
+    /// `{coord}`, which resolved to the lowest *admitted* rank: another worker,
+    /// running worker code, listening on nothing. The rendezvous contract is
+    /// written in terms of rank 0, so its absence is not a smaller gang
+    /// but a broken one.
+    ///
+    /// The way in is the ordinary shape rather than an exotic one: the
+    /// coordinator usually holds the model, so it is the largest rank and the
+    /// first to fail to find room.
+    #[error("rank 0 could not be placed ({reason}), and every other rank is told to rendezvous with it; the gang waits rather than launching without a coordinator")]
+    NoCoordinator {
+        /// Why no host suited it.
+        reason: String,
+    },
 }
 
 /// One rank's requirements, after merging the base `[job]` with its overrides.
@@ -571,8 +590,40 @@ impl GangPlan {
                 needed: self.min_workers as usize,
             });
         }
+        // …and counting ranks is not sufficient on its own, because the ranks
+        // are not interchangeable. Rank 0 is what every other rank is pointed
+        // at, so a gang admitted without it aims its whole rendezvous at
+        // whichever worker happened to sort first. A tolerant `min_workers`,
+        // which is the ordinary configuration, is exactly what lets that
+        // through.
+        if self.ranks.iter().any(|r| r.rank == 0) && !assignments.iter().any(|a| a.rank == 0) {
+            let wanted = self
+                .ranks
+                .iter()
+                .find(|r| r.rank == 0)
+                .map_or(0, |r| r.slots);
+            return Err(AdmissionFailure::NoCoordinator {
+                reason: format!(
+                    "it needs {wanted} slot(s) plus any tags it requires, and no candidate host \
+                     had both once the constrained ranks were placed"
+                ),
+            });
+        }
         assignments.sort_by_key(|a| a.rank);
+        self.rendezvous_facts(assignments, candidates)
+    }
 
+    /// Turns a placement into the addresses every rank will be told about.
+    ///
+    /// Separated from the placement search because the two answer different
+    /// questions — "who goes where" and "how do they find each other" — and
+    /// because a peer address that does not exist has to fail the whole gang
+    /// rather than one rank.
+    fn rendezvous_facts(
+        &self,
+        assignments: Vec<Assignment>,
+        candidates: &[(Host, u32)],
+    ) -> Result<Admission, AdmissionFailure> {
         // Every admitted host must be reachable *by the other targets*, not
         // merely by this client.
         let mut addresses = BTreeMap::new();
@@ -589,9 +640,12 @@ impl GangPlan {
             addresses.insert(assignment.rank, peer);
         }
 
-        let coord_addr = assignments
-            .first()
-            .and_then(|a| addresses.get(&a.rank))
+        // Rank 0 by name, not "whichever sorted first". The two agree now that
+        // rank 0's absence is refused by `admit`, and saying which one is meant
+        // keeps them agreeing if the ordering ever changes.
+        let coord_addr = addresses
+            .get(&0)
+            .or_else(|| assignments.first().and_then(|a| addresses.get(&a.rank)))
             .cloned()
             .unwrap_or_default();
         let peers = assignments
@@ -833,6 +887,63 @@ command = ["python", "learner.py"]
             matches!(error, AdmissionFailure::BelowQuorum { .. }),
             "{error}"
         );
+    }
+
+    #[test]
+    fn a_gang_whose_coordinator_does_not_fit_is_refused_rather_than_launched() {
+        // Quorum counts ranks, and the ranks are not interchangeable. When the
+        // coordinator is the *large* rank — the ordinary shape, since it is
+        // usually the one holding the model — it is the first to fail to find
+        // room. The workers then all fit, quorum passes, and every one of them
+        // is told to rendezvous with `{coord}`, which resolved to the lowest
+        // admitted rank: another worker, running worker code.
+        //
+        // `min_workers` below `workers` is the ordinary tolerant setting —
+        // losing one worker out of four is survivable. Losing rank 0 is not,
+        // and a count of admitted ranks cannot tell the two cases apart.
+        let text = ACTOR_LEARNER
+            .replace("workers = 4", "workers = 4\nmin_workers = 3")
+            .replace("[rank.0]\nslots_per_job = 0", "[rank.0]\nslots_per_job = 8");
+        let plan = GangPlan::from_manifest(&Manifest::from_toml(&text).unwrap()).unwrap();
+        assert_eq!(plan.ranks[0].slots, 8);
+        assert_eq!(plan.min_workers, 3);
+
+        // Room for every worker, and for no coordinator.
+        let candidates = vec![
+            (host("a", &[], Some("10.254.0.2")), 2),
+            (host("b", &[], Some("10.254.0.3")), 2),
+        ];
+        let error = plan.admit(&candidates, &always).unwrap_err();
+        assert!(
+            matches!(error, AdmissionFailure::NoCoordinator { .. }),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn the_coordinator_address_is_rank_zero_and_not_merely_the_first() {
+        let plan = plan();
+        let candidates = vec![
+            (host("a", &[], Some("10.254.0.2")), 4),
+            (host("b", &[], Some("10.254.0.3")), 4),
+        ];
+        let admission = plan.admit(&candidates, &always).unwrap();
+        let rank0 = admission
+            .assignments
+            .iter()
+            .find(|a| a.rank == 0)
+            .expect("rank 0 is admitted");
+        let expected = if rank0.host == "a" {
+            "10.254.0.2"
+        } else {
+            "10.254.0.3"
+        };
+        assert_eq!(admission.coord_addr, expected);
+        // And every rank is pointed at it, which is the property that matters.
+        for assignment in &admission.assignments {
+            let vars = admission.rendezvous("g", assignment.rank, None);
+            assert_eq!(vars.get("coord_addr").map(String::as_str), Some(expected));
+        }
     }
 
     #[test]

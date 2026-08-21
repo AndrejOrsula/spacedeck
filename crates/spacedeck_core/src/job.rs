@@ -461,6 +461,19 @@ pub struct JobObservation {
     pub supervisor_alive: bool,
     /// The recorded identity guard.
     pub start_key: Option<StartKey>,
+    /// The job's label, as the poll read it.
+    ///
+    /// Carried in the poll line rather than fetched, because fetching it is one
+    /// round trip *per job* and the whole point of the poll is that a host
+    /// costs the same whatever it is running. `jobs` used to read every
+    /// job's `meta.json` to fill this column: sixteen jobs on a loopback host
+    /// took 1.10 s against a 0.15 s baseline, and on a real link it is a round
+    /// trip each.
+    ///
+    /// Empty for a job launched before the label had its own file, and for a
+    /// job that never had one. The two are not distinguishable here; `job <id>`
+    /// reads `meta.json` and can still tell them apart.
+    pub tag: Option<String>,
 }
 
 impl JobObservation {
@@ -652,6 +665,13 @@ impl PollReport {
                 Some((g, s)) => (g == "yes", s == "yes"),
                 None => (fields[3] == "yes", false),
             };
+            // Field 5 is newer than the four before it, so its absence is an
+            // older script rather than a malformed line — the same
+            // forward-compatibility rule the rest of this parser follows.
+            let tag = fields
+                .get(5)
+                .map(|t| t.trim().to_owned())
+                .filter(|t| !t.is_empty());
             report.jobs.push(JobObservation {
                 id,
                 status,
@@ -659,6 +679,7 @@ impl PollReport {
                 group_alive,
                 supervisor_alive,
                 start_key,
+                tag,
             });
         }
         Ok(report)
@@ -790,6 +811,7 @@ mod tests {
                 boot_id: "old-boot".to_owned(),
                 start_time: 1,
             }),
+            tag: None,
         };
         // Alive *and* supervised, yet still lost: whatever holds pgid 4711
         // after a reboot, it is not this job. Signalling it would kill a
@@ -810,6 +832,7 @@ mod tests {
             group_alive: false,
             supervisor_alive: false,
             start_key: None,
+            tag: None,
         };
         assert_eq!(observation.reconcile("boot"), JobStatus::Launching);
     }
@@ -826,6 +849,7 @@ mod tests {
                 boot_id: "boot".to_owned(),
                 start_time: 1,
             }),
+            tag: None,
         };
         // The supervisor is between `wait` returning and the status write.
         // Calling this lost would replace a real exit code with a guess.
@@ -844,6 +868,7 @@ mod tests {
                 boot_id: "boot".to_owned(),
                 start_time: 1,
             }),
+            tag: None,
         };
         assert_eq!(observation.reconcile("boot"), JobStatus::Lost);
     }
@@ -860,6 +885,7 @@ mod tests {
                 boot_id: "old".to_owned(),
                 start_time: 1,
             }),
+            tag: None,
         };
         // Even across a reboot: the job finished and said what it returned.
         assert_eq!(observation.reconcile("new"), JobStatus::Exited(7));

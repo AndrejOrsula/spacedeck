@@ -40,11 +40,34 @@ echo "uptime=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)"
 echo "load=$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null)"
 awk '/^MemTotal:/{print "mem_total="$2} /^MemAvailable:/{print "mem_avail="$2}' /proc/meminfo 2>/dev/null
 df -P -k "$HOME" 2>/dev/null | tail -1 | awk '{print "disk_total="$2; print "disk_avail="$4}'
+# One vendor per branch, and the branches are a table rather than a chain of
+# special cases: adding rocm-smi or xpu-smi is a `GPU_PROBES` entry plus its
+# lines here, not a change to the sampler or the parser. Both emit the same
+# `gpu=index, name, total, used, util, temp` shape, so the parser never learns
+# what made a line.
 if command -v nvidia-smi >/dev/null 2>&1; then
   nvidia-smi --query-gpu=index,name,memory.total,memory.used,utilization.gpu,temperature.gpu --format=csv,noheader,nounits 2>/dev/null | sed 's/^/gpu=/'
   echo "gpu_procs=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | grep -c . )"
 fi
 "#;
+
+/// The GPU tools spacedeck can query, and the tools it can only detect.
+///
+/// The design says the probe set is a per-capability table so other vendors slot in
+/// without touching the sampler. This is that table. A vendor with `readable =
+/// false` is *detected* — the operator is warned that its GPUs will not appear
+/// — rather than quietly treated as absent, which is what a host with an AMD
+/// card looked like before this existed.
+pub const GPU_PROBES: &[(&str, bool)] = &[("nvidia", true), ("rocm", false), ("xpu", false)];
+
+/// Whether the sampler can read a detected GPU tool's output.
+#[must_use]
+pub fn gpu_tool_is_readable(tool: &str) -> bool {
+    GPU_PROBES
+        .iter()
+        .find(|(name, _)| *name == tool)
+        .is_some_and(|(_, readable)| *readable)
+}
 
 /// One GPU's state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

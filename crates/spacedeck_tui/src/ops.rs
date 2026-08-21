@@ -345,11 +345,26 @@ mod native {
             Box::pin(async move {
                 let set = HostSet::resolve(host_set, &self.inventory, Allowlist::Enforced)
                     .map_err(|e| e.to_string())?;
+                // The two rails the other faces apply, which this one did not.
+                // A fan-out typed into the Run view reaches the same fleet as
+                // one typed at a shell, so "the cockpit is a view" is not a
+                // reason for it to have a different blast radius.
+                let cap = self.config.limits.max_hosts_per_op;
+                if set.len() > cap {
+                    return Err(spacedeck::exec::ExecError::TooManyHosts {
+                        count: set.len(),
+                        cap,
+                    }
+                    .to_string());
+                }
                 let hosts: Vec<Host> = set
                     .hosts()
                     .iter()
                     .filter_map(|name| self.inventory.get(name).cloned())
                     .collect();
+                if let Some(refusal) = spacedeck::inventory::no_exec_refusal(&hosts) {
+                    return Err(refusal);
+                }
                 let script = spacedeck::Script::new(command.to_vec());
                 let results = spacedeck::exec::run(
                     self.transport.as_ref(),
@@ -393,6 +408,54 @@ mod native {
                 }
                 Err(format!("no job {job} on any host"))
             })
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    mod tests {
+        use super::{Inventory, NativeOps, SshTransport};
+        use crate::FleetOps;
+
+        /// Two hosts, one of them somewhere commands must not be run.
+        const INVENTORY: &str = r#"
+[limits]
+max_hosts_per_op = 1
+
+[hosts.edge]
+[hosts.login]
+tags = ["no-exec"]
+"#;
+
+        fn ops() -> NativeOps {
+            let (config, inventory) = Inventory::from_toml(INVENTORY).unwrap();
+            // No connection is opened by construction, and none should be
+            // opened by the calls below — the refusals happen first.
+            let transport = SshTransport::from_user_config("nobody".to_owned());
+            NativeOps::new(config, inventory, transport).unwrap()
+        }
+
+        #[tokio::test]
+        async fn the_run_view_refuses_a_no_exec_host_like_every_other_face() {
+            // The Run view is a fan-out with a text box in front of it. It
+            // reaches the same fleet a shell does, so "it is only a view" is
+            // not a reason for it to have a different blast radius — and for a
+            // while it had neither this rail nor the next one.
+            let error = ops()
+                .run("login", &["true".to_owned()])
+                .await
+                .expect_err("a no-exec host must be refused");
+            assert!(error.contains("login"), "{error}");
+            assert!(error.contains("no-exec"), "{error}");
+        }
+
+        #[tokio::test]
+        async fn the_run_view_obeys_the_blast_radius_cap() {
+            let error = ops()
+                .run("edge,login", &["true".to_owned()])
+                .await
+                .expect_err("two hosts against a cap of one must be refused");
+            assert!(error.contains('2') && error.contains('1'), "{error}");
         }
     }
 }

@@ -120,6 +120,14 @@ pub struct SubmitRequest {
     pub log_cap_bytes: u64,
     /// Whether to proceed on a host probed `degraded`.
     pub allow_degraded: bool,
+    /// The id to launch under, when the caller already needed to know it.
+    ///
+    /// `{job_id}` is a template built-in, and a template is resolved *before*
+    /// this request exists — so a caller that renders one has to mint the id
+    /// first and say so here, or the rendered command will name a job that is
+    /// not the job. `None` mints a fresh id, which is right for every caller
+    /// whose command does not reference it.
+    pub id: Option<JobId>,
 }
 
 impl Default for SubmitRequest {
@@ -134,6 +142,7 @@ impl Default for SubmitRequest {
             slots: 1,
             log_cap_bytes: launch::DEFAULT_LOG_CAP_BYTES,
             allow_degraded: false,
+            id: None,
         }
     }
 }
@@ -264,7 +273,29 @@ impl<'a> JobClient<'a> {
             .exec(host, &context.wire.render(script), stdin)
             .await?;
         match outcome.exit {
-            Some(0) | None => Ok(outcome.stdout),
+            Some(0) => Ok(outcome.stdout),
+            // No exit status means the channel ended without one — the peer
+            // dropped, or the command was signalled. Whatever arrived is a
+            // *prefix*, and every parser below this point reads a prefix as a
+            // complete answer: a truncated poll is a job that has vanished from
+            // the listing, a truncated cancel is `no_such_job`. `exec.rs` has
+            // always called this a failure for `run`; the job path treated it
+            // as success, which is the same evidence read two ways.
+            // No exit status means the channel ended without one — the peer
+            // dropped, or the command was signalled. Whatever arrived is a
+            // *prefix*, and every parser below this point reads a prefix as a
+            // complete answer: a truncated poll is a job that has vanished from
+            // the listing, a truncated cancel is `no_such_job`. `exec.rs` has
+            // always called this a failure for `run`; the job path treated it
+            // as success, which is the same evidence read two ways.
+            None => Err(JobClientError::RemoteFailed {
+                operation: operation.to_owned(),
+                host: host.name.clone(),
+                exit: -1,
+                stderr: "the remote command ended without an exit status, so its \
+                         output may be incomplete"
+                    .to_owned(),
+            }),
             Some(exit) => Err(JobClientError::RemoteFailed {
                 operation: operation.to_owned(),
                 host: host.name.clone(),
@@ -316,7 +347,7 @@ impl<'a> JobClient<'a> {
             }
         }
 
-        let id = JobId::mint();
+        let id = request.id.clone().unwrap_or_else(JobId::mint);
         let slots = if request.slots == 0 {
             Vec::new()
         } else {
@@ -641,14 +672,31 @@ impl<'a> JobClient<'a> {
         toml: &str,
     ) -> Result<(), JobClientError> {
         let context = self.context(host).await?;
-        self.exec(
-            host,
-            &context,
-            "manifest store",
-            &launch::store_manifest_script(&context.state_root, manifest_id, toml),
-            None,
-        )
-        .await?;
+        let decode_flag = context
+            .capabilities
+            .base64_decode_flag
+            .as_deref()
+            .unwrap_or("-d");
+        let out = self
+            .exec(
+                host,
+                &context,
+                "manifest store",
+                &launch::store_manifest_script(&context.state_root, manifest_id, toml, decode_flag),
+                None,
+            )
+            .await?;
+        // The script exits zero either way, so the answer is in its output. A
+        // store that failed and was reported as success is a `resume` that
+        // finds nothing later, a long way from the cause.
+        if !out.lines().any(|line| line.trim() == "result=stored") {
+            return Err(JobClientError::RemoteFailed {
+                operation: "manifest store".to_owned(),
+                host: host.name.clone(),
+                exit: 1,
+                stderr: "the target could not decode the manifest".to_owned(),
+            });
+        }
         Ok(())
     }
 
@@ -813,14 +861,13 @@ impl<'a> JobClient<'a> {
 
             let mut vars = admission.rendezvous(gang_id, assignment.rank, plan.worker_port_base);
             vars.insert("host".to_owned(), host.name.clone());
-            // The id is not minted until `submit`, so `{job_id}` resolves to the
-            // gang's id here rather than to nothing. A rank that names its own
-            // artifacts still gets something unique, because the rank is in the
-            // tag.
-            vars.insert(
-                "job_id".to_owned(),
-                format!("{gang_id}-r{}", assignment.rank),
-            );
+            // Minted here and handed to `submit` below, so `{job_id}` names the
+            // job it is rendered into rather than something that merely looks
+            // like an id. Per-rank uniqueness — what a rank writing its own
+            // artifacts depends on — comes free, and the rank is still in the
+            // tag for anyone reading a directory listing.
+            let rank_id = JobId::mint();
+            vars.insert("job_id".to_owned(), rank_id.to_string());
 
             let rendered =
                 match crate::manifest::render_job(&requirement.job, &plan.name, vars.clone()) {
@@ -860,6 +907,7 @@ impl<'a> JobClient<'a> {
                 slots: assignment.slots,
                 log_cap_bytes,
                 allow_degraded,
+                id: Some(rank_id),
             };
 
             match self.submit(host, &request).await {

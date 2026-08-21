@@ -56,7 +56,10 @@ echo "home_dev=$(df -P "$HOME" 2>/dev/null | tail -1 | cut -d' ' -f1)"
 echo "linger=$(loginctl show-user "$(id -u)" --property=Linger 2>/dev/null | cut -d= -f2)"
 echo "kill_user_processes=$(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager KillUserProcesses 2>/dev/null | awk '{print $2}')"
 echo "kill_user_conf=$(grep -h '^ *KillUserProcesses' /etc/systemd/logind.conf /etc/systemd/logind.conf.d/*.conf 2>/dev/null | tail -1 | cut -d= -f2 | tr -d ' ')"
-command -v nvidia-smi >/dev/null 2>&1 && echo "gpu=nvidia" || echo "gpu=none"
+if command -v nvidia-smi >/dev/null 2>&1; then echo "gpu=nvidia"
+elif command -v rocm-smi >/dev/null 2>&1; then echo "gpu=rocm"
+elif command -v xpu-smi >/dev/null 2>&1; then echo "gpu=xpu"
+else echo "gpu=none"; fi
 echo "nproc=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)"
 echo "path=$PATH"
 echo "home=$HOME"
@@ -119,7 +122,12 @@ pub struct Capabilities {
     pub lingering: bool,
     /// Whether logind kills user processes at logout.
     pub kill_user_processes: Option<bool>,
-    /// GPU tooling detected, if any.
+    /// GPU tooling detected, if any: `nvidia`, `rocm` or `xpu`.
+    ///
+    /// Detected separately from being *readable*. A host with `rocm-smi` has
+    /// GPUs; spacedeck cannot query them yet, and the difference between "no
+    /// GPUs" and "GPUs I cannot see" is one the operator has to be told about
+    /// rather than left to infer from an empty column.
     pub gpu_tool: Option<String>,
     /// Visible processor count.
     pub nproc: u32,
@@ -229,6 +237,18 @@ impl Capabilities {
     #[must_use]
     pub fn warnings(&self) -> Vec<String> {
         let mut out = Vec::new();
+        if let Some(tool) = &self.gpu_tool {
+            if !crate::telemetry::gpu_tool_is_readable(tool) {
+                // Silence here would be a lie by omission: the host would show
+                // an empty GPU column, indistinguishable from a machine that
+                // has none, and the scheduler would place work accordingly.
+                out.push(format!(
+                    "this host has {tool}-smi, which spacedeck cannot query yet: \
+                     its GPUs will not appear in `status` or `gpus`, and slots \
+                     must be set explicitly in the inventory"
+                ));
+            }
+        }
         if self.base64_decode_flag.is_none() {
             out.push(
                 "no working base64 decoder: spacedeck cannot deliver a script to this host at all"
@@ -539,6 +559,25 @@ home=/home/user
         let c = Capabilities::parse("uname=Linux x86_64\n");
         assert_eq!(c.uname, "Linux x86_64");
         assert!(!c.has_setsid);
+    }
+
+    #[test]
+    fn a_host_with_a_gpu_tool_we_cannot_read_is_warned_about_and_not_ignored() {
+        // Before this, a machine with an AMD card looked exactly like a machine
+        // with none — an empty GPU column, and a scheduler placing work on the
+        // strength of it.
+        let rocm = Capabilities::parse("gpu=rocm\nsh=yes\n");
+        assert_eq!(rocm.gpu_tool.as_deref(), Some("rocm"));
+        let warning = rocm
+            .warnings()
+            .into_iter()
+            .find(|w| w.contains("rocm"))
+            .expect("no warning about an unreadable GPU tool");
+        assert!(warning.contains("will not appear"), "{warning}");
+
+        // And an NVIDIA host, which spacedeck can read, is not warned about.
+        let nvidia = Capabilities::parse("gpu=nvidia\nsh=yes\n");
+        assert!(!nvidia.warnings().iter().any(|w| w.contains("cannot query")));
     }
 
     #[test]

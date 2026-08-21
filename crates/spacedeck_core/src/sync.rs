@@ -78,6 +78,11 @@ pub struct SyncProfile {
     /// An argv array like every other command. The `sha256sum` versus
     /// `shasum -a 256` spelling is a capability the probe settles, not something
     /// to assume — macOS has the second and not the first.
+    ///
+    /// **Pull profiles only.** The hook is a local process run in the
+    /// destination directory, so a push has nowhere to run it — see
+    /// [`SyncError::VerifyOnPush`], which refuses the profile rather than
+    /// letting it report a verification that never happened.
     #[serde(default)]
     pub verify: Vec<String>,
     /// Extra flags handed to `rsync` verbatim.
@@ -128,6 +133,22 @@ pub enum SyncError {
         value: String,
         /// The offending name.
         variable: String,
+    },
+    /// A push profile set `verify`, which only a pull can run.
+    ///
+    /// The hook runs as a local process in the destination directory, and a
+    /// push's destination is on another machine. Running it here would check
+    /// the *source*; running it there would mean executing a command on the
+    /// target, which is a different verb with a different blast radius and a
+    /// different answer for a host tagged `no-exec`.
+    ///
+    /// Refused rather than skipped. Silently ignoring the key gives an operator
+    /// a profile that reports every transfer verified and verifies nothing,
+    /// which is worse than the check being unavailable.
+    #[error("sync profile {name:?} is a push and sets verify, which runs as a local process in the destination — and a push's destination is on another machine; run the check as a separate `submit`, or drop the key")]
+    VerifyOnPush {
+        /// The profile.
+        name: String,
     },
     /// `rsync` could not be started.
     #[error("could not run rsync: {message}")]
@@ -237,6 +258,11 @@ impl SyncProfile {
                         name: name.to_owned(),
                         direction: self.direction,
                         missing: "sources",
+                    });
+                }
+                if !self.verify.is_empty() {
+                    return Err(SyncError::VerifyOnPush {
+                        name: name.to_owned(),
                     });
                 }
             }
@@ -783,6 +809,40 @@ to = "@queues:~/ws"
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn a_verify_hook_on_a_push_is_refused_rather_than_quietly_skipped() {
+        // The hook runs as a local process in the destination directory, and a
+        // push's destination is on another machine — so `execute` skipped it,
+        // and `ok()` treats a skipped verification as a passed one. The profile
+        // reported every transfer verified while verifying nothing, which is
+        // the shape of failure this whole layer exists to avoid.
+        let profile: SyncProfile = toml::from_str(
+            r#"
+direction = "push"
+sources = ["~/ws/"]
+to = "@queues:~/ws"
+verify = ["sha256sum", "-c", "manifest.txt"]
+"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            profile.validate("p"),
+            Err(SyncError::VerifyOnPush { .. })
+        ));
+
+        // The same hook on a pull is exactly what the key is for.
+        let profile: SyncProfile = toml::from_str(
+            r#"
+direction = "pull"
+from = "@queues:~/runs"
+into = "~/fleet/{host}"
+verify = ["sha256sum", "-c", "manifest.txt"]
+"#,
+        )
+        .unwrap();
+        assert!(profile.validate("p").is_ok());
     }
 
     #[test]

@@ -95,6 +95,28 @@ fn a_no_exec_host_is_absent_from_the_all_group() {
 }
 
 #[test]
+fn naming_a_no_exec_host_on_run_is_refused_rather_than_obeyed() {
+    // `config check` has always printed "refused by run/submit" under the
+    // no-exec count. For a long time nothing refused: absence from `@all` was
+    // the whole of the tag's effect, so naming the host — or matching it by
+    // tag — ran the command anyway. The tag is usually on a shared login node.
+    let out = spacedeck(&["run", "--on", "vault", "--", "true"]);
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("vault"), "{stderr}");
+    assert!(stderr.contains("no-exec"), "{stderr}");
+}
+
+#[test]
+fn a_no_exec_host_is_still_visible_to_the_verbs_that_only_look() {
+    // Refusing to *run* there is not the same as pretending the machine is not
+    // in the fleet: it is still a sync destination and still worth a status.
+    let out = spacedeck(&["config", "hosts", "--on", "vault"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(stdout(&out).contains("vault"));
+}
+
+#[test]
 fn a_host_outside_the_inventory_is_a_usage_error() {
     let out = spacedeck(&["run", "--on", "stranger", "--", "true"]);
     assert_eq!(out.status.code(), Some(2));
