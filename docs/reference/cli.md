@@ -46,6 +46,7 @@ $ spacedeck [OPTIONS] <COMMAND>
 | [`spacedeck tail`](#spacedeck-tail) | Follow a job's log |
 | [`spacedeck cancel`](#spacedeck-cancel) | Stop a job |
 | [`spacedeck sync`](#spacedeck-sync) | Run a named sync profile |
+| [`spacedeck resume`](#spacedeck-resume) | Re-adopt a half-drained manifest |
 | [`spacedeck config`](#spacedeck-config) | Inspect and validate the configuration |
 
 ### `spacedeck status`
@@ -143,6 +144,7 @@ $ spacedeck submit [OPTIONS] <MANIFEST>
 | `--allow-degraded` | Place onto hosts probed `degraded`, accepting a weaker cancel guarantee<br><br>Default: `false` |
 | `--max-parallel <N>` | Most jobs from this manifest running at once |
 | `--on <SET>` | Host-set expression, overriding the manifest's `on` |
+| `--token <TOKEN>` | Idempotency token: submitting twice with the same one submits once.<br><br>The token's record lives on a target, not here, because the case it exists for is a client that died between launching and recording. A repeat reports what the first submit produced and changes nothing. |
 | `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
@@ -160,6 +162,7 @@ $ spacedeck jobs [OPTIONS]
 |--------|-------------|
 | `--on <SET>` | Host-set expression. Defaults to `@all`<br><br>Default: `@all` |
 | `--all` | Include jobs that have already finished.<br><br>Off by default because finished jobs leave the active index, so listing them means reading job directories rather than one index per host.<br><br>Default: `false` |
+| `--all-users` | Also list jobs belonging to other UNIX users on each host.<br><br>The slot lease is per user, so on a machine shared under separate accounts two people can hold a lease on the same GPU and both be right. This is the human answer to "who else is on this box"; the mechanical one is `strict_gpu`.<br><br>Default: `false` |
 | `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
@@ -254,6 +257,26 @@ $ spacedeck sync [OPTIONS] <PROFILE>
 | `--on <SET>` | Host-set expression, overriding the profile's own endpoint |
 | `--plan` | Show the `rsync` invocations and what they would move, without moving anything<br><br>Default: `false` |
 | `--watch` | Re-sync whenever a watched source changes. Push profiles only<br><br>Default: `false` |
+| `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
+| `--json` | Emit machine-readable output<br><br>Default: `false` |
+| `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
+| `-h, --help` | Print help (see a summary with '-h') |
+
+### `spacedeck resume`
+
+Re-adopt a half-drained manifest
+
+```console
+$ spacedeck resume [OPTIONS] <MANIFEST-ID>
+```
+
+| Option | Description |
+|--------|-------------|
+| `<MANIFEST-ID>` | The manifest's name, as its `[manifest] name` gives it<br><br>Required. |
+| `--on <SET>` | Host-set expression to search and place on. Defaults to `@all`<br><br>Default: `@all` |
+| `--plan` | Show what would be re-queued, and exit<br><br>Default: `false` |
+| `--allow-degraded` | Place onto hosts probed `degraded`<br><br>Default: `false` |
+| `--max-parallel <N>` | Most jobs from this manifest running at once |
 | `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |

@@ -87,6 +87,8 @@ enum Command {
     Cancel(job_cmds::CancelArgs),
     /// Run a named sync profile.
     Sync(job_cmds::SyncArgs),
+    /// Re-adopt a half-drained manifest.
+    Resume(job_cmds::ResumeArgs),
     /// Inspect and validate the configuration.
     #[command(subcommand)]
     Config(ConfigCommand),
@@ -273,6 +275,11 @@ async fn run_command(cli: &Cli) -> Result<ExitCode, String> {
         Command::Cancel(args) => {
             let hosts = hosts_matching(cli, &args.on)?;
             job_cmds::cancel(cli, args, &hosts).await
+        }
+        Command::Resume(args) => {
+            let (config, _) = load(cli)?;
+            let hosts = hosts_matching(cli, &args.on)?;
+            job_cmds::resume(cli, args, &hosts, &config.limits).await
         }
         Command::Sync(args) => {
             let (config, _) = load(cli)?;

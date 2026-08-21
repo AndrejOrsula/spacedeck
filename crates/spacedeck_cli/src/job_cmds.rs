@@ -48,6 +48,15 @@ pub struct SubmitArgs {
     /// Host-set expression, overriding the manifest's `on`.
     #[arg(long, value_name = "SET")]
     pub on: Option<String>,
+
+    /// Idempotency token: submitting twice with the same one submits once.
+    ///
+    /// The token's record lives on a target, not here, because the case it
+    /// exists for is a client that died between launching and recording.
+    /// A repeat reports what the first submit produced and changes
+    /// nothing.
+    #[arg(long, value_name = "TOKEN")]
+    pub token: Option<String>,
 }
 
 /// Arguments for `jobs`.
@@ -63,6 +72,15 @@ pub struct JobsArgs {
     /// them means reading job directories rather than one index per host.
     #[arg(long)]
     pub all: bool,
+
+    /// Also list jobs belonging to other UNIX users on each host.
+    ///
+    /// The slot lease is per user, so on a machine shared under separate
+    /// accounts two people can hold a lease on the same GPU and both be right.
+    /// This is the human answer to "who else is on this box"; the mechanical
+    /// one is `strict_gpu`.
+    #[arg(long)]
+    pub all_users: bool,
 }
 
 /// Arguments for the verbs that name one job.
@@ -194,6 +212,52 @@ impl DrainObserver for Printer {
     }
 }
 
+/// Claims a submit's idempotency token, if it has one.
+///
+/// Returns `Some(code)` when the caller should stop — the token was already
+/// used, which is an idempotent success rather than a failure: what was asked
+/// for has happened.
+async fn claim(
+    cli: &crate::Cli,
+    client: &JobClient<'_>,
+    hosts: &[Host],
+    token: &str,
+    owner: &str,
+) -> Result<Option<ExitCode>, String> {
+    use spacedeck::token::TokenClaim;
+
+    match client
+        .claim_token_fleetwide(hosts, token, owner)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        TokenClaim::Won => Ok(None),
+        TokenClaim::Lost { owner } => {
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "schema": spacedeck::contract::SCHEMA,
+                        "ok": true,
+                        "command": "submit",
+                        "idempotent": true,
+                        "token": token,
+                        "owner": owner,
+                    })
+                );
+            } else {
+                println!("token {token} was already used by {owner}; nothing submitted");
+            }
+            Ok(Some(ExitCode::Success))
+        }
+        // Someone is between the two `mkdir`s. Retrying is right; guessing is
+        // not, because the answer arrives within a round trip.
+        TokenClaim::Pending => Err(format!(
+            "token {token} is being claimed by another client right now; retry in a moment"
+        )),
+    }
+}
+
 /// `spacedeck submit`.
 ///
 /// # Errors
@@ -236,6 +300,30 @@ pub async fn submit(
     let transport = crate::transport_for(cli)?;
     let client = JobClient::new(&transport);
     let observer = Printer { json: cli.json };
+
+    if let Some(token) = &args.token {
+        if let Some(code) = claim(cli, &client, &hosts, token, &manifest.manifest.name).await? {
+            return Ok(code);
+        }
+    }
+
+    // Store the manifest where `resume` can find it. Best effort on purpose: a
+    // submit that works must not fail because the host holding the record is
+    // down, and the only thing lost is resuming from a machine that has never
+    // seen the file.
+    if let Some(home) = spacedeck::token::home(&manifest.manifest.name, &hosts) {
+        if client
+            .store_manifest(home, &manifest.manifest.name, &text)
+            .await
+            .is_err()
+            && !cli.json
+        {
+            eprintln!(
+                "spacedeck: could not store the manifest on {}; `resume` will need the file",
+                home.name
+            );
+        }
+    }
 
     if !args.drain {
         // Without --drain, place what fits right now and return. The jobs run
@@ -403,6 +491,29 @@ fn summarise(json: bool, report: &schedule::DrainReport, total: usize) {
     }
 }
 
+/// Collects other users' jobs across the host set, with the count of home
+/// directories that could not be read.
+async fn foreign_rows(
+    client: &JobClient<'_>,
+    hosts: &[Host],
+    wanted: bool,
+) -> (Vec<(String, spacedeck::launch::ForeignJob)>, u32) {
+    let mut foreign = Vec::new();
+    let mut denied = 0u32;
+    if !wanted {
+        return (foreign, denied);
+    }
+    for host in hosts {
+        if let Ok((jobs, refused)) = client.foreign_jobs(host).await {
+            denied += refused;
+            for job in jobs {
+                foreign.push((host.name.clone(), job));
+            }
+        }
+    }
+    (foreign, denied)
+}
+
 /// `spacedeck jobs`.
 ///
 /// # Errors
@@ -440,6 +551,8 @@ pub async fn list(cli: &crate::Cli, args: &JobsArgs, hosts: &[Host]) -> Result<E
     }
     rows.sort_by(|a, b| a.1.cmp(&b.1));
 
+    let (foreign, denied_total) = foreign_rows(&client, hosts, args.all_users).await;
+
     if cli.json {
         let jobs: Vec<_> = rows
             .iter()
@@ -459,17 +572,43 @@ pub async fn list(cli: &crate::Cli, args: &JobsArgs, hosts: &[Host]) -> Result<E
                 "ok": true,
                 "command": "jobs",
                 "results": jobs,
-                "summary": { "total": rows.len(), "unreachable": unreachable },
+                "foreign": foreign.iter().map(|(host, job)| serde_json::json!({
+                    "host": host,
+                    "owner": job.owner,
+                    "job_id": job.job_id,
+                    "status": job.status,
+                })).collect::<Vec<_>>(),
+                "summary": {
+                    "total": rows.len(),
+                    "unreachable": unreachable,
+                    "foreign": foreign.len(),
+                    "homes_unreadable": denied_total,
+                },
             })
         );
-    } else if rows.is_empty() {
-        println!("no jobs");
     } else {
+        if rows.is_empty() {
+            println!("no jobs");
+        }
         for (host, id, tag, status) in &rows {
             println!(
                 "{id}  {host:<12}  {:<10}  {}",
                 status.to_string(),
                 tag.as_deref().unwrap_or("-")
+            );
+        }
+        for (host, job) in &foreign {
+            println!(
+                "{}  {host:<12}  {:<10}  (user {})",
+                job.job_id, job.status, job.owner
+            );
+        }
+        if denied_total > 0 {
+            // Said out loud, because "no other users" and "I could not read
+            // their home directories" look identical otherwise.
+            println!(
+                "{denied_total} home director{} could not be read; other users may have jobs here",
+                if denied_total == 1 { "y" } else { "ies" }
             );
         }
     }
@@ -894,4 +1033,160 @@ async fn run_profile(
     } else {
         ExitCode::PartialFailure
     })
+}
+
+/// Arguments for `resume`.
+#[derive(Debug, Args)]
+pub struct ResumeArgs {
+    /// The manifest's name, as its `[manifest] name` gives it.
+    #[arg(value_name = "MANIFEST-ID")]
+    pub manifest_id: String,
+
+    /// Host-set expression to search and place on. Defaults to `@all`.
+    #[arg(long, value_name = "SET", default_value = "@all")]
+    pub on: String,
+
+    /// Show what would be re-queued, and exit.
+    #[arg(long)]
+    pub plan: bool,
+
+    /// Place onto hosts probed `degraded`.
+    #[arg(long)]
+    pub allow_degraded: bool,
+
+    /// Most jobs from this manifest running at once.
+    #[arg(long, value_name = "N")]
+    pub max_parallel: Option<usize>,
+}
+
+/// `spacedeck resume`.
+///
+/// Re-adopts a half-drained manifest. The manifest's own text and every job it
+/// produced live on targets, so this works from a machine that has never
+/// seen the file — which is the point: a laptop starts a sweep, the laptop
+/// closes, and the always-on host picks it up.
+///
+/// # Errors
+///
+/// When the manifest cannot be found anywhere on the host set.
+pub async fn resume(
+    cli: &crate::Cli,
+    args: &ResumeArgs,
+    hosts: &[Host],
+    limits: &spacedeck::inventory::Limits,
+) -> Result<ExitCode, String> {
+    let transport = crate::transport_for(cli)?;
+    let client = JobClient::new(&transport);
+
+    let Some((found_on, text)) = client
+        .find_manifest(hosts, &args.manifest_id)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        return Err(format!(
+            "no stored manifest {:?} on any host matching {}; submit it once with \
+             `spacedeck submit` and it will be resumable afterwards",
+            args.manifest_id, args.on
+        ));
+    };
+    let manifest = Manifest::from_toml(&text)
+        .map_err(|e| format!("the manifest stored on {found_on} no longer parses: {e}"))?;
+    let planned = manifest
+        .expand(limits.max_jobs_per_manifest)
+        .map_err(|e| e.to_string())?;
+
+    let existing = client
+        .jobs_of_manifest(hosts, &args.manifest_id)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    // A matrix point is identified by its axis values: the cartesian product
+    // makes each combination unique, so two jobs with the same axes are the
+    // same point. Anything already launched — running, finished, or lost — is
+    // not re-queued; a `lost` job is a decision for `submit` to make again, not
+    // something resume should silently duplicate.
+    let done: std::collections::HashSet<String> = existing
+        .iter()
+        .map(|(_, meta, _)| axes_key(&meta.axes))
+        .collect();
+    let remaining: Vec<spacedeck::PlannedJob> = planned
+        .iter()
+        .filter(|job| !done.contains(&axes_key(&job.axes)))
+        .cloned()
+        .collect();
+
+    if cli.json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema": spacedeck::contract::SCHEMA,
+                "ok": true,
+                "command": "resume",
+                "manifest": args.manifest_id,
+                "found_on": found_on,
+                "total": planned.len(),
+                "already_placed": existing.len(),
+                "remaining": remaining.len(),
+                "plan": args.plan,
+            })
+        );
+    } else {
+        println!(
+            "manifest {} (read from {found_on}): {} job(s), {} already placed, {} to go",
+            args.manifest_id,
+            planned.len(),
+            existing.len(),
+            remaining.len()
+        );
+        for (host, meta, status) in &existing {
+            println!(
+                "  have  {}  {host:<12}  {status}  {}",
+                meta.job_id,
+                meta.tag.as_deref().unwrap_or("-")
+            );
+        }
+    }
+
+    if args.plan || remaining.is_empty() {
+        if remaining.is_empty() && !cli.json {
+            println!("nothing left to place");
+        }
+        return Ok(ExitCode::Success);
+    }
+
+    let max_parallel = args
+        .max_parallel
+        .or(manifest.manifest.max_parallel)
+        .unwrap_or(limits.max_running_per_manifest)
+        .min(limits.max_running_per_manifest);
+    let options = DrainOptions {
+        max_parallel,
+        allow_degraded: args.allow_degraded,
+        log_cap_bytes: manifest
+            .manifest
+            .log_cap_bytes
+            .unwrap_or(spacedeck::launch::DEFAULT_LOG_CAP_BYTES),
+        poll_interval: schedule::ACTIVE_POLL_INTERVAL,
+        max_placements: None,
+        wait_for_completion: true,
+    };
+    let observer = Printer { json: cli.json };
+    let report = schedule::drain(&client, hosts, &manifest, &remaining, &options, &observer)
+        .await
+        .map_err(|e| e.to_string())?;
+    summarise(cli.json, &report, remaining.len());
+
+    Ok(if report.failed() > 0 || !report.unplaced.is_empty() {
+        ExitCode::PartialFailure
+    } else {
+        ExitCode::Success
+    })
+}
+
+/// A stable key for one matrix point.
+fn axes_key(axes: &std::collections::BTreeMap<String, String>) -> String {
+    axes.iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("\u{1f}")
 }

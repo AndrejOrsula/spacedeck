@@ -527,6 +527,287 @@ impl<'a> JobClient<'a> {
         Ok(LogSlice::parse(&out, offset)?)
     }
 
+    /// Claims an idempotency token on one host.
+    ///
+    /// # Errors
+    ///
+    /// [`JobClientError::Transport`].
+    pub async fn claim_token(
+        &self,
+        host: &Host,
+        digest: &str,
+        owner: &str,
+    ) -> Result<crate::token::TokenClaim, JobClientError> {
+        let context = self.context(host).await?;
+        let out = self
+            .exec(
+                host,
+                &context,
+                "token claim",
+                &launch::claim_token_script(&context.state_root, digest, owner),
+                None,
+            )
+            .await?;
+        Ok(launch::parse_token_claim(&out))
+    }
+
+    /// Reads a token's record on one host without claiming it.
+    ///
+    /// # Errors
+    ///
+    /// [`JobClientError::Transport`].
+    pub async fn lookup_token(
+        &self,
+        host: &Host,
+        digest: &str,
+    ) -> Result<crate::token::TokenClaim, JobClientError> {
+        let context = self.context(host).await?;
+        let out = self
+            .exec(
+                host,
+                &context,
+                "token lookup",
+                &launch::token_lookup_script(&context.state_root, digest),
+                None,
+            )
+            .await?;
+        Ok(launch::parse_token_claim(&out))
+    }
+
+    /// Claims a token on its home host, sweeping the fleet if that host is
+    /// unreachable.
+    ///
+    /// Returns `Won` only when nothing anywhere holds the token. An unreachable
+    /// home host is deliberately *not* treated as "no token": that assumption
+    /// is precisely how the duplicate this mechanism prevents gets launched.
+    ///
+    /// # Errors
+    ///
+    /// [`JobClientError::Transport`] when the home host is unreachable *and*
+    /// some other host reports the token held — the caller must not proceed.
+    pub async fn claim_token_fleetwide(
+        &self,
+        hosts: &[Host],
+        token: &str,
+        owner: &str,
+    ) -> Result<crate::token::TokenClaim, JobClientError> {
+        use crate::token::{self, TokenClaim};
+
+        let digest = token::digest(token);
+        let Some(home) = token::home(token, hosts) else {
+            return Ok(TokenClaim::Won);
+        };
+
+        match self.claim_token(home, &digest, owner).await {
+            Ok(TokenClaim::Pending) => {
+                // The winner is mid-claim. Bounded backoff, because the gap
+                // between the two `mkdir`s is one round trip at most.
+                for _ in 0..5 {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    match self.lookup_token(home, &digest).await {
+                        Ok(TokenClaim::Pending) => {}
+                        other => return other,
+                    }
+                }
+                Ok(TokenClaim::Pending)
+            }
+            Ok(claim) => Ok(claim),
+            Err(home_error) => {
+                // The home host is unreachable. Sweep the rest before deciding:
+                // a token claimed earlier, when the fleet looked different, may
+                // live elsewhere, and assuming absence launches the duplicate.
+                for host in hosts {
+                    if host.name == home.name {
+                        continue;
+                    }
+                    if let Ok(TokenClaim::Lost { owner }) = self.lookup_token(host, &digest).await {
+                        return Ok(TokenClaim::Lost { owner });
+                    }
+                }
+                Err(home_error)
+            }
+        }
+    }
+
+    /// Stores a manifest's text on the host that owns its record.
+    ///
+    /// # Errors
+    ///
+    /// [`JobClientError::Transport`].
+    pub async fn store_manifest(
+        &self,
+        host: &Host,
+        manifest_id: &str,
+        toml: &str,
+    ) -> Result<(), JobClientError> {
+        let context = self.context(host).await?;
+        self.exec(
+            host,
+            &context,
+            "manifest store",
+            &launch::store_manifest_script(&context.state_root, manifest_id, toml),
+            None,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Reads a stored manifest back, if this host has one.
+    ///
+    /// # Errors
+    ///
+    /// [`JobClientError::Transport`].
+    pub async fn read_manifest(
+        &self,
+        host: &Host,
+        manifest_id: &str,
+    ) -> Result<Option<String>, JobClientError> {
+        let context = self.context(host).await?;
+        let out = self
+            .exec(
+                host,
+                &context,
+                "manifest read",
+                &launch::read_manifest_script(&context.state_root, manifest_id),
+                None,
+            )
+            .await?;
+        Ok(launch::parse_stored_manifest(&out))
+    }
+
+    /// Finds a stored manifest anywhere on the fleet.
+    ///
+    /// Tries the hash-derived home first, then sweeps. The sweep is not
+    /// belt-and-braces: a manifest stored when the inventory had a different
+    /// host list hashes to a different home, and refusing to look would turn
+    /// "resume this" into "no such manifest" for the oldest sweeps.
+    ///
+    /// # Errors
+    ///
+    /// Never — an unreachable host is simply not where the manifest was found.
+    pub async fn find_manifest(
+        &self,
+        hosts: &[Host],
+        manifest_id: &str,
+    ) -> Result<Option<(String, String)>, JobClientError> {
+        let home = crate::token::home(manifest_id, hosts);
+        if let Some(home) = home {
+            if let Ok(Some(text)) = self.read_manifest(home, manifest_id).await {
+                return Ok(Some((home.name.clone(), text)));
+            }
+        }
+        for host in hosts {
+            if home.is_some_and(|h| h.name == host.name) {
+                continue;
+            }
+            if let Ok(Some(text)) = self.read_manifest(host, manifest_id).await {
+                return Ok(Some((host.name.clone(), text)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Every job on the fleet that came from one manifest.
+    ///
+    /// Reads the retained job directories rather than the active index, because
+    /// resuming has to know what already *finished* as well as what is running.
+    ///
+    /// # Errors
+    ///
+    /// Never — an unreachable host contributes nothing rather than failing the
+    /// whole query.
+    pub async fn jobs_of_manifest(
+        &self,
+        hosts: &[Host],
+        manifest_id: &str,
+    ) -> Result<Vec<(String, JobMeta, JobStatus)>, JobClientError> {
+        let mut out = Vec::new();
+        for host in hosts {
+            let Ok(report) = self.poll_scoped(host, &[], PollScope::All).await else {
+                continue;
+            };
+            for observation in &report.jobs {
+                let Ok(meta) = self.meta(host, &observation.id).await else {
+                    continue;
+                };
+                if meta.manifest_id.as_deref() == Some(manifest_id) {
+                    out.push((
+                        host.name.clone(),
+                        meta,
+                        observation.reconcile(&report.boot_id),
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Lists jobs belonging to other UNIX users on a host.
+    ///
+    /// Returns the jobs and the number of home directories that could not be
+    /// read — on most systems most of them cannot, and reporting "nobody" when
+    /// the answer is "I could not look" would be worse than saying nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`JobClientError::Transport`].
+    pub async fn foreign_jobs(
+        &self,
+        host: &Host,
+    ) -> Result<(Vec<launch::ForeignJob>, u32), JobClientError> {
+        let context = self.context(host).await?;
+        let out = self
+            .exec(
+                host,
+                &context,
+                "foreign jobs",
+                &launch::foreign_jobs_script(&context.capabilities.home),
+                None,
+            )
+            .await?;
+        Ok(launch::parse_foreign_jobs(&out))
+    }
+
+    /// Reclaims every lease held by a job that is gone.
+    ///
+    /// Only the supervisor releases a lease in the normal case, because it
+    /// outlives the client by construction. That leaves one hole: a job whose
+    /// supervisor died — an OOM kill, a reboot — holds its slots forever, and a
+    /// host quietly loses capacity every time it happens. This is the deliberate
+    /// act that closes it, and it re-checks liveness on the target rather than
+    /// trusting a decision the client made several round trips ago.
+    ///
+    /// Returns the number of leases actually reclaimed.
+    ///
+    /// # Errors
+    ///
+    /// [`JobClientError::Transport`].
+    pub async fn reclaim_lost(&self, host: &Host, id: &JobId) -> Result<usize, JobClientError> {
+        let context = self.context(host).await?;
+        let Ok(meta) = self.meta(host, id).await else {
+            return Ok(0);
+        };
+        let mut reclaimed = 0;
+        for (index, slot) in meta.slots.iter().enumerate() {
+            // The tomb name only has to be unique among concurrent reclaimers
+            // of the same slot, and the job id already is.
+            let tomb = format!("{id}-{index}");
+            let out = self
+                .exec(
+                    host,
+                    &context,
+                    "lease reclaim",
+                    &launch::reclaim_slot_script(&context.state_root, slot, id, &tomb),
+                    None,
+                )
+                .await?;
+            if launch::parse_reclaim(&out) == launch::Reclaim::Reclaimed {
+                reclaimed += 1;
+            }
+        }
+        Ok(reclaimed)
+    }
+
     /// Reads a host's slot occupancy from the host itself.
     ///
     /// # Errors

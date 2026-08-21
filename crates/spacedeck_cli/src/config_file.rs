@@ -104,8 +104,18 @@ pub fn propose_inventory(ssh_config: &str) -> Proposal {
             }
             accepted += 1;
             let _ = writeln!(out, "[hosts.{pattern:?}]");
-            let addr = entry.hostname.clone().unwrap_or_else(|| pattern.clone());
-            let _ = writeln!(out, "addr = {addr:?}");
+            // The alias, never the resolved `HostName`. Connecting to the
+            // HostName matches no `Host` block, so that block's `User`, `Port`,
+            // `ProxyJump` and `IdentityFile` are all silently dropped — an
+            // import that looks right and then logs in as the wrong user. This
+            // is also what 04 means by ssh_config staying authoritative for
+            // *how* to connect while the inventory says *what* a host is.
+            let _ = writeln!(out, "addr = {pattern:?}");
+            if let Some(hostname) = &entry.hostname {
+                if hostname != pattern {
+                    let _ = writeln!(out, "# ~/.ssh/config resolves this to {hostname}");
+                }
+            }
             out.push_str("tags = []\n\n");
         }
     }
@@ -154,8 +164,23 @@ Host *
     fn an_ordinary_host_becomes_a_live_inventory_entry() {
         let p = propose_inventory(SSH);
         assert!(p.rendered.contains("[hosts.\"edge\"]"));
-        assert!(p.rendered.contains("addr = \"edge.example\""));
         assert_eq!(p.accepted, 1);
+    }
+
+    #[test]
+    fn the_alias_is_imported_and_not_the_hostname_it_resolves_to() {
+        // Importing `edge.example` would match no `Host` block, so the alias's
+        // own User, Port, ProxyJump and IdentityFile would all be dropped —
+        // an import that reads correctly and then logs in as the wrong user.
+        let p = propose_inventory(SSH);
+        assert!(p.rendered.contains("addr = \"edge\""), "{}", p.rendered);
+        assert!(
+            !p.rendered.contains("addr = \"edge.example\""),
+            "{}",
+            p.rendered
+        );
+        // The resolution is still shown, as a comment, so a reader can see it.
+        assert!(p.rendered.contains("resolves this to edge.example"));
     }
 
     #[test]

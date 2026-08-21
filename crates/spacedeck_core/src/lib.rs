@@ -26,6 +26,7 @@ pub mod job;
 pub mod launch;
 pub mod manifest;
 pub mod sync;
+pub mod token;
 
 // `capability` and `telemetry` are model modules: their types are what a
 // browser frontend renders, so they must exist without the `system` feature.

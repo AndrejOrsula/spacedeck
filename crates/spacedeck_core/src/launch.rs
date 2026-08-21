@@ -860,6 +860,316 @@ pub fn claim_slots_script(state_root: &StateRoot, id: &JobId, count: u32, capaci
     s
 }
 
+/// Claims an idempotency token, or reports who already holds it.
+///
+/// Two `mkdir`s rather than a `mkdir` and a file write. The first settles who
+/// won — it is atomic on POSIX — and the second records *which* job the winner
+/// launched, as a uniquely-named child directory. A file write into a directory
+/// that must first exist empty gives a loser a window in which it reads nothing
+/// and concludes the token is free.
+#[must_use]
+pub fn claim_token_script(state_root: &StateRoot, digest: &str, owner: &str) -> String {
+    let mut s = String::new();
+    let _ = writeln!(s, "SD_T={}", sh_quote(&state_root.token_dir(digest)));
+    let _ = writeln!(s, "SD_OWNER={}", sh_quote(owner));
+    let _ = writeln!(s, "mkdir -p \"${{SD_T%/*}}\" 2>/dev/null || true");
+    let _ = writeln!(s, "if mkdir \"$SD_T\" 2>/dev/null; then");
+    let _ = writeln!(s, "  mkdir \"$SD_T/$SD_OWNER\" 2>/dev/null || true");
+    let _ = writeln!(s, "  printf 'result=won\\n'");
+    let _ = writeln!(s, "  exit 0");
+    let _ = writeln!(s, "fi");
+    // Someone else won. Their record is a child directory; if it is not there
+    // yet they are mid-claim, and `pending` tells the caller to retry rather
+    // than to report an unusable "already submitted, id unknown".
+    let _ = writeln!(s, "for SD_C in \"$SD_T/\"*; do");
+    let _ = writeln!(s, "  [ -e \"$SD_C\" ] || continue");
+    let _ = writeln!(s, "  printf 'result=lost\\nowner=%s\\n' \"${{SD_C##*/}}\"");
+    let _ = writeln!(s, "  exit 0");
+    let _ = writeln!(s, "done");
+    let _ = writeln!(s, "printf 'result=pending\\n'");
+    s
+}
+
+/// Parses [`claim_token_script`] output.
+#[must_use]
+pub fn parse_token_claim(stdout: &str) -> crate::token::TokenClaim {
+    use crate::token::TokenClaim;
+
+    let mut owner = None;
+    let mut result = "";
+    for line in stdout.lines() {
+        let line = line.trim();
+        if let Some(v) = line.strip_prefix("owner=") {
+            owner = Some(v.to_owned());
+        } else if let Some(v) = line.strip_prefix("result=") {
+            result = match v {
+                "won" => "won",
+                "lost" => "lost",
+                _ => "pending",
+            };
+        }
+    }
+    match (result, owner) {
+        ("won", _) => TokenClaim::Won,
+        ("lost", Some(owner)) => TokenClaim::Lost { owner },
+        _ => TokenClaim::Pending,
+    }
+}
+
+/// Reports whether a token is already claimed here, without claiming it.
+///
+/// The fleet sweep uses this when a token's home host is unreachable: absence
+/// on one machine is not evidence of absence, and assuming it is would launch
+/// the duplicate the token exists to prevent.
+#[must_use]
+pub fn token_lookup_script(state_root: &StateRoot, digest: &str) -> String {
+    let mut s = String::new();
+    let _ = writeln!(s, "SD_T={}", sh_quote(&state_root.token_dir(digest)));
+    let _ = writeln!(
+        s,
+        "[ -d \"$SD_T\" ] || {{ printf 'result=absent\\n'; exit 0; }}"
+    );
+    let _ = writeln!(s, "for SD_C in \"$SD_T/\"*; do");
+    let _ = writeln!(s, "  [ -e \"$SD_C\" ] || continue");
+    let _ = writeln!(s, "  printf 'result=lost\\nowner=%s\\n' \"${{SD_C##*/}}\"");
+    let _ = writeln!(s, "  exit 0");
+    let _ = writeln!(s, "done");
+    let _ = writeln!(s, "printf 'result=pending\\n'");
+    s
+}
+
+/// Reclaims a lease whose owner is gone.
+///
+/// Not a `rm -rf`. Between reading a lease's owner and deleting it, that owner
+/// may have released and a *new* job claimed the slot — and `rm -rf` would then
+/// destroy a live lease. Reclaim is one atomic rename into a tomb, after which
+/// the reclaimer holds the only reference and can take its time.
+///
+/// The liveness re-check and the rename are in the same exec, for the same
+/// reason a cancel's are: split across two round trips, the window in which the
+/// owner could come back to life widens to a full RTT for no benefit.
+#[must_use]
+pub fn reclaim_slot_script(
+    state_root: &StateRoot,
+    slot: &str,
+    owner: &JobId,
+    tomb_name: &str,
+) -> String {
+    let mut s = String::new();
+    let _ = writeln!(s, "SD_S={}", sh_quote(slot));
+    let _ = writeln!(s, "SD_JOB={}", sh_quote(owner.as_str()));
+    let _ = writeln!(s, "SD_TOMB={}", sh_quote(&state_root.tomb_dir()));
+    let _ = writeln!(s, "SD_NAME={}", sh_quote(tomb_name));
+    let _ = writeln!(
+        s,
+        "[ -d \"$SD_S\" ] || {{ printf 'result=absent\\n'; exit 0; }}"
+    );
+    // Someone else's lease. Leaving it alone is the whole point of checking.
+    let _ = writeln!(
+        s,
+        "[ -d \"$SD_S/$SD_JOB\" ] || {{ printf 'result=not_owner\\n'; exit 0; }}"
+    );
+    // Re-check the owner here rather than trusting the caller's reconcile: the
+    // client decided this job was lost some round trips ago.
+    let _ = writeln!(
+        s,
+        "SD_PG=$(cat \"{}/jobs/$SD_JOB/pgid\" 2>/dev/null || echo '')",
+        state_root.path()
+    );
+    let _ = writeln!(s, "case \"$SD_PG\" in");
+    let _ = writeln!(s, "  ''|*[!0-9]*) : ;;");
+    let _ = writeln!(
+        s,
+        "  *) kill -0 -\"$SD_PG\" 2>/dev/null &&          {{ printf 'result=owner_alive\\n'; exit 0; }} ;;"
+    );
+    let _ = writeln!(s, "esac");
+    let _ = writeln!(s, "mkdir -p \"$SD_TOMB\" 2>/dev/null || true");
+    let _ = writeln!(s, "if mv \"$SD_S\" \"$SD_TOMB/$SD_NAME\" 2>/dev/null; then");
+    // Only now, holding the only reference, is destruction safe.
+    let _ = writeln!(s, "  rm -rf \"$SD_TOMB/$SD_NAME\" 2>/dev/null || true");
+    let _ = writeln!(s, "  printf 'result=reclaimed\\n'");
+    let _ = writeln!(s, "else");
+    let _ = writeln!(s, "  printf 'result=raced\\n'");
+    let _ = writeln!(s, "fi");
+    s
+}
+
+/// What a reclaim attempt did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reclaim {
+    /// The lease was moved aside and dropped.
+    Reclaimed,
+    /// The lease was already gone.
+    Absent,
+    /// A different job holds it now; nothing was touched.
+    NotOwner,
+    /// The owner's process group is alive after all; nothing was touched.
+    OwnerAlive,
+    /// Another reclaimer won the rename.
+    Raced,
+}
+
+/// Parses [`reclaim_slot_script`] output.
+#[must_use]
+pub fn parse_reclaim(stdout: &str) -> Reclaim {
+    for line in stdout.lines() {
+        if let Some(value) = line.trim().strip_prefix("result=") {
+            return match value {
+                "reclaimed" => Reclaim::Reclaimed,
+                "absent" => Reclaim::Absent,
+                "not_owner" => Reclaim::NotOwner,
+                "owner_alive" => Reclaim::OwnerAlive,
+                _ => Reclaim::Raced,
+            };
+        }
+    }
+    Reclaim::Raced
+}
+
+/// Lists jobs belonging to *other* UNIX users on a host.
+///
+/// The state root is per user, so the slot lease excludes this user's other
+/// clients and nobody else's. On a lab machine shared under separate accounts
+/// two people can hold a lease on the same physical GPU and both be right —
+/// the actual remedy for that is `strict_gpu`, the foreign-process check, not
+/// this listing. What this gives is the human answer to "who else is on this
+/// box", which is usually enough to go and ask them.
+///
+/// Home directories that cannot be read are counted rather than skipped
+/// silently: on most systems most of them will be unreadable, and a listing
+/// that says "nobody" when it means "I could not look" is worse than useless.
+#[must_use]
+pub fn foreign_jobs_script(own_home: &str) -> String {
+    let mut s = String::new();
+    let _ = writeln!(s, "SD_MINE={}", sh_quote(own_home.trim_end_matches('/')));
+    let _ = writeln!(s, "SD_DENIED=0");
+    let _ = writeln!(s, "for SD_H in /home/*/ /Users/*/; do");
+    let _ = writeln!(s, "  [ -d \"$SD_H\" ] || continue");
+    let _ = writeln!(s, "  SD_H=${{SD_H%/}}");
+    let _ = writeln!(s, "  [ \"$SD_H\" != \"$SD_MINE\" ] || continue");
+    let _ = writeln!(s, "  SD_R=\"$SD_H/.local/state/spacedeck\"");
+    let _ = writeln!(s, "  if [ -d \"$SD_R\" ] && [ ! -r \"$SD_R\" ]; then");
+    let _ = writeln!(s, "    SD_DENIED=$((SD_DENIED + 1)); continue");
+    let _ = writeln!(s, "  fi");
+    let _ = writeln!(s, "  [ -d \"$SD_R\" ] || continue");
+    let _ = writeln!(s, "  for SD_M in \"$SD_R\"/*; do");
+    let _ = writeln!(s, "    [ -d \"$SD_M/active\" ] || continue");
+    let _ = writeln!(s, "    for SD_F in \"$SD_M/active/\"*; do");
+    let _ = writeln!(s, "      [ -e \"$SD_F\" ] || continue");
+    let _ = writeln!(s, "      SD_J=${{SD_F##*/}}");
+    let _ = writeln!(
+        s,
+        "      SD_ST=$(cat \"$SD_M/jobs/$SD_J/status\" 2>/dev/null || echo unknown)"
+    );
+    let _ = writeln!(
+        s,
+        "      printf 'foreign\\t%s\\t%s\\t%s\\n' \"${{SD_H##*/}}\" \"$SD_J\" \"$SD_ST\""
+    );
+    let _ = writeln!(s, "    done");
+    let _ = writeln!(s, "  done");
+    let _ = writeln!(s, "done");
+    let _ = writeln!(s, "printf 'denied\\t%s\\n' \"$SD_DENIED\"");
+    s
+}
+
+/// One other user's job, as [`foreign_jobs_script`] reported it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignJob {
+    /// The UNIX user whose home it was found under.
+    pub owner: String,
+    /// The job id.
+    pub job_id: String,
+    /// Its recorded status, unreconciled — this client cannot verify another
+    /// user's process group.
+    pub status: String,
+}
+
+/// Parses [`foreign_jobs_script`] output: the jobs, and how many homes were
+/// unreadable.
+#[must_use]
+pub fn parse_foreign_jobs(stdout: &str) -> (Vec<ForeignJob>, u32) {
+    let mut jobs = Vec::new();
+    let mut denied = 0;
+    for line in stdout.lines() {
+        if let Some(rest) = line.strip_prefix("denied\t") {
+            denied = rest.trim().parse().unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("foreign\t") {
+            let fields: Vec<&str> = rest.split('\t').collect();
+            if fields.len() >= 3 {
+                jobs.push(ForeignJob {
+                    owner: fields[0].to_owned(),
+                    job_id: fields[1].to_owned(),
+                    status: fields[2].trim().to_owned(),
+                });
+            }
+        }
+    }
+    (jobs, denied)
+}
+
+/// Stores a manifest's own text on a target, so `resume` works from anywhere.
+///
+/// The record lives on a *target* rather than in the client's state directory
+/// for the same reason a job's does: the machine that submits a manifest
+/// is often not the machine that picks it back up. A laptop starts a sweep, the
+/// laptop closes, and the drain resumes from the always-on host — which has
+/// never seen the manifest file.
+///
+/// The text arrives base64-encoded in the script rather than through a
+/// here-document, because a manifest is user-authored and could contain any
+/// terminator this code might invent.
+#[must_use]
+pub fn store_manifest_script(state_root: &StateRoot, manifest_id: &str, toml: &str) -> String {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(toml.as_bytes());
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "SD_M={}",
+        sh_quote(&state_root.manifest_dir(manifest_id))
+    );
+    let _ = writeln!(s, "mkdir -p \"$SD_M\"");
+    let _ = writeln!(
+        s,
+        "printf %s {} | base64 -d >\"$SD_M/manifest.toml.tmp\" \
+         && mv \"$SD_M/manifest.toml.tmp\" \"$SD_M/manifest.toml\"",
+        sh_quote(&encoded)
+    );
+    let _ = writeln!(s, "printf 'result=stored\\n'");
+    s
+}
+
+/// Reads back a stored manifest, base64-encoded so its bytes survive.
+#[must_use]
+pub fn read_manifest_script(state_root: &StateRoot, manifest_id: &str) -> String {
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "SD_M={}",
+        sh_quote(&state_root.manifest_dir(manifest_id))
+    );
+    let _ = writeln!(
+        s,
+        "[ -f \"$SD_M/manifest.toml\" ] || {{ printf 'result=absent\\n'; exit 0; }}"
+    );
+    let _ = writeln!(s, "printf 'result=found\\n'");
+    let _ = writeln!(s, "printf 'data='");
+    let _ = writeln!(s, "base64 <\"$SD_M/manifest.toml\" | tr -d '\\n'");
+    let _ = writeln!(s, "printf '\\n'");
+    s
+}
+
+/// Parses [`read_manifest_script`] output into the manifest's text.
+#[must_use]
+pub fn parse_stored_manifest(stdout: &str) -> Option<String> {
+    let encoded = stdout
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("data="))?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded.trim())
+        .ok()?;
+    String::from_utf8(bytes).ok()
+}
+
 /// Lists the slot indices currently leased on a host.
 ///
 /// Occupancy is read from the target rather than remembered by the client,
@@ -1244,6 +1554,74 @@ mod tests {
     fn the_poll_script_checks_the_group_and_not_the_leader() {
         let script = poll_script(&StateRoot::new("/h", "m"), &[], PollScope::Active);
         assert!(script.contains("kill -0 -\"$SD_PG\""), "{script}");
+    }
+
+    #[test]
+    fn the_token_and_foreign_scripts_parse_as_posix_sh() {
+        let root = StateRoot::new("/h", "m");
+        assert!(parses(&claim_token_script(&root, "abc123", "sd-x")));
+        assert!(parses(&token_lookup_script(&root, "abc123")));
+        assert!(parses(&foreign_jobs_script("/home/user")));
+        assert!(parses(&store_manifest_script(
+            &root,
+            "sweep",
+            "[manifest]\nname = \"x\"\n"
+        )));
+        assert!(parses(&read_manifest_script(&root, "sweep")));
+    }
+
+    #[test]
+    fn a_token_claim_parses_all_three_outcomes() {
+        use crate::token::TokenClaim;
+
+        assert_eq!(parse_token_claim("result=won\n"), TokenClaim::Won);
+        assert_eq!(
+            parse_token_claim("result=lost\nowner=sweep-a\n"),
+            TokenClaim::Lost {
+                owner: "sweep-a".to_owned()
+            }
+        );
+        // A claim with no owner recorded yet is pending, never lost: the caller
+        // must retry rather than report "already submitted, id unknown".
+        assert_eq!(parse_token_claim("result=lost\n"), TokenClaim::Pending);
+        assert_eq!(parse_token_claim("result=pending\n"), TokenClaim::Pending);
+        assert_eq!(parse_token_claim(""), TokenClaim::Pending);
+    }
+
+    #[test]
+    fn a_stored_manifest_round_trips_through_its_encoding() {
+        let root = StateRoot::new("/h", "m");
+        let text = "[manifest]\nname = \"x\"\non = \"edge\"\n";
+        let script = store_manifest_script(&root, "x", text);
+        // The text is encoded, never inlined: a manifest is user-authored and
+        // could contain any here-document terminator this code might invent.
+        assert!(!script.contains("[manifest]"), "{script}");
+        let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+        assert_eq!(
+            parse_stored_manifest(&format!("result=found\ndata={encoded}\n")).as_deref(),
+            Some(text)
+        );
+        assert!(parse_stored_manifest("result=absent\n").is_none());
+    }
+
+    #[test]
+    fn foreign_jobs_report_the_homes_they_could_not_read() {
+        // "No other users" and "I could not look" are the same output without
+        // this count, and they mean opposite things on a shared lab host.
+        let (jobs, denied) = parse_foreign_jobs(
+            "foreign\talice\tsd-01\trunning\nforeign\tbob\tsd-02\tlaunching\ndenied\t3\n",
+        );
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].owner, "alice");
+        assert_eq!(jobs[1].status, "launching");
+        assert_eq!(denied, 3);
+    }
+
+    #[test]
+    fn the_foreign_listing_never_reports_this_users_own_home() {
+        let script = foreign_jobs_script("/home/user");
+        assert!(script.contains("SD_MINE='/home/user'"), "{script}");
+        assert!(script.contains("[ \"$SD_H\" != \"$SD_MINE\" ] || continue"));
     }
 
     #[test]

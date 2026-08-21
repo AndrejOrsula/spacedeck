@@ -31,6 +31,12 @@ pub const ACTIVE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_
 /// How often the poller runs when nothing is draining.
 pub const IDLE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// Consecutive rounds with no answer from any host before a drain gives up.
+const SILENT_ROUNDS_BEFORE_GIVING_UP: u32 = 10;
+
+/// Consecutive rounds on a reachable but immovable fleet before giving up.
+const BARREN_ROUNDS_BEFORE_GIVING_UP: u32 = 60;
+
 /// One host's state during a placement round.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate<'a> {
@@ -232,13 +238,23 @@ pub async fn drain(
         placements: 0,
         report: DrainReport::default(),
     };
-    // A round that places nothing and finishes nothing means the fleet is full
-    // and no job is about to free anything; counted so an impossible manifest
-    // ends with a reason instead of spinning invisibly.
+    // Two different kinds of stuck, counted separately because they need
+    // different answers.
+    //
+    // `silent` is a fleet that answered nothing at all — every capacity read
+    // and every poll failed. Nothing will improve by asking again forever, and
+    // the jobs already launched are fine: they are detached, and a client is
+    // not required for them to run. The drain returns and reports them.
+    //
+    // `barren` is a *reachable* fleet where nothing was placed and nothing
+    // finished. That is normal while a long job runs, so it only means
+    // something when nothing is in flight either.
+    let mut silent_rounds = 0u32;
     let mut barren_rounds = 0u32;
 
     while !state.queue.is_empty() || !state.in_flight.is_empty() {
-        let placed = place_round(client, hosts, manifest, options, observer, &mut state).await;
+        let (placed, placement_contacts) =
+            place_round(client, hosts, manifest, options, observer, &mut state).await;
 
         if state.in_flight.is_empty() && state.queue.is_empty() {
             break;
@@ -247,13 +263,42 @@ pub async fn drain(
             break;
         }
 
-        let finished = observe_round(client, hosts, options, observer, &mut state).await;
+        let (finished, poll_contacts) =
+            observe_round(client, hosts, options, observer, &mut state).await;
 
-        if placed == 0 && finished == 0 {
+        // Only a round that actually reached out can testify to reachability.
+        // An earlier draft had the skipped branches report `hosts.len()`, which
+        // made a round that contacted nobody look like a healthy one — so the
+        // guard below never fired and the drain hung anyway.
+        let attempted = placement_contacts.is_some() || poll_contacts.is_some();
+        let answered = placement_contacts.unwrap_or(0) + poll_contacts.unwrap_or(0);
+
+        if attempted && answered == 0 {
+            silent_rounds += 1;
+            // Ten consecutive rounds in which no host answered anything. The
+            // launched jobs are detached and unaffected; what is over is this
+            // client's ability to watch them, and saying so beats spinning.
+            // Requiring `in_flight` to be empty here — as an earlier draft did
+            // — meant a drain that lost its fleet mid-run never returned at
+            // all, because unobservable jobs never leave `in_flight`.
+            if silent_rounds >= SILENT_ROUNDS_BEFORE_GIVING_UP {
+                for job in &state.queue {
+                    state.report.unplaced.push((
+                        job.index,
+                        "the fleet stopped answering before this could be placed".to_owned(),
+                    ));
+                }
+                break;
+            }
+        } else {
+            silent_rounds = 0;
+        }
+
+        if placed == 0 && finished == 0 && answered > 0 {
             barren_rounds += 1;
-            // Sixty consecutive still rounds at the active cadence is a minute
-            // of a fleet with no room and nothing running that could free any.
-            if barren_rounds >= 60 && state.in_flight.is_empty() {
+            // A reachable fleet with nothing running and nothing placeable will
+            // not improve on its own: no job is going to finish and free a slot.
+            if barren_rounds >= BARREN_ROUNDS_BEFORE_GIVING_UP && state.in_flight.is_empty() {
                 for job in &state.queue {
                     state
                         .report
@@ -281,6 +326,10 @@ pub async fn drain(
 }
 
 /// Places as many queued jobs as the fleet and the parallelism cap allow.
+///
+/// Returns the number placed, and how many hosts answered — or `None` when no
+/// host was contacted at all. That distinction is what lets the caller tell
+/// "the fleet is full" from "the fleet is gone".
 async fn place_round(
     client: &JobClient<'_>,
     hosts: &[Host],
@@ -288,14 +337,20 @@ async fn place_round(
     options: &DrainOptions,
     observer: &dyn DrainObserver,
     state: &mut DrainState<'_>,
-) -> usize {
+) -> (usize, Option<usize>) {
     if state.queue.is_empty() || state.in_flight.len() >= options.max_parallel {
-        return 0;
+        // No attempt was made, so this round has nothing to say about whether
+        // the fleet is there. `None` is that answer; a number would be a claim.
+        return (0, None);
     }
     let mut room = read_capacity(client, hosts).await;
+    let seen = Some(room.len());
     let mut placed = 0usize;
 
-    while !state.queue.is_empty() && state.in_flight.len() + placed < options.max_parallel {
+    // `in_flight` already grows on each placement, so adding `placed` counts
+    // every new job twice and halves the effective cap: `max_parallel = 8`
+    // placed four. Found by a five-job manifest on a two-slot host placing one.
+    while !state.queue.is_empty() && state.in_flight.len() < options.max_parallel {
         if options
             .max_placements
             .is_some_and(|cap| state.placements >= cap)
@@ -363,7 +418,7 @@ async fn place_round(
             }
         }
     }
-    placed
+    (placed, seen)
 }
 
 /// Polls every host once and harvests whatever reached a terminal state.
@@ -373,18 +428,21 @@ async fn observe_round(
     options: &DrainOptions,
     observer: &dyn DrainObserver,
     state: &mut DrainState<'_>,
-) -> usize {
+) -> (usize, Option<usize>) {
     if state.in_flight.is_empty() {
-        return 0;
+        // Nothing to watch, so this round says nothing about reachability.
+        return (0, None);
     }
     tokio::time::sleep(options.poll_interval).await;
     let ids: Vec<JobId> = state.in_flight.keys().cloned().collect();
     let mut finished = 0usize;
+    let mut polled = 0usize;
     for host in hosts {
         // One exec per host, carrying every job on it — O(hosts), not O(jobs).
         let Ok(poll) = client.poll(host, &ids).await else {
             continue;
         };
+        polled += 1;
         for observation in &poll.jobs {
             let Some(outcome) = state.in_flight.get_mut(&observation.id) else {
                 continue;
@@ -394,13 +452,20 @@ async fn observe_round(
             if status.is_terminal() {
                 let done = outcome.clone();
                 state.in_flight.remove(&observation.id);
+                // A lost job's supervisor never ran its release, so its leases
+                // are still held by nobody. Reclaiming here keeps a long drain
+                // from watching the fleet's capacity shrink every time a host
+                // reboots under it.
+                if status == JobStatus::Lost {
+                    let _ = client.reclaim_lost(host, &observation.id).await;
+                }
                 observer.finished(&done);
                 state.report.finished.push(done);
                 finished += 1;
             }
         }
     }
-    finished
+    (finished, Some(polled))
 }
 
 /// Reads free capacity from every host, skipping the ones that do not answer.

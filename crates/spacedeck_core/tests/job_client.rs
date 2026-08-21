@@ -453,3 +453,60 @@ SD_MARK = "{host}-overlap-marker"
         report.finished
     );
 }
+
+#[tokio::test]
+async fn max_parallel_is_the_number_of_jobs_that_actually_run() {
+    use spacedeck_core::schedule::{drain, DrainOptions, SilentObserver};
+
+    // Regression: `in_flight` grows on each placement, so a loop that also
+    // counted a local `placed` halved the cap — max_parallel = 4 ran two.
+    let fixture = Fixture::new("parallel", 4);
+    let transport = LocalTransport::new();
+    let client = JobClient::new(&transport);
+
+    let manifest = Manifest::from_toml(
+        r#"
+[manifest]
+name = "par"
+on = "sandbox"
+[matrix]
+seed = [0, 1, 2, 3]
+[job]
+command = ["sleep", "5"]
+tag = "s{seed}"
+"#,
+    )
+    .unwrap();
+    let planned = manifest.expand(256).unwrap();
+
+    let options = DrainOptions {
+        max_parallel: 4,
+        log_cap_bytes: 0,
+        poll_interval: Duration::from_millis(100),
+        max_placements: Some(4),
+        wait_for_completion: false,
+        ..DrainOptions::default()
+    };
+    let hosts = vec![fixture.host.clone()];
+    let report = drain(
+        &client,
+        &hosts,
+        &manifest,
+        &planned,
+        &options,
+        &SilentObserver,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        report.running.len(),
+        4,
+        "four slots and a cap of four placed {} job(s)",
+        report.running.len()
+    );
+
+    for job in &report.running {
+        client.cancel(&fixture.host, &job.id, 3).await.unwrap();
+    }
+}
