@@ -174,6 +174,13 @@ struct ServeArgs {
     #[arg(long, value_name = "TOKEN")]
     token: Option<String>,
 
+    /// Directory holding the browser cockpit bundle.
+    ///
+    /// Build one with `cargo dev build-cockpit`. Without it the page says so
+    /// and points at `tui --remote`, which is the same views over the same API.
+    #[arg(long, value_name = "DIR")]
+    cockpit: Option<std::path::PathBuf>,
+
     /// Bind to a public address anyway.
     ///
     /// This listener reaches every host in the inventory, so binding it to the
@@ -451,6 +458,7 @@ async fn cmd_serve(cli: &Cli, args: &ServeArgs) -> Result<ExitCode, String> {
             addr,
             token,
             allow_public_bind: args.allow_public_bind,
+            cockpit_dir: args.cockpit.clone(),
         },
     )
     .await

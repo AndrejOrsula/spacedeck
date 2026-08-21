@@ -1,0 +1,29 @@
+[package]
+name = "spacedeck_cockpit"
+description = "The spacedeck cockpit, compiled for the browser"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# No `native`: this is the types-only core plus the HTTP data source, which is
+# the whole point of the feature split.
+spacedeck_tui = { workspace = true, features = ["http"] }
+critical-section.workspace = true
+ratzilla.workspace = true
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+web-sys = { workspace = true, features = ["Storage", "Window", "Location", "History", "console"] }
+
+[lints]
+workspace = true

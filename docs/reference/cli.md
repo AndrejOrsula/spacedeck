@@ -331,6 +331,7 @@ $ spacedeck serve [OPTIONS]
 |--------|-------------|
 | `--addr <ADDR>` | Address to listen on. A tailnet address is the intended home<br><br>Default: `127.0.0.1:7878` |
 | `--token <TOKEN>` | Bearer token every request must carry.<br><br>Prefer `SPACEDECK_SERVE_TOKEN`: an argument is visible in `/proc/<pid>/cmdline` to every other user on the machine. |
+| `--cockpit <DIR>` | Directory holding the browser cockpit bundle.<br><br>Build one with `cargo dev build-cockpit`. Without it the page says so and points at `tui --remote`, which is the same views over the same API. |
 | `--allow-public-bind` | Bind to a public address anyway.<br><br>This listener reaches every host in the inventory, so binding it to the world is a decision that has to be made out loud.<br><br>Default: `false` |
 | `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
 | `--json` | Emit machine-readable output<br><br>Default: `false` |

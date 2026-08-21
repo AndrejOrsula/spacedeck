@@ -7,6 +7,7 @@ members = [
     "crates/spacedeck_dev",  # `cargo dev`: writes and drift-checks docs/reference/
     "crates/spacedeck_server", # The MCP face
     "crates/spacedeck_tui",    # The ratatui cockpit
+    "crates/spacedeck_cockpit", # The same cockpit, for the browser
 ]
 
 [workspace.package]
@@ -28,11 +29,19 @@ categories = ["command-line-utilities"]
 spacedeck = { path = "crates/spacedeck", version = "0.1.0", default-features = false }
 spacedeck_core = { path = "crates/spacedeck_core", version = "0.1.0" }
 spacedeck_server = { path = "crates/spacedeck_server", version = "0.1.0" }
-spacedeck_tui = { path = "crates/spacedeck_tui", version = "0.1.0" }
+# Default features off for the same reason as `spacedeck` and `ratatui`: a
+# member cannot disable an inherited dependency's defaults, and the browser
+# build needs `native` gone.
+spacedeck_tui = { path = "crates/spacedeck_tui", version = "0.1.0", default-features = false }
 
 axum = { version = "0.8", features = ["ws"] }
 base64 = { version = "0.23", default-features = false, features = ["std"] }
 clap = { version = "4.6", features = ["derive", "wrap_help"] }
+# ratatui-core's layout cache uses `critical_section`, which has no
+# implementation on a bare wasm32 target — the browser build links with three
+# undefined symbols and no hint about where they came from. The `std` feature
+# supplies one. Ratzilla carries the same line for its own tests.
+critical-section = { version = "1.2", features = ["std"] }
 crossterm = "0.29"
 futures = "0.3"
 # Watch mode for sync profiles. Replaces the fswatch/inotifywait pair the
@@ -41,6 +50,7 @@ notify = { version = "8.2", default-features = false, features = ["macos_fsevent
 # Default features off for the same reason as `spacedeck`: the crossterm
 # backend is a default, and a WASM cockpit has no terminal to drive.
 ratatui = { version = "0.30", default-features = false }
+ratzilla = "0.3"
 # The cockpit's remote data source. Default features off because they pull a
 # native TLS stack that does not exist under wasm32, where the same code has to
 # compile against the browser's fetch instead.
@@ -57,8 +67,11 @@ serde_json = "1.0"
 # body, so collecting call sites means walking expressions, not items.
 syn = { version = "2.0", features = ["full", "extra-traits", "visit"] }
 thiserror = "2.0"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = "0.3"
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.7", features = ["set-header", "trace"] }
+tower-http = { version = "0.7", features = ["fs", "set-header", "trace"] }
 tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "time", "io-util", "sync", "process", "signal"] }
 toml = "1.1"
 tracing = "0.1"

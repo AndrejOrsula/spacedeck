@@ -1,0 +1,160 @@
+# Automate spacedeck
+
+You are probably reaching a fleet today by writing `ssh host "…"` strings into a
+shell tool. That works and it is expensive: every call re-establishes context,
+every answer arrives as prose you have to parse, and nothing stops a typo in a
+host name from becoming a command on the wrong machine.
+
+This page is the shortest path to using spacedeck instead. It assumes nothing
+about MCP — everything here works from a shell.
+
+## The two shapes, and only two
+
+Every command takes `--json`, and there are exactly two shapes to learn.
+
+**Commands that finish** return one envelope:
+
+```json
+{"schema":"spacedeck/v1","ok":true,"command":"run",
+ "results":[{"host":"queue1","exit":0,"stdout":"…","duration_ms":412}],
+ "summary":{"total":8,"ok":7,"failed":1,"unreachable":0}}
+```
+
+**Commands that stream** (`run --stream`, `tail --follow`, `status --watch`,
+`sync --watch`) return NDJSON — one object per line, each with a `type`, closed
+by a final `summary`:
+
+```json
+{"schema":"spacedeck/v1","type":"line","host":"queue1","stream":"stdout","text":"epoch 3"}
+{"schema":"spacedeck/v1","type":"host_done","host":"queue1","exit":0,"duration_ms":412}
+{"schema":"spacedeck/v1","type":"summary","ok":true,"summary":{"total":8,"ok":8}}
+```
+
+An envelope cannot express a stream without buffering it to completion, which
+defeats the point of a stream; that is the whole reason there are two.
+
+## Exit codes classify spacedeck, never the payload
+
+| Code | Meaning |
+|------|---------|
+| 0 | everything succeeded |
+| 1 | partial failure — some hosts or jobs failed |
+| 2 | usage or configuration error; nothing ran |
+| 3 | total failure — every target failed or was unreachable |
+| 4 | cancelled |
+
+The distinction matters more for you than for a human. **A query that succeeded
+exits 0 whatever it found**: `jobs`, `job`, `tail` and `logs` tell you a job
+failed in a *field*, not in their own exit code. Otherwise you could not tell
+"the query failed" from "the job failed", and a payload legitimately exiting 2
+would collide with spacedeck's usage code.
+
+Per-host remote exit codes are always fields in the results.
+
+## Pay only for new bytes
+
+`tail` and `logs` take `--offset` and return `next_offset`. Following a two-hour
+training run costs you the new lines and nothing else:
+
+```console
+$ spacedeck --json logs <job> --offset 0
+{"…","text":"epoch 1\nepoch 2\n","next_offset":16,"generation":0}
+$ spacedeck --json logs <job> --offset 16
+{"…","text":"epoch 3\n","next_offset":24,"generation":0}
+```
+
+Two rules about that loop:
+
+- **Pass `next_offset` back, never your own count.** A slice that would end
+  inside a multi-byte character holds the partial sequence back, so
+  `next_offset` is not always `offset + len(text)`.
+- **Watch `generation`.** If it changes, the log was trimmed at its size cap or
+  the payload rotated its own file, and your offset means nothing. Start again
+  from zero rather than reading garbage from the middle of a line.
+
+## Folded results
+
+`run` folds identical answers together, so ten Queues agreeing costs one string
+and a rangeset rather than ten copies. Use `--no-fold` only when you genuinely
+need per-host output.
+
+## Say what you mean about hosts
+
+Host sets are an algebra, not a list:
+
+| Form | Means |
+|------|-------|
+| `edge` | one host |
+| `queue[1-10]` | a rangeset |
+| `@queues` | a configured group |
+| `%gpu` | every host with that tag |
+| `@queues,edge` | union |
+| `@queues!queue3` | exclusion |
+| `@all` | every host not tagged `no-exec` |
+
+Inside a *manifest*, tag constraints are bare names: `require = ["gpu"]`, not
+`%gpu`. Two spellings so a reader can tell which is meant.
+
+## Jobs, and why they are not `ssh … &`
+
+```console
+$ spacedeck --json submit sweep.toml --token my-unique-token
+$ spacedeck --json jobs
+$ spacedeck --json job <id>
+$ spacedeck --json logs <id> --offset 0
+$ spacedeck --json cancel <id>
+```
+
+- `submit` returns as soon as the jobs are placed. They keep running without
+  you; the paper trail lives on the host that runs them, so a *different*
+  machine can list, follow and cancel them.
+- **Always pass `--token`.** Submitting twice with the same token submits once,
+  and the second call tells you what the first produced. If you retry after a
+  timeout — which is the ordinary case for you — this is what stops a second
+  copy of the work from starting.
+- A job's status is one of `launching`, `running`, `exited:<code>`, `killing`,
+  `killed`, `unkillable`, `lost`. `lost` means the process group vanished and
+  nobody recorded why: a reboot, a host wipe, an OOM-killed supervisor. It is
+  not a failure of the query.
+
+## Look before you act
+
+Every mutating verb takes `--plan`, which expands exactly what would happen and
+exits without doing it. Use it. `submit --plan` prints the whole job matrix and
+the candidate hosts; `sync --plan` prints the exact `rsync` invocation per host.
+
+Over MCP the same rail is compulsory rather than optional: a mutating tool that
+would touch more hosts than the configured limit returns a plan and a one-shot
+`plan_token` instead of acting, and you call again with the token to execute.
+The token is valid once, for one verb, and expires.
+
+## What spacedeck will not let you do
+
+- **Operate on a host that is not in the inventory.** The inventory is the
+  allowlist. The CLI has `--unsafe-any-host`; the MCP and HTTP faces
+  deliberately have no equivalent, and no argument produces one.
+- **Exceed the configured caps.** `limits.max_hosts_per_op`,
+  `max_jobs_per_manifest`, `max_running_per_manifest`. A call may ask for less
+  than the configuration allows, never more.
+- **Put a secret in a command line.** Job environments travel as channel data
+  into a mode-0600 file on the target, because a command string becomes a
+  world-readable `/proc/<pid>/cmdline`. Reference secrets by name through
+  `env_passthrough`; never inline them.
+
+## Reading a failure
+
+Errors are typed and their messages name the fix. `docs/reference/errors.md` is
+generated from the code, so it cannot drift: every variant, its message
+template, and when it fires.
+
+## The MCP face
+
+`spacedeck mcp --stdio` for a local agent, or `/mcp` on a running
+`spacedeck serve` for a remote one. Same tools either way:
+`fleet_status`, `free_slots`, `job_status`, `job_logs`, `sync_plan` (read-only),
+and `run`, `submit`, `job_cancel`, `sync` (each behind plan-then-confirm).
+
+Two tools named in the design are deliberately **absent** rather than stubbed:
+`list_sessions` and `peek_session` need a session layer that is not built yet. A
+tool that exists and does nothing is worse for you than one that is missing,
+because absence is discoverable and a lie is not.

@@ -24,10 +24,11 @@ doc = true
 [dependencies]
 # The CLI reference walks the *real* command line through
 # `clap::CommandFactory`, which is why `spacedeck_cli` has a library target at
-# all. A path dependency rather than a workspace one: nothing published depends
-# on `spacedeck_cli`, and this crate is `publish = false` so it needs no version
-# requirement.
-spacedeck_cli = { path = "../spacedeck_cli" }
+# all. A path dependency rather than a workspace one, because nothing published
+# depends on `spacedeck_cli` — but with a version requirement even so: a
+# path-only dependency is a wildcard, and `cargo deny` refuses those because a
+# wildcard is a dependency nobody has decided the bounds of.
+spacedeck_cli = { path = "../spacedeck_cli", version = "0.1.0" }
 
 # This crate's own command line — and, more importantly, the same `clap` the CLI
 # resolves to. `CommandFactory` hands back a `clap::Command`, so a mismatched

@@ -11,6 +11,7 @@
 //!
 //! The crate is `publish = false` and is never a dependency of anything shipped.
 
+mod cockpit;
 mod error;
 mod generate_all;
 mod generated_doc;
@@ -32,6 +33,12 @@ struct Dev {
 /// The tasks.
 #[derive(Debug, Subcommand)]
 enum Task {
+    /// Build the browser cockpit bundle.
+    BuildCockpit {
+        /// Where to write it. Defaults to `target/cockpit`.
+        #[arg(long, value_name = "DIR")]
+        out: Option<std::path::PathBuf>,
+    },
     /// Write, check or print every generated reference page.
     GenerateAll {
         /// What to do with the pages.
@@ -44,6 +51,7 @@ fn main() -> ExitCode {
     let dev = Dev::parse();
     let result = match dev.task {
         Task::GenerateAll { mode } => generate_all::generate_all(mode),
+        Task::BuildCockpit { out } => cockpit::build(out),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

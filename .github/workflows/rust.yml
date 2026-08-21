@@ -59,6 +59,24 @@ jobs:
       - name: reference pages are current
         run: cargo dev generate-all --mode check
 
+  deny:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.MSRV }}
+
+      # Advisories, licences, bans and sources, on every push rather than at
+      # release time: a licence problem found the week before publishing is a
+      # problem with no cheap answer left.
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+
   wasm:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -104,3 +122,46 @@ jobs:
       # build that catches a `Send` bound creeping back into the trait.
       - name: the cockpit's HTTP data source builds for the web target
         run: cargo check -p spacedeck_tui --target wasm32-unknown-unknown --no-default-features --features http
+
+  termux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.MSRV }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name == 'push' }}
+
+      # Tier 1 is "an aarch64-musl static binary runs natively on Termux",
+      # and the design costs it at "only a build target". That is optimistic and
+      # this job is why: russh's crypto backend contains C whichever backend is
+      # selected — aws-lc-sys builds through CMake, `ring` through cc — so the
+      # target also needs an aarch64 cross toolchain. `cross` supplies one in a
+      # container rather than asking every contributor to install one.
+      #
+      # It is a build, not a check: the point of this tier is a binary that
+      # runs, and a `cargo check` would pass without ever invoking a linker,
+      # which is precisely the step that fails.
+      - name: install cross
+        run: cargo install cross --locked --version 0.2.5
+
+      - name: the phone target builds a real binary
+        run: cross build --release -p spacedeck_cli --target aarch64-unknown-linux-musl
+
+      # The frontend spec's web cockpit: the same `spacedeck_tui` views compiled through
+      # Ratzilla. Built rather than checked, because the two steps that can
+      # disagree are the link and the `wasm-bindgen` pass over its output —
+      # `cargo check` reaches neither. The link is also where a missing
+      # `critical-section` implementation shows up, as three undefined symbols
+      # with no hint about where they came from.
+      - name: install wasm-bindgen
+        run: cargo install wasm-bindgen-cli --locked
+
+      - name: the browser cockpit bundles
+        run: cargo dev build-cockpit

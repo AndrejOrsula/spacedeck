@@ -1,0 +1,53 @@
+# The local half of the baseline: the same gates CI runs, before a commit
+# rather than after a push.
+#
+# Nothing here is unique to pre-commit. Every hook is a command a person can run
+# by hand, and CI runs the same ones — a hook that only exists locally is a gate
+# that a `--no-verify` silently removes, and a gate CI does not also enforce is
+# not a gate.
+#
+#     pip install pre-commit && pre-commit install
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-merge-conflict
+      - id: check-toml
+      - id: check-yaml
+      - id: mixed-line-ending
+        args: [--fix=lf]
+
+  - repo: local
+    hooks:
+      - id: cargo-fmt
+        name: cargo fmt
+        entry: cargo fmt --all --
+        language: system
+        types: [rust]
+        pass_filenames: false
+
+      - id: cargo-clippy
+        name: cargo clippy
+        entry: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        language: system
+        types: [rust]
+        pass_filenames: false
+
+      - id: cargo-test
+        name: cargo test
+        entry: cargo test --workspace --all-features
+        language: system
+        types: [rust]
+        pass_filenames: false
+
+      # The generated reference pages, in check mode. A page that drifts from
+      # the code is worse than no page: it reads as current.
+      - id: generated-docs
+        name: generated reference pages are current
+        entry: cargo dev generate-all --mode check
+        language: system
+        types: [rust]
+        pass_filenames: false

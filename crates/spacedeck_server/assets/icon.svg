@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="spacedeck">
+  <rect width="128" height="128" rx="24" fill="#101014"/>
+  <g fill="none" stroke="#5ad1c4" stroke-width="7" stroke-linecap="round">
+    <path d="M28 44h72M28 64h72M28 84h72"/>
+  </g>
+  <g fill="#5ad1c4">
+    <circle cx="28" cy="44" r="8"/>
+    <circle cx="64" cy="64" r="8"/>
+    <circle cx="100" cy="84" r="8"/>
+  </g>
+</svg>

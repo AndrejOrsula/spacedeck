@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#101014" />
+    <title>spacedeck</title>
+    <link rel="manifest" href="manifest.webmanifest" />
+    <link rel="icon" href="icon.svg" type="image/svg+xml" />
+    <style>
+      /* Monospace, high contrast, no animation: the same qualities that make a
+         terminal readable make this readable on an e-ink screen, which is a
+         stated target rather than an accident. */
+      :root { color-scheme: dark; }
+      body {
+        margin: 0;
+        padding: 2rem 1.25rem;
+        background: #101014;
+        color: #d8d8e0;
+        font: 15px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      }
+      main { max-width: 46rem; margin: 0 auto; }
+      h1 { font-size: 1.1rem; letter-spacing: 0.12em; text-transform: uppercase; color: #5ad1c4; }
+      code { color: #5ad1c4; }
+      .note { border-left: 3px solid #5ad1c4; padding-left: 1rem; }
+      @media (prefers-color-scheme: light) {
+        :root { color-scheme: light; }
+        body { background: #fdfdfb; color: #23232a; }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>spacedeck</h1>
+      <div id="cockpit"></div>
+      <noscript><p>The cockpit needs JavaScript. The CLI does not.</p></noscript>
+      <div class="note" id="fallback">
+        <p>
+          The cockpit bundle is not installed on this server. The API it would
+          use is running: <code>/api/v1/fleet</code>, <code>/api/v1/jobs</code>,
+          <code>/api/v1/run</code>, and <code>/mcp</code> for agents. Every one
+          needs <code>Authorization: Bearer &lt;token&gt;</code>.
+        </p>
+        <p>
+          Until the bundle ships, the same views run in a terminal:
+          <code>spacedeck tui --remote &lt;this url&gt;</code> — which is the
+          same code, drawing from the same API.
+        </p>
+      </div>
+    </main>
+    <script type="module">
+      // The bundle is built separately and dropped in beside this file. Saying
+      // plainly that it is absent beats an empty page that looks broken.
+      try {
+        const init = (await import('./cockpit.js')).default;
+        await init();
+        document.getElementById('fallback').remove();
+      } catch {
+        /* The fallback text above is already correct. */
+      }
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.register('./sw.js').catch(() => {});
+      }
+    </script>
+  </body>
+</html>

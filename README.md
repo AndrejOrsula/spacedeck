@@ -6,22 +6,42 @@
 
 ## Status
 
-What works today is
-the exec half: `run`, `ping`, `status`, `gpus` and `config` over a russh transport
-with a per-host connection pool and one pooled bastion hop, host-set algebra
-(rangesets, groups, tags, unions and differences), the inventory-as-allowlist with
-blast-radius caps, capability probing, telemetry, an audit log, and both `--json`
-shapes. `submit`, `jobs`, `tail`, `mcp` and `tui` in the pitch below are designed
-and not yet built.
+What works today, verified against a real sshd
+rather than only compiled:
 
-### Reference
+- **Exec** — `run`, `ping`, `status`, `gpus`, `config` over a russh transport
+  with per-host connection pooling and one pooled bastion hop; host-set algebra
+  (rangesets, groups, tags, unions, differences); the inventory as an allowlist
+  with blast-radius caps; capability probing; telemetry; an audit log; and both
+  `--json` shapes.
+- **Jobs** — `submit`, `jobs`, `job`, `logs`, `tail`, `cancel`, `resume`. Jobs
+  are detached, survive the client, and record their own outcome; slots are
+  leased on the targets so two clients cannot double-book a GPU; idempotency
+  tokens make an agent's retry safe; `resume` re-adopts a half-drained manifest
+  from a machine that has never seen the file.
+- **Gangs** — co-scheduled worker sets with quorum admission, per-rank
+  overrides, rendezvous environment, an mpirun hostfile, and `watch` for the
+  supervision `on_worker_exit` needs.
+- **Sync** — named rsync profiles with `--plan` and `--watch`.
+- **Faces** — `mcp --stdio` for local agents, `serve` for the REST/WebSocket API
+  and MCP over HTTP, `tui` for the terminal cockpit, and the same cockpit
+  compiled to WASM for a browser.
 
-Generated from the code, never hand-maintained, and CI-checked for drift
-(`cargo dev generate-all --mode check`):
+**What is not done**, stated rather than implied: sessions (`sessions`,
+`attach`, `peek`) wait on a zellij upgrade; nothing has been run on aarch64,
+because the Queues are not reachable from here; and every claim above rests on
+one reachable host, which is the machine that wrote them.
 
-- [`docs/reference/cli.md`](docs/reference/cli.md) — every command, flag and default
-- [`docs/reference/environment.md`](docs/reference/environment.md) — every environment variable
-- [`docs/reference/errors.md`](docs/reference/errors.md) — exit codes and the error catalog
+### Reference, generated from the code
+
+- [`docs/automation.md`](docs/automation.md) — the shortest path for a coding agent: the two JSON shapes, the exit-code contract, offset tailing, and what the tool will refuse to do
+- [`docs/reference/cli.md`](docs/reference/cli.md) — every command and flag, walked out of `clap`
+- [`docs/reference/errors.md`](docs/reference/errors.md) — every error variant, its message, and when it fires
+- [`docs/reference/environment.md`](docs/reference/environment.md) — every environment variable read or set
+
+These three are written by `cargo dev generate-all` and checked in CI with
+`--mode check`, so a page that disagrees with the code fails the build rather
+than quietly misleading a reader.
 
 ## Elevator pitch
 

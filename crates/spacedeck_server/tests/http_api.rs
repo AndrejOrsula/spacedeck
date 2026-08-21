@@ -220,3 +220,81 @@ async fn the_mcp_mount_needs_the_token_too() {
         String::from_utf8_lossy(&bytes)
     );
 }
+
+#[tokio::test]
+async fn the_cockpit_shell_is_public_and_the_api_is_not() {
+    // A login screen that needs a token to render is a login screen nobody can
+    // use. The shell carries no fleet data; everything that does stays behind
+    // the token.
+    for (path, expected_type) in [
+        ("/", "text/html"),
+        ("/manifest.webmanifest", "application/manifest+json"),
+        ("/icon.svg", "image/svg+xml"),
+        ("/sw.js", "text/javascript"),
+    ] {
+        let response = router(deck("shell"), TOKEN.to_owned())
+            .oneshot(get(path, None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            content_type.starts_with(expected_type),
+            "{path}: {content_type}"
+        );
+    }
+
+    let (status, _) = call(deck("shell-api"), get("/api/v1/fleet", None)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn the_service_worker_never_caches_fleet_state() {
+    // A cockpit showing yesterday's host list from disk is worse than one that
+    // says it is offline: the whole point of the screen is that it is current.
+    let response = router(deck("sw"), TOKEN.to_owned())
+        .oneshot(get("/sw.js", None))
+        .await
+        .unwrap();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let source = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(source.contains("/api/"), "{source}");
+    assert!(source.contains("/mcp"), "{source}");
+    assert!(
+        source.contains("return;"),
+        "the API path is not excluded from caching"
+    );
+}
+
+#[tokio::test]
+async fn the_bundle_is_served_only_when_one_was_built() {
+    use spacedeck_server::http::router_with_cockpit;
+
+    // Without a bundle directory the routes are simply absent, and the shell's
+    // own text is what tells a visitor why.
+    let response = router(deck("no-bundle"), TOKEN.to_owned())
+        .oneshot(get("/cockpit.js", None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    // With one, they are there and public — a bundle is code, not fleet data,
+    // and a page that cannot load its own script has nothing to ask a token for.
+    let dir = std::env::temp_dir().join(format!("spacedeck-bundle-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("cockpit.js"), "export default async () => {};").unwrap();
+    std::fs::write(dir.join("cockpit_bg.wasm"), b"\0asm\x01\0\0\0").unwrap();
+
+    let response = router_with_cockpit(deck("bundle"), TOKEN.to_owned(), Some(dir.clone()))
+        .oneshot(get("/cockpit.js", None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -29,7 +29,7 @@ doc = false
 [dependencies]
 spacedeck = { workspace = true, features = ["system"] }
 spacedeck_server.workspace = true
-spacedeck_tui = { workspace = true, features = ["http"] }
+spacedeck_tui = { workspace = true, features = ["native", "http"] }
 
 clap.workspace = true
 serde.workspace = true

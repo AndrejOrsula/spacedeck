@@ -53,6 +53,12 @@ pub struct ServeOptions {
     pub token: String,
     /// Whether the caller knowingly asked for a non-loopback, non-private bind.
     pub allow_public_bind: bool,
+    /// Directory holding the browser bundle, when one has been built.
+    ///
+    /// Served beside the compiled-in shell rather than instead of it: the shell
+    /// is what tells a visitor the bundle is absent, and it has to keep working
+    /// when it is.
+    pub cockpit_dir: Option<std::path::PathBuf>,
 }
 
 /// Errors that stop the listener before it starts.
@@ -180,15 +186,92 @@ struct RunBody {
     plan_token: Option<String>,
 }
 
+/// The cockpit shell, compiled in.
+///
+/// Embedded rather than read from disk so that `spacedeck serve` is still one
+/// binary with nothing beside it — the same property that makes the CLI easy to
+/// drop onto a phone. The WASM bundle, when it exists, is the one thing that
+/// does live beside it.
+const SHELL: [(&str, &str, &str); 4] = [
+    (
+        "/",
+        "text/html; charset=utf-8",
+        include_str!("../assets/index.html"),
+    ),
+    (
+        "/index.html",
+        "text/html; charset=utf-8",
+        include_str!("../assets/index.html"),
+    ),
+    (
+        "/manifest.webmanifest",
+        "application/manifest+json",
+        include_str!("../assets/manifest.webmanifest"),
+    ),
+    (
+        "/icon.svg",
+        "image/svg+xml",
+        include_str!("../assets/icon.svg"),
+    ),
+];
+
+/// The service worker, served from the root on purpose.
+///
+/// A service worker's *scope* is the directory it was served from, so one
+/// delivered from `/assets/sw.js` could not control `/` — the single commonest
+/// reason an install silently does not work.
+const SERVICE_WORKER: &str = include_str!("../assets/sw.js");
+
 /// Builds the router.
 ///
 /// Public so a test can drive it without opening a socket.
 pub fn router(deck: Spacedeck, token: String) -> Router {
+    router_with_cockpit(deck, token, None)
+}
+
+/// Builds the router, optionally serving a built cockpit bundle from disk.
+pub fn router_with_cockpit(
+    deck: Spacedeck,
+    token: String,
+    cockpit_dir: Option<std::path::PathBuf>,
+) -> Router {
     let api = Api {
         deck,
         token: Arc::new(token),
     };
-    let router = Router::new()
+    let mut router = Router::new();
+    for (path, content_type, body) in SHELL {
+        // The shell is public: it contains no fleet data, and a login screen
+        // that needs a token to render is a login screen nobody can use.
+        router = router.route(
+            path,
+            get(move || async move { ([(axum::http::header::CONTENT_TYPE, content_type)], body) }),
+        );
+    }
+    // The bundle is files on disk rather than compiled in, because it is built
+    // by a separate step and embedding it would make `cargo build` depend on a
+    // wasm toolchain nobody needs to run the CLI.
+    let mut router = router;
+    if let Some(dir) = cockpit_dir {
+        router = router.nest_service(
+            "/cockpit.js",
+            tower_http::services::ServeFile::new(dir.join("cockpit.js")),
+        );
+        router = router.nest_service(
+            "/cockpit_bg.wasm",
+            tower_http::services::ServeFile::new(dir.join("cockpit_bg.wasm")),
+        );
+    }
+    let router = router
+        .route(
+            "/sw.js",
+            get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/javascript")],
+                    SERVICE_WORKER,
+                )
+            }),
+        )
         .route("/health", get(health))
         .route("/api/v1/fleet", get(fleet))
         .route("/api/v1/jobs", get(jobs))
@@ -492,7 +575,7 @@ pub async fn serve_http(deck: Spacedeck, options: ServeOptions) -> Result<(), Se
             addr: options.addr,
             message: e.to_string(),
         })?;
-    let app = router(deck, options.token);
+    let app = router_with_cockpit(deck, options.token, options.cockpit_dir);
     axum::serve(listener, app)
         .await
         .map_err(|e| ServeError::Bind {
@@ -560,6 +643,7 @@ mod tests {
                 addr: public,
                 token: String::new(),
                 allow_public_bind: true,
+                cockpit_dir: None,
             },
         )
         .await
@@ -572,6 +656,7 @@ mod tests {
                 addr: public,
                 token: "t".to_owned(),
                 allow_public_bind: false,
+                cockpit_dir: None,
             },
         )
         .await

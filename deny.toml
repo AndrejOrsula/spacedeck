@@ -1,0 +1,84 @@
+# cargo-deny checks dependency and license policy.
+#
+# Four questions, asked on every push rather than at release time, because a
+# licence problem found the week before publishing is a problem with no cheap
+# answer left.
+
+[graph]
+# The targets this tool is actually built for. Checking every target in the
+# universe would flag advisories in crates no spacedeck build ever links.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-unknown-linux-musl",
+    "aarch64-apple-darwin",
+    "wasm32-unknown-unknown",
+]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+# No blanket ignores. An advisory that genuinely does not apply gets an entry
+# here with the reason and a date, so the next reader can re-judge it rather
+# than inherit a decision nobody remembers making.
+ignore = [
+    # RUSTSEC-2023-0071 — the Marvin timing attack on the `rsa` crate, reached
+    # through russh's `rsa` feature. There is no patched version: upstream's own
+    # advisory says "no safe upgrade is available".
+    #
+    # What it means here, precisely. spacedeck is an SSH *client*, so the RSA
+    # operation whose timing leaks is a signature made with the operator's own
+    # private key, and the party positioned to measure it is the server being
+    # authenticated to. On a fleet of machines the operator controls that is a
+    # bad trade to worry about; on a shared university login node — which this
+    # inventory has — the host's operator is a different person.
+    #
+    # The mitigation is a key type, not a patch: an ed25519 key never touches
+    # this code path. The alternative, dropping russh's `rsa` feature, silently
+    # breaks authentication for anyone whose key is RSA, which is a decision
+    # about *this deployment* rather than a build detail.
+    #
+    # Recorded 2026-08-21. Re-judge when the `rsa` crate ships a constant-time
+    # implementation, or when the fleet is known to be ed25519-only.
+    { id = "RUSTSEC-2023-0071", reason = "no patched version exists; mitigated by using ed25519 keys — see the note above" },
+]
+
+[licenses]
+version = 2
+# Permissive only. spacedeck is MIT OR Apache-2.0 and a copyleft dependency
+# would change what the binary can be distributed as — which is a decision, not
+# a build detail, so it stops the build and gets made deliberately.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.9
+
+[[licenses.clarify]]
+name = "ring"
+expression = "ISC AND MIT AND OpenSSL"
+license-files = [{ path = "LICENSE", hash = 0xbd0e_ed23 }]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Nothing is banned outright yet. The list exists so that a decision to keep a
+# crate out — a TLS stack, a runtime — is recorded here rather than in somebody's
+# memory of a code review.
+deny = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
