@@ -44,9 +44,24 @@ const ERROR_ENUMS: &[(&str, &str, &str)] = &[
         "spacedeck_core::hostset",
     ),
     (
+        "crates/spacedeck_core/src/manifest.rs",
+        "ManifestError",
+        "spacedeck_core::manifest",
+    ),
+    (
         "crates/spacedeck_core/src/render.rs",
         "RenderError",
         "spacedeck_core::render",
+    ),
+    (
+        "crates/spacedeck_core/src/launch.rs",
+        "LaunchError",
+        "spacedeck_core::launch",
+    ),
+    (
+        "crates/spacedeck_core/src/job.rs",
+        "JobError",
+        "spacedeck_core::job",
     ),
     (
         "crates/spacedeck_core/src/exec.rs",

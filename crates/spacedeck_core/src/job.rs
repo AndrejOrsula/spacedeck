@@ -1,0 +1,882 @@
+//! Job identity, state, and the target-side layout that records both.
+//!
+//! A job is a detached process on one target host with a paper trail that does
+//! not depend on the client that started it. Everything in this module is about
+//! that paper trail: what it is called, where it lives, what states it can be
+//! in, and how a reader decides that a job which *claims* to be running is not.
+//!
+//! The types here are deliberately free of the `system` feature. A browser
+//! frontend renders job states it received over HTTP; it never mints an id and
+//! never reads `/proc`. Only [`JobId::mint`] needs an operating system, and it
+//! is the one gated item.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+/// The prefix every job id carries.
+///
+/// Present so that a job id is recognisable in a log line, a directory listing
+/// or an agent's argument, and so that a mistyped manifest id fails as "not a
+/// job id" rather than as "no such job".
+pub const JOB_ID_PREFIX: &str = "sd-";
+
+/// Directory name, under the state root, holding one entry per non-terminal
+/// job.
+///
+/// An index rather than a glob over `jobs/`: job directories are retained after
+/// exit for their logs, and a host with thousands of them must not cost
+/// thousands of reads on every poll tick.
+pub const ACTIVE_DIR: &str = "active";
+
+/// A job identifier: `sd-` followed by a ULID.
+///
+/// Sortable by construction, and collision-free across clients without any
+/// coordination — which matters because several clients submit to the same
+/// fleet (the premise).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct JobId(String);
+
+impl JobId {
+    /// Mints a fresh job id.
+    #[cfg(feature = "system")]
+    #[must_use]
+    pub fn mint() -> Self {
+        Self(format!("{JOB_ID_PREFIX}{}", ulid::Ulid::generate()))
+    }
+
+    /// Parses an id, rejecting anything that could not have been minted here.
+    ///
+    /// The check is not decoration. A job id becomes a *path component* on
+    /// every target, so accepting `../../etc` would turn a job query into a
+    /// directory traversal — and the ids reaching this function come from
+    /// agents and HTTP requests, not only from a human at a terminal.
+    ///
+    /// # Errors
+    ///
+    /// [`JobError::MalformedId`] when the prefix is missing or the remainder is
+    /// not Crockford base32 of ULID length.
+    pub fn parse(text: &str) -> Result<Self, JobError> {
+        let body = text
+            .strip_prefix(JOB_ID_PREFIX)
+            .ok_or_else(|| JobError::MalformedId {
+                text: text.to_owned(),
+            })?;
+        let looks_like_ulid = body.len() == 26
+            && body
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b.is_ascii_uppercase());
+        if !looks_like_ulid {
+            return Err(JobError::MalformedId {
+                text: text.to_owned(),
+            });
+        }
+        Ok(Self(text.to_owned()))
+    }
+
+    /// The id as a string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for JobId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Errors from the job layer.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum JobError {
+    /// A string was used as a job id but could not have been minted as one.
+    ///
+    /// Job ids become path components on the target, so this is refused rather
+    /// than passed through.
+    #[error("{text:?} is not a job id (expected sd-<ULID>)")]
+    MalformedId {
+        /// The offending text.
+        text: String,
+    },
+    /// A status file held something no version of spacedeck writes.
+    #[error("unrecognised job status {text:?}")]
+    UnknownStatus {
+        /// The offending text.
+        text: String,
+    },
+    /// A poll response line did not have the expected shape.
+    #[error("cannot parse poll output: {reason}")]
+    MalformedPoll {
+        /// What was wrong with it.
+        reason: String,
+    },
+}
+
+/// Where a job is in its life.
+///
+/// The set is closed and every member is reachable; in particular `Lost` and
+/// `Unkillable` are first-class states rather than error strings, because a
+/// fleet tool that cannot say "this job's host rebooted" or "this process will
+/// not die" has to say something false instead.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "state", content = "code")]
+pub enum JobStatus {
+    /// The job directory exists; the payload has not yet recorded its pgid.
+    Launching,
+    /// The payload is running and its process group is known.
+    Running,
+    /// The payload exited on its own, with this code.
+    Exited(i32),
+    /// A cancel is in progress.
+    Killing,
+    /// A cancel completed.
+    Killed,
+    /// The process group survived `SIGKILL`.
+    ///
+    /// Typical of a wedged NVIDIA context in D state. The slot is deliberately
+    /// *not* reclaimed here: the work is still on the GPU, whatever the kernel
+    /// thinks of the process.
+    Unkillable,
+    /// The job's process group is gone and no supervisor recorded an outcome.
+    ///
+    /// A reboot, a host wipe, or an OOM-killed supervisor. Terminal, and it
+    /// frees the slot — distinct from `Killed` because nobody asked for it.
+    Lost,
+}
+
+impl JobStatus {
+    /// Parses the contents of a `status` file.
+    ///
+    /// # Errors
+    ///
+    /// [`JobError::UnknownStatus`] for anything else, including a truncated
+    /// write — a status file is written by rename precisely so that this cannot
+    /// normally happen, and reporting it beats guessing.
+    pub fn parse(text: &str) -> Result<Self, JobError> {
+        let text = text.trim();
+        if let Some(code) = text.strip_prefix("exited:") {
+            return code
+                .parse::<i32>()
+                .map(Self::Exited)
+                .map_err(|_| JobError::UnknownStatus {
+                    text: text.to_owned(),
+                });
+        }
+        match text {
+            "launching" => Ok(Self::Launching),
+            "running" => Ok(Self::Running),
+            "killing" => Ok(Self::Killing),
+            "killed" => Ok(Self::Killed),
+            "unkillable" => Ok(Self::Unkillable),
+            "lost" => Ok(Self::Lost),
+            _ => Err(JobError::UnknownStatus {
+                text: text.to_owned(),
+            }),
+        }
+    }
+
+    /// Whether the job will never change state again on its own.
+    #[must_use]
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::Exited(_) | Self::Killed | Self::Unkillable | Self::Lost
+        )
+    }
+
+    /// Whether this state means the job ran to completion successfully.
+    #[must_use]
+    pub fn is_success(&self) -> bool {
+        matches!(self, Self::Exited(0))
+    }
+
+    /// Whether the job's slots should be considered occupied.
+    ///
+    /// `Unkillable` counts as occupied on purpose: the process is still there,
+    /// and handing its GPU to the next job would double-book a card that is
+    /// visibly busy.
+    #[must_use]
+    pub fn holds_slots(&self) -> bool {
+        matches!(
+            self,
+            Self::Launching | Self::Running | Self::Killing | Self::Unkillable
+        )
+    }
+}
+
+impl fmt::Display for JobStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Launching => f.write_str("launching"),
+            Self::Running => f.write_str("running"),
+            Self::Exited(code) => write!(f, "exited:{code}"),
+            Self::Killing => f.write_str("killing"),
+            Self::Killed => f.write_str("killed"),
+            Self::Unkillable => f.write_str("unkillable"),
+            Self::Lost => f.write_str("lost"),
+        }
+    }
+}
+
+/// The identity guard against process-group id reuse.
+///
+/// A pgid is recycled after a reboot, so a live job and a vaporised one are
+/// byte-identical on disk without this. Pairing the boot id with the fact that
+/// the group is non-empty is what makes signalling safe: a pgid cannot be
+/// recycled while its group has members, so within one boot a non-empty group
+/// carrying the recorded pgid *is* the original group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartKey {
+    /// The target's boot identifier at launch.
+    pub boot_id: String,
+    /// The session leader's start time, in clock ticks since boot.
+    ///
+    /// Kept as a secondary check. It is read from `/proc/<pid>/stat` after the
+    /// **last** `)`, never by field position: `comm` may contain spaces and
+    /// parentheses, and `prctl(PR_SET_NAME)` moves the boundary at runtime —
+    /// Ray, torchelastic and gunicorn all rename themselves, and a positional
+    /// parse would declare their jobs lost.
+    pub start_time: u64,
+}
+
+impl StartKey {
+    /// Parses the `start_key` file: boot id, a space, and the start time.
+    ///
+    /// # Errors
+    ///
+    /// [`JobError::MalformedPoll`] if the two fields are not both present.
+    pub fn parse(text: &str) -> Result<Self, JobError> {
+        let text = text.trim();
+        let (boot_id, start_time) =
+            text.split_once(' ')
+                .ok_or_else(|| JobError::MalformedPoll {
+                    reason: format!("start_key {text:?} has no start time"),
+                })?;
+        Ok(Self {
+            boot_id: boot_id.to_owned(),
+            start_time: start_time.trim().parse().unwrap_or(0),
+        })
+    }
+}
+
+/// `meta.json`: everything `jobs` and `cancel --manifest` need without any
+/// client-side state.
+///
+/// The rule this encodes: the truth about a job is on the target that
+/// runs it. A client that has never seen the manifest can still list, follow
+/// and cancel its jobs, which is what makes `resume` work from a second
+/// machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobMeta {
+    /// Contract version, so an older client can refuse a newer layout.
+    pub schema: String,
+    /// This job's id.
+    pub job_id: JobId,
+    /// The manifest that produced it, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_id: Option<String>,
+    /// The gang it belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gang_id: Option<String>,
+    /// Rank within the gang.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank: Option<u32>,
+    /// Human label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    /// Inventory name of the host it was placed on.
+    pub host: String,
+    /// Submitting user, as the client understood it.
+    pub owner: String,
+    /// Client clock at submission, RFC 3339.
+    ///
+    /// Paired with the target-written `started_at` so that clock skew between a
+    /// laptop and a lab machine is *visible* rather than silently reordering a
+    /// job table.
+    pub submitted_at: String,
+    /// Slot directories this job holds, as target-side paths.
+    ///
+    /// Recorded so the supervisor can release them as a set, and so a reclaimer
+    /// can tell which leases belong to a job it is investigating.
+    #[serde(default)]
+    pub slots: Vec<String>,
+    /// Log size cap in bytes.
+    pub log_cap_bytes: u64,
+    /// The axis values that produced this job, for `--plan` and for requeue.
+    #[serde(default)]
+    pub axes: BTreeMap<String, String>,
+}
+
+/// The target-side state root, host-scoped.
+///
+/// The `<machine_id>` component is load-bearing rather than cosmetic. NFS home
+/// directories are normal on lab and university fleets — the reference
+/// inventory's own `lab[01-05]` block is one — and without host scoping a
+/// single `slots/` tree would serve five machines, collapsing five GPUs into
+/// one leasable slot, while the reconcile pass read every other host's pgids
+/// against the local `/proc` and declared them all lost on the first tick.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StateRoot {
+    base: String,
+}
+
+impl StateRoot {
+    /// Builds the state root for a host, from its home directory and machine
+    /// id.
+    ///
+    /// `home` is the probed remote `$HOME`, not a local one; the two differ
+    /// whenever the login user does.
+    #[must_use]
+    pub fn new(home: &str, machine_id: &str) -> Self {
+        let home = home.trim_end_matches('/');
+        Self::under(&format!("{home}/.local/state/spacedeck"), machine_id)
+    }
+
+    /// Builds the state root under an explicitly chosen base directory.
+    ///
+    /// This is the escape hatch for the problem the design works around rather than
+    /// solves: on a fleet with NFS home directories, pointing the base at local
+    /// scratch (`/var/tmp/spacedeck`, a `/scratch/$USER`) is the *right* fix,
+    /// and machine-id scoping is only the fallback that keeps a shared `$HOME`
+    /// from being actively wrong. The machine id is appended either way, so an
+    /// operator who points two hosts at one shared path does not silently
+    /// recreate the bug.
+    #[must_use]
+    pub fn under(base: &str, machine_id: &str) -> Self {
+        let base = base.trim_end_matches('/');
+        let machine_id = sanitise_component(machine_id);
+        Self {
+            base: format!("{base}/{machine_id}"),
+        }
+    }
+
+    /// The root path itself.
+    #[must_use]
+    pub fn path(&self) -> &str {
+        &self.base
+    }
+
+    /// Directory holding one job's paper trail.
+    #[must_use]
+    pub fn job_dir(&self, id: &JobId) -> String {
+        format!("{}/jobs/{}", self.base, id)
+    }
+
+    /// The active index directory.
+    #[must_use]
+    pub fn active_dir(&self) -> String {
+        format!("{}/{ACTIVE_DIR}", self.base)
+    }
+
+    /// One job's entry in the active index.
+    #[must_use]
+    pub fn active_entry(&self, id: &JobId) -> String {
+        format!("{}/{ACTIVE_DIR}/{}", self.base, id)
+    }
+
+    /// The lease directory for slot `index`.
+    #[must_use]
+    pub fn slot_dir(&self, index: u32) -> String {
+        format!("{}/slots/{index}", self.base)
+    }
+
+    /// Where reclaimed leases are moved before being examined.
+    ///
+    /// Reclaim is a rename rather than a delete: between reading a lease's
+    /// owner and removing it, that owner may have released and a *new* job
+    /// claimed the slot, and `rm -rf` would then destroy a live lease. After
+    /// the rename the reclaimer holds the only reference and can check at
+    /// leisure.
+    #[must_use]
+    pub fn tomb_dir(&self) -> String {
+        format!("{}/tomb", self.base)
+    }
+
+    /// The idempotency-token directory for a token hash.
+    #[must_use]
+    pub fn token_dir(&self, hash: &str) -> String {
+        format!("{}/tokens/{}", self.base, sanitise_component(hash))
+    }
+
+    /// Where a manifest's own record lives.
+    #[must_use]
+    pub fn manifest_dir(&self, manifest_id: &str) -> String {
+        format!(
+            "{}/manifests/{}",
+            self.base,
+            sanitise_component(manifest_id)
+        )
+    }
+}
+
+/// Reduces a string to something safe to use as one path component.
+///
+/// Machine ids and manifest names come from files and from users, and both end
+/// up as directory names on every target. Replacing rather than rejecting keeps
+/// an unusual-but-harmless machine id working.
+fn sanitise_component(text: &str) -> String {
+    let cleaned: String = text
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    // `.` and `..` are valid under that filter and are exactly the two names
+    // that must not survive it.
+    if cleaned.is_empty() || cleaned.chars().all(|c| c == '.') {
+        "unknown".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+/// One job as the poll script saw it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobObservation {
+    /// Which job.
+    pub id: JobId,
+    /// The status file's contents.
+    pub status: JobStatus,
+    /// The recorded process-group id, if the payload got as far as writing one.
+    pub pgid: Option<u32>,
+    /// Whether *any* process still carries that pgid.
+    ///
+    /// Group membership, not the leader's existence: a `train.sh` ending in
+    /// `tensorboard --logdir . &` outlives its leader, and a leader-keyed check
+    /// freed the slot while the GPU was busy *and* made the survivor
+    /// uncancellable.
+    pub group_alive: bool,
+    /// Whether the supervisor process is still there.
+    ///
+    /// This is what separates "the payload just exited and the supervisor is
+    /// mid-write" from "nobody is left to write anything". Without it, a poll
+    /// landing in that millisecond-wide window reports a healthy job as lost.
+    pub supervisor_alive: bool,
+    /// The recorded identity guard.
+    pub start_key: Option<StartKey>,
+}
+
+impl JobObservation {
+    /// Applies the reconcile-on-read rules and returns the status a
+    /// client should believe.
+    ///
+    /// `boot_id` is the target's boot id *now*.
+    #[must_use]
+    pub fn reconcile(&self, boot_id: &str) -> JobStatus {
+        if self.status.is_terminal() {
+            return self.status.clone();
+        }
+        // A boot boundary settles it outright: whatever that pgid names today,
+        // it is not this job.
+        if let Some(key) = &self.start_key {
+            if !boot_id.is_empty() && key.boot_id != boot_id {
+                return JobStatus::Lost;
+            }
+        }
+        if self.group_alive {
+            return self.status.clone();
+        }
+        // The group is gone. If the supervisor is alive it is about to write
+        // the real answer — including the exit code, which guessing would
+        // destroy — so leave the state alone for one more tick.
+        if self.supervisor_alive {
+            return self.status.clone();
+        }
+        JobStatus::Lost
+    }
+}
+
+/// A slice of one job's log, as `tail` and `logs` return it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LogSlice {
+    /// The bytes read, with any trailing partial UTF-8 sequence held back.
+    pub data: Vec<u8>,
+    /// The offset a follower should ask for next.
+    ///
+    /// Bytes held back for being an incomplete character are *not* counted as
+    /// consumed, so the next call returns them whole. A follower that split a
+    /// multi-byte character would otherwise emit replacement characters into
+    /// the middle of a line, and JSON output would carry them forever.
+    pub next_offset: u64,
+    /// The log's current size, so a caller knows how far behind it is.
+    pub size: u64,
+    /// The file's generation.
+    ///
+    /// Bumped when the supervisor trims the log at its cap, and when the
+    /// payload truncates its own file. A follower whose generation is stale
+    /// learns its offset is meaningless instead of reading garbage from the
+    /// middle of a line.
+    pub generation: u64,
+}
+
+impl LogSlice {
+    /// Parses the log-read script's output.
+    ///
+    /// The payload is base64 because a log is arbitrary bytes: a training run
+    /// that prints a progress bar, a `\r`, or a stray binary blob must survive
+    /// the round trip, and a lossy UTF-8 conversion in the transport would
+    /// silently rewrite it.
+    ///
+    /// # Errors
+    ///
+    /// [`JobError::MalformedPoll`] when the response is not the expected
+    /// `key=value` set.
+    pub fn parse(stdout: &str, offset: u64) -> Result<Self, JobError> {
+        let mut generation = 0;
+        let mut size = 0;
+        let mut encoded = "";
+        for line in stdout.lines() {
+            if let Some(v) = line.strip_prefix("generation=") {
+                generation = v.trim().parse().unwrap_or(0);
+            } else if let Some(v) = line.strip_prefix("size=") {
+                size = v.trim().parse().unwrap_or(0);
+            } else if let Some(v) = line.strip_prefix("data=") {
+                encoded = v.trim();
+            }
+        }
+        let mut data = base64_decode(encoded).ok_or_else(|| JobError::MalformedPoll {
+            reason: "log slice is not valid base64".to_owned(),
+        })?;
+        let whole = complete_utf8_prefix(&data);
+        data.truncate(whole);
+        Ok(Self {
+            next_offset: offset + whole as u64,
+            data,
+            size,
+            generation,
+        })
+    }
+
+    /// The slice as text, for the common case of a UTF-8 log.
+    #[must_use]
+    pub fn text(&self) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(&self.data)
+    }
+}
+
+fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.decode(text).ok()
+}
+
+/// The length of the longest prefix of `bytes` that is whole UTF-8.
+///
+/// Only the final few bytes can ever be an incomplete sequence, so this walks
+/// backwards from the end rather than validating the whole slice.
+fn complete_utf8_prefix(bytes: &[u8]) -> usize {
+    match std::str::from_utf8(bytes) {
+        Ok(_) => bytes.len(),
+        Err(error) => {
+            // A slice that is invalid *before* its tail is genuinely corrupt
+            // rather than merely truncated, and holding bytes back would never
+            // fix it — return everything and let the caller see it.
+            if error.error_len().is_some() {
+                bytes.len()
+            } else {
+                error.valid_up_to()
+            }
+        }
+    }
+}
+
+/// The parsed result of one poll round trip against one host.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PollReport {
+    /// The host's boot id at the time of the poll.
+    pub boot_id: String,
+    /// One entry per job in the active index.
+    pub jobs: Vec<JobObservation>,
+}
+
+impl PollReport {
+    /// Parses the poll script's output.
+    ///
+    /// Unknown leading tokens are skipped rather than fatal, so a newer script
+    /// can report more without breaking an older client — the same rule the
+    /// capability probe follows.
+    ///
+    /// # Errors
+    ///
+    /// [`JobError::MalformedPoll`] when a `job` line has too few fields, which
+    /// means the script and this parser disagree and no useful guess exists.
+    pub fn parse(stdout: &str) -> Result<Self, JobError> {
+        let mut report = Self::default();
+        for line in stdout.lines() {
+            // Only line endings are stripped, never trailing tabs: the last
+            // field is legitimately empty for a job that has not written its
+            // start key yet, and trimming it away turns a well-formed line into
+            // a parse error.
+            let line = line.trim_end_matches(['\r', '\n']);
+            if let Some(rest) = line.strip_prefix("boot_id\t") {
+                rest.trim().clone_into(&mut report.boot_id);
+                continue;
+            }
+            let Some(rest) = line.strip_prefix("job\t") else {
+                continue;
+            };
+            let fields: Vec<&str> = rest.split('\t').collect();
+            if fields.len() < 5 {
+                return Err(JobError::MalformedPoll {
+                    reason: format!("job line has {} fields, expected 5", fields.len()),
+                });
+            }
+            let id = JobId::parse(fields[0])?;
+            let status = JobStatus::parse(fields[1])?;
+            let pgid = fields[2].trim().parse::<u32>().ok();
+            let start_key = if fields[4].trim().is_empty() {
+                None
+            } else {
+                StartKey::parse(fields[4]).ok()
+            };
+            // Field 3 packs the two liveness answers as `<group>,<supervisor>`
+            // so that adding the second one did not renumber the fields an
+            // older client reads.
+            let (group_alive, supervisor_alive) = match fields[3].split_once(',') {
+                Some((g, s)) => (g == "yes", s == "yes"),
+                None => (fields[3] == "yes", false),
+            };
+            report.jobs.push(JobObservation {
+                id,
+                status,
+                pgid,
+                group_alive,
+                supervisor_alive,
+                start_key,
+            });
+        }
+        Ok(report)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_job_id_round_trips() {
+        let id = JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap();
+        assert_eq!(id.as_str(), "sd-01JTESTTESTTESTTESTTESTTES");
+        assert_eq!(id.to_string(), "sd-01JTESTTESTTESTTESTTESTTES");
+    }
+
+    #[test]
+    fn a_traversal_attempt_is_not_a_job_id() {
+        // This is the reason `parse` exists: the id becomes a path component on
+        // every target, and ids arrive from agents and HTTP requests.
+        for text in [
+            "../../etc/passwd",
+            "sd-../../etc",
+            "sd-",
+            "sd-01jtesttesttesttesttesttе",
+            "01JTESTTESTTESTTESTTESTTE",
+            "sd-01JTEST",
+            "sd-01JTESTTESTTESTTESTTESTTES/../x",
+        ] {
+            assert!(JobId::parse(text).is_err(), "accepted {text:?}");
+        }
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn a_minted_id_parses() {
+        let id = JobId::mint();
+        assert_eq!(JobId::parse(id.as_str()).unwrap(), id);
+    }
+
+    #[test]
+    fn statuses_round_trip_through_their_file_form() {
+        for status in [
+            JobStatus::Launching,
+            JobStatus::Running,
+            JobStatus::Exited(0),
+            JobStatus::Exited(42),
+            JobStatus::Exited(-1),
+            JobStatus::Killing,
+            JobStatus::Killed,
+            JobStatus::Unkillable,
+            JobStatus::Lost,
+        ] {
+            let text = status.to_string();
+            assert_eq!(JobStatus::parse(&text).unwrap(), status, "{text}");
+        }
+    }
+
+    #[test]
+    fn an_unkillable_job_still_holds_its_slot() {
+        // The process is in D state on a wedged GPU context. Handing the card
+        // to the next job would double-book a card that is visibly busy.
+        assert!(JobStatus::Unkillable.holds_slots());
+        assert!(JobStatus::Unkillable.is_terminal());
+        assert!(!JobStatus::Lost.holds_slots());
+    }
+
+    #[test]
+    fn the_state_root_is_scoped_by_machine_id() {
+        let a = StateRoot::new("/home/user", "1111");
+        let b = StateRoot::new("/home/user", "2222");
+        assert_ne!(a.slot_dir(0), b.slot_dir(0));
+        assert_eq!(
+            a.path(),
+            "/home/user/.local/state/spacedeck/1111",
+            "the layout is a contract other tools read"
+        );
+    }
+
+    #[test]
+    fn a_hostile_machine_id_cannot_escape_the_state_root() {
+        // The property that matters is that the machine id stays *one* path
+        // component: `..` as a substring is harmless, `/` is not.
+        let root = StateRoot::new("/home/user", "../../../tmp/evil");
+        let component = root
+            .path()
+            .strip_prefix("/home/user/.local/state/spacedeck/")
+            .expect("the root keeps its prefix");
+        assert!(!component.contains('/'), "{component}");
+        assert_eq!(
+            StateRoot::new("/home/a", "..").path(),
+            "/home/a/.local/state/spacedeck/unknown"
+        );
+    }
+
+    #[test]
+    fn a_trailing_slash_on_home_does_not_double_up() {
+        assert_eq!(
+            StateRoot::new("/home/user/", "m").path(),
+            "/home/user/.local/state/spacedeck/m"
+        );
+    }
+
+    #[test]
+    fn a_poll_report_parses() {
+        let out = "boot_id\tabc-123\n\
+                   job\tsd-01JTESTTESTTESTTESTTESTTES\trunning\t4711\tyes,yes\tabc-123 9988\n\
+                   job\tsd-01JTESTTESTTESTTESTTESTTEF\texited:3\t4712\tno,no\tabc-123 9989\n";
+        let report = PollReport::parse(out).unwrap();
+        assert_eq!(report.boot_id, "abc-123");
+        assert_eq!(report.jobs.len(), 2);
+        assert_eq!(report.jobs[0].pgid, Some(4711));
+        assert!(report.jobs[0].group_alive);
+        assert_eq!(report.jobs[1].status, JobStatus::Exited(3));
+        assert_eq!(report.jobs[0].start_key.as_ref().unwrap().start_time, 9988);
+    }
+
+    #[test]
+    fn a_running_job_whose_host_rebooted_reconciles_to_lost() {
+        let observation = JobObservation {
+            id: JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap(),
+            status: JobStatus::Running,
+            pgid: Some(4711),
+            group_alive: true,
+            supervisor_alive: true,
+            start_key: Some(StartKey {
+                boot_id: "old-boot".to_owned(),
+                start_time: 1,
+            }),
+        };
+        // Alive *and* supervised, yet still lost: whatever holds pgid 4711
+        // after a reboot, it is not this job. Signalling it would kill a
+        // stranger's process group.
+        assert_eq!(observation.reconcile("new-boot"), JobStatus::Lost);
+    }
+
+    #[test]
+    fn a_dead_group_with_a_live_supervisor_is_left_alone_for_one_tick() {
+        let observation = JobObservation {
+            id: JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap(),
+            status: JobStatus::Running,
+            pgid: Some(4711),
+            group_alive: false,
+            supervisor_alive: true,
+            start_key: Some(StartKey {
+                boot_id: "boot".to_owned(),
+                start_time: 1,
+            }),
+        };
+        // The supervisor is between `wait` returning and the status write.
+        // Calling this lost would replace a real exit code with a guess.
+        assert_eq!(observation.reconcile("boot"), JobStatus::Running);
+    }
+
+    #[test]
+    fn a_dead_group_with_no_supervisor_is_lost() {
+        let observation = JobObservation {
+            id: JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap(),
+            status: JobStatus::Running,
+            pgid: Some(4711),
+            group_alive: false,
+            supervisor_alive: false,
+            start_key: Some(StartKey {
+                boot_id: "boot".to_owned(),
+                start_time: 1,
+            }),
+        };
+        assert_eq!(observation.reconcile("boot"), JobStatus::Lost);
+    }
+
+    #[test]
+    fn a_terminal_status_is_never_second_guessed() {
+        let observation = JobObservation {
+            id: JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap(),
+            status: JobStatus::Exited(7),
+            pgid: Some(4711),
+            group_alive: false,
+            supervisor_alive: false,
+            start_key: Some(StartKey {
+                boot_id: "old".to_owned(),
+                start_time: 1,
+            }),
+        };
+        // Even across a reboot: the job finished and said what it returned.
+        assert_eq!(observation.reconcile("new"), JobStatus::Exited(7));
+    }
+
+    #[test]
+    fn a_poll_line_from_an_older_script_still_parses() {
+        let out = "job\tsd-01JTESTTESTTESTTESTTESTTES\trunning\t4711\tyes\t\n";
+        let report = PollReport::parse(out).unwrap();
+        assert!(report.jobs[0].group_alive);
+        assert!(!report.jobs[0].supervisor_alive);
+        assert!(report.jobs[0].start_key.is_none());
+    }
+
+    #[test]
+    fn a_truncated_poll_line_is_an_error_rather_than_a_guess() {
+        let out = "job\tsd-01JTESTTESTTESTTESTTESTTES\trunning\n";
+        assert!(matches!(
+            PollReport::parse(out),
+            Err(JobError::MalformedPoll { .. })
+        ));
+    }
+
+    #[test]
+    fn meta_json_round_trips() {
+        let meta = JobMeta {
+            schema: crate::contract::SCHEMA.to_owned(),
+            job_id: JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap(),
+            manifest_id: Some("ppo-sweep".to_owned()),
+            gang_id: None,
+            rank: None,
+            tag: Some("ppo-s0".to_owned()),
+            host: "queue1".to_owned(),
+            owner: "alice".to_owned(),
+            submitted_at: "2026-08-19T10:00:00Z".to_owned(),
+            slots: vec!["/home/a/.local/state/spacedeck/m/slots/0".to_owned()],
+            log_cap_bytes: 268_435_456,
+            axes: BTreeMap::from([("seed".to_owned(), "0".to_owned())]),
+        };
+        let text = serde_json::to_string(&meta).unwrap();
+        assert_eq!(serde_json::from_str::<JobMeta>(&text).unwrap(), meta);
+        assert!(
+            !text.contains("gang_id"),
+            "absent fields stay out of the file"
+        );
+    }
+}

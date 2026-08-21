@@ -1,0 +1,1228 @@
+//! Job manifests: the declarative form of a job matrix.
+//!
+//! A manifest is a TOML document describing *one* command template, a set of
+//! parameter axes, and the constraints under which the resulting jobs may be
+//! placed. Expanding it yields the cartesian product of the axes — one
+//! [`PlannedJob`] per point — which the scheduler then places onto hosts.
+//!
+//! Two rules run through everything here and are worth stating before the types.
+//!
+//! **Argv is canonical.** A `command` is an array, each element is one
+//! argv item, and a `{param}` renders *within* an element and is never
+//! re-split. A parameter value containing a space, a quote, or a `;` therefore
+//! cannot become a second argument or a second command, whether it came from a
+//! human or — the case this exists for — from an agent. The string form is
+//! accepted, but it is an explicit opt-in to the remote shell and `--plan`
+//! flags it.
+//!
+//! **No logic in manifests.** Substitution is the whole language: no
+//! conditionals, no arithmetic, no nesting. Anything more belongs in the script
+//! the manifest invokes. That restraint is what makes a manifest safe to render
+//! from an untrusted axis value, and what makes `--plan` output exhaustive
+//! rather than indicative.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+/// Template variables spacedeck supplies for every job, whatever the axes are.
+///
+/// Kept as one list because it is needed in three places — validation, the
+/// error message that names what *was* available, and the reference docs — and
+/// three copies would drift.
+pub const BUILTIN_VARS: &[&str] = &["job_id", "tag", "host"];
+
+/// Additional template variables that only exist inside a gang.
+///
+/// Declared here rather than in a gang module so that validating a matrix
+/// manifest can say "`{rank}` is a gang variable" instead of "unknown
+/// variable", which is the difference between a fixable message and a puzzling
+/// one.
+pub const GANG_VARS: &[&str] = &[
+    "gang_id",
+    "rank",
+    "local_rank",
+    "world_size",
+    "coord",
+    "coord_addr",
+    "coord_port",
+    "peers",
+    "role",
+    "bind_port",
+];
+
+/// A parsed manifest document.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    /// The `[manifest]` table: identity, placement and lifecycle.
+    pub manifest: ManifestMeta,
+    /// The `[matrix]` table: axis name to the list of values it takes.
+    ///
+    /// Absent or empty means a single job, which is the ordinary way to submit
+    /// one long-running command.
+    #[serde(default)]
+    pub matrix: BTreeMap<String, Vec<AxisValue>>,
+    /// The `[job]` table: what every job in the matrix runs.
+    pub job: JobSpec,
+    /// `[rank.N]` overrides for gang manifests.
+    ///
+    /// Parsed at this stage so that a gang manifest is a *recognised* document rather
+    /// than a syntax error, and rejected by [`Manifest::expand`] with a message
+    /// naming the milestone. Silently ignoring these would place a gang's
+    /// coordinator as an ordinary matrix job.
+    #[serde(default)]
+    pub rank: BTreeMap<String, JobSpec>,
+}
+
+/// The `[manifest]` table.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManifestMeta {
+    /// Human name; also the default manifest id.
+    pub name: String,
+    /// Matrix or gang.
+    #[serde(default)]
+    pub kind: ManifestKind,
+    /// Host-set expression the jobs may be placed on.
+    pub on: String,
+    /// Tag constraints, as bare names.
+    ///
+    /// Deliberately *not* `%tag` syntax: `%gpu` selects hosts in a host-set
+    /// expression, `require = ["gpu"]` constrains placement inside a manifest.
+    /// One spelling for each so a reader can tell which is meant.
+    #[serde(default)]
+    pub require: Vec<String>,
+    /// Slots one job occupies. Zero marks a coordinator-style tenant.
+    #[serde(default = "one")]
+    pub slots_per_job: u32,
+    /// Concurrency cap for this manifest.
+    ///
+    /// May only *lower* `limits.max_running_per_manifest`; a manifest cannot
+    /// raise a blast-radius limit set in the config.
+    #[serde(default)]
+    pub max_parallel: Option<usize>,
+    /// Sync profiles run once before the first job is placed.
+    #[serde(default)]
+    pub sync_before: Vec<String>,
+    /// Sync profiles run once after the last job reaches a terminal state.
+    #[serde(default)]
+    pub sync_after: Vec<String>,
+    /// Sync profiles run after each individual job.
+    #[serde(default)]
+    pub sync_each_after: Vec<String>,
+    /// Per-manifest override of the log size cap, in bytes.
+    #[serde(default)]
+    pub log_cap_bytes: Option<u64>,
+    /// Gang worker count.
+    #[serde(default)]
+    pub workers: Option<u32>,
+    /// Gang quorum, Volcano `minAvailable` semantics.
+    #[serde(default)]
+    pub min_workers: Option<u32>,
+    /// Gang placement strategy.
+    #[serde(default)]
+    pub placement: Option<String>,
+    /// The one port rank 0 binds and every peer dials.
+    #[serde(default)]
+    pub coord_port: Option<u16>,
+    /// Base for per-worker listening ports.
+    #[serde(default)]
+    pub worker_port_base: Option<u16>,
+    /// What to do when one gang worker exits.
+    #[serde(default)]
+    pub on_worker_exit: Option<String>,
+}
+
+/// Which kind of document this is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManifestKind {
+    /// A parameter sweep: axes expand to independent jobs.
+    #[default]
+    Matrix,
+    /// A co-scheduled worker set.
+    Gang,
+}
+
+impl fmt::Display for ManifestKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Matrix => "matrix",
+            Self::Gang => "gang",
+        })
+    }
+}
+
+/// The `[job]` table, and the shape of a `[rank.N]` override.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobSpec {
+    /// Directory to enter before running.
+    #[serde(default)]
+    pub cwd: Option<String>,
+    /// What to run.
+    #[serde(default)]
+    pub command: Option<Command>,
+    /// Environment for the job.
+    ///
+    /// Values reach the target as channel data on stdin and land in a mode-0600
+    /// file; they never enter the command string, which is world-
+    /// readable through `/proc/<pid>/cmdline`.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Job label, itself a template.
+    #[serde(default)]
+    pub tag: Option<String>,
+    /// Per-job slot override.
+    #[serde(default)]
+    pub slots_per_job: Option<u32>,
+    /// Per-job host-set override (used by `[rank.N]`).
+    #[serde(default)]
+    pub on: Option<String>,
+    /// Per-job tag constraints.
+    #[serde(default)]
+    pub require: Option<Vec<String>>,
+}
+
+/// A command, in either of the two accepted forms.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum Command {
+    /// The canonical form: one element per argv item.
+    Argv(Vec<String>),
+    /// The opt-in form: handed to the remote shell verbatim.
+    ///
+    /// Accepted because pipelines and redirections are genuinely useful and
+    /// forbidding them would push users to write `sh -c "…"` by hand, which is
+    /// the same thing with less visibility. `--plan` marks it.
+    Shell(String),
+}
+
+impl Command {
+    /// Whether this command opts in to the remote shell.
+    #[must_use]
+    pub fn is_shell(&self) -> bool {
+        matches!(self, Self::Shell(_))
+    }
+}
+
+/// One value on a matrix axis.
+///
+/// Restricted to scalars: an axis of tables has no rendering, and an axis of
+/// arrays would silently split into several argv items.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum AxisValue {
+    /// A string value, used verbatim.
+    Str(String),
+    /// An integer, rendered without a decimal point.
+    Int(i64),
+    /// A float, rendered by its `Display`.
+    Float(f64),
+    /// A boolean, rendered as `true` or `false`.
+    Bool(bool),
+}
+
+impl fmt::Display for AxisValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Str(s) => f.write_str(s),
+            Self::Int(i) => write!(f, "{i}"),
+            Self::Float(x) => write!(f, "{x}"),
+            Self::Bool(b) => write!(f, "{b}"),
+        }
+    }
+}
+
+fn one() -> u32 {
+    1
+}
+
+/// Errors produced while parsing, validating or expanding a manifest.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ManifestError {
+    /// The document is not valid TOML, or does not match the schema.
+    ///
+    /// The message is the parser's own, which names the line.
+    #[error("manifest is not valid: {message}")]
+    Parse {
+        /// The underlying parser message.
+        message: String,
+    },
+    /// A manifest with no `command` anywhere.
+    #[error("manifest {name:?} declares no command")]
+    NoCommand {
+        /// The manifest name.
+        name: String,
+    },
+    /// An argv array with no elements.
+    #[error("manifest {name:?} has an empty command array")]
+    EmptyCommand {
+        /// The manifest name.
+        name: String,
+    },
+    /// An axis with no values.
+    ///
+    /// Refused rather than treated as "skip this axis": a manifest expanding to
+    /// zero jobs is a typo every time, and the silent version of this bug looks
+    /// like a scheduler that did nothing.
+    #[error("matrix axis {axis:?} has no values, so the manifest expands to zero jobs")]
+    EmptyAxis {
+        /// The offending axis name.
+        axis: String,
+    },
+    /// An axis name that collides with a variable spacedeck supplies.
+    #[error("matrix axis {axis:?} collides with the built-in template variable of the same name")]
+    ReservedAxis {
+        /// The offending axis name.
+        axis: String,
+    },
+    /// A template referred to a variable that does not exist.
+    #[error("{context}: unknown template variable {{{variable}}}; available: {available}")]
+    UnknownVariable {
+        /// Where the reference appeared, e.g. `command[2]`.
+        context: String,
+        /// The name inside the braces.
+        variable: String,
+        /// Comma-separated list of names that would have worked.
+        available: String,
+    },
+    /// A brace was opened and not closed, or closed without being opened.
+    #[error("{context}: unbalanced brace in template {text:?} (write {{{{ and }}}} for literals)")]
+    UnbalancedBrace {
+        /// Where the template appeared.
+        context: String,
+        /// The offending template.
+        text: String,
+    },
+    /// `tag` referred to itself.
+    #[error("manifest {name:?}: tag template refers to {{tag}}")]
+    SelfReferentialTag {
+        /// The manifest name.
+        name: String,
+    },
+    /// An environment variable name that cannot be exported.
+    #[error("environment variable name {name:?} is not a portable POSIX name")]
+    InvalidEnvName {
+        /// The offending name.
+        name: String,
+    },
+    /// The expansion is larger than the configured cap.
+    #[error("manifest expands to {jobs} jobs, over the limit of {limit}")]
+    TooManyJobs {
+        /// The size the matrix would have had.
+        jobs: usize,
+        /// The configured cap.
+        limit: usize,
+    },
+    /// A gang manifest reached the matrix expander.
+    #[error("manifest {name:?} is a gang; gang manifests are not supported here")]
+    GangNotSupported {
+        /// The manifest name.
+        name: String,
+    },
+    /// A matrix manifest carried gang-only keys.
+    #[error("manifest {name:?} is kind = \"matrix\" but sets gang key {key:?}")]
+    GangKeyInMatrix {
+        /// The manifest name.
+        name: String,
+        /// The offending key.
+        key: String,
+    },
+}
+
+/// One point of the matrix, before placement.
+///
+/// Placement is what supplies `{host}` and minting is what supplies `{job_id}`,
+/// so a planned job is deliberately *not* renderable on its own — the type
+/// makes the ordering a compile-time fact rather than a convention.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlannedJob {
+    /// Position in the expansion, stable across runs of the same manifest.
+    pub index: usize,
+    /// The axis values at this point.
+    pub axes: BTreeMap<String, String>,
+    /// Slots this job occupies.
+    pub slots: u32,
+    /// Tag constraints for placement.
+    pub require: Vec<String>,
+    /// Host-set expression this job may be placed on.
+    pub on: String,
+}
+
+/// A job with every template resolved: what actually gets launched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedJob {
+    /// Working directory, if the manifest set one.
+    pub cwd: Option<String>,
+    /// The command, still in argv form unless the manifest opted into a shell.
+    pub command: RenderedCommand,
+    /// Environment, values resolved.
+    pub env: BTreeMap<String, String>,
+    /// The resolved job label.
+    pub tag: Option<String>,
+}
+
+/// A resolved command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenderedCommand {
+    /// Argv, one element per item, ready for POSIX quoting.
+    Argv(Vec<String>),
+    /// A shell fragment, passed to the remote `sh` verbatim.
+    Shell(String),
+}
+
+impl Manifest {
+    /// Parses a manifest from TOML.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManifestError::Parse`] when the document does not match the
+    /// schema. `deny_unknown_fields` is deliberate: a misspelled key in a
+    /// manifest that silently does nothing is the failure mode that costs a
+    /// whole sweep.
+    pub fn from_toml(text: &str) -> Result<Self, ManifestError> {
+        toml::from_str(text).map_err(|e| ManifestError::Parse {
+            message: e.to_string(),
+        })
+    }
+
+    /// Checks everything that can be checked without an inventory.
+    ///
+    /// Called by [`Self::expand`], and separately by `submit --plan` so a
+    /// manifest can be criticised before any host is contacted.
+    ///
+    /// # Errors
+    ///
+    /// Any of the schema-level [`ManifestError`] variants.
+    pub fn validate(&self) -> Result<(), ManifestError> {
+        let name = &self.manifest.name;
+
+        if self.manifest.kind == ManifestKind::Matrix {
+            for (key, present) in [
+                ("workers", self.manifest.workers.is_some()),
+                ("min_workers", self.manifest.min_workers.is_some()),
+                ("coord_port", self.manifest.coord_port.is_some()),
+                ("worker_port_base", self.manifest.worker_port_base.is_some()),
+                ("on_worker_exit", self.manifest.on_worker_exit.is_some()),
+                ("placement", self.manifest.placement.is_some()),
+                ("rank", !self.rank.is_empty()),
+            ] {
+                if present {
+                    return Err(ManifestError::GangKeyInMatrix {
+                        name: name.clone(),
+                        key: key.to_owned(),
+                    });
+                }
+            }
+        }
+
+        let command = self
+            .job
+            .command
+            .as_ref()
+            .ok_or_else(|| ManifestError::NoCommand { name: name.clone() })?;
+        if let Command::Argv(argv) = command {
+            if argv.is_empty() {
+                return Err(ManifestError::EmptyCommand { name: name.clone() });
+            }
+        }
+
+        for (axis, values) in &self.matrix {
+            if values.is_empty() {
+                return Err(ManifestError::EmptyAxis { axis: axis.clone() });
+            }
+            if BUILTIN_VARS.contains(&axis.as_str()) || GANG_VARS.contains(&axis.as_str()) {
+                return Err(ManifestError::ReservedAxis { axis: axis.clone() });
+            }
+        }
+
+        for name in self.job.env.keys() {
+            if !is_portable_env_name(name) {
+                return Err(ManifestError::InvalidEnvName { name: name.clone() });
+            }
+        }
+
+        // The tag is rendered before the command, because the command may use
+        // `{tag}`. A tag that uses `{tag}` therefore has nothing to resolve
+        // against, and rejecting it here is clearer than resolving it to the
+        // empty string.
+        if let Some(tag) = &self.job.tag {
+            if references(tag, "tag") {
+                return Err(ManifestError::SelfReferentialTag { name: name.clone() });
+            }
+            check_template(tag, "tag", &self.tag_vocabulary())?;
+        }
+
+        let vocabulary = self.vocabulary();
+        match command {
+            Command::Argv(argv) => {
+                for (i, element) in argv.iter().enumerate() {
+                    check_template(element, &format!("command[{i}]"), &vocabulary)?;
+                }
+            }
+            Command::Shell(text) => check_template(text, "command", &vocabulary)?,
+        }
+        if let Some(cwd) = &self.job.cwd {
+            check_template(cwd, "cwd", &vocabulary)?;
+        }
+        for (key, value) in &self.job.env {
+            check_template(value, &format!("env.{key}"), &vocabulary)?;
+        }
+
+        Ok(())
+    }
+
+    /// Every template variable a `command`, `cwd` or `env` value may use.
+    fn vocabulary(&self) -> BTreeSet<String> {
+        let mut set: BTreeSet<String> = BUILTIN_VARS.iter().map(|s| (*s).to_owned()).collect();
+        set.extend(self.matrix.keys().cloned());
+        set
+    }
+
+    /// Every variable the `tag` template may use.
+    ///
+    /// `{tag}` is excluded — it is what this template produces.
+    fn tag_vocabulary(&self) -> BTreeSet<String> {
+        let mut set = self.vocabulary();
+        set.remove("tag");
+        set
+    }
+
+    /// The number of jobs this manifest expands to.
+    ///
+    /// Cheap, and computed without building the product, so `submit` can refuse
+    /// an accidental hundred-thousand-job sweep before allocating it.
+    #[must_use]
+    pub fn job_count(&self) -> usize {
+        self.matrix
+            .values()
+            .map(Vec::len)
+            .try_fold(1usize, usize::checked_mul)
+            .unwrap_or(usize::MAX)
+    }
+
+    /// Expands the matrix into one [`PlannedJob`] per point.
+    ///
+    /// The order is deterministic and documented, because `--plan` output and
+    /// job indices have to mean the same thing on two different machines: axes
+    /// are taken in sorted name order, and the last axis varies fastest, like
+    /// an odometer.
+    ///
+    /// # Errors
+    ///
+    /// Everything [`Self::validate`] returns, plus
+    /// [`ManifestError::TooManyJobs`] when the product exceeds `limit`, and
+    /// [`ManifestError::GangNotSupported`] for a gang manifest.
+    pub fn expand(&self, limit: usize) -> Result<Vec<PlannedJob>, ManifestError> {
+        self.validate()?;
+        if self.manifest.kind == ManifestKind::Gang {
+            return Err(ManifestError::GangNotSupported {
+                name: self.manifest.name.clone(),
+            });
+        }
+        let count = self.job_count();
+        if count > limit {
+            return Err(ManifestError::TooManyJobs { jobs: count, limit });
+        }
+
+        let slots = self
+            .job
+            .slots_per_job
+            .unwrap_or(self.manifest.slots_per_job);
+        let require = self
+            .job
+            .require
+            .clone()
+            .unwrap_or_else(|| self.manifest.require.clone());
+        let on = self
+            .job
+            .on
+            .clone()
+            .unwrap_or_else(|| self.manifest.on.clone());
+
+        // Sorted-name order comes free from `BTreeMap`, which is the reason the
+        // axes are held in one.
+        let axes: Vec<(&String, &Vec<AxisValue>)> = self.matrix.iter().collect();
+        let mut out = Vec::with_capacity(count);
+        for index in 0..count {
+            let mut remainder = index;
+            let mut point = BTreeMap::new();
+            // Walking the axes in reverse makes the last one vary fastest.
+            for (name, values) in axes.iter().rev() {
+                let len = values.len();
+                let position = remainder % len;
+                remainder /= len;
+                point.insert((*name).clone(), values[position].to_string());
+            }
+            out.push(PlannedJob {
+                index,
+                axes: point,
+                slots,
+                require: require.clone(),
+                on: on.clone(),
+            });
+        }
+        Ok(out)
+    }
+}
+
+impl PlannedJob {
+    /// Resolves every template in the manifest against this point.
+    ///
+    /// `job_id` and `host` are the two facts that do not exist until the job is
+    /// minted and placed, which is why they arrive here rather than in
+    /// [`Manifest::expand`].
+    ///
+    /// # Errors
+    ///
+    /// [`ManifestError::UnknownVariable`] or [`ManifestError::UnbalancedBrace`]
+    /// if a template is bad — though [`Manifest::validate`] has normally caught
+    /// those already, so reaching one here means the manifest changed underfoot.
+    pub fn render(
+        &self,
+        manifest: &Manifest,
+        job_id: &str,
+        host: &str,
+    ) -> Result<RenderedJob, ManifestError> {
+        let mut vars: BTreeMap<String, String> = self.axes.clone();
+        vars.insert("job_id".to_owned(), job_id.to_owned());
+        vars.insert("host".to_owned(), host.to_owned());
+
+        // The tag is resolved first and then joins the vocabulary, so a command
+        // can name its own job — the mechanism behind collision-free artifact
+        // paths (09/).
+        let tag = if let Some(template) = &manifest.job.tag {
+            let rendered = substitute(template, "tag", &vars)?;
+            vars.insert("tag".to_owned(), rendered.clone());
+            Some(rendered)
+        } else {
+            // A manifest with no tag still has to answer `{tag}`, because a
+            // command may reference it. The job id is the only label that is
+            // certainly unique, which is what a tag is for.
+            vars.insert("tag".to_owned(), job_id.to_owned());
+            None
+        };
+
+        let command = match manifest.job.command.as_ref() {
+            Some(Command::Argv(argv)) => RenderedCommand::Argv(
+                argv.iter()
+                    .enumerate()
+                    .map(|(i, element)| substitute(element, &format!("command[{i}]"), &vars))
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            Some(Command::Shell(text)) => {
+                RenderedCommand::Shell(substitute(text, "command", &vars)?)
+            }
+            None => {
+                return Err(ManifestError::NoCommand {
+                    name: manifest.manifest.name.clone(),
+                })
+            }
+        };
+
+        let cwd = manifest
+            .job
+            .cwd
+            .as_ref()
+            .map(|c| substitute(c, "cwd", &vars))
+            .transpose()?;
+
+        let mut env = BTreeMap::new();
+        for (key, value) in &manifest.job.env {
+            env.insert(
+                key.clone(),
+                substitute(value, &format!("env.{key}"), &vars)?,
+            );
+        }
+
+        Ok(RenderedJob {
+            cwd,
+            command,
+            env,
+            tag,
+        })
+    }
+}
+
+/// Whether `name` is a portable environment variable name.
+fn is_portable_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Whether `text` contains a `{variable}` reference to `name`.
+fn references(text: &str, name: &str) -> bool {
+    let mut vars = Vec::new();
+    let _ = scan(text, |var| {
+        vars.push(var.to_owned());
+    });
+    vars.iter().any(|v| v == name)
+}
+
+/// Validates a template without needing values for its variables.
+fn check_template(
+    text: &str,
+    context: &str,
+    vocabulary: &BTreeSet<String>,
+) -> Result<(), ManifestError> {
+    let mut unknown = None;
+    scan(text, |var| {
+        if unknown.is_none() && !vocabulary.contains(var) {
+            unknown = Some(var.to_owned());
+        }
+    })
+    .map_err(|()| ManifestError::UnbalancedBrace {
+        context: context.to_owned(),
+        text: text.to_owned(),
+    })?;
+    if let Some(variable) = unknown {
+        let available = if GANG_VARS.contains(&variable.as_str()) {
+            format!(
+                "{} (note: {{{variable}}} is a gang variable and needs kind = \"gang\")",
+                joined(vocabulary)
+            )
+        } else {
+            joined(vocabulary)
+        };
+        return Err(ManifestError::UnknownVariable {
+            context: context.to_owned(),
+            variable,
+            available,
+        });
+    }
+    Ok(())
+}
+
+fn joined(vocabulary: &BTreeSet<String>) -> String {
+    vocabulary
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Replaces every `{variable}` in `text` with its value.
+///
+/// `{{` and `}}` produce literal braces, which is what lets a command carry
+/// JSON or a Python format string without the manifest layer eating it.
+fn substitute(
+    text: &str,
+    context: &str,
+    vars: &BTreeMap<String, String>,
+) -> Result<String, ManifestError> {
+    let mut out = String::with_capacity(text.len());
+    let mut unknown = None;
+    let result = render(text, &mut out, |var, sink| {
+        match vars.get(var) {
+            Some(value) => sink.push_str(value),
+            None => {
+                if unknown.is_none() {
+                    unknown = Some(var.to_owned());
+                }
+            }
+        }
+        Ok(())
+    });
+    result.map_err(|()| ManifestError::UnbalancedBrace {
+        context: context.to_owned(),
+        text: text.to_owned(),
+    })?;
+    if let Some(variable) = unknown {
+        let available = vars
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(ManifestError::UnknownVariable {
+            context: context.to_owned(),
+            variable,
+            available,
+        });
+    }
+    Ok(out)
+}
+
+/// Walks a template, reporting each variable reference.
+///
+/// Returns `Err(())` on an unbalanced brace. The one parser is shared by
+/// validation and rendering so that a template accepted by `--plan` cannot be
+/// rejected at launch by a second, subtly different reader.
+fn scan(text: &str, mut on_var: impl FnMut(&str)) -> Result<(), ()> {
+    let mut sink = String::new();
+    render(text, &mut sink, |var, _| {
+        on_var(var);
+        Ok(())
+    })
+}
+
+/// The template parser.
+///
+/// Deliberately tiny: literal text, `{{`/`}}` escapes, and `{name}` references.
+/// No format specifiers, no nesting, no expressions — see the module header.
+fn render(
+    text: &str,
+    out: &mut String,
+    mut on_var: impl FnMut(&str, &mut String) -> Result<(), ()>,
+) -> Result<(), ()> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => {
+                if bytes.get(i + 1) == Some(&b'{') {
+                    out.push('{');
+                    i += 2;
+                    continue;
+                }
+                let start = i + 1;
+                let end = text[start..].find('}').map(|o| start + o).ok_or(())?;
+                let name = &text[start..end];
+                // A brace-delimited run containing another brace is not a
+                // variable; treating it as one would make `{a{b}` render
+                // half-silently.
+                if name.is_empty() || name.contains('{') {
+                    return Err(());
+                }
+                on_var(name, out)?;
+                i = end + 1;
+            }
+            b'}' => {
+                if bytes.get(i + 1) == Some(&b'}') {
+                    out.push('}');
+                    i += 2;
+                    continue;
+                }
+                return Err(());
+            }
+            _ => {
+                // Push whole UTF-8 characters, never bytes: a multi-byte
+                // character split here would produce invalid UTF-8 in a job's
+                // arguments, which is a corruption bug that only shows up on
+                // non-ASCII paths.
+                let ch = text[i..].chars().next().ok_or(())?;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    const SWEEP: &str = r#"
+[manifest]
+name = "ppo-sweep"
+on = "@queues"
+require = ["gpu"]
+slots_per_job = 1
+
+[matrix]
+seed = [0, 1, 2]
+algo = ["ppo", "sac"]
+
+[job]
+cwd = "~/ws/example"
+command = ["scripts/train.sh", "--algo", "{algo}", "--seed", "{seed}"]
+tag = "{algo}-s{seed}"
+"#;
+
+    fn sweep() -> Manifest {
+        Manifest::from_toml(SWEEP).unwrap()
+    }
+
+    #[test]
+    fn a_sweep_expands_to_the_product_of_its_axes() {
+        let jobs = sweep().expand(256).unwrap();
+        assert_eq!(jobs.len(), 6);
+    }
+
+    #[test]
+    fn expansion_order_is_stable_and_the_last_axis_varies_fastest() {
+        // Axes sort by name, so `algo` is first and `seed` last; `seed` is
+        // therefore the one that changes between neighbouring jobs. This is the
+        // property `--plan` output and job indices both depend on.
+        let jobs = sweep().expand(256).unwrap();
+        let points: Vec<String> = jobs
+            .iter()
+            .map(|j| format!("{}/{}", j.axes["algo"], j.axes["seed"]))
+            .collect();
+        assert_eq!(
+            points,
+            vec!["ppo/0", "ppo/1", "ppo/2", "sac/0", "sac/1", "sac/2"]
+        );
+    }
+
+    #[test]
+    fn rendering_substitutes_axes_builtins_and_the_tag() {
+        let manifest = sweep();
+        let jobs = manifest.expand(256).unwrap();
+        let rendered = jobs[4].render(&manifest, "sd-01JTEST", "queue3").unwrap();
+        assert_eq!(rendered.tag.as_deref(), Some("sac-s1"));
+        let RenderedCommand::Argv(argv) = rendered.command else {
+            panic!("expected argv");
+        };
+        assert_eq!(
+            argv,
+            vec!["scripts/train.sh", "--algo", "sac", "--seed", "1"]
+        );
+    }
+
+    #[test]
+    fn a_tag_is_available_to_the_command_that_follows_it() {
+        let text = r#"
+[manifest]
+name = "n"
+on = "edge"
+[matrix]
+seed = [7]
+[job]
+command = ["run", "--out", "runs/{tag}", "--id", "{job_id}", "--host", "{host}"]
+tag = "s{seed}"
+"#;
+        let manifest = Manifest::from_toml(text).unwrap();
+        let jobs = manifest.expand(256).unwrap();
+        let rendered = jobs[0].render(&manifest, "sd-01JX", "edge").unwrap();
+        let RenderedCommand::Argv(argv) = rendered.command else {
+            panic!("expected argv");
+        };
+        assert_eq!(argv[2], "runs/s7");
+        assert_eq!(argv[4], "sd-01JX");
+        assert_eq!(argv[6], "edge");
+    }
+
+    #[test]
+    fn a_value_with_spaces_and_metacharacters_stays_one_argv_element() {
+        // The whole point of an axis value cannot become a second
+        // argument or a second command, however it is spelled.
+        let text = r#"
+[manifest]
+name = "n"
+on = "edge"
+[matrix]
+note = ["a b; rm -rf /  $(whoami) 'quoted'"]
+[job]
+command = ["echo", "{note}"]
+"#;
+        let manifest = Manifest::from_toml(text).unwrap();
+        let jobs = manifest.expand(256).unwrap();
+        let rendered = jobs[0].render(&manifest, "sd-01JX", "edge").unwrap();
+        let RenderedCommand::Argv(argv) = rendered.command else {
+            panic!("expected argv");
+        };
+        assert_eq!(argv.len(), 2);
+        assert_eq!(argv[1], "a b; rm -rf /  $(whoami) 'quoted'");
+    }
+
+    #[test]
+    fn an_unknown_variable_is_refused_and_the_message_lists_what_would_work() {
+        let text = r#"
+[manifest]
+name = "n"
+on = "edge"
+[matrix]
+seed = [1]
+[job]
+command = ["run", "--seed", "{sed}"]
+"#;
+        let err = Manifest::from_toml(text).unwrap().validate().unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("{sed}"), "{message}");
+        assert!(message.contains("seed"), "{message}");
+        assert!(message.contains("job_id"), "{message}");
+    }
+
+    #[test]
+    fn a_gang_variable_used_in_a_matrix_says_so_rather_than_unknown() {
+        let text = r#"
+[manifest]
+name = "n"
+on = "edge"
+[job]
+command = ["run", "--rank", "{rank}"]
+"#;
+        let err = Manifest::from_toml(text).unwrap().validate().unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("gang variable"), "{message}");
+    }
+
+    #[test]
+    fn doubled_braces_render_as_literals() {
+        let text = r#"
+[manifest]
+name = "n"
+on = "edge"
+[job]
+command = ["python", "-c", "print(f'{{}}')"]
+"#;
+        let manifest = Manifest::from_toml(text).unwrap();
+        let jobs = manifest.expand(256).unwrap();
+        let rendered = jobs[0].render(&manifest, "sd-01JX", "edge").unwrap();
+        let RenderedCommand::Argv(argv) = rendered.command else {
+            panic!("expected argv");
+        };
+        assert_eq!(argv[2], "print(f'{}')");
+    }
+
+    #[test]
+    fn an_unbalanced_brace_is_an_error_rather_than_silent_truncation() {
+        let text = r#"
+[manifest]
+name = "n"
+on = "edge"
+[job]
+command = ["run", "{seed"]
+"#;
+        let err = Manifest::from_toml(text).unwrap().validate().unwrap_err();
+        assert!(
+            matches!(err, ManifestError::UnbalancedBrace { .. }),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn an_empty_axis_is_refused_because_it_would_expand_to_nothing() {
+        let text = r#"
+[manifest]
+name = "n"
+on = "edge"
+[matrix]
+seed = []
+[job]
+command = ["run"]
+"#;
+        let err = Manifest::from_toml(text).unwrap().validate().unwrap_err();
+        assert!(matches!(err, ManifestError::EmptyAxis { .. }), "{err}");
+    }
+
+    #[test]
+    fn an_axis_may_not_shadow_a_builtin() {
+        let text = r#"
+[manifest]
+name = "n"
+on = "edge"
+[matrix]
+host = ["a", "b"]
+[job]
+command = ["run", "{host}"]
+"#;
+        let err = Manifest::from_toml(text).unwrap().validate().unwrap_err();
+        assert!(matches!(err, ManifestError::ReservedAxis { .. }), "{err}");
+    }
+
+    #[test]
+    fn a_manifest_with_no_matrix_is_one_job() {
+        let text = r#"
+[manifest]
+name = "n"
+on = "edge"
+[job]
+command = ["sleep", "60"]
+"#;
+        let jobs = Manifest::from_toml(text).unwrap().expand(256).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert!(jobs[0].axes.is_empty());
+    }
+
+    #[test]
+    fn the_shell_form_is_accepted_and_stays_distinguishable() {
+        let text = r#"
+[manifest]
+name = "n"
+on = "edge"
+[job]
+command = "ls | wc -l"
+"#;
+        let manifest = Manifest::from_toml(text).unwrap();
+        assert!(manifest.job.command.as_ref().unwrap().is_shell());
+        let jobs = manifest.expand(256).unwrap();
+        let rendered = jobs[0].render(&manifest, "sd-01JX", "edge").unwrap();
+        assert_eq!(
+            rendered.command,
+            RenderedCommand::Shell("ls | wc -l".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_gang_manifest_parses_but_does_not_expand_at_m1() {
+        let text = r#"
+[manifest]
+name = "rl"
+kind = "gang"
+on = "edge"
+workers = 4
+coord_port = 5555
+
+[job]
+command = ["python", "main.py"]
+
+[rank.0]
+on = "edge"
+slots_per_job = 0
+command = ["python", "learner.py"]
+"#;
+        let manifest = Manifest::from_toml(text).unwrap();
+        assert_eq!(manifest.manifest.kind, ManifestKind::Gang);
+        assert_eq!(manifest.rank.len(), 1);
+        let err = manifest.expand(256).unwrap_err();
+        assert!(
+            matches!(err, ManifestError::GangNotSupported { .. }),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn gang_keys_in_a_matrix_manifest_are_refused_rather_than_ignored() {
+        // Silently ignoring `workers` would run one job where nine were asked
+        // for, which looks like a scheduler bug rather than a manifest one.
+        let text = r#"
+[manifest]
+name = "n"
+on = "edge"
+workers = 9
+[job]
+command = ["run"]
+"#;
+        let err = Manifest::from_toml(text).unwrap().validate().unwrap_err();
+        assert!(
+            matches!(err, ManifestError::GangKeyInMatrix { .. }),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_misspelled_key_is_refused_rather_than_ignored() {
+        let text = r#"
+[manifest]
+name = "n"
+on = "edge"
+requires = ["gpu"]
+[job]
+command = ["run"]
+"#;
+        let err = Manifest::from_toml(text).unwrap_err();
+        assert!(matches!(err, ManifestError::Parse { .. }), "{err}");
+    }
+
+    #[test]
+    fn the_job_count_is_computed_without_building_the_product() {
+        let text = r#"
+[manifest]
+name = "n"
+on = "edge"
+[matrix]
+a = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+b = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+c = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+[job]
+command = ["run"]
+"#;
+        let manifest = Manifest::from_toml(text).unwrap();
+        assert_eq!(manifest.job_count(), 1000);
+        let err = manifest.expand(256).unwrap_err();
+        assert!(matches!(err, ManifestError::TooManyJobs { .. }), "{err}");
+    }
+
+    #[test]
+    fn axis_values_may_be_numbers_and_render_without_decoration() {
+        let text = r#"
+[manifest]
+name = "n"
+on = "edge"
+[matrix]
+lr = [0.001, 1.0]
+n = [8]
+flag = [true]
+[job]
+command = ["run", "{lr}", "{n}", "{flag}"]
+"#;
+        let manifest = Manifest::from_toml(text).unwrap();
+        let jobs = manifest.expand(256).unwrap();
+        let rendered = jobs[0].render(&manifest, "sd-01JX", "edge").unwrap();
+        let RenderedCommand::Argv(argv) = rendered.command else {
+            panic!("expected argv");
+        };
+        assert_eq!(argv[1..], ["0.001", "8", "true"]);
+    }
+
+    #[test]
+    fn a_self_referential_tag_is_refused() {
+        let text = r#"
+[manifest]
+name = "n"
+on = "edge"
+[job]
+command = ["run"]
+tag = "x-{tag}"
+"#;
+        let err = Manifest::from_toml(text).unwrap().validate().unwrap_err();
+        assert!(
+            matches!(err, ManifestError::SelfReferentialTag { .. }),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn an_unexportable_env_name_is_refused_at_parse_time() {
+        let text = r#"
+[manifest]
+name = "n"
+on = "edge"
+[job]
+command = ["run"]
+env = { "BAD-NAME" = "1" }
+"#;
+        let err = Manifest::from_toml(text).unwrap().validate().unwrap_err();
+        assert!(matches!(err, ManifestError::InvalidEnvName { .. }), "{err}");
+    }
+
+    #[test]
+    fn a_multibyte_character_survives_the_template_parser() {
+        let text = r#"
+[manifest]
+name = "n"
+on = "edge"
+[matrix]
+who = ["wörld"]
+[job]
+command = ["echo", "héllo {who} ✓"]
+"#;
+        let manifest = Manifest::from_toml(text).unwrap();
+        let jobs = manifest.expand(256).unwrap();
+        let rendered = jobs[0].render(&manifest, "sd-01JX", "edge").unwrap();
+        let RenderedCommand::Argv(argv) = rendered.command else {
+            panic!("expected argv");
+        };
+        assert_eq!(argv[1], "héllo wörld ✓");
+    }
+
+    #[test]
+    fn a_per_job_override_wins_over_the_manifest_default() {
+        let text = r#"
+[manifest]
+name = "n"
+on = "@queues"
+require = ["gpu"]
+slots_per_job = 2
+[job]
+command = ["run"]
+slots_per_job = 0
+on = "edge"
+require = []
+"#;
+        let jobs = Manifest::from_toml(text).unwrap().expand(256).unwrap();
+        assert_eq!(jobs[0].slots, 0);
+        assert_eq!(jobs[0].on, "edge");
+        assert!(jobs[0].require.is_empty());
+    }
+}

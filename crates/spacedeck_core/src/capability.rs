@@ -560,6 +560,7 @@ home=/home/user
             slots: 1,
             strict_gpu: false,
             path: None,
+            state_root: None,
         };
         let caps = probe(&LocalTransport::new(), &host).await.unwrap();
         assert!(!caps.uname.is_empty(), "the probe returned no uname");

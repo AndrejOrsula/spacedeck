@@ -1,0 +1,461 @@
+//! End-to-end exercise of the target-side job recipe.
+//!
+//! These tests run the generated scripts for real — through the same base64
+//! wire form a host would receive, with the environment payload arriving on
+//! stdin — and then read back what the recipe wrote. That is the only way to
+//! check the properties that matter: that `submit` returns before the job does,
+//! that a `SIGKILL`ed job still records an outcome, that a payload outliving its
+//! leader keeps its slot, and that a value with a `$(...)` in it arrives as
+//! text.
+//!
+//! The local machine is a legitimate target here rather than a stand-in: the
+//! recipe is `sh`, `setsid` and `/proc`, all of which are the same locally as
+//! over SSH. What the local run cannot exercise is the transport — a partition,
+//! a reboot, a login shell that mangles the command string — which is what the
+//! `SPACEDECK_LIVE_HOST` tests in `ssh.rs` are for.
+
+#![cfg(target_os = "linux")]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::BTreeMap;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use spacedeck_core::job::{JobId, JobMeta, JobStatus, PollReport, StateRoot};
+use spacedeck_core::launch::{
+    cancel_script, claim_slots_script, launch, parse_claim, poll_script, LaunchSpec, PollScope,
+};
+use spacedeck_core::manifest::RenderedCommand;
+use spacedeck_core::render::WireCommand;
+
+/// A scratch directory that stands in for a target's `$HOME`.
+struct Sandbox {
+    home: PathBuf,
+}
+
+impl Sandbox {
+    fn new(name: &str) -> Self {
+        let home =
+            std::env::temp_dir().join(format!("spacedeck-lifecycle-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        Self { home }
+    }
+
+    fn state_root(&self) -> StateRoot {
+        StateRoot::new(self.home.to_str().unwrap(), "test-machine")
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        // Best effort: a leaked job's supervisor may still hold the directory
+        // open, and failing a passing test over that would be noise.
+        let _ = std::fs::remove_dir_all(&self.home);
+    }
+}
+
+fn job_id(suffix: char) -> JobId {
+    JobId::parse(&format!("sd-01JTESTTESTTESTTESTTESTT{suffix}A")).unwrap()
+}
+
+fn meta(id: &JobId, slots: Vec<String>) -> JobMeta {
+    JobMeta {
+        schema: "spacedeck/v1".to_owned(),
+        job_id: id.clone(),
+        manifest_id: None,
+        gang_id: None,
+        rank: None,
+        tag: None,
+        host: "localhost".to_owned(),
+        owner: "test".to_owned(),
+        submitted_at: "2026-08-19T10:00:00Z".to_owned(),
+        slots,
+        log_cap_bytes: 0,
+        axes: BTreeMap::new(),
+    }
+}
+
+/// Runs a script the way a target would: through the base64 wire form, with a
+/// payload on stdin.
+fn run_wire(script: &str, stdin: &[u8]) -> (String, i32) {
+    let wire = WireCommand::default().render(script);
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg(&wire)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(stdin).unwrap();
+    drop(child.stdin.take());
+    let out = child.wait_with_output().unwrap();
+    if !out.status.success() {
+        eprintln!("stderr: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        out.status.code().unwrap_or(-1),
+    )
+}
+
+fn poll(root: &StateRoot, extra: &[JobId]) -> PollReport {
+    let (stdout, code) = run_wire(&poll_script(root, extra, PollScope::Active), b"");
+    assert_eq!(code, 0, "poll failed: {stdout}");
+    PollReport::parse(&stdout).unwrap()
+}
+
+/// Polls until `job` reaches a terminal status, or the deadline passes.
+fn await_terminal(root: &StateRoot, id: &JobId, timeout: Duration) -> JobStatus {
+    let deadline = Instant::now() + timeout;
+    let mut last = JobStatus::Launching;
+    while Instant::now() < deadline {
+        let report = poll(root, std::slice::from_ref(id));
+        if let Some(observation) = report.jobs.iter().find(|j| &j.id == id) {
+            last = observation.reconcile(&report.boot_id);
+            if last.is_terminal() {
+                return last;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    last
+}
+
+fn read(dir: &Path, name: &str) -> String {
+    std::fs::read_to_string(dir.join(name))
+        .unwrap_or_default()
+        .trim_end()
+        .to_owned()
+}
+
+#[test]
+fn a_job_runs_detached_and_records_its_own_outcome() {
+    let sandbox = Sandbox::new("basic");
+    let root = sandbox.state_root();
+    let id = job_id('B');
+
+    let mut spec = LaunchSpec::new(
+        root.clone(),
+        id.clone(),
+        RenderedCommand::Argv(vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            "echo starting; sleep 1; echo 'result: 0.42'; exit 7".to_owned(),
+        ]),
+        meta(&id, Vec::new()),
+    );
+    spec.log_cap_bytes = 0;
+
+    let rendered = launch(&spec).unwrap();
+    let started = Instant::now();
+    let (stdout, code) = run_wire(&rendered.script, &rendered.stdin);
+    let submit_time = started.elapsed();
+
+    assert_eq!(code, 0, "launch failed: {stdout}");
+    assert_eq!(stdout.trim(), format!("job_id={id}"));
+
+    // The point of a detached job. The payload sleeps for a second; if the
+    // supervisor had not detached its descriptors, sshd would hold the channel
+    // open for that whole second and this would be a synchronous job runner
+    // with extra steps.
+    assert!(
+        submit_time < Duration::from_millis(700),
+        "submit blocked for {submit_time:?}, so the supervisor is not detached"
+    );
+
+    let status = await_terminal(&root, &id, Duration::from_secs(20));
+    assert_eq!(status, JobStatus::Exited(7));
+
+    let dir = PathBuf::from(root.job_dir(&id));
+    assert_eq!(read(&dir, "stdout.log"), "starting\nresult: 0.42");
+    // Extracted after exit from a bounded tail, never through a pipeline on the
+    // payload — a pipeline makes `$?` the filter's status, and on dash, which
+    // is `/bin/sh` on Debian and Ubuntu, every job would record exited:0.
+    assert_eq!(read(&dir, "result_line"), "result: 0.42");
+    assert!(!read(&dir, "started_at").is_empty());
+    assert!(!read(&dir, "ended_at").is_empty());
+    assert_eq!(
+        read(&dir, "cmd"),
+        r#"["sh","-c","echo starting; sleep 1; echo 'result: 0.42'; exit 7"]"#
+    );
+
+    // Terminal jobs leave the index, so a host with thousands of finished jobs
+    // costs one poll the same as a host with none.
+    assert!(!PathBuf::from(root.active_entry(&id)).exists());
+}
+
+#[test]
+fn the_environment_arrives_as_data_and_never_as_code() {
+    let sandbox = Sandbox::new("env");
+    let root = sandbox.state_root();
+    let id = job_id('C');
+    let canary = sandbox.home.join("canary");
+
+    let mut spec = LaunchSpec::new(
+        root.clone(),
+        id.clone(),
+        RenderedCommand::Argv(vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            "printf '%s|%s' \"$SECRET\" \"$MULTILINE\"".to_owned(),
+        ]),
+        meta(&id, Vec::new()),
+    );
+    spec.log_cap_bytes = 0;
+    spec.env.insert(
+        "SECRET".to_owned(),
+        format!("$(touch {}) 'quoted' \"double\"", canary.display()),
+    );
+    spec.env
+        .insert("MULTILINE".to_owned(), "one\ntwo\n".to_owned());
+
+    let rendered = launch(&spec).unwrap();
+    // The value is not in the command string, which becomes a world-readable
+    // /proc/<pid>/cmdline on the target.
+    assert!(!rendered.script.contains("quoted"));
+    let (stdout, code) = run_wire(&rendered.script, &rendered.stdin);
+    assert_eq!(code, 0, "{stdout}");
+
+    assert_eq!(
+        await_terminal(&root, &id, Duration::from_secs(20)),
+        JobStatus::Exited(0)
+    );
+    let dir = PathBuf::from(root.job_dir(&id));
+    assert_eq!(
+        std::fs::read_to_string(dir.join("stdout.log")).unwrap(),
+        format!(
+            "$(touch {}) 'quoted' \"double\"|one\ntwo\n",
+            canary.display()
+        )
+    );
+    assert!(
+        !canary.exists(),
+        "the environment value was executed instead of assigned"
+    );
+
+    // The env file holds secrets and is the reason the launcher sets umask 077.
+    let mode = std::os::unix::fs::MetadataExt::mode(&std::fs::metadata(dir.join("env")).unwrap());
+    assert_eq!(mode & 0o077, 0, "env file is group- or world-readable");
+}
+
+#[test]
+fn a_cancelled_job_still_records_an_outcome() {
+    let sandbox = Sandbox::new("cancel");
+    let root = sandbox.state_root();
+    let id = job_id('D');
+
+    let mut spec = LaunchSpec::new(
+        root.clone(),
+        id.clone(),
+        // `sh -c` wrapping a sleep is the shape that used to escape a naive
+        // cancel: killing the leader left the sleep behind. The group kill is
+        // what fixes it.
+        RenderedCommand::Argv(vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            "sleep 300".to_owned(),
+        ]),
+        meta(&id, Vec::new()),
+    );
+    spec.log_cap_bytes = 0;
+    let rendered = launch(&spec).unwrap();
+    let (stdout, code) = run_wire(&rendered.script, &rendered.stdin);
+    assert_eq!(code, 0, "{stdout}");
+
+    // Wait for the payload to publish its pgid.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut pgid = None;
+    while Instant::now() < deadline && pgid.is_none() {
+        pgid = poll(&root, &[])
+            .jobs
+            .iter()
+            .find(|j| j.id == id)
+            .and_then(|j| j.pgid);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let pgid = pgid.expect("the payload never recorded a pgid");
+
+    let (out, code) = run_wire(&cancel_script(&root, &id, 3), b"");
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("result=terminated") || out.contains("result=killed"),
+        "{out}"
+    );
+
+    // `killed`, not `exited:143`: the supervisor saw a cancel in flight and
+    // said so. Getting here at all is the two-session recipe working — a
+    // single-session status writer would have been in the group that was just
+    // destroyed, and the job would be pinned `running` forever.
+    assert_eq!(
+        await_terminal(&root, &id, Duration::from_secs(20)),
+        JobStatus::Killed
+    );
+    assert!(!group_alive(pgid), "the process group survived the cancel");
+}
+
+#[test]
+fn a_job_whose_leader_exits_keeps_its_slot_until_the_group_drains() {
+    // The case. `train.sh` ending in `tensorboard --logdir . &` outlives
+    // its leader; a supervisor that released on `wait` would free a busy card
+    // and mark the job terminal, which also makes the survivor uncancellable.
+    let sandbox = Sandbox::new("group");
+    let root = sandbox.state_root();
+    let id = job_id('E');
+
+    let (claim, code) = run_wire(&claim_slots_script(&root, &id, 1, 4), b"");
+    assert_eq!(code, 0, "{claim}");
+    let slots = parse_claim(&claim).expect("a free slot on an empty host");
+    assert_eq!(slots.len(), 1);
+
+    let mut spec = LaunchSpec::new(
+        root.clone(),
+        id.clone(),
+        RenderedCommand::Argv(vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            "sleep 3 & exit 0".to_owned(),
+        ]),
+        meta(&id, slots.clone()),
+    );
+    spec.log_cap_bytes = 0;
+    let rendered = launch(&spec).unwrap();
+    let (out, code) = run_wire(&rendered.script, &rendered.stdin);
+    assert_eq!(code, 0, "{out}");
+
+    // A second and a half in: the leader is long gone, the background sleep is
+    // not, and the job must still be running with its lease held.
+    std::thread::sleep(Duration::from_millis(1500));
+    let report = poll(&root, &[]);
+    let observation = report
+        .jobs
+        .iter()
+        .find(|j| j.id == id)
+        .expect("the job left the index while its group was alive");
+    assert!(
+        observation.group_alive,
+        "group liveness missed the survivor"
+    );
+    assert_eq!(observation.reconcile(&report.boot_id), JobStatus::Running);
+    assert!(
+        PathBuf::from(&slots[0]).exists(),
+        "the slot was released while the group was alive"
+    );
+
+    assert_eq!(
+        await_terminal(&root, &id, Duration::from_secs(20)),
+        JobStatus::Exited(0)
+    );
+    assert!(
+        !PathBuf::from(&slots[0]).exists(),
+        "the slot was not released after the group drained"
+    );
+}
+
+#[test]
+fn a_slot_can_be_claimed_once() {
+    let sandbox = Sandbox::new("slots");
+    let root = sandbox.state_root();
+
+    let (first, _) = run_wire(&claim_slots_script(&root, &job_id('F'), 2, 2), b"");
+    assert_eq!(parse_claim(&first).unwrap().len(), 2);
+
+    // A second client, with no knowledge of the first, finds the host full.
+    // Client-local counting would have handed out the same two slots twice.
+    let (second, _) = run_wire(&claim_slots_script(&root, &job_id('G'), 1, 2), b"");
+    assert_eq!(parse_claim(&second), None);
+    assert!(second.contains("held=0"), "{second}");
+}
+
+#[test]
+fn a_partial_claim_is_given_back_rather_than_held() {
+    let sandbox = Sandbox::new("partial");
+    let root = sandbox.state_root();
+
+    let (first, _) = run_wire(&claim_slots_script(&root, &job_id('H'), 1, 2), b"");
+    assert_eq!(parse_claim(&first).unwrap().len(), 1);
+
+    // Asking for two on a host with one free must leave nothing behind: a job
+    // holding half its slots is a deadlock waiting for a second such job.
+    let (second, _) = run_wire(&claim_slots_script(&root, &job_id('J'), 2, 2), b"");
+    assert_eq!(parse_claim(&second), None);
+
+    let (third, _) = run_wire(&claim_slots_script(&root, &job_id('K'), 1, 2), b"");
+    assert_eq!(
+        parse_claim(&third).unwrap().len(),
+        1,
+        "the failed claim leaked a slot"
+    );
+}
+
+#[test]
+fn cancelling_across_a_reboot_signals_nothing() {
+    let sandbox = Sandbox::new("reboot");
+    let root = sandbox.state_root();
+    let id = job_id('L');
+
+    let mut spec = LaunchSpec::new(
+        root.clone(),
+        id.clone(),
+        RenderedCommand::Argv(vec!["sleep".to_owned(), "300".to_owned()]),
+        meta(&id, Vec::new()),
+    );
+    spec.log_cap_bytes = 0;
+    let rendered = launch(&spec).unwrap();
+    run_wire(&rendered.script, &rendered.stdin);
+
+    let dir = PathBuf::from(root.job_dir(&id));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && !dir.join("start_key").exists() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Forge the boot id the payload recorded. This is what a reboot looks like
+    // from the client's side, and without the guard the next cancel sends
+    // SIGKILL to whatever now owns that recycled pgid — someone else's work.
+    let key = read(&dir, "start_key");
+    let ticks = key.split_once(' ').unwrap().1.to_owned();
+    std::fs::write(dir.join("start_key"), format!("a-previous-boot {ticks}\n")).unwrap();
+
+    let (out, code) = run_wire(&cancel_script(&root, &id, 3), b"");
+    assert_eq!(code, 0);
+    assert!(out.contains("result=stale_boot"), "{out}");
+
+    let pgid = read(&dir, "pgid").parse::<u32>().unwrap();
+    assert!(group_alive(pgid), "the guard did not stop the signal");
+
+    // Reconcile reaches the same conclusion from the read side: whatever holds
+    // that pgid today, it is not this job.
+    let report = poll(&root, &[]);
+    let observation = report.jobs.iter().find(|j| j.id == id).unwrap();
+    assert_eq!(observation.reconcile("a-different-boot"), JobStatus::Lost);
+
+    // Clean up the process the guard correctly refused to kill.
+    // Through the shell's builtin, not `/bin/kill`: util-linux's external
+    // `kill` hangs on a bare `-<pgid>` argument, which is worth knowing given
+    // the recipe signals process groups everywhere.
+    let _ = Command::new("sh")
+        .arg("-c")
+        .arg(format!("kill -TERM -{pgid}"))
+        .status();
+}
+
+/// Whether any process still carries `pgid`.
+///
+/// Deliberately the shell's `kill` builtin and not `/bin/kill`: util-linux's
+/// external `kill` answers `0` for `kill -0 -<pgid>` on a group that does not
+/// exist, which reads as "alive" and would make this helper agree with any
+/// implementation at all. The generated scripts run under `sh`, where `kill` is
+/// a POSIX builtin and returns the truth.
+fn group_alive(pgid: u32) -> bool {
+    Command::new("sh")
+        .arg("-c")
+        .arg(format!("kill -0 -{pgid}"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}

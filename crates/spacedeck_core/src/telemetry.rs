@@ -321,6 +321,7 @@ mod tests {
             slots,
             strict_gpu: false,
             path: None,
+            state_root: None,
         }
     }
 

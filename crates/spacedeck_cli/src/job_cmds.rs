@@ -1,0 +1,696 @@
+//! The job verbs: `submit`, `jobs`, `job`, `logs`, `tail`, `cancel`.
+//!
+//! These share one awkward fact that shapes the whole module: a job id does not
+//! say where the job is. The paper trail lives on the host that ran it, so
+//! a client that did not submit the job — a laptop, a phone, an agent — finds it
+//! by asking the fleet. That is one poll per host, and it is why every verb here
+//! takes `--on` even when it operates on a single job: narrowing the search is
+//! the difference between one round trip and forty.
+
+use clap::Args;
+use spacedeck::contract::ExitCode;
+use spacedeck::job::{JobId, JobStatus};
+use spacedeck::jobs::{CancelOutcome, JobClient};
+use spacedeck::manifest::{Command as ManifestCommand, Manifest};
+use spacedeck::schedule::{self, DrainObserver, DrainOptions, JobOutcome};
+use spacedeck::Host;
+
+/// Arguments for `submit`.
+// Flags are bools by nature; grouping them would only move the fields down a
+// level.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Args)]
+pub struct SubmitArgs {
+    /// Path to the manifest.
+    #[arg(value_name = "MANIFEST")]
+    pub manifest: std::path::PathBuf,
+
+    /// Run the queue to completion instead of placing what fits and returning.
+    ///
+    /// The drain runs in *this* process: jobs already launched survive
+    /// its death, but the queue pauses. Run it inside a session on an always-on
+    /// host, and use `resume` to pick it back up.
+    #[arg(long)]
+    pub drain: bool,
+
+    /// Print the placement plan and exit without contacting any host.
+    #[arg(long)]
+    pub plan: bool,
+
+    /// Place onto hosts probed `degraded`, accepting a weaker cancel guarantee.
+    #[arg(long)]
+    pub allow_degraded: bool,
+
+    /// Most jobs from this manifest running at once.
+    #[arg(long, value_name = "N")]
+    pub max_parallel: Option<usize>,
+
+    /// Host-set expression, overriding the manifest's `on`.
+    #[arg(long, value_name = "SET")]
+    pub on: Option<String>,
+}
+
+/// Arguments for `jobs`.
+#[derive(Debug, Args)]
+pub struct JobsArgs {
+    /// Host-set expression. Defaults to `@all`.
+    #[arg(long, value_name = "SET", default_value = "@all")]
+    pub on: String,
+
+    /// Include jobs that have already finished.
+    ///
+    /// Off by default because finished jobs leave the active index, so listing
+    /// them means reading job directories rather than one index per host.
+    #[arg(long)]
+    pub all: bool,
+}
+
+/// Arguments for the verbs that name one job.
+#[derive(Debug, Args)]
+pub struct JobArgs {
+    /// The job id.
+    #[arg(value_name = "ID")]
+    pub id: String,
+
+    /// Host-set expression to search. Defaults to `@all`.
+    #[arg(long, value_name = "SET", default_value = "@all")]
+    pub on: String,
+}
+
+/// Arguments for `logs` and `tail`.
+#[derive(Debug, Args)]
+pub struct LogArgs {
+    /// The job id.
+    #[arg(value_name = "ID")]
+    pub id: String,
+
+    /// Host-set expression to search. Defaults to `@all`.
+    #[arg(long, value_name = "SET", default_value = "@all")]
+    pub on: String,
+
+    /// Read the error stream instead of the output stream.
+    #[arg(long)]
+    pub stderr: bool,
+
+    /// Start at this byte offset.
+    #[arg(long, value_name = "BYTES", default_value_t = 0)]
+    pub offset: u64,
+
+    /// Keep reading until the job ends.
+    #[arg(long)]
+    pub follow: bool,
+}
+
+/// Arguments for `cancel`.
+#[derive(Debug, Args)]
+pub struct CancelArgs {
+    /// The job id.
+    #[arg(value_name = "ID")]
+    pub id: String,
+
+    /// Host-set expression to search. Defaults to `@all`.
+    #[arg(long, value_name = "SET", default_value = "@all")]
+    pub on: String,
+
+    /// Seconds to wait after `SIGTERM` before escalating to `SIGKILL`.
+    #[arg(long, value_name = "SECS", default_value_t = spacedeck::launch::DEFAULT_KILL_GRACE_SECS)]
+    pub grace: u32,
+}
+
+/// How much of a log one call reads.
+const LOG_CHUNK_BYTES: u64 = 256 * 1024;
+
+/// Finds the host holding a job's paper trail.
+///
+/// Sequential rather than concurrent on purpose: the common case is a fleet
+/// where the first or second host answers, and firing a probe at forty machines
+/// to find one job is a worse trade than a few extra milliseconds.
+async fn locate<'h>(
+    client: &JobClient<'_>,
+    hosts: &'h [Host],
+    id: &JobId,
+) -> Option<(&'h Host, JobStatus)> {
+    for host in hosts {
+        if let Ok(report) = client.poll(host, std::slice::from_ref(id)).await {
+            if let Some(observation) = report.jobs.iter().find(|j| &j.id == id) {
+                return Some((host, observation.reconcile(&report.boot_id)));
+            }
+        }
+    }
+    None
+}
+
+fn parse_id(raw: &str) -> Result<JobId, String> {
+    JobId::parse(raw).map_err(|e| e.to_string())
+}
+
+/// Prints a drain's progress as it happens.
+struct Printer {
+    json: bool,
+}
+
+impl DrainObserver for Printer {
+    fn placed(&self, outcome: &JobOutcome) {
+        if self.json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "schema": spacedeck::contract::SCHEMA,
+                    "type": "job_placed",
+                    "job_id": outcome.id,
+                    "host": outcome.host,
+                    "tag": outcome.tag,
+                })
+            );
+        } else {
+            println!(
+                "placed  {}  {}  {}",
+                outcome.id,
+                outcome.host,
+                outcome.tag.as_deref().unwrap_or("-")
+            );
+        }
+    }
+
+    fn finished(&self, outcome: &JobOutcome) {
+        if self.json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "schema": spacedeck::contract::SCHEMA,
+                    "type": "job_finished",
+                    "job_id": outcome.id,
+                    "host": outcome.host,
+                    "tag": outcome.tag,
+                    "status": outcome.status.to_string(),
+                })
+            );
+        } else {
+            println!(
+                "done    {}  {}  {}",
+                outcome.id, outcome.host, outcome.status
+            );
+        }
+    }
+}
+
+/// `spacedeck submit`.
+///
+/// # Errors
+///
+/// Any manifest, inventory or transport failure, as a message for the caller to
+/// print.
+pub async fn submit(
+    cli: &crate::Cli,
+    args: &SubmitArgs,
+    hosts_for: &dyn Fn(&str) -> Result<Vec<Host>, String>,
+    limits: &spacedeck::inventory::Limits,
+) -> Result<ExitCode, String> {
+    let text = std::fs::read_to_string(&args.manifest)
+        .map_err(|e| format!("could not read {}: {e}", args.manifest.display()))?;
+    let manifest =
+        Manifest::from_toml(&text).map_err(|e| format!("{}: {e}", args.manifest.display()))?;
+    let planned = manifest
+        .expand(limits.max_jobs_per_manifest)
+        .map_err(|e| format!("{}: {e}", args.manifest.display()))?;
+
+    let expression = args
+        .on
+        .clone()
+        .unwrap_or_else(|| manifest.manifest.on.clone());
+    let hosts = hosts_for(&expression)?;
+
+    if args.plan {
+        plan(cli.json, &manifest, &planned, &hosts, &expression);
+        return Ok(ExitCode::Success);
+    }
+
+    // A manifest may lower the configured cap but never raise it: a
+    // blast-radius limit that a submitted file can widen is not a limit.
+    let max_parallel = args
+        .max_parallel
+        .or(manifest.manifest.max_parallel)
+        .unwrap_or(limits.max_running_per_manifest)
+        .min(limits.max_running_per_manifest);
+
+    let transport = crate::transport_for(cli)?;
+    let client = JobClient::new(&transport);
+    let observer = Printer { json: cli.json };
+
+    if !args.drain {
+        // Without --drain, place what fits right now and return. The jobs run
+        // on regardless; only the queue needs a live client.
+        let options = DrainOptions {
+            max_parallel,
+            allow_degraded: args.allow_degraded,
+            log_cap_bytes: manifest
+                .manifest
+                .log_cap_bytes
+                .unwrap_or(spacedeck::launch::DEFAULT_LOG_CAP_BYTES),
+            poll_interval: schedule::ACTIVE_POLL_INTERVAL,
+            max_placements: Some(max_parallel),
+            wait_for_completion: false,
+        };
+        let report = schedule::drain(&client, &hosts, &manifest, &planned, &options, &observer)
+            .await
+            .map_err(|e| e.to_string())?;
+        summarise(cli.json, &report, planned.len());
+        return Ok(if report.unplaced.is_empty() {
+            ExitCode::Success
+        } else {
+            ExitCode::PartialFailure
+        });
+    }
+
+    let options = DrainOptions {
+        max_parallel,
+        allow_degraded: args.allow_degraded,
+        log_cap_bytes: manifest
+            .manifest
+            .log_cap_bytes
+            .unwrap_or(spacedeck::launch::DEFAULT_LOG_CAP_BYTES),
+        poll_interval: schedule::ACTIVE_POLL_INTERVAL,
+        max_placements: None,
+        wait_for_completion: true,
+    };
+    let report = schedule::drain(&client, &hosts, &manifest, &planned, &options, &observer)
+        .await
+        .map_err(|e| e.to_string())?;
+    summarise(cli.json, &report, planned.len());
+
+    Ok(if report.failed() > 0 || !report.unplaced.is_empty() {
+        ExitCode::PartialFailure
+    } else {
+        ExitCode::Success
+    })
+}
+
+fn plan(
+    json: bool,
+    manifest: &Manifest,
+    planned: &[spacedeck::PlannedJob],
+    hosts: &[Host],
+    expression: &str,
+) {
+    let shell_form = manifest
+        .job
+        .command
+        .as_ref()
+        .is_some_and(ManifestCommand::is_shell);
+    if json {
+        let jobs: Vec<_> = planned
+            .iter()
+            .map(|job| {
+                serde_json::json!({
+                    "index": job.index,
+                    "axes": job.axes,
+                    "slots": job.slots,
+                    "require": job.require,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema": spacedeck::contract::SCHEMA,
+                "ok": true,
+                "command": "submit",
+                "plan": true,
+                "manifest": manifest.manifest.name,
+                "on": expression,
+                "shell_form": shell_form,
+                "candidates": hosts.iter().map(|h| &h.name).collect::<Vec<_>>(),
+                "jobs": jobs,
+            })
+        );
+        return;
+    }
+
+    println!(
+        "manifest {} — {} job(s) on {} candidate host(s) matching {expression}",
+        manifest.manifest.name,
+        planned.len(),
+        hosts.len()
+    );
+    if shell_form {
+        // Named in the plan because it is the one form where a parameter value
+        // reaches a shell as syntax rather than as data.
+        println!(
+            "  note: this manifest uses the string command form, which the remote shell parses"
+        );
+    }
+    for job in planned {
+        let axes = if job.axes.is_empty() {
+            "-".to_owned()
+        } else {
+            job.axes
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        println!("  [{:>3}] {axes}  slots={}", job.index, job.slots);
+    }
+    let eligible: Vec<&str> = hosts
+        .iter()
+        .filter(|h| {
+            manifest
+                .manifest
+                .require
+                .iter()
+                .all(|tag| h.tags.iter().any(|t| t == tag))
+        })
+        .map(|h| h.name.as_str())
+        .collect();
+    println!("  candidates: {}", eligible.join(", "));
+    if eligible.is_empty() {
+        println!("  nothing matches the required tags, so nothing would be placed");
+    }
+}
+
+fn summarise(json: bool, report: &schedule::DrainReport, total: usize) {
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema": spacedeck::contract::SCHEMA,
+                "ok": report.failed() == 0 && report.unplaced.is_empty(),
+                "command": "submit",
+                "summary": {
+                    "total": total,
+                    "placed": report.finished.len() + report.running.len(),
+                    "ok": report.succeeded(),
+                    "failed": report.failed(),
+                    "running": report.running.len(),
+                    "unplaced": report.unplaced.len(),
+                },
+                "unplaced": report.unplaced.iter().map(|(index, reason)| {
+                    serde_json::json!({ "index": index, "reason": reason })
+                }).collect::<Vec<_>>(),
+            })
+        );
+        return;
+    }
+    println!(
+        "{} of {total} placed; {} succeeded, {} failed, {} still running",
+        report.finished.len() + report.running.len(),
+        report.succeeded(),
+        report.failed(),
+        report.running.len()
+    );
+    for (index, reason) in &report.unplaced {
+        println!("  job {index} was not placed: {reason}");
+    }
+}
+
+/// `spacedeck jobs`.
+///
+/// # Errors
+///
+/// Inventory or transport failures.
+pub async fn list(cli: &crate::Cli, args: &JobsArgs, hosts: &[Host]) -> Result<ExitCode, String> {
+    let transport = crate::transport_for(cli)?;
+    let client = JobClient::new(&transport);
+
+    let mut rows = Vec::new();
+    let mut unreachable = 0usize;
+    for host in hosts {
+        let scope = if args.all {
+            spacedeck::launch::PollScope::All
+        } else {
+            spacedeck::launch::PollScope::Active
+        };
+        match client.poll_scoped(host, &[], scope).await {
+            Ok(report) => {
+                for observation in &report.jobs {
+                    let status = observation.reconcile(&report.boot_id);
+                    if !args.all && status.is_terminal() {
+                        continue;
+                    }
+                    let tag = client
+                        .meta(host, &observation.id)
+                        .await
+                        .ok()
+                        .and_then(|m| m.tag);
+                    rows.push((host.name.clone(), observation.id.clone(), tag, status));
+                }
+            }
+            Err(_) => unreachable += 1,
+        }
+    }
+    rows.sort_by(|a, b| a.1.cmp(&b.1));
+
+    if cli.json {
+        let jobs: Vec<_> = rows
+            .iter()
+            .map(|(host, id, tag, status)| {
+                serde_json::json!({
+                    "job_id": id,
+                    "host": host,
+                    "tag": tag,
+                    "status": status.to_string(),
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema": spacedeck::contract::SCHEMA,
+                "ok": true,
+                "command": "jobs",
+                "results": jobs,
+                "summary": { "total": rows.len(), "unreachable": unreachable },
+            })
+        );
+    } else if rows.is_empty() {
+        println!("no jobs");
+    } else {
+        for (host, id, tag, status) in &rows {
+            println!(
+                "{id}  {host:<12}  {:<10}  {}",
+                status.to_string(),
+                tag.as_deref().unwrap_or("-")
+            );
+        }
+    }
+
+    // A query that succeeded exits 0 whatever the jobs did: otherwise an agent
+    // cannot tell "the query failed" from "a job failed", and a payload's own
+    // exit code would collide with spacedeck's usage code.
+    Ok(if unreachable == hosts.len() && !hosts.is_empty() {
+        ExitCode::TotalFailure
+    } else {
+        ExitCode::Success
+    })
+}
+
+/// `spacedeck job <id>`.
+///
+/// # Errors
+///
+/// When the job cannot be found on any host in the set.
+pub async fn show(cli: &crate::Cli, args: &JobArgs, hosts: &[Host]) -> Result<ExitCode, String> {
+    let id = parse_id(&args.id)?;
+    let transport = crate::transport_for(cli)?;
+    let client = JobClient::new(&transport);
+
+    let Some((host, status)) = locate(&client, hosts, &id).await else {
+        return Err(format!("no job {id} on any host matching {}", args.on));
+    };
+    let meta = client.meta(host, &id).await.ok();
+
+    if cli.json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema": spacedeck::contract::SCHEMA,
+                "ok": true,
+                "command": "job",
+                "job_id": id,
+                "host": host.name,
+                "status": status.to_string(),
+                "meta": meta,
+            })
+        );
+    } else {
+        println!("job    {id}");
+        println!("host   {}", host.name);
+        println!("status {status}");
+        if let Some(meta) = &meta {
+            if let Some(tag) = &meta.tag {
+                println!("tag    {tag}");
+            }
+            if let Some(manifest) = &meta.manifest_id {
+                println!("from   {manifest}");
+            }
+            if !meta.axes.is_empty() {
+                let axes = meta
+                    .axes
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                println!("axes   {axes}");
+            }
+            println!("since  {}", meta.submitted_at);
+        }
+    }
+    Ok(ExitCode::Success)
+}
+
+/// `spacedeck logs` and `spacedeck tail`.
+///
+/// # Errors
+///
+/// When the job cannot be found, or a read fails.
+pub async fn logs(cli: &crate::Cli, args: &LogArgs, hosts: &[Host]) -> Result<ExitCode, String> {
+    let id = parse_id(&args.id)?;
+    let transport = crate::transport_for(cli)?;
+    let client = JobClient::new(&transport);
+
+    let Some((host, mut status)) = locate(&client, hosts, &id).await else {
+        return Err(format!("no job {id} on any host matching {}", args.on));
+    };
+
+    let mut offset = args.offset;
+    let mut generation = None;
+    loop {
+        let slice = client
+            .log(host, &id, args.stderr, offset, LOG_CHUNK_BYTES)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        // A changed generation means the log was trimmed at its cap or the
+        // payload truncated its own file, so the offset means nothing any more.
+        // Saying so beats returning bytes from the middle of a line.
+        if generation.is_some_and(|g| g != slice.generation) {
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "schema": spacedeck::contract::SCHEMA,
+                        "type": "log_rotated",
+                        "job_id": id,
+                        "generation": slice.generation,
+                    })
+                );
+            } else {
+                eprintln!("spacedeck: the log was trimmed; restarting from the beginning");
+            }
+            offset = 0;
+            generation = Some(slice.generation);
+            continue;
+        }
+        generation = Some(slice.generation);
+
+        if !slice.data.is_empty() {
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "schema": spacedeck::contract::SCHEMA,
+                        "type": "line",
+                        "job_id": id,
+                        "stream": if args.stderr { "stderr" } else { "stdout" },
+                        "text": slice.text(),
+                        "next_offset": slice.next_offset,
+                        "generation": slice.generation,
+                    })
+                );
+            } else {
+                print!("{}", slice.text());
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+            }
+        }
+        let progressed = slice.next_offset > offset;
+        offset = slice.next_offset;
+
+        if !args.follow {
+            break;
+        }
+        if status.is_terminal() && !progressed {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        status = client
+            .status(host, &id)
+            .await
+            .unwrap_or_else(|_| status.clone());
+    }
+    Ok(ExitCode::Success)
+}
+
+/// `spacedeck cancel`.
+///
+/// # Errors
+///
+/// When the job cannot be found.
+pub async fn cancel(
+    cli: &crate::Cli,
+    args: &CancelArgs,
+    hosts: &[Host],
+) -> Result<ExitCode, String> {
+    let id = parse_id(&args.id)?;
+    let transport = crate::transport_for(cli)?;
+    let client = JobClient::new(&transport);
+
+    let Some((host, _)) = locate(&client, hosts, &id).await else {
+        return Err(format!("no job {id} on any host matching {}", args.on));
+    };
+    let outcome = client
+        .cancel(host, &id, args.grace)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let (word, explanation) = describe(outcome);
+    if cli.json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema": spacedeck::contract::SCHEMA,
+                "ok": !matches!(outcome, CancelOutcome::Unkillable | CancelOutcome::NoSuchJob),
+                "command": "cancel",
+                "job_id": id,
+                "host": host.name,
+                "result": word,
+                "detail": explanation,
+            })
+        );
+    } else {
+        println!("{id} on {}: {word} — {explanation}", host.name);
+    }
+
+    Ok(match outcome {
+        CancelOutcome::Terminated | CancelOutcome::Killed | CancelOutcome::AlreadyGone => {
+            ExitCode::Cancelled
+        }
+        // Everything else is a cancel that did not happen — an unkillable
+        // group, a rebooted host, a job that never started, a job that is not
+        // there. Partial failure, so a script can tell it from a clean stop.
+        CancelOutcome::Unkillable
+        | CancelOutcome::NoSuchJob
+        | CancelOutcome::StaleBoot
+        | CancelOutcome::NoProcessGroup => ExitCode::PartialFailure,
+    })
+}
+
+fn describe(outcome: CancelOutcome) -> (&'static str, &'static str) {
+    match outcome {
+        CancelOutcome::Terminated => ("terminated", "the process group ended after SIGTERM"),
+        CancelOutcome::Killed => ("killed", "the process group needed SIGKILL"),
+        CancelOutcome::Unkillable => (
+            "unkillable",
+            "the group survived SIGKILL, so its slot is deliberately still held",
+        ),
+        CancelOutcome::AlreadyGone => ("already-gone", "the job had already ended"),
+        CancelOutcome::StaleBoot => (
+            "stale-boot",
+            "the host rebooted since launch, so nothing was signalled; the job is lost",
+        ),
+        CancelOutcome::NoProcessGroup => (
+            "no-process-group",
+            "the job never recorded a process group, so there is nothing to signal",
+        ),
+        CancelOutcome::NoSuchJob => ("no-such-job", "no job directory on that host"),
+    }
+}

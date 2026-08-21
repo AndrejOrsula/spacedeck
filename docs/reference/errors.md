@@ -65,6 +65,27 @@ Declared in `spacedeck_core::hostset` (`crates/spacedeck_core/src/hostset.rs`).
 | `UnknownGroup { name }` | `unknown group {name:?}` | A group referenced by the expression is not defined in the inventory. |
 | `UnknownHost { host }` | `host {host:?} is not in the inventory; pass --unsafe-any-host to override` | A host resolved by the expression is not in the inventory allowlist. |
 
+## `ManifestError`
+
+Errors produced while parsing, validating or expanding a manifest.
+
+Declared in `spacedeck_core::manifest` (`crates/spacedeck_core/src/manifest.rs`).
+
+| Variant | Message | When it fires |
+|---------|---------|---------------|
+| `Parse { message }` | `manifest is not valid: {message}` | The document is not valid TOML, or does not match the schema.<br><br>The message is the parser's own, which names the line. |
+| `NoCommand { name }` | `manifest {name:?} declares no command` | A manifest with no `command` anywhere. |
+| `EmptyCommand { name }` | `manifest {name:?} has an empty command array` | An argv array with no elements. |
+| `EmptyAxis { axis }` | `matrix axis {axis:?} has no values, so the manifest expands to zero jobs` | An axis with no values.<br><br>Refused rather than treated as "skip this axis": a manifest expanding to zero jobs is a typo every time, and the silent version of this bug looks like a scheduler that did nothing. |
+| `ReservedAxis { axis }` | `matrix axis {axis:?} collides with the built-in template variable of the same name` | An axis name that collides with a variable spacedeck supplies. |
+| `UnknownVariable { context, variable, available }` | `{context}: unknown template variable {{{variable}}}; available: {available}` | A template referred to a variable that does not exist. |
+| `UnbalancedBrace { context, text }` | `{context}: unbalanced brace in template {text:?} (write {{{{ and }}}} for literals)` | A brace was opened and not closed, or closed without being opened. |
+| `SelfReferentialTag { name }` | `manifest {name:?}: tag template refers to {{tag}}` | `tag` referred to itself. |
+| `InvalidEnvName { name }` | `environment variable name {name:?} is not a portable POSIX name` | An environment variable name that cannot be exported. |
+| `TooManyJobs { jobs, limit }` | `manifest expands to {jobs} jobs, over the limit of {limit}` | The expansion is larger than the configured cap. |
+| `GangNotSupported { name }` | `manifest {name:?} is a gang; gang manifests are not supported here` | A gang manifest reached the matrix expander. |
+| `GangKeyInMatrix { name, key }` | `manifest {name:?} is kind = "matrix" but sets gang key {key:?}` | A matrix manifest carried gang-only keys. |
+
 ## `RenderError`
 
 Errors produced while rendering a script.
@@ -75,6 +96,31 @@ Declared in `spacedeck_core::render` (`crates/spacedeck_core/src/render.rs`).
 |---------|---------|---------------|
 | `EmptyArgv` | `cannot render a script with an empty argv array` | The argv array was empty, so there is no command to run.<br><br>The caller passed no command. Nothing was sent to any host. |
 | `InvalidEnvName { name }` | `environment variable name {name:?} is not a portable POSIX name` | An environment variable name is not a portable POSIX name.<br><br>Fix the manifest or the `--env` flag; the name cannot be escaped into something `export` accepts. |
+
+## `LaunchError`
+
+Errors produced while rendering the target-side scripts.
+
+Declared in `spacedeck_core::launch` (`crates/spacedeck_core/src/launch.rs`).
+
+| Variant | Message | When it fires |
+|---------|---------|---------------|
+| `EmptyCommand` | `cannot launch an empty command` | The command was empty. |
+| `InvalidEnvName { name }` | `environment variable name {name:?} is not a portable POSIX name` | An environment variable name cannot be exported. |
+| `Metadata { message }` | `cannot serialise job metadata: {message}` | The job's own metadata could not be serialised. |
+| `TerminatorCollision { terminator }` | `the command contains the generated here-document terminator {terminator:?}` | A generated script would have contained its own here-document terminator.<br><br>Only reachable from the shell command form, where the user supplies raw text. Refused rather than escaped: a here-document has no escaping, so the alternative is a script that silently ends early. |
+
+## `JobError`
+
+Errors from the job layer.
+
+Declared in `spacedeck_core::job` (`crates/spacedeck_core/src/job.rs`).
+
+| Variant | Message | When it fires |
+|---------|---------|---------------|
+| `MalformedId { text }` | `{text:?} is not a job id (expected sd-<ULID>)` | A string was used as a job id but could not have been minted as one.<br><br>Job ids become path components on the target, so this is refused rather than passed through. |
+| `UnknownStatus { text }` | `unrecognised job status {text:?}` | A status file held something no version of spacedeck writes. |
+| `MalformedPoll { reason }` | `cannot parse poll output: {reason}` | A poll response line did not have the expected shape. |
 
 ## `ExecError`
 

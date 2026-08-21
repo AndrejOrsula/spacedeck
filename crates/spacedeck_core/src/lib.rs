@@ -18,6 +18,14 @@ pub mod hostset;
 pub mod inventory;
 pub mod render;
 
+// The job layer is model-and-strings only: manifests parse and expand, job
+// state is a type, and the target-side recipe is generated text. None of it
+// touches an operating system, which is what makes the whole engine testable
+// by reading what it produced rather than by running it somewhere.
+pub mod job;
+pub mod launch;
+pub mod manifest;
+
 // `capability` and `telemetry` are model modules: their types are what a
 // browser frontend renders, so they must exist without the `system` feature.
 // Only the parts that reach a host — the probes themselves — are gated, inside
@@ -29,10 +37,17 @@ pub mod telemetry;
 #[cfg(feature = "system")]
 pub mod exec;
 #[cfg(feature = "system")]
+pub mod jobs;
+#[cfg(feature = "system")]
+pub mod schedule;
+#[cfg(feature = "system")]
 pub mod ssh;
 #[cfg(feature = "system")]
 pub mod transport;
 
 pub use hostset::{Allowlist, HostCatalog, HostSet, HostSetError};
 pub use inventory::{Config, Host, Inventory, InventoryError};
+pub use job::{JobError, JobId, JobMeta, JobStatus, LogSlice, PollReport, StateRoot};
+pub use launch::{Launch, LaunchError, LaunchSpec};
+pub use manifest::{Manifest, ManifestError, PlannedJob, RenderedCommand, RenderedJob};
 pub use render::{RenderError, Script, WireCommand};

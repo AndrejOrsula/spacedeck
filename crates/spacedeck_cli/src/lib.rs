@@ -16,6 +16,7 @@
 //! structs stay crate-internal even though clap builds a `Command` from them.
 
 mod config_file;
+mod job_cmds;
 mod output;
 
 use std::process::ExitCode as ProcessExitCode;
@@ -72,6 +73,18 @@ enum Command {
     Run(RunArgs),
     /// Check transport-level reachability, and nothing else.
     Ping(PingArgs),
+    /// Queue a manifest's jobs onto the fleet.
+    Submit(job_cmds::SubmitArgs),
+    /// List jobs across the fleet.
+    Jobs(job_cmds::JobsArgs),
+    /// Show one job.
+    Job(job_cmds::JobArgs),
+    /// Print a job's log.
+    Logs(job_cmds::LogArgs),
+    /// Follow a job's log.
+    Tail(job_cmds::LogArgs),
+    /// Stop a job.
+    Cancel(job_cmds::CancelArgs),
     /// Inspect and validate the configuration.
     #[command(subcommand)]
     Config(ConfigCommand),
@@ -229,8 +242,68 @@ async fn run_command(cli: &Cli) -> Result<ExitCode, String> {
         Command::Gpus(args) => cmd_status(cli, args, true).await,
         Command::Run(args) => cmd_run(cli, args).await,
         Command::Ping(args) => cmd_ping(cli, args).await,
+        Command::Submit(args) => cmd_submit(cli, args).await,
+        Command::Jobs(args) => {
+            let hosts = hosts_matching(cli, &args.on)?;
+            job_cmds::list(cli, args, &hosts).await
+        }
+        Command::Job(args) => {
+            let hosts = hosts_matching(cli, &args.on)?;
+            job_cmds::show(cli, args, &hosts).await
+        }
+        Command::Logs(args) => {
+            let hosts = hosts_matching(cli, &args.on)?;
+            job_cmds::logs(cli, args, &hosts).await
+        }
+        Command::Tail(args) => {
+            let hosts = hosts_matching(cli, &args.on)?;
+            // `tail` is `logs --follow` with the flag implied, which is the
+            // distinction the CLI tree draws between them.
+            let followed = job_cmds::LogArgs {
+                id: args.id.clone(),
+                on: args.on.clone(),
+                stderr: args.stderr,
+                offset: args.offset,
+                follow: true,
+            };
+            job_cmds::logs(cli, &followed, &hosts).await
+        }
+        Command::Cancel(args) => {
+            let hosts = hosts_matching(cli, &args.on)?;
+            job_cmds::cancel(cli, args, &hosts).await
+        }
         Command::Config(sub) => cmd_config(cli, sub).await,
     }
+}
+
+/// Resolves a host-set expression against the configured inventory.
+fn hosts_matching(cli: &Cli, expression: &str) -> Result<Vec<spacedeck::Host>, String> {
+    let (config, inventory) = load(cli)?;
+    let set =
+        HostSet::resolve(expression, &inventory, allowlist(cli)).map_err(|e| e.to_string())?;
+    resolve_hosts(&set, &inventory, &config)
+}
+
+/// The transport the job verbs use.
+///
+/// A free function rather than a method because the job module has no reason to
+/// know about the configuration file, only about how to reach a host.
+fn transport_for(cli: &Cli) -> Result<SshTransport, String> {
+    let (config, _) = load(cli)?;
+    Ok(transport(&config, false))
+}
+
+async fn cmd_submit(cli: &Cli, args: &job_cmds::SubmitArgs) -> Result<ExitCode, String> {
+    let (config, _) = load(cli)?;
+    let limits = config.limits.clone();
+    let resolve = |expression: &str| hosts_matching(cli, expression);
+    let code = job_cmds::submit(cli, args, &resolve, &limits).await?;
+    record(
+        &AuditEntry::new(Face::Cli, "submit")
+            .on(args.on.as_deref().unwrap_or("<manifest>"))
+            .argv(vec![args.manifest.display().to_string()]),
+    );
+    Ok(code)
 }
 
 /// Loads the inventory, or explains why it could not.
@@ -567,6 +640,7 @@ fn resolve_hosts(
                     slots: 1,
                     strict_gpu: false,
                     path: None,
+                    state_root: None,
                 })
         })
         .collect())

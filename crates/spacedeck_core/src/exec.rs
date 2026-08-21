@@ -244,6 +244,7 @@ mod tests {
                 slots: 1,
                 strict_gpu: false,
                 path: None,
+                state_root: None,
             })
             .collect()
     }

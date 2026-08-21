@@ -39,6 +39,12 @@ $ spacedeck [OPTIONS] <COMMAND>
 | [`spacedeck gpus`](#spacedeck-gpus) | GPU-focused view of the same data. GPU-less hosts are simply absent |
 | [`spacedeck run`](#spacedeck-run) | Run a command on a set of hosts |
 | [`spacedeck ping`](#spacedeck-ping) | Check transport-level reachability, and nothing else |
+| [`spacedeck submit`](#spacedeck-submit) | Queue a manifest's jobs onto the fleet |
+| [`spacedeck jobs`](#spacedeck-jobs) | List jobs across the fleet |
+| [`spacedeck job`](#spacedeck-job) | Show one job |
+| [`spacedeck logs`](#spacedeck-logs) | Print a job's log |
+| [`spacedeck tail`](#spacedeck-tail) | Follow a job's log |
+| [`spacedeck cancel`](#spacedeck-cancel) | Stop a job |
 | [`spacedeck config`](#spacedeck-config) | Inspect and validate the configuration |
 
 ### `spacedeck status`
@@ -115,6 +121,119 @@ $ spacedeck ping [OPTIONS]
 |--------|-------------|
 | `--on <SET>` | Host-set expression. Defaults to `@all`<br><br>Default: `@all` |
 | `--accept-new` | Accept and record the key of a host that has none yet.<br><br>A host whose key *changed* is still refused.<br><br>Default: `false` |
+| `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
+| `--json` | Emit machine-readable output<br><br>Default: `false` |
+| `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
+| `-h, --help` | Print help (see a summary with '-h') |
+
+### `spacedeck submit`
+
+Queue a manifest's jobs onto the fleet
+
+```console
+$ spacedeck submit [OPTIONS] <MANIFEST>
+```
+
+| Option | Description |
+|--------|-------------|
+| `<MANIFEST>` | Path to the manifest<br><br>Required. |
+| `--drain` | Run the queue to completion instead of placing what fits and returning.<br><br>The drain runs in *this* process: jobs already launched survive its death, but the queue pauses. Run it inside a session on an always-on host, and use `resume` to pick it back up.<br><br>Default: `false` |
+| `--plan` | Print the placement plan and exit without contacting any host<br><br>Default: `false` |
+| `--allow-degraded` | Place onto hosts probed `degraded`, accepting a weaker cancel guarantee<br><br>Default: `false` |
+| `--max-parallel <N>` | Most jobs from this manifest running at once |
+| `--on <SET>` | Host-set expression, overriding the manifest's `on` |
+| `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
+| `--json` | Emit machine-readable output<br><br>Default: `false` |
+| `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
+| `-h, --help` | Print help (see a summary with '-h') |
+
+### `spacedeck jobs`
+
+List jobs across the fleet
+
+```console
+$ spacedeck jobs [OPTIONS]
+```
+
+| Option | Description |
+|--------|-------------|
+| `--on <SET>` | Host-set expression. Defaults to `@all`<br><br>Default: `@all` |
+| `--all` | Include jobs that have already finished.<br><br>Off by default because finished jobs leave the active index, so listing them means reading job directories rather than one index per host.<br><br>Default: `false` |
+| `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
+| `--json` | Emit machine-readable output<br><br>Default: `false` |
+| `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
+| `-h, --help` | Print help (see a summary with '-h') |
+
+### `spacedeck job`
+
+Show one job
+
+```console
+$ spacedeck job [OPTIONS] <ID>
+```
+
+| Option | Description |
+|--------|-------------|
+| `<ID>` | The job id<br><br>Required. |
+| `--on <SET>` | Host-set expression to search. Defaults to `@all`<br><br>Default: `@all` |
+| `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
+| `--json` | Emit machine-readable output<br><br>Default: `false` |
+| `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
+| `-h, --help` | Print help (see a summary with '-h') |
+
+### `spacedeck logs`
+
+Print a job's log
+
+```console
+$ spacedeck logs [OPTIONS] <ID>
+```
+
+| Option | Description |
+|--------|-------------|
+| `<ID>` | The job id<br><br>Required. |
+| `--on <SET>` | Host-set expression to search. Defaults to `@all`<br><br>Default: `@all` |
+| `--stderr` | Read the error stream instead of the output stream<br><br>Default: `false` |
+| `--offset <BYTES>` | Start at this byte offset<br><br>Default: `0` |
+| `--follow` | Keep reading until the job ends<br><br>Default: `false` |
+| `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
+| `--json` | Emit machine-readable output<br><br>Default: `false` |
+| `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
+| `-h, --help` | Print help (see a summary with '-h') |
+
+### `spacedeck tail`
+
+Follow a job's log
+
+```console
+$ spacedeck tail [OPTIONS] <ID>
+```
+
+| Option | Description |
+|--------|-------------|
+| `<ID>` | The job id<br><br>Required. |
+| `--on <SET>` | Host-set expression to search. Defaults to `@all`<br><br>Default: `@all` |
+| `--stderr` | Read the error stream instead of the output stream<br><br>Default: `false` |
+| `--offset <BYTES>` | Start at this byte offset<br><br>Default: `0` |
+| `--follow` | Keep reading until the job ends<br><br>Default: `false` |
+| `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
+| `--json` | Emit machine-readable output<br><br>Default: `false` |
+| `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
+| `-h, --help` | Print help (see a summary with '-h') |
+
+### `spacedeck cancel`
+
+Stop a job
+
+```console
+$ spacedeck cancel [OPTIONS] <ID>
+```
+
+| Option | Description |
+|--------|-------------|
+| `<ID>` | The job id<br><br>Required. |
+| `--on <SET>` | Host-set expression to search. Defaults to `@all`<br><br>Default: `@all` |
+| `--grace <SECS>` | Seconds to wait after `SIGTERM` before escalating to `SIGKILL`<br><br>Default: `10` |
 | `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |

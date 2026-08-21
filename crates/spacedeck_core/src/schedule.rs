@@ -1,0 +1,594 @@
+//! Placement and the queue drain loop.
+//!
+//! The scheduler is client-side and in-process. Nothing runs on any target, so
+//! the queue exists only while a client is draining it — a limitation stated
+//! rather than hidden, and the reason the standard operating mode is
+//! `spacedeck submit --drain` inside a session on an always-on host. Jobs
+//! already launched survive the client's death; the *queue* pauses, and
+//! `resume` picks it up, possibly from a different machine.
+//!
+//! Two facts shape everything here.
+//!
+//! **Capacity is read from targets, never remembered.** A client that counts
+//! only the jobs it launched double-books the moment a second client exists,
+//! and the documented topology has several. Every placement round re-reads
+//! occupancy from the hosts themselves.
+//!
+//! **Placement is a decision about slots and labels, not about GPUs.** A GPU is
+//! a capability that *feeds* the slot count; a fleet with no GPUs at all
+//! schedules exactly the same way.
+
+use std::collections::BTreeMap;
+
+use crate::inventory::Host;
+use crate::job::{JobId, JobStatus};
+use crate::jobs::{JobClient, JobClientError, SubmitRequest};
+use crate::manifest::{Manifest, PlannedJob};
+
+/// How often the poller runs while a manifest is draining.
+pub const ACTIVE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How often the poller runs when nothing is draining.
+pub const IDLE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// One host's state during a placement round.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidate<'a> {
+    /// The host itself.
+    pub host: &'a Host,
+    /// Slots free right now, as the host reports them.
+    pub free: u32,
+}
+
+/// Chooses a host for one job, or `None` when nothing fits.
+///
+/// **Fill-first with a round-robin tiebreak.** Among the hosts that satisfy the
+/// job's tag constraints and have room, the one with the *fewest* free slots
+/// wins, so a fleet fills machine by machine instead of scattering a sweep
+/// across every card in it. That matters more than it sounds: a run spread
+/// one-job-per-host leaves no host able to take a later two-slot job, and
+/// packing is also what lets idle machines actually go idle.
+///
+/// The tiebreak advances `cursor`, so a run of identical single-slot jobs on an
+/// empty fleet still spreads rather than piling onto whichever host sorts
+/// first — the degenerate case fill-first would otherwise handle badly.
+#[must_use]
+pub fn choose<'a>(
+    job: &PlannedJob,
+    candidates: &[Candidate<'a>],
+    cursor: &mut usize,
+) -> Option<&'a Host> {
+    let mut eligible: Vec<usize> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, candidate)| {
+            job.require
+                .iter()
+                .all(|tag| candidate.host.tags.iter().any(|t| t == tag))
+                && candidate.free >= job.slots
+        })
+        .map(|(index, _)| index)
+        .collect();
+
+    if eligible.is_empty() {
+        return None;
+    }
+
+    // Fewest free slots first; the host name breaks the sort so the order does
+    // not depend on inventory iteration order, which would make `--plan`
+    // unreproducible.
+    eligible.sort_by(|&a, &b| {
+        candidates[a]
+            .free
+            .cmp(&candidates[b].free)
+            .then_with(|| candidates[a].host.name.cmp(&candidates[b].host.name))
+    });
+
+    let tightest = candidates[eligible[0]].free;
+    let tied: Vec<usize> = eligible
+        .into_iter()
+        .filter(|&i| candidates[i].free == tightest)
+        .collect();
+    let pick = tied[*cursor % tied.len()];
+    *cursor = cursor.wrapping_add(1);
+    Some(candidates[pick].host)
+}
+
+/// Knobs for a drain.
+#[derive(Debug, Clone)]
+pub struct DrainOptions {
+    /// Most jobs from this manifest running at once.
+    pub max_parallel: usize,
+    /// Whether to place onto hosts probed `degraded`.
+    pub allow_degraded: bool,
+    /// Log cap for every job.
+    pub log_cap_bytes: u64,
+    /// How long to wait between polls while jobs are in flight.
+    pub poll_interval: std::time::Duration,
+    /// Stop after this many jobs have been placed; `None` drains everything.
+    ///
+    /// Exists for tests and for `--limit`, not as a scheduling policy.
+    pub max_placements: Option<usize>,
+    /// Whether to keep watching after everything placeable has been placed.
+    ///
+    /// False is `submit` without `--drain`: place what fits and return, leaving
+    /// the jobs running. A detached job does not need a client, so waiting for
+    /// one would make `submit` block for the job's whole lifetime — which is
+    /// precisely the behaviour R5 exists to avoid.
+    pub wait_for_completion: bool,
+}
+
+impl Default for DrainOptions {
+    fn default() -> Self {
+        Self {
+            max_parallel: 8,
+            allow_degraded: false,
+            log_cap_bytes: crate::launch::DEFAULT_LOG_CAP_BYTES,
+            poll_interval: ACTIVE_POLL_INTERVAL,
+            max_placements: None,
+            wait_for_completion: true,
+        }
+    }
+}
+
+/// What happened to one job during a drain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobOutcome {
+    /// Its index in the manifest's expansion.
+    pub index: usize,
+    /// The id it was given.
+    pub id: JobId,
+    /// Where it ran.
+    pub host: String,
+    /// Its label, if the manifest set one.
+    pub tag: Option<String>,
+    /// How it ended.
+    pub status: JobStatus,
+}
+
+/// The result of draining a manifest.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DrainReport {
+    /// Every job that was launched, in completion order.
+    pub finished: Vec<JobOutcome>,
+    /// Jobs still running when the drain returned.
+    pub running: Vec<JobOutcome>,
+    /// Matrix points that were never placed, with the reason.
+    pub unplaced: Vec<(usize, String)>,
+}
+
+impl DrainReport {
+    /// Jobs that ran to completion with exit code zero.
+    #[must_use]
+    pub fn succeeded(&self) -> usize {
+        self.finished
+            .iter()
+            .filter(|j| j.status.is_success())
+            .count()
+    }
+
+    /// Jobs that reached a terminal state without succeeding.
+    #[must_use]
+    pub fn failed(&self) -> usize {
+        self.finished.len() - self.succeeded()
+    }
+}
+
+/// Something that wants to hear about a drain as it happens.
+///
+/// A trait rather than a channel because the two consumers want different
+/// things: the CLI prints a line, the MCP face turns each event into a
+/// subscription message, and neither should have to drain a queue it did not
+/// ask for.
+pub trait DrainObserver: Send + Sync {
+    /// A job was launched.
+    fn placed(&self, _outcome: &JobOutcome) {}
+    /// A job reached a terminal state.
+    fn finished(&self, _outcome: &JobOutcome) {}
+    /// A matrix point could not be placed on this round.
+    fn waiting(&self, _index: usize, _reason: &str) {}
+}
+
+/// An observer that does nothing.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SilentObserver;
+
+impl DrainObserver for SilentObserver {}
+
+/// The moving parts of one drain, kept together so the round functions can be
+/// read on their own.
+struct DrainState<'a> {
+    queue: Vec<&'a PlannedJob>,
+    in_flight: BTreeMap<JobId, JobOutcome>,
+    cursor: usize,
+    placements: usize,
+    report: DrainReport,
+}
+
+/// Runs a manifest's queue until it is empty.
+///
+/// The loop is deliberately simple and re-derived every round: read occupancy
+/// from every candidate host, place what fits, poll what is running, repeat.
+/// Nothing is cached between rounds except the identity of the jobs already
+/// launched, because everything else is a fact about machines that other
+/// clients are also using.
+///
+/// # Errors
+///
+/// Only for failures that stop the drain entirely — a transport failure on one
+/// host makes that host unavailable for the round rather than ending the run.
+pub async fn drain(
+    client: &JobClient<'_>,
+    hosts: &[Host],
+    manifest: &Manifest,
+    planned: &[PlannedJob],
+    options: &DrainOptions,
+    observer: &dyn DrainObserver,
+) -> Result<DrainReport, JobClientError> {
+    let mut state = DrainState {
+        queue: planned.iter().collect(),
+        in_flight: BTreeMap::new(),
+        cursor: 0,
+        placements: 0,
+        report: DrainReport::default(),
+    };
+    // A round that places nothing and finishes nothing means the fleet is full
+    // and no job is about to free anything; counted so an impossible manifest
+    // ends with a reason instead of spinning invisibly.
+    let mut barren_rounds = 0u32;
+
+    while !state.queue.is_empty() || !state.in_flight.is_empty() {
+        let placed = place_round(client, hosts, manifest, options, observer, &mut state).await;
+
+        if state.in_flight.is_empty() && state.queue.is_empty() {
+            break;
+        }
+        if !options.wait_for_completion {
+            break;
+        }
+
+        let finished = observe_round(client, hosts, options, observer, &mut state).await;
+
+        if placed == 0 && finished == 0 {
+            barren_rounds += 1;
+            // Sixty consecutive still rounds at the active cadence is a minute
+            // of a fleet with no room and nothing running that could free any.
+            if barren_rounds >= 60 && state.in_flight.is_empty() {
+                for job in &state.queue {
+                    state
+                        .report
+                        .unplaced
+                        .push((job.index, "no host ever had room for it".to_owned()));
+                }
+                break;
+            }
+        } else {
+            barren_rounds = 0;
+        }
+
+        if options
+            .max_placements
+            .is_some_and(|cap| state.placements >= cap)
+            && state.in_flight.is_empty()
+        {
+            break;
+        }
+    }
+
+    let mut report = state.report;
+    report.running = state.in_flight.into_values().collect();
+    Ok(report)
+}
+
+/// Places as many queued jobs as the fleet and the parallelism cap allow.
+async fn place_round(
+    client: &JobClient<'_>,
+    hosts: &[Host],
+    manifest: &Manifest,
+    options: &DrainOptions,
+    observer: &dyn DrainObserver,
+    state: &mut DrainState<'_>,
+) -> usize {
+    if state.queue.is_empty() || state.in_flight.len() >= options.max_parallel {
+        return 0;
+    }
+    let mut room = read_capacity(client, hosts).await;
+    let mut placed = 0usize;
+
+    while !state.queue.is_empty() && state.in_flight.len() + placed < options.max_parallel {
+        if options
+            .max_placements
+            .is_some_and(|cap| state.placements >= cap)
+        {
+            break;
+        }
+        let job = state.queue[0];
+        let Some(host) = choose(job, &room, &mut state.cursor) else {
+            observer.waiting(job.index, "no host with a free slot and the required tags");
+            break;
+        };
+        let host_name = host.name.clone();
+
+        let rendered = match job.render(manifest, "sd-pending", &host_name) {
+            Ok(rendered) => rendered,
+            Err(error) => {
+                // A template failure is permanent for this job, so it leaves
+                // the queue instead of being retried every round.
+                state.queue.remove(0);
+                state.report.unplaced.push((job.index, error.to_string()));
+                continue;
+            }
+        };
+
+        let request = SubmitRequest {
+            command: rendered.command,
+            cwd: rendered.cwd,
+            env: rendered.env,
+            tag: rendered.tag.clone(),
+            manifest_id: Some(manifest.manifest.name.clone()),
+            axes: job.axes.clone(),
+            slots: job.slots,
+            log_cap_bytes: options.log_cap_bytes,
+            allow_degraded: options.allow_degraded,
+        };
+        match client.submit(host, &request).await {
+            Ok(id) => {
+                state.queue.remove(0);
+                state.placements += 1;
+                placed += 1;
+                if let Some(slot) = room.iter_mut().find(|c| c.host.name == host_name) {
+                    slot.free = slot.free.saturating_sub(job.slots);
+                }
+                let outcome = JobOutcome {
+                    index: job.index,
+                    id: id.clone(),
+                    host: host_name,
+                    tag: rendered.tag,
+                    status: JobStatus::Launching,
+                };
+                observer.placed(&outcome);
+                state.in_flight.insert(id, outcome);
+            }
+            Err(JobClientError::NoCapacity { .. }) => {
+                // Another client won the slot between the read and the claim.
+                // Exactly what the lease exists for: drop this host for the
+                // round and try the next one.
+                if let Some(slot) = room.iter_mut().find(|c| c.host.name == host_name) {
+                    slot.free = 0;
+                }
+            }
+            Err(error) => {
+                state.queue.remove(0);
+                state.report.unplaced.push((job.index, error.to_string()));
+            }
+        }
+    }
+    placed
+}
+
+/// Polls every host once and harvests whatever reached a terminal state.
+async fn observe_round(
+    client: &JobClient<'_>,
+    hosts: &[Host],
+    options: &DrainOptions,
+    observer: &dyn DrainObserver,
+    state: &mut DrainState<'_>,
+) -> usize {
+    if state.in_flight.is_empty() {
+        return 0;
+    }
+    tokio::time::sleep(options.poll_interval).await;
+    let ids: Vec<JobId> = state.in_flight.keys().cloned().collect();
+    let mut finished = 0usize;
+    for host in hosts {
+        // One exec per host, carrying every job on it — O(hosts), not O(jobs).
+        let Ok(poll) = client.poll(host, &ids).await else {
+            continue;
+        };
+        for observation in &poll.jobs {
+            let Some(outcome) = state.in_flight.get_mut(&observation.id) else {
+                continue;
+            };
+            let status = observation.reconcile(&poll.boot_id);
+            outcome.status = status.clone();
+            if status.is_terminal() {
+                let done = outcome.clone();
+                state.in_flight.remove(&observation.id);
+                observer.finished(&done);
+                state.report.finished.push(done);
+                finished += 1;
+            }
+        }
+    }
+    finished
+}
+
+/// Reads free capacity from every host, skipping the ones that do not answer.
+///
+/// An unreachable host is simply not a candidate this round. Treating it as an
+/// error would abort a fleet-wide drain because one machine rebooted, which is
+/// the opposite of what a fleet tool is for.
+async fn read_capacity<'a>(client: &JobClient<'_>, hosts: &'a [Host]) -> Vec<Candidate<'a>> {
+    let mut out = Vec::with_capacity(hosts.len());
+    for host in hosts {
+        if let Ok(occupancy) = client.occupancy(host).await {
+            out.push(Candidate {
+                host,
+                free: occupancy.free(),
+            });
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn host(name: &str, tags: &[&str], slots: u32) -> Host {
+        Host {
+            name: name.to_owned(),
+            addr: name.to_owned(),
+            peer_addr: None,
+            tags: tags.iter().map(|t| (*t).to_owned()).collect(),
+            gpus: 0,
+            slots,
+            strict_gpu: false,
+            path: None,
+            state_root: None,
+        }
+    }
+
+    fn job(slots: u32, require: &[&str]) -> PlannedJob {
+        PlannedJob {
+            index: 0,
+            axes: BTreeMap::new(),
+            slots,
+            require: require.iter().map(|t| (*t).to_owned()).collect(),
+            on: "@all".to_owned(),
+        }
+    }
+
+    #[test]
+    fn placement_fills_the_tightest_host_that_still_fits() {
+        let a = host("a", &[], 4);
+        let b = host("b", &[], 4);
+        let candidates = vec![
+            Candidate { host: &a, free: 4 },
+            Candidate { host: &b, free: 1 },
+        ];
+        let mut cursor = 0;
+        // Fill-first: `b` has one slot left and the job needs one, so it goes
+        // there and `a` stays whole for a job that needs more.
+        assert_eq!(
+            choose(&job(1, &[]), &candidates, &mut cursor).unwrap().name,
+            "b"
+        );
+    }
+
+    #[test]
+    fn a_job_that_does_not_fit_the_tightest_host_goes_to_the_next() {
+        let a = host("a", &[], 4);
+        let b = host("b", &[], 4);
+        let candidates = vec![
+            Candidate { host: &a, free: 4 },
+            Candidate { host: &b, free: 1 },
+        ];
+        let mut cursor = 0;
+        assert_eq!(
+            choose(&job(2, &[]), &candidates, &mut cursor).unwrap().name,
+            "a"
+        );
+    }
+
+    #[test]
+    fn ties_rotate_so_an_empty_fleet_does_not_pile_onto_one_host() {
+        let a = host("a", &[], 4);
+        let b = host("b", &[], 4);
+        let c = host("c", &[], 4);
+        let candidates = vec![
+            Candidate { host: &a, free: 4 },
+            Candidate { host: &b, free: 4 },
+            Candidate { host: &c, free: 4 },
+        ];
+        let mut cursor = 0;
+        let picks: Vec<String> = (0..4)
+            .map(|_| {
+                choose(&job(1, &[]), &candidates, &mut cursor)
+                    .unwrap()
+                    .name
+                    .clone()
+            })
+            .collect();
+        assert_eq!(picks, vec!["a", "b", "c", "a"]);
+    }
+
+    #[test]
+    fn tag_constraints_exclude_hosts_that_lack_them() {
+        let cpu = host("cpu", &[], 4);
+        let gpu = host("gpu", &["gpu"], 4);
+        let candidates = vec![
+            Candidate {
+                host: &cpu,
+                free: 4,
+            },
+            Candidate {
+                host: &gpu,
+                free: 4,
+            },
+        ];
+        let mut cursor = 0;
+        assert_eq!(
+            choose(&job(1, &["gpu"]), &candidates, &mut cursor)
+                .unwrap()
+                .name,
+            "gpu"
+        );
+        assert!(choose(&job(1, &["aarch64"]), &candidates, &mut cursor).is_none());
+    }
+
+    #[test]
+    fn a_full_fleet_places_nothing_rather_than_overcommitting() {
+        let a = host("a", &[], 1);
+        let candidates = vec![Candidate { host: &a, free: 0 }];
+        let mut cursor = 0;
+        assert!(choose(&job(1, &[]), &candidates, &mut cursor).is_none());
+    }
+
+    #[test]
+    fn a_zero_slot_tenant_fits_a_full_host() {
+        // A coordinator occupies no slot, so a full GPU host is still a
+        // legitimate home for it (the CPU tenants).
+        let a = host("a", &[], 1);
+        let candidates = vec![Candidate { host: &a, free: 0 }];
+        let mut cursor = 0;
+        assert_eq!(
+            choose(&job(0, &[]), &candidates, &mut cursor).unwrap().name,
+            "a"
+        );
+    }
+
+    #[test]
+    fn the_order_does_not_depend_on_inventory_iteration_order() {
+        // `--plan` has to print the same placement twice, or it is not a plan.
+        let a = host("a", &[], 4);
+        let b = host("b", &[], 4);
+        let forward = vec![
+            Candidate { host: &a, free: 2 },
+            Candidate { host: &b, free: 2 },
+        ];
+        let backward = vec![
+            Candidate { host: &b, free: 2 },
+            Candidate { host: &a, free: 2 },
+        ];
+        let mut one = 0;
+        let mut two = 0;
+        assert_eq!(
+            choose(&job(1, &[]), &forward, &mut one).unwrap().name,
+            choose(&job(1, &[]), &backward, &mut two).unwrap().name
+        );
+    }
+
+    #[test]
+    fn a_drain_report_counts_success_and_failure_separately() {
+        let outcome = |status| JobOutcome {
+            index: 0,
+            id: JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap(),
+            host: "a".to_owned(),
+            tag: None,
+            status,
+        };
+        let report = DrainReport {
+            finished: vec![
+                outcome(JobStatus::Exited(0)),
+                outcome(JobStatus::Exited(1)),
+                outcome(JobStatus::Killed),
+                outcome(JobStatus::Lost),
+            ],
+            ..DrainReport::default()
+        };
+        assert_eq!(report.succeeded(), 1);
+        assert_eq!(report.failed(), 3);
+    }
+}

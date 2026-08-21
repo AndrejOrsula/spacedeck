@@ -61,6 +61,11 @@ pub struct Defaults {
     /// Values travel as channel data on stdin, never in argv.
     #[serde(default)]
     pub env_passthrough: Vec<String>,
+    /// Fleet-wide base directory for job state, overriding `~/.local/state`.
+    ///
+    /// A per-host `state_root` wins over this.
+    #[serde(default)]
+    pub state_root: Option<String>,
 }
 
 impl Default for Defaults {
@@ -72,6 +77,7 @@ impl Default for Defaults {
             command_timeout: default_command_timeout(),
             sampler_ttl: default_sampler_ttl(),
             env_passthrough: Vec::new(),
+            state_root: None,
         }
     }
 }
@@ -169,6 +175,12 @@ pub struct HostSpec {
     /// PATH for payloads, which run under `sh` and so source no rc file.
     #[serde(default)]
     pub path: Option<String>,
+    /// Base directory for this host's job state, overriding `~/.local/state`.
+    ///
+    /// The machine ID keeps each host's state separate, even when home
+    /// directories are shared. The machine ID is appended to this path.
+    #[serde(default)]
+    pub state_root: Option<String>,
 }
 
 /// One concrete host, after pattern expansion.
@@ -190,6 +202,8 @@ pub struct Host {
     pub strict_gpu: bool,
     /// Payload PATH, when set.
     pub path: Option<String>,
+    /// Base directory for job state, when the inventory overrides it.
+    pub state_root: Option<String>,
 }
 
 impl Host {
@@ -309,6 +323,10 @@ impl Inventory {
                     slots,
                     strict_gpu: spec.strict_gpu,
                     path: spec.path.clone(),
+                    state_root: spec
+                        .state_root
+                        .clone()
+                        .or_else(|| config.defaults.state_root.clone()),
                 });
             }
         }

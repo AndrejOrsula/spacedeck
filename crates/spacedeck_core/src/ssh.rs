@@ -871,6 +871,7 @@ Host *
             slots: 1,
             strict_gpu: false,
             path: None,
+            state_root: None,
         })
     }
 
@@ -1012,6 +1013,7 @@ Host *
             slots: 1,
             strict_gpu: false,
             path: None,
+            state_root: None,
         };
         let wire = crate::render::WireCommand::default()
             .render_script(&crate::render::Script::new(["printf", "%s", "tunnelled"]))
@@ -1020,6 +1022,142 @@ Host *
         assert_eq!(out.stdout, "tunnelled");
         // Two connections: one to the bastion, one through it.
         assert_eq!(transport.connections_opened(), 2);
+        transport.close().await;
+    }
+
+    /// The `meta.json` for the live job, which carries nothing interesting —
+    /// it exists so the round-trip test reads as the sequence of steps a real
+    /// submit performs rather than as a struct literal.
+    fn live_meta(id: &crate::job::JobId, host: &str) -> crate::job::JobMeta {
+        crate::job::JobMeta {
+            schema: crate::contract::SCHEMA.to_owned(),
+            job_id: id.clone(),
+            manifest_id: None,
+            gang_id: None,
+            rank: None,
+            tag: Some("live".to_owned()),
+            host: host.to_owned(),
+            owner: std::env::var("USER").unwrap_or_default(),
+            submitted_at: "live".to_owned(),
+            slots: Vec::new(),
+            log_cap_bytes: 0,
+            axes: std::collections::BTreeMap::new(),
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a real sshd; set SPACEDECK_LIVE_HOST"]
+    async fn a_job_survives_the_whole_round_trip_over_ssh() {
+        // The one test that exercises the job recipe through the transport it
+        // was designed for. The local lifecycle suite covers the semantics; what
+        // only a real sshd can show is that the login shell does not mangle the
+        // command string, that the environment payload reaches a job through the
+        // channel, and that `submit` returns while the job is still running
+        // rather than holding the channel open for its lifetime.
+        use std::time::{Duration, Instant};
+
+        use crate::job::{JobId, JobStatus, PollReport, StateRoot};
+        use crate::launch::{launch, poll_script, LaunchSpec, PollScope};
+        use crate::manifest::RenderedCommand;
+
+        let Some(host) = live_host() else {
+            eprintln!("skipping: SPACEDECK_LIVE_HOST is not set");
+            return;
+        };
+        let user = std::env::var("USER").unwrap_or_else(|_| "root".to_owned());
+        let transport = SshTransport::from_user_config(user);
+        let wire = crate::render::WireCommand::default();
+
+        // Probe first, exactly as the real submit path does: the state root is
+        // keyed on the *host's* machine id and home, neither of which the client
+        // may assume.
+        let probe = transport
+            .exec(&host, &wire.render(crate::capability::PROBE_SCRIPT), None)
+            .await
+            .unwrap();
+        let capabilities = crate::capability::Capabilities::parse(&probe.stdout);
+        assert_eq!(
+            capabilities.job_support(),
+            crate::capability::JobSupport::Supported,
+            "the live host cannot carry the full recipe: {:?}",
+            capabilities.warnings()
+        );
+        let root = StateRoot::new(
+            &capabilities.home,
+            capabilities.machine_id.as_deref().unwrap_or("unknown"),
+        );
+
+        let id = JobId::mint();
+        let mut spec = LaunchSpec::new(
+            root.clone(),
+            id.clone(),
+            RenderedCommand::Argv(vec![
+                "sh".to_owned(),
+                "-c".to_owned(),
+                "sleep 2; echo \"greeting: $GREETING\"; exit 5".to_owned(),
+            ]),
+            live_meta(&id, &host.name),
+        );
+        spec.log_cap_bytes = 0;
+        spec.setsid_wait = capabilities.setsid_wait;
+        if let Some(flag) = &capabilities.base64_decode_flag {
+            spec.base64_decode_flag = flag.clone();
+        }
+        spec.env
+            .insert("GREETING".to_owned(), "hello from stdin".to_owned());
+
+        let rendered = launch(&spec).unwrap();
+        let started = Instant::now();
+        let out = transport
+            .exec(&host, &wire.render(&rendered.script), Some(&rendered.stdin))
+            .await
+            .unwrap();
+        let submit_time = started.elapsed();
+        assert_eq!(out.exit, Some(0), "launch failed: {}", out.stderr);
+        assert_eq!(out.stdout.trim(), format!("job_id={id}"));
+        assert!(
+            submit_time < Duration::from_millis(1500),
+            "submit blocked for {submit_time:?}: sshd is holding the channel open \
+             for the job's lifetime, which means the supervisor is not detached"
+        );
+
+        let poll = wire.render(&poll_script(
+            &root,
+            std::slice::from_ref(&id),
+            PollScope::Active,
+        ));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut status = JobStatus::Launching;
+        while Instant::now() < deadline {
+            let out = transport.exec(&host, &poll, None).await.unwrap();
+            let report = PollReport::parse(&out.stdout).unwrap();
+            if let Some(observation) = report.jobs.iter().find(|j| j.id == id) {
+                status = observation.reconcile(&report.boot_id);
+                if status.is_terminal() {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert_eq!(status, JobStatus::Exited(5));
+
+        // Read the paper trail back the way `job <id>` will.
+        let read = crate::render::Script::new([
+            "sh",
+            "-c",
+            &format!("cat {}/result_line", root.job_dir(&id)),
+        ]);
+        let out = transport
+            .exec(&host, &wire.render_script(&read).unwrap(), None)
+            .await
+            .unwrap();
+        assert_eq!(out.stdout.trim(), "greeting: hello from stdin");
+
+        // Leave nothing behind on a real machine.
+        let cleanup = crate::render::Script::new(["rm", "-rf", "--", &root.job_dir(&id)]);
+        let _ = transport
+            .exec(&host, &wire.render_script(&cleanup).unwrap(), None)
+            .await;
         transport.close().await;
     }
 
