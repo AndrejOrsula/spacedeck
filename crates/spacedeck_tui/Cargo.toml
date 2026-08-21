@@ -20,17 +20,25 @@ default = ["native"]
 # features, which is why `spacedeck` is default-features-off at the workspace
 # level and `system` is named here instead.
 native = ["dep:tokio", "dep:crossterm", "ratatui/crossterm", "spacedeck/system"]
+# Talk to a `spacedeck serve` over HTTP instead of over SSH. This is what the
+# web cockpit uses, and it is equally useful natively: `tui --remote <url>`
+# drives a fleet the local machine has no SSH reach into.
+http = ["dep:reqwest", "dep:serde_json"]
 
 [dependencies]
 spacedeck.workspace = true
 ratatui.workspace = true
+reqwest = { workspace = true, optional = true }
 crossterm = { workspace = true, optional = true }
 futures.workspace = true
 serde.workspace = true
+serde_json = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
+axum.workspace = true
+spacedeck_server.workspace = true
 tokio = { workspace = true }
 
 [lints]

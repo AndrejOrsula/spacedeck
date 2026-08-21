@@ -49,6 +49,7 @@ $ spacedeck [OPTIONS] <COMMAND>
 | [`spacedeck resume`](#spacedeck-resume) | Re-adopt a half-drained manifest |
 | [`spacedeck mcp`](#spacedeck-mcp) | Serve the MCP tool interface to callers |
 | [`spacedeck tui`](#spacedeck-tui) | Open the terminal cockpit |
+| [`spacedeck serve`](#spacedeck-serve) | Serve the HTTP API and the web cockpit |
 | [`spacedeck watch`](#spacedeck-watch) | Attach supervision to a running gang |
 | [`spacedeck config`](#spacedeck-config) | Inspect and validate the configuration |
 
@@ -311,6 +312,26 @@ $ spacedeck tui [OPTIONS]
 
 | Option | Description |
 |--------|-------------|
+| `--remote <URL>` | Drive a remote `spacedeck serve` over HTTP instead of connecting by SSH.<br><br>For a machine that has the token but not the keys — a laptop on the wrong network, a second operator, a phone. |
+| `--token <TOKEN>` | Bearer token for `--remote`. Prefer `SPACEDECK_SERVE_TOKEN` |
+| `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
+| `--json` | Emit machine-readable output<br><br>Default: `false` |
+| `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
+| `-h, --help` | Print help (see a summary with '-h') |
+
+### `spacedeck serve`
+
+Serve the HTTP API and the web cockpit
+
+```console
+$ spacedeck serve [OPTIONS]
+```
+
+| Option | Description |
+|--------|-------------|
+| `--addr <ADDR>` | Address to listen on. A tailnet address is the intended home<br><br>Default: `127.0.0.1:7878` |
+| `--token <TOKEN>` | Bearer token every request must carry.<br><br>Prefer `SPACEDECK_SERVE_TOKEN`: an argument is visible in `/proc/<pid>/cmdline` to every other user on the machine. |
+| `--allow-public-bind` | Bind to a public address anyway.<br><br>This listener reaches every host in the inventory, so binding it to the world is a decision that has to be made out loud.<br><br>Default: `false` |
 | `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |

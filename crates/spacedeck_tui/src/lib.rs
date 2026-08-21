@@ -14,6 +14,8 @@
 
 pub mod app;
 pub mod ops;
+#[cfg(feature = "http")]
+pub mod remote;
 pub mod view;
 
 #[cfg(feature = "native")]
@@ -33,6 +35,9 @@ pub use ops::{FleetOps, JobRow, LogChunk, RunRow, SyncRow};
 
 #[cfg(feature = "native")]
 pub use ops::NativeOps;
+
+#[cfg(feature = "http")]
+pub use remote::HttpOps;
 
 /// How often the cockpit re-reads the fleet while it is showing.
 ///

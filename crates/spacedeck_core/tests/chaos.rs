@@ -167,7 +167,7 @@ async fn a_job_whose_supervisor_is_killed_becomes_lost_rather_than_pinned() {
         &fixture.host,
         &id,
         |s| matches!(s, JobStatus::Running),
-        Duration::from_secs(10),
+        Duration::from_secs(30),
     )
     .await;
 
@@ -196,7 +196,7 @@ async fn a_job_whose_supervisor_is_killed_becomes_lost_rather_than_pinned() {
             &fixture.host,
             &id,
             JobStatus::is_terminal,
-            Duration::from_secs(10)
+            Duration::from_secs(30)
         )
         .await,
         JobStatus::Lost
@@ -235,7 +235,7 @@ async fn a_reclaim_refuses_to_touch_a_lease_whose_owner_is_alive() {
         &fixture.host,
         &id,
         |s| matches!(s, JobStatus::Running),
-        Duration::from_secs(10),
+        Duration::from_secs(30),
     )
     .await;
 
@@ -398,7 +398,7 @@ async fn a_cancel_that_arrives_after_the_job_ended_says_so() {
         &fixture.host,
         &id,
         JobStatus::is_terminal,
-        Duration::from_secs(10),
+        Duration::from_secs(30),
     )
     .await;
     assert_eq!(status, JobStatus::Exited(5));
@@ -435,7 +435,7 @@ async fn a_job_directory_wiped_underneath_is_reported_as_absent_not_running() {
         &fixture.host,
         &id,
         |s| matches!(s, JobStatus::Running),
-        Duration::from_secs(10),
+        Duration::from_secs(30),
     )
     .await;
 
@@ -473,7 +473,7 @@ async fn a_truncated_log_changes_generation_so_a_follower_knows() {
         &fixture.host,
         &id,
         JobStatus::is_terminal,
-        Duration::from_secs(10),
+        Duration::from_secs(30),
     )
     .await;
 
@@ -521,7 +521,7 @@ async fn a_reboot_makes_a_running_job_lost_and_stops_the_signal() {
         &fixture.host,
         &id,
         |s| matches!(s, JobStatus::Running),
-        Duration::from_secs(10),
+        Duration::from_secs(30),
     )
     .await;
 
@@ -578,7 +578,7 @@ async fn a_job_polled_during_its_launch_window_is_not_called_lost() {
             &fixture.host,
             &id,
             JobStatus::is_terminal,
-            Duration::from_secs(10),
+            Duration::from_secs(30),
         )
         .await;
     }

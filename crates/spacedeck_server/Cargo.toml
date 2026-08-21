@@ -11,15 +11,32 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+default = ["mcp", "http", "mcp-http"]
+# The stdio MCP face.
+mcp = ["dep:rmcp", "dep:schemars"]
+# The REST/WebSocket API and the cockpit bundle.
+http = ["dep:axum", "dep:tower", "dep:tower-http"]
+# MCP over streamable HTTP at `/mcp`, so a remote agent gets the same tool
+# catalog a local one gets over stdio.
+mcp-http = ["mcp", "http", "rmcp/transport-streamable-http-server"]
+
 [dependencies]
 spacedeck = { workspace = true, features = ["system"] }
-rmcp = { workspace = true, features = ["server", "transport-io", "macros"] }
-schemars.workspace = true
+axum = { workspace = true, optional = true }
+rmcp = { workspace = true, optional = true, features = ["server", "transport-io", "macros"] }
+schemars = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tower = { workspace = true, optional = true }
+tower-http = { workspace = true, optional = true }
 tracing.workspace = true
+
+[dev-dependencies]
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }
 
 [lints]
 workspace = true

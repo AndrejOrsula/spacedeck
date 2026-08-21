@@ -68,23 +68,47 @@ pub struct RunRow {
     pub output: String,
 }
 
+/// The future a [`FleetOps`] method returns.
+///
+/// `Send` off the web, and not on it. A browser is single-threaded and its
+/// `fetch` futures hold `Rc` handles, so requiring `Send` there does not merely
+/// fail to help — it makes the WASM implementation impossible to write. This
+/// alias is where that difference between the two targets lives, and it is the
+/// only place it does.
+#[cfg(not(target_arch = "wasm32"))]
+pub type OpsFuture<'a, T> = futures::future::BoxFuture<'a, T>;
+
+/// The future a [`FleetOps`] method returns.
+#[cfg(target_arch = "wasm32")]
+pub type OpsFuture<'a, T> = futures::future::LocalBoxFuture<'a, T>;
+
+/// Thread-safety, where the target has threads.
+#[cfg(not(target_arch = "wasm32"))]
+pub trait Threadsafe: Send + Sync {}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<T: Send + Sync> Threadsafe for T {}
+
+/// Thread-safety, where the target has none.
+#[cfg(target_arch = "wasm32")]
+pub trait Threadsafe {}
+
+#[cfg(target_arch = "wasm32")]
+impl<T> Threadsafe for T {}
+
 /// What the cockpit can ask of a fleet.
 ///
 /// Deliberately small. Anything a view needs that is not here is a sign the
 /// view is about to grow logic that belongs in the core.
-pub trait FleetOps: Send + Sync {
+pub trait FleetOps: Threadsafe {
     /// A telemetry snapshot of every host.
-    fn fleet(&self) -> futures::future::BoxFuture<'_, Result<Vec<HostSample>, String>>;
+    fn fleet(&self) -> OpsFuture<'_, Result<Vec<HostSample>, String>>;
 
     /// Every job the fleet knows about.
-    fn jobs(&self) -> futures::future::BoxFuture<'_, Result<Vec<JobRow>, String>>;
+    fn jobs(&self) -> OpsFuture<'_, Result<Vec<JobRow>, String>>;
 
     /// A slice of one job's log.
-    fn logs<'a>(
-        &'a self,
-        job: &'a str,
-        offset: u64,
-    ) -> futures::future::BoxFuture<'a, Result<LogChunk, String>>;
+    fn logs<'a>(&'a self, job: &'a str, offset: u64) -> OpsFuture<'a, Result<LogChunk, String>>;
 
     /// The configured sync profiles.
     fn sync_profiles(&self) -> Vec<SyncRow>;
@@ -94,11 +118,10 @@ pub trait FleetOps: Send + Sync {
         &'a self,
         host_set: &'a str,
         command: &'a [String],
-    ) -> futures::future::BoxFuture<'a, Result<Vec<RunRow>, String>>;
+    ) -> OpsFuture<'a, Result<Vec<RunRow>, String>>;
 
     /// Stop a job.
-    fn cancel<'a>(&'a self, job: &'a str)
-        -> futures::future::BoxFuture<'a, Result<String, String>>;
+    fn cancel<'a>(&'a self, job: &'a str) -> OpsFuture<'a, Result<String, String>>;
 }
 
 /// A [`FleetOps`] that answers from canned data.
@@ -123,7 +146,7 @@ pub struct CannedOps {
 }
 
 impl FleetOps for CannedOps {
-    fn fleet(&self) -> futures::future::BoxFuture<'_, Result<Vec<HostSample>, String>> {
+    fn fleet(&self) -> OpsFuture<'_, Result<Vec<HostSample>, String>> {
         Box::pin(async move {
             match &self.failure {
                 Some(message) => Err(message.clone()),
@@ -132,7 +155,7 @@ impl FleetOps for CannedOps {
         })
     }
 
-    fn jobs(&self) -> futures::future::BoxFuture<'_, Result<Vec<JobRow>, String>> {
+    fn jobs(&self) -> OpsFuture<'_, Result<Vec<JobRow>, String>> {
         Box::pin(async move {
             match &self.failure {
                 Some(message) => Err(message.clone()),
@@ -141,11 +164,7 @@ impl FleetOps for CannedOps {
         })
     }
 
-    fn logs<'a>(
-        &'a self,
-        job: &'a str,
-        offset: u64,
-    ) -> futures::future::BoxFuture<'a, Result<LogChunk, String>> {
+    fn logs<'a>(&'a self, job: &'a str, offset: u64) -> OpsFuture<'a, Result<LogChunk, String>> {
         Box::pin(async move {
             let whole = self.logs.get(job).cloned().unwrap_or_default();
             let start = usize::try_from(offset)
@@ -168,7 +187,7 @@ impl FleetOps for CannedOps {
         &'a self,
         _host_set: &'a str,
         _command: &'a [String],
-    ) -> futures::future::BoxFuture<'a, Result<Vec<RunRow>, String>> {
+    ) -> OpsFuture<'a, Result<Vec<RunRow>, String>> {
         Box::pin(async move {
             match &self.failure {
                 Some(message) => Err(message.clone()),
@@ -177,10 +196,7 @@ impl FleetOps for CannedOps {
         })
     }
 
-    fn cancel<'a>(
-        &'a self,
-        job: &'a str,
-    ) -> futures::future::BoxFuture<'a, Result<String, String>> {
+    fn cancel<'a>(&'a self, job: &'a str) -> OpsFuture<'a, Result<String, String>> {
         Box::pin(async move { Ok(format!("cancelled {job}")) })
     }
 }
@@ -195,7 +211,7 @@ mod native {
     use spacedeck::telemetry::Sampler;
     use spacedeck::{Config, Host, HostSet, Inventory};
 
-    use super::{FleetOps, JobRow, LogChunk, RunRow, SyncRow};
+    use super::{FleetOps, JobRow, LogChunk, OpsFuture, RunRow, SyncRow};
 
     /// The direct-SSH data source.
     pub struct NativeOps {
@@ -240,10 +256,7 @@ mod native {
     }
 
     impl FleetOps for NativeOps {
-        fn fleet(
-            &self,
-        ) -> futures::future::BoxFuture<'_, Result<Vec<spacedeck::telemetry::HostSample>, String>>
-        {
+        fn fleet(&self) -> OpsFuture<'_, Result<Vec<spacedeck::telemetry::HostSample>, String>> {
             Box::pin(async move {
                 Ok(self
                     .sampler
@@ -256,7 +269,7 @@ mod native {
             })
         }
 
-        fn jobs(&self) -> futures::future::BoxFuture<'_, Result<Vec<JobRow>, String>> {
+        fn jobs(&self) -> OpsFuture<'_, Result<Vec<JobRow>, String>> {
             Box::pin(async move {
                 let client = JobClient::new(self.transport.as_ref());
                 let mut rows = Vec::new();
@@ -287,7 +300,7 @@ mod native {
             &'a self,
             job: &'a str,
             offset: u64,
-        ) -> futures::future::BoxFuture<'a, Result<LogChunk, String>> {
+        ) -> OpsFuture<'a, Result<LogChunk, String>> {
             Box::pin(async move {
                 let id = spacedeck::job::JobId::parse(job).map_err(|e| e.to_string())?;
                 let client = JobClient::new(self.transport.as_ref());
@@ -328,7 +341,7 @@ mod native {
             &'a self,
             host_set: &'a str,
             command: &'a [String],
-        ) -> futures::future::BoxFuture<'a, Result<Vec<RunRow>, String>> {
+        ) -> OpsFuture<'a, Result<Vec<RunRow>, String>> {
             Box::pin(async move {
                 let set = HostSet::resolve(host_set, &self.inventory, Allowlist::Enforced)
                     .map_err(|e| e.to_string())?;
@@ -361,10 +374,7 @@ mod native {
             })
         }
 
-        fn cancel<'a>(
-            &'a self,
-            job: &'a str,
-        ) -> futures::future::BoxFuture<'a, Result<String, String>> {
+        fn cancel<'a>(&'a self, job: &'a str) -> OpsFuture<'a, Result<String, String>> {
             Box::pin(async move {
                 let id = spacedeck::job::JobId::parse(job).map_err(|e| e.to_string())?;
                 let client = JobClient::new(self.transport.as_ref());

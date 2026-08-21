@@ -92,7 +92,9 @@ enum Command {
     /// Serve the MCP tool interface to callers.
     Mcp(McpArgs),
     /// Open the terminal cockpit.
-    Tui,
+    Tui(TuiArgs),
+    /// Serve the HTTP API and the web cockpit.
+    Serve(ServeArgs),
     /// Attach supervision to a running gang.
     Watch(job_cmds::WatchArgs),
     /// Inspect and validate the configuration.
@@ -141,6 +143,43 @@ struct RunArgs {
     /// The command, after `--`. Its argv is preserved exactly.
     #[arg(last = true, required = true, num_args = 1..)]
     argv: Vec<String>,
+}
+
+/// Arguments for `tui`.
+#[derive(Debug, Args)]
+struct TuiArgs {
+    /// Drive a remote `spacedeck serve` over HTTP instead of connecting by SSH.
+    ///
+    /// For a machine that has the token but not the keys — a laptop on the
+    /// wrong network, a second operator, a phone.
+    #[arg(long, value_name = "URL")]
+    remote: Option<String>,
+
+    /// Bearer token for `--remote`. Prefer `SPACEDECK_SERVE_TOKEN`.
+    #[arg(long, value_name = "TOKEN")]
+    token: Option<String>,
+}
+
+/// Arguments for `serve`.
+#[derive(Debug, Args)]
+struct ServeArgs {
+    /// Address to listen on. A tailnet address is the intended home.
+    #[arg(long, value_name = "ADDR", default_value = "127.0.0.1:7878")]
+    addr: String,
+
+    /// Bearer token every request must carry.
+    ///
+    /// Prefer `SPACEDECK_SERVE_TOKEN`: an argument is visible in
+    /// `/proc/<pid>/cmdline` to every other user on the machine.
+    #[arg(long, value_name = "TOKEN")]
+    token: Option<String>,
+
+    /// Bind to a public address anyway.
+    ///
+    /// This listener reaches every host in the inventory, so binding it to the
+    /// world is a decision that has to be made out loud.
+    #[arg(long)]
+    allow_public_bind: bool,
 }
 
 /// Arguments for `mcp`.
@@ -299,7 +338,8 @@ async fn run_command(cli: &Cli) -> Result<ExitCode, String> {
             job_cmds::resume(cli, args, &hosts, &config.limits).await
         }
         Command::Mcp(args) => cmd_mcp(cli, args).await,
-        Command::Tui => cmd_tui(cli).await,
+        Command::Tui(args) => cmd_tui(cli, args).await,
+        Command::Serve(args) => cmd_serve(cli, args).await,
         Command::Watch(args) => {
             let hosts = hosts_matching(cli, &args.on)?;
             job_cmds::watch(cli, args, &hosts).await
@@ -333,7 +373,7 @@ async fn cmd_mcp(cli: &Cli, args: &McpArgs) -> Result<ExitCode, String> {
     Ok(ExitCode::Success)
 }
 
-async fn cmd_tui(cli: &Cli) -> Result<ExitCode, String> {
+async fn cmd_tui(cli: &Cli, args: &TuiArgs) -> Result<ExitCode, String> {
     use std::io::IsTerminal as _;
 
     if !std::io::stdout().is_terminal() {
@@ -341,12 +381,80 @@ async fn cmd_tui(cli: &Cli) -> Result<ExitCode, String> {
         // sequences into somebody's pipe.
         return Err("the cockpit needs a terminal; stdout is not one".to_owned());
     }
-    let (config, inventory) = load(cli)?;
-    let transport = transport(&config, false);
-    let ops = spacedeck_tui::NativeOps::new(config, inventory, transport)?;
-    spacedeck_tui::run(Box::new(ops))
+
+    // The same view code either way: only where the data comes from changes,
+    // which is the whole reason the data source is a trait.
+    let ops: Box<dyn spacedeck_tui::FleetOps> = if let Some(url) = &args.remote {
+        let token = std::env::var("SPACEDECK_SERVE_TOKEN")
+            .ok()
+            .filter(|t| !t.is_empty())
+            .or_else(|| args.token.clone())
+            .ok_or_else(|| {
+                "a bearer token is required for --remote: set SPACEDECK_SERVE_TOKEN".to_owned()
+            })?;
+        // The profiles come from the local configuration when there is one; the
+        // API does not serve them yet, and an empty tab that says so beats a
+        // tab that silently claims there are none.
+        let profiles = load(cli).map_or_else(
+            |_| Vec::new(),
+            |(config, _)| {
+                config
+                    .sync
+                    .iter()
+                    .map(|(name, profile)| spacedeck_tui::SyncRow {
+                        name: name.clone(),
+                        direction: profile.direction.to_string(),
+                        host_set: profile.host_set(name).unwrap_or_else(|_| "?".to_owned()),
+                    })
+                    .collect()
+            },
+        );
+        Box::new(spacedeck_tui::HttpOps::new(url, &token)?.with_profiles(profiles))
+    } else {
+        let (config, inventory) = load(cli)?;
+        let transport = transport(&config, false);
+        Box::new(spacedeck_tui::NativeOps::new(config, inventory, transport)?)
+    };
+
+    spacedeck_tui::run(ops)
         .await
         .map_err(|e| format!("the cockpit stopped: {e}"))?;
+    Ok(ExitCode::Success)
+}
+
+async fn cmd_serve(cli: &Cli, args: &ServeArgs) -> Result<ExitCode, String> {
+    let addr: std::net::SocketAddr = args
+        .addr
+        .parse()
+        .map_err(|e| format!("could not read {:?} as an address: {e}", args.addr))?;
+    // The environment first, the flag as a fallback: an argument is visible in
+    // `/proc/<pid>/cmdline` to every other user on the machine, which is the
+    // same failure class the design keeps secrets out of argv for.
+    let token = std::env::var("SPACEDECK_SERVE_TOKEN")
+        .ok()
+        .filter(|t| !t.is_empty())
+        .or_else(|| args.token.clone())
+        .unwrap_or_default();
+    let (config, inventory) = load(cli)?;
+    let transport = transport(&config, false);
+    let plans = spacedeck::plan::PlanStore::discover()
+        .ok_or_else(|| "no home directory, so there is nowhere to keep plan tokens".to_owned())?;
+    let deck = spacedeck_server::Spacedeck::new(config, inventory, transport, plans);
+
+    if !cli.json {
+        println!("spacedeck: serving on http://{addr}");
+        println!("           every request needs `Authorization: Bearer <token>`");
+    }
+    spacedeck_server::serve_http(
+        deck,
+        spacedeck_server::ServeOptions {
+            addr,
+            token,
+            allow_public_bind: args.allow_public_bind,
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
     Ok(ExitCode::Success)
 }
 

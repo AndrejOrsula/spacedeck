@@ -30,6 +30,7 @@ spacedeck_core = { path = "crates/spacedeck_core", version = "0.1.0" }
 spacedeck_server = { path = "crates/spacedeck_server", version = "0.1.0" }
 spacedeck_tui = { path = "crates/spacedeck_tui", version = "0.1.0" }
 
+axum = { version = "0.8", features = ["ws"] }
 base64 = { version = "0.23", default-features = false, features = ["std"] }
 clap = { version = "4.6", features = ["derive", "wrap_help"] }
 crossterm = "0.29"
@@ -40,6 +41,10 @@ notify = { version = "8.2", default-features = false, features = ["macos_fsevent
 # Default features off for the same reason as `spacedeck`: the crossterm
 # backend is a default, and a WASM cockpit has no terminal to drive.
 ratatui = { version = "0.30", default-features = false }
+# The cockpit's remote data source. Default features off because they pull a
+# native TLS stack that does not exist under wasm32, where the same code has to
+# compile against the browser's fetch instead.
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
 rmcp = { version = "3.1", default-features = false }
 russh = "0.63.0-beta.1"
 schemars = "1.0"
@@ -52,6 +57,8 @@ serde_json = "1.0"
 # body, so collecting call sites means walking expressions, not items.
 syn = { version = "2.0", features = ["full", "extra-traits", "visit"] }
 thiserror = "2.0"
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.7", features = ["set-header", "trace"] }
 tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "time", "io-util", "sync", "process", "signal"] }
 toml = "1.1"
 tracing = "0.1"

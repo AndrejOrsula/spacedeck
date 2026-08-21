@@ -70,3 +70,11 @@ summary = """
 An SSH alias to run the `#[ignore]`d live tests against: \
 `SPACEDECK_LIVE_HOST=<alias> cargo test --features system -- --ignored`. \
 Unset, those tests skip."""
+
+[vars.SPACEDECK_SERVE_TOKEN]
+scope = "user"
+origin = "read"
+summary = """
+The bearer token every `spacedeck serve` request must carry. Preferred over \
+`--token`, and read first: an argument is visible in `/proc/<pid>/cmdline` to \
+every other user on the machine, which is the same reason to keep job secrets out of argv."""

@@ -480,6 +480,16 @@ impl JobObservation {
                 return JobStatus::Lost;
             }
         }
+        // A job that has not yet recorded a process group has nothing to check.
+        // Between the job directory appearing and the payload writing its pgid
+        // there is a window where nothing is alive *yet* — and an earlier draft
+        // called that `lost`, so every fresh submit briefly reported as
+        // vanished to any client fast enough to look. `launching` is what that
+        // window is called; the bounded timeout that turns a stuck launch into
+        // `lost` is a separate, later judgement with a clock behind it.
+        if self.pgid.is_none() && self.status == JobStatus::Launching {
+            return JobStatus::Launching;
+        }
         if self.group_alive {
             return self.status.clone();
         }
@@ -785,6 +795,23 @@ mod tests {
         // after a reboot, it is not this job. Signalling it would kill a
         // stranger's process group.
         assert_eq!(observation.reconcile("new-boot"), JobStatus::Lost);
+    }
+
+    #[test]
+    fn a_job_that_has_not_recorded_a_pgid_yet_is_launching_and_not_lost() {
+        // The launch window: the job directory exists, the payload has not yet
+        // written its pgid, and nothing is alive to find. Calling that `lost`
+        // made every fresh submit report as vanished to a fast reader — found
+        // by the chaos suite under parallel load, where the window widens.
+        let observation = JobObservation {
+            id: JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap(),
+            status: JobStatus::Launching,
+            pgid: None,
+            group_alive: false,
+            supervisor_alive: false,
+            start_key: None,
+        };
+        assert_eq!(observation.reconcile("boot"), JobStatus::Launching);
     }
 
     #[test]

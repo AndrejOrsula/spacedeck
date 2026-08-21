@@ -96,3 +96,11 @@ jobs:
       # regress the first time somebody added a convenient import.
       - name: the cockpit builds for the web target
         run: cargo check -p spacedeck_tui --target wasm32-unknown-unknown --no-default-features
+
+      # The cockpit's *remote* data source, which is what the browser build
+      # actually uses. Worth a second check rather than folding into the one
+      # above: `Send` is the difference between the targets — a browser is
+      # single-threaded and its fetch futures hold `Rc` handles — so this is the
+      # build that catches a `Send` bound creeping back into the trait.
+      - name: the cockpit's HTTP data source builds for the web target
+        run: cargo check -p spacedeck_tui --target wasm32-unknown-unknown --no-default-features --features http
