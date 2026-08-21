@@ -1,0 +1,391 @@
+//! The seam between what the cockpit draws and where the data comes from.
+//!
+//! The TUI holds no fleet logic of its own. It asks a [`FleetOps`] for
+//! snapshots and issues, and renders whatever it gets — which is what lets the
+//! same view code run in two places that cannot share a transport.
+//!
+//! # Why this trait exists rather than a direct call
+//!
+//! `spacedeck_core`'s transport is russh over tokio, which does not build for
+//! `wasm32-unknown-unknown`. Under WASM the core supplies *types* only — that is
+//! exactly what the `system` feature gate buys — and the cockpit's data source
+//! becomes the REST/WS API instead of an SSH session. Two implementations, one
+//! trait, one view layer.
+//!
+//! The seam is also what makes the views testable: every test in this crate
+//! renders against a canned implementation, with no host and no terminal.
+
+use std::collections::BTreeMap;
+
+use spacedeck::job::JobStatus;
+use spacedeck::telemetry::HostSample;
+
+/// One row of the jobs view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobRow {
+    /// The job.
+    pub id: String,
+    /// Where it runs.
+    pub host: String,
+    /// Its label, when the manifest gave it one.
+    pub tag: Option<String>,
+    /// The manifest it came from.
+    pub manifest: Option<String>,
+    /// Where it is in its life.
+    pub status: JobStatus,
+}
+
+/// One row of the sync view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncRow {
+    /// Profile name.
+    pub name: String,
+    /// Push or pull.
+    pub direction: String,
+    /// The host-set expression it operates on.
+    pub host_set: String,
+}
+
+/// A slice of a job's log, plus where to read from next.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LogChunk {
+    /// The text read.
+    pub text: String,
+    /// The offset to ask for next time.
+    pub next_offset: u64,
+    /// The file generation, so a rotation is visible.
+    pub generation: u64,
+}
+
+/// One host's answer to an interactive fan-out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunRow {
+    /// The hosts that gave this answer, folded.
+    pub hosts: String,
+    /// Their shared exit code.
+    pub exit: Option<i32>,
+    /// Their shared output.
+    pub output: String,
+}
+
+/// What the cockpit can ask of a fleet.
+///
+/// Deliberately small. Anything a view needs that is not here is a sign the
+/// view is about to grow logic that belongs in the core.
+pub trait FleetOps: Send + Sync {
+    /// A telemetry snapshot of every host.
+    fn fleet(&self) -> futures::future::BoxFuture<'_, Result<Vec<HostSample>, String>>;
+
+    /// Every job the fleet knows about.
+    fn jobs(&self) -> futures::future::BoxFuture<'_, Result<Vec<JobRow>, String>>;
+
+    /// A slice of one job's log.
+    fn logs<'a>(
+        &'a self,
+        job: &'a str,
+        offset: u64,
+    ) -> futures::future::BoxFuture<'a, Result<LogChunk, String>>;
+
+    /// The configured sync profiles.
+    fn sync_profiles(&self) -> Vec<SyncRow>;
+
+    /// A fan-out, folded.
+    fn run<'a>(
+        &'a self,
+        host_set: &'a str,
+        command: &'a [String],
+    ) -> futures::future::BoxFuture<'a, Result<Vec<RunRow>, String>>;
+
+    /// Stop a job.
+    fn cancel<'a>(&'a self, job: &'a str)
+        -> futures::future::BoxFuture<'a, Result<String, String>>;
+}
+
+/// A [`FleetOps`] that answers from canned data.
+///
+/// Not only a test double: it is how the view layer is developed and reviewed
+/// without a fleet, and how a reader of these tests can see exactly what a
+/// screen looks like for a given state.
+#[derive(Debug, Default, Clone)]
+pub struct CannedOps {
+    /// What `fleet` returns.
+    pub hosts: Vec<HostSample>,
+    /// What `jobs` returns.
+    pub jobs: Vec<JobRow>,
+    /// What `sync_profiles` returns.
+    pub profiles: Vec<SyncRow>,
+    /// Log text keyed by job id.
+    pub logs: BTreeMap<String, String>,
+    /// What `run` returns.
+    pub run: Vec<RunRow>,
+    /// When set, every call fails with this message.
+    pub failure: Option<String>,
+}
+
+impl FleetOps for CannedOps {
+    fn fleet(&self) -> futures::future::BoxFuture<'_, Result<Vec<HostSample>, String>> {
+        Box::pin(async move {
+            match &self.failure {
+                Some(message) => Err(message.clone()),
+                None => Ok(self.hosts.clone()),
+            }
+        })
+    }
+
+    fn jobs(&self) -> futures::future::BoxFuture<'_, Result<Vec<JobRow>, String>> {
+        Box::pin(async move {
+            match &self.failure {
+                Some(message) => Err(message.clone()),
+                None => Ok(self.jobs.clone()),
+            }
+        })
+    }
+
+    fn logs<'a>(
+        &'a self,
+        job: &'a str,
+        offset: u64,
+    ) -> futures::future::BoxFuture<'a, Result<LogChunk, String>> {
+        Box::pin(async move {
+            let whole = self.logs.get(job).cloned().unwrap_or_default();
+            let start = usize::try_from(offset)
+                .unwrap_or(usize::MAX)
+                .min(whole.len());
+            let text = whole[start..].to_owned();
+            Ok(LogChunk {
+                next_offset: whole.len() as u64,
+                text,
+                generation: 0,
+            })
+        })
+    }
+
+    fn sync_profiles(&self) -> Vec<SyncRow> {
+        self.profiles.clone()
+    }
+
+    fn run<'a>(
+        &'a self,
+        _host_set: &'a str,
+        _command: &'a [String],
+    ) -> futures::future::BoxFuture<'a, Result<Vec<RunRow>, String>> {
+        Box::pin(async move {
+            match &self.failure {
+                Some(message) => Err(message.clone()),
+                None => Ok(self.run.clone()),
+            }
+        })
+    }
+
+    fn cancel<'a>(
+        &'a self,
+        job: &'a str,
+    ) -> futures::future::BoxFuture<'a, Result<String, String>> {
+        Box::pin(async move { Ok(format!("cancelled {job}")) })
+    }
+}
+
+#[cfg(feature = "native")]
+mod native {
+    use std::sync::Arc;
+
+    use spacedeck::hostset::Allowlist;
+    use spacedeck::jobs::JobClient;
+    use spacedeck::ssh::SshTransport;
+    use spacedeck::telemetry::Sampler;
+    use spacedeck::{Config, Host, HostSet, Inventory};
+
+    use super::{FleetOps, JobRow, LogChunk, RunRow, SyncRow};
+
+    /// The direct-SSH data source.
+    pub struct NativeOps {
+        config: Config,
+        inventory: Inventory,
+        transport: Arc<SshTransport>,
+        hosts: Vec<Host>,
+        sampler: Sampler,
+    }
+
+    impl NativeOps {
+        /// Builds a data source over an inventory and a transport.
+        ///
+        /// # Errors
+        ///
+        /// When `@all` does not resolve — an inventory with no usable hosts is
+        /// worth refusing at start-up rather than showing as an empty grid.
+        pub fn new(
+            config: Config,
+            inventory: Inventory,
+            transport: SshTransport,
+        ) -> Result<Self, String> {
+            let set = HostSet::resolve("@all", &inventory, Allowlist::Enforced)
+                .map_err(|e| e.to_string())?;
+            let hosts: Vec<Host> = set
+                .hosts()
+                .iter()
+                .filter_map(|name| inventory.get(name).cloned())
+                .collect();
+            if hosts.is_empty() {
+                return Err("the inventory has no hosts to show".to_owned());
+            }
+            let sampler = Sampler::new(config.defaults.sampler_ttl);
+            Ok(Self {
+                config,
+                inventory,
+                transport: Arc::new(transport),
+                hosts,
+                sampler,
+            })
+        }
+    }
+
+    impl FleetOps for NativeOps {
+        fn fleet(
+            &self,
+        ) -> futures::future::BoxFuture<'_, Result<Vec<spacedeck::telemetry::HostSample>, String>>
+        {
+            Box::pin(async move {
+                Ok(self
+                    .sampler
+                    .sample(
+                        self.transport.as_ref(),
+                        &self.hosts,
+                        self.config.defaults.max_concurrent,
+                    )
+                    .await)
+            })
+        }
+
+        fn jobs(&self) -> futures::future::BoxFuture<'_, Result<Vec<JobRow>, String>> {
+            Box::pin(async move {
+                let client = JobClient::new(self.transport.as_ref());
+                let mut rows = Vec::new();
+                for host in &self.hosts {
+                    // An unreachable host contributes nothing rather than
+                    // failing the whole view: a cockpit that goes blank because
+                    // one machine rebooted is worse than one with a gap.
+                    let Ok(report) = client.poll(host, &[]).await else {
+                        continue;
+                    };
+                    for observation in &report.jobs {
+                        let meta = client.meta(host, &observation.id).await.ok();
+                        rows.push(JobRow {
+                            id: observation.id.to_string(),
+                            host: host.name.clone(),
+                            tag: meta.as_ref().and_then(|m| m.tag.clone()),
+                            manifest: meta.and_then(|m| m.manifest_id),
+                            status: observation.reconcile(&report.boot_id),
+                        });
+                    }
+                }
+                rows.sort_by(|a, b| a.id.cmp(&b.id));
+                Ok(rows)
+            })
+        }
+
+        fn logs<'a>(
+            &'a self,
+            job: &'a str,
+            offset: u64,
+        ) -> futures::future::BoxFuture<'a, Result<LogChunk, String>> {
+            Box::pin(async move {
+                let id = spacedeck::job::JobId::parse(job).map_err(|e| e.to_string())?;
+                let client = JobClient::new(self.transport.as_ref());
+                for host in &self.hosts {
+                    let Ok(report) = client.poll(host, std::slice::from_ref(&id)).await else {
+                        continue;
+                    };
+                    if !report.jobs.iter().any(|j| j.id == id) {
+                        continue;
+                    }
+                    let slice = client
+                        .log(host, &id, false, offset, 64 * 1024)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    return Ok(LogChunk {
+                        text: slice.text().into_owned(),
+                        next_offset: slice.next_offset,
+                        generation: slice.generation,
+                    });
+                }
+                Err(format!("no job {job} on any host"))
+            })
+        }
+
+        fn sync_profiles(&self) -> Vec<SyncRow> {
+            self.config
+                .sync
+                .iter()
+                .map(|(name, profile)| SyncRow {
+                    name: name.clone(),
+                    direction: profile.direction.to_string(),
+                    host_set: profile.host_set(name).unwrap_or_else(|_| "?".to_owned()),
+                })
+                .collect()
+        }
+
+        fn run<'a>(
+            &'a self,
+            host_set: &'a str,
+            command: &'a [String],
+        ) -> futures::future::BoxFuture<'a, Result<Vec<RunRow>, String>> {
+            Box::pin(async move {
+                let set = HostSet::resolve(host_set, &self.inventory, Allowlist::Enforced)
+                    .map_err(|e| e.to_string())?;
+                let hosts: Vec<Host> = set
+                    .hosts()
+                    .iter()
+                    .filter_map(|name| self.inventory.get(name).cloned())
+                    .collect();
+                let script = spacedeck::Script::new(command.to_vec());
+                let results = spacedeck::exec::run(
+                    self.transport.as_ref(),
+                    &hosts,
+                    &script,
+                    &spacedeck::WireCommand::default(),
+                    &spacedeck::exec::RunOptions {
+                        max_concurrent: self.config.defaults.max_concurrent,
+                        ..spacedeck::exec::RunOptions::default()
+                    },
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                Ok(spacedeck::contract::fold_results(&results)
+                    .iter()
+                    .map(|fold| RunRow {
+                        hosts: fold.label(),
+                        exit: fold.exit,
+                        output: fold.output.clone(),
+                    })
+                    .collect())
+            })
+        }
+
+        fn cancel<'a>(
+            &'a self,
+            job: &'a str,
+        ) -> futures::future::BoxFuture<'a, Result<String, String>> {
+            Box::pin(async move {
+                let id = spacedeck::job::JobId::parse(job).map_err(|e| e.to_string())?;
+                let client = JobClient::new(self.transport.as_ref());
+                for host in &self.hosts {
+                    let Ok(report) = client.poll(host, std::slice::from_ref(&id)).await else {
+                        continue;
+                    };
+                    if !report.jobs.iter().any(|j| j.id == id) {
+                        continue;
+                    }
+                    let outcome = client
+                        .cancel(host, &id, spacedeck::launch::DEFAULT_KILL_GRACE_SECS)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    return Ok(format!("{job} on {}: {outcome:?}", host.name));
+                }
+                Err(format!("no job {job} on any host"))
+            })
+        }
+    }
+}
+
+#[cfg(feature = "native")]
+pub use native::NativeOps;

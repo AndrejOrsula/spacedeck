@@ -48,6 +48,7 @@ $ spacedeck [OPTIONS] <COMMAND>
 | [`spacedeck sync`](#spacedeck-sync) | Run a named sync profile |
 | [`spacedeck resume`](#spacedeck-resume) | Re-adopt a half-drained manifest |
 | [`spacedeck mcp`](#spacedeck-mcp) | Serve the MCP tool interface to callers |
+| [`spacedeck tui`](#spacedeck-tui) | Open the terminal cockpit |
 | [`spacedeck watch`](#spacedeck-watch) | Attach supervision to a running gang |
 | [`spacedeck config`](#spacedeck-config) | Inspect and validate the configuration |
 
@@ -295,6 +296,21 @@ $ spacedeck mcp [OPTIONS]
 | Option | Description |
 |--------|-------------|
 | `--stdio` | Speak MCP over stdin and stdout. Currently the only transport.<br><br>There is deliberately no `--http` here: one HTTP listener, and it lives in `serve`.<br><br>Default: `false` |
+| `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
+| `--json` | Emit machine-readable output<br><br>Default: `false` |
+| `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
+| `-h, --help` | Print help (see a summary with '-h') |
+
+### `spacedeck tui`
+
+Open the terminal cockpit
+
+```console
+$ spacedeck tui [OPTIONS]
+```
+
+| Option | Description |
+|--------|-------------|
 | `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |

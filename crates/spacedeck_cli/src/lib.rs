@@ -91,6 +91,8 @@ enum Command {
     Resume(job_cmds::ResumeArgs),
     /// Serve the MCP tool interface to callers.
     Mcp(McpArgs),
+    /// Open the terminal cockpit.
+    Tui,
     /// Attach supervision to a running gang.
     Watch(job_cmds::WatchArgs),
     /// Inspect and validate the configuration.
@@ -297,6 +299,7 @@ async fn run_command(cli: &Cli) -> Result<ExitCode, String> {
             job_cmds::resume(cli, args, &hosts, &config.limits).await
         }
         Command::Mcp(args) => cmd_mcp(cli, args).await,
+        Command::Tui => cmd_tui(cli).await,
         Command::Watch(args) => {
             let hosts = hosts_matching(cli, &args.on)?;
             job_cmds::watch(cli, args, &hosts).await
@@ -327,6 +330,23 @@ async fn cmd_mcp(cli: &Cli, args: &McpArgs) -> Result<ExitCode, String> {
     spacedeck_server::serve_stdio(server)
         .await
         .map_err(|e| format!("the MCP server stopped: {e}"))?;
+    Ok(ExitCode::Success)
+}
+
+async fn cmd_tui(cli: &Cli) -> Result<ExitCode, String> {
+    use std::io::IsTerminal as _;
+
+    if !std::io::stdout().is_terminal() {
+        // A cockpit needs a terminal, and the alternative is writing escape
+        // sequences into somebody's pipe.
+        return Err("the cockpit needs a terminal; stdout is not one".to_owned());
+    }
+    let (config, inventory) = load(cli)?;
+    let transport = transport(&config, false);
+    let ops = spacedeck_tui::NativeOps::new(config, inventory, transport)?;
+    spacedeck_tui::run(Box::new(ops))
+        .await
+        .map_err(|e| format!("the cockpit stopped: {e}"))?;
     Ok(ExitCode::Success)
 }
 

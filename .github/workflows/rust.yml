@@ -87,3 +87,12 @@ jobs:
       # split was for.
       - name: the core is wasm-clean without the system feature
         run: cargo check -p spacedeck_core --target wasm32-unknown-unknown --no-default-features
+
+      # The frontend spec's "one UI codebase, two targets" promise, made checkable. The cockpit
+      # without `native` is exactly what the web build compiles: types-only core,
+      # no crossterm, no tokio. Both defaults had to be turned off at the
+      # *workspace* level to get here — Cargo ignores `default-features = false`
+      # on an inherited dependency — and without this job that would silently
+      # regress the first time somebody added a convenient import.
+      - name: the cockpit builds for the web target
+        run: cargo check -p spacedeck_tui --target wasm32-unknown-unknown --no-default-features

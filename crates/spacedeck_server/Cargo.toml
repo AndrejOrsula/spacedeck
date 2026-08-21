@@ -12,7 +12,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
-spacedeck.workspace = true
+spacedeck = { workspace = true, features = ["system"] }
 rmcp = { workspace = true, features = ["server", "transport-io", "macros"] }
 schemars.workspace = true
 serde.workspace = true

@@ -1,0 +1,37 @@
+[package]
+name = "spacedeck_tui"
+description = "Terminal cockpit for spacedeck"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = ["native"]
+# The direct-SSH data source. A WASM build selects neither and supplies its own
+# `FleetOps` over HTTP — which is why the trait exists at all.
+# The WASM cockpit takes none of this: it gets the types-only core and an HTTP
+# data source. A member cannot turn off an inherited dependency's default
+# features, which is why `spacedeck` is default-features-off at the workspace
+# level and `system` is named here instead.
+native = ["dep:tokio", "dep:crossterm", "ratatui/crossterm", "spacedeck/system"]
+
+[dependencies]
+spacedeck.workspace = true
+ratatui.workspace = true
+crossterm = { workspace = true, optional = true }
+futures.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+
+[lints]
+workspace = true

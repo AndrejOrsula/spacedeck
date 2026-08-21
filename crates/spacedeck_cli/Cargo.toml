@@ -27,8 +27,9 @@ path = "src/main.rs"
 doc = false
 
 [dependencies]
-spacedeck.workspace = true
+spacedeck = { workspace = true, features = ["system"] }
 spacedeck_server.workspace = true
+spacedeck_tui.workspace = true
 
 clap.workspace = true
 serde.workspace = true
