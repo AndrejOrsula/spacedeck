@@ -22,7 +22,7 @@ and no audit record. Naming them here would be the same mistake at one remove.
 
 | Variable | Description | Read in |
 |----------|-------------|---------|
-| `HOME` | Resolves `~` in the configuration, `~/.ssh/config` for host resolution, and the XDG fallbacks above. Nothing is read from `$HOME` when it is unset; the paths that need it are simply unavailable. | `crates/spacedeck_cli/src/config_file.rs`, `crates/spacedeck_core/src/audit.rs`, `crates/spacedeck_core/src/ssh.rs` |
+| `HOME` | Resolves `~` in the configuration, `~/.ssh/config` for host resolution, and the XDG fallbacks above. Nothing is read from `$HOME` when it is unset; the paths that need it are simply unavailable. | `crates/spacedeck_cli/src/config_file.rs`, `crates/spacedeck_cli/src/job_cmds.rs`, `crates/spacedeck_core/src/audit.rs`, `crates/spacedeck_core/src/ssh.rs` |
 | `LOGNAME` | The audit log's actor, when `$USER` is unset. | `crates/spacedeck_core/src/audit.rs` |
 | `SPACEDECK_CONFIG` | Path to the configuration file. Checked before `$XDG_CONFIG_HOME/spacedeck/config.toml`, and overridden by `--config`. | `crates/spacedeck_cli/src/config_file.rs` |
 | `USER` | The SSH login name, when neither `defaults.user` nor the host's `ssh_config` entry supplies one. Also the actor recorded in the audit log. | `crates/spacedeck_cli/src/lib.rs`, `crates/spacedeck_core/src/audit.rs`, `crates/spacedeck_core/src/jobs.rs`, `crates/spacedeck_core/src/ssh.rs` |

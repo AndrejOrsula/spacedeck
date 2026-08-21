@@ -694,3 +694,204 @@ fn describe(outcome: CancelOutcome) -> (&'static str, &'static str) {
         CancelOutcome::NoSuchJob => ("no-such-job", "no job directory on that host"),
     }
 }
+
+/// Arguments for `sync`.
+#[derive(Debug, Args)]
+pub struct SyncArgs {
+    /// Profile name, as declared under `[sync.<name>]`.
+    #[arg(value_name = "PROFILE")]
+    pub profile: String,
+
+    /// Host-set expression, overriding the profile's own endpoint.
+    #[arg(long, value_name = "SET")]
+    pub on: Option<String>,
+
+    /// Show the `rsync` invocations and what they would move, without moving
+    /// anything.
+    #[arg(long)]
+    pub plan: bool,
+
+    /// Re-sync whenever a watched source changes. Push profiles only.
+    #[arg(long)]
+    pub watch: bool,
+}
+
+/// `spacedeck sync`.
+///
+/// # Errors
+///
+/// A missing or malformed profile, or a failure to start `rsync`.
+pub async fn sync(
+    cli: &crate::Cli,
+    args: &SyncArgs,
+    config: &spacedeck::Config,
+    hosts_for: &dyn Fn(&str) -> Result<Vec<Host>, String>,
+) -> Result<ExitCode, String> {
+    use spacedeck::sync::{self, Direction};
+
+    let profile = sync::lookup(&config.sync, &args.profile).map_err(|e| e.to_string())?;
+    profile.validate(&args.profile).map_err(|e| e.to_string())?;
+
+    let expression = match &args.on {
+        Some(on) => on.clone(),
+        None => profile.host_set(&args.profile).map_err(|e| e.to_string())?,
+    };
+    let hosts = hosts_for(&expression)?;
+    if hosts.is_empty() {
+        return Err(format!("{expression} matched no hosts"));
+    }
+
+    if args.watch {
+        if profile.direction != Direction::Push {
+            // A pull watch would mean watching a remote filesystem, which needs
+            // something running there — and nothing runs on a target.
+            return Err(
+                "--watch works on push profiles only: watching a remote tree would need an agent on it"
+                    .to_owned(),
+            );
+        }
+        let paths: Vec<std::path::PathBuf> = profile
+            .sources
+            .iter()
+            .map(|s| std::path::PathBuf::from(expand_tilde(s)))
+            .collect();
+        if !cli.json {
+            println!(
+                "watching {} path(s) for {} host(s); Ctrl-C to stop",
+                paths.len(),
+                hosts.len()
+            );
+        }
+        return sync::watch(&paths, || async {
+            let _ = run_profile(cli, &args.profile, profile, &hosts, false).await;
+        })
+        .await
+        .map(|()| ExitCode::Success)
+        .map_err(|e| e.to_string());
+    }
+
+    run_profile(cli, &args.profile, profile, &hosts, args.plan).await
+}
+
+/// Expands a leading `~` against `$HOME`.
+///
+/// Only for paths the *watcher* opens directly: everything handed to `rsync`
+/// keeps its tilde, because `rsync` and the remote shell expand their own.
+fn expand_tilde(path: &str) -> String {
+    match path.strip_prefix("~/") {
+        Some(rest) => match std::env::var("HOME") {
+            Ok(home) => format!("{home}/{rest}"),
+            Err(_) => path.to_owned(),
+        },
+        None => path.to_owned(),
+    }
+}
+
+async fn run_profile(
+    cli: &crate::Cli,
+    name: &str,
+    profile: &spacedeck::sync::SyncProfile,
+    hosts: &[Host],
+    plan_only: bool,
+) -> Result<ExitCode, String> {
+    let mut transfers = Vec::with_capacity(hosts.len());
+    for host in hosts {
+        transfers.push(
+            profile
+                .transfer(name, &host.name, &host.addr, plan_only)
+                .map_err(|e| e.to_string())?,
+        );
+    }
+
+    if plan_only && cli.json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema": spacedeck::contract::SCHEMA,
+                "ok": true,
+                "command": "sync",
+                "plan": true,
+                "profile": name,
+                "direction": profile.direction.to_string(),
+                "transfers": transfers.iter().map(|t| serde_json::json!({
+                    "host": t.host,
+                    "argv": t.argv,
+                    "destination": t.destination,
+                })).collect::<Vec<_>>(),
+            })
+        );
+        return Ok(ExitCode::Success);
+    }
+    if plan_only {
+        println!(
+            "sync {name} ({}) on {} host(s)",
+            profile.direction,
+            hosts.len()
+        );
+        for transfer in &transfers {
+            println!("  {}: {}", transfer.host, transfer.argv.join(" "));
+        }
+        println!("  --plan passes --dry-run to rsync, so nothing above moved any bytes");
+    }
+
+    // A dry run still executes: `rsync --dry-run` is what produces the list of
+    // what *would* change, and printing the argv without running it would only
+    // repeat the profile back at the user.
+    let mut outcomes = Vec::with_capacity(transfers.len());
+    for transfer in &transfers {
+        outcomes.push(
+            spacedeck::sync::execute(transfer, &profile.verify)
+                .await
+                .map_err(|e| e.to_string())?,
+        );
+    }
+
+    let failed = outcomes.iter().filter(|o| !o.ok()).count();
+    if cli.json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema": spacedeck::contract::SCHEMA,
+                "ok": failed == 0,
+                "command": "sync",
+                "profile": name,
+                "results": outcomes.iter().map(|o| serde_json::json!({
+                    "host": o.host,
+                    "exit": o.exit,
+                    "files": o.files_transferred(),
+                    "verify_exit": o.verify_exit,
+                    "stderr": o.stderr.trim(),
+                })).collect::<Vec<_>>(),
+                "summary": {
+                    "total": outcomes.len(),
+                    "ok": outcomes.len() - failed,
+                    "failed": failed,
+                },
+            })
+        );
+    } else {
+        for outcome in &outcomes {
+            if outcome.ok() {
+                let files = outcome
+                    .files_transferred()
+                    .map_or_else(|| "?".to_owned(), |n| n.to_string());
+                println!("{}: {files} file(s)", outcome.host);
+            } else {
+                println!(
+                    "{}: rsync exited {} {}",
+                    outcome.host,
+                    outcome.exit,
+                    outcome.stderr.trim()
+                );
+            }
+        }
+    }
+
+    Ok(if failed == 0 {
+        ExitCode::Success
+    } else if failed == outcomes.len() {
+        ExitCode::TotalFailure
+    } else {
+        ExitCode::PartialFailure
+    })
+}

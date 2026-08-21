@@ -16,7 +16,7 @@ default = []
 # OS-dependent code — russh, tokio networking, process handling — lives behind
 # this feature, so the crate without it is wasm32-unknown-unknown-clean and can
 # still supply the model types a WASM frontend renders.
-system = ["dep:tokio", "dep:russh", "dep:futures", "dep:ulid"]
+system = ["dep:tokio", "dep:russh", "dep:futures", "dep:ulid", "dep:notify"]
 
 [dependencies]
 base64.workspace = true
@@ -27,6 +27,7 @@ toml.workspace = true
 tracing.workspace = true
 
 futures = { workspace = true, optional = true }
+notify = { workspace = true, optional = true }
 russh = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 # Job IDs, and gated because *minting* one needs randomness: `ulid` pulls

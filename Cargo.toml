@@ -25,6 +25,9 @@ spacedeck_core = { path = "crates/spacedeck_core", version = "0.1.0" }
 base64 = { version = "0.23", default-features = false, features = ["std"] }
 clap = { version = "4.6", features = ["derive", "wrap_help"] }
 futures = "0.3"
+# Watch mode for sync profiles. Replaces the fswatch/inotifywait pair the
+# current shell scripts use — two tools, two spellings, neither portable.
+notify = { version = "8.2", default-features = false, features = ["macos_fsevent"] }
 russh = "0.63.0-beta.1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

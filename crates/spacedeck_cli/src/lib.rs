@@ -85,6 +85,8 @@ enum Command {
     Tail(job_cmds::LogArgs),
     /// Stop a job.
     Cancel(job_cmds::CancelArgs),
+    /// Run a named sync profile.
+    Sync(job_cmds::SyncArgs),
     /// Inspect and validate the configuration.
     #[command(subcommand)]
     Config(ConfigCommand),
@@ -271,6 +273,11 @@ async fn run_command(cli: &Cli) -> Result<ExitCode, String> {
         Command::Cancel(args) => {
             let hosts = hosts_matching(cli, &args.on)?;
             job_cmds::cancel(cli, args, &hosts).await
+        }
+        Command::Sync(args) => {
+            let (config, _) = load(cli)?;
+            let resolve = |expression: &str| hosts_matching(cli, expression);
+            job_cmds::sync(cli, args, &config, &resolve).await
         }
         Command::Config(sub) => cmd_config(cli, sub).await,
     }

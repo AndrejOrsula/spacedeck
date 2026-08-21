@@ -1,0 +1,862 @@
+//! Sync profiles: named push and pull transfers over `rsync`.
+//!
+//! spacedeck does not implement file transfer. `rsync` is universal, decades
+//! hardened, and already installed everywhere this tool runs; re-implementing
+//! its delta algorithm would be a worse version of a solved problem. What
+//! spacedeck contributes is everything around it: host-set expansion, bounded
+//! parallelism, a plan you can read before anything moves, and profiles that
+//! live in configuration instead of in seven shell scripts whose host lists are
+//! maintained by commenting lines out.
+//!
+//! This is the one place the "no shelling to `ssh`" rule does not apply, and
+//! the exception is deliberate: `rsync` owns its connection end to end, so the
+//! rule that bars spacedeck from *implementing a transport* by driving `ssh`
+//! does not reach it.
+//!
+//! # The include/exclude idiom
+//!
+//! `rsync` matches filter rules in order and takes the first hit, which makes
+//! "only these file types" surprisingly easy to get wrong. A bare
+//! `--include='*.mp4'` transfers nothing, because the directories holding the
+//! files are excluded before rsync ever descends into them. The generated
+//! argument list therefore emits user excludes first (so they win outright),
+//! then `--include=*/` to let recursion happen, then the include patterns, then
+//! a final `--exclude=*`.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+/// Which way a profile moves data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Direction {
+    /// Local to remote.
+    Push,
+    /// Remote to local.
+    Pull,
+}
+
+impl std::fmt::Display for Direction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Push => "push",
+            Self::Pull => "pull",
+        })
+    }
+}
+
+/// One `[sync.<name>]` block.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncProfile {
+    /// Push or pull.
+    pub direction: Direction,
+    /// Local paths to send. Push only.
+    #[serde(default)]
+    pub sources: Vec<String>,
+    /// Destination, as `<host-set>:<remote path>`. Push only.
+    #[serde(default)]
+    pub to: Option<String>,
+    /// Source, as `<host-set>:<remote path>`. Pull only.
+    #[serde(default)]
+    pub from: Option<String>,
+    /// Local destination, with `{host}` to keep hosts separate. Pull only.
+    #[serde(default)]
+    pub into: Option<String>,
+    /// Patterns to transfer, to the exclusion of everything else.
+    #[serde(default)]
+    pub include: Vec<String>,
+    /// Patterns to skip.
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    /// Drop directories that end up empty after filtering.
+    #[serde(default)]
+    pub prune_empty_dirs: bool,
+    /// Integrity check to run in the destination after each transfer.
+    ///
+    /// An argv array like every other command. The `sha256sum` versus
+    /// `shasum -a 256` spelling is a capability the probe settles, not something
+    /// to assume — macOS has the second and not the first.
+    #[serde(default)]
+    pub verify: Vec<String>,
+    /// Extra flags handed to `rsync` verbatim.
+    ///
+    /// An escape hatch, deliberately last in the argument list so it can
+    /// override what the profile generated.
+    #[serde(default)]
+    pub rsync_args: Vec<String>,
+}
+
+/// Errors from the sync layer.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SyncError {
+    /// The named profile is not in the configuration.
+    #[error("no sync profile named {name:?}; known profiles: {known}")]
+    NoSuchProfile {
+        /// The name that was asked for.
+        name: String,
+        /// Comma-separated list of names that would have worked.
+        known: String,
+    },
+    /// A profile is missing a key its direction requires.
+    #[error("sync profile {name:?} is a {direction} but has no {missing}")]
+    Incomplete {
+        /// The profile.
+        name: String,
+        /// Its direction.
+        direction: Direction,
+        /// The key that is absent.
+        missing: &'static str,
+    },
+    /// A remote endpoint is not `<host-set>:<path>`.
+    #[error("sync profile {name:?}: {field} = {value:?} is not <host-set>:<path>")]
+    MalformedEndpoint {
+        /// The profile.
+        name: String,
+        /// Which key.
+        field: &'static str,
+        /// What it said.
+        value: String,
+    },
+    /// A pull profile's `into` uses a variable that does not exist.
+    #[error("sync profile {name:?}: into = {value:?} uses {{{variable}}}, which is not a variable here (only {{host}} is)")]
+    UnknownVariable {
+        /// The profile.
+        name: String,
+        /// What it said.
+        value: String,
+        /// The offending name.
+        variable: String,
+    },
+    /// `rsync` could not be started.
+    #[error("could not run rsync: {message}")]
+    NotRunnable {
+        /// The operating system's message.
+        message: String,
+    },
+}
+
+/// A remote endpoint, split into the host set and the path on those hosts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Endpoint {
+    /// The host-set expression.
+    pub host_set: String,
+    /// The path on each host.
+    pub path: String,
+}
+
+impl Endpoint {
+    /// Splits `<host-set>:<path>`.
+    ///
+    /// The split is on the *first* colon, and that direction is load-bearing.
+    /// A host-set expression is colon-free by construction — names, rangesets,
+    /// groups, tags and the union and exclusion operators use none — while a
+    /// path routinely has several: `~/runs/2026-01-01T00:00:00` is the shape
+    /// every timestamped run directory in the reference fleet takes. Splitting
+    /// on the last colon put most of the path into the host set and left `00`
+    /// as the destination.
+    fn parse(name: &str, field: &'static str, raw: &str) -> Result<Self, SyncError> {
+        let (host_set, path) = raw
+            .split_once(':')
+            .ok_or_else(|| SyncError::MalformedEndpoint {
+                name: name.to_owned(),
+                field,
+                value: raw.to_owned(),
+            })?;
+        if host_set.is_empty() || path.is_empty() {
+            return Err(SyncError::MalformedEndpoint {
+                name: name.to_owned(),
+                field,
+                value: raw.to_owned(),
+            });
+        }
+        Ok(Self {
+            host_set: host_set.to_owned(),
+            path: path.to_owned(),
+        })
+    }
+}
+
+/// One host's share of a profile: the exact `rsync` invocation, ready to run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Transfer {
+    /// Inventory name of the host.
+    pub host: String,
+    /// The full argv, `rsync` included at index zero.
+    pub argv: Vec<String>,
+    /// Where the bytes land — a local directory for a pull, a remote one for a
+    /// push.
+    pub destination: String,
+    /// Whether `destination` is on the target rather than on this machine.
+    pub destination_is_remote: bool,
+}
+
+impl SyncProfile {
+    /// The host-set expression this profile operates on.
+    ///
+    /// # Errors
+    ///
+    /// [`SyncError::Incomplete`] or [`SyncError::MalformedEndpoint`].
+    pub fn host_set(&self, name: &str) -> Result<String, SyncError> {
+        Ok(self.endpoint(name)?.host_set)
+    }
+
+    fn endpoint(&self, name: &str) -> Result<Endpoint, SyncError> {
+        match self.direction {
+            Direction::Push => {
+                let raw = self.to.as_ref().ok_or(SyncError::Incomplete {
+                    name: name.to_owned(),
+                    direction: self.direction,
+                    missing: "to",
+                })?;
+                Endpoint::parse(name, "to", raw)
+            }
+            Direction::Pull => {
+                let raw = self.from.as_ref().ok_or(SyncError::Incomplete {
+                    name: name.to_owned(),
+                    direction: self.direction,
+                    missing: "from",
+                })?;
+                Endpoint::parse(name, "from", raw)
+            }
+        }
+    }
+
+    /// Checks everything that can be checked without an inventory.
+    ///
+    /// # Errors
+    ///
+    /// Any of the schema-level [`SyncError`] variants.
+    pub fn validate(&self, name: &str) -> Result<(), SyncError> {
+        self.endpoint(name)?;
+        match self.direction {
+            Direction::Push => {
+                if self.sources.is_empty() {
+                    return Err(SyncError::Incomplete {
+                        name: name.to_owned(),
+                        direction: self.direction,
+                        missing: "sources",
+                    });
+                }
+            }
+            Direction::Pull => {
+                let into = self.into.as_ref().ok_or(SyncError::Incomplete {
+                    name: name.to_owned(),
+                    direction: self.direction,
+                    missing: "into",
+                })?;
+                // `{host}` is the only variable, and it is the one that keeps a
+                // fleet-wide pull from having ten hosts overwrite each other in
+                // the same directory. A typo in it is worth refusing.
+                if let Some(unknown) = unknown_variable(into) {
+                    return Err(SyncError::UnknownVariable {
+                        name: name.to_owned(),
+                        value: into.clone(),
+                        variable: unknown,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Builds the transfer for one host.
+    ///
+    /// `addr` is used verbatim as `rsync`'s remote spelling. That is
+    /// deliberate: `rsync` runs the system `ssh`, which reads `~/.ssh/config`,
+    /// and that file is authoritative for *how* to connect. Prefixing a
+    /// user here would override an alias's own `User` and break exactly the
+    /// hosts that were configured most carefully.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::validate`].
+    pub fn transfer(
+        &self,
+        name: &str,
+        host: &str,
+        addr: &str,
+        dry_run: bool,
+    ) -> Result<Transfer, SyncError> {
+        self.validate(name)?;
+        let endpoint = self.endpoint(name)?;
+
+        let mut argv = vec!["rsync".to_owned(), "-a".to_owned(), "--compress".to_owned()];
+        // Partial transfers are the norm on a fleet link that drops, and
+        // resuming beats restarting a checkpoint directory from zero.
+        argv.push("--partial".to_owned());
+        argv.push("--human-readable".to_owned());
+        argv.push("--stats".to_owned());
+        if dry_run {
+            argv.push("--dry-run".to_owned());
+        }
+        if self.prune_empty_dirs || !self.include.is_empty() {
+            // Required by the include idiom below: without it, `--include=*/`
+            // recreates the whole directory tree even where nothing matched.
+            argv.push("--prune-empty-dirs".to_owned());
+        }
+        // Excludes first, so a user exclusion beats an inclusion rather than
+        // losing to it — rsync takes the first matching rule.
+        for pattern in &self.exclude {
+            argv.push(format!("--exclude={pattern}"));
+        }
+        if !self.include.is_empty() {
+            argv.push("--include=*/".to_owned());
+            for pattern in &self.include {
+                argv.push(format!("--include={pattern}"));
+            }
+            argv.push("--exclude=*".to_owned());
+        }
+        argv.extend(self.rsync_args.iter().cloned());
+
+        let (destination, destination_is_remote) = match self.direction {
+            Direction::Push => {
+                argv.extend(self.sources.iter().cloned());
+                let remote = format!("{addr}:{}", endpoint.path);
+                argv.push(remote);
+                (endpoint.path.clone(), true)
+            }
+            Direction::Pull => {
+                argv.push(format!("{addr}:{}", endpoint.path));
+                let into = self
+                    .into
+                    .as_ref()
+                    .map(|template| template.replace("{host}", host))
+                    .unwrap_or_default();
+                argv.push(into.clone());
+                (into, false)
+            }
+        };
+
+        Ok(Transfer {
+            host: host.to_owned(),
+            argv,
+            destination,
+            destination_is_remote,
+        })
+    }
+}
+
+/// The first `{name}` in `text` that is not `{host}`.
+fn unknown_variable(text: &str) -> Option<String> {
+    let mut rest = text;
+    while let Some(open) = rest.find('{') {
+        let after = &rest[open + 1..];
+        let close = after.find('}')?;
+        let name = &after[..close];
+        if name != "host" {
+            return Some(name.to_owned());
+        }
+        rest = &after[close + 1..];
+    }
+    None
+}
+
+/// Looks a profile up by name.
+///
+/// # Errors
+///
+/// [`SyncError::NoSuchProfile`], with the known names, because a typo in a
+/// profile name is the commonest way to run the wrong transfer.
+pub fn lookup<'a>(
+    profiles: &'a BTreeMap<String, SyncProfile>,
+    name: &str,
+) -> Result<&'a SyncProfile, SyncError> {
+    profiles.get(name).ok_or_else(|| SyncError::NoSuchProfile {
+        name: name.to_owned(),
+        known: profiles
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", "),
+    })
+}
+
+#[cfg(feature = "system")]
+mod run {
+    use super::{SyncError, Transfer};
+
+    /// What one transfer did.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct TransferOutcome {
+        /// Inventory name of the host.
+        pub host: String,
+        /// `rsync`'s exit code.
+        pub exit: i32,
+        /// Its stdout, which carries the `--stats` block.
+        pub stdout: String,
+        /// Its stderr.
+        pub stderr: String,
+        /// The verify hook's exit code, when the profile has one.
+        pub verify_exit: Option<i32>,
+    }
+
+    impl TransferOutcome {
+        /// Whether the transfer and its verification both succeeded.
+        #[must_use]
+        pub fn ok(&self) -> bool {
+            self.exit == 0 && self.verify_exit.is_none_or(|code| code == 0)
+        }
+
+        /// The `Number of ... files transferred` line, when `--stats` produced
+        /// one.
+        ///
+        /// Parsed rather than the whole block because the block is twenty lines
+        /// and a fleet-wide sync would bury the outcome in them.
+        #[must_use]
+        pub fn files_transferred(&self) -> Option<u64> {
+            self.stdout
+                .lines()
+                .find(|l| l.starts_with("Number of regular files transferred:"))
+                .and_then(|l| l.rsplit(':').next())
+                .and_then(|n| n.trim().replace(',', "").parse().ok())
+        }
+    }
+
+    /// Runs one transfer, and its verify hook if it has one.
+    ///
+    /// # Errors
+    ///
+    /// [`SyncError::NotRunnable`] when `rsync` is not on this machine — which is
+    /// worth naming, because the alternative is a fleet-wide sync that reports
+    /// every host as failed.
+    pub async fn execute(
+        transfer: &Transfer,
+        verify: &[String],
+    ) -> Result<TransferOutcome, SyncError> {
+        // rsync creates the last component of a destination but not its
+        // parents, so a pull into `~/fleet/logs/{host}` fails with a bare
+        // "No such file or directory" the first time each host is seen — which
+        // is every host, on the first run. `--mkpath` would fix it, but only on
+        // rsync 3.2.3 and later; creating the directory here works everywhere
+        // and needs no version test. A push's remote root is the operator's own
+        // declared destination and is left alone.
+        if !transfer.destination_is_remote && !transfer.destination.is_empty() {
+            // `std::fs` rather than `tokio::fs`: one `mkdir -p` before spawning a
+            // process is not worth a filesystem feature on the tokio dependency.
+            let _ = std::fs::create_dir_all(&transfer.destination);
+        }
+        let output = tokio::process::Command::new(&transfer.argv[0])
+            .args(&transfer.argv[1..])
+            .output()
+            .await
+            .map_err(|e| SyncError::NotRunnable {
+                message: e.to_string(),
+            })?;
+
+        let mut outcome = TransferOutcome {
+            host: transfer.host.clone(),
+            exit: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            verify_exit: None,
+        };
+
+        // A verify hook on a failed transfer would check a tree that is
+        // knowingly incomplete, and report a second failure for the same cause.
+        if !verify.is_empty() && outcome.exit == 0 && !transfer.destination_is_remote {
+            let verified = tokio::process::Command::new(&verify[0])
+                .args(&verify[1..])
+                .current_dir(&transfer.destination)
+                .output()
+                .await;
+            outcome.verify_exit = Some(match verified {
+                Ok(out) => out.status.code().unwrap_or(-1),
+                Err(_) => -1,
+            });
+        }
+        Ok(outcome)
+    }
+}
+
+#[cfg(feature = "system")]
+mod watch {
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    use notify::{RecursiveMode, Watcher as _};
+
+    use super::SyncError;
+
+    /// Whether an event describes a change worth syncing.
+    ///
+    /// This filter is not an optimisation, it is what stops the watcher driving
+    /// itself in a circle. `rsync` *reads* every source file, inotify reports
+    /// each read as an access event, and a watcher that treats those as changes
+    /// re-syncs, which reads the files again. Measured before the filter went
+    /// in: an idle watch on three files ran a transfer roughly twice a second,
+    /// forever.
+    fn is_real_change(event: &notify::Result<notify::Event>) -> bool {
+        use notify::event::{EventKind, ModifyKind};
+
+        let Ok(event) = event else {
+            // An error from the watcher is worth a resync: the usual cause is a
+            // dropped event queue, which means changes were missed.
+            return true;
+        };
+        match event.kind {
+            // Access-time updates are the same feedback loop wearing a
+            // different hat. Permission and ownership changes still count,
+            // because `rsync -a` propagates them.
+            EventKind::Access(_)
+            | EventKind::Modify(ModifyKind::Metadata(notify::event::MetadataKind::AccessTime)) => {
+                false
+            }
+            _ => true,
+        }
+    }
+
+    /// How long the watcher waits for quiet before syncing.
+    ///
+    /// A single editor save fires several filesystem events — write, chmod,
+    /// rename of a temporary file — and a build fires thousands. Debouncing is
+    /// what turns that into one transfer instead of one per event.
+    pub const DEBOUNCE: Duration = Duration::from_millis(400);
+
+    /// Watches `paths` and calls `on_change` after each quiet period.
+    ///
+    /// Runs until the future is dropped or a watch cannot be established. The
+    /// first call happens immediately, so a watch starts from a synchronised
+    /// state rather than from whatever the last edit happened to be.
+    ///
+    /// # Errors
+    ///
+    /// [`SyncError::NotRunnable`] when the platform watcher cannot be created
+    /// or a path cannot be watched — a missing source directory is the usual
+    /// cause, and silently watching nothing would look like a working sync that
+    /// never fires.
+    pub async fn watch<F, Fut>(paths: &[PathBuf], mut on_change: F) -> Result<(), SyncError>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut watcher = notify::recommended_watcher(move |event| {
+            // A send failure means the receiver is gone, i.e. the watch is over.
+            if is_real_change(&event) {
+                let _ = tx.send(event);
+            }
+        })
+        .map_err(|e| SyncError::NotRunnable {
+            message: e.to_string(),
+        })?;
+
+        for path in paths {
+            watcher
+                .watch(Path::new(path), RecursiveMode::Recursive)
+                .map_err(|e| SyncError::NotRunnable {
+                    message: format!("cannot watch {}: {e}", path.display()),
+                })?;
+        }
+
+        on_change().await;
+        while let Some(_event) = rx.recv().await {
+            // Drain whatever else arrives during the quiet period; a build
+            // emits thousands of events and they all describe one sync.
+            loop {
+                tokio::time::sleep(DEBOUNCE).await;
+                let mut drained = false;
+                while rx.try_recv().is_ok() {
+                    drained = true;
+                }
+                if !drained {
+                    break;
+                }
+            }
+            on_change().await;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "system"))]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod watch_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn reading_the_sources_does_not_retrigger_the_watch() {
+        // The regression this exists for: rsync reads every source file,
+        // inotify reports each read, and a watcher that treats reads as changes
+        // syncs forever. Measured before the filter: an idle watch on three
+        // files ran a transfer about twice a second.
+        let dir =
+            std::env::temp_dir().join(format!("spacedeck-watch-{}-{}", std::process::id(), "loop"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(dir.join(name), "x").unwrap();
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let watched = dir.clone();
+        let task = tokio::spawn(async move {
+            let _ = super::watch(std::slice::from_ref(&watched), || {
+                let counter = Arc::clone(&counter);
+                let watched = watched.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    // Stand in for rsync: open and read every source.
+                    if let Ok(entries) = std::fs::read_dir(&watched) {
+                        for entry in entries.flatten() {
+                            let _ = std::fs::read(entry.path());
+                        }
+                    }
+                }
+            })
+            .await;
+        });
+
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let idle = calls.load(Ordering::SeqCst);
+        assert_eq!(idle, 1, "the watcher retriggered itself {idle} times");
+
+        std::fs::write(dir.join("d.txt"), "new").unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "a real change did not fire exactly one sync"
+        );
+
+        task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(feature = "system")]
+pub use run::{execute, TransferOutcome};
+#[cfg(feature = "system")]
+pub use watch::{watch, DEBOUNCE};
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn push() -> SyncProfile {
+        toml::from_str(
+            r#"
+direction = "push"
+sources = ["~/ws/code/my_project"]
+to = "@queues:~/ws"
+exclude = ["__pycache__/", ".git/"]
+"#,
+        )
+        .unwrap()
+    }
+
+    fn pull() -> SyncProfile {
+        toml::from_str(
+            r#"
+direction = "pull"
+from = "@work:~/ws/my_project/logs"
+into = "~/fleet/logs/{host}"
+include = ["*.mp4", "*.json"]
+prune_empty_dirs = true
+"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_push_sends_local_sources_to_the_remote_root() {
+        let transfer = push()
+            .transfer("push-code", "queue1", "queue1.ts.net", false)
+            .unwrap();
+        assert_eq!(transfer.argv[0], "rsync");
+        assert_eq!(transfer.argv.last().unwrap(), "queue1.ts.net:~/ws");
+        assert!(transfer.argv.contains(&"~/ws/code/my_project".to_owned()));
+        assert!(transfer.destination_is_remote);
+    }
+
+    #[test]
+    fn a_pull_keeps_hosts_in_separate_directories() {
+        // Without `{host}` a fleet-wide pull has ten machines overwrite each
+        // other in one directory, and the last one home wins.
+        let one = pull().transfer("pull-logs", "edge", "edge", false).unwrap();
+        let two = pull()
+            .transfer("pull-logs", "queue1", "queue1", false)
+            .unwrap();
+        assert_eq!(one.destination, "~/fleet/logs/edge");
+        assert_eq!(two.destination, "~/fleet/logs/queue1");
+        assert!(!one.destination_is_remote);
+    }
+
+    #[test]
+    fn an_include_list_gets_the_idiom_that_actually_works() {
+        // A bare `--include=*.mp4` transfers nothing: the directories holding
+        // the files are excluded before rsync descends into them.
+        let transfer = pull().transfer("pull-logs", "edge", "edge", false).unwrap();
+        let filters: Vec<&String> = transfer
+            .argv
+            .iter()
+            .filter(|a| a.starts_with("--include") || a.starts_with("--exclude"))
+            .collect();
+        assert_eq!(
+            filters,
+            vec![
+                "--include=*/",
+                "--include=*.mp4",
+                "--include=*.json",
+                "--exclude=*"
+            ]
+        );
+        assert!(transfer.argv.contains(&"--prune-empty-dirs".to_owned()));
+    }
+
+    #[test]
+    fn user_excludes_come_before_includes_so_they_win() {
+        let profile: SyncProfile = toml::from_str(
+            r#"
+direction = "pull"
+from = "@work:~/logs"
+into = "~/l/{host}"
+include = ["*.json"]
+exclude = ["secret/"]
+"#,
+        )
+        .unwrap();
+        let transfer = profile.transfer("p", "edge", "edge", false).unwrap();
+        let exclude = transfer
+            .argv
+            .iter()
+            .position(|a| a == "--exclude=secret/")
+            .unwrap();
+        let include = transfer
+            .argv
+            .iter()
+            .position(|a| a == "--include=*.json")
+            .unwrap();
+        assert!(exclude < include, "rsync takes the first matching rule");
+    }
+
+    #[test]
+    fn a_dry_run_says_so_to_rsync_as_well() {
+        let transfer = push().transfer("push-code", "s1", "s1", true).unwrap();
+        assert!(transfer.argv.contains(&"--dry-run".to_owned()));
+    }
+
+    #[test]
+    fn the_host_set_comes_from_the_remote_endpoint() {
+        assert_eq!(push().host_set("p").unwrap(), "@queues");
+        assert_eq!(pull().host_set("p").unwrap(), "@work");
+    }
+
+    #[test]
+    fn a_path_containing_a_colon_still_parses() {
+        let profile: SyncProfile = toml::from_str(
+            r#"
+direction = "push"
+sources = ["a"]
+to = "edge:~/runs/2026-01-01T00:00:00"
+"#,
+        )
+        .unwrap();
+        // Split on the first colon: a host-set expression has none, a path may
+        // have several, and a timestamped run directory always does.
+        assert_eq!(profile.host_set("p").unwrap(), "edge");
+        let transfer = profile.transfer("p", "edge", "edge", false).unwrap();
+        assert_eq!(
+            transfer.argv.last().unwrap(),
+            "edge:~/runs/2026-01-01T00:00:00"
+        );
+    }
+
+    #[test]
+    fn a_push_without_sources_is_refused() {
+        let profile: SyncProfile = toml::from_str(
+            r#"
+direction = "push"
+to = "@queues:~/ws"
+"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            profile.validate("p"),
+            Err(SyncError::Incomplete {
+                missing: "sources",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_pull_without_into_is_refused() {
+        let profile: SyncProfile = toml::from_str(
+            r#"
+direction = "pull"
+from = "@work:~/logs"
+"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            profile.validate("p"),
+            Err(SyncError::Incomplete {
+                missing: "into",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_mistyped_variable_in_into_is_named_rather_than_left_literal() {
+        let profile: SyncProfile = toml::from_str(
+            r#"
+direction = "pull"
+from = "@work:~/logs"
+into = "~/fleet/{hostname}"
+"#,
+        )
+        .unwrap();
+        let error = profile.validate("p").unwrap_err();
+        assert!(error.to_string().contains("hostname"), "{error}");
+    }
+
+    #[test]
+    fn an_endpoint_without_a_colon_is_refused() {
+        let profile: SyncProfile = toml::from_str(
+            r#"
+direction = "push"
+sources = ["a"]
+to = "@queues"
+"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            profile.validate("p"),
+            Err(SyncError::MalformedEndpoint { .. })
+        ));
+    }
+
+    #[test]
+    fn an_unknown_profile_name_lists_the_ones_that_exist() {
+        let mut profiles = BTreeMap::new();
+        profiles.insert("push-code".to_owned(), push());
+        profiles.insert("pull-logs".to_owned(), pull());
+        let error = lookup(&profiles, "pull-log").unwrap_err();
+        // Sorted, not insertion-ordered: a `BTreeMap` holds the profiles, and
+        // an alphabetical list is what a human scans for their typo anyway.
+        assert!(
+            error.to_string().contains("pull-logs, push-code"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_misspelled_profile_key_is_refused_rather_than_ignored() {
+        let result: Result<SyncProfile, _> = toml::from_str(
+            r#"
+direction = "push"
+sources = ["a"]
+to = "edge:~/ws"
+excludes = ["x"]
+"#,
+        );
+        assert!(result.is_err(), "a silently ignored exclude ships secrets");
+    }
+}

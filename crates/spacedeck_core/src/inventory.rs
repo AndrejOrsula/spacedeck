@@ -34,6 +34,12 @@ pub struct Config {
     /// Named groups, each a list of host names or rangeset patterns.
     #[serde(default)]
     pub groups: BTreeMap<String, Vec<String>>,
+    /// Named sync profiles, keyed by profile name.
+    ///
+    /// These live beside the inventory because a profile names a host set, and
+    /// a host set only means something against this file's hosts.
+    #[serde(default)]
+    pub sync: BTreeMap<String, crate::sync::SyncProfile>,
 }
 
 /// Client-wide defaults.

@@ -45,6 +45,7 @@ $ spacedeck [OPTIONS] <COMMAND>
 | [`spacedeck logs`](#spacedeck-logs) | Print a job's log |
 | [`spacedeck tail`](#spacedeck-tail) | Follow a job's log |
 | [`spacedeck cancel`](#spacedeck-cancel) | Stop a job |
+| [`spacedeck sync`](#spacedeck-sync) | Run a named sync profile |
 | [`spacedeck config`](#spacedeck-config) | Inspect and validate the configuration |
 
 ### `spacedeck status`
@@ -234,6 +235,25 @@ $ spacedeck cancel [OPTIONS] <ID>
 | `<ID>` | The job id<br><br>Required. |
 | `--on <SET>` | Host-set expression to search. Defaults to `@all`<br><br>Default: `@all` |
 | `--grace <SECS>` | Seconds to wait after `SIGTERM` before escalating to `SIGKILL`<br><br>Default: `10` |
+| `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
+| `--json` | Emit machine-readable output<br><br>Default: `false` |
+| `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
+| `-h, --help` | Print help (see a summary with '-h') |
+
+### `spacedeck sync`
+
+Run a named sync profile
+
+```console
+$ spacedeck sync [OPTIONS] <PROFILE>
+```
+
+| Option | Description |
+|--------|-------------|
+| `<PROFILE>` | Profile name, as declared under `[sync.<name>]`<br><br>Required. |
+| `--on <SET>` | Host-set expression, overriding the profile's own endpoint |
+| `--plan` | Show the `rsync` invocations and what they would move, without moving anything<br><br>Default: `false` |
+| `--watch` | Re-sync whenever a watched source changes. Push profiles only<br><br>Default: `false` |
 | `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
