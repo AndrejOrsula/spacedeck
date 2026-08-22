@@ -283,6 +283,7 @@ pub fn router_with_cockpit(
         .route("/api/v1/fleet", get(fleet))
         .route("/api/v1/jobs", get(jobs))
         .route("/api/v1/jobs/{id}/logs", get(logs))
+        .route("/api/v1/sync", get(sync_profiles))
         .route("/api/v1/run", post(run))
         .route("/api/v1/events", get(events))
         .with_state(api.clone());
@@ -346,6 +347,46 @@ async fn health() -> impl IntoResponse {
         "service": "spacedeck",
         "version": spacedeck::VERSION,
     }))
+}
+
+/// The configured sync profiles, as the cockpit's Sync view shows them.
+///
+/// Read-only, and it moves nothing: a profile is a declaration, and listing the
+/// declarations is not running them.
+///
+/// This exists because the *server's* configuration is the authoritative one
+/// for the fleet being driven. Before it, `tui --remote` filled its Sync tab
+/// from the local config — so a laptop showed its own profiles while acting on
+/// somebody else's fleet — and the browser cockpit, which has no local config
+/// at all, showed an empty tab. Same views, two targets, different answers.
+async fn sync_profiles(State(api): State<Api>, headers: HeaderMap) -> Response {
+    if let Err(response) = authorised(&headers, &api.token) {
+        return *response;
+    }
+    let profiles: Vec<_> = api
+        .deck
+        .config()
+        .sync
+        .iter()
+        .map(|(name, profile)| {
+            json!({
+                "name": name,
+                "direction": profile.direction.to_string(),
+                // A profile whose endpoint does not parse still has a name, and
+                // a Sync tab that omits it is how a broken profile becomes
+                // invisible rather than obviously broken.
+                "host_set": profile.host_set(name).unwrap_or_else(|_| "?".to_owned()),
+            })
+        })
+        .collect();
+    Json(json!({
+        "schema": spacedeck::contract::SCHEMA,
+        "ok": true,
+        "command": "sync_profiles",
+        "results": profiles,
+        "summary": { "total": profiles.len() },
+    }))
+    .into_response()
 }
 
 async fn fleet(

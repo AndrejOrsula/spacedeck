@@ -18,6 +18,27 @@
 //! of whoever is sitting at that machine and cannot send it a key. What it can
 //! do is show an agent that somebody is already working on a host before it
 //! asks for that host's GPUs.
+//!
+//! # `watch`, which is named in the MCP spec and is not here
+//!
+//! Absent rather than stubbed, and the reason is a real one rather than
+//! unfinished work. Supervision is a property of a live client: the
+//! thing that enforces `on_worker_exit` is a process watching the ranks, and
+//! over `mcp --stdio` that process is this one — it ends when the conversation
+//! does. A `watch` tool could return immediately having attached nothing, which
+//! would be a lie, or block the tool call for the gang's lifetime, which is not
+//! a shape a tool call has.
+//!
+//! What is here instead is honesty at the point of asking: `job_status` with a
+//! `gang_id` reports `supervision: "unsupervised"`, because that is what a gang
+//! launched from here is. `spacedeck watch <gang-id>` from a shell — inside a
+//! session on an always-on host — is the thing that supervises one, and it is
+//! the same core underneath.
+//!
+//! The gang lifecycle events 05 sketches (`gang_up`, `worker_exited`,
+//! `gang_failed`) belong to that same missing subscription and are absent for
+//! the same reason. A tool that exists and does nothing is worse for an agent
+//! than one that is missing, because absence is discoverable and a lie is not.
 
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::model::{Implementation, ProtocolVersion, ServerCapabilities, ServerInfo};
@@ -57,6 +78,13 @@ pub struct FreeSlotsArgs {
     pub hosts: Option<String>,
     /// Tags every candidate must carry, as bare names.
     pub require: Option<Vec<String>>,
+    /// Mebibytes of memory a candidate must have available.
+    ///
+    /// A slot says how many jobs a host will take, not how much memory each
+    /// one needs. A host with a free slot and 400 MiB left will accept a job
+    /// and then have it OOM-killed, which spacedeck reports faithfully as a
+    /// job that died — true, and not the answer that helps.
+    pub min_free_mem_mb: Option<u64>,
 }
 
 /// Arguments for `job_status`.
@@ -66,6 +94,8 @@ pub struct JobStatusArgs {
     pub job_id: Option<String>,
     /// Every job from one manifest.
     pub manifest_id: Option<String>,
+    /// Every rank of one gang, with its supervision state.
+    pub gang_id: Option<String>,
     /// Host-set expression to search. Defaults to `@all`.
     pub hosts: Option<String>,
 }
@@ -139,8 +169,12 @@ pub struct SubmitArgs {
 /// Arguments for `job_cancel`.
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct JobCancelArgs {
-    /// The job to stop.
-    pub job_id: String,
+    /// One job to stop. Give exactly one of this, `manifest_id` or `gang_id`.
+    pub job_id: Option<String>,
+    /// Every job of one manifest. A sweep is stopped as a unit.
+    pub manifest_id: Option<String>,
+    /// Every rank of one gang. Ranks are co-scheduled, so they stop together.
+    pub gang_id: Option<String>,
     /// Host-set expression to search. Defaults to `@all`.
     pub hosts: Option<String>,
     /// Seconds between `SIGTERM` and `SIGKILL`.
@@ -194,10 +228,43 @@ impl Spacedeck {
         let hosts = self.hosts(args.hosts.as_deref().unwrap_or("@all"))?;
         let require = args.require.unwrap_or_default();
         let client = JobClient::new(self.transport());
+
+        // Memory is only sampled when it was asked about. It is a second round
+        // trip per host, and most callers want capacity rather than a full
+        // telemetry sweep.
+        let memory = if args.min_free_mem_mb.is_some() {
+            let sampler = spacedeck::telemetry::Sampler::new(self.config().defaults.sampler_ttl);
+            sampler
+                .sample(
+                    self.transport(),
+                    &hosts,
+                    self.config().defaults.max_concurrent,
+                )
+                .await
+                .into_iter()
+                .map(|s| (s.host.clone(), s.mem_available_kb))
+                .collect()
+        } else {
+            std::collections::BTreeMap::new()
+        };
+
         let mut candidates = Vec::new();
         for host in &hosts {
             if !require.iter().all(|t| host.tags.iter().any(|h| h == t)) {
                 continue;
+            }
+            if let Some(want_mb) = args.min_free_mem_mb {
+                // A host that could not be asked is not a host that qualifies:
+                // reporting it as a candidate on the strength of not knowing is
+                // the kind of confident wrong answer this tool exists to avoid.
+                let available_mb = memory
+                    .get(&host.name)
+                    .copied()
+                    .flatten()
+                    .map_or(0, |kb| kb / 1024);
+                if available_mb < want_mb {
+                    continue;
+                }
             }
             match client.occupancy(host).await {
                 Ok(occupancy) => candidates.push(json!({
@@ -206,6 +273,11 @@ impl Spacedeck {
                     "capacity": occupancy.capacity,
                     "tags": host.tags,
                     "gpus": host.gpus,
+                    "mem_available_mb": memory
+                        .get(&host.name)
+                        .copied()
+                        .flatten()
+                        .map(|kb| kb / 1024),
                 })),
                 Err(error) => candidates.push(json!({
                     "host": host.name,
@@ -337,6 +409,48 @@ impl Spacedeck {
         let hosts = self.hosts(args.hosts.as_deref().unwrap_or("@all"))?;
         let client = JobClient::new(self.transport());
 
+        if let Some(gang_id) = &args.gang_id {
+            // The MCP spec asks for this and for "the supervision state" beside it. Ranks
+            // are matched on the gang id the launch recorded, falling back to
+            // the manifest name for a gang launched before that was written.
+            let mut ranks = Vec::new();
+            for host in &hosts {
+                let Ok(report) = client
+                    .poll_scoped(host, &[], spacedeck::launch::PollScope::All)
+                    .await
+                else {
+                    continue;
+                };
+                for observation in &report.jobs {
+                    if observation.gang.as_deref() != Some(gang_id.as_str())
+                        && observation.manifest.as_deref() != Some(gang_id.as_str())
+                    {
+                        continue;
+                    }
+                    let meta = client.meta(host, &observation.id).await.ok();
+                    ranks.push(json!({
+                        "host": host.name,
+                        "job_id": observation.id,
+                        "rank": meta.as_ref().and_then(|m| m.rank),
+                        "tag": observation.tag,
+                        "status": observation.reconcile(&report.boot_id).to_string(),
+                    }));
+                }
+            }
+            ranks.sort_by_key(|r| r["rank"].as_u64());
+            return Ok(Json(json!({
+                "schema": spacedeck::contract::SCHEMA,
+                "gang_id": gang_id,
+                "ranks": ranks,
+                // Supervision is a property of a live client, not of the gang.
+                // Nothing here is attached, so saying anything else
+                // would be a promise this face cannot keep — a gang submitted
+                // over `mcp --stdio` goes unsupervised when the conversation
+                // ends, and `on_worker_exit` is not enforced.
+                "supervision": "unsupervised",
+            })));
+        }
+
         if let Some(manifest_id) = &args.manifest_id {
             let jobs = client
                 .jobs_of_manifest(&hosts, manifest_id)
@@ -366,11 +480,19 @@ impl Spacedeck {
                     continue;
                 };
                 let meta = client.meta(host, &id).await.ok();
+                // The result line and the timings the supervisor wrote at exit.
+                // This tool's own doc comment has always promised them, and the architecture
+                // names this return alongside `job --json` as where the result
+                // line is surfaced — it was surfaced in neither.
+                let outcome = client.outcome(host, &id).await.unwrap_or_default();
                 return Ok(Json(json!({
                     "schema": spacedeck::contract::SCHEMA,
                     "job_id": id,
                     "host": host.name,
                     "status": observation.reconcile(&report.boot_id).to_string(),
+                    "result_line": outcome.result_line,
+                    "started_at": outcome.started_at,
+                    "ended_at": outcome.ended_at,
                     "meta": meta,
                 })));
             }
@@ -642,6 +764,11 @@ impl Spacedeck {
             poll_interval: schedule::ACTIVE_POLL_INTERVAL,
             max_placements: if drain_all { None } else { Some(max_parallel) },
             wait_for_completion: drain_all,
+            // The same caps and the same forwarding the CLI applies. A face
+            // that quietly drops either would be a different tool wearing the
+            // same configuration.
+            env_passthrough: self.config().defaults.env_passthrough.clone(),
+            max_tenants: Some(self.config().limits.max_tenants),
             ..DrainOptions::default()
         };
         let report = schedule::drain(
@@ -691,56 +818,73 @@ impl Spacedeck {
         Parameters(args): Parameters<JobCancelArgs>,
     ) -> Result<Json<Value>, ErrorData> {
         let hosts = self.hosts(args.hosts.as_deref().unwrap_or("@all"))?;
-        let id = JobId::parse(&args.job_id)
-            .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
         let client = JobClient::new(self.transport());
 
-        let mut found = None;
-        for host in &hosts {
-            if let Ok(report) = client.poll(host, std::slice::from_ref(&id)).await {
-                if report.jobs.iter().any(|j| j.id == id) {
-                    found = Some(host.clone());
-                    break;
-                }
-            }
-        }
-        let Some(host) = found else {
+        // The MCP spec specifies `job_id | manifest_id | gang_id`, and this face had only
+        // the first — so an agent that submitted a fifty-point sweep could stop
+        // it only one job at a time, while the CLI stopped it in one call. Two
+        // faces over one core should not disagree about what a verb can name.
+        let (targets, what) = self.resolve_cancel(&client, &hosts, &args).await?;
+        if targets.is_empty() {
             return Err(ErrorData::invalid_params(
-                format!("no job {id} on any host in that set"),
+                format!("{what} matched no running job in that host set"),
                 None,
             ));
-        };
+        }
 
-        let summary = format!("cancel job {id} on {}", host.name);
+        let names: Vec<String> = targets
+            .iter()
+            .map(|(host, _)| host.name.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let summary = format!(
+            "cancel {} job(s) for {what} on {}",
+            targets.len(),
+            names.join(", ")
+        );
         if let Some(plan) = self.gate(
             "job_cancel",
             args.plan_token.as_ref(),
             &summary,
-            std::slice::from_ref(&host.name),
-            json!({"job_id": args.job_id}),
+            &names,
+            json!({
+                "job_id": args.job_id,
+                "manifest_id": args.manifest_id,
+                "gang_id": args.gang_id,
+                "jobs": targets.iter().map(|(h, id)| json!({
+                    "host": h.name,
+                    "job_id": id,
+                })).collect::<Vec<_>>(),
+            }),
         )? {
             return Ok(Json(plan));
         }
 
-        let outcome = client
-            .cancel(
-                &host,
-                &id,
-                args.grace_secs
-                    .unwrap_or(spacedeck::launch::DEFAULT_KILL_GRACE_SECS),
-            )
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        let grace = args
+            .grace_secs
+            .unwrap_or(spacedeck::launch::DEFAULT_KILL_GRACE_SECS);
+        let mut results = Vec::new();
+        for (host, id) in &targets {
+            let outcome = client
+                .cancel(host, id, grace)
+                .await
+                .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+            results.push(json!({
+                "host": host.name,
+                "job_id": id,
+                "outcome": format!("{outcome:?}"),
+            }));
+        }
         self.record(
             &AuditEntry::new(Face::Mcp, "job_cancel")
-                .hosts([host.name.clone()])
-                .argv([args.job_id.clone()]),
+                .hosts(names.clone())
+                .argv([what.clone()]),
         );
         Ok(Json(json!({
             "schema": spacedeck::contract::SCHEMA,
-            "job_id": id,
-            "host": host.name,
-            "result": format!("{outcome:?}"),
+            "cancelled": results,
+            "summary": { "total": results.len() },
         })))
     }
 

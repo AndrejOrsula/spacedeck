@@ -97,6 +97,41 @@ pub fn plan(json: bool, hosts: &[Host], argv: &[String], rendered: &str) {
     println!("wire command:\n  {rendered}");
 }
 
+/// Says what `env_passthrough` will and will not carry.
+///
+/// The architecture promises both of these are said here rather than discovered from a job
+/// that ran for six hours and logged nowhere: which names are not set on this
+/// machine, and that a forwarded value is plaintext at rest on the target.
+fn report_env_passthrough(config: &Config) {
+    if config.defaults.env_passthrough.is_empty() {
+        return;
+    }
+
+    println!(
+        "\nenv_passthrough: {}",
+        config.defaults.env_passthrough.join(", ")
+    );
+    // The architecture promises both of these are said here rather than discovered from a
+    // job that ran for six hours and logged nowhere.
+    let missing = spacedeck::env::missing(&config.defaults.env_passthrough);
+    if missing.is_empty() {
+        println!("      all set in this environment.");
+    } else {
+        println!(
+            "      not set here, so jobs will run without them: {}",
+            missing.join(", ")
+        );
+    }
+    println!(
+        "      a forwarded value is plaintext at rest in the job directory for the \
+         retention window,"
+    );
+    println!(
+        "      so keep the state directory out of every sync profile — and note that a \
+         shared $HOME puts it on the wire."
+    );
+}
+
 /// Reports what the configuration describes and what is doubtful about it.
 pub fn check(json: bool, config: &Config, inventory: &Inventory, probed: &[HostCapabilities]) {
     let hosts = inventory.hosts();
@@ -159,6 +194,8 @@ pub fn check(json: bool, config: &Config, inventory: &Inventory, probed: &[HostC
             "      addr says how this client connects; peers may need a different route entirely."
         );
     }
+
+    report_env_passthrough(config);
 
     if probed.is_empty() {
         println!("\ncapabilities: not probed (--no-probe). Job support is unknown until they are.");

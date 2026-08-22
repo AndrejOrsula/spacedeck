@@ -129,6 +129,91 @@ impl Spacedeck {
             .collect()
     }
 
+    /// Turns a cancel selector into the jobs it names.
+    ///
+    /// Shared with nothing — the CLI has its own, over its own argument type —
+    /// but the rule is the same one, and it is here rather than in the tool so
+    /// the tool reads as a decision about *what to stop* rather than a loop.
+    ///
+    /// Terminal jobs are dropped: a manifest that finished forty of its fifty
+    /// points should report ten cancelled, not fifty results most of which say
+    /// `already_gone`.
+    ///
+    /// # Errors
+    ///
+    /// [`FaceError::Refused`] when no selector was given, more than one was, or
+    /// a job id does not parse.
+    pub async fn resolve_cancel(
+        &self,
+        client: &spacedeck::jobs::JobClient<'_>,
+        hosts: &[Host],
+        args: &crate::mcp::JobCancelArgs,
+    ) -> Result<(Vec<(Host, spacedeck::job::JobId)>, String), FaceError> {
+        let given = [
+            args.job_id.as_deref(),
+            args.manifest_id.as_deref(),
+            args.gang_id.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .count();
+        if given != 1 {
+            return Err(FaceError::Refused(
+                "give exactly one of job_id, manifest_id or gang_id".to_owned(),
+            ));
+        }
+
+        if let Some(raw) = &args.job_id {
+            let id =
+                spacedeck::job::JobId::parse(raw).map_err(|e| FaceError::Refused(e.to_string()))?;
+            for host in hosts {
+                if let Ok(report) = client.poll(host, std::slice::from_ref(&id)).await {
+                    if report.jobs.iter().any(|j| j.id == id) {
+                        return Ok((vec![(host.clone(), id)], format!("job {raw}")));
+                    }
+                }
+            }
+            return Ok((Vec::new(), format!("job {raw}")));
+        }
+
+        let gang = args.gang_id.is_some();
+        let wanted = args.manifest_id.as_deref().or(args.gang_id.as_deref());
+        let what = if gang {
+            format!("gang {}", wanted.unwrap_or_default())
+        } else {
+            format!("manifest {}", wanted.unwrap_or_default())
+        };
+
+        let mut targets = Vec::new();
+        for host in hosts {
+            let Ok(report) = client
+                .poll_scoped(host, &[], spacedeck::launch::PollScope::Active)
+                .await
+            else {
+                continue;
+            };
+            for observation in &report.jobs {
+                if observation.reconcile(&report.boot_id).is_terminal() {
+                    continue;
+                }
+                // A gang matches on its own id, falling back to the manifest
+                // name it launched under: a rank from before gangs recorded a
+                // gang id has only the second.
+                let matches = if gang {
+                    observation.gang.as_deref() == wanted
+                        || observation.manifest.as_deref() == wanted
+                } else {
+                    observation.manifest.as_deref() == wanted
+                };
+                if matches {
+                    targets.push((host.clone(), observation.id.clone()));
+                }
+            }
+        }
+        targets.sort_by(|a, b| (&a.0.name, &a.1).cmp(&(&b.0.name, &b.1)));
+        Ok((targets, what))
+    }
+
     /// Resolves a host set for a verb that will run something on every host.
     ///
     /// [`Self::hosts`] with the `no-exec` refusal added. The tag means "do not

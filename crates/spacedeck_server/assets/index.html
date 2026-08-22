@@ -27,6 +27,17 @@
         :root { color-scheme: light; }
         body { background: #fdfdfb; color: #23232a; }
       }
+      /* `?theme=eink`, which the design documents both ask for. Pure black on pure white
+         and no accent colour at all: an electrophoretic panel renders greys by
+         dithering, so a mid-tone that looks subtle on a backlit screen becomes
+         a noisy stipple on paper. The bundle also drops to a low repaint rate
+         in this mode — the flashing, not the palette, is what makes a cockpit
+         unreadable on one of these. */
+      :root[data-theme="eink"] { color-scheme: light; }
+      :root[data-theme="eink"] body { background: #fff; color: #000; }
+      :root[data-theme="eink"] h1,
+      :root[data-theme="eink"] code { color: #000; }
+      :root[data-theme="eink"] .note { border-left-color: #000; }
     </style>
   </head>
   <body>

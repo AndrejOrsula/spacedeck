@@ -352,7 +352,7 @@ async fn run_command(cli: &Cli) -> Result<ExitCode, String> {
         Command::Resume(args) => {
             let (config, _) = load(cli)?;
             let hosts = exec_hosts_matching(cli, &args.on)?;
-            job_cmds::resume(cli, args, &hosts, &config.limits).await
+            job_cmds::resume(cli, args, &hosts, &config).await
         }
         Command::Mcp(args) => cmd_mcp(cli, args).await,
         Command::Tui(args) => cmd_tui(cli, args).await,
@@ -428,24 +428,14 @@ async fn cmd_tui(cli: &Cli, args: &TuiArgs) -> Result<ExitCode, String> {
             .ok_or_else(|| {
                 "a bearer token is required for --remote: set SPACEDECK_SERVE_TOKEN".to_owned()
             })?;
-        // The profiles come from the local configuration when there is one; the
-        // API does not serve them yet, and an empty tab that says so beats a
-        // tab that silently claims there are none.
-        let profiles = load(cli).map_or_else(
-            |_| Vec::new(),
-            |(config, _)| {
-                config
-                    .sync
-                    .iter()
-                    .map(|(name, profile)| spacedeck_tui::SyncRow {
-                        name: name.clone(),
-                        direction: profile.direction.to_string(),
-                        host_set: profile.host_set(name).unwrap_or_else(|_| "?".to_owned()),
-                    })
-                    .collect()
-            },
-        );
-        Box::new(spacedeck_tui::HttpOps::new(url, &token)?.with_profiles(profiles))
+        // The profiles come from the *server*, which is the machine whose
+        // fleet this is driving. Reading the local configuration instead —
+        // which is what this did — showed a laptop its own profiles while it
+        // acted on somebody else's hosts, and a profile's host set only means
+        // anything against the inventory it was written for.
+        let ops = spacedeck_tui::HttpOps::new(url, &token)?;
+        let profiles = ops.fetch_sync_profiles().await.unwrap_or_default();
+        Box::new(ops.with_profiles(profiles))
     } else {
         let (config, inventory) = load(cli)?;
         let transport = transport(&config, false);
@@ -527,9 +517,8 @@ fn transport_for(cli: &Cli) -> Result<SshTransport, String> {
 
 async fn cmd_submit(cli: &Cli, args: &job_cmds::SubmitArgs) -> Result<ExitCode, String> {
     let (config, _) = load(cli)?;
-    let limits = config.limits.clone();
     let resolve = |expression: &str| exec_hosts_matching(cli, expression);
-    let code = job_cmds::submit(cli, args, &resolve, &limits).await?;
+    let code = job_cmds::submit(cli, args, &resolve, &config).await?;
     record(
         &AuditEntry::new(Face::Cli, "submit")
             .on(args.on.as_deref().unwrap_or("<manifest>"))

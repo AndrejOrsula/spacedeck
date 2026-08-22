@@ -161,6 +161,13 @@ template, and when it fires.
 `peek_session`, `sync_plan` (read-only), and `run`, `submit`, `job_cancel`,
 `sync` (each behind plan-then-confirm).
 
+One tool named in the design is deliberately **absent**: `watch`, which would
+attach supervision to a gang. Supervision is a property of a live client, and
+over MCP that client is the conversation — it ends when you do. So a gang you
+launch from here is `unsupervised`, `job_status` says so when you ask with a
+`gang_id`, and `on_worker_exit` is not enforced for it. `spacedeck watch <id>`
+from a shell on an always-on host is what supervises one.
+
 ## Sessions are not jobs
 
 A job is detached work with a paper trail. A **session** is a person's
@@ -185,3 +192,17 @@ getting to one by sending focus commands would stop this being read-only.
 `spacedeck attach <host>[/<session>]` prints the `ssh -t …` line rather than
 running it. Attaching hands a terminal to an interactive client, which is the
 one thing spacedeck does not own end to end.
+
+## The result line
+
+A job's last non-empty stdout line is captured at exit and returned as
+`result_line` by `job` and by the MCP `job_status`. spacedeck never parses it —
+it is a convention, and the convention is yours to pick:
+
+```console
+$ spacedeck --json job <id> | jq -r .result_line
+result: 0.9917 checkpoint=/runs/42/best.pt
+```
+
+Print whatever you want to read back on the last line and it will be there
+without a log read.

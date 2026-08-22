@@ -70,6 +70,21 @@ pub enum JobClientError {
         /// The probe finding that decided it.
         reason: String,
     },
+    /// The host already carries as many zero-slot jobs as the caps allow.
+    ///
+    /// A zero-slot job takes no lease, so the mutex that stops slots being
+    /// double-booked never sees it — the CLI spec says as much, that `slots_per_job = 0`
+    /// is otherwise unbounded. `limits.max_tenants` was the answer to that and
+    /// was read by nothing, so the answer did not apply.
+    #[error("host {host} already runs {running} zero-slot job(s), which is limits.max_tenants = {cap}; those take no capacity lease, so this is the only thing counting them")]
+    TooManyTenants {
+        /// Inventory name of the host.
+        host: String,
+        /// How many are already there.
+        running: usize,
+        /// The configured cap.
+        cap: usize,
+    },
     /// The host had no free slot for this job.
     #[error("host {host} has no free slot for a job needing {wanted}")]
     NoCapacity {
@@ -102,6 +117,23 @@ pub enum JobClientError {
     },
 }
 
+/// The knobs a gang launch shares across every rank.
+///
+/// A struct rather than three more parameters: `launch_gang` already takes the
+/// plan, the admission and the gang id, and a call site with eight positional
+/// arguments is one where two of them get swapped eventually.
+#[derive(Debug, Clone, Default)]
+pub struct GangLaunchOptions {
+    /// Log cap for every rank.
+    pub log_cap_bytes: u64,
+    /// Whether to place onto hosts probed `degraded`.
+    pub allow_degraded: bool,
+    /// Variable names lifted from this client's environment into every rank's.
+    pub env_passthrough: Vec<String>,
+    /// Cap on zero-slot jobs per host. Gangs routinely have a zero-slot rank.
+    pub max_tenants: Option<usize>,
+}
+
 /// Everything one `submit` needs to know about one job.
 #[derive(Debug, Clone)]
 pub struct SubmitRequest {
@@ -115,6 +147,16 @@ pub struct SubmitRequest {
     pub tag: Option<String>,
     /// The manifest this job came from, if any.
     pub manifest_id: Option<String>,
+    /// The gang this job is a rank of, if any.
+    ///
+    /// `JobMeta` has carried this field and `rank` since that change and `submit` set
+    /// both to `None` unconditionally, so every rank of every gang recorded
+    /// itself as belonging to no gang. They are `skip_serializing_if` fields,
+    /// so the effect was not a wrong value but an absent one: a gang rank was
+    /// indistinguishable from an ordinary job except by reading its axes.
+    pub gang_id: Option<String>,
+    /// This job's rank within its gang, if any.
+    pub rank: Option<u32>,
     /// The axis values that produced it.
     pub axes: std::collections::BTreeMap<String, String>,
     /// Slots to claim before launching. Zero is a coordinator-style tenant.
@@ -123,6 +165,13 @@ pub struct SubmitRequest {
     pub log_cap_bytes: u64,
     /// Whether to proceed on a host probed `degraded`.
     pub allow_degraded: bool,
+    /// Cap on zero-slot jobs per host, when the caller has one to apply.
+    ///
+    /// Only consulted for a zero-slot request: a job that claims a slot is
+    /// already bounded by the lease. `None` applies no cap, which is what a
+    /// caller with no configuration in hand should pass rather than guessing a
+    /// number.
+    pub max_tenants: Option<usize>,
     /// The id to launch under, when the caller already needed to know it.
     ///
     /// `{job_id}` is a template built-in, and a template is resolved *before*
@@ -141,10 +190,13 @@ impl Default for SubmitRequest {
             env: std::collections::BTreeMap::new(),
             tag: None,
             manifest_id: None,
+            gang_id: None,
+            rank: None,
             axes: std::collections::BTreeMap::new(),
             slots: 1,
             log_cap_bytes: launch::DEFAULT_LOG_CAP_BYTES,
             allow_degraded: false,
+            max_tenants: None,
             id: None,
         }
     }
@@ -351,6 +403,8 @@ impl<'a> JobClient<'a> {
         }
 
         let id = request.id.clone().unwrap_or_else(JobId::mint);
+        self.refuse_if_host_is_full_of_tenants(host, request)
+            .await?;
         let slots = if request.slots == 0 {
             Vec::new()
         } else {
@@ -377,8 +431,8 @@ impl<'a> JobClient<'a> {
                 schema: crate::contract::SCHEMA.to_owned(),
                 job_id: id.clone(),
                 manifest_id: request.manifest_id.clone(),
-                gang_id: None,
-                rank: None,
+                gang_id: request.gang_id.clone(),
+                rank: request.rank,
                 tag: request.tag.clone(),
                 host: host.name.clone(),
                 owner: std::env::var("USER").unwrap_or_default(),
@@ -392,6 +446,7 @@ impl<'a> JobClient<'a> {
         spec.env.clone_from(&request.env);
         spec.log_cap_bytes = request.log_cap_bytes;
         spec.setsid_wait = context.capabilities.setsid_wait;
+        spec.path.clone_from(&host.path);
         if let Some(flag) = &context.capabilities.base64_decode_flag {
             spec.base64_decode_flag.clone_from(flag);
         }
@@ -481,6 +536,44 @@ impl<'a> JobClient<'a> {
             )
             .await?;
         Ok(crate::session::parse_peek(&out, &host.name)?)
+    }
+
+    /// Refuses a zero-slot job on a host that already carries its share.
+    ///
+    /// A zero-slot job takes no lease, so the `mkdir` mutex that stops capacity
+    /// being double-booked never sees it, and `limits.max_tenants` is the only
+    /// thing that can count them. Checked before anything is claimed or
+    /// written, and only for the case it applies to: a job that takes a slot is
+    /// already bounded by the lease it takes.
+    ///
+    /// # Errors
+    ///
+    /// [`JobClientError::TooManyTenants`], or whatever the poll did.
+    async fn refuse_if_host_is_full_of_tenants(
+        &self,
+        host: &Host,
+        request: &SubmitRequest,
+    ) -> Result<(), JobClientError> {
+        if request.slots != 0 {
+            return Ok(());
+        }
+        let Some(cap) = request.max_tenants else {
+            return Ok(());
+        };
+        let report = self.poll(host, &[]).await?;
+        let running = report
+            .jobs
+            .iter()
+            .filter(|j| j.tenant && !j.reconcile(&report.boot_id).is_terminal())
+            .count();
+        if running >= cap {
+            return Err(JobClientError::TooManyTenants {
+                host: host.name.clone(),
+                running,
+                cap,
+            });
+        }
+        Ok(())
     }
 
     /// Polls one host: every job in its active index, plus any named extras.
@@ -594,6 +687,59 @@ impl<'a> JobClient<'a> {
                 host: host.name.clone(),
                 message: "no job directory on this host".to_owned(),
             })
+    }
+
+    /// How many process groups are using this host's GPUs and are not ours.
+    ///
+    /// What `strict_gpu = true` consults. settled on soft-by-default with
+    /// a per-host opt-in, and the opt-in did nothing: the key was parsed and
+    /// never read, so a host that asked to be protected from a colleague's work
+    /// was scheduled onto exactly as before.
+    ///
+    /// # Errors
+    ///
+    /// [`JobClientError::Transport`].
+    pub async fn foreign_gpu_groups(&self, host: &Host) -> Result<usize, JobClientError> {
+        let context = self.context(host).await?;
+        let out = self
+            .exec(
+                host,
+                &context,
+                "foreign gpu",
+                &launch::foreign_gpu_script(&context.state_root),
+                None,
+            )
+            .await?;
+        Ok(launch::parse_foreign_gpu(&out))
+    }
+
+    /// Reads what the supervisor recorded when a job ended.
+    ///
+    /// The result line above all: the architecture says it is surfaced in `job --json` and in
+    /// the MCP `job_status` return, and it was surfaced in neither — the
+    /// supervisor wrote the file and no client opened it, so the ecosystem
+    /// convention this exists for (an objective value on the last stdout line)
+    /// captured a value and threw it away.
+    ///
+    /// # Errors
+    ///
+    /// [`JobClientError::Transport`].
+    pub async fn outcome(
+        &self,
+        host: &Host,
+        id: &JobId,
+    ) -> Result<launch::JobOutcomeRecord, JobClientError> {
+        let context = self.context(host).await?;
+        let out = self
+            .exec(
+                host,
+                &context,
+                "outcome",
+                &launch::outcome_script(&context.state_root, id),
+                None,
+            )
+            .await?;
+        Ok(launch::parse_outcome(&out))
     }
 
     /// Reads a slice of one job's log.
@@ -898,9 +1044,14 @@ impl<'a> JobClient<'a> {
         plan: &crate::gang::GangPlan,
         admission: &crate::gang::Admission,
         gang_id: &str,
-        log_cap_bytes: u64,
-        allow_degraded: bool,
+        options: &GangLaunchOptions,
     ) -> Result<Vec<(u32, String, JobId)>, JobClientError> {
+        let GangLaunchOptions {
+            log_cap_bytes,
+            allow_degraded,
+            env_passthrough,
+            max_tenants,
+        } = options;
         let mut launched: Vec<(u32, String, JobId)> = Vec::new();
 
         for assignment in &admission.assignments {
@@ -947,6 +1098,14 @@ impl<'a> JobClient<'a> {
                 };
 
             let mut env = rendered.env;
+            // Same rule as the matrix path: the manifest's own values win, and
+            // a name that is not set on this client is skipped rather than
+            // exported empty.
+            for (key, value) in crate::env::lift(env_passthrough) {
+                env.entry(key).or_insert(value);
+            }
+            // The rendezvous set is *not* a passthrough and does override:
+            // spacedeck computed it, and a manifest cannot know it in advance.
             for (key, value) in admission.environment(
                 gang_id,
                 assignment.rank,
@@ -964,13 +1123,20 @@ impl<'a> JobClient<'a> {
                     .tag
                     .or_else(|| Some(format!("{}-r{}", plan.name, assignment.rank))),
                 manifest_id: Some(plan.name.clone()),
+                // The gang and the rank, recorded where `job <id>` reads them.
+                // The CLI spec asks for gangs to appear in `jobs`/`tail`/`cancel` as one
+                // unit with per-worker drill-down, and neither is possible if
+                // every rank claims to belong to nothing.
+                gang_id: Some(gang_id.to_owned()),
+                rank: Some(assignment.rank),
                 axes: std::collections::BTreeMap::from([
                     ("rank".to_owned(), assignment.rank.to_string()),
                     ("role".to_owned(), requirement.role.to_string()),
                 ]),
                 slots: assignment.slots,
-                log_cap_bytes,
-                allow_degraded,
+                log_cap_bytes: *log_cap_bytes,
+                allow_degraded: *allow_degraded,
+                max_tenants: *max_tenants,
                 id: Some(rank_id),
             };
 

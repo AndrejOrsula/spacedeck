@@ -77,11 +77,65 @@ async fn every_other_endpoint_refuses_without_a_token() {
         "/api/v1/fleet",
         "/api/v1/jobs",
         "/api/v1/jobs/sd-01JTESTTESTTESTTESTTESTTES/logs",
+        "/api/v1/sync",
     ] {
         let (status, body) = call(deck("noauth"), get(path, None)).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
         assert_eq!(body["ok"], false, "{path}");
     }
+}
+
+#[tokio::test]
+async fn the_sync_profiles_come_from_the_server_that_owns_the_fleet() {
+    // The cockpit's Sync tab used to be filled from whatever configuration the
+    // *client* had. On a laptop that meant its own profiles beside somebody
+    // else's hosts, and in a browser — which has no local configuration at all
+    // — it meant an empty tab. Same views, same API, two different answers.
+    let text = r#"
+[hosts."h[1-6]"]
+addr = "h[1-6].example"
+
+[sync.push-code]
+direction = "push"
+sources = ["~/ws/"]
+to = "@work:~/ws"
+
+[sync.pull-logs]
+direction = "pull"
+from = "%gpu:~/logs"
+into = "~/fleet/{host}"
+
+[groups]
+work = ["h[1-6]"]
+"#;
+    let (config, inventory) = Inventory::from_toml(text).unwrap();
+    let dir = std::env::temp_dir().join(format!("spacedeck-http-sync-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let deck = Spacedeck::new(
+        config,
+        inventory,
+        SshTransport::from_user_config("nobody".to_owned()),
+        PlanStore::at(dir),
+    );
+
+    let (status, body) = call(deck, get("/api/v1/sync", Some(TOKEN))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["summary"]["total"], 2);
+
+    // Sorted by name, because the configuration is a map and two reads of an
+    // unchanged server should render the same tab.
+    assert_eq!(body["results"][0]["name"], "pull-logs");
+    assert_eq!(body["results"][0]["direction"], "pull");
+    // The host set as written, not as expanded: it is what the operator typed
+    // and what they will type again to run it.
+    assert_eq!(body["results"][0]["host_set"], "%gpu");
+    assert_eq!(body["results"][1]["name"], "push-code");
+    assert_eq!(body["results"][1]["direction"], "push");
+    assert_eq!(body["results"][1]["host_set"], "@work");
+
+    // Listing declarations moves nothing, which is why this is a GET and why
+    // it sits outside the plan-then-confirm rail.
+    assert_eq!(body["command"], "sync_profiles");
 }
 
 #[tokio::test]
@@ -251,6 +305,33 @@ async fn the_cockpit_shell_is_public_and_the_api_is_not() {
 
     let (status, _) = call(deck("shell-api"), get("/api/v1/fleet", None)).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn the_shell_carries_the_eink_theme_the_design_promises() {
+    // `?theme=eink` is promised as a low-refresh, high-contrast mode
+    // for e-readers, and it did not exist. The bundle does the low-refresh
+    // half; this is the half a browser can be asked for without JavaScript
+    // having run, and the half that silently disappears if somebody tidies the
+    // stylesheet.
+    let (status, _) = call(deck("eink"), get("/health", None)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let response = router(deck("eink-page"), TOKEN.to_owned())
+        .oneshot(get("/", None))
+        .await
+        .unwrap();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let page = String::from_utf8_lossy(&bytes);
+
+    assert!(
+        page.contains("data-theme=\"eink\""),
+        "the shell has no e-ink rules"
+    );
+    // Pure black on pure white, with no accent colour: a panel that renders
+    // greys by dithering turns a subtle mid-tone into a noisy stipple.
+    assert!(page.contains("background: #fff"), "{page}");
+    assert!(page.contains("color: #000"), "{page}");
 }
 
 #[tokio::test]

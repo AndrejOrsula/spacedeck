@@ -531,6 +531,80 @@ async fn one_poll_carries_every_label_so_listing_costs_no_extra_round_trips() {
 }
 
 #[tokio::test]
+async fn zero_slot_jobs_are_capped_because_nothing_else_counts_them() {
+    // `slots_per_job = 0` is how a coordinator, an orchestrator or anything
+    // that uses a machine without occupying a card is expressed. Such a job
+    // takes no lease, so the `mkdir` mutex that stops capacity being
+    // double-booked never sees it, and the CLI spec says plainly that it is "otherwise
+    // unbounded". `limits.max_tenants` is the answer, and it was parsed,
+    // defaulted, and read by nothing — so a fleet could take any number.
+    let fixture = Fixture::new("tenants", 1);
+    let transport = LocalTransport::new();
+    let client = JobClient::new(&transport);
+
+    let tenant = || SubmitRequest {
+        command: RenderedCommand::Argv(vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            "sleep 5".to_owned(),
+        ]),
+        slots: 0,
+        log_cap_bytes: 0,
+        max_tenants: Some(2),
+        ..SubmitRequest::default()
+    };
+
+    // The host has one slot, and these take none of it.
+    client.submit(&fixture.host, &tenant()).await.unwrap();
+    client.submit(&fixture.host, &tenant()).await.unwrap();
+
+    let error = client
+        .submit(&fixture.host, &tenant())
+        .await
+        .expect_err("a third tenant must be refused");
+    assert!(
+        matches!(
+            error,
+            JobClientError::TooManyTenants {
+                cap: 2,
+                running: 2,
+                ..
+            }
+        ),
+        "{error}"
+    );
+
+    // A job that *does* take a slot is bounded by the lease instead, so the
+    // tenant cap has nothing to say about it. One slot, so it fits.
+    client
+        .submit(
+            &fixture.host,
+            &SubmitRequest {
+                command: RenderedCommand::Argv(vec!["true".to_owned()]),
+                slots: 1,
+                log_cap_bytes: 0,
+                max_tenants: Some(2),
+                ..SubmitRequest::default()
+            },
+        )
+        .await
+        .expect("a slot-taking job is not a tenant");
+
+    // And with no cap configured, nothing is refused — which is what a caller
+    // holding no configuration should get rather than a guessed number.
+    client
+        .submit(
+            &fixture.host,
+            &SubmitRequest {
+                max_tenants: None,
+                ..tenant()
+            },
+        )
+        .await
+        .expect("no cap means no cap");
+}
+
+#[tokio::test]
 async fn a_drain_never_exceeds_a_host_s_capacity() {
     use spacedeck_core::schedule::{drain, DrainOptions, SilentObserver};
 

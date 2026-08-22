@@ -44,11 +44,31 @@ impl HttpOps {
         })
     }
 
-    /// Supplies the sync profiles, which the API does not yet serve.
+    /// Supplies the sync profiles directly, for a caller that already has them.
     #[must_use]
     pub fn with_profiles(mut self, profiles: Vec<SyncRow>) -> Self {
         self.profiles = profiles;
         self
+    }
+
+    /// Fetches the sync profiles from the server.
+    ///
+    /// Separate from the [`FleetOps`] trait rather than part of it, because
+    /// `sync_profiles` is synchronous — a profile list comes from configuration
+    /// and does not change while a server runs, so every other implementation
+    /// has it in hand and would pay an async signature for nothing.
+    ///
+    /// The *server's* configuration is the authoritative one: it is the machine
+    /// with the SSH reach, and its profiles name host sets that only mean
+    /// something against its inventory. Filling this tab from a local config
+    /// showed a laptop its own profiles while it drove a different fleet.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the request or the decode did.
+    pub async fn fetch_sync_profiles(&self) -> Result<Vec<SyncRow>, String> {
+        let body = self.get("/api/v1/sync").await?;
+        serde_json::from_value(body["results"].clone()).map_err(|e| e.to_string())
     }
 
     fn url(&self, path: &str) -> String {

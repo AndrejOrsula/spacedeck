@@ -474,6 +474,23 @@ pub struct JobObservation {
     /// job that never had one. The two are not distinguishable here; `job <id>`
     /// reads `meta.json` and can still tell them apart.
     pub tag: Option<String>,
+    /// The manifest this job came from, as the poll read it.
+    ///
+    /// Here for the same reason as the label. `cancel --manifest` has to know
+    /// which jobs belong to what, and reading `meta.json` per job to find out
+    /// is one round trip each — fifty for a fifty-point sweep, on top of one
+    /// per host.
+    pub manifest: Option<String>,
+    /// The gang this job is a rank of, as the poll read it.
+    pub gang: Option<String>,
+    /// Whether this job holds no capacity slot at all.
+    ///
+    /// A zero-slot job — a coordinator, an orchestrator, anything that uses a
+    /// machine without occupying a card — takes no lease, so the `mkdir` mutex
+    /// that stops slots being double-booked cannot see it. `limits.max_tenants`
+    /// is the only cap on them, and counting them needs the poll to say which
+    /// they are.
+    pub tenant: bool,
 }
 
 impl JobObservation {
@@ -668,10 +685,21 @@ impl PollReport {
             // Field 5 is newer than the four before it, so its absence is an
             // older script rather than a malformed line — the same
             // forward-compatibility rule the rest of this parser follows.
-            let tag = fields
-                .get(5)
-                .map(|t| t.trim().to_owned())
-                .filter(|t| !t.is_empty());
+            // Fields 5 onward are all newer than the five before them, so an
+            // absent one is an older script rather than a malformed line —
+            // the forward-compatibility rule the rest of this parser follows.
+            let optional = |index: usize| {
+                fields
+                    .get(index)
+                    .map(|t| t.trim().to_owned())
+                    .filter(|t| !t.is_empty())
+            };
+            let manifest = optional(5);
+            let gang = optional(6);
+            let tenant = fields.get(7).is_some_and(|f| f.trim() == "yes");
+            // The label is last, because it is the one a person writes: a tab
+            // inside it can only be itself rather than shifting a field.
+            let tag = optional(8);
             report.jobs.push(JobObservation {
                 id,
                 status,
@@ -680,6 +708,9 @@ impl PollReport {
                 supervisor_alive,
                 start_key,
                 tag,
+                manifest,
+                gang,
+                tenant,
             });
         }
         Ok(report)
@@ -812,6 +843,9 @@ mod tests {
                 start_time: 1,
             }),
             tag: None,
+            manifest: None,
+            gang: None,
+            tenant: false,
         };
         // Alive *and* supervised, yet still lost: whatever holds pgid 4711
         // after a reboot, it is not this job. Signalling it would kill a
@@ -833,6 +867,9 @@ mod tests {
             supervisor_alive: false,
             start_key: None,
             tag: None,
+            manifest: None,
+            gang: None,
+            tenant: false,
         };
         assert_eq!(observation.reconcile("boot"), JobStatus::Launching);
     }
@@ -850,6 +887,9 @@ mod tests {
                 start_time: 1,
             }),
             tag: None,
+            manifest: None,
+            gang: None,
+            tenant: false,
         };
         // The supervisor is between `wait` returning and the status write.
         // Calling this lost would replace a real exit code with a guess.
@@ -869,6 +909,9 @@ mod tests {
                 start_time: 1,
             }),
             tag: None,
+            manifest: None,
+            gang: None,
+            tenant: false,
         };
         assert_eq!(observation.reconcile("boot"), JobStatus::Lost);
     }
@@ -886,6 +929,9 @@ mod tests {
                 start_time: 1,
             }),
             tag: None,
+            manifest: None,
+            gang: None,
+            tenant: false,
         };
         // Even across a reboot: the job finished and said what it returned.
         assert_eq!(observation.reconcile("new"), JobStatus::Exited(7));

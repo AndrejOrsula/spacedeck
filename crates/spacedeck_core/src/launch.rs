@@ -84,6 +84,14 @@ pub struct LaunchSpec {
     pub base64_decode_flag: String,
     /// Log size cap in bytes; zero disables the check.
     pub log_cap_bytes: u64,
+    /// `PATH` the payload runs under, when the inventory sets one.
+    ///
+    /// Jobs run under `sh -c`, which sources no rc file, so a payload inherits
+    /// whatever `PATH` sshd handed the login shell — typically not the one a
+    /// person gets interactively. The inventory's `path` key exists for exactly
+    /// that and was read by nothing, so a host whose tools live in
+    /// `~/.cargo/bin` ran jobs that could not find them.
+    pub path: Option<String>,
 }
 
 impl LaunchSpec {
@@ -105,6 +113,7 @@ impl LaunchSpec {
             setsid_wait: true,
             base64_decode_flag: "-d".to_owned(),
             log_cap_bytes: DEFAULT_LOG_CAP_BYTES,
+            path: None,
         }
     }
 }
@@ -272,6 +281,20 @@ pub fn launch(spec: &LaunchSpec) -> Result<Launch, LaunchError> {
         "printf '%s\\n' {} >\"$SD_DIR/tag\"",
         sh_quote(spec.meta.tag.as_deref().unwrap_or(""))
     );
+    // The manifest and the gang, for the same reason as the label: `cancel
+    // --manifest` and `cancel --gang` have to know which jobs belong to what,
+    // and reading `meta.json` per job to find out is one round trip each —
+    // fifty for a fifty-point sweep, on top of one per host.
+    let _ = writeln!(
+        s,
+        "printf '%s\\n' {} >\"$SD_DIR/manifest\"",
+        sh_quote(spec.meta.manifest_id.as_deref().unwrap_or(""))
+    );
+    let _ = writeln!(
+        s,
+        "printf '%s\\n' {} >\"$SD_DIR/gang\"",
+        sh_quote(spec.meta.gang_id.as_deref().unwrap_or(""))
+    );
     let _ = writeln!(s, "printf '0\\n' >\"$SD_DIR/log_generation\"");
     let _ = writeln!(s, "printf 'launching\\n' >\"$SD_DIR/status\"");
     let _ = writeln!(s, ": >>\"$SD_DIR/stdout.log\"");
@@ -349,6 +372,19 @@ fn payload_script(spec: &LaunchSpec) -> Result<String, LaunchError> {
     // The env file is data, never code. `export \"$k=$v\"` does not re-scan the
     // value, so a `$(...)` inside one cannot execute; sourcing the file would
     // have executed it, re-opening the injection hole the argv rule closes.
+    // The inventory's `path`, set *before* the env file is read, so a job that
+    // sets `PATH` in its own environment simply overwrites it on the next line
+    // — the inventory says what a host's tools need, and a manifest saying
+    // otherwise is the narrower statement.
+    //
+    // Jobs run under `sh -c`, which sources no rc file, so without this a
+    // payload inherits whatever `PATH` sshd handed the login shell. On a host
+    // whose tools live in `~/.cargo/bin` that is the difference between a job
+    // running and a job reporting `command not found`. The key was in the
+    // inventory schema from the start and read by nothing.
+    if let Some(path) = &spec.path {
+        let _ = writeln!(s, "export PATH={}", sh_quote(path));
+    }
     let _ = writeln!(s, "if [ -s \"$SD_DIR/env\" ]; then");
     // Read the whole record and split it here, rather than letting `read` do it
     // with `IFS='='`. Field splitting drops a single trailing delimiter, and a
@@ -694,10 +730,6 @@ pub fn poll_script(state_root: &StateRoot, extra: &[JobId], scope: PollScope) ->
     let _ = writeln!(s, "  SD_JOB=\"$1\"");
     let _ = writeln!(s, "  SD_D=\"$SD_STATE/jobs/$SD_JOB\"");
     let _ = writeln!(s, "  [ -d \"$SD_D\" ] || return 0");
-    let _ = writeln!(
-        s,
-        "  SD_ST=$(cat \"$SD_D/status\" 2>/dev/null || echo launching)"
-    );
     let _ = writeln!(s, "  SD_PG=$(cat \"$SD_D/pgid\" 2>/dev/null || echo '')");
     let _ = writeln!(
         s,
@@ -721,17 +753,58 @@ pub fn poll_script(state_root: &StateRoot, extra: &[JobId], scope: PollScope) ->
         s,
         "  case \"$SD_SP\" in ''|*[!0-9]*) : ;; *) kill -0 \"$SD_SP\" 2>/dev/null && SD_B=yes ;; esac"
     );
+    // The status is read *last*, and the order is the whole point.
+    //
+    // Reading it first meant the two halves of the answer came from different
+    // moments. Under load — a loaded host, a slow link, a busy poller — the
+    // status could be read as `running`, the job could then finish, and the
+    // liveness checks a moment later would find the group gone and the
+    // supervisor gone. That triple is precisely the definition of `lost`, so a
+    // job that had exited cleanly was reported as vanished. `lost` is terminal,
+    // so a client believed it and stopped looking: the exit code was thrown
+    // away and the drain loop counted a success as a disappearance.
+    //
+    // Last is safe in a way first is not, because a status only moves forwards.
+    // A status read *after* the liveness checks may be newer than they are, and
+    // a newer status is either the same or terminal — and a terminal status is
+    // authoritative, which is the first thing `reconcile` checks. There is no
+    // ordering in which reading it later gives a worse answer.
+    let _ = writeln!(
+        s,
+        "  SD_ST=$(cat \"$SD_D/status\" 2>/dev/null || echo launching)"
+    );
     // The label is stripped of anything that would forge a field boundary. A
     // tag is user-authored, and one containing a tab would otherwise turn one
     // line into two fields the parser reads as something else.
+    let _ = writeln!(
+        s,
+        "  SD_MF=$(tr -d '\\t\\r\\n' <\"$SD_D/manifest\" 2>/dev/null || echo '')"
+    );
+    let _ = writeln!(
+        s,
+        "  SD_GG=$(tr -d '\\t\\r\\n' <\"$SD_D/gang\" 2>/dev/null || echo '')"
+    );
+    // Whether this job holds any capacity at all. A zero-slot job takes no
+    // lease, so the slot mutex cannot see it and `limits.max_tenants` is the
+    // only thing that can — which needs the poll to say which jobs are
+    // tenants, or counting them costs a `meta.json` read each.
+    // `grep -q .` rather than `[ -s ]`: the file is written with `printf
+    // '%s\\n'`, so a job holding no slots still has a one-byte file containing
+    // a newline, and `-s` calls that non-empty. The first draft did, and
+    // reported every tenant as a slot-holder — so the cap counted nothing.
+    let _ = writeln!(
+        s,
+        "  if grep -q . \"$SD_D/slots\" 2>/dev/null; then SD_TN=no; else SD_TN=yes; fi"
+    );
     let _ = writeln!(
         s,
         "  SD_TAG=$(tr -d '\\t\\r\\n' <\"$SD_D/tag\" 2>/dev/null || echo '')"
     );
     let _ = writeln!(
         s,
-        "  printf 'job\\t%s\\t%s\\t%s\\t%s,%s\\t%s\\t%s\\n' \
-         \"$SD_JOB\" \"$SD_ST\" \"$SD_PG\" \"$SD_A\" \"$SD_B\" \"$SD_KEY\" \"$SD_TAG\""
+        "  printf 'job\\t%s\\t%s\\t%s\\t%s,%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \
+         \"$SD_JOB\" \"$SD_ST\" \"$SD_PG\" \"$SD_A\" \"$SD_B\" \"$SD_KEY\" \
+         \"$SD_MF\" \"$SD_GG\" \"$SD_TN\" \"$SD_TAG\""
     );
     let _ = writeln!(s, "}}");
     // The index for the cheap case, the retained job directories for the
@@ -1234,6 +1307,158 @@ pub fn occupancy_script(state_root: &StateRoot) -> String {
     s
 }
 
+/// Lists GPU compute processes and this user's job process groups, together.
+///
+/// `strict_gpu = true` is Q-CLI reference's settled answer: refuse a slot when a foreign
+/// GPU process is present, rather than only warning. The key was in the
+/// inventory schema and read by nothing, so a host that opted in got exactly
+/// the same treatment as one that had not.
+///
+/// "Foreign" is decided by process *group*, not by pid. A job's GPU work is
+/// usually a child of the payload — a python process, a CUDA worker — and a
+/// child inherits its parent's process group, so every process spacedeck is
+/// responsible for carries a pgid the job directory knows about. Anything on
+/// the card whose pgid is not one of those belongs to somebody else.
+///
+/// Both halves come from one exec on purpose. Asked separately, a job could
+/// start or end between them and its GPU process would look foreign.
+#[must_use]
+pub fn foreign_gpu_script(state_root: &StateRoot) -> String {
+    let mut s = String::new();
+    let _ = writeln!(s, "SD_STATE={}", sh_quote(state_root.path()));
+    // This user's active jobs, by process group.
+    let _ = writeln!(
+        s,
+        "if [ -d \"$SD_STATE/{}\" ]; then",
+        crate::job::ACTIVE_DIR
+    );
+    let _ = writeln!(
+        s,
+        "  for SD_F in \"$SD_STATE/{}/\"*; do",
+        crate::job::ACTIVE_DIR
+    );
+    let _ = writeln!(s, "    [ -e \"$SD_F\" ] || continue");
+    let _ = writeln!(
+        s,
+        "    SD_P=$(cat \"$SD_STATE/jobs/${{SD_F##*/}}/pgid\" 2>/dev/null || echo '')"
+    );
+    let _ = writeln!(s, "    [ -n \"$SD_P\" ] && printf 'mine\\t%s\\n' \"$SD_P\"");
+    let _ = writeln!(s, "  done");
+    let _ = writeln!(s, "fi");
+    // Every process with work on a card, and the group it belongs to. A host
+    // with no nvidia-smi simply reports none, which is the same answer a host
+    // with an idle card gives.
+    let _ = writeln!(s, "if command -v nvidia-smi >/dev/null 2>&1; then");
+    let _ = writeln!(
+        s,
+        "  for SD_PID in $(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null); do"
+    );
+    let _ = writeln!(s, "    case \"$SD_PID\" in ''|*[!0-9]*) continue ;; esac");
+    // `/proc/<pid>/stat` parsed from the LAST ')': `comm` may contain spaces
+    // and parentheses, and a process that renamed itself moves the boundary.
+    // Field 5 after that boundary is the process group id.
+    let _ = writeln!(
+        s,
+        "    SD_G=$(sed 's/.*) //' \"/proc/$SD_PID/stat\" 2>/dev/null | cut -d' ' -f3)"
+    );
+    let _ = writeln!(s, "    [ -n \"$SD_G\" ] && printf 'gpu\\t%s\\n' \"$SD_G\"");
+    let _ = writeln!(s, "  done");
+    let _ = writeln!(s, "fi");
+    s
+}
+
+/// Counts the GPU process groups that are not this user's jobs.
+#[must_use]
+pub fn parse_foreign_gpu(stdout: &str) -> usize {
+    let mut mine = std::collections::BTreeSet::new();
+    let mut on_card = Vec::new();
+    for line in stdout.lines() {
+        let line = line.trim();
+        if let Some(pgid) = line.strip_prefix("mine\t") {
+            mine.insert(pgid.trim().to_owned());
+        } else if let Some(pgid) = line.strip_prefix("gpu\t") {
+            on_card.push(pgid.trim().to_owned());
+        }
+    }
+    // Distinct groups, not processes: eight workers of one foreign job are one
+    // neighbour, and reporting eight would make the message read like a fleet
+    // full of strangers.
+    on_card
+        .into_iter()
+        .filter(|pgid| !mine.contains(pgid))
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+}
+
+/// Reads a job's timing and result line — everything the supervisor wrote at
+/// exit that is not in `meta.json`.
+///
+/// The result line is the last non-empty line of stdout, extracted by the
+/// supervisor after the payload exits. The architecture says it is "surfaced as
+/// `result_line` in `job --json` and in the MCP `job_status` return", and it
+/// was surfaced in neither: the supervisor wrote the file and no client ever
+/// opened it. That is the documented integration point for the ecosystem
+/// convention of putting an objective value on the last line — optimizer reads one,
+/// trainer writes `checkpoint: <path>` — so a value captured and discarded is the
+/// whole feature missing.
+///
+/// One exec for all three, because they live in three files and a round trip
+/// each is three round trips for one screen of output.
+#[must_use]
+pub fn outcome_script(state_root: &StateRoot, id: &JobId) -> String {
+    let mut s = String::new();
+    let _ = writeln!(s, "SD_D={}", sh_quote(&state_root.job_dir(id)));
+    // Each value is base64-encoded: a result line is whatever the payload
+    // printed, which is arbitrary bytes and routinely contains the delimiters
+    // any plainer encoding would use.
+    for (key, file) in [
+        ("result_line", "result_line"),
+        ("started_at", "started_at"),
+        ("ended_at", "ended_at"),
+    ] {
+        let _ = writeln!(s, "printf '{key}='");
+        let _ = writeln!(
+            s,
+            "base64 <\"$SD_D/{file}\" 2>/dev/null | tr -d '\\n' || true"
+        );
+        let _ = writeln!(s, "printf '\\n'");
+    }
+    s
+}
+
+/// What the supervisor recorded when a job ended.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JobOutcomeRecord {
+    /// The last non-empty line of stdout, as the supervisor extracted it.
+    pub result_line: Option<String>,
+    /// When the payload started, in RFC 3339, as the *target* saw it.
+    pub started_at: Option<String>,
+    /// When it ended.
+    pub ended_at: Option<String>,
+}
+
+/// Parses [`outcome_script`] output.
+#[must_use]
+pub fn parse_outcome(stdout: &str) -> JobOutcomeRecord {
+    use base64::Engine as _;
+
+    let read = |key: &str| -> Option<String> {
+        let encoded = stdout
+            .lines()
+            .find_map(|l| l.trim().strip_prefix(&format!("{key}=")))?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded.trim())
+            .ok()?;
+        let text = String::from_utf8_lossy(&bytes).trim_end().to_owned();
+        (!text.is_empty()).then_some(text)
+    };
+    JobOutcomeRecord {
+        result_line: read("result_line"),
+        started_at: read("started_at"),
+        ended_at: read("ended_at"),
+    }
+}
+
 /// Reads a slice of one job's log, starting at `offset`.
 ///
 /// The bytes come back base64-encoded because a log is arbitrary bytes and the
@@ -1363,6 +1588,88 @@ mod tests {
     }
 
     #[test]
+    fn the_poll_reads_a_job_s_status_after_its_liveness_and_not_before() {
+        // The two halves of a poll's answer have to come from the same moment,
+        // or at least from moments ordered the safe way round.
+        //
+        // Reading the status first meant they were not. A status read as
+        // `running`, a job finishing, and liveness checks a moment later
+        // finding the group gone and the supervisor gone is exactly the triple
+        // that defines `lost` — so a job that exited cleanly was reported as
+        // vanished, its exit code discarded, and because `lost` is terminal the
+        // client believed it and stopped looking. It showed up as an
+        // intermittent `Lost` where `Exited(7)` belonged, under parallel load.
+        //
+        // Last is safe in a way first is not: a status only moves forwards, so
+        // one read after the liveness checks is either the same or terminal,
+        // and a terminal status is what `reconcile` trusts first.
+        let script = poll_script(&StateRoot::new("/h", "m"), &[], PollScope::Active);
+
+        let status_read = script.find("SD_ST=$(cat").expect("the poll reads a status");
+        let group_check = script
+            .find("kill -0 -\"$SD_PG\"")
+            .expect("the poll checks the process group");
+        let supervisor_check = script
+            .find("kill -0 \"$SD_SP\"")
+            .expect("the poll checks the supervisor");
+
+        assert!(
+            group_check < status_read,
+            "the status is read before the group check, so it can be stale by \
+             the time the job is declared dead:\n{script}"
+        );
+        assert!(
+            supervisor_check < status_read,
+            "the status is read before the supervisor check:\n{script}"
+        );
+    }
+
+    #[test]
+    fn a_gpu_process_of_ours_is_not_a_foreign_one() {
+        // "Foreign" is decided by process group, not by pid: a job's GPU work
+        // is usually a *child* of the payload — a python process, a CUDA worker
+        // — and a child inherits its parent's group. Comparing pids would call
+        // every one of our own workers a stranger and refuse the whole host.
+        let mine_and_theirs = "mine\t100\nmine\t200\ngpu\t100\ngpu\t100\ngpu\t999\n";
+        assert_eq!(
+            parse_foreign_gpu(mine_and_theirs),
+            1,
+            "distinct groups, not processes: two workers of one neighbour are \
+             one neighbour"
+        );
+
+        // Every card busy with our own work is not a reason to refuse a host.
+        assert_eq!(parse_foreign_gpu("mine\t100\ngpu\t100\n"), 0);
+        // A host with no GPUs, or an idle one, answers the same way.
+        assert_eq!(parse_foreign_gpu("mine\t100\n"), 0);
+        assert_eq!(parse_foreign_gpu(""), 0);
+        // And a card busy with nothing of ours is entirely foreign.
+        assert_eq!(parse_foreign_gpu("gpu\t7\ngpu\t8\n"), 2);
+    }
+
+    #[test]
+    fn the_outcome_read_decodes_what_the_payload_printed() {
+        use base64::Engine as _;
+
+        // A result line is whatever the payload put on its last non-empty line,
+        // which is arbitrary bytes and routinely contains the delimiters a
+        // plainer encoding would use — `checkpoint: /path/with=signs`.
+        let line = "result: 0.42\tcheckpoint=/tmp/a=b";
+        let encoded = base64::engine::general_purpose::STANDARD.encode(line);
+        let parsed = parse_outcome(&format!(
+            "result_line={encoded}\nstarted_at=\nended_at={}\n",
+            base64::engine::general_purpose::STANDARD.encode("2026-08-22T10:00:00Z")
+        ));
+        assert_eq!(parsed.result_line.as_deref(), Some(line));
+        // An empty file is an absent value rather than an empty string: a job
+        // that printed nothing has no result line, and `Some("")` would read
+        // like one that printed a blank.
+        assert_eq!(parsed.started_at, None);
+        assert_eq!(parsed.ended_at.as_deref(), Some("2026-08-22T10:00:00Z"));
+        assert_eq!(parse_outcome("").result_line, None);
+    }
+
+    #[test]
     fn every_generated_script_parses_as_posix_sh() {
         let mut spec = spec();
         let root = spec.state_root.clone();
@@ -1375,6 +1682,8 @@ mod tests {
         assert!(parses(&poll_script(&root, &[], PollScope::All)));
         assert!(parses(&cancel_script(&root, &job_id(), 10)));
         assert!(parses(&claim_slots_script(&root, &job_id(), 2, 8)));
+        assert!(parses(&foreign_gpu_script(&root)));
+        assert!(parses(&outcome_script(&root, &job_id())));
     }
 
     #[test]

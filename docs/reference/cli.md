@@ -238,14 +238,18 @@ $ spacedeck tail [OPTIONS] <ID>
 Stop a job
 
 ```console
-$ spacedeck cancel [OPTIONS] <ID>
+$ spacedeck cancel [OPTIONS] <ID|--manifest <MANIFEST_ID>|--gang <GANG_ID>|--all-mine>
 ```
 
 | Option | Description |
 |--------|-------------|
-| `<ID>` | The job id<br><br>Required. |
+| `<ID>` | The job id |
+| `--manifest <MANIFEST_ID>` | Every job of one manifest |
+| `--gang <GANG_ID>` | Every rank of one gang |
+| `--all-mine` | Every job of yours that is still running.<br><br>"Yours" is not a filter but a fact about where the state lives: the job tree is under your own `$HOME` on each host, so another operator's jobs are not reachable from here at all. `jobs --all-users` is what sees theirs, and it cannot stop them either.<br><br>Default: `false` |
 | `--on <SET>` | Host-set expression to search. Defaults to `@all`<br><br>Default: `@all` |
 | `--grace <SECS>` | Seconds to wait after `SIGTERM` before escalating to `SIGKILL`<br><br>Default: `10` |
+| `--plan` | List what would be stopped, and stop nothing<br><br>Default: `false` |
 | `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |

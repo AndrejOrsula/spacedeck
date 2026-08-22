@@ -257,6 +257,23 @@ pub enum ManifestError {
         /// The manifest name.
         name: String,
     },
+    /// A key the schema accepts and nothing acts on.
+    ///
+    /// Refused rather than ignored. A manifest key that parses and does nothing
+    /// is the worst kind of no-op: the run succeeds, the results look fine, and
+    /// the thing the key was there to guarantee never happened. `sync_before`
+    /// spent its whole life like this — accepted, and pushing no code, so every
+    /// sweep that relied on it ran against whatever source was already on the
+    /// hosts.
+    #[error("manifest {name:?} sets {key}, which is accepted by the schema and not yet acted on: {instead}")]
+    UnimplementedKey {
+        /// The manifest name.
+        name: String,
+        /// The offending key.
+        key: &'static str,
+        /// What to do instead.
+        instead: &'static str,
+    },
     /// An argv array with no elements.
     #[error("manifest {name:?} has an empty command array")]
     EmptyCommand {
@@ -417,6 +434,18 @@ impl Manifest {
                     });
                 }
             }
+        }
+
+        // `sync_before` and `sync_after` are run by the submit path. This one
+        // is not: "after each job" needs a hook inside the drain loop that does
+        // not exist, and accepting the key meanwhile would repeat exactly the
+        // mistake the other two made.
+        if !self.manifest.sync_each_after.is_empty() {
+            return Err(ManifestError::UnimplementedKey {
+                name: name.clone(),
+                key: "sync_each_after",
+                instead: "use sync_after, which runs once when the last job finishes",
+            });
         }
 
         let command = self

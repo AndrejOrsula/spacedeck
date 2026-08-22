@@ -25,7 +25,8 @@ use std::time::{Duration, Instant};
 
 use spacedeck_core::job::{JobId, JobMeta, JobStatus, PollReport, StateRoot};
 use spacedeck_core::launch::{
-    cancel_script, claim_slots_script, launch, parse_claim, poll_script, LaunchSpec, PollScope,
+    cancel_script, claim_slots_script, launch, outcome_script, parse_claim, parse_outcome,
+    poll_script, LaunchSpec, PollScope,
 };
 use spacedeck_core::manifest::RenderedCommand;
 use spacedeck_core::render::WireCommand;
@@ -343,6 +344,127 @@ fn an_environment_value_survives_whatever_its_base64_padding_is() {
         expected,
         "an environment value did not survive the stdin channel"
     );
+}
+
+#[test]
+fn a_job_that_finishes_is_never_reported_as_vanished() {
+    // A poll answers with a status and with liveness, and `reconcile` reads
+    // them as one snapshot. They are not one: the script gathers them in
+    // sequence, so an ordering that samples the status first can pair a stale
+    // `running` with a group and supervisor that have since gone — which is
+    // the definition of `lost`. The exit code is discarded and, because `lost`
+    // is terminal, the client stops looking.
+    //
+    // Short jobs polled without pause is the shape that provokes it: every
+    // poll lands somewhere in the job's brief life, including in the window.
+    for round in 0..12 {
+        let sandbox = Sandbox::new(&format!("never-lost-{round}"));
+        let root = sandbox.state_root();
+        let id = job_id('N');
+
+        let mut spec = LaunchSpec::new(
+            root.clone(),
+            id.clone(),
+            RenderedCommand::Argv(vec!["sh".to_owned(), "-c".to_owned(), "exit 3".to_owned()]),
+            meta(&id, Vec::new()),
+        );
+        spec.log_cap_bytes = 0;
+        let rendered = launch(&spec).unwrap();
+        let (stdout, code) = run_wire(&rendered.script, &rendered.stdin);
+        assert_eq!(code, 0, "{stdout}");
+
+        // No sleep between polls, so the window is sampled as often as the
+        // machine allows.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut last = JobStatus::Launching;
+        while Instant::now() < deadline {
+            let report = poll(&root, std::slice::from_ref(&id));
+            if let Some(observation) = report.jobs.iter().find(|j| j.id == id) {
+                last = observation.reconcile(&report.boot_id);
+                if last.is_terminal() {
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            last,
+            JobStatus::Exited(3),
+            "round {round}: a job that exited 3 was reported as {last}"
+        );
+    }
+}
+
+#[test]
+fn the_result_line_and_the_payload_path_both_reach_the_client() {
+    // Two inventory keys that were in the schema from the start and read by
+    // nothing.
+    //
+    // `result_line` is the ecosystem convention for reporting an objective on
+    // the last stdout line — optimizer reads one, trainer writes `checkpoint: …`. 03
+    // says it is "surfaced as `result_line` in `job --json` and in the MCP
+    // `job_status` return". The supervisor extracted it, wrote the file, and no
+    // client ever opened it.
+    //
+    // `path` exists because jobs run under `sh -c`, which sources no rc file,
+    // so a payload gets whatever `PATH` sshd handed the login shell. On a host
+    // whose tools are in `~/.cargo/bin` that is the difference between running
+    // and `command not found`.
+    let sandbox = Sandbox::new("outcome");
+    let root = sandbox.state_root();
+    let id = job_id('O');
+
+    let bin = sandbox.home.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let tool = bin.join("only-on-this-path");
+    std::fs::write(
+        &tool,
+        "#!/bin/sh
+echo tool-ran
+",
+    )
+    .unwrap();
+    std::fs::set_permissions(&tool, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+
+    let mut spec = LaunchSpec::new(
+        root.clone(),
+        id.clone(),
+        RenderedCommand::Argv(vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            // The tool is only findable through the configured PATH, and the
+            // last non-empty line is what the result line must be — with a
+            // blank line after it, because "last line" and "last non-empty
+            // line" are not the same thing.
+            "only-on-this-path; echo 'result: 0.9917'; echo".to_owned(),
+        ]),
+        meta(&id, Vec::new()),
+    );
+    spec.log_cap_bytes = 0;
+    spec.path = Some(format!("{}:/usr/bin:/bin", bin.display()));
+
+    let rendered = launch(&spec).unwrap();
+    let (stdout, code) = run_wire(&rendered.script, &rendered.stdin);
+    assert_eq!(code, 0, "{stdout}");
+    assert_eq!(
+        await_terminal(&root, &id, Duration::from_secs(20)),
+        JobStatus::Exited(0)
+    );
+
+    let dir = PathBuf::from(root.job_dir(&id));
+    assert_eq!(
+        read(&dir, "stdout.log"),
+        "tool-ran
+result: 0.9917",
+        "the configured PATH did not reach the payload"
+    );
+
+    // And the client can read it back, which is the half that was missing.
+    let (stdout, code) = run_wire(&outcome_script(&root, &id), b"");
+    assert_eq!(code, 0, "{stdout}");
+    let outcome = parse_outcome(&stdout);
+    assert_eq!(outcome.result_line.as_deref(), Some("result: 0.9917"));
+    assert!(outcome.started_at.is_some());
+    assert!(outcome.ended_at.is_some());
 }
 
 #[test]

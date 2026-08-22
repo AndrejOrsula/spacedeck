@@ -122,6 +122,22 @@ pub struct DrainOptions {
     /// one would make `submit` block for the job's whole lifetime — which is
     /// precisely the behaviour R5 exists to avoid.
     pub wait_for_completion: bool,
+    /// Variable names lifted from this client's environment into every job's.
+    ///
+    /// `defaults.env_passthrough` in the configuration. It was parsed and
+    /// defaulted and then read by nothing, so a fleet configured to forward an
+    /// API key forwarded no such thing: the jobs ran without it, which for a
+    /// logging client means succeeding while recording nothing.
+    ///
+    /// A name that is not set locally is skipped rather than exported empty. An
+    /// empty `WANDB_API_KEY` is not the same as an absent one — the first looks
+    /// to a library like a credential and fails deep inside it.
+    pub env_passthrough: Vec<String>,
+    /// Cap on zero-slot jobs per host, from `limits.max_tenants`.
+    ///
+    /// A manifest with `slots_per_job = 0` places jobs the slot mutex cannot
+    /// see, so without this the cap the CLI spec documents applies to nothing.
+    pub max_tenants: Option<usize>,
 }
 
 impl Default for DrainOptions {
@@ -133,6 +149,8 @@ impl Default for DrainOptions {
             poll_interval: ACTIVE_POLL_INTERVAL,
             max_placements: None,
             wait_for_completion: true,
+            env_passthrough: Vec::new(),
+            max_tenants: None,
         }
     }
 }
@@ -381,16 +399,29 @@ async fn place_round(
             }
         };
 
+        let mut env = rendered.env;
+        // The manifest's own values win: a job that sets a variable explicitly
+        // meant that value, and a passthrough silently overriding it would be
+        // the configuration reaching past the thing it is configuring.
+        for (key, value) in crate::env::lift(&options.env_passthrough) {
+            env.entry(key).or_insert(value);
+        }
         let request = SubmitRequest {
             command: rendered.command,
             cwd: rendered.cwd,
-            env: rendered.env,
+            env,
             tag: rendered.tag.clone(),
             manifest_id: Some(manifest.manifest.name.clone()),
+            // A matrix point is not a gang rank. The drain loop places the
+            // cartesian expansion of a manifest; `launch_gang` is what sets
+            // these.
+            gang_id: None,
+            rank: None,
             axes: job.axes.clone(),
             slots: job.slots,
             log_cap_bytes: options.log_cap_bytes,
             allow_degraded: options.allow_degraded,
+            max_tenants: options.max_tenants,
             id: Some(id),
         };
         match client.submit(host, &request).await {
@@ -483,12 +514,27 @@ async fn observe_round(
 async fn read_capacity<'a>(client: &JobClient<'_>, hosts: &'a [Host]) -> Vec<Candidate<'a>> {
     let mut out = Vec::with_capacity(hosts.len());
     for host in hosts {
-        if let Ok(occupancy) = client.occupancy(host).await {
-            out.push(Candidate {
-                host,
-                free: occupancy.free(),
-            });
+        let Ok(occupancy) = client.occupancy(host).await else {
+            continue;
+        };
+        let mut free = occupancy.free();
+        // `strict_gpu = true` is Q-CLI reference's settled answer: on this host, a GPU
+        // that somebody else is already using is not capacity, whatever the
+        // lease tree says. The lease is per UNIX user, so it cannot see a
+        // colleague's work at all — which is exactly the gap this closes, and
+        // the key had been read by nothing.
+        //
+        // Only for hosts that asked. The default stays soft, and a host that
+        // did not opt in is scheduled on its leases as before, so this costs
+        // one extra round trip per opted-in host per round and none elsewhere.
+        if host.strict_gpu && free > 0 {
+            if let Ok(foreign) = client.foreign_gpu_groups(host).await {
+                if foreign > 0 {
+                    free = 0;
+                }
+            }
         }
+        out.push(Candidate { host, free });
     }
     out
 }

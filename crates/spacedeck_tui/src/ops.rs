@@ -36,7 +36,12 @@ pub struct JobRow {
 }
 
 /// One row of the sync view.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Deserialisable because the HTTP data source reads these straight from
+/// `/api/v1/sync` — the server's configuration is authoritative for the fleet
+/// being driven, and a hand-written second parser is a second thing to keep in
+/// step with the first.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SyncRow {
     /// Profile name.
     pub name: String,

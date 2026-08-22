@@ -74,15 +74,115 @@ pub fn start() -> Result<(), wasm_bindgen::JsValue> {
             .map_err(|e| wasm_bindgen::JsValue::from_str(&e.to_string()))?;
     }
 
+    // The sync profiles, which a browser has no local configuration to read.
+    // Fetched once rather than on a timer: a profile list comes from the
+    // server's configuration and does not change while it runs. Without this
+    // the Sync tab was simply empty here while the terminal build showed it
+    // populated — the same views, the same API, two different answers.
+    {
+        let app = Rc::clone(&app);
+        let http = HttpOps::new(&base, &token).map_err(|e| wasm_bindgen::JsValue::from_str(&e))?;
+        wasm_bindgen_futures::spawn_local(async move {
+            match http.fetch_sync_profiles().await {
+                Ok(profiles) => app.borrow_mut().profiles = profiles,
+                // Not fatal and not silent: every other tab still works, and
+                // the status line is where this build says what it could not
+                // do.
+                Err(error) => app.borrow_mut().status = format!("sync profiles: {error}"),
+            }
+        });
+    }
+
     // The first load, so the grid is populated before anybody touches a key.
     perform(Rc::clone(&app), Rc::clone(&ops), Effect::RefreshFleet);
 
     let app_for_draw = Rc::clone(&app);
+    let eink = eink_requested();
+    if eink {
+        // Tell the page, so its CSS can drop to pure black on white. The
+        // terminal aesthetic is most of the way there already — monospace,
+        // high contrast, no animation — which is why the frontend spec names e-readers as a
+        // target rather than an accident.
+        if let Some(document) = web_sys::window().and_then(|w| w.document()) {
+            if let Some(root) = document.document_element() {
+                let _ = root.set_attribute("data-theme", "eink");
+            }
+        }
+    }
+
+    let mut last_paint = 0.0;
     terminal.draw_web(move |frame| {
+        // `draw_web` runs on `requestAnimationFrame`, which is exactly wrong for
+        // electrophoretic ink: every repaint is a visible flash and leaves
+        // ghosting, and sixty of them a second makes the cockpit unreadable on
+        // the devices it targets. `?theme=eink` is the low-refresh
+        // mode they ask for — the same views, painted a few times a minute.
+        //
+        // A throttle rather than change detection, and the difference is worth
+        // stating: this repaints on a timer whether or not anything moved. The
+        // honest version would redraw only on a change, which needs the state
+        // to say when it changed, and `App`'s fields are written directly from
+        // several places. A timer is what can be promised today.
+        if eink {
+            let now = web_sys::window()
+                .and_then(|w| w.performance())
+                .map_or(0.0, |p| p.now());
+            if now - last_paint < EINK_REPAINT_MS {
+                return;
+            }
+            last_paint = now;
+        }
         spacedeck_tui::view::draw(frame, &app_for_draw.borrow());
     });
     Ok(())
 }
+
+/// How long the e-ink mode leaves the screen alone between repaints.
+///
+/// Two seconds: slow enough that a page of text settles and stops ghosting,
+/// fast enough that a job finishing is noticed before you wonder whether the
+/// thing is broken.
+const EINK_REPAINT_MS: f64 = 2_000.0;
+
+/// Whether the page was asked for the e-ink mode.
+///
+/// `?theme=eink`, remembered in `localStorage` afterwards — an e-reader is a
+/// device you come back to, and typing a query parameter on one is unpleasant
+/// enough to be worth doing once. `?theme=` with anything else clears it, so
+/// the setting is reversible from the same place it was set.
+fn eink_requested() -> bool {
+    let Some(window) = web_sys::window() else {
+        return false;
+    };
+    let storage = window.local_storage().ok().flatten();
+    let asked = window
+        .location()
+        .search()
+        .unwrap_or_default()
+        .trim_start_matches('?')
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("theme=").map(ToOwned::to_owned));
+
+    match asked {
+        Some(theme) => {
+            let eink = theme == "eink";
+            if let Some(storage) = &storage {
+                if eink {
+                    let _ = storage.set_item(THEME_KEY, "eink");
+                } else {
+                    let _ = storage.remove_item(THEME_KEY);
+                }
+            }
+            eink
+        }
+        None => storage
+            .and_then(|s| s.get_item(THEME_KEY).ok().flatten())
+            .is_some_and(|t| t == "eink"),
+    }
+}
+
+/// Where the theme choice is kept between visits.
+const THEME_KEY: &str = "spacedeck.theme";
 
 /// The API's base URL, and the bearer token to use with it.
 ///

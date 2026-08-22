@@ -128,7 +128,10 @@ fn discover_read_sites() -> Result<BTreeMap<String, BTreeSet<String>>> {
         };
         visitor.visit_file(&parsed);
 
-        if let Some(line) = visitor.unresolved.first() {
+        // A file that says, in so many words, that its names come from the
+        // operator rather than from the interface.
+        let exempt = text.contains(DYNAMIC_MARKER);
+        if let (false, Some(line)) = (exempt, visitor.unresolved.first()) {
             // Fail-closed: an `env::var(name_from_somewhere)` is a variable this
             // page cannot name, and a page that silently omitted it would be
             // wrong in the one way nobody would notice.
@@ -147,6 +150,21 @@ fn discover_read_sites() -> Result<BTreeMap<String, BTreeSet<String>>> {
 
     Ok(found)
 }
+
+/// The marker that exempts a file from the string-literal rule.
+///
+/// The rule is fail-closed on purpose: an `env::var(name)` whose argument is
+/// computed names a variable this page cannot list, and a page that quietly
+/// omitted one would be wrong in the way nobody notices. But there is one
+/// legitimate shape it cannot express — reading names the *operator* supplied,
+/// which is what `defaults.env_passthrough` is. Those names are configuration,
+/// not a fixed part of the interface, so there is nothing for this page to say
+/// about them beyond the key that supplies them.
+///
+/// A file opts out by carrying this marker, which is a sentence a reader can
+/// find rather than a flag in a build file. Adding one is a decision about the
+/// documented interface, so it should be visible where the code is.
+const DYNAMIC_MARKER: &str = "env-catalog: names come from configuration";
 
 /// Every `.rs` file under a workspace member's `src/`.
 ///
