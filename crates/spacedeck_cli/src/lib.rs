@@ -352,7 +352,8 @@ async fn run_command(cli: &Cli) -> Result<ExitCode, String> {
         Command::Resume(args) => {
             let (config, _) = load(cli)?;
             let hosts = exec_hosts_matching(cli, &args.on)?;
-            job_cmds::resume(cli, args, &hosts, &config).await
+            let resolve = |expression: &str| exec_hosts_matching(cli, expression);
+            job_cmds::resume(cli, args, &hosts, &config, &resolve).await
         }
         Command::Mcp(args) => cmd_mcp(cli, args).await,
         Command::Tui(args) => cmd_tui(cli, args).await,

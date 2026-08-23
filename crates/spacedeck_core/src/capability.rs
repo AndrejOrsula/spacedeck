@@ -60,6 +60,13 @@ if command -v nvidia-smi >/dev/null 2>&1; then echo "gpu=nvidia"
 elif command -v rocm-smi >/dev/null 2>&1; then echo "gpu=rocm"
 elif command -v xpu-smi >/dev/null 2>&1; then echo "gpu=xpu"
 else echo "gpu=none"; fi
+# How many, not only whether. `config check` is what the architecture says keeps inventories
+# honest, and it cannot say a word about `slots = 3` on a one-GPU host without
+# knowing the machine has one. Only nvidia answers today, which is the same
+# vendor table the sampler uses; the others report nothing rather than a guess.
+if command -v nvidia-smi >/dev/null 2>&1; then
+  echo "gpu_count=$(nvidia-smi -L 2>/dev/null | grep -c '^GPU ')"
+fi
 echo "nproc=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)"
 echo "path=$PATH"
 echo "home=$HOME"
@@ -129,6 +136,14 @@ pub struct Capabilities {
     /// GPUs" and "GPUs I cannot see" is one the operator has to be told about
     /// rather than left to infer from an empty column.
     pub gpu_tool: Option<String>,
+    /// How many GPUs the host reports, where a readable vendor tool says.
+    ///
+    /// `None` for a host with no GPUs, and for one whose vendor tool spacedeck
+    /// cannot query yet — the two are different and `gpu_tool` is what tells
+    /// them apart. Present so `config check` can compare the inventory against
+    /// the machine, which the architecture names as the thing that keeps inventories honest
+    /// and which nothing was doing.
+    pub gpu_count: Option<u32>,
     /// Visible processor count.
     pub nproc: u32,
     /// The PATH a payload would see.
@@ -195,6 +210,7 @@ impl Capabilities {
             lingering: get("linger") == "yes",
             kill_user_processes,
             gpu_tool: some("gpu"),
+            gpu_count: get("gpu_count").parse().ok(),
             nproc: get("nproc").parse().unwrap_or(1),
             path: get("path").to_owned(),
             home: get("home").to_owned(),

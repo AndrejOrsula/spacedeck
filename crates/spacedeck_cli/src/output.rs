@@ -197,11 +197,46 @@ pub fn check(json: bool, config: &Config, inventory: &Inventory, probed: &[HostC
 
     report_env_passthrough(config);
 
+    // Before the probe branch, deliberately. This compares two files and needs
+    // no host, so it still answers under `--no-probe` — which is the state an
+    // inventory is usually in when it is wrong.
+    report_addr_drift(inventory);
+
     if probed.is_empty() {
         println!("\ncapabilities: not probed (--no-probe). Job support is unknown until they are.");
         return;
     }
 
+    report_capabilities(inventory, probed);
+}
+
+/// Says where an inventory `addr` and `~/.ssh/config` disagree.
+///
+/// Before the capabilities section, and without needing one: this compares two
+/// files, so it works on a fleet that cannot be reached at all — which is the
+/// state an inventory is usually in when it is wrong.
+fn report_addr_drift(inventory: &Inventory) {
+    let path = crate::config_file::default_ssh_config();
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let ssh = spacedeck::ssh::SshConfigFile::parse(&text);
+    let drift: Vec<(String, String)> = inventory
+        .hosts()
+        .iter()
+        .filter_map(|host| addr_drift(host, &ssh).map(|note| (host.name.clone(), note)))
+        .collect();
+    if drift.is_empty() {
+        return;
+    }
+    println!("\nagainst {}:", path.display());
+    for (host, note) in drift {
+        println!("  ! {host}: {note}");
+    }
+}
+
+/// The per-host capability listing, and where the inventory disagrees with it.
+fn report_capabilities(inventory: &Inventory, probed: &[HostCapabilities]) {
     println!("\ncapabilities (first contact):");
     for entry in probed {
         match (&entry.capabilities, &entry.jobs) {
@@ -231,7 +266,128 @@ pub fn check(json: bool, config: &Config, inventory: &Inventory, probed: &[HostC
         for warning in &entry.warnings {
             println!("      - {warning}");
         }
+        for drift in inventory
+            .get(&entry.host)
+            .zip(entry.capabilities.as_ref())
+            .map(|(host, caps)| inventory_drift(host, caps))
+            .unwrap_or_default()
+        {
+            println!("      ! {drift}");
+        }
     }
+}
+
+/// Where an inventory `addr` disagrees with `~/.ssh/config`.
+///
+/// 04 makes `~/.ssh/config` authoritative for *how* to connect — an alias
+/// carries the `User`, `Port`, `IdentityFile` and `ProxyJump` a host needs —
+/// and an inventory `addr` is the name handed to it. Two ways that goes wrong,
+/// both of which have happened here by hand:
+///
+///   * **The addr is the alias's `HostName` rather than the alias.** It
+///     connects, so nothing looks broken, and every setting the alias carried
+///     is silently dropped. `fieldnode-1` was written where `fieldnode` was
+///     meant, and the alias's `User` and `Port` went with it.
+///   * **The addr is a bare name that matches nothing.** No alias, no dots, so
+///     it goes to the resolver as typed and fails at connect time with a
+///     message about DNS rather than about a typo.
+///
+/// No network. This compares two files, which is why it runs under `--no-probe`
+/// too — the case it exists for is a fleet you cannot reach yet.
+fn addr_drift(host: &spacedeck::Host, ssh: &spacedeck::ssh::SshConfigFile) -> Option<String> {
+    let addr = host.addr.as_str();
+    let is_alias = ssh
+        .entries
+        .iter()
+        .any(|entry| entry.patterns.iter().any(|p| p == addr));
+    if is_alias {
+        return None;
+    }
+
+    // The alias whose `HostName` this addr is. Wildcard patterns are skipped:
+    // `Host *-cluster` is a set of settings rather than a name to connect to.
+    let shadowed = ssh.entries.iter().find(|entry| {
+        entry.hostname.as_deref() == Some(addr)
+            && entry.patterns.iter().any(|p| !p.contains('*') && p != addr)
+    });
+    if let Some(entry) = shadowed {
+        let alias = entry
+            .patterns
+            .iter()
+            .find(|p| !p.contains('*'))
+            .cloned()
+            .unwrap_or_default();
+        return Some(format!(
+            "addr = {addr:?} is what ~/.ssh/config resolves {alias:?} to; using {alias:?} \
+             instead keeps that block's User, Port and ProxyJump"
+        ));
+    }
+
+    // A dotted name or an address is something a resolver can be asked about.
+    // A bare word is not, unless ssh_config knows it.
+    let resolvable = addr.contains('.') || addr.parse::<std::net::IpAddr>().is_ok();
+    if resolvable {
+        return None;
+    }
+    Some(format!(
+        "addr = {addr:?} is neither an ~/.ssh/config alias nor a resolvable name, so it \
+         reaches DNS exactly as typed"
+    ))
+}
+
+/// Where the inventory disagrees with the machine it describes.
+///
+/// The architecture says capacity "remains client-side belief" — the slot mutex enforces
+/// exclusivity per index, so a client claiming `slots/3` on a one-GPU host is
+/// permitted — and then names `config check` as "what keeps inventories
+/// honest". It was not: the check printed the inventory's own numbers back,
+/// which is a listing rather than a check. These are the comparisons it can
+/// actually make.
+///
+/// Reported rather than refused. An inventory is edited by a person who may
+/// know something the probe does not — a card that is about to be fitted, a
+/// host being reinstalled — and this is a check they asked to run.
+fn inventory_drift(
+    host: &spacedeck::Host,
+    caps: &spacedeck::capability::Capabilities,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let readable = caps
+        .gpu_tool
+        .as_deref()
+        .is_some_and(spacedeck::telemetry::gpu_tool_is_readable);
+
+    match caps.gpu_count {
+        Some(found) => {
+            if host.gpus != found {
+                out.push(format!(
+                    "inventory says gpus = {}, the host reports {found}",
+                    host.gpus
+                ));
+            }
+            // The hazard the architecture names by example. More slots than cards is not
+            // wrong by itself — several jobs can share a card, and a GPU-less
+            // host uses slots as plain concurrency — but on a host that has
+            // GPUs it is worth saying out loud.
+            if found > 0 && host.slots > found {
+                out.push(format!(
+                    "inventory says slots = {}, which is more than the {found} GPU(s) here; jobs will share cards",
+                    host.slots
+                ));
+            }
+        }
+        None if host.gpus > 0 && !readable => {
+            // Absent because the vendor tool is one spacedeck cannot query, or
+            // because there is no tool at all. Saying "you claim GPUs and I
+            // found none" would be wrong in the first case.
+            out.push(format!(
+                "inventory says gpus = {}, and this host's GPUs cannot be counted from here",
+                host.gpus
+            ));
+        }
+        None => {}
+    }
+    out
 }
 
 /// Lists inventory hosts.
@@ -370,4 +526,126 @@ fn human_kib(kb: u64) -> String {
         }
     }
     format!("{kb}K")
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::inventory_drift;
+
+    fn host(gpus: u32, slots: u32) -> spacedeck::Host {
+        spacedeck::Host {
+            name: "h".to_owned(),
+            addr: "h".to_owned(),
+            peer_addr: None,
+            tags: Vec::new(),
+            gpus,
+            slots,
+            strict_gpu: false,
+            path: None,
+            state_root: None,
+        }
+    }
+
+    fn caps(tool: Option<&str>, count: Option<u32>) -> spacedeck::capability::Capabilities {
+        let mut c = spacedeck::capability::Capabilities::parse("uname=Linux x86_64\nnproc=8\n");
+        c.gpu_tool = tool.map(ToOwned::to_owned);
+        c.gpu_count = count;
+        c
+    }
+
+    const SSH: &str = "\
+Host fieldnode
+    HostName fieldnode-1
+    User alice
+    Port 2222
+
+Host edge
+    HostName edge
+
+Host *-cluster
+    User bob
+    Port 8022
+";
+
+    fn with_addr(addr: &str) -> spacedeck::Host {
+        let mut h = host(0, 1);
+        h.addr = addr.to_owned();
+        h
+    }
+
+    #[test]
+    fn an_alias_is_what_an_addr_should_be() {
+        let ssh = spacedeck::ssh::SshConfigFile::parse(SSH);
+        assert!(super::addr_drift(&with_addr("fieldnode"), &ssh).is_none());
+        assert!(super::addr_drift(&with_addr("edge"), &ssh).is_none());
+        // A dotted name or an address is something a resolver can answer for,
+        // whether or not ssh_config has heard of it.
+        assert!(super::addr_drift(&with_addr("nas.example.invalid"), &ssh).is_none());
+        assert!(super::addr_drift(&with_addr("192.0.2.1"), &ssh).is_none());
+    }
+
+    #[test]
+    fn writing_the_hostname_instead_of_the_alias_loses_the_alias() {
+        // The mistake made here by hand: `fieldnode-1` connects, so nothing
+        // looks broken, and the alias's User and Port go quietly missing.
+        let ssh = spacedeck::ssh::SshConfigFile::parse(SSH);
+        let note = super::addr_drift(&with_addr("fieldnode-1"), &ssh).unwrap();
+        assert!(note.contains("fieldnode"), "{note}");
+        assert!(note.contains("User, Port and ProxyJump"), "{note}");
+    }
+
+    #[test]
+    fn a_bare_name_that_matches_nothing_is_named_as_such() {
+        let ssh = spacedeck::ssh::SshConfigFile::parse(SSH);
+        let note = super::addr_drift(&with_addr("typo"), &ssh).unwrap();
+        assert!(note.contains("reaches DNS exactly as typed"), "{note}");
+    }
+
+    #[test]
+    fn a_wildcard_block_is_settings_rather_than_a_name() {
+        // `Host *-cluster` carries a User and a Port for a family of aliases.
+        // It is not something to suggest connecting to.
+        let ssh = spacedeck::ssh::SshConfigFile::parse(SSH);
+        let note = super::addr_drift(&with_addr("hpc1-cluster"), &ssh);
+        assert!(
+            note.is_some_and(|n| n.contains("reaches DNS")),
+            "a wildcard must not be offered as an alias to use"
+        );
+    }
+
+    #[test]
+    fn an_inventory_that_matches_the_machine_says_nothing() {
+        assert!(inventory_drift(&host(2, 2), &caps(Some("nvidia"), Some(2))).is_empty());
+        // A GPU-less host uses slots as plain concurrency, so four slots and no
+        // cards is an ordinary configuration rather than a discrepancy.
+        assert!(inventory_drift(&host(0, 4), &caps(Some("none"), Some(0))).is_empty());
+    }
+
+    #[test]
+    fn a_stale_gpu_count_is_named() {
+        let drift = inventory_drift(&host(4, 4), &caps(Some("nvidia"), Some(1)));
+        assert!(drift.iter().any(|d| d.contains("gpus = 4")), "{drift:?}");
+        assert!(drift.iter().any(|d| d.contains("reports 1")), "{drift:?}");
+    }
+
+    #[test]
+    fn more_slots_than_cards_is_the_hazard_03_names_by_example() {
+        // "a client with a stale inventory claiming `slots/3` on a 1-GPU host
+        // is permitted" — the mutex enforces exclusivity per index and has no
+        // opinion about how many indices there are.
+        let drift = inventory_drift(&host(1, 3), &caps(Some("nvidia"), Some(1)));
+        assert!(drift.iter().any(|d| d.contains("slots = 3")), "{drift:?}");
+        assert!(drift.iter().any(|d| d.contains("share cards")), "{drift:?}");
+    }
+
+    #[test]
+    fn a_vendor_we_cannot_count_is_not_reported_as_zero_gpus() {
+        // The difference between "you claim GPUs and there are none" and "you
+        // claim GPUs and I cannot count them" is the whole reason the probe
+        // reports the tool separately from the number.
+        let drift = inventory_drift(&host(2, 2), &caps(Some("rocm"), None));
+        assert_eq!(drift.len(), 1, "{drift:?}");
+        assert!(drift[0].contains("cannot be counted"), "{drift:?}");
+    }
 }

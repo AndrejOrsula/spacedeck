@@ -318,7 +318,8 @@ pub async fn submit(
     let planned = manifest
         .expand(limits.max_jobs_per_manifest)
         .map_err(|e| format!("{}: {e}", args.manifest.display()))?;
-    let hosts = hosts_for(&expression)?;
+    let (hosts, host_sets) =
+        resolve_job_host_sets(&planned, &hosts_for(&expression)?, &expression, hosts_for)?;
 
     if args.plan {
         plan(cli.json, &manifest, &planned, &hosts, &expression);
@@ -369,6 +370,7 @@ pub async fn submit(
             &observer,
             max_parallel,
             args.allow_degraded,
+            host_sets.clone(),
         )
         .await;
     }
@@ -385,6 +387,7 @@ pub async fn submit(
         wait_for_completion: true,
         env_passthrough: config.defaults.env_passthrough.clone(),
         max_tenants: Some(config.limits.max_tenants),
+        host_sets: host_sets.clone(),
     };
     let report = schedule::drain(&client, &hosts, &manifest, &planned, &options, &observer)
         .await
@@ -409,6 +412,80 @@ pub async fn submit(
     } else {
         ExitCode::Success
     })
+}
+
+/// Prints the jobs a resume found already on the fleet.
+///
+/// Its own function only because `resume` reached the line limit; the listing
+/// is what makes a resume readable — it says what it is *not* going to do.
+fn print_already_placed(existing: &[(String, spacedeck::job::JobMeta, spacedeck::job::JobStatus)]) {
+    for (host, meta, status) in existing {
+        println!(
+            "  have  {}  {host:<12}  {status}  {}",
+            meta.job_id,
+            meta.tag.as_deref().unwrap_or("-")
+        );
+    }
+}
+
+/// A host list, and which hosts each `on` expression resolved to.
+type PlacementScope = (
+    Vec<Host>,
+    std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+);
+
+/// Resolves every distinct `on` a manifest's jobs name, and the hosts they need.
+///
+/// A `[job]` block may narrow placement with its own `on`. `expand` puts the
+/// resolved expression on every planned job and placement ignored it, so a job
+/// saying `on = "edge"` went wherever the manifest's set allowed — an existing
+/// test asserted the override was carried, and nothing acted on it.
+///
+/// Two things come out of this. The map placement filters with, and a host list
+/// widened to the *union* of the manifest's set and every job's: a job whose own
+/// `on` names a machine outside the manifest's set is still a job that has to be
+/// placed somewhere, and a host nobody polled has no capacity to offer.
+///
+/// # Errors
+///
+/// Whatever resolving a host-set expression did.
+fn resolve_job_host_sets(
+    planned: &[spacedeck::PlannedJob],
+    manifest_hosts: &[Host],
+    manifest_expression: &str,
+    hosts_for: &dyn Fn(&str) -> Result<Vec<Host>, String>,
+) -> Result<PlacementScope, String> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let mut sets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut hosts = manifest_hosts.to_vec();
+
+    for expression in planned
+        .iter()
+        .map(|job| job.on.clone())
+        .collect::<BTreeSet<_>>()
+    {
+        if expression == manifest_expression {
+            // The ordinary case, and the one worth not paying for: every job
+            // inherits the manifest's set, which is already resolved.
+            sets.insert(
+                expression,
+                manifest_hosts.iter().map(|h| h.name.clone()).collect(),
+            );
+            continue;
+        }
+        let resolved = hosts_for(&expression)?;
+        sets.insert(
+            expression,
+            resolved.iter().map(|h| h.name.clone()).collect(),
+        );
+        for host in resolved {
+            if !hosts.iter().any(|h| h.name == host.name) {
+                hosts.push(host);
+            }
+        }
+    }
+    Ok((hosts, sets))
 }
 
 /// Stores a manifest where `resume` can find it, without ever failing over it.
@@ -452,6 +529,7 @@ async fn submit_without_drain(
     observer: &Printer,
     max_parallel: usize,
     allow_degraded: bool,
+    host_sets: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
 ) -> Result<ExitCode, String> {
     let options = DrainOptions {
         max_parallel,
@@ -465,6 +543,7 @@ async fn submit_without_drain(
         wait_for_completion: false,
         env_passthrough: config.defaults.env_passthrough.clone(),
         max_tenants: Some(config.limits.max_tenants),
+        host_sets,
     };
     let report = schedule::drain(client, hosts, manifest, planned, &options, observer)
         .await
@@ -1414,6 +1493,7 @@ pub async fn resume(
     args: &ResumeArgs,
     hosts: &[Host],
     config: &spacedeck::Config,
+    hosts_for: &dyn Fn(&str) -> Result<Vec<Host>, String>,
 ) -> Result<ExitCode, String> {
     let limits = &config.limits;
     let transport = crate::transport_for(cli)?;
@@ -1479,14 +1559,16 @@ pub async fn resume(
             existing.len(),
             remaining.len()
         );
-        for (host, meta, status) in &existing {
-            println!(
-                "  have  {}  {host:<12}  {status}  {}",
-                meta.job_id,
-                meta.tag.as_deref().unwrap_or("-")
-            );
-        }
+        print_already_placed(&existing);
     }
+
+    // `resume` places the same manifest's jobs, so it resolves the same way: a
+    // job whose own `on` narrows placement narrows it here too. The real
+    // resolver, not a name match against the hosts already in hand — `@queues`
+    // and `%gpu` are expressions, and matching them by name would quietly
+    // resolve to nothing.
+    let (hosts, host_sets) =
+        resolve_job_host_sets(&remaining, hosts, &manifest.manifest.on, hosts_for)?;
 
     if args.plan || remaining.is_empty() {
         if remaining.is_empty() && !cli.json {
@@ -1512,9 +1594,10 @@ pub async fn resume(
         wait_for_completion: true,
         env_passthrough: config.defaults.env_passthrough.clone(),
         max_tenants: Some(config.limits.max_tenants),
+        host_sets: host_sets.clone(),
     };
     let observer = Printer { json: cli.json };
-    let report = schedule::drain(&client, hosts, &manifest, &remaining, &options, &observer)
+    let report = schedule::drain(&client, &hosts, &manifest, &remaining, &options, &observer)
         .await
         .map_err(|e| e.to_string())?;
     summarise(cli.json, &report, remaining.len());

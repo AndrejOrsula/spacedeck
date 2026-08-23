@@ -133,6 +133,18 @@ pub struct DrainOptions {
     /// empty `WANDB_API_KEY` is not the same as an absent one — the first looks
     /// to a library like a credential and fails deep inside it.
     pub env_passthrough: Vec<String>,
+    /// Which hosts each `on` expression resolves to.
+    ///
+    /// A `[job]` block may narrow placement with its own `on`, which `expand`
+    /// resolves onto every planned job — and which placement then ignored
+    /// entirely, so a job saying `on = "edge"` went wherever the *manifest's*
+    /// host set allowed. The expression cannot be resolved here, because
+    /// resolving one needs the inventory and this module has none, so the
+    /// caller resolves each distinct expression once and passes the answer.
+    ///
+    /// An expression with no entry places no restriction. That keeps a caller
+    /// that has nothing to say from accidentally forbidding every host.
+    pub host_sets: BTreeMap<String, std::collections::BTreeSet<String>>,
     /// Cap on zero-slot jobs per host, from `limits.max_tenants`.
     ///
     /// A manifest with `slots_per_job = 0` places jobs the slot mutex cannot
@@ -150,6 +162,7 @@ impl Default for DrainOptions {
             max_placements: None,
             wait_for_completion: true,
             env_passthrough: Vec::new(),
+            host_sets: BTreeMap::new(),
             max_tenants: None,
         }
     }
@@ -376,8 +389,26 @@ async fn place_round(
             break;
         }
         let job = state.queue[0];
-        let Some(host) = choose(job, &room, &mut state.cursor) else {
-            observer.waiting(job.index, "no host with a free slot and the required tags");
+        // A job's own `on` narrows the candidates before anything else looks at
+        // them. Absent an entry the job may go anywhere the manifest's set
+        // reaches, which is what every job without an override wants.
+        let eligible: Vec<Candidate<'_>> = match options.host_sets.get(&job.on) {
+            Some(names) => room
+                .iter()
+                .filter(|candidate| names.contains(&candidate.host.name))
+                .cloned()
+                .collect(),
+            None => room.clone(),
+        };
+        let Some(host) = choose(job, &eligible, &mut state.cursor) else {
+            observer.waiting(
+                job.index,
+                if eligible.is_empty() && !room.is_empty() {
+                    "no host in this job's own `on` set is reachable"
+                } else {
+                    "no host with a free slot and the required tags"
+                },
+            );
             break;
         };
         let host_name = host.name.clone();
@@ -543,6 +574,52 @@ async fn read_capacity<'a>(client: &JobClient<'_>, hosts: &'a [Host]) -> Vec<Can
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_job_s_own_host_set_narrows_the_candidates() {
+        // `[job] on` is a per-job override that `expand` resolves onto every
+        // planned job, and that placement ignored — so a job saying
+        // `on = "edge"` went wherever the *manifest's* set allowed. An existing
+        // test asserted the override was carried; nothing acted on it.
+        //
+        // The filter is applied to the candidate list before `choose` sees it,
+        // which is why this exercises the same shape `place_round` builds.
+        let a = host("a", &[], 4);
+        let b = host("b", &[], 4);
+        let room = [
+            Candidate { host: &a, free: 4 },
+            Candidate { host: &b, free: 4 },
+        ];
+        let job = PlannedJob {
+            index: 0,
+            axes: BTreeMap::new(),
+            slots: 1,
+            require: Vec::new(),
+            on: "b".to_owned(),
+        };
+
+        let allowed: std::collections::BTreeSet<String> = ["b".to_owned()].into_iter().collect();
+        let eligible: Vec<Candidate<'_>> = room
+            .iter()
+            .filter(|c| allowed.contains(&c.host.name))
+            .cloned()
+            .collect();
+        let mut cursor = 0;
+        assert_eq!(
+            choose(&job, &eligible, &mut cursor).map(|h| h.name.as_str()),
+            Some("b"),
+            "the job went outside its own host set"
+        );
+
+        // And a set that matches nothing leaves nothing to choose, rather than
+        // silently falling back to the wider list.
+        let none: Vec<Candidate<'_>> = room
+            .iter()
+            .filter(|c| c.host.name == "nowhere")
+            .cloned()
+            .collect();
+        assert!(choose(&job, &none, &mut cursor).is_none());
+    }
 
     fn host(name: &str, tags: &[&str], slots: u32) -> Host {
         Host {
