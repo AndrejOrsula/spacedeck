@@ -513,6 +513,7 @@ $ spacedeck config init [OPTIONS]
 | Option | Description |
 |--------|-------------|
 | `--ssh-config <PATH>` | Where to read SSH configuration from |
+| `--write` | Write the proposal to the configuration path instead of printing it.<br><br>Refuses to overwrite an existing file. The design asks for onboarding that takes minutes, and "print this and work out where it goes yourself" is the step people get wrong; clobbering a curated inventory is the mistake that would make it worse.<br><br>Default: `false` |
 | `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |

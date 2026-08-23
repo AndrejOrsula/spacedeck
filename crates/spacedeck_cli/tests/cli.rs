@@ -206,6 +206,23 @@ fn the_json_error_shape_is_still_json_when_the_command_fails() {
 }
 
 #[test]
+fn config_init_answers_json_with_an_envelope() {
+    // `docs/automation.md` opens with "every command takes `--json`, and there
+    // are exactly two shapes to learn". This one printed raw TOML under the
+    // flag, so an agent following that sentence got a parse error from the one
+    // command it would run first.
+    let out = spacedeck(&["--json", "config", "init", "--ssh-config", "/dev/null"]);
+    assert_eq!(out.status.code(), Some(0));
+    let body: serde_json::Value =
+        serde_json::from_str(stdout(&out).trim()).expect("--json config init must emit JSON");
+    assert_eq!(body["schema"], "spacedeck/v1");
+    assert_eq!(body["command"], "config init");
+    // The TOML is a field, not the document.
+    assert!(body["proposal"].is_string());
+    assert!(body["summary"]["accepted"].is_number());
+}
+
+#[test]
 fn config_init_never_imports_a_wildcard_as_a_grant() {
     // Its own directory, so it cannot collide with another test's fixture.
     let dir = std::env::temp_dir().join(format!(

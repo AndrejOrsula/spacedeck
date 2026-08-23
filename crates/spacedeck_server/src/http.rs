@@ -441,6 +441,14 @@ async fn jobs(
                 "job_id": observation.id,
                 "host": host.name,
                 "status": observation.reconcile(&report.boot_id).to_string(),
+                // The label and the manifest, which `HttpOps` has always read
+                // from this response and which this response never sent — so
+                // the Jobs view showed them in the terminal build and left the
+                // columns empty in the browser. The poll carries both now, so
+                // they cost nothing to include.
+                "tag": observation.tag,
+                "manifest_id": observation.manifest,
+                "gang_id": observation.gang,
             }));
         }
     }

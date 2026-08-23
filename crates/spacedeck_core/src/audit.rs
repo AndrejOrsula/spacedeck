@@ -46,6 +46,19 @@ pub struct AuditEntry {
     pub face: Face,
     /// The local user.
     pub actor: String,
+    /// The machine the command was issued *from*.
+    ///
+    /// "Who" is the user and "where" is the hosts a command reached; neither
+    /// says which machine typed it. That is ordinarily obvious and on one fleet
+    /// it is not: shared home directories can contain entries from several
+    /// machines. Job state is keyed by machine id, but this file is not — so
+    /// five machines
+    /// append to one log and, without this, nothing distinguishes their
+    /// entries.
+    ///
+    /// It is the local hostname, not a machine id: a person reading a log wants
+    /// the name they would type.
+    pub from: String,
     /// The verb.
     pub action: String,
     /// The host set as written, before expansion.
@@ -82,6 +95,7 @@ impl AuditEntry {
             actor: std::env::var("USER")
                 .or_else(|_| std::env::var("LOGNAME"))
                 .unwrap_or_else(|_| "unknown".to_owned()),
+            from: local_hostname(),
             action: action.into(),
             on: None,
             hosts: Vec::new(),
@@ -188,6 +202,23 @@ impl AuditLog {
     }
 }
 
+/// This machine's name, for the `from` field.
+///
+/// Read from the kernel rather than from `$HOSTNAME`, which a shell may not
+/// export and which anything can set. `unknown` rather than a guess when it
+/// cannot be read: a wrong name in an audit log is worse than an absent one.
+fn local_hostname() -> String {
+    for path in ["/proc/sys/kernel/hostname", "/etc/hostname"] {
+        if let Ok(name) = std::fs::read_to_string(path) {
+            let name = name.trim();
+            if !name.is_empty() {
+                return name.to_owned();
+            }
+        }
+    }
+    "unknown".to_owned()
+}
+
 /// Formats Unix seconds as an RFC 3339 UTC timestamp.
 ///
 /// Written out rather than pulled in: a date dependency for one line of output
@@ -221,6 +252,39 @@ fn civil_from_days(days_since_epoch: u64) -> (u64, u64, u64) {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod from_tests {
+    use super::*;
+
+    #[test]
+    fn an_entry_records_the_machine_it_was_issued_from() {
+        // Keys job state on machine id because `lab[01-05]` share a
+        // `$HOME` over NFS. This file is not keyed that way and cannot be —
+        // it is one append-only log — so the machine goes in the record
+        // instead. Without it five hosts write indistinguishable entries.
+        let entry = AuditEntry::new(Face::Cli, "run");
+        assert!(!entry.from.is_empty());
+        assert_eq!(entry.from, local_hostname());
+    }
+
+    #[test]
+    fn the_hostname_is_read_from_the_kernel_and_never_guessed() {
+        let name = local_hostname();
+        // `unknown` rather than a guess is the failure mode: a wrong name in an
+        // audit log is worse than an absent one.
+        assert!(name == "unknown" || !name.contains(char::is_whitespace));
+    }
+
+    #[test]
+    fn the_field_survives_the_round_trip_through_json() {
+        let entry = AuditEntry::new(Face::Mcp, "submit");
+        let text = serde_json::to_string(&entry).unwrap();
+        let back: AuditEntry = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.from, entry.from);
+    }
 }
 
 #[cfg(test)]

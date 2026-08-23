@@ -974,7 +974,13 @@ pub async fn logs(cli: &crate::Cli, args: &LogArgs, hosts: &[Host]) -> Result<Ex
         if behind {
             continue;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        tokio::select! {
+            () = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+            _ = tokio::signal::ctrl_c() => {
+                close_stream(cli, 1);
+                return Ok(ExitCode::Cancelled);
+            }
+        }
         status = client
             .status(host, &id)
             .await
@@ -1270,15 +1276,43 @@ pub async fn sync(
                 hosts.len()
             );
         }
-        return sync::watch(&paths, || async {
-            let _ = run_profile(cli, &args.profile, profile, &hosts, false).await;
-        })
-        .await
-        .map(|()| ExitCode::Success)
-        .map_err(|e| e.to_string());
+        // Ctrl-C is how a watch ends, so it is an outcome rather than a
+        // death: without this the default disposition killed the process, no
+        // closing `summary` was written, and the exit code was the shell's 130
+        // rather than the 4 that the CLI spec's table calls "cancelled by user/signal".
+        return tokio::select! {
+            result = sync::watch(&paths, || async {
+                let _ = run_profile(cli, &args.profile, profile, &hosts, false).await;
+            }) => result.map(|()| ExitCode::Success).map_err(|e| e.to_string()),
+            _ = tokio::signal::ctrl_c() => {
+                close_stream(cli, hosts.len());
+                Ok(ExitCode::Cancelled)
+            }
+        };
     }
 
     run_profile(cli, &args.profile, profile, &hosts, args.plan).await
+}
+
+/// Writes the `summary` line that closes an NDJSON stream.
+///
+/// Every stream is documented as "closed by a final `summary`", and the two
+/// watches that ran until Ctrl-C closed with nothing at all — the signal's
+/// default disposition killed the process mid-stream, so a reader saw the
+/// output stop and had no way to tell that from a broken pipe.
+fn close_stream(cli: &crate::Cli, total: usize) {
+    if !cli.json {
+        return;
+    }
+    println!(
+        "{}",
+        serde_json::json!({
+            "schema": spacedeck::contract::SCHEMA,
+            "type": "summary",
+            "ok": false,
+            "summary": { "total": total, "cancelled": total },
+        })
+    );
 }
 
 /// Expands a leading `~` against `$HOME`.

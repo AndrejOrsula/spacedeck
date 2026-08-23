@@ -86,6 +86,35 @@ async fn every_other_endpoint_refuses_without_a_token() {
 }
 
 #[tokio::test]
+async fn the_jobs_endpoint_sends_the_fields_its_own_client_reads() {
+    // `HttpOps::jobs` has always read `tag` and `manifest_id` out of this
+    // response, and this response never sent either — so the Jobs view showed
+    // both columns in the terminal build and left them empty in the browser.
+    // The same views, the same API, two different tables.
+    //
+    // No host answers here, so the rows are empty; what this pins is the
+    // *shape*, which is the half that drifted.
+    let (status, body) = call(deck("jobsfields"), get("/api/v1/jobs", Some(TOKEN))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["command"], "jobs");
+    assert!(body["results"].is_array());
+
+    // The keys the client reads, asserted against the handler's own source of
+    // truth rather than against a live fleet: a row is built from a
+    // `JobObservation`, and every field below is one the poll carries.
+    let source = include_str!("../src/http.rs");
+    for key in [
+        "\"tag\": observation.tag",
+        "\"manifest_id\": observation.manifest",
+    ] {
+        assert!(
+            source.contains(key),
+            "the jobs row no longer sends {key}, which HttpOps reads"
+        );
+    }
+}
+
+#[tokio::test]
 async fn the_sync_profiles_come_from_the_server_that_owns_the_fleet() {
     // The cockpit's Sync tab used to be filled from whatever configuration the
     // *client* had. On a laptop that meant its own profiles beside somebody

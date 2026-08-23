@@ -269,6 +269,15 @@ enum ConfigCommand {
         /// Where to read SSH configuration from.
         #[arg(long, value_name = "PATH")]
         ssh_config: Option<std::path::PathBuf>,
+
+        /// Write the proposal to the configuration path instead of printing it.
+        ///
+        /// Refuses to overwrite an existing file. The design asks for onboarding that
+        /// takes minutes, and "print this and work out where it goes yourself"
+        /// is the step people get wrong; clobbering a curated inventory is the
+        /// mistake that would make it worse.
+        #[arg(long)]
+        write: bool,
     },
 }
 
@@ -347,44 +356,60 @@ async fn run_command(cli: &Cli) -> Result<ExitCode, String> {
         }
         Command::Cancel(args) => {
             let hosts = hosts_matching(cli, &args.on)?;
-            job_cmds::cancel(cli, args, &hosts).await
+            let code = job_cmds::cancel(cli, args, &hosts).await?;
+            record_action(
+                "cancel",
+                &args.on,
+                &hosts,
+                vec![cancel_selector(args)],
+                args.plan,
+            );
+            Ok(code)
         }
         Command::Resume(args) => {
             let (config, _) = load(cli)?;
             let hosts = exec_hosts_matching(cli, &args.on)?;
             let resolve = |expression: &str| exec_hosts_matching(cli, expression);
-            job_cmds::resume(cli, args, &hosts, &config, &resolve).await
+            let code = job_cmds::resume(cli, args, &hosts, &config, &resolve).await?;
+            record_action(
+                "resume",
+                &args.on,
+                &hosts,
+                vec![args.manifest_id.clone()],
+                args.plan,
+            );
+            Ok(code)
         }
         Command::Mcp(args) => cmd_mcp(cli, args).await,
         Command::Tui(args) => cmd_tui(cli, args).await,
         Command::Serve(args) => cmd_serve(cli, args).await,
         Command::Watch(args) => {
             let hosts = hosts_matching(cli, &args.on)?;
-            job_cmds::watch(cli, args, &hosts).await
+            let code = job_cmds::watch(cli, args, &hosts).await?;
+            record_action("watch", &args.on, &hosts, vec![args.gang_id.clone()], false);
+            Ok(code)
         }
-        // The session verbs are read-only, so they use the plain resolver: a
-        // host tagged `no-exec` is somewhere not to *run* things, not somewhere
-        // to pretend nobody is working.
-        Command::Sessions(args) => {
-            let hosts = hosts_matching(cli, &args.on)?;
-            session_cmds::list(cli, args, &hosts).await
-        }
-        Command::Peek(args) => {
-            let hosts = hosts_matching(cli, "@all")?;
-            session_cmds::peek(cli, args, &hosts).await
-        }
-        Command::WatchSession(args) => {
-            let hosts = hosts_matching(cli, "@all")?;
-            session_cmds::watch_session(cli, args, &hosts).await
-        }
-        Command::Attach(args) => {
-            let hosts = hosts_matching(cli, "@all")?;
-            session_cmds::attach(cli, args, &hosts).await
+        Command::Sessions(_) | Command::Peek(_) | Command::WatchSession(_) | Command::Attach(_) => {
+            run_session_command(cli).await
         }
         Command::Sync(args) => {
             let (config, _) = load(cli)?;
             let resolve = |expression: &str| hosts_matching(cli, expression);
-            job_cmds::sync(cli, args, &config, &resolve).await
+            let code = job_cmds::sync(cli, args, &config, &resolve).await?;
+            let hosts = args
+                .on
+                .as_deref()
+                .map(|on| hosts_matching(cli, on))
+                .transpose()?
+                .unwrap_or_default();
+            record_action(
+                "sync",
+                args.on.as_deref().unwrap_or("<profile>"),
+                &hosts,
+                vec![args.profile.clone()],
+                args.plan,
+            );
+            Ok(code)
         }
         Command::Config(sub) => cmd_config(cli, sub).await,
     }
@@ -661,7 +686,7 @@ async fn cmd_status(cli: &Cli, args: &StatusArgs, gpus_only: bool) -> Result<Exi
         taken.retain(|s| !s.gpus.is_empty());
     }
     if args.free {
-        taken.retain(spacedeck::telemetry::HostSample::looks_free);
+        retain_placement_candidates(&transport, &hosts, &mut taken).await;
     }
 
     let unreachable = taken.iter().filter(|s| !s.reachable).count();
@@ -678,6 +703,43 @@ async fn cmd_status(cli: &Cli, args: &StatusArgs, gpus_only: bool) -> Result<Exi
     })
 }
 
+/// Narrows a telemetry sweep to the hosts a job could actually be placed on.
+///
+/// The MCP spec calls `status --free` and `gpus --free` the CLI twins of the MCP
+/// `free_slots` tool, and they were not twins: `free_slots` reads slot leases
+/// from the targets, while `--free` asked only `HostSample::looks_free`, whose
+/// own documentation says it "cannot see a slot lease". So a host whose every
+/// slot was leased but whose cards happened to be idle at that instant was
+/// reported as free by one and as full by the other — and the one that says
+/// full is the one placement believes.
+///
+/// Both conditions now, because they answer different questions and a candidate
+/// needs both to be true: a lease is what placement consults, and the telemetry
+/// check is what notices a colleague's work that holds no lease at all.
+///
+/// A host that could not be asked is not a candidate. Reporting one as free on
+/// the strength of not knowing is the shape of wrong answer that gets a job
+/// placed onto a busy card.
+async fn retain_placement_candidates(
+    transport: &dyn spacedeck::transport::Transport,
+    hosts: &[spacedeck::Host],
+    taken: &mut Vec<spacedeck::telemetry::HostSample>,
+) {
+    use std::collections::BTreeMap;
+
+    let client = spacedeck::jobs::JobClient::new(transport);
+    let mut free: BTreeMap<String, u32> = BTreeMap::new();
+    for host in hosts {
+        if let Ok(occupancy) = client.occupancy(host).await {
+            free.insert(host.name.clone(), occupancy.free());
+        }
+    }
+    taken.retain(|sample| {
+        spacedeck::telemetry::HostSample::looks_free(sample)
+            && free.get(&sample.host).copied().unwrap_or(0) > 0
+    });
+}
+
 /// Samples on a timer, emitting NDJSON until interrupted.
 ///
 /// `--watch` is a streaming verb, so it emits the NDJSON shape whether
@@ -685,9 +747,10 @@ async fn cmd_status(cli: &Cli, args: &StatusArgs, gpus_only: bool) -> Result<Exi
 /// stream without buffering it to completion, which is the one thing a watch
 /// must not do.
 ///
-/// Interruption is normal completion here, not a cancellation: the exit code
-/// reports the last tick's reachability, the same classification the one-shot
-/// form would give.
+/// Interruption is the only way a watch ends, and the CLI spec's exit table calls that
+/// `cancelled`, so that is what it returns. The last tick's own counts go in
+/// the closing `summary`, which is where a reader can see whether the fleet was
+/// healthy when they stopped looking.
 async fn watch_status(
     sampler: &Sampler,
     transport: &dyn spacedeck::transport::Transport,
@@ -697,7 +760,11 @@ async fn watch_status(
     gpus_only: bool,
 ) -> Result<ExitCode, String> {
     let interval = parse_duration(&args.interval)?;
-    let mut last;
+    // The loop has exactly one exit, and it is Ctrl-C. Nothing else ends a
+    // watch, which is why there is no "how did the last tick score" to return:
+    // the answer is always "you stopped it", and the tick's own numbers go in
+    // the closing summary where a reader can see them.
+    let mut counts;
 
     loop {
         let mut taken = sampler
@@ -707,7 +774,7 @@ async fn watch_status(
             taken.retain(|s| !s.gpus.is_empty());
         }
         if args.free {
-            taken.retain(spacedeck::telemetry::HostSample::looks_free);
+            retain_placement_candidates(transport, hosts, &mut taken).await;
         }
 
         for sample in &taken {
@@ -715,12 +782,17 @@ async fn watch_status(
         }
 
         let unreachable = taken.iter().filter(|s| !s.reachable).count();
-        last = if taken.is_empty() || unreachable == 0 {
-            ExitCode::Success
-        } else if unreachable == taken.len() {
-            ExitCode::TotalFailure
-        } else {
-            ExitCode::PartialFailure
+        // The closing summary reports the last tick, not the host count. It
+        // used to say `total: hosts.len(), ok: hosts.len()` — every host
+        // succeeded, whatever the tick had actually found — so a watch over a
+        // fleet with three machines down closed by claiming all five were fine,
+        // and contradicted the exit code computed from the same numbers one
+        // line above.
+        counts = spacedeck::contract::Summary {
+            total: taken.len(),
+            ok: taken.len() - unreachable,
+            unreachable,
+            ..spacedeck::contract::Summary::default()
         };
 
         tokio::select! {
@@ -729,14 +801,12 @@ async fn watch_status(
         }
     }
 
-    output::stream_event(&spacedeck::contract::StreamEvent::summary(
-        spacedeck::contract::Summary {
-            total: hosts.len(),
-            ok: hosts.len(),
-            ..spacedeck::contract::Summary::default()
-        },
-    ));
-    Ok(last)
+    output::stream_event(&spacedeck::contract::StreamEvent::summary(counts));
+    // The CLI spec's exit table says 4 is "cancelled by user/signal". A watch used to
+    // return whatever its last tick scored, so a script could not tell "the
+    // fleet is healthy" from "I stopped looking" — and the two are the same
+    // number whenever the fleet happens to be fine.
+    Ok(ExitCode::Cancelled)
 }
 
 async fn cmd_ping(cli: &Cli, args: &PingArgs) -> Result<ExitCode, String> {
@@ -813,14 +883,48 @@ async fn cmd_config(cli: &Cli, sub: &ConfigCommand) -> Result<ExitCode, String> 
             }
             Ok(ExitCode::Success)
         }
-        ConfigCommand::Init { ssh_config } => {
+        ConfigCommand::Init { ssh_config, write } => {
             let path = ssh_config
                 .clone()
                 .unwrap_or_else(config_file::default_ssh_config);
             let text = std::fs::read_to_string(&path)
                 .map_err(|e| format!("could not read {}: {e}", path.display()))?;
             let proposal = config_file::propose_inventory(&text);
-            print!("{}", proposal.rendered);
+
+            let written = if *write {
+                Some(write_proposal(cli, &proposal.rendered)?)
+            } else {
+                None
+            };
+
+            if cli.json {
+                // `--json` returns the envelope every other command returns.
+                // This one used to print raw TOML under the flag, so an agent
+                // following the first paragraph of `docs/automation.md` — "every
+                // command takes `--json`, and there are exactly two shapes" —
+                // got a parse error from the one command it would run first.
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "schema": spacedeck::contract::SCHEMA,
+                        "ok": true,
+                        "command": "config init",
+                        "source": path.display().to_string(),
+                        "written_to": written.as_ref().map(|p: &std::path::PathBuf| p.display().to_string()),
+                        "proposal": proposal.rendered,
+                        "summary": {
+                            "accepted": proposal.accepted,
+                            "skipped": proposal.skipped,
+                        },
+                    })
+                );
+                return Ok(ExitCode::Success);
+            }
+
+            match &written {
+                Some(path) => println!("spacedeck: wrote {}", path.display()),
+                None => print!("{}", proposal.rendered),
+            }
             eprintln!(
                 "spacedeck: proposed {} host(s); {} entry/entries were left commented out \
                  because an uncurated import would put them inside @all",
@@ -829,6 +933,40 @@ async fn cmd_config(cli: &Cli, sub: &ConfigCommand) -> Result<ExitCode, String> 
             Ok(ExitCode::Success)
         }
     }
+}
+
+/// Writes a proposed inventory, refusing to overwrite one that exists.
+///
+/// A curated inventory is the product of reading every entry and deciding what
+/// each host is; replacing it with a fresh import is destroying exactly that
+/// work. So this creates and never truncates, and says what to do instead.
+///
+/// # Errors
+///
+/// When the path is taken, or the write fails.
+fn write_proposal(cli: &Cli, rendered: &str) -> Result<std::path::PathBuf, String> {
+    use std::io::Write as _;
+
+    let path = config_file::path(cli.config.as_deref())?;
+    if path.exists() {
+        return Err(format!(
+            "{} already exists; `config init` will not overwrite a curated inventory. \
+             Print it instead and merge what you want: `spacedeck config init`",
+            path.display()
+        ));
+    }
+    if let Some(parent) = path.parent() {
+        spacedeck::statedir::create_private_dir(parent)
+            .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&path)
+        .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+    file.write_all(rendered.as_bytes())
+        .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+    Ok(path)
 }
 
 /// Maps resolved names onto inventory hosts, honouring the blast-radius cap.
@@ -869,6 +1007,74 @@ fn resolve_hosts(
                 })
         })
         .collect())
+}
+
+/// The four session verbs, which share one property worth grouping them
+/// for: they are read-only, so they use the plain resolver.
+///
+/// A host tagged `no-exec` is somewhere not to *run* things, not somewhere to
+/// pretend nobody is working.
+async fn run_session_command(cli: &Cli) -> Result<ExitCode, String> {
+    match &cli.command {
+        Command::Sessions(args) => {
+            let hosts = hosts_matching(cli, &args.on)?;
+            session_cmds::list(cli, args, &hosts).await
+        }
+        Command::Peek(args) => {
+            let hosts = hosts_matching(cli, "@all")?;
+            session_cmds::peek(cli, args, &hosts).await
+        }
+        Command::WatchSession(args) => {
+            let hosts = hosts_matching(cli, "@all")?;
+            session_cmds::watch_session(cli, args, &hosts).await
+        }
+        Command::Attach(args) => {
+            let hosts = hosts_matching(cli, "@all")?;
+            session_cmds::attach(cli, args, &hosts).await
+        }
+        // Total rather than `unreachable!`: the dispatch above is the only
+        // caller today, and a panic reached by editing one match arm is a
+        // worse way to find that out than a message.
+        other => Err(format!(
+            "internal: {other:?} is not a session verb; this is a dispatch bug"
+        )),
+    }
+}
+
+/// Records one mutating action on the CLI face.
+///
+/// The architecture says "every mutating action appends to
+/// `~/.local/state/spacedeck/audit.jsonl`", and only `run` and `submit` did —
+/// so a `cancel` that killed a six-hour job left no trace, while the *same*
+/// cancel issued over MCP left one. An audit trail with holes in it is worse
+/// than none, because its silence reads as "nothing happened".
+///
+/// A `--plan` is recorded too, marked as such: knowing that somebody looked is
+/// part of the trail, and `AuditEntry::plan_only` exists to say it without
+/// implying anything ran.
+fn record_action(action: &str, on: &str, hosts: &[spacedeck::Host], argv: Vec<String>, plan: bool) {
+    let mut entry = AuditEntry::new(Face::Cli, action)
+        .on(on)
+        .hosts(hosts.iter().map(|h| h.name.clone()))
+        .argv(argv);
+    if plan {
+        entry = entry.plan_only();
+    }
+    record(&entry);
+}
+
+/// The cancel selector, as one argv element for the audit trail.
+fn cancel_selector(args: &job_cmds::CancelArgs) -> String {
+    if let Some(id) = &args.id {
+        return id.clone();
+    }
+    if let Some(manifest) = &args.manifest {
+        return format!("--manifest {manifest}");
+    }
+    if let Some(gang) = &args.gang {
+        return format!("--gang {gang}");
+    }
+    "--all-mine".to_owned()
 }
 
 /// Appends one audit record, reporting a failure without aborting.
