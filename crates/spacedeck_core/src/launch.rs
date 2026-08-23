@@ -1307,6 +1307,67 @@ pub fn occupancy_script(state_root: &StateRoot) -> String {
     s
 }
 
+/// Removes finished job directories older than `days`.
+///
+/// The architecture says "job dirs older than a retention window are garbage-collected on
+/// next contact", and nothing collected anything. Two consequences, and the
+/// second is the one that matters: a host accumulates every job directory it
+/// has ever run, each holding logs capped at 256 MiB — and each holding the
+/// mode-0600 `env` file, so a forwarded `WANDB_API_KEY` sits at rest on every
+/// target indefinitely. The architecture's own caveat bounds that exposure by "the retention
+/// window", which did not exist.
+///
+/// Three guards, because this deletes things:
+///
+/// * **Only directories the supervisor marked `ended`.** That file is written
+///   in the epilogue, after the payload's process group has drained, so its
+///   presence means the job is over — not merely that its status looks
+///   terminal to a reader.
+/// * **Never anything in the active index.** A belt-and-braces second check:
+///   an active entry and a missing `ended` should coincide, and if they ever
+///   disagree the safe reading is "still running".
+/// * **Age from `find -mtime`, in whole days.** `-mtime` is POSIX; `-mmin` is
+///   not, and `stat`'s format flags differ between GNU and BSD — this module
+///   avoids both elsewhere and avoids them here.
+#[must_use]
+pub fn prune_script(state_root: &StateRoot, days: u32) -> String {
+    let mut s = String::new();
+    let _ = writeln!(s, "SD_STATE={}", sh_quote(state_root.path()));
+    let _ = writeln!(s, "SD_N=0");
+    let _ = writeln!(s, "if [ -d \"$SD_STATE/jobs\" ]; then");
+    let _ = writeln!(s, "  for SD_D in \"$SD_STATE/jobs/\"*; do");
+    let _ = writeln!(s, "    [ -d \"$SD_D\" ] || continue");
+    let _ = writeln!(s, "    SD_J=${{SD_D##*/}}");
+    // Still indexed as active: leave it alone whatever its age.
+    let _ = writeln!(
+        s,
+        "    [ -e \"$SD_STATE/{}/$SD_J\" ] && continue",
+        crate::job::ACTIVE_DIR
+    );
+    // No `ended` file: the supervisor never finished, so this is either a live
+    // job or one whose outcome is still worth reading.
+    let _ = writeln!(s, "    [ -f \"$SD_D/ended\" ] || continue");
+    let _ = writeln!(
+        s,
+        "    [ -n \"$(find \"$SD_D/ended\" -mtime +{days} 2>/dev/null)\" ] || continue"
+    );
+    let _ = writeln!(s, "    rm -rf \"$SD_D\" 2>/dev/null && SD_N=$((SD_N + 1))");
+    let _ = writeln!(s, "  done");
+    let _ = writeln!(s, "fi");
+    let _ = writeln!(s, "printf 'pruned=%s\\n' \"$SD_N\"");
+    s
+}
+
+/// Parses [`prune_script`] output.
+#[must_use]
+pub fn parse_prune(stdout: &str) -> usize {
+    stdout
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("pruned="))
+        .and_then(|n| n.trim().parse().ok())
+        .unwrap_or(0)
+}
+
 /// Lists GPU compute processes and this user's job process groups, together.
 ///
 /// `strict_gpu = true` is Q-CLI reference's settled answer: refuse a slot when a foreign

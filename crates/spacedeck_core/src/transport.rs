@@ -90,14 +90,30 @@ impl TransportError {
         }
     }
 
-    /// Whether retrying could plausibly succeed.
+    /// Whether retrying could plausibly succeed *and* could not repeat work.
     ///
-    /// Authentication failures are deliberately not retryable: repeating them
+    /// Only `Unreachable`, which means no connection was established and so the
+    /// command demonstrably never ran.
+    ///
+    /// **A timeout is deliberately not retryable**, and it used to be. The
+    /// timeout wraps the whole exec — connection *and* execution — so a host
+    /// that took too long may well be one where the command is running right
+    /// now. Retrying then starts a second copy: `--retries 3` on a `git pull`
+    /// that took a moment too long is three of them. The flag's own help has
+    /// always said "retry a host that was **unreachable** this many times", so
+    /// this is the behaviour the documentation already described.
+    ///
+    /// The connection-phase timeout is genuinely safe to retry and is
+    /// indistinguishable from the other kind at this level, so both are
+    /// refused. Failing closed costs a retry that would have worked; failing
+    /// open costs a command that ran twice.
+    ///
+    /// Authentication failures are not retryable either: repeating them
     /// achieves nothing and, on hosts with lockout policies, achieves something
     /// worse than nothing.
     #[must_use]
     pub fn is_retryable(&self) -> bool {
-        matches!(self, Self::Unreachable { .. } | Self::TimedOut { .. })
+        matches!(self, Self::Unreachable { .. })
     }
 }
 
@@ -206,6 +222,49 @@ impl Transport for LocalTransport {
                 stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
             })
         })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod retry_tests {
+    use super::*;
+
+    #[test]
+    fn only_an_unestablished_connection_is_retried() {
+        // The rule is not "could this succeed next time" but "could this have
+        // already run". A host that was never reached demonstrably did not run
+        // the command; every other failure might have.
+        assert!(TransportError::Unreachable {
+            host: "h".to_owned(),
+            message: "no route".to_owned(),
+        }
+        .is_retryable());
+
+        // A timeout wraps connection *and* execution, so the command may be
+        // running right now. `--retries 3` on a `git pull` that took a moment
+        // too long used to mean three of them.
+        assert!(!TransportError::TimedOut {
+            host: "h".to_owned(),
+            timeout_ms: 30_000,
+        }
+        .is_retryable());
+
+        // Repeating an auth failure achieves nothing, and on a host with a
+        // lockout policy achieves something worse.
+        assert!(!TransportError::AuthFailed {
+            host: "h".to_owned(),
+            message: "denied".to_owned(),
+        }
+        .is_retryable());
+
+        // The command was rejected before it started, but this variant is also
+        // what a chained-ProxyJump refusal uses — retrying either is pointless.
+        assert!(!TransportError::ExecFailed {
+            host: "h".to_owned(),
+            message: "no channel".to_owned(),
+        }
+        .is_retryable());
     }
 }
 

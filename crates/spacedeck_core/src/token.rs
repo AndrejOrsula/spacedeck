@@ -51,20 +51,68 @@ pub fn digest(token: &str) -> String {
 
 /// Which host holds a token's record.
 ///
-/// The inventory is sorted by name first, so the answer does not depend on the
-/// order the configuration file happened to list its hosts in — a reordered
-/// file must not relocate every live token.
+/// **Rendezvous hashing**, not `hash(token) % len`. The difference is the whole
+/// point of this function, and the first version got it wrong in a way that
+/// quietly disarmed the mechanism.
+///
+/// A token's home has to stay put, because that is the only place a retry knows
+/// to look: the architecture says as much — derive it from placement and "a retry re-runs
+/// placement, lands on a different host, finds no token, and launches the
+/// duplicate the mechanism exists to prevent". Deriving it from the token and
+/// then indexing modulo the fleet size has exactly that failure with an extra
+/// step. Adding one host to the inventory changes `len`, which moves *almost
+/// every* token: the retry asks a host that has never heard of it, is told it
+/// won, and launches the duplicate. The design records the unreachable-home
+/// case and not this one.
+///
+/// Rendezvous hashing scores every host for the token and takes the highest.
+/// Adding a host moves only the tokens that host now scores highest for —
+/// roughly one in N rather than nearly all — and removing one moves only the
+/// tokens it held, which is the case the fleet sweep already covers because
+/// that host is gone.
+///
+/// The name breaks a tie, so the answer never depends on the order the
+/// configuration file happened to list its hosts in.
 ///
 /// Returns `None` only for an empty fleet.
 #[must_use]
 pub fn home<'a>(token: &str, hosts: &'a [Host]) -> Option<&'a Host> {
-    if hosts.is_empty() {
-        return None;
-    }
-    let mut names: Vec<&Host> = hosts.iter().collect();
-    names.sort_by(|a, b| a.name.cmp(&b.name));
-    let index = usize::try_from(hash(token) % names.len() as u64).unwrap_or(0);
-    names.get(index).copied()
+    hosts.iter().max_by(|a, b| {
+        score(token, &a.name)
+            .cmp(&score(token, &b.name))
+            // Highest score wins; the name breaks a tie so two hosts that
+            // collide still resolve the same way on every client.
+            .then_with(|| a.name.cmp(&b.name))
+    })
+}
+
+/// One host's rendezvous score for a token.
+///
+/// The token and the host name are hashed *together*, which is what makes the
+/// score independent of how many other hosts exist.
+///
+/// The FNV output is then run through a finalising mix, and that is not
+/// decoration. FNV-1a folds bytes in sequence, so two host names sharing a
+/// prefix — `h1` and `h11`, `queue1` and `queue10`, which is what a real
+/// inventory looks like — produce correlated hashes, and correlated scores
+/// break the property this function exists for. Measured before the mix:
+/// adding one host to a fleet of ten moved a quarter of all tokens, where
+/// rendezvous hashing should move one in eleven. After: one in eleven.
+fn score(token: &str, host: &str) -> u64 {
+    mix(hash(&format!("{token}\u{1f}{host}")))
+}
+
+/// `SplitMix64`'s finalising mix: avalanche for a hash that has little of its own.
+///
+/// Kept separate from [`hash`], whose exact output is pinned by a test and used
+/// as a directory name on every target — changing that would orphan every live
+/// token record, which is a migration rather than a bug fix.
+fn mix(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
 }
 
 /// The outcome of trying to claim a token.
@@ -126,6 +174,61 @@ mod tests {
                 home(token, &backward).unwrap().name,
                 "{token}"
             );
+        }
+    }
+
+    #[test]
+    fn adding_a_host_moves_almost_no_tokens() {
+        // The property the whole function exists for. A token's home is the
+        // only place a retry knows to look, so a home that moves when the
+        // inventory changes hands the retry a host that has never heard of the
+        // token — which answers "won", and the duplicate launches.
+        //
+        // `hash(token) % len` moves nearly every token when `len` changes by
+        // one. Rendezvous hashing moves only those the new host now scores
+        // highest for.
+        let before: Vec<Host> = (1..=10).map(|i| host(&format!("h{i}"))).collect();
+        let mut after = before.clone();
+        after.push(host("h11"));
+
+        let tokens: Vec<String> = (0..400).map(|i| format!("token-{i}")).collect();
+        let moved = tokens
+            .iter()
+            .filter(|t| home(t, &before).map(|h| &h.name) != home(t, &after).map(|h| &h.name))
+            .count();
+
+        // One in eleven is the expectation; the bound is loose enough not to be
+        // flaky and tight enough that `% len` — which moves roughly nine in ten
+        // — could never pass it.
+        assert!(
+            moved < tokens.len() / 4,
+            "{moved} of {} tokens changed home when one host was added",
+            tokens.len()
+        );
+
+        // And every token that did *not* move must still resolve to a host that
+        // exists, which is what makes the survivors safe rather than merely
+        // unchanged.
+        for token in &tokens {
+            assert!(home(token, &after).is_some());
+        }
+    }
+
+    #[test]
+    fn removing_a_host_moves_only_what_it_held() {
+        // The other direction, and the one the fleet sweep already covers: a
+        // token homed on a host that is gone has to move, and nothing else
+        // should.
+        let before: Vec<Host> = (1..=8).map(|i| host(&format!("h{i}"))).collect();
+        let after: Vec<Host> = before.iter().filter(|h| h.name != "h3").cloned().collect();
+
+        for i in 0..300 {
+            let token = format!("t-{i}");
+            let was = home(&token, &before).map(|h| h.name.clone());
+            let now = home(&token, &after).map(|h| h.name.clone());
+            if was.as_deref() != Some("h3") {
+                assert_eq!(was, now, "token {token} moved although its home remained");
+            }
         }
     }
 

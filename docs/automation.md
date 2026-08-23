@@ -126,7 +126,14 @@ the candidate hosts; `sync --plan` prints the exact `rsync` invocation per host.
 Over MCP the same rail is compulsory rather than optional: a mutating tool that
 would touch more hosts than the configured limit returns a plan and a one-shot
 `plan_token` instead of acting, and you call again with the token to execute.
-The token is valid once, for one verb, and expires.
+
+The token authorises **that plan**, not the verb. Call again with the same
+arguments you were shown; change the command or the host set and the call is
+refused *and* the token is spent, because a token you can retry with variations
+is not a confirmation of anything. Valid once, and it expires.
+
+Concretely: read the `summary`, then repeat the call verbatim with
+`plan_token` added. That is the whole protocol.
 
 ## What spacedeck will not let you do
 

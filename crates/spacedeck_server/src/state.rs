@@ -269,6 +269,29 @@ impl Spacedeck {
                 .plans
                 .consume(token, action, now)
                 .map_err(|e| FaceError::Refused(e.to_string()))?;
+
+            // The token authorises *this plan*, not the verb in general. Only
+            // the action and the one-shot rule were checked, so a token minted
+            // for `run ["echo","hi"]` on forty hosts executed
+            // `run ["rm","-rf","/data"]` on forty hosts — the rail exists so a
+            // person reads what will happen, and a token that authorises
+            // anything makes the reading pointless.
+            //
+            // The token is spent either way. A token offered for the wrong call
+            // should not stay usable: keeping it would let a caller try
+            // variations until one is accepted, which is the opposite of what
+            // one-shot is for.
+            if plan.hosts != hosts || plan.payload != payload {
+                return Err(FaceError::Refused(format!(
+                    "plan token {token:?} was minted for a different {action}: it approved \
+                     {} host(s) and these arguments, and this call has {} host(s) and other \
+                     arguments. The token is now spent; call {action} again without one to \
+                     get a plan for what you actually want to do",
+                    plan.hosts.len(),
+                    hosts.len()
+                )));
+            }
+
             self.record(
                 &AuditEntry::new(Face::Mcp, action)
                     .hosts(plan.hosts.clone())

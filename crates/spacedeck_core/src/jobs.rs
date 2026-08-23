@@ -689,6 +689,29 @@ impl<'a> JobClient<'a> {
             })
     }
 
+    /// Removes finished job directories older than `days`, and says how many.
+    ///
+    /// The architecture's "garbage-collected on next contact", which nothing was doing. Best
+    /// effort by nature: a host that cannot be reached simply keeps its
+    /// directories until it can be.
+    ///
+    /// # Errors
+    ///
+    /// [`JobClientError::Transport`].
+    pub async fn prune(&self, host: &Host, days: u32) -> Result<usize, JobClientError> {
+        let context = self.context(host).await?;
+        let out = self
+            .exec(
+                host,
+                &context,
+                "prune",
+                &launch::prune_script(&context.state_root, days),
+                None,
+            )
+            .await?;
+        Ok(launch::parse_prune(&out))
+    }
+
     /// How many process groups are using this host's GPUs and are not ours.
     ///
     /// What `strict_gpu = true` consults. settled on soft-by-default with

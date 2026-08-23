@@ -15,6 +15,7 @@ use spacedeck::plan::PlanStore;
 use spacedeck::ssh::SshTransport;
 use spacedeck::Inventory;
 use spacedeck_server::http::router;
+use spacedeck_server::state::FaceError;
 use spacedeck_server::Spacedeck;
 use tower::ServiceExt as _;
 
@@ -83,6 +84,66 @@ async fn every_other_endpoint_refuses_without_a_token() {
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
         assert_eq!(body["ok"], false, "{path}");
     }
+}
+
+#[tokio::test]
+async fn a_plan_token_authorises_the_plan_and_not_the_verb() {
+    // The rail exists so a person reads what will happen before it happens. The
+    // consume path checked the action and the one-shot rule and nothing else,
+    // so a token minted for `run ["echo","hi"]` on forty hosts executed
+    // `run ["rm","-rf","/data"]` on forty hosts. A token that authorises
+    // anything makes the reading pointless.
+    //
+    // Demonstrated over a real MCP handshake before the fix: the confirm
+    // printed `SUBSTITUTED`.
+    let deck = deck("gate");
+    // Three, because the default autoconfirm limit is two — at or below it
+    // there is no plan to mint and nothing to confirm.
+    let hosts = vec!["h1".to_owned(), "h2".to_owned(), "h3".to_owned()];
+    let approved = serde_json::json!({"command": ["echo", "hi"]});
+
+    let plan = deck
+        .gate("run", None, "run echo hi", &hosts, approved.clone())
+        .unwrap()
+        .expect("three hosts is past the autoconfirm limit, so this mints a plan");
+    let token = plan["plan_token"].as_str().unwrap().to_owned();
+
+    // The same token, a different command.
+    let substituted = serde_json::json!({"command": ["echo", "SUBSTITUTED"]});
+    let refused = deck.gate("run", Some(&token), "run", &hosts, substituted);
+    assert!(
+        matches!(refused, Err(FaceError::Refused(_))),
+        "a token minted for one call executed another"
+    );
+
+    // And it is spent: offering it for the *right* call afterwards fails too.
+    // Keeping it would let a caller try variations until one is accepted,
+    // which is the opposite of what one-shot is for.
+    assert!(deck
+        .gate("run", Some(&token), "run", &hosts, approved)
+        .is_err());
+}
+
+#[tokio::test]
+async fn a_plan_token_confirms_the_call_it_was_minted_for() {
+    let deck = deck("gate-ok");
+    // Three, because the default autoconfirm limit is two — at or below it
+    // there is no plan to mint and nothing to confirm.
+    let hosts = vec!["h1".to_owned(), "h2".to_owned(), "h3".to_owned()];
+    let payload = serde_json::json!({"command": ["echo", "hi"]});
+
+    let plan = deck
+        .gate("run", None, "run echo hi", &hosts, payload.clone())
+        .unwrap()
+        .expect("mints a plan");
+    let token = plan["plan_token"].as_str().unwrap().to_owned();
+
+    // `None` means "proceed": the plan matched, so the call executes.
+    assert_eq!(
+        deck.gate("run", Some(&token), "run", &hosts, payload)
+            .unwrap(),
+        None
+    );
 }
 
 #[tokio::test]

@@ -67,6 +67,18 @@ pub struct Defaults {
     /// Values travel as channel data on stdin, never in argv.
     #[serde(default)]
     pub env_passthrough: Vec<String>,
+    /// Days a finished job's directory is kept on the target. Zero never prunes.
+    ///
+    /// The architecture promises that "job dirs older than a retention window are
+    /// garbage-collected on next contact", and for a long time there was no
+    /// window and no collection: every target accumulated every job it had ever
+    /// run, logs and all — and each directory holds the mode-0600 `env` file,
+    /// so a forwarded secret sat at rest indefinitely on every machine.
+    ///
+    /// Whole days because the check is `find -mtime`, which is POSIX where
+    /// `-mmin` is not.
+    #[serde(default = "default_job_retention_days")]
+    pub job_retention_days: u32,
     /// Fleet-wide base directory for job state, overriding `~/.local/state`.
     ///
     /// A per-host `state_root` wins over this.
@@ -83,6 +95,7 @@ impl Default for Defaults {
             command_timeout: default_command_timeout(),
             sampler_ttl: default_sampler_ttl(),
             env_passthrough: Vec::new(),
+            job_retention_days: default_job_retention_days(),
             state_root: None,
         }
     }
@@ -145,6 +158,13 @@ fn default_max_jobs_per_manifest() -> usize {
 fn default_max_running_per_manifest() -> usize {
     8
 }
+/// Long enough that a week-old log is still there when somebody asks why a
+/// run failed, short enough that a secret's window at rest is a week and not
+/// forever.
+fn default_job_retention_days() -> u32 {
+    7
+}
+
 fn default_max_tenants() -> usize {
     4
 }

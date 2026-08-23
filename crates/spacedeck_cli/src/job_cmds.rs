@@ -345,6 +345,7 @@ pub async fn submit(
     }
 
     store_manifest_best_effort(cli, &client, &hosts, &manifest.manifest.name, &text).await;
+    prune_old_jobs(&client, &hosts, config.defaults.job_retention_days).await;
 
     // Before the first placement, and fatal if it fails: the whole point of
     // `sync_before = ["push-code"]` is that the jobs run against what was just
@@ -488,6 +489,25 @@ fn resolve_job_host_sets(
     Ok((hosts, sets))
 }
 
+/// Drops finished job directories older than the retention window.
+///
+/// The architecture says they are "garbage-collected on next contact", and a submit is the
+/// most natural contact there is: it is the moment this client is about to add
+/// to what the host is holding. Doing it here also means the cost is paid by
+/// the operation that creates the growth, rather than by a poll that only
+/// wanted to read.
+///
+/// Best effort throughout. A host that cannot be reached keeps its directories
+/// until it can be, and a submit must not fail because a tidy-up did.
+async fn prune_old_jobs(client: &JobClient<'_>, hosts: &[Host], days: u32) {
+    if days == 0 {
+        return;
+    }
+    for host in hosts {
+        let _ = client.prune(host, days).await;
+    }
+}
+
 /// Stores a manifest where `resume` can find it, without ever failing over it.
 ///
 /// Best effort on purpose: a submit that works must not fail because the host
@@ -591,6 +611,10 @@ fn plan(
                 "on": expression,
                 "shell_form": shell_form,
                 "candidates": hosts.iter().map(|h| &h.name).collect::<Vec<_>>(),
+                // The hooks move files before and after the jobs, so a plan
+                // that omits them is not "exactly what would happen".
+                "sync_before": manifest.manifest.sync_before,
+                "sync_after": manifest.manifest.sync_after,
                 "jobs": jobs,
             })
         );
@@ -603,6 +627,22 @@ fn plan(
         planned.len(),
         hosts.len()
     );
+    // Before the jobs, because that is when it happens — and because a
+    // `sync_before` that fails stops the submit, so it is the first thing that
+    // can go wrong. `--plan` promises "exactly what would happen"; a plan that
+    // omits a file transfer to every host does not keep that promise.
+    if !manifest.manifest.sync_before.is_empty() {
+        println!(
+            "  first, sync: {} (and the submit stops if one fails)",
+            manifest.manifest.sync_before.join(", ")
+        );
+    }
+    if !manifest.manifest.sync_after.is_empty() {
+        println!(
+            "  afterwards, sync: {}",
+            manifest.manifest.sync_after.join(", ")
+        );
+    }
     if shell_form {
         // Named in the plan because it is the one form where a parameter value
         // reaches a shell as syntax rather than as data.

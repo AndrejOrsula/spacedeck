@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use spacedeck_core::job::{JobId, JobMeta, JobStatus, PollReport, StateRoot};
 use spacedeck_core::launch::{
     cancel_script, claim_slots_script, launch, outcome_script, parse_claim, parse_outcome,
-    poll_script, LaunchSpec, PollScope,
+    parse_prune, poll_script, prune_script, LaunchSpec, PollScope,
 };
 use spacedeck_core::manifest::RenderedCommand;
 use spacedeck_core::render::WireCommand;
@@ -465,6 +465,67 @@ result: 0.9917",
     assert_eq!(outcome.result_line.as_deref(), Some("result: 0.9917"));
     assert!(outcome.started_at.is_some());
     assert!(outcome.ended_at.is_some());
+}
+
+#[test]
+fn pruning_removes_finished_jobs_and_never_a_live_one() {
+    // The architecture says job dirs "older than a retention window are garbage-collected on
+    // next contact", and nothing collected anything — so a target kept every
+    // job it had ever run, logs and all, and each directory holds the
+    // mode-0600 `env` file. A forwarded secret sat at rest indefinitely, on
+    // every machine, with the architecture's own caveat bounding that exposure by a window
+    // that did not exist.
+    let sandbox = Sandbox::new("prune");
+    let root = sandbox.state_root();
+    let old = job_id('X');
+    let live = job_id('Y');
+
+    // One job that finishes, and one that is still running.
+    for (id, argv) in [(&old, "exit 0"), (&live, "sleep 120")] {
+        let mut spec = LaunchSpec::new(
+            root.clone(),
+            id.clone(),
+            RenderedCommand::Argv(vec!["sh".to_owned(), "-c".to_owned(), argv.to_owned()]),
+            meta(id, Vec::new()),
+        );
+        spec.log_cap_bytes = 0;
+        let (stdout, code) = run_wire(&launch(&spec).unwrap().script, b"");
+        assert_eq!(code, 0, "{stdout}");
+    }
+    assert_eq!(
+        await_terminal(&root, &old, Duration::from_secs(20)),
+        JobStatus::Exited(0)
+    );
+
+    let finished = PathBuf::from(root.job_dir(&old));
+    let running = PathBuf::from(root.job_dir(&live));
+
+    // Nothing is old enough yet, so a prune with a one-day window removes
+    // nothing at all — including the job that has finished.
+    let (stdout, code) = run_wire(&prune_script(&root, 1), b"");
+    assert_eq!(code, 0, "{stdout}");
+    assert_eq!(parse_prune(&stdout), 0);
+    assert!(finished.exists());
+
+    // Age the finished job past the window by backdating the `ended` file the
+    // supervisor wrote, which is the file the check reads.
+    let ended = finished.join("ended");
+    assert!(ended.exists(), "the supervisor did not mark the job ended");
+    let two_days_ago = std::time::SystemTime::now() - Duration::from_secs(2 * 86_400 + 60);
+    let file = std::fs::File::options().write(true).open(&ended).unwrap();
+    file.set_modified(two_days_ago).unwrap();
+
+    let (stdout, code) = run_wire(&prune_script(&root, 1), b"");
+    assert_eq!(code, 0, "{stdout}");
+    assert_eq!(parse_prune(&stdout), 1, "the finished job was not pruned");
+    assert!(!finished.exists(), "the finished job's directory survived");
+
+    // And the running one is untouched, whatever its age: it has no `ended`
+    // file and it is still in the active index, and either alone is enough.
+    assert!(running.exists(), "a live job's directory was removed");
+    assert!(PathBuf::from(root.active_entry(&live)).exists());
+
+    let _ = run_wire(&cancel_script(&root, &live, 1), b"");
 }
 
 #[test]

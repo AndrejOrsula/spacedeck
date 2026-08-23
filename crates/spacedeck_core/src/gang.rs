@@ -211,6 +211,25 @@ pub enum AdmissionFailure {
         /// Why no host suited it.
         reason: String,
     },
+    /// A worker's listening port would fall outside the port range.
+    ///
+    /// `worker_port_base + local_rank` is computed in `u32`, so it does not
+    /// overflow — it silently produces a number no socket can bind and no peer
+    /// can dial, and `pack` is the placement that makes it reachable by putting
+    /// many ranks on one host. Refused at admission, where the number of ranks
+    /// per host is finally known, rather than shipped into a peer list as
+    /// `192.0.2.8:65600`.
+    #[error("worker_port_base = {base} plus {ranks} rank(s) on {host} reaches port {port}, which is past 65535; lower worker_port_base or spread the gang")]
+    WorkerPortOutOfRange {
+        /// The configured base.
+        base: u16,
+        /// How many ranks that host carries.
+        ranks: u32,
+        /// The host.
+        host: String,
+        /// The port that would have been handed out.
+        port: u32,
+    },
 }
 
 /// One rank's requirements, after merging the base `[job]` with its overrides.
@@ -624,6 +643,24 @@ impl GangPlan {
         assignments: Vec<Assignment>,
         candidates: &[(Host, u32)],
     ) -> Result<Admission, AdmissionFailure> {
+        // A worker's own listening port is `worker_port_base + local_rank`, and
+        // `local_rank` counts up per host — so `pack` on a high base runs off
+        // the end of the port range. Checked here because this is the first
+        // point at which the number of ranks per host is known.
+        if let Some(base) = self.worker_port_base {
+            for assignment in &assignments {
+                let port = u32::from(base) + assignment.local_rank;
+                if port > u32::from(u16::MAX) {
+                    return Err(AdmissionFailure::WorkerPortOutOfRange {
+                        base,
+                        ranks: assignment.local_rank + 1,
+                        host: assignment.host.clone(),
+                        port,
+                    });
+                }
+            }
+        }
+
         // Every admitted host must be reachable *by the other targets*, not
         // merely by this client.
         let mut addresses = BTreeMap::new();
@@ -1018,6 +1055,41 @@ command = ["python", "learner.py"]
         assert_eq!(vars["coord"], format!("{}:5555", admission.coord_addr));
         assert_eq!(vars["role"], "worker");
         assert_eq!(admission.rendezvous("g-1", 0, None)["role"], "coordinator");
+    }
+
+    #[test]
+    fn a_worker_port_past_the_range_is_refused_rather_than_handed_out() {
+        // `worker_port_base + local_rank` is computed in `u32`, so it does not
+        // overflow — it produces a number no socket can bind and no peer can
+        // dial, and hands it out in the peer list as `10.254.0.2:65600`. `pack`
+        // is what makes it reachable, by putting many ranks on one host.
+        let text = ACTOR_LEARNER
+            .replace("placement = \"spread\"", "placement = \"pack\"")
+            .replace(
+                "coord_port = 5555",
+                "coord_port = 5555\nworker_port_base = 65534",
+            );
+        let plan = GangPlan::from_manifest(&Manifest::from_toml(&text).unwrap()).unwrap();
+        assert_eq!(plan.worker_port_base, Some(65534));
+
+        // One host with room for the whole gang, so `pack` stacks all four
+        // ranks on it and local_rank reaches 3.
+        let candidates = vec![(host("a", &[], Some("10.254.0.2")), 8)];
+        let error = plan.admit(&candidates, &always).unwrap_err();
+        assert!(
+            matches!(error, AdmissionFailure::WorkerPortOutOfRange { .. }),
+            "{error}"
+        );
+
+        // A base that leaves room is untouched.
+        let text = ACTOR_LEARNER
+            .replace("placement = \"spread\"", "placement = \"pack\"")
+            .replace(
+                "coord_port = 5555",
+                "coord_port = 5555\nworker_port_base = 6000",
+            );
+        let plan = GangPlan::from_manifest(&Manifest::from_toml(&text).unwrap()).unwrap();
+        assert!(plan.admit(&candidates, &always).is_ok());
     }
 
     #[test]
