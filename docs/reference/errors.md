@@ -208,4 +208,59 @@ Declared in `spacedeck_core::transport` (`crates/spacedeck_core/src/transport.rs
 | `ExecFailed { host, message }` | `could not execute on {host}: {message}` | The session was established but the command could not be started. |
 | `TimedOut { host, timeout_ms }` | `command on {host} exceeded its {timeout_ms} ms timeout` | The command exceeded its timeout and was abandoned. |
 
+## `JobClientError`
+
+Errors from a client-side job operation.
+
+Declared in `spacedeck_core::jobs` (`crates/spacedeck_core/src/jobs.rs`).
+
+| Variant | Message | When it fires |
+|---------|---------|---------------|
+| `Transport(…)` | *(the wrapped error's own message)* | The host could not be reached, or the command failed to run. |
+| `Launch(…)` | *(the wrapped error's own message)* | The scripts could not be rendered. |
+| `Job(…)` | *(the wrapped error's own message)* | A response could not be parsed. |
+| `Session(…)` | *(the wrapped error's own message)* | The session layer refused, or could not read what came back. |
+| `JobsDegraded { host, reason }` | `host {host} runs detached jobs with a weaker guarantee ({reason}); pass --allow-degraded to accept it` | The host carries jobs with a weaker guarantee, and the caller did not opt in.<br><br>`setsid` without `--wait`: the supervisor cannot be told when the payload has started, so it waits on the payload's own readiness signal instead. `--allow-degraded` accepts that trade knowingly. |
+| `JobsUnsupported { host, reason }` | `host {host} cannot run detached jobs ({reason}). --allow-degraded does not cover this: without a second session a cancel would destroy the job's own status writer. Run, ping, status and sync still work here` | The host cannot carry detached jobs at all.<br><br>Not something to try harder at, and not something a flag opens: without a second session the supervisor shares the payload's process group, so an escalated cancel destroys the status writer and the job is pinned `running` forever. Opting in would be opting into a confirmed defect, which is why `--allow-degraded` does not reach this case — it said it did for a while, and following that advice produced the identical refusal a second time. |
+| `TooManyTenants { host, running, cap }` | `host {host} already runs {running} zero-slot job(s), which is limits.max_tenants = {cap}; those take no capacity lease, so this is the only thing counting them` | The host already carries as many zero-slot jobs as the caps allow.<br><br>A zero-slot job takes no lease, so the mutex that stops slots being double-booked never sees it — the CLI spec says as much, that `slots_per_job = 0` is otherwise unbounded. `limits.max_tenants` was the answer to that and was read by nothing, so the answer did not apply. |
+| `NoCapacity { host, wanted }` | `host {host} has no free slot for a job needing {wanted}` | The host had no free slot for this job. |
+| `RemoteFailed { operation, host, exit, stderr }` | `{operation} on {host} failed with exit {exit}: {stderr}` | A remote command exited non-zero. |
+| `NoSuchJob { id, host, message }` | `cannot read job {id} on {host}: {message}` | A job's metadata could not be read back. |
+
+## `SessionError`
+
+Errors from the session layer.
+
+Declared in `spacedeck_core::session` (`crates/spacedeck_core/src/session.rs`).
+
+| Variant | Message | When it fires |
+|---------|---------|---------------|
+| `MalformedTarget { text }` | `{text:?} is not <host>/<session>; peek and watch-session need both halves` | A `<host>/<session>` argument had no slash. |
+| `MalformedName { name }` | `session name {name:?} contains a control character, which no multiplexer produces` | A session name could not be used.<br><br>Names reach this layer from agents and HTTP requests, and they become arguments to a command on a target. They are quoted rather than interpolated, so this refuses only what a multiplexer could not have produced in the first place. |
+| `NoSuchSession { name, host }` | `no session {name:?} on {host}; `spacedeck sessions --on {host}` lists what is there` | The named session is not on that host. |
+| `MalformedPeek { host, reason }` | `cannot read the pane dump from {host}: {reason}` | The peek produced something that was not the expected shape. |
+
+## `FaceError`
+
+The error type the faces translate into their own.
+
+Declared in `spacedeck_server::state` (`crates/spacedeck_server/src/state.rs`).
+
+| Variant | Message | When it fires |
+|---------|---------|---------------|
+| `Refused(…)` | `{0}` | The caller asked for something the configuration refuses. |
+| `Internal(…)` | `{0}` | Something went wrong that is not the caller's fault. |
+
+## `ServeError`
+
+Errors that stop the listener before it starts.
+
+Declared in `spacedeck_server::http` (`crates/spacedeck_server/src/http.rs`).
+
+| Variant | Message | When it fires |
+|---------|---------|---------------|
+| `PublicBind { addr }` | `{addr} is not a loopback or private address; this listener reaches every host in the inventory, so pass --allow-public-bind if that is really what you want` | The bind address is public and nobody said that was intended. |
+| `NoToken` | `a bearer token is required: set SPACEDECK_SERVE_TOKEN or pass --token` | No token was supplied. |
+| `Bind { addr, message }` | `cannot listen on {addr}: {message}` | The socket could not be opened. |
+
 <!-- End auto-generated errors -->

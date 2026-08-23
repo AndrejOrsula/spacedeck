@@ -149,6 +149,13 @@ pub struct CancelArgs {
     /// tree is under your own `$HOME` on each host, so another operator's jobs
     /// are not reachable from here at all. `jobs --all-users` is what sees
     /// theirs, and it cannot stop them either.
+    ///
+    /// That reasoning holds for the default location and only for it. A
+    /// configured `state_root` — the escape hatch, whose stated use is
+    /// pointing the tree at local scratch on an NFS-home fleet — is one path
+    /// two accounts can share, and then "everything under it is mine" stops
+    /// being true. This warns when it is about to sweep such a host rather
+    /// than repeating the claim.
     #[arg(long)]
     pub all_mine: bool,
 
@@ -565,6 +572,17 @@ async fn submit_without_drain(
         .await
         .map_err(|e| e.to_string())?;
     summarise(cli.json, "submit", &report, planned.len());
+
+    // Said rather than left to be noticed. `sync_after` fires when the last job
+    // reaches a terminal state, and this path returns with the queue live, so
+    // it cannot fire here — but a manifest that declares one was written by
+    // somebody expecting their results to be fetched.
+    if !manifest.manifest.sync_after.is_empty() && !cli.json {
+        println!(
+            "  sync_after ({}) runs when the queue finishes: `submit --drain`, or `resume`",
+            manifest.manifest.sync_after.join(", ")
+        );
+    }
     Ok(drain_exit_code(&report))
 }
 
@@ -777,6 +795,14 @@ fn summary_body(command: &str, report: &schedule::DrainReport, total: usize) -> 
             "failed": report.failed(),
             "running": report.running.len(),
             "unplaced": report.unplaced.len(),
+            // What is left when the caller did not ask for a drain and the
+            // concurrency cap was reached. Without it a submit of three points
+            // with `max_parallel = 1` reported `total: 3, placed: 1,
+            // unplaced: 0` and left the missing two to be inferred — the same
+            // arithmetic that did not add up in `resume`.
+            "pending": total
+                .saturating_sub(report.finished.len() + report.running.len())
+                .saturating_sub(report.unplaced.len()),
         },
         "unplaced": report.unplaced.iter().map(|(index, reason)| {
             serde_json::json!({ "index": index, "reason": reason })
@@ -789,13 +815,19 @@ fn summarise(json: bool, command: &str, report: &schedule::DrainReport, total: u
         println!("{}", summary_body(command, report, total));
         return;
     }
+    let placed = report.finished.len() + report.running.len();
     println!(
-        "{} of {total} placed; {} succeeded, {} failed, {} still running",
-        report.finished.len() + report.running.len(),
+        "{placed} of {total} placed; {} succeeded, {} failed, {} still running",
         report.succeeded(),
         report.failed(),
         report.running.len()
     );
+    let pending = total
+        .saturating_sub(placed)
+        .saturating_sub(report.unplaced.len());
+    if pending > 0 {
+        println!("  {pending} not placed yet; `spacedeck resume <manifest-id>` runs the rest");
+    }
     for (index, reason) in &report.unplaced {
         println!("  job {index} was not placed: {reason}");
     }
@@ -1253,7 +1285,11 @@ fn selector_description(args: &CancelArgs) -> String {
     if let Some(gang) = &args.gang {
         return format!("gang {gang:?}");
     }
-    "every running job of yours".to_owned()
+    // The flag itself, because both callers put this into a sentence: "…
+    // matched no running job on @all" and "would cancel 3 job(s) for …". The
+    // prose form produced "every running job of yours matched no running job",
+    // which says nothing twice and reads as a bug.
+    "--all-mine".to_owned()
 }
 
 /// Turns whichever selector was given into the jobs it names.
@@ -1285,6 +1321,22 @@ async fn resolve_cancel_targets<'h>(
         // finished: the caller asked about *that* job and deserves its real
         // answer rather than "nothing to cancel".
         return Ok(vec![(host, id)]);
+    }
+
+    if args.all_mine {
+        let shared: Vec<&str> = hosts
+            .iter()
+            .filter(|h| h.state_root.is_some())
+            .map(|h| h.name.as_str())
+            .collect();
+        if !shared.is_empty() {
+            eprintln!(
+                "warning: --all-mine assumes the job tree is under your own $HOME, and these \
+                 hosts have a configured state_root that another account could share: {}",
+                shared.join(", ")
+            );
+            eprintln!("         name the manifest or the gang instead if that is a shared path.");
+        }
     }
 
     let wanted = args.manifest.as_deref().or(args.gang.as_deref());
@@ -1770,6 +1822,22 @@ pub async fn resume(
         .map_err(|e| e.to_string())?;
     summarise(cli.json, "resume", &report, remaining.len());
 
+    // `resume` drains to completion, so this *is* where the last job reaches a
+    // terminal state — and it ran nowhere else. A manifest submitted without
+    // `--drain` and finished here therefore never collected its results: the
+    // key was parsed, the jobs ran, and `sync_after = ["pull-logs"]` did
+    // nothing at all. Non-fatal for the same reason it is under `--drain`: the
+    // work is done and on the fleet whether or not fetching it worked.
+    run_sync_hooks(
+        cli,
+        config,
+        hosts_for,
+        &manifest.manifest.sync_after,
+        "sync_after",
+        false,
+    )
+    .await?;
+
     Ok(drain_exit_code(&report))
 }
 
@@ -2032,7 +2100,20 @@ pub async fn watch(cli: &crate::Cli, args: &WatchArgs, hosts: &[Host]) -> Result
         ));
     };
     let manifest = Manifest::from_toml(&text).map_err(|e| e.to_string())?;
-    let plan = GangPlan::from_manifest(&manifest).map_err(|e| e.to_string())?;
+    // A matrix manifest reaching here is somebody following the CLI spec's CLI tree,
+    // which advertised `watch <manifest-id>|<gang-id>`. Supervision is a gang
+    // idea — `on_worker_exit` is a gang key and matrix jobs are independent by
+    // construction — so the refusal names what to use instead rather than
+    // reporting that "gang planning" failed, which is an internal concept to
+    // somebody who just typed `spacedeck watch`.
+    let plan = GangPlan::from_manifest(&manifest).map_err(|e| {
+        format!(
+            "{e}\n  supervision is a gang idea: on_worker_exit decides what happens to the \
+             other ranks when one dies, and a matrix manifest's jobs do not depend on each \
+             other. Follow those with `spacedeck jobs --on {}` and `spacedeck tail <id>`.",
+            args.on
+        )
+    })?;
 
     if !cli.json {
         println!(
@@ -2152,6 +2233,46 @@ mod tests {
             unplaced: (0..unplaced)
                 .map(|i| (i, "no candidate host".to_owned()))
                 .collect(),
+        }
+    }
+
+    #[test]
+    fn a_selector_reads_as_a_sentence_whichever_form_it_took() {
+        let base = || CancelArgs {
+            id: None,
+            manifest: None,
+            gang: None,
+            all_mine: false,
+            on: "@all".to_owned(),
+            grace: 10,
+            plan: false,
+        };
+        for (args, expected) in [
+            (
+                CancelArgs {
+                    manifest: Some("sweep".to_owned()),
+                    ..base()
+                },
+                r#"manifest "sweep""#,
+            ),
+            (
+                CancelArgs {
+                    all_mine: true,
+                    ..base()
+                },
+                "--all-mine",
+            ),
+        ] {
+            let sentence = format!(
+                "nothing to cancel: {} matched no running job on {}",
+                selector_description(&args),
+                args.on
+            );
+            assert!(sentence.contains(expected), "{sentence}");
+            assert!(
+                !sentence.contains("job of yours matched no running job"),
+                "{sentence}"
+            );
         }
     }
 

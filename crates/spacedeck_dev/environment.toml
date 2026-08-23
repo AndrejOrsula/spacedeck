@@ -46,7 +46,9 @@ scope = "user"
 origin = "read"
 summary = """
 The SSH login name, when neither `defaults.user` nor the host's `ssh_config` \
-entry supplies one. Also the actor recorded in the audit log."""
+entry supplies one. Also the actor recorded in the audit log, and what `attach` \
+compares against to decide whether its printed `ssh` line has to state a login \
+name of its own."""
 
 [vars.LOGNAME]
 scope = "user"

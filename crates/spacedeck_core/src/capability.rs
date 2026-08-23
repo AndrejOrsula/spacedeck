@@ -82,11 +82,17 @@ pub enum JobSupport {
     Degraded,
     /// Detached jobs are refused by default.
     ///
-    /// Not a failure to try harder at: without a second session the supervisor
-    /// shares the payload's process group, so `kill -KILL -<pgid>` destroys the
-    /// status writer — the exact defect the two-session recipe exists to fix.
-    /// `--allow-degraded` opts in, and cancellation then walks the process tree
-    /// by parent pid instead of killing the group.
+    /// Not a failure to try harder at, and not something a flag opens: without a
+    /// second session the supervisor shares the payload's process group, so
+    /// `kill -KILL -<pgid>` destroys the status writer — the exact defect the
+    /// two-session recipe exists to fix. `--allow-degraded` reaches
+    /// [`Self::Degraded`] and stops there, because opting into this case would
+    /// be opting into that defect.
+    ///
+    /// An earlier draft promised `--allow-degraded` would take these hosts with
+    /// "tree-walk cancellation by parent pid". No such cancellation was ever
+    /// written, the flag never accepted them, and the promise was made in the
+    /// warning an operator reads at exactly the moment they hit this.
     Unsupported,
 }
 
@@ -273,8 +279,9 @@ impl Capabilities {
         }
         if !self.has_setsid {
             out.push(
-                "no setsid: jobs are unsupported here. run, ping, status and sync still work; \
-                 --allow-degraded opts into tree-walk cancellation"
+                "no setsid: jobs are unsupported here, and no flag opens that — a cancel \
+                 without a second session would destroy the job's own status writer. run, \
+                 ping, status and sync still work"
                     .to_owned(),
             );
         }

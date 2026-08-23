@@ -57,13 +57,29 @@ pub enum JobClientError {
     /// The session layer refused, or could not read what came back.
     #[error(transparent)]
     Session(#[from] crate::session::SessionError),
-    /// The host cannot carry detached jobs, and the caller did not opt in.
+    /// The host carries jobs with a weaker guarantee, and the caller did not
+    /// opt in.
     ///
-    /// Not something to try harder at: without a second session the supervisor
-    /// shares the payload's process group, so an escalated cancel destroys the
-    /// status writer and the job is pinned `running` forever. `--allow-degraded`
-    /// accepts that trade knowingly.
-    #[error("host {host} cannot run detached jobs ({reason}); pass --allow-degraded to accept the weaker guarantee")]
+    /// `setsid` without `--wait`: the supervisor cannot be told when the
+    /// payload has started, so it waits on the payload's own readiness signal
+    /// instead. `--allow-degraded` accepts that trade knowingly.
+    #[error("host {host} runs detached jobs with a weaker guarantee ({reason}); pass --allow-degraded to accept it")]
+    JobsDegraded {
+        /// Inventory name of the host.
+        host: String,
+        /// The probe finding that decided it.
+        reason: String,
+    },
+    /// The host cannot carry detached jobs at all.
+    ///
+    /// Not something to try harder at, and not something a flag opens: without
+    /// a second session the supervisor shares the payload's process group, so
+    /// an escalated cancel destroys the status writer and the job is pinned
+    /// `running` forever. Opting in would be opting into a confirmed defect,
+    /// which is why `--allow-degraded` does not reach this case — it said it
+    /// did for a while, and following that advice produced the identical
+    /// refusal a second time.
+    #[error("host {host} cannot run detached jobs ({reason}). --allow-degraded does not cover this: without a second session a cancel would destroy the job's own status writer. Run, ping, status and sync still work here")]
     JobsUnsupported {
         /// Inventory name of the host.
         host: String,
@@ -379,7 +395,8 @@ impl<'a> JobClient<'a> {
     ///
     /// # Errors
     ///
-    /// [`JobClientError::JobsUnsupported`] for a host that cannot carry jobs,
+    /// [`JobClientError::JobsDegraded`] for a host that needs `--allow-degraded`,
+    /// [`JobClientError::JobsUnsupported`] for one that cannot carry jobs at all,
     /// [`JobClientError::NoCapacity`] when the slots could not be claimed, and
     /// [`JobClientError::Transport`] for anything the network did.
     pub async fn submit(
@@ -392,7 +409,7 @@ impl<'a> JobClient<'a> {
             JobSupport::Supported => {}
             JobSupport::Degraded if request.allow_degraded => {}
             JobSupport::Degraded => {
-                return Err(JobClientError::JobsUnsupported {
+                return Err(JobClientError::JobsDegraded {
                     host: host.name.clone(),
                     reason: "setsid cannot wait, so an exit code is recovered indirectly"
                         .to_owned(),

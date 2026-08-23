@@ -249,7 +249,7 @@ $ spacedeck cancel [OPTIONS] <ID|--manifest <MANIFEST_ID>|--gang <GANG_ID>|--all
 | `<ID>` | The job id |
 | `--manifest <MANIFEST_ID>` | Every job of one manifest |
 | `--gang <GANG_ID>` | Every rank of one gang |
-| `--all-mine` | Every job of yours that is still running.<br><br>"Yours" is not a filter but a fact about where the state lives: the job tree is under your own `$HOME` on each host, so another operator's jobs are not reachable from here at all. `jobs --all-users` is what sees theirs, and it cannot stop them either.<br><br>Default: `false` |
+| `--all-mine` | Every job of yours that is still running.<br><br>"Yours" is not a filter but a fact about where the state lives: the job tree is under your own `$HOME` on each host, so another operator's jobs are not reachable from here at all. `jobs --all-users` is what sees theirs, and it cannot stop them either.<br><br>That reasoning holds for the default location and only for it. A configured `state_root` — the escape hatch, whose stated use is pointing the tree at local scratch on an NFS-home fleet — is one path two accounts can share, and then "everything under it is mine" stops being true. This warns when it is about to sweep such a host rather than repeating the claim.<br><br>Default: `false` |
 | `--on <SET>` | Host-set expression to search. Defaults to `@all`<br><br>Default: `@all` |
 | `--grace <SECS>` | Seconds to wait after `SIGTERM` before escalating to `SIGKILL`<br><br>Default: `10` |
 | `--plan` | List what would be stopped, and stop nothing<br><br>Default: `false` |

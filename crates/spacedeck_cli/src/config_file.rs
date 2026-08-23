@@ -116,7 +116,13 @@ pub fn propose_inventory(ssh_config: &str) -> Proposal {
                     let _ = writeln!(out, "# ~/.ssh/config resolves this to {hostname}");
                 }
             }
-            out.push_str("tags = []\n\n");
+            match shared_login_node(pattern, entry) {
+                Some(reason) => {
+                    let _ = writeln!(out, "# {reason}");
+                    out.push_str("tags = [\"no-exec\"]\n\n");
+                }
+                None => out.push_str("tags = []\n\n"),
+            }
         }
     }
 
@@ -129,6 +135,37 @@ pub fn propose_inventory(ssh_config: &str) -> Proposal {
 
 /// Host names that look like code forges rather than machines.
 const FORGES: [&str; 5] = ["github", "gitlab", "bitbucket", "codeberg", "sr.ht"];
+
+/// Naming conventions that mean "shared login node" almost everywhere.
+///
+/// `access-` and `login.` are what HPC sites put in front of their front-end
+/// hosts, and `-cluster` is what people call the alias for one.
+const LOGIN_NODE_HINTS: [&str; 3] = ["access-", "login.", "-cluster"];
+
+/// Whether an entry looks like a shared front-end rather than a machine of
+/// yours.
+///
+/// Tagged rather than skipped, which is the whole point of the distinction: a
+/// login node is still a sync destination and still worth a `status`, and the design
+/// says so. What it must not be is inside `@all`, because
+/// `run --on @all -- <anything>` then fans a command across an institution's
+/// front-end — the same accident the forge check exists for, with a bigger
+/// audience.
+///
+/// Being wrong here is cheap in the direction it can be wrong: the operator
+/// deletes a tag. Being wrong the other way is a command on a machine belonging
+/// to somebody else, which is why this proposes a tag and never a skip.
+fn shared_login_node(pattern: &str, entry: &spacedeck::ssh::SshConfigEntry) -> Option<String> {
+    let host = entry.hostname.as_deref().unwrap_or(pattern);
+    let hint = LOGIN_NODE_HINTS
+        .iter()
+        .find(|h| host.contains(**h) || pattern.contains(**h))?;
+    Some(format!(
+        "{hint:?} says this is probably a shared login node, so it is proposed no-exec: \
+         visible to sync and status, refused by run and submit, outside @all. \
+         Delete the tag if it is really yours to run commands on."
+    ))
+}
 
 /// Why a host entry should not be imported unreviewed.
 fn suspicious(pattern: &str, entry: &spacedeck::ssh::SshConfigEntry) -> Option<String> {
@@ -188,6 +225,41 @@ Host *
         let p = propose_inventory(SSH);
         assert!(p.rendered.contains("# [hosts.\"*\"]"));
         assert!(p.rendered.contains("not an allowlist"));
+    }
+
+    #[test]
+    fn a_shared_login_node_is_imported_tagged_rather_than_skipped() {
+        // The CLI spec says HPC clusters "may appear tagged no-exec — visible to sync,
+        // refused by run/submit and excluded from @all". The import put
+        // them in with `tags = []`, so `run --on @all` fanned a command across
+        // an institution's front-end — the accident the forge check exists for,
+        // with a bigger audience. Tagged and not skipped, because a login node
+        // is still a sync destination.
+        let p = propose_inventory(
+            "Host hpc1-cluster\n  HostName login.hpc1.example\n\
+             Host titan-01\n  HostName login.titan.example\n\
+             Host edge\n  HostName edge.example\n",
+        );
+        assert_eq!(p.accepted, 3, "none of these is skipped");
+        for host in ["hpc1-cluster", "titan-01"] {
+            let block = p
+                .rendered
+                .split(&format!("[hosts.{host:?}]"))
+                .nth(1)
+                .unwrap_or_default();
+            let block = block.split("[hosts.").next().unwrap_or_default();
+            assert!(
+                block.contains("tags = [\"no-exec\"]"),
+                "{host} should be proposed no-exec: {block}"
+            );
+        }
+        // And an ordinary machine is untouched.
+        let edge = p
+            .rendered
+            .split("[hosts.\"edge\"]")
+            .nth(1)
+            .unwrap_or_default();
+        assert!(edge.contains("tags = []"), "{edge}");
     }
 
     #[test]

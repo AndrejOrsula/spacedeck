@@ -417,6 +417,78 @@ mod tests {
     }
 
     #[test]
+    fn every_view_survives_a_terminal_too_small_to_draw_in() {
+        // The other tests all render at 100x20. A cockpit is opened in whatever
+        // pane the operator has, and ratatui layout arithmetic is where a
+        // width-1 terminal turns into a subtraction overflow — a panic that
+        // takes the terminal's raw mode down with it.
+        let mut app = App::new(vec![SyncRow {
+            name: "push-code".to_owned(),
+            direction: "push".to_owned(),
+            host_set: "edge".to_owned(),
+        }]);
+        app.absorb_fleet(vec![sample("edge", true), sample("queue1", false)]);
+        app.absorb_jobs(vec![
+            job("sd-ok", spacedeck::job::JobStatus::Exited(0)),
+            job("sd-bad", spacedeck::job::JobStatus::Exited(1)),
+        ]);
+        app.log_job = Some("sd-ok".to_owned());
+        app.log_text = (0..500).fold(String::new(), |mut acc, n| {
+            use std::fmt::Write as _;
+            let _ = writeln!(acc, "line {n}");
+            acc
+        });
+        app.run_results = vec![RunRow {
+            hosts: "edge".to_owned(),
+            exit: Some(0),
+            output: "hi".to_owned(),
+        }];
+        app.status = "a status line long enough to need wrapping somewhere".to_owned();
+
+        for view in View::ALL {
+            app.view = view;
+            for (width, height) in [
+                (1, 1),
+                (2, 2),
+                (3, 1),
+                (1, 3),
+                (10, 4),
+                (80, 1),
+                (20, 2),
+                (255, 255),
+            ] {
+                let backend = TestBackend::new(width, height);
+                let mut terminal = Terminal::new(backend).unwrap();
+                terminal
+                    .draw(|frame| draw(frame, &app))
+                    .unwrap_or_else(|e| panic!("{view:?} at {width}x{height}: {e}"));
+            }
+        }
+    }
+
+    #[test]
+    fn output_a_payload_chose_does_not_break_the_frame() {
+        // A cockpit renders whatever a remote command printed, and that is not
+        // ASCII by agreement: a progress bar's carriage returns, a box-drawing
+        // character, a CJK glyph two cells wide, an emoji. Each of those is a
+        // way for a naive `chars().take(width)` to slice a cell in half and for
+        // ratatui to be handed a line wider than the area it was given.
+        let mut app = App::new(Vec::new());
+        app.view = View::Logs;
+        app.log_job = Some("sd-x".to_owned());
+        app.log_text = "épée ✓ 日本語のログ行 🚀🚀🚀\r\nprogress\t50%\u{1b}[31m red \u{1b}[0m\n\
+                        ────────────────────────────\n"
+            .to_owned();
+        for (width, height) in [(1, 2), (3, 3), (7, 4), (40, 6)] {
+            let backend = TestBackend::new(width, height);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal
+                .draw(|frame| draw(frame, &app))
+                .unwrap_or_else(|e| panic!("logs at {width}x{height}: {e}"));
+        }
+    }
+
+    #[test]
     fn the_fleet_view_shows_a_host_per_row_with_its_state() {
         let mut app = App::new(Vec::new());
         app.absorb_fleet(vec![sample("edge", true), sample("queue1", false)]);

@@ -354,7 +354,13 @@ pub async fn attach(
         });
     };
 
-    let line = session::attach_command(target.backend, &host.addr, &target.name);
+    // The user spacedeck itself would connect as, stated when `ssh` would not
+    // arrive at the same one. Without this the printed line logs in as whoever
+    // pastes it, whose $HOME holds none of the sessions just listed.
+    let resolved = transport.resolve(host);
+    let local = std::env::var("USER").unwrap_or_default();
+    let user = (resolved.user != local).then(|| resolved.user.clone());
+    let line = session::attach_command(target.backend, &host.addr, &target.name, user.as_deref());
     if cli.json {
         println!(
             "{}",

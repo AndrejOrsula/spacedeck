@@ -74,6 +74,7 @@ impl GeneratedDoc for ConfigurationReference {
     }
 
     fn render(&self) -> Result<String> {
+        refuse_undocumented_sections()?;
         let mut out = String::new();
 
         // The defaults first: it is the shortest complete answer to "what does
@@ -102,6 +103,101 @@ impl GeneratedDoc for ConfigurationReference {
         }
         Ok(out)
     }
+}
+
+/// Where a configuration struct can live, for the completeness check.
+const SCANNED: [&str; 2] = [
+    "crates/spacedeck_core/src/inventory.rs",
+    "crates/spacedeck_core/src/sync.rs",
+];
+
+/// Fails when a struct reachable from `Config` is not one of the [`SECTIONS`].
+///
+/// `SECTIONS` is a hand-maintained list on a page whose whole reason to exist
+/// is that hand-maintained lists of configuration keys fall behind. The error
+/// catalogue had drifted by four enums for exactly that reason; this is the
+/// same guard, before the same thing happens here.
+fn refuse_undocumented_sections() -> Result<()> {
+    let documented: std::collections::BTreeSet<&str> =
+        SECTIONS.iter().map(|(_, name, _)| *name).collect();
+
+    // Every struct declared in the files a section can come from, so a field's
+    // type can be told apart from `String` or `u32`.
+    let mut declared: std::collections::BTreeMap<String, &str> = std::collections::BTreeMap::new();
+    for file in SCANNED {
+        for name in structs_in(file)? {
+            declared.insert(name, file);
+        }
+    }
+
+    let mut queue = vec!["Config".to_owned()];
+    let mut seen = std::collections::BTreeSet::new();
+    let mut missing = Vec::new();
+    while let Some(name) = queue.pop() {
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        let Some(file) = declared.get(name.as_str()) else {
+            continue;
+        };
+        if !documented.contains(name.as_str()) {
+            missing.push(format!("{file}::{name}"));
+        }
+        let item = find_struct(file, &name)?;
+        if let Fields::Named(fields) = &item.fields {
+            for field in &fields.named {
+                queue.extend(named_types(&field.ty));
+            }
+        }
+    }
+
+    if missing.is_empty() {
+        return Ok(());
+    }
+    missing.sort();
+    Err(Error::unclassifiable(
+        GENERATOR,
+        format!(
+            "these structs are reachable from Config and this page does not document them: {}",
+            missing.join(", ")
+        ),
+    ))
+}
+
+/// Every `pub struct` declared in one file.
+fn structs_in(path: &str) -> Result<Vec<String>> {
+    let root = crate::generated_doc::repo_root();
+    let text =
+        std::fs::read_to_string(root.join(path)).map_err(|io| Error::io(path.to_owned(), io))?;
+    let parsed = syn::parse_file(&text)
+        .map_err(|e| Error::unclassifiable(GENERATOR, format!("{path} does not parse: {e}")))?;
+    Ok(parsed
+        .items
+        .into_iter()
+        .filter_map(|item| match item {
+            syn::Item::Struct(s) => Some(s.ident.to_string()),
+            _ => None,
+        })
+        .collect())
+}
+
+/// Every named type mentioned by a type expression, containers unwrapped.
+fn named_types(ty: &syn::Type) -> Vec<String> {
+    let syn::Type::Path(path) = ty else {
+        return Vec::new();
+    };
+    let Some(last) = path.path.segments.last() else {
+        return Vec::new();
+    };
+    let mut out = vec![last.ident.to_string()];
+    if let syn::PathArguments::AngleBracketed(args) = &last.arguments {
+        for argument in &args.args {
+            if let syn::GenericArgument::Type(inner) = argument {
+                out.extend(named_types(inner));
+            }
+        }
+    }
+    out
 }
 
 /// One struct as a section: its own prose, then a row per field.

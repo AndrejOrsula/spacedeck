@@ -93,7 +93,104 @@ const ERROR_ENUMS: &[(&str, &str, &str)] = &[
         "TransportError",
         "spacedeck_core::transport",
     ),
+    (
+        "crates/spacedeck_core/src/jobs.rs",
+        "JobClientError",
+        "spacedeck_core::jobs",
+    ),
+    (
+        "crates/spacedeck_core/src/session.rs",
+        "SessionError",
+        "spacedeck_core::session",
+    ),
+    (
+        "crates/spacedeck_server/src/state.rs",
+        "FaceError",
+        "spacedeck_server::state",
+    ),
+    (
+        "crates/spacedeck_server/src/http.rs",
+        "ServeError",
+        "spacedeck_server::http",
+    ),
 ];
+
+/// Where an error enum can live, for the completeness check below.
+const SCANNED: [&str; 3] = [
+    "crates/spacedeck_core/src",
+    "crates/spacedeck_server/src",
+    "crates/spacedeck_cli/src",
+];
+
+/// Fails when a `thiserror` enum exists and this page does not list it.
+///
+/// `ERROR_ENUMS` is a hand-maintained list on a page that says it documents
+/// "every error variant", which is the shape the design calls out by name. It had
+/// drifted: `JobClientError` — the one an operator meets most, carrying
+/// no-such-job, jobs-unsupported and no-capacity — was absent, along with
+/// `SessionError`, `FaceError` and `ServeError`. Adding them fixes today; this
+/// is what stops tomorrow.
+fn refuse_unlisted_enums() -> Result<()> {
+    let root = crate::generated_doc::repo_root();
+    let listed: std::collections::BTreeSet<&str> =
+        ERROR_ENUMS.iter().map(|(_, name, _)| *name).collect();
+    let mut missing = Vec::new();
+
+    for directory in SCANNED {
+        let Ok(entries) = std::fs::read_dir(root.join(directory)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            for name in error_enums_in(&text) {
+                if !listed.contains(name.as_str()) {
+                    missing.push(format!("{}::{name}", path.display()));
+                }
+            }
+        }
+    }
+
+    if missing.is_empty() {
+        return Ok(());
+    }
+    missing.sort();
+    Err(Error::unclassifiable(
+        GENERATOR,
+        format!(
+            "these error enums are not on the page, which says it lists every one: {}",
+            missing.join(", ")
+        ),
+    ))
+}
+
+/// Every `pub enum` deriving `thiserror::Error` in one file.
+fn error_enums_in(text: &str) -> Vec<String> {
+    let Ok(file) = syn::parse_file(text) else {
+        return Vec::new();
+    };
+    file.items
+        .into_iter()
+        .filter_map(|item| {
+            let syn::Item::Enum(item) = item else {
+                return None;
+            };
+            let derives_error = item.attrs.iter().any(|attr| {
+                attr.path().is_ident("derive")
+                    && attr
+                        .meta
+                        .require_list()
+                        .is_ok_and(|list| list.tokens.to_string().contains("Error"))
+            });
+            derives_error.then(|| item.ident.to_string())
+        })
+        .collect()
+}
 
 /// Generates the error and exit-code reference page.
 #[derive(Debug)]
@@ -109,6 +206,7 @@ impl GeneratedDoc for ErrorCatalog {
     }
 
     fn render(&self) -> Result<String> {
+        refuse_unlisted_enums()?;
         let mut out = String::new();
         render_exit_codes(&mut out)?;
         for (path, name, module) in ERROR_ENUMS {

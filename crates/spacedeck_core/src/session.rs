@@ -479,15 +479,29 @@ pub fn parse_peek(stdout: &str, host: &str) -> Result<Vec<u8>, SessionError> {
 /// honest form: it works whether or not this process has a terminal, it can be
 /// copied, and it does not pretend that a fleet tool can multiplex a TTY it was
 /// never given.
+/// `user` states the login name when `ssh` would not pick the same one on its
+/// own. spacedeck connects as `defaults.user` when `~/.ssh/config` names none,
+/// and a printed `ssh -t <addr>` would then log in as whoever is running the
+/// command — a different account, whose `$HOME` holds none of the sessions that
+/// were just listed. The line is meant to be pasted, so it has to reach the
+/// same machine as the same person.
 #[must_use]
-pub fn attach_command(backend: Backend, addr: &str, session: &str) -> Vec<String> {
-    let mut argv = vec![
-        "ssh".to_owned(),
-        "-t".to_owned(),
+pub fn attach_command(
+    backend: Backend,
+    addr: &str,
+    session: &str,
+    user: Option<&str>,
+) -> Vec<String> {
+    let mut argv = vec!["ssh".to_owned(), "-t".to_owned()];
+    if let Some(user) = user {
+        argv.push("-l".to_owned());
+        argv.push(user.to_owned());
+    }
+    argv.extend([
         addr.to_owned(),
         backend.as_str().to_owned(),
         "attach".to_owned(),
-    ];
+    ]);
     match backend {
         // tmux spells the target with `-t`; zellij takes it positionally.
         Backend::Tmux => {
@@ -695,14 +709,26 @@ mod tests {
     #[test]
     fn the_attach_line_is_the_one_a_person_would_have_typed() {
         assert_eq!(
-            attach_command(Backend::Zellij, "edge", "work"),
+            attach_command(Backend::Zellij, "edge", "work", None),
             vec!["ssh", "-t", "edge", "zellij", "attach", "work"]
         );
         // tmux spells its target with a flag; getting this wrong prints a line
         // that looks right and does not work.
         assert_eq!(
-            attach_command(Backend::Tmux, "queue1", "run"),
+            attach_command(Backend::Tmux, "queue1", "run", None),
             vec!["ssh", "-t", "queue1", "tmux", "attach", "-t", "run"]
+        );
+    }
+
+    #[test]
+    fn a_login_name_reaches_the_printed_command() {
+        // spacedeck connects as `defaults.user` when ssh_config names none. A
+        // printed `ssh -t <addr>` logs in as whoever runs it, which on a fleet
+        // where those differ is a different account — and the sessions just
+        // listed live in the first one's $HOME.
+        assert_eq!(
+            attach_command(Backend::Tmux, "queue1", "run", Some("alice")),
+            vec!["ssh", "-t", "-l", "alice", "queue1", "tmux", "attach", "-t", "run"]
         );
     }
 
