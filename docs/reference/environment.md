@@ -22,7 +22,7 @@ and no audit record. Naming them here would be the same mistake at one remove.
 
 | Variable | Description | Read in |
 |----------|-------------|---------|
-| `HOME` | Resolves `~` in the configuration, `~/.ssh/config` for host resolution, and the XDG fallbacks above. Nothing is read from `$HOME` when it is unset; the paths that need it are simply unavailable. | `crates/spacedeck_cli/src/config_file.rs`, `crates/spacedeck_cli/src/job_cmds.rs`, `crates/spacedeck_core/src/audit.rs`, `crates/spacedeck_core/src/ssh.rs` |
+| `HOME` | Resolves `~` in the configuration, `~/.ssh/config` for host resolution, the local side of a sync profile's paths, and the XDG fallbacks above. Nothing is read from `$HOME` when it is unset; the paths that need it are simply unavailable. | `crates/spacedeck_cli/src/config_file.rs`, `crates/spacedeck_cli/src/job_cmds.rs`, `crates/spacedeck_core/src/audit.rs`, `crates/spacedeck_core/src/ssh.rs`, `crates/spacedeck_core/src/sync.rs` |
 | `LOGNAME` | The audit log's actor, when `$USER` is unset. | `crates/spacedeck_core/src/audit.rs` |
 | `SPACEDECK_CONFIG` | Path to the configuration file. Checked before `$XDG_CONFIG_HOME/spacedeck/config.toml`, and overridden by `--config`. | `crates/spacedeck_cli/src/config_file.rs` |
 | `SPACEDECK_SERVE_TOKEN` | The bearer token every `spacedeck serve` request must carry. Preferred over `--token`, and read first: an argument is visible in `/proc/<pid>/cmdline` to every other user on the machine, which is the same reason to keep job secrets out of argv. | `crates/spacedeck_cli/src/lib.rs` |

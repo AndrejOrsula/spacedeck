@@ -135,6 +135,61 @@ pub trait Transport: Send + Sync {
         command: &'a str,
         stdin: Option<&'a [u8]>,
     ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>>;
+
+    /// Runs `command`, handing output to `chunks` as it arrives.
+    ///
+    /// The default implementation runs to completion and delivers the result in
+    /// one piece. That is correct and it is not a stream, which is exactly what
+    /// `run --stream` did for a long time: it split a *finished* command's
+    /// output into per-line events, so a training run printing an epoch a
+    /// minute produced nothing for an hour and then an hour of lines at once —
+    /// while the page explaining why streaming exists said an envelope "cannot
+    /// express a stream without buffering it to completion".
+    ///
+    /// A transport that can do better overrides this. [`SshTransport`] does;
+    /// [`LocalTransport`] does not, because a local process is not the case the
+    /// feature is for and the default keeps the two honest about which is
+    /// which.
+    ///
+    /// [`SshTransport`]: crate::ssh::SshTransport
+    fn exec_streaming<'a>(
+        &'a self,
+        host: &'a Host,
+        command: &'a str,
+        stdin: Option<&'a [u8]>,
+        chunks: tokio::sync::mpsc::Sender<Chunk>,
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        Box::pin(async move {
+            let outcome = self.exec(host, command, stdin).await?;
+            for (stream, text) in [
+                (crate::contract::Stream::Stdout, &outcome.stdout),
+                (crate::contract::Stream::Stderr, &outcome.stderr),
+            ] {
+                if !text.is_empty() {
+                    let _ = chunks
+                        .send(Chunk {
+                            stream,
+                            text: text.clone(),
+                        })
+                        .await;
+                }
+            }
+            Ok(outcome)
+        })
+    }
+}
+
+/// A piece of a running command's output, as it arrived.
+///
+/// Not a line: a chunk ends wherever the network happened to split it, which
+/// may be mid-line or mid-character. Whoever turns these into lines owns the
+/// remainder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Chunk {
+    /// Which of the command's two output streams this came from.
+    pub stream: crate::contract::Stream,
+    /// The bytes, as text.
+    pub text: String,
 }
 
 /// An in-process transport that runs commands through the local shell.

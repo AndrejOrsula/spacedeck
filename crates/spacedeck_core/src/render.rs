@@ -77,6 +77,44 @@ pub fn render_argv<S: AsRef<str>>(argv: &[S]) -> String {
         .join(" ")
 }
 
+/// Renders an argv array for a person to read, quoting only what needs it.
+///
+/// A plan line is presented as the command that will run, and somebody
+/// debugging a transfer will paste it into a shell. Joining the elements with
+/// spaces made that paste a *different* command whenever an element held a
+/// space or a glob: `/media/alice/Backup Disk/logs` became two arguments, and
+/// `--include=*/` was expanded against whatever directory they happened to be
+/// standing in.
+///
+/// Quoting everything would be faithful too and much harder to read, so an
+/// element is left bare when every byte of it is one a shell treats literally.
+#[must_use]
+pub fn sh_display<S: AsRef<str>>(argv: &[S]) -> String {
+    argv.iter()
+        .map(|a| {
+            let arg = a.as_ref();
+            if is_bare_word(arg) {
+                arg.to_owned()
+            } else {
+                sh_quote(arg)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Whether every byte of `arg` is one a shell passes through untouched.
+///
+/// Deliberately a short allowlist. A character absent from it is quoted, which
+/// is at worst noisy; a character wrongly present is a rendered command that
+/// does something other than what ran.
+fn is_bare_word(arg: &str) -> bool {
+    !arg.is_empty()
+        && arg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c))
+}
+
 /// A command to run on a target, before it is encoded for the wire.
 ///
 /// Rendering produces a `sh` script rather than a bare command line because the
@@ -260,6 +298,23 @@ mod tests {
     #[test]
     fn quoting_closes_and_reopens_around_an_embedded_single_quote() {
         assert_eq!(sh_quote("it's"), r"'it'\''s'");
+    }
+
+    #[test]
+    fn a_plan_line_can_be_pasted_into_a_shell_and_mean_the_same_thing() {
+        // Joining on spaces made `/media/Backup Disk/logs` two arguments and let
+        // the shell expand `--include=*/` against the reader's own directory.
+        let argv = vec![
+            "rsync".to_owned(),
+            "-a".to_owned(),
+            "--include=*/".to_owned(),
+            "host:~/logs".to_owned(),
+            "/media/Backup Disk/logs".to_owned(),
+        ];
+        assert_eq!(
+            sh_display(&argv),
+            "rsync -a '--include=*/' 'host:~/logs' '/media/Backup Disk/logs'"
+        );
     }
 
     #[test]

@@ -370,7 +370,9 @@ pub async fn attach(
             })
         );
     } else if !args.exec {
-        println!("{}", line.join(" "));
+        // Rendered so it can be pasted: a session or host name with a space in
+        // it would otherwise print as two arguments.
+        println!("{}", spacedeck::render::sh_display(&line));
     }
 
     if args.exec {

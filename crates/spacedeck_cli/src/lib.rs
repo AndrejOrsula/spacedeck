@@ -114,6 +114,27 @@ enum Command {
     /// Inspect and validate the configuration.
     #[command(subcommand)]
     Config(ConfigCommand),
+    /// List or revoke the plan tokens waiting to be confirmed.
+    #[command(subcommand)]
+    Plans(PlansCommand),
+}
+
+/// `spacedeck plans`.
+///
+/// The plan store had a `pending` and a `revoke` and no way to reach either.
+/// The MCP spec says a token "can be revoked", which was true of the library and of
+/// nobody operating the system: a human who read a plan they did not like could
+/// wait out its TTL or go deleting files under `~/.local/state`. Both of those
+/// are the answer you give when there is no command.
+#[derive(Debug, Subcommand)]
+enum PlansCommand {
+    /// Show the tokens that could still be confirmed.
+    List,
+    /// Refuse a token from here on.
+    Revoke {
+        /// The token, as the plan reported it.
+        token: String,
+    },
 }
 
 // Command-line flags are bools by nature; grouping them would only move the
@@ -334,8 +355,9 @@ async fn run_command(cli: &Cli) -> Result<ExitCode, String> {
         Command::Ping(args) => cmd_ping(cli, args).await,
         Command::Submit(args) => cmd_submit(cli, args).await,
         Command::Jobs(args) => {
+            let (config, _) = load(cli)?;
             let hosts = hosts_matching(cli, &args.on)?;
-            job_cmds::list(cli, args, &hosts).await
+            job_cmds::list(cli, args, &hosts, config.defaults.job_retention_days).await
         }
         Command::Job(args) => {
             let hosts = hosts_matching(cli, &args.on)?;
@@ -416,6 +438,7 @@ async fn run_command(cli: &Cli) -> Result<ExitCode, String> {
             Ok(code)
         }
         Command::Config(sub) => cmd_config(cli, sub).await,
+        Command::Plans(sub) => cmd_plans(cli, sub),
     }
 }
 
@@ -645,11 +668,42 @@ async fn cmd_run(cli: &Cli, args: &RunArgs) -> Result<ExitCode, String> {
                 output::stream_event(&event);
             }
         });
-        let results = run_streamed(&transport, &hosts, &script, &wire, &options, tx)
-            .await
-            .map_err(|e| e.to_string())?;
+        // Ctrl-C closes the stream rather than killing the process mid-line.
+        // Without this the signal's default disposition applied: a reader saw
+        // the output stop with no closing `summary` — indistinguishable from a
+        // broken pipe — and the shell reported 130 where the CLI spec's table says 4.
+        let streamed = tokio::select! {
+            result = run_streamed(&transport, &hosts, &script, &wire, &options, tx) => Some(result),
+            _ = tokio::signal::ctrl_c() => None,
+        };
+        // Either way the sender is gone by now, so the printer has drained.
+        // Awaiting it before writing anything else keeps the closing line last.
         let _ = printer.await;
-        return Ok(Summary::of(&results).exit_code());
+
+        let (summary, code) = if let Some(result) = streamed {
+            let results = result.map_err(|e| e.to_string())?;
+            let summary = Summary::of(&results);
+            (summary, summary.exit_code())
+        } else {
+            let summary = Summary {
+                total: hosts.len(),
+                cancelled: hosts.len(),
+                ..Summary::default()
+            };
+            output::stream_event(&spacedeck::contract::StreamEvent::summary(summary));
+            (summary, ExitCode::Cancelled)
+        };
+        // This branch returned before reaching the audit call below, so a
+        // `run --stream` left no record while the same command without the flag
+        // left one — a hole of exactly the shape 03 forbids.
+        record(
+            &AuditEntry::new(Face::Cli, "run")
+                .on(&args.on)
+                .hosts(hosts.iter().map(|h| h.name.clone()))
+                .argv(args.argv.clone())
+                .summary(summary),
+        );
+        return Ok(code);
     } else {
         exec::run(&transport, &hosts, &script, &wire, &options)
             .await
@@ -846,6 +900,46 @@ async fn cmd_ping(cli: &Cli, args: &PingArgs) -> Result<ExitCode, String> {
     let code = Summary::of(&results).exit_code();
     report(cli, "ping", results, true);
     Ok(code)
+}
+
+/// `spacedeck plans`.
+///
+/// Not async: the store is a directory of small files on this machine, and
+/// nothing here contacts a host.
+fn cmd_plans(cli: &Cli, sub: &PlansCommand) -> Result<ExitCode, String> {
+    use spacedeck::plan::{now_secs, PlanStore};
+
+    let store = PlanStore::discover()
+        .ok_or_else(|| "no state directory: $HOME and $XDG_STATE_HOME are both unset".to_owned())?;
+
+    match sub {
+        PlansCommand::List => {
+            // `pending` drops expired tokens as it reads, so listing is also
+            // the garbage collection — there is no daemon to run a timer in.
+            let plans = store.pending(now_secs()).map_err(|e| e.to_string())?;
+            output::plans(cli.json, &plans, store.path());
+            Ok(ExitCode::Success)
+        }
+        PlansCommand::Revoke { token } => {
+            store.revoke(token).map_err(|e| e.to_string())?;
+            // Revoking is a mutating action — it changes what an agent holding
+            // that token is able to do — and the architecture says every one of those leaves
+            // a record. It touches no host, so there is no host set to name.
+            record(&AuditEntry::new(Face::Cli, "plans revoke").argv([token.clone()]));
+            if cli.json {
+                output::envelope(&serde_json::json!({
+                    "schema": spacedeck::contract::SCHEMA,
+                    "ok": true,
+                    "command": "plans revoke",
+                    "token": token,
+                    "revoked": true,
+                }));
+            } else {
+                println!("revoked {token}");
+            }
+            Ok(ExitCode::Success)
+        }
+    }
 }
 
 async fn cmd_config(cli: &Cli, sub: &ConfigCommand) -> Result<ExitCode, String> {

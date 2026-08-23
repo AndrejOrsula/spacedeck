@@ -75,6 +75,12 @@ pub struct Defaults {
     /// run, logs and all — and each directory holds the mode-0600 `env` file,
     /// so a forwarded secret sat at rest indefinitely on every machine.
     ///
+    /// Collection happens on `submit` and on `jobs`. Submit alone was not
+    /// enough: a fleet nobody submits to any more is precisely the one where
+    /// directories sit untouched, which is the case the window exists for. Not
+    /// on the drain's own poll loop, which runs every few seconds and would pay
+    /// for a sweep each time.
+    ///
     /// Whole days because the check is `find -mtime`, which is POSIX where
     /// `-mmin` is not.
     #[serde(default = "default_job_retention_days")]

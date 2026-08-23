@@ -338,7 +338,7 @@ impl SyncProfile {
 
         let (destination, destination_is_remote) = match self.direction {
             Direction::Push => {
-                argv.extend(self.sources.iter().cloned());
+                argv.extend(self.sources.iter().map(|source| expand_home(source)));
                 let remote = format!("{addr}:{}", endpoint.path);
                 argv.push(remote);
                 (endpoint.path.clone(), true)
@@ -348,7 +348,7 @@ impl SyncProfile {
                 let into = self
                     .into
                     .as_ref()
-                    .map(|template| template.replace("{host}", host))
+                    .map(|template| expand_home(&template.replace("{host}", host)))
                     .unwrap_or_default();
                 argv.push(into.clone());
                 (into, false)
@@ -361,6 +361,35 @@ impl SyncProfile {
             destination,
             destination_is_remote,
         })
+    }
+}
+
+/// Expands a leading `~` in a path on *this* machine.
+///
+/// Nothing else will. `edge:~/ws_code` works because the remote shell that
+/// rsync starts on `edge` expands it, and a local path never meets a shell at
+/// all — spacedeck spawns `rsync` directly rather than through one. So
+/// `sources = ["~/ws/code/project"]` reached rsync verbatim and was resolved
+/// against rsync's own working directory: a push died with
+/// `change_dir "<cwd>/~/ws/code" failed`, and from `$HOME` it would have died
+/// too, because `$HOME/~/ws/code` does not exist either. The pull side was
+/// worse than a failure — `into = "~/logs/{host}"` had the destination created
+/// for it, so the transfer succeeded into a directory literally named `~`.
+///
+/// `~otheruser` is left alone: resolving another account's home means reading
+/// the password database, and guessing `/home/<name>` is the kind of answer
+/// that is right until it is quietly wrong.
+fn expand_home(path: &str) -> String {
+    let Some(home) = std::env::var_os("HOME") else {
+        return path.to_owned();
+    };
+    let home = home.to_string_lossy();
+    if path == "~" {
+        return home.into_owned();
+    }
+    match path.strip_prefix("~/") {
+        Some(rest) => format!("{home}/{rest}"),
+        None => path.to_owned(),
     }
 }
 
@@ -695,8 +724,20 @@ prune_empty_dirs = true
             .transfer("push-code", "queue1", "queue1.ts.net", false)
             .unwrap();
         assert_eq!(transfer.argv[0], "rsync");
+        // The remote root keeps its tilde: the shell rsync starts on the target
+        // expands that one.
         assert_eq!(transfer.argv.last().unwrap(), "queue1.ts.net:~/ws");
-        assert!(transfer.argv.contains(&"~/ws/code/my_project".to_owned()));
+        // The local source must not. rsync is spawned without a shell, so a
+        // tilde left in place is resolved against rsync's working directory and
+        // the push dies with `change_dir "<cwd>/~/ws/code" failed`.
+        let home = std::env::var("HOME").unwrap();
+        assert!(
+            transfer
+                .argv
+                .contains(&format!("{home}/ws/code/my_project")),
+            "{:?}",
+            transfer.argv
+        );
         assert!(transfer.destination_is_remote);
     }
 
@@ -708,8 +749,12 @@ prune_empty_dirs = true
         let two = pull()
             .transfer("pull-logs", "queue1", "queue1", false)
             .unwrap();
-        assert_eq!(one.destination, "~/fleet/logs/edge");
-        assert_eq!(two.destination, "~/fleet/logs/queue1");
+        let home = std::env::var("HOME").unwrap();
+        // Expanded, because this destination is created on this machine: an
+        // unexpanded one made a directory literally named `~` under whatever
+        // the working directory happened to be.
+        assert_eq!(one.destination, format!("{home}/fleet/logs/edge"));
+        assert_eq!(two.destination, format!("{home}/fleet/logs/queue1"));
         assert!(!one.destination_is_remote);
     }
 

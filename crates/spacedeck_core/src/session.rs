@@ -208,6 +208,36 @@ pub fn list_script() -> String {
         s,
         "  zellij list-sessions --no-formatting 2>/dev/null | sed 's/^/zellij\t/' || true"
     );
+    // Who is actually attached. `list-sessions` cannot say — its `(current)`
+    // marks the session the command is running *inside*, which over SSH is
+    // never any of them, so every zellij session used to be reported as
+    // unattended. `action list-clients` answers it per session on 0.42.1, and
+    // that is the question `list_sessions` exists to answer.
+    //
+    // The loop is inside the one script rather than a call per session from
+    // here: one poll per host, whatever it has to ask locally.
+    let _ = writeln!(
+        s,
+        "  zellij list-sessions --no-formatting 2>/dev/null | while IFS= read -r SD_S; do"
+    );
+    let _ = writeln!(s, "    case \"$SD_S\" in *EXITED*) continue;; esac");
+    let _ = writeln!(
+        s,
+        "    SD_N=$(printf '%s\\n' \"$SD_S\" | sed 's/ \\[Created .*//')"
+    );
+    let _ = writeln!(s, "    [ -n \"$SD_N\" ] || continue");
+    // `wc -l` rather than `grep -c`, which exits non-zero on a count of zero —
+    // the ordinary answer here, and one `set -e` would turn into a dead script.
+    let _ = writeln!(
+        s,
+        "    SD_C=$(zellij --session \"$SD_N\" action list-clients 2>/dev/null \
+         | tail -n +2 | wc -l)"
+    );
+    let _ = writeln!(
+        s,
+        "    printf 'zellij-clients\\t%s\\t%s\\n' \"$SD_C\" \"$SD_N\""
+    );
+    let _ = writeln!(s, "  done");
     let _ = writeln!(s, "fi");
     s
 }
@@ -231,6 +261,25 @@ pub fn parse_list(stdout: &str, fallback_now: u64) -> Vec<Session> {
         }
     }
 
+    // Client counts arrive on their own lines, keyed by session name, because
+    // the listing they belong to cannot carry them. Collected first so the
+    // order of the two blocks in the script does not matter.
+    let mut clients: std::collections::BTreeMap<&str, u32> = std::collections::BTreeMap::new();
+    for line in stdout.lines() {
+        if let Some(rest) = line
+            .trim_end_matches(['\r', '\n'])
+            .strip_prefix("zellij-clients\t")
+        {
+            let mut fields = rest.splitn(2, '\t');
+            let (Some(count), Some(name)) = (fields.next(), fields.next()) else {
+                continue;
+            };
+            if let Ok(count) = count.trim().parse::<u32>() {
+                clients.insert(name, count);
+            }
+        }
+    }
+
     let mut out = Vec::new();
     for line in stdout.lines() {
         let line = line.trim_end_matches(['\r', '\n']);
@@ -239,7 +288,10 @@ pub fn parse_list(stdout: &str, fallback_now: u64) -> Vec<Session> {
                 out.push(session);
             }
         } else if let Some(rest) = line.strip_prefix("zellij\t") {
-            if let Some(session) = parse_zellij_line(rest, now) {
+            if let Some(mut session) = parse_zellij_line(rest, now) {
+                if let Some(count) = clients.get(session.name.as_str()) {
+                    session.attached = *count > 0;
+                }
                 out.push(session);
             }
         }
@@ -288,8 +340,11 @@ fn parse_zellij_line(rest: &str, now: u64) -> Option<Session> {
         name,
         created_unix: age.map(|secs| now.saturating_sub(secs)),
         // zellij's `(current)` marks the session this very command is running
-        // inside, which is a stronger statement than "someone is attached" —
-        // but it is the only attachment signal the listing gives.
+        // inside, which is a stronger statement than "someone is attached".
+        // It is the only signal *this line* carries, and over SSH it is never
+        // set, so `parse_list` overrides this from the client count the script
+        // collects separately. Kept as the floor: a session the command is
+        // running inside certainly has a client on it.
         attached: suffix.contains("(current)"),
         windows: None,
         // An exited session is listed so it can be resurrected. It is not
@@ -479,6 +534,35 @@ mod tests {
 
         assert!(sessions[3].attached, "session_attached=1 is attached");
         assert_eq!(sessions[3].windows, Some(3));
+    }
+
+    #[test]
+    fn a_zellij_session_is_attached_when_a_client_is_on_it() {
+        // `list-sessions` cannot answer this: its `(current)` marks the session
+        // the command is running inside, which over SSH is none of them. Every
+        // zellij session therefore reported `attached: false` — the wrong
+        // answer in the one direction that matters, since the question
+        // `list_sessions` exists for is "is somebody already on that machine".
+        let stdout = "now\t100\n\
+                      zellij\tbusy [Created 5s ago]\n\
+                      zellij\tidle [Created 6s ago]\n\
+                      zellij-clients\t1\tbusy\n\
+                      zellij-clients\t0\tidle\n";
+        let sessions = parse_list(stdout, 0);
+        let busy = sessions.iter().find(|s| s.name == "busy").unwrap();
+        let idle = sessions.iter().find(|s| s.name == "idle").unwrap();
+        assert!(busy.attached, "one client is an attachment");
+        assert!(!idle.attached);
+    }
+
+    #[test]
+    fn a_session_with_no_client_line_keeps_what_the_listing_said() {
+        // An older target, or one where `action list-clients` failed. The
+        // listing's own signal is the floor rather than a reason to invent a
+        // count nobody produced.
+        let stdout = "now\t100\nzellij\there [Created 5s ago] (current)\n";
+        let sessions = parse_list(stdout, 0);
+        assert!(sessions[0].attached);
     }
 
     #[test]

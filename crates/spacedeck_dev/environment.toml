@@ -36,9 +36,10 @@ Where the audit log lives (`spacedeck/audit.jsonl`). Falls back to \
 scope = "user"
 origin = "read"
 summary = """
-Resolves `~` in the configuration, `~/.ssh/config` for host resolution, and the \
-XDG fallbacks above. Nothing is read from `$HOME` when it is unset; the paths \
-that need it are simply unavailable."""
+Resolves `~` in the configuration, `~/.ssh/config` for host resolution, the \
+local side of a sync profile's paths, and the XDG fallbacks above. Nothing is \
+read from `$HOME` when it is unset; the paths that need it are simply \
+unavailable."""
 
 [vars.USER]
 scope = "user"

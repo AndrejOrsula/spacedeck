@@ -815,9 +815,25 @@ async fn foreign_rows(
 /// # Errors
 ///
 /// Inventory or transport failures.
-pub async fn list(cli: &crate::Cli, args: &JobsArgs, hosts: &[Host]) -> Result<ExitCode, String> {
+pub async fn list(
+    cli: &crate::Cli,
+    args: &JobsArgs,
+    hosts: &[Host],
+    retention_days: u32,
+) -> Result<ExitCode, String> {
     let transport = crate::transport_for(cli)?;
     let client = JobClient::new(&transport);
+
+    // The architecture says job dirs past the retention window are collected "on next
+    // contact", and only `submit` collected them. A fleet somebody has stopped
+    // submitting to is exactly the fleet where dirs pile up — and each one
+    // holds the mode-0600 `env` file, so the window that is supposed to bound a
+    // forwarded secret's life at rest bounded nothing there.
+    //
+    // Here rather than in the drain's poll loop, which runs every few seconds:
+    // this is the listing a person types, and one extra round trip on it is
+    // affordable where one per poll is not.
+    prune_old_jobs(&client, hosts, retention_days).await;
 
     let mut rows = Vec::new();
     let mut unreachable = 0usize;
@@ -1430,8 +1446,12 @@ fn close_stream(cli: &crate::Cli, total: usize) {
 
 /// Expands a leading `~` against `$HOME`.
 ///
-/// Only for paths the *watcher* opens directly: everything handed to `rsync`
-/// keeps its tilde, because `rsync` and the remote shell expand their own.
+/// For paths the *watcher* opens directly. This used to say that everything
+/// handed to `rsync` keeps its tilde "because `rsync` and the remote shell
+/// expand their own", and only the second half of that was true: the remote
+/// shell rsync starts does expand `edge:~/ws`, but rsync itself expands
+/// nothing, and spacedeck spawns it without a shell. A local path therefore has
+/// to arrive expanded, which `SyncProfile::transfer` now does.
 fn expand_tilde(path: &str) -> String {
     match path.strip_prefix("~/") {
         Some(rest) => match std::env::var("HOME") {
@@ -1534,7 +1554,11 @@ async fn run_profile(
             hosts.len()
         );
         for transfer in &transfers {
-            println!("  {}: {}", transfer.host, transfer.argv.join(" "));
+            println!(
+                "  {}: {}",
+                transfer.host,
+                spacedeck::render::sh_display(&transfer.argv)
+            );
         }
         println!("  --plan passes --dry-run to rsync, so nothing above moved any bytes");
     }

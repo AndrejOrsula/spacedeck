@@ -94,7 +94,7 @@ pub async fn run(
         let command = command.clone();
         tasks.push(async move {
             let _permit = permits.acquire().await;
-            run_one(transport, host, &command, options).await
+            run_one(transport, host, &command, options, None).await
         });
     }
 
@@ -130,17 +130,17 @@ pub async fn run_streamed(
         let events = events.clone();
         tasks.push(async move {
             let _permit = permits.acquire().await;
-            let result = run_one(transport, host, &command, options).await;
-            for (stream, text) in [
-                (Stream::Stdout, &result.stdout),
-                (Stream::Stderr, &result.stderr),
-            ] {
-                for line in text.lines() {
-                    let _ = events
-                        .send(StreamEvent::line(&result.host, stream, line))
-                        .await;
-                }
-            }
+            // Output is turned into line events *while* the command runs, by a
+            // pump reading whatever the transport hands over. This used to
+            // split a finished command's collected output instead, so
+            // `--stream` produced nothing for an hour and then an hour of lines
+            // at once — a rendering of a buffered result rather than a stream.
+            let (chunks, sink) = mpsc::channel(64);
+            let pump = pump_lines(sink, &host.name, events.clone());
+            let (result, ()) = tokio::join!(
+                run_one(transport, host, &command, options, Some(chunks)),
+                pump
+            );
             let _ = events.send(StreamEvent::host_done(&result)).await;
             result
         });
@@ -153,19 +153,62 @@ pub async fn run_streamed(
     Ok(results)
 }
 
+/// Turns chunks into line events until the command is done.
+///
+/// A chunk ends where the network split it, which is routinely mid-line, so
+/// each stream keeps its own remainder. The remainder is flushed as a final
+/// line when the channel closes: a command whose last write had no newline
+/// still said something, and dropping it would lose the answer of every program
+/// that prints a bare prompt or a progress bar.
+async fn pump_lines(
+    mut sink: mpsc::Receiver<crate::transport::Chunk>,
+    host: &str,
+    events: mpsc::Sender<StreamEvent>,
+) {
+    let mut rest = [String::new(), String::new()];
+    let index = |stream: Stream| usize::from(stream == Stream::Stderr);
+
+    while let Some(chunk) = sink.recv().await {
+        let buffer = &mut rest[index(chunk.stream)];
+        buffer.push_str(&chunk.text);
+        while let Some(end) = buffer.find('\n') {
+            let line: String = buffer.drain(..=end).collect();
+            let _ = events
+                .send(StreamEvent::line(
+                    host,
+                    chunk.stream,
+                    line.trim_end_matches(['\n', '\r']),
+                ))
+                .await;
+        }
+    }
+
+    for (stream, buffer) in [(Stream::Stdout, &rest[0]), (Stream::Stderr, &rest[1])] {
+        if !buffer.is_empty() {
+            let _ = events.send(StreamEvent::line(host, stream, buffer)).await;
+        }
+    }
+}
+
 /// Runs one host's command, applying the timeout and the retry policy.
+///
+/// `chunks`, when given, receives output as it arrives rather than at the end.
+/// A retry cannot replay what a reader already saw: the only retryable error is
+/// `Unreachable`, which is raised before the remote command starts.
 async fn run_one(
     transport: &dyn Transport,
     host: &Host,
     command: &str,
     options: &RunOptions,
+    chunks: Option<mpsc::Sender<crate::transport::Chunk>>,
 ) -> HostResult {
     let started = Instant::now();
     let mut backoff = options.retry_backoff;
     let mut attempt = 0;
 
     loop {
-        let outcome = attempt_once(transport, host, command, options.timeout).await;
+        let outcome =
+            attempt_once(transport, host, command, options.timeout, chunks.as_ref()).await;
         match outcome {
             Ok(out) => {
                 let mut result = HostResult::ok(
@@ -208,11 +251,22 @@ async fn attempt_once(
     host: &Host,
     command: &str,
     timeout: Duration,
+    chunks: Option<&mpsc::Sender<crate::transport::Chunk>>,
 ) -> Result<crate::transport::ExecOutcome, TransportError> {
+    let attempt = async {
+        match chunks {
+            Some(sink) => {
+                transport
+                    .exec_streaming(host, command, None, sink.clone())
+                    .await
+            }
+            None => transport.exec(host, command, None).await,
+        }
+    };
     if timeout.is_zero() {
-        return transport.exec(host, command, None).await;
+        return attempt.await;
     }
-    match tokio::time::timeout(timeout, transport.exec(host, command, None)).await {
+    match tokio::time::timeout(timeout, attempt).await {
         Ok(result) => result,
         Err(_) => Err(TransportError::TimedOut {
             host: host.name.clone(),
@@ -247,6 +301,164 @@ mod tests {
                 state_root: None,
             })
             .collect()
+    }
+
+    /// A transport that emits one line, then waits to be let go.
+    ///
+    /// The point of the wait is that the test can check what a reader has seen
+    /// *while the command is still running* — which is the whole claim
+    /// `--stream` makes and the one the old implementation could not keep,
+    /// because it split a finished command's collected output.
+    struct Trickle {
+        release: tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    }
+
+    impl Transport for Trickle {
+        fn exec<'a>(
+            &'a self,
+            _host: &'a Host,
+            _command: &'a str,
+            _stdin: Option<&'a [u8]>,
+        ) -> crate::transport::BoxFuture<'a, Result<crate::transport::ExecOutcome, TransportError>>
+        {
+            Box::pin(async {
+                Ok(crate::transport::ExecOutcome {
+                    exit: Some(0),
+                    stdout: "first\nsecond\n".to_owned(),
+                    stderr: String::new(),
+                })
+            })
+        }
+
+        fn exec_streaming<'a>(
+            &'a self,
+            _host: &'a Host,
+            _command: &'a str,
+            _stdin: Option<&'a [u8]>,
+            chunks: mpsc::Sender<crate::transport::Chunk>,
+        ) -> crate::transport::BoxFuture<'a, Result<crate::transport::ExecOutcome, TransportError>>
+        {
+            Box::pin(async move {
+                let _ = chunks
+                    .send(crate::transport::Chunk {
+                        stream: Stream::Stdout,
+                        text: "first\n".to_owned(),
+                    })
+                    .await;
+                if let Some(release) = self.release.lock().await.take() {
+                    let _ = release.await;
+                }
+                let _ = chunks
+                    .send(crate::transport::Chunk {
+                        stream: Stream::Stdout,
+                        text: "second\n".to_owned(),
+                    })
+                    .await;
+                Ok(crate::transport::ExecOutcome {
+                    exit: Some(0),
+                    stdout: "first\nsecond\n".to_owned(),
+                    stderr: String::new(),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_delivers_lines_before_the_command_finishes() {
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let transport = Trickle {
+            release: tokio::sync::Mutex::new(Some(wait)),
+        };
+        let hs = hosts(&["here"]);
+        let (events, mut sink) = mpsc::channel(16);
+
+        let script = Script::new(["true"]);
+        let wire = WireCommand::default();
+        let options = RunOptions::default();
+        let mut run = std::pin::pin!(run_streamed(
+            &transport, &hs, &script, &wire, &options, events,
+        ));
+
+        // The first line has to be readable while the command is still going.
+        // Driving both here rather than awaiting the run: if it finished first
+        // this test would be asserting nothing, so that outcome is the failure.
+        let first = tokio::select! {
+            event = sink.recv() => event.expect("the event channel must stay open"),
+            _ = &mut run => panic!("the command finished before a single line arrived"),
+        };
+        match first {
+            StreamEvent::Line { text, .. } => assert_eq!(text, "first"),
+            other => panic!("expected a line, got {other:?}"),
+        }
+
+        let _ = release.send(());
+        let results = run.await.unwrap();
+        assert_eq!(results.len(), 1);
+    }
+
+    /// Drives the pump with a fixed chunk list and collects the lines it made.
+    async fn pumped(chunks: &[(Stream, &str)]) -> Vec<(Stream, String)> {
+        let (tx, rx) = mpsc::channel(16);
+        let (events, mut sink) = mpsc::channel(16);
+        for (stream, text) in chunks {
+            tx.send(crate::transport::Chunk {
+                stream: *stream,
+                text: (*text).to_owned(),
+            })
+            .await
+            .unwrap();
+        }
+        drop(tx);
+        pump_lines(rx, "here", events).await;
+
+        let mut out = Vec::new();
+        while let Ok(event) = sink.try_recv() {
+            if let StreamEvent::Line { stream, text, .. } = event {
+                out.push((stream, text));
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn a_line_split_across_chunks_arrives_as_one_line() {
+        // A chunk ends where the network split it, which is routinely mid-line.
+        let lines = pumped(&[(Stream::Stdout, "epoch "), (Stream::Stdout, "3\nepoch 4\n")]).await;
+        assert_eq!(
+            lines,
+            vec![
+                (Stream::Stdout, "epoch 3".to_owned()),
+                (Stream::Stdout, "epoch 4".to_owned()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_last_line_without_a_newline_is_still_said() {
+        // Every program that prints a prompt or a progress bar ends this way,
+        // and dropping the remainder would lose its whole answer.
+        let lines = pumped(&[(Stream::Stdout, "done: 41%")]).await;
+        assert_eq!(lines, vec![(Stream::Stdout, "done: 41%".to_owned())]);
+    }
+
+    #[tokio::test]
+    async fn the_two_streams_do_not_share_a_remainder() {
+        // Interleaved chunks with one buffer produced `outwarning` — two
+        // programs' words spliced into a line neither of them printed.
+        let lines = pumped(&[
+            (Stream::Stdout, "out"),
+            (Stream::Stderr, "warning"),
+            (Stream::Stdout, "put\n"),
+            (Stream::Stderr, "!\n"),
+        ])
+        .await;
+        assert_eq!(
+            lines,
+            vec![
+                (Stream::Stdout, "output".to_owned()),
+                (Stream::Stderr, "warning!".to_owned()),
+            ]
+        );
     }
 
     #[tokio::test]

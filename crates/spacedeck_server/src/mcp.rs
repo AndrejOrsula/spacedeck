@@ -609,8 +609,8 @@ impl Spacedeck {
         let hosts = self.exec_hosts(&args.hosts)?;
         let names: Vec<String> = hosts.iter().map(|h| h.name.clone()).collect();
         let summary = format!(
-            "run {:?} on {} host(s): {}",
-            args.command.join(" "),
+            "run {} on {} host(s): {}",
+            spacedeck::render::sh_display(&args.command),
             names.len(),
             names.join(", ")
         );

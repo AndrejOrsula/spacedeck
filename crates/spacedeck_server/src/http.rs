@@ -523,8 +523,8 @@ async fn run(State(api): State<Api>, headers: HeaderMap, Json(body): Json<RunBod
     };
     let names: Vec<String> = hosts.iter().map(|h| h.name.clone()).collect();
     let summary = format!(
-        "run {:?} on {} host(s): {}",
-        body.command.join(" "),
+        "run {} on {} host(s): {}",
+        spacedeck::render::sh_display(&body.command),
         names.len(),
         names.join(", ")
     );

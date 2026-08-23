@@ -58,6 +58,20 @@ fn spacedeck(args: &[&str]) -> Output {
         .expect("failed to run the spacedeck binary")
 }
 
+/// Runs the binary with its state directory pointed somewhere disposable.
+///
+/// `plans` reads and garbage-collects the plan store, and the store's default
+/// location is the operator's own `~/.local/state`. A test that let it find the
+/// real one would delete a real token on the machine running `cargo test`.
+fn spacedeck_with_state(dir: &std::path::Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_spacedeck"))
+        .env("SPACEDECK_CONFIG", config_path())
+        .env("XDG_STATE_HOME", dir)
+        .args(args)
+        .output()
+        .expect("failed to run the spacedeck binary")
+}
+
 fn stdout(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
@@ -270,4 +284,46 @@ fn config_init_never_imports_a_wildcard_as_a_grant() {
     let text = stdout(&out);
     assert!(text.contains("[hosts.\"edge\"]"));
     assert!(text.contains("# [hosts.\"*\"]"));
+}
+
+#[test]
+fn plans_answers_when_no_plan_is_waiting() {
+    // The MCP spec says a plan token "can be revoked". The store had `pending` and
+    // `revoke` and no way to reach either, so the answer to "I do not like that
+    // plan" was to wait out its TTL or go deleting files by hand.
+    let dir = std::env::temp_dir().join(format!(
+        "spacedeck-plans-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let out = spacedeck_with_state(&dir, &["plans", "list"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        stdout(&out).contains("no plan is waiting"),
+        "{}",
+        stdout(&out)
+    );
+
+    let out = spacedeck_with_state(&dir, &["--json", "plans", "list"]);
+    let body: serde_json::Value = serde_json::from_str(stdout(&out).trim()).unwrap();
+    assert_eq!(body["schema"], "spacedeck/v1");
+    assert_eq!(body["command"], "plans list");
+    assert_eq!(body["summary"]["total"], 0);
+}
+
+#[test]
+fn revoking_a_token_that_does_not_exist_is_an_error_rather_than_a_shrug() {
+    let dir = std::env::temp_dir().join(format!(
+        "spacedeck-revoke-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let out = spacedeck_with_state(&dir, &["plans", "revoke", "plan-nosuchtoken"]);
+    assert_ne!(out.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("plan-nosuchtoken"), "{stderr}");
 }

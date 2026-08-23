@@ -142,6 +142,12 @@ is not a confirmation of anything. Valid once, and it expires.
 Concretely: read the `summary`, then repeat the call verbatim with
 `plan_token` added. That is the whole protocol.
 
+A token you minted and decided against does not have to be waited out:
+`spacedeck plans list` shows every one still confirmable, with its summary and
+how long it has left, and `spacedeck plans revoke <token>` refuses it from then
+on. The store is on disk beside the audit log, so this works across the process
+that minted the token — including from a shell, against a token an agent holds.
+
 ## What spacedeck will not let you do
 
 - **Operate on a host that is not in the inventory.** The inventory is the

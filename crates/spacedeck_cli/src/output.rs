@@ -451,6 +451,58 @@ impl Sweep {
     }
 }
 
+/// Prints one JSON envelope.
+pub fn envelope(body: &serde_json::Value) {
+    println!("{body}");
+}
+
+/// Renders the plan tokens still waiting to be confirmed.
+///
+/// The token is printed in full because revoking one means typing it back, and
+/// the summary is printed because a token is not the thing a person recognises
+/// — "run rm -rf on 8 hosts" is.
+pub fn plans(json: bool, plans: &[spacedeck::plan::Plan], store: &std::path::Path) {
+    let now = spacedeck::plan::now_secs();
+    if json {
+        envelope(&serde_json::json!({
+            "schema": spacedeck::contract::SCHEMA,
+            "ok": true,
+            "command": "plans list",
+            "store": store.display().to_string(),
+            "plans": plans.iter().map(|plan| serde_json::json!({
+                "token": plan.token,
+                "action": plan.action,
+                "summary": plan.summary,
+                "hosts": plan.hosts,
+                "minted_at": plan.minted_at,
+                "expires_at": plan.expires_at,
+                "expires_in_secs": plan.expires_at.saturating_sub(now),
+            })).collect::<Vec<_>>(),
+            "summary": { "total": plans.len() },
+        }));
+        return;
+    }
+
+    if plans.is_empty() {
+        println!("no plan is waiting to be confirmed ({})", store.display());
+        return;
+    }
+    for plan in plans {
+        println!(
+            "{}  {}  expires in {}s",
+            plan.token,
+            plan.action,
+            plan.expires_at.saturating_sub(now)
+        );
+        println!("  {}", plan.summary);
+    }
+    println!(
+        "{} plan(s) in {}; revoke one with `spacedeck plans revoke <token>`",
+        plans.len(),
+        store.display()
+    );
+}
+
 /// Renders the fleet snapshot, or its GPU-focused twin.
 pub fn status(json: bool, samples: &[HostSample], gpus_only: bool, swept: Sweep) {
     if json {

@@ -595,10 +595,32 @@ impl Transport for SshTransport {
             // rebooted, a NAT dropped the flow, sshd was restarted. One retry
             // on a fresh connection distinguishes "stale handle" from "host is
             // gone" without making the caller think about it.
-            match self.exec_once(host, command, stdin).await {
+            match self.exec_once(host, command, stdin, None).await {
                 Err(TransportError::ExecFailed { .. }) => {
                     self.forget(&host.name).await;
-                    self.exec_once(host, command, stdin).await
+                    self.exec_once(host, command, stdin, None).await
+                }
+                other => other,
+            }
+        })
+    }
+
+    fn exec_streaming<'a>(
+        &'a self,
+        host: &'a Host,
+        command: &'a str,
+        stdin: Option<&'a [u8]>,
+        chunks: tokio::sync::mpsc::Sender<crate::transport::Chunk>,
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        Box::pin(async move {
+            // The same one-retry rule as `exec`, and it stays safe for the same
+            // reason: `ExecFailed` is raised before the remote command starts,
+            // so nothing has been handed to `chunks` yet and a retry cannot
+            // replay output somebody has already read.
+            match self.exec_once(host, command, stdin, Some(&chunks)).await {
+                Err(TransportError::ExecFailed { .. }) => {
+                    self.forget(&host.name).await;
+                    self.exec_once(host, command, stdin, Some(&chunks)).await
                 }
                 other => other,
             }
@@ -608,11 +630,17 @@ impl Transport for SshTransport {
 
 impl SshTransport {
     /// One attempt, on whatever session the pool provides.
+    ///
+    /// `chunks`, when given, receives output as the channel delivers it. The
+    /// complete output is still accumulated and returned: a caller that wants
+    /// the whole answer at the end and a caller that wants it as it arrives are
+    /// both served, and neither has to reassemble what the other got.
     async fn exec_once(
         &self,
         host: &Host,
         command: &str,
         stdin: Option<&[u8]>,
+        chunks: Option<&tokio::sync::mpsc::Sender<crate::transport::Chunk>>,
     ) -> Result<ExecOutcome, TransportError> {
         let session = self.session(host).await?;
 
@@ -644,12 +672,16 @@ impl SshTransport {
         let mut exit = None;
         while let Some(msg) = channel.wait().await {
             match msg {
-                ChannelMsg::Data { ref data } => stdout.extend_from_slice(data),
+                ChannelMsg::Data { ref data } => {
+                    stdout.extend_from_slice(data);
+                    forward(chunks, crate::contract::Stream::Stdout, data).await;
+                }
                 ChannelMsg::ExtendedData { ref data, ext } => {
                     // ext 1 is stderr; anything else is not something this
                     // client asked for.
                     if ext == 1 {
                         stderr.extend_from_slice(data);
+                        forward(chunks, crate::contract::Stream::Stderr, data).await;
                     }
                 }
                 ChannelMsg::ExitStatus { exit_status } => {
@@ -665,6 +697,28 @@ impl SshTransport {
             stderr: String::from_utf8_lossy(&stderr).into_owned(),
         })
     }
+}
+
+/// Hands one channel chunk to a listener, if there is one.
+///
+/// Lossy UTF-8 here rather than at the end, because a stream has no end to wait
+/// for. A chunk that splits a multi-byte character is the ordinary case at
+/// these sizes; the accumulated copy returned to `exec` is decoded whole and is
+/// unaffected.
+async fn forward(
+    chunks: Option<&tokio::sync::mpsc::Sender<crate::transport::Chunk>>,
+    stream: crate::contract::Stream,
+    data: &[u8],
+) {
+    let Some(chunks) = chunks else {
+        return;
+    };
+    let _ = chunks
+        .send(crate::transport::Chunk {
+            stream,
+            text: String::from_utf8_lossy(data).into_owned(),
+        })
+        .await;
 }
 
 /// Authenticates, preferring the agent and falling back to key files.

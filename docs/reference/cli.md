@@ -56,6 +56,7 @@ $ spacedeck [OPTIONS] <COMMAND>
 | [`spacedeck watch-session`](#spacedeck-watch-session) | Follow a session's pane, printing it when it changes |
 | [`spacedeck attach`](#spacedeck-attach) | Print the command that attaches a terminal to a session |
 | [`spacedeck config`](#spacedeck-config) | Inspect and validate the configuration |
+| [`spacedeck plans`](#spacedeck-plans) | List or revoke the plan tokens waiting to be confirmed |
 
 ### `spacedeck status`
 
@@ -516,6 +517,57 @@ $ spacedeck config init [OPTIONS]
 |--------|-------------|
 | `--ssh-config <PATH>` | Where to read SSH configuration from |
 | `--write` | Write the proposal to the configuration path instead of printing it.<br><br>Refuses to overwrite an existing file. The design asks for onboarding that takes minutes, and "print this and work out where it goes yourself" is the step people get wrong; clobbering a curated inventory is the mistake that would make it worse.<br><br>Default: `false` |
+| `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
+| `--json` | Emit machine-readable output<br><br>Default: `false` |
+| `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
+| `-h, --help` | Print help (see a summary with '-h') |
+
+### `spacedeck plans`
+
+List or revoke the plan tokens waiting to be confirmed
+
+```console
+$ spacedeck plans [OPTIONS] <COMMAND>
+```
+
+| Option | Description |
+|--------|-------------|
+| `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
+| `--json` | Emit machine-readable output<br><br>Default: `false` |
+| `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
+| `-h, --help` | Print help (see a summary with '-h') |
+
+| Subcommand | Description |
+|------------|-------------|
+| [`spacedeck plans list`](#spacedeck-plans-list) | Show the tokens that could still be confirmed |
+| [`spacedeck plans revoke`](#spacedeck-plans-revoke) | Refuse a token from here on |
+
+#### `spacedeck plans list`
+
+Show the tokens that could still be confirmed
+
+```console
+$ spacedeck plans list [OPTIONS]
+```
+
+| Option | Description |
+|--------|-------------|
+| `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
+| `--json` | Emit machine-readable output<br><br>Default: `false` |
+| `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
+| `-h, --help` | Print help (see a summary with '-h') |
+
+#### `spacedeck plans revoke`
+
+Refuse a token from here on
+
+```console
+$ spacedeck plans revoke [OPTIONS] <TOKEN>
+```
+
+| Option | Description |
+|--------|-------------|
+| `<TOKEN>` | The token, as the plan reported it<br><br>Required. |
 | `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
