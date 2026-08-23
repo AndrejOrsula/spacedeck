@@ -790,7 +790,13 @@ impl Spacedeck {
         );
         Ok(Json(json!({
             "schema": spacedeck::contract::SCHEMA,
-            "ok": report.unplaced.is_empty(),
+            // A failed job counts. This asked only whether everything was
+            // *placed*, so a drain in which every job ran and every job exited
+            // non-zero came back `ok: true` — while the CLI, over the same
+            // core and the same report, called it a failure. Two faces are
+            // allowed to say different things; they are not allowed to
+            // disagree about whether the work succeeded.
+            "ok": report.failed() == 0 && report.unplaced.is_empty(),
             "manifest_id": manifest.manifest.name,
             "total": planned.len(),
             "finished": report.finished.iter().map(|j| json!({
@@ -883,6 +889,11 @@ impl Spacedeck {
         );
         Ok(Json(json!({
             "schema": spacedeck::contract::SCHEMA,
+            // A cancel that matched nothing is refused above, so reaching here
+            // means every named job was signalled. Said in a field rather than
+            // left to be inferred, because that is what the other mutating
+            // tools on this face do.
+            "ok": true,
             "cancelled": results,
             "summary": { "total": results.len() },
         })))
@@ -937,11 +948,25 @@ impl Spacedeck {
                 .hosts(names)
                 .argv([args.profile.clone()]),
         );
+        let failed = results
+            .iter()
+            .filter(|row| row["ok"] != serde_json::Value::Bool(true))
+            .count();
         Ok(Json(json!({
             "schema": spacedeck::contract::SCHEMA,
+            // The verdict, which this had only per host. An agent asking
+            // whether a sync worked had to fold `results` itself, while the
+            // same profile over the CLI answered in one field — and `run` and
+            // `submit` on this very face answer in one field too.
+            "ok": failed == 0,
             "profile": args.profile,
             "direction": profile.direction.to_string(),
             "results": results,
+            "summary": {
+                "total": results.len(),
+                "ok": results.len() - failed,
+                "failed": failed,
+            },
         })))
     }
 }

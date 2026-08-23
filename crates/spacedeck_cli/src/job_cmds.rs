@@ -408,11 +408,7 @@ pub async fn submit(
     )
     .await?;
 
-    Ok(if report.failed() > 0 || !report.unplaced.is_empty() {
-        ExitCode::PartialFailure
-    } else {
-        ExitCode::Success
-    })
+    Ok(drain_exit_code(&report))
 }
 
 /// Prints the jobs a resume found already on the fleet.
@@ -569,11 +565,7 @@ async fn submit_without_drain(
         .await
         .map_err(|e| e.to_string())?;
     summarise(cli.json, "submit", &report, planned.len());
-    Ok(if report.unplaced.is_empty() {
-        ExitCode::Success
-    } else {
-        ExitCode::PartialFailure
-    })
+    Ok(drain_exit_code(&report))
 }
 
 fn plan(
@@ -748,6 +740,28 @@ fn report_resume_state(
         );
     }
     print_already_placed(existing);
+}
+
+/// A drain's exit code, per the CLI spec's table.
+///
+/// Every one of these used to answer `PartialFailure` or `Success` and nothing
+/// else, so a submit where *every* job failed — or where every one went
+/// unplaced because the whole fleet was unreachable — reported "some hosts or
+/// jobs failed". The same fleet under `run` reports 3. An agent switching on
+/// the code was told something worked when nothing had.
+///
+/// A job still running is not a failure: `submit` without `--drain` returns
+/// with the queue live, and that is its success case.
+fn drain_exit_code(report: &schedule::DrainReport) -> ExitCode {
+    let good = report.succeeded() + report.running.len();
+    let bad = report.failed() + report.unplaced.len();
+    if bad == 0 {
+        ExitCode::Success
+    } else if good == 0 {
+        ExitCode::TotalFailure
+    } else {
+        ExitCode::PartialFailure
+    }
 }
 
 fn summary_body(command: &str, report: &schedule::DrainReport, total: usize) -> serde_json::Value {
@@ -1756,11 +1770,7 @@ pub async fn resume(
         .map_err(|e| e.to_string())?;
     summarise(cli.json, "resume", &report, remaining.len());
 
-    Ok(if report.failed() > 0 || !report.unplaced.is_empty() {
-        ExitCode::PartialFailure
-    } else {
-        ExitCode::Success
-    })
+    Ok(drain_exit_code(&report))
 }
 
 /// A stable key for one matrix point.
@@ -2112,6 +2122,63 @@ mod tests {
             running: Vec::new(),
             unplaced: Vec::new(),
         }
+    }
+
+    fn report(
+        succeeded: usize,
+        failed: usize,
+        running: usize,
+        unplaced: usize,
+    ) -> schedule::DrainReport {
+        let outcome = |status: spacedeck::job::JobStatus| spacedeck::schedule::JobOutcome {
+            index: 0,
+            id: spacedeck::job::JobId::parse("sd-01M0Q9KG24AKFRJAP7M14T8P3F").unwrap(),
+            host: "here".to_owned(),
+            tag: None,
+            status,
+        };
+        let mut finished = Vec::new();
+        for _ in 0..succeeded {
+            finished.push(outcome(spacedeck::job::JobStatus::Exited(0)));
+        }
+        for _ in 0..failed {
+            finished.push(outcome(spacedeck::job::JobStatus::Exited(1)));
+        }
+        schedule::DrainReport {
+            finished,
+            running: (0..running)
+                .map(|_| outcome(spacedeck::job::JobStatus::Running))
+                .collect(),
+            unplaced: (0..unplaced)
+                .map(|i| (i, "no candidate host".to_owned()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_drain_where_everything_failed_is_a_total_failure() {
+        // The CLI spec's table: 1 is "some hosts or jobs failed", 3 is "every target
+        // failed". A drain answered 1 whatever happened, so a submit whose
+        // every job failed — or whose every job went unplaced because the fleet
+        // was unreachable — told an agent that something had worked.
+        assert_eq!(drain_exit_code(&report(0, 3, 0, 0)), ExitCode::TotalFailure);
+        assert_eq!(drain_exit_code(&report(0, 0, 0, 3)), ExitCode::TotalFailure);
+        assert_eq!(
+            drain_exit_code(&report(1, 2, 0, 0)),
+            ExitCode::PartialFailure
+        );
+        assert_eq!(drain_exit_code(&report(3, 0, 0, 0)), ExitCode::Success);
+    }
+
+    #[test]
+    fn a_job_still_running_is_not_a_failure() {
+        // `submit` without `--drain` returns with the queue live, and that is
+        // its success case rather than a fleet that ate the work.
+        assert_eq!(drain_exit_code(&report(0, 0, 3, 0)), ExitCode::Success);
+        assert_eq!(
+            drain_exit_code(&report(0, 1, 2, 0)),
+            ExitCode::PartialFailure
+        );
     }
 
     #[test]

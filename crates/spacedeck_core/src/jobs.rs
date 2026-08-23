@@ -266,6 +266,15 @@ impl Occupancy {
     }
 }
 
+/// Where rank 0's mpirun hostfile lives on the target.
+///
+/// Under the job rather than at the top of the state root, so two gangs
+/// launched at once cannot overwrite each other's, and so the file is pruned
+/// with the job that owns it.
+fn hostfile_path(state_root: &str, rank_zero: &JobId) -> String {
+    format!("{state_root}/jobs/{rank_zero}/hostfile")
+}
+
 /// A client-side handle to the fleet's job engine.
 pub struct JobClient<'a> {
     transport: &'a dyn Transport,
@@ -1085,26 +1094,34 @@ impl<'a> JobClient<'a> {
                 continue;
             };
 
-            // Rank 0 gets a hostfile path; the others do not, because handing
-            // every worker a path only one of them has invites a confusing
-            // failure.
-            let hostfile = if assignment.rank == 0 {
-                self.context(host)
-                    .await
-                    .ok()
-                    .map(|c| format!("{}/hostfile", c.state_root.path()))
-            } else {
-                None
-            };
-
-            let mut vars = admission.rendezvous(gang_id, assignment.rank, plan.worker_port_base);
-            vars.insert("host".to_owned(), host.name.clone());
             // Minted here and handed to `submit` below, so `{job_id}` names the
             // job it is rendered into rather than something that merely looks
             // like an id. Per-rank uniqueness — what a rank writing its own
             // artifacts depends on — comes free, and the rank is still in the
             // tag for anyone reading a directory listing.
             let rank_id = JobId::mint();
+
+            // Rank 0 gets a hostfile path; the others do not, because handing
+            // every worker a path only one of them has invites a confusing
+            // failure.
+            //
+            // In rank 0's own job directory rather than at the top of the state
+            // root, where it was: one path per host meant two gangs launched
+            // together overwrote each other's file, and the first gang's rank 0
+            // would then `mpirun --hostfile` onto the second gang's hosts. It
+            // also makes the file disappear with the job it belongs to, under
+            // the same retention window as everything else.
+            let hostfile = if assignment.rank == 0 {
+                self.context(host)
+                    .await
+                    .ok()
+                    .map(|c| hostfile_path(c.state_root.path(), &rank_id))
+            } else {
+                None
+            };
+
+            let mut vars = admission.rendezvous(gang_id, assignment.rank, plan.worker_port_base);
+            vars.insert("host".to_owned(), host.name.clone());
             vars.insert("job_id".to_owned(), rank_id.to_string());
 
             let rendered =
@@ -1174,9 +1191,9 @@ impl<'a> JobClient<'a> {
 
         // The hostfile lands after the launch rather than before, because it
         // names the hosts that actually took ranks.
-        if let Some((_, host_name, _)) = launched.iter().find(|(rank, _, _)| *rank == 0) {
+        if let Some((_, host_name, id)) = launched.iter().find(|(rank, _, _)| *rank == 0) {
             if let Some(host) = hosts.iter().find(|h| &h.name == host_name) {
-                let _ = self.write_hostfile(host, &admission.hostfile()).await;
+                let _ = self.write_hostfile(host, id, &admission.hostfile()).await;
             }
         }
         Ok(launched)
@@ -1203,15 +1220,27 @@ impl<'a> JobClient<'a> {
         }
     }
 
-    /// Writes rank 0's mpirun hostfile into the state root.
-    async fn write_hostfile(&self, host: &Host, contents: &str) -> Result<(), JobClientError> {
+    /// Writes rank 0's mpirun hostfile into rank 0's own job directory.
+    async fn write_hostfile(
+        &self,
+        host: &Host,
+        rank_zero: &JobId,
+        contents: &str,
+    ) -> Result<(), JobClientError> {
         let context = self.context(host).await?;
+        let path = hostfile_path(context.state_root.path(), rank_zero);
+        let directory = path.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned();
         let script = Script::new([
             "sh",
             "-c",
+            // 0600 like everything else the job dir holds. The directory is
+            // 0700, so this changes no one's access today; it stops the one
+            // file written at the ambient umask from being the exception
+            // somebody later assumes is deliberate.
             &format!(
-                "mkdir -p {root} && cat >{root}/hostfile",
-                root = crate::render::sh_quote(context.state_root.path())
+                "mkdir -p {dir} && cat >{file} && chmod 600 {file} 2>/dev/null || true",
+                dir = crate::render::sh_quote(&directory),
+                file = crate::render::sh_quote(&path)
             ),
         ]);
         let command = context

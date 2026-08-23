@@ -409,11 +409,24 @@ async fn fleet(
             api.deck.config().defaults.max_concurrent,
         )
         .await;
+    // Reachability, not a constant. This said `ok: true` for a fleet with
+    // three machines down, while `spacedeck status --json` over the same core
+    // said `false` and exited 3 — so the cockpit's own fleet view could not
+    // tell a healthy fleet from a dead one by the field that exists to say it.
+    // A `jobs` or `logs` query answers `true` whatever it found, deliberately;
+    // a host that never answered is not a finding, it is the query failing for
+    // that host.
+    let unreachable = samples.iter().filter(|s| !s.reachable).count();
     Json(json!({
         "schema": spacedeck::contract::SCHEMA,
-        "ok": true,
+        "ok": unreachable == 0,
         "command": "status",
         "results": samples,
+        "summary": {
+            "total": samples.len(),
+            "reachable": samples.len() - unreachable,
+            "unreachable": unreachable,
+        },
     }))
     .into_response()
 }

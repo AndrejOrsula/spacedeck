@@ -391,15 +391,31 @@ impl Admission {
     /// the user's to arrange. Ranks that `mpirun` itself spawns are not
     /// spacedeck jobs: they are invisible to slot accounting, to `jobs`, to
     /// `on_worker_exit` and to `cancel`.
+    /// Peer addresses, not inventory names. `mpirun` reads this file *on the
+    /// target* and dials each host from there, so a name that only means
+    /// something to the client — an `~/.ssh/config` alias, which `addr` is
+    /// allowed to be — sends it somewhere that does not resolve. That is the
+    /// exact failure this check prevents, and this was the one artifact
+    /// that left the client carrying the wrong kind of address.
+    ///
+    /// Rank order, not alphabetical: `mpirun` maps processes to hosts in file
+    /// order, so rank 0's host has to come first or the coordinator is not
+    /// where the hostfile says it is.
     #[must_use]
     pub fn hostfile(&self) -> String {
+        let mut order: Vec<&str> = Vec::new();
         let mut counts: BTreeMap<&str, u32> = BTreeMap::new();
-        for assignment in &self.assignments {
-            *counts.entry(assignment.host.as_str()).or_default() += 1;
+        for peer in &self.peers {
+            let addr = peer.rsplit_once(':').map_or(peer.as_str(), |(a, _)| a);
+            if !counts.contains_key(addr) {
+                order.push(addr);
+            }
+            *counts.entry(addr).or_default() += 1;
         }
         let mut out = String::new();
-        for (host, count) in counts {
-            let _ = writeln!(out, "{host} slots={count}");
+        for addr in order {
+            let count = counts.get(addr).copied().unwrap_or(0);
+            let _ = writeln!(out, "{addr} slots={count}");
         }
         out
     }
@@ -1176,6 +1192,41 @@ command = ["python", "learner.py"]
             })
             .sum();
         assert_eq!(total, admission.world_size);
+    }
+
+    #[test]
+    fn the_hostfile_carries_addresses_other_machines_can_use() {
+        // `mpirun` reads this file on the target and dials each host from
+        // there. It used to carry inventory names, which `addr` is allowed to
+        // be an `~/.ssh/config` alias for — meaningless anywhere but the
+        // client. That is the failure exactly, in the one artifact that
+        // leaves the client to be read by another program.
+        let text = ACTOR_LEARNER.replace("\"spread\"", "\"pack\"");
+        let plan = GangPlan::from_manifest(&Manifest::from_toml(&text).unwrap()).unwrap();
+        let candidates = vec![
+            (host("a", &[], Some("10.254.0.2")), 3),
+            (host("b", &[], Some("10.254.0.3")), 3),
+        ];
+        let admission = plan.admit(&candidates, &always).unwrap();
+        let hostfile = admission.hostfile();
+
+        assert!(hostfile.contains("10.254.0.2 slots="), "{hostfile}");
+        for name in ["a slots=", "b slots="] {
+            assert!(
+                !hostfile.contains(name),
+                "an inventory name reached the hostfile: {hostfile}"
+            );
+        }
+        // Rank order, because mpirun maps processes to hosts in file order and
+        // rank 0 has to be where the file says it is.
+        let first = hostfile.lines().next().unwrap();
+        let coordinator = admission.peers[0]
+            .rsplit_once(':')
+            .map_or(admission.peers[0].as_str(), |(a, _)| a);
+        assert!(
+            first.starts_with(coordinator),
+            "rank 0's host must come first: {hostfile}"
+        );
     }
 
     #[test]
