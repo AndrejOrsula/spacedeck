@@ -393,7 +393,7 @@ pub async fn submit(
     let report = schedule::drain(&client, &hosts, &manifest, &planned, &options, &observer)
         .await
         .map_err(|e| e.to_string())?;
-    summarise(cli.json, &report, planned.len());
+    summarise(cli.json, "submit", &report, planned.len());
 
     // After the last job reaches a terminal state, which is exactly where a
     // `--drain` returns. Not fatal: the jobs have run and their results are on
@@ -568,7 +568,7 @@ async fn submit_without_drain(
     let report = schedule::drain(client, hosts, manifest, planned, &options, observer)
         .await
         .map_err(|e| e.to_string())?;
-    summarise(cli.json, &report, planned.len());
+    summarise(cli.json, "submit", &report, planned.len());
     Ok(if report.unplaced.is_empty() {
         ExitCode::Success
     } else {
@@ -679,27 +679,100 @@ fn plan(
     }
 }
 
-fn summarise(json: bool, report: &schedule::DrainReport, total: usize) {
-    if json {
+/// Closes a drain: the last line of the stream `submit` and `resume` emit.
+///
+/// `command` is a parameter because this used to say `"submit"` whatever had
+/// called it, so a `resume` that placed jobs closed by announcing itself as a
+/// different verb — and an agent dispatching on that field would have filed the
+/// result under the wrong command.
+///
+/// It carries `type: "summary"` because the lines before it are placement
+/// events, and the design says a stream is "one object per line, each with a `type`,
+/// closed by a final `summary`". Without the field the closing line was the one
+/// object in the stream that did not answer to the rule describing it.
+/// Says what `resume` found before it decides whether to drain.
+///
+/// The counts are an accounting — "N jobs, M already placed, K to go" — so
+/// `already_placed` is how many of *this manifest's points* are covered and not
+/// how many job directories exist. It used to be the directories, and a
+/// manifest submitted twice therefore read as "1 job(s), 2 already placed, 0 to
+/// go". The raw count is still worth having, as `job_dirs`, and every directory
+/// is still listed.
+fn report_resume_state(
+    cli: &crate::Cli,
+    args: &ResumeArgs,
+    found_on: &str,
+    total: usize,
+    existing: &[(String, spacedeck::job::JobMeta, spacedeck::job::JobStatus)],
+    remaining: usize,
+) {
+    let covered = total - remaining;
+
+    // This line is the head of a stream when a drain follows it and the whole
+    // answer when one does not — `--plan`, or nothing left to place. It carries
+    // a `type` in the first case for the same reason the closing summary does:
+    // a reader splitting the stream by line needs every line to answer to the
+    // same rule.
+    let will_drain = !args.plan && remaining > 0;
+    if cli.json {
+        let mut body = serde_json::json!({
+            "schema": spacedeck::contract::SCHEMA,
+            "ok": true,
+            "command": "resume",
+            "manifest": args.manifest_id,
+            "found_on": found_on,
+            "total": total,
+            "already_placed": covered,
+            "job_dirs": existing.len(),
+            "remaining": remaining,
+            "plan": args.plan,
+        });
+        if will_drain {
+            if let Some(map) = body.as_object_mut() {
+                map.insert("type".to_owned(), serde_json::json!("manifest"));
+            }
+        }
+        println!("{body}");
+        return;
+    }
+
+    println!(
+        "manifest {} (read from {found_on}): {total} job(s), {covered} already placed, \
+         {remaining} to go",
+        args.manifest_id
+    );
+    if existing.len() != covered {
         println!(
-            "{}",
-            serde_json::json!({
-                "schema": spacedeck::contract::SCHEMA,
-                "ok": report.failed() == 0 && report.unplaced.is_empty(),
-                "command": "submit",
-                "summary": {
-                    "total": total,
-                    "placed": report.finished.len() + report.running.len(),
-                    "ok": report.succeeded(),
-                    "failed": report.failed(),
-                    "running": report.running.len(),
-                    "unplaced": report.unplaced.len(),
-                },
-                "unplaced": report.unplaced.iter().map(|(index, reason)| {
-                    serde_json::json!({ "index": index, "reason": reason })
-                }).collect::<Vec<_>>(),
-            })
+            "  {} job director(ies) exist for those {covered} point(s)",
+            existing.len()
         );
+    }
+    print_already_placed(existing);
+}
+
+fn summary_body(command: &str, report: &schedule::DrainReport, total: usize) -> serde_json::Value {
+    serde_json::json!({
+        "schema": spacedeck::contract::SCHEMA,
+        "type": "summary",
+        "ok": report.failed() == 0 && report.unplaced.is_empty(),
+        "command": command,
+        "summary": {
+            "total": total,
+            "placed": report.finished.len() + report.running.len(),
+            "ok": report.succeeded(),
+            "failed": report.failed(),
+            "running": report.running.len(),
+            "unplaced": report.unplaced.len(),
+        },
+        "unplaced": report.unplaced.iter().map(|(index, reason)| {
+            serde_json::json!({ "index": index, "reason": reason })
+        }).collect::<Vec<_>>(),
+    })
+}
+
+fn summarise(json: bool, command: &str, report: &schedule::DrainReport, total: usize) {
+    if json {
+        println!("{}", summary_body(command, report, total));
         return;
     }
     println!(
@@ -1610,31 +1683,14 @@ pub async fn resume(
         .cloned()
         .collect();
 
-    if cli.json {
-        println!(
-            "{}",
-            serde_json::json!({
-                "schema": spacedeck::contract::SCHEMA,
-                "ok": true,
-                "command": "resume",
-                "manifest": args.manifest_id,
-                "found_on": found_on,
-                "total": planned.len(),
-                "already_placed": existing.len(),
-                "remaining": remaining.len(),
-                "plan": args.plan,
-            })
-        );
-    } else {
-        println!(
-            "manifest {} (read from {found_on}): {} job(s), {} already placed, {} to go",
-            args.manifest_id,
-            planned.len(),
-            existing.len(),
-            remaining.len()
-        );
-        print_already_placed(&existing);
-    }
+    report_resume_state(
+        cli,
+        args,
+        &found_on,
+        planned.len(),
+        &existing,
+        remaining.len(),
+    );
 
     // `resume` places the same manifest's jobs, so it resolves the same way: a
     // job whose own `on` narrows placement narrows it here too. The real
@@ -1674,7 +1730,7 @@ pub async fn resume(
     let report = schedule::drain(&client, &hosts, &manifest, &remaining, &options, &observer)
         .await
         .map_err(|e| e.to_string())?;
-    summarise(cli.json, &report, remaining.len());
+    summarise(cli.json, "resume", &report, remaining.len());
 
     Ok(if report.failed() > 0 || !report.unplaced.is_empty() {
         ExitCode::PartialFailure
@@ -2018,5 +2074,45 @@ pub async fn watch(cli: &crate::Cli, args: &WatchArgs, hosts: &[Host]) -> Result
                 tokio::time::sleep(interval).await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn empty_report() -> schedule::DrainReport {
+        schedule::DrainReport {
+            finished: Vec::new(),
+            running: Vec::new(),
+            unplaced: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_drain_closes_under_the_verb_that_ran_it() {
+        // The closer hardcoded "submit" whatever had called it, so `resume`
+        // finished by filing its own result under a different command.
+        assert_eq!(
+            summary_body("resume", &empty_report(), 0)["command"],
+            "resume"
+        );
+        assert_eq!(
+            summary_body("submit", &empty_report(), 0)["command"],
+            "submit"
+        );
+    }
+
+    #[test]
+    fn a_drain_closes_with_a_typed_summary() {
+        // The spec says a stream is "one object per line, each with a `type`, closed by a
+        // final `summary`". The placement events had a type and the closing
+        // line did not, so the one line a reader waits for was the one that did
+        // not answer to the rule.
+        assert_eq!(
+            summary_body("submit", &empty_report(), 0)["type"],
+            "summary"
+        );
     }
 }

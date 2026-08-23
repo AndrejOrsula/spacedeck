@@ -69,6 +69,10 @@ enum Command {
     /// Fleet snapshot: reachability, load, capacity.
     Status(StatusArgs),
     /// GPU-focused view of the same data. GPU-less hosts are simply absent.
+    ///
+    /// A host that could not be reached is not one of them: the probe
+    /// established nothing about it, so it is listed as unreachable and counted
+    /// in the exit code rather than quietly dropped.
     Gpus(StatusArgs),
     /// Run a command on a set of hosts.
     Run(RunArgs),
@@ -681,26 +685,25 @@ async fn cmd_status(cli: &Cli, args: &StatusArgs, gpus_only: bool) -> Result<Exi
         .sample(&transport, &hosts, config.defaults.max_concurrent)
         .await;
 
+    // Reachability is a fact about the sweep, not about the rows a filter kept.
+    // Scoring the filtered list instead is how `gpus` over a fleet that was
+    // entirely down came to print "no hosts matched" and exit 0 — the same
+    // answer a healthy fleet of CPU boxes gives — and how `--free` would score
+    // a sweep with one host down and two merely busy as a total failure.
+    let swept = output::Sweep::of(&taken);
+
     if gpus_only {
-        // A host without GPUs is absent rather than an error.
-        taken.retain(|s| !s.gpus.is_empty());
+        // A host without GPUs is absent rather than an error, but the
+        // probe has to have established that much. An unreachable host
+        // established nothing, so it stays and says so.
+        taken.retain(|s| !s.reachable || !s.gpus.is_empty());
     }
     if args.free {
         retain_placement_candidates(&transport, &hosts, &mut taken).await;
     }
 
-    let unreachable = taken.iter().filter(|s| !s.reachable).count();
-    output::status(cli.json, &taken, gpus_only);
-
-    Ok(if taken.is_empty() {
-        ExitCode::Success
-    } else if unreachable == taken.len() {
-        ExitCode::TotalFailure
-    } else if unreachable > 0 {
-        ExitCode::PartialFailure
-    } else {
-        ExitCode::Success
-    })
+    output::status(cli.json, &taken, gpus_only, swept);
+    Ok(swept.exit_code())
 }
 
 /// Narrows a telemetry sweep to the hosts a job could actually be placed on.
@@ -770,8 +773,9 @@ async fn watch_status(
         let mut taken = sampler
             .sample(transport, hosts, config.defaults.max_concurrent)
             .await;
+        let swept = output::Sweep::of(&taken);
         if gpus_only {
-            taken.retain(|s| !s.gpus.is_empty());
+            taken.retain(|s| !s.reachable || !s.gpus.is_empty());
         }
         if args.free {
             retain_placement_candidates(transport, hosts, &mut taken).await;
@@ -781,17 +785,20 @@ async fn watch_status(
             output::stream_event(&spacedeck::contract::StreamEvent::sample(sample.clone()));
         }
 
-        let unreachable = taken.iter().filter(|s| !s.reachable).count();
         // The closing summary reports the last tick, not the host count. It
         // used to say `total: hosts.len(), ok: hosts.len()` — every host
         // succeeded, whatever the tick had actually found — so a watch over a
         // fleet with three machines down closed by claiming all five were fine,
         // and contradicted the exit code computed from the same numbers one
         // line above.
+        //
+        // The tick means the sweep and not the rows that survived `--free` or
+        // the GPU-less filter, for the same reason the one-shot exit code does:
+        // a filter that kept nothing has not made the fleet healthy.
         counts = spacedeck::contract::Summary {
-            total: taken.len(),
-            ok: taken.len() - unreachable,
-            unreachable,
+            total: swept.total,
+            ok: swept.total - swept.unreachable,
+            unreachable: swept.unreachable,
             ..spacedeck::contract::Summary::default()
         };
 

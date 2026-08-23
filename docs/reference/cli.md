@@ -78,7 +78,9 @@ $ spacedeck status [OPTIONS]
 
 ### `spacedeck gpus`
 
-GPU-focused view of the same data. GPU-less hosts are simply absent
+GPU-focused view of the same data. GPU-less hosts are simply absent.
+
+A host that could not be reached is not one of them: the probe established nothing about it, so it is listed as unreachable and counted in the exit code rather than quietly dropped.
 
 ```console
 $ spacedeck gpus [OPTIONS]

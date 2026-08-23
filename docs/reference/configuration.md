@@ -1,0 +1,139 @@
+# Configuration reference
+
+Every key `config.toml` accepts, and what leaving it out means.
+
+**This page is generated.** The key names, their types and their descriptions
+are read out of the structs that parse the file; the default values are read out
+of `Config::default()` itself, serialised rather than transcribed. A key that
+gains a field without gaining a doc comment fails the generator, so this page
+cannot fall behind the parser.
+
+## Why this one is generated rather than written
+
+`Config` and every struct beneath it carry `#[serde(deny_unknown_fields)]`. That
+is deliberate — a typo in a key name should be an error and not a silently
+ignored line — but it means the only two outcomes for a key are "documented
+here" and "an operator meets it as a parse error". A hand-written list of keys
+gets one addition behind and starts producing the second outcome.
+
+## Where the file lives
+
+`$XDG_CONFIG_HOME/spacedeck/config.toml`, or `~/.config/spacedeck/config.toml`
+when `XDG_CONFIG_HOME` is unset. `SPACEDECK_CONFIG` overrides both, and
+`--config` overrides that. `spacedeck config init` writes a first draft from
+`~/.ssh/config`; `spacedeck config check` parses what is there and says what it
+found.
+
+<!-- Begin auto-generated configuration -->
+
+## Every default, as spacedeck holds it
+
+Serialised from `Config::default()`, so this is what an absent key means rather than a transcription of what it is supposed to mean.
+
+```toml
+[defaults]
+max_concurrent = 16
+connect_timeout = "15s"
+command_timeout = "0"
+sampler_ttl = "5s"
+env_passthrough = []
+job_retention_days = 7
+
+[limits]
+max_hosts_per_op = 64
+max_jobs_per_manifest = 256
+max_running_per_manifest = 8
+max_tenants = 4
+autoconfirm_max_hosts = 2
+
+[hosts]
+
+[groups]
+
+[sync]
+```
+
+`hosts`, `groups` and `sync` are empty above because a default configuration describes no fleet. Every key below is optional unless its description says otherwise.
+
+## `[defaults]`
+
+Client-wide defaults.
+
+Parsed by `Defaults` (`crates/spacedeck_core/src/inventory.rs`).
+
+| Key | Type | What it does |
+|-----|------|--------------|
+| `user` | `String` | Login user, when neither the inventory nor `~/.ssh/config` says. |
+| `max_concurrent` | `usize` | In-flight SSH operations per command. |
+| `connect_timeout` | `Duration` | How long to wait for a connection before calling a host unreachable. |
+| `command_timeout` | `Duration` | How long a remote command may run; zero means unlimited. |
+| `sampler_ttl` | `Duration` | Telemetry cache lifetime. |
+| `env_passthrough` | `Vec<String>` | Environment variable names lifted from the client environment into job environments.<br><br>Values travel as channel data on stdin, never in argv. |
+| `job_retention_days` | `u32` | Days a finished job's directory is kept on the target. Zero never prunes.<br><br>The architecture promises that "job dirs older than a retention window are garbage-collected on next contact", and for a long time there was no window and no collection: every target accumulated every job it had ever run, logs and all — and each directory holds the mode-0600 `env` file, so a forwarded secret sat at rest indefinitely on every machine.<br><br>Whole days because the check is `find -mtime`, which is POSIX where `-mmin` is not. |
+| `state_root` | `String` | Fleet-wide base directory for job state, overriding `~/.local/state`.<br><br>A per-host `state_root` wins over this. |
+
+## `[limits]`
+
+Blast-radius caps. A face may lower these, never raise them.
+
+Parsed by `Limits` (`crates/spacedeck_core/src/inventory.rs`).
+
+| Key | Type | What it does |
+|-----|------|--------------|
+| `max_hosts_per_op` | `usize` | Most hosts one operation may touch.<br><br>Must exceed the fleet size, or `@all` fails by default. |
+| `max_jobs_per_manifest` | `usize` | Most jobs a manifest may expand to. |
+| `max_running_per_manifest` | `usize` | Most jobs from one manifest that may run at once. |
+| `max_tenants` | `usize` | Cap on zero-slot coordinator jobs per host. |
+| `autoconfirm_max_hosts` | `usize` | Host count at or below which the MCP face skips plan-then-confirm. |
+
+## `[hosts.<name>]`
+
+One `hosts.*` block, as written.
+
+Parsed by `HostSpec` (`crates/spacedeck_core/src/inventory.rs`).
+
+| Key | Type | What it does |
+|-----|------|--------------|
+| `addr` | `String` | How *this client* reaches the host: a name, a tailscale name, an IP, or an `~/.ssh/config` Host alias. May itself be a rangeset. |
+| `peer_addr` | `String` | How *other targets* reach the host, for gang rendezvous.<br><br>This is a genuinely different question from `addr`: the client may reach the Queues over a tailnet while the workers must use `192.0.2.0/24`. |
+| `tags` | `Vec<String>` | Free-form labels, selectable as `%tag` and constrainable as `require`. |
+| `gpus` | `u32` | Number of GPUs, used to derive the default slot count. |
+| `slots` | `u32` | Schedulable capacity. Defaults to the GPU count where GPUs exist, else 1. |
+| `strict_gpu` | `bool` | Refuse a slot when a foreign GPU process is present, rather than warning. |
+| `path` | `String` | PATH for payloads, which run under `sh` and so source no rc file. |
+| `state_root` | `String` | Base directory for this host's job state, overriding `~/.local/state`.<br><br>The machine ID keeps each host's state separate, even when home directories are shared. The machine ID is appended to this path. |
+
+## `[sync.<name>]`
+
+One `sync.<name>` block.
+
+Parsed by `SyncProfile` (`crates/spacedeck_core/src/sync.rs`).
+
+| Key | Type | What it does |
+|-----|------|--------------|
+| `direction` | `Direction` | Push or pull. |
+| `sources` | `Vec<String>` | Local paths to send. Push only. |
+| `to` | `String` | Destination, as `<host-set>:<remote path>`. Push only. |
+| `from` | `String` | Source, as `<host-set>:<remote path>`. Pull only. |
+| `into` | `String` | Local destination, with `{host}` to keep hosts separate. Pull only. |
+| `include` | `Vec<String>` | Patterns to transfer, to the exclusion of everything else. |
+| `exclude` | `Vec<String>` | Patterns to skip. |
+| `prune_empty_dirs` | `bool` | Drop directories that end up empty after filtering. |
+| `verify` | `Vec<String>` | Integrity check to run in the destination after each transfer.<br><br>An argv array like every other command. The `sha256sum` versus `shasum -a 256` spelling is a capability the probe settles, not something to assume — macOS has the second and not the first.<br><br>**Pull profiles only.** The hook is a local process run in the destination directory, so a push has nowhere to run it — see SyncError::VerifyOnPush, which refuses the profile rather than letting it report a verification that never happened. |
+| `rsync_args` | `Vec<String>` | Extra flags handed to `rsync` verbatim.<br><br>An escape hatch, deliberately last in the argument list so it can override what the profile generated. |
+
+## `(the file itself)`
+
+A parsed `config.toml`, before host patterns are expanded.
+
+Parsed by `Config` (`crates/spacedeck_core/src/inventory.rs`).
+
+| Key | Type | What it does |
+|-----|------|--------------|
+| `defaults` | `Defaults` | Client-wide defaults. |
+| `limits` | `Limits` | Blast-radius caps. |
+| `hosts` | `BTreeMap<String, HostSpec>` | Host specifications, keyed by name or rangeset pattern. |
+| `groups` | `BTreeMap<String, Vec<String>>` | Named groups, each a list of host names or rangeset patterns. |
+| `sync` | `BTreeMap<String, SyncProfile>` | Named sync profiles, keyed by profile name.<br><br>These live beside the inventory because a profile names a host set, and a host set only means something against this file's hosts. |
+
+<!-- End auto-generated configuration -->

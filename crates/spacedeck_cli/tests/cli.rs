@@ -196,6 +196,34 @@ fn ping_reports_unreachability_in_its_exit_code() {
 }
 
 #[test]
+fn gpus_reports_a_dead_fleet_rather_than_calling_it_gpu_less() {
+    // `gpus` drops GPU-less hosts, which is by design and right. It dropped
+    // unreachable ones too, and those are not the same thing: nothing was
+    // established about a host that never answered. A sweep where every host
+    // was down therefore printed "no hosts matched" and exited 0 — the same
+    // answer as a healthy fleet of CPU boxes.
+    let out = spacedeck(&["gpus", "--on", "ghost[1-2]"]);
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "an unreachable fleet must be exit 3, got {:?}",
+        out.status.code()
+    );
+    let text = stdout(&out);
+    assert!(text.contains("ghost1"), "the host must be named: {text}");
+    assert!(text.contains("unreachable"), "{text}");
+}
+
+#[test]
+fn gpus_json_counts_the_hosts_it_asked_rather_than_the_rows_it_kept() {
+    let out = spacedeck(&["--json", "gpus", "--on", "ghost[1-2]"]);
+    let body: serde_json::Value = serde_json::from_str(stdout(&out).trim()).unwrap();
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["summary"]["total"], 2);
+    assert_eq!(body["summary"]["unreachable"], 2);
+}
+
+#[test]
 fn the_json_error_shape_is_still_json_when_the_command_fails() {
     let out = spacedeck(&["--json", "run", "--on", "stranger", "--", "true"]);
     assert_eq!(out.status.code(), Some(2));

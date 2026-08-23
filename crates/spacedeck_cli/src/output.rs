@@ -415,18 +415,57 @@ pub fn hosts(json: bool, hosts: &[Host]) {
     }
 }
 
+/// What a telemetry sweep found, before any filter narrowed it.
+///
+/// `status --free` and `gpus` both show a subset of what they asked, and the
+/// exit code has to describe the asking rather than the subset: "no host passed
+/// the filter" and "no host answered" are different answers and the CLI spec's exit table
+/// gives them different codes.
+#[derive(Clone, Copy)]
+pub struct Sweep {
+    /// Hosts the sweep touched.
+    pub total: usize,
+    /// How many of them could not be reached.
+    pub unreachable: usize,
+}
+
+impl Sweep {
+    /// Counts a sweep before it is filtered.
+    pub fn of(samples: &[HostSample]) -> Self {
+        Self {
+            total: samples.len(),
+            unreachable: samples.iter().filter(|s| !s.reachable).count(),
+        }
+    }
+
+    /// The sweep's exit code, per the CLI spec's table.
+    pub fn exit_code(self) -> spacedeck::contract::ExitCode {
+        use spacedeck::contract::ExitCode;
+        if self.unreachable == 0 {
+            ExitCode::Success
+        } else if self.unreachable == self.total {
+            ExitCode::TotalFailure
+        } else {
+            ExitCode::PartialFailure
+        }
+    }
+}
+
 /// Renders the fleet snapshot, or its GPU-focused twin.
-pub fn status(json: bool, samples: &[HostSample], gpus_only: bool) {
+pub fn status(json: bool, samples: &[HostSample], gpus_only: bool, swept: Sweep) {
     if json {
         let body = serde_json::json!({
             "schema": spacedeck::contract::SCHEMA,
-            "ok": samples.iter().all(|s| s.reachable),
+            "ok": swept.unreachable == 0,
             "command": if gpus_only { "gpus" } else { "status" },
             "hosts": samples,
             "summary": {
-                "total": samples.len(),
-                "reachable": samples.iter().filter(|s| s.reachable).count(),
-                "unreachable": samples.iter().filter(|s| !s.reachable).count(),
+                // The sweep, not the rows: a filter that kept nothing must not
+                // report a fleet of zero hosts, all of them fine.
+                "total": swept.total,
+                "reachable": swept.total - swept.unreachable,
+                "unreachable": swept.unreachable,
+                "shown": samples.len(),
             }
         });
         println!("{body}");
@@ -434,13 +473,31 @@ pub fn status(json: bool, samples: &[HostSample], gpus_only: bool) {
     }
 
     if samples.is_empty() {
-        println!("no hosts matched");
+        if swept.unreachable > 0 {
+            println!(
+                "no hosts matched ({} of {} unreachable)",
+                swept.unreachable, swept.total
+            );
+        } else {
+            println!("no hosts matched");
+        }
         return;
     }
 
     if gpus_only {
         println!("HOST           #   GPU                            MEMORY   UTIL  TEMP  PROCS");
         for s in samples {
+            if !s.reachable {
+                // Kept deliberately: nothing was established about this host,
+                // so it is not one of the GPU-less hosts the view omits.
+                println!(
+                    "{:<14} {:<12} {}",
+                    s.host,
+                    "unreachable",
+                    s.error.as_deref().unwrap_or("")
+                );
+                continue;
+            }
             for gpu in &s.gpus {
                 println!(
                     "{:<14} {:<3} {:<26} {:>4}/{:<5} {:>5}% {:>4}C  {}",

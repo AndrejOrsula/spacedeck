@@ -38,8 +38,10 @@ one reachable host, which is the machine that wrote them.
 - [`docs/reference/cli.md`](docs/reference/cli.md) — every command and flag, walked out of `clap`
 - [`docs/reference/errors.md`](docs/reference/errors.md) — every error variant, its message, and when it fires
 - [`docs/reference/environment.md`](docs/reference/environment.md) — every environment variable read or set
+- [`docs/reference/configuration.md`](docs/reference/configuration.md) — every `config.toml` key, and what an absent one defaults to
+- [`docs/reference/mcp.md`](docs/reference/mcp.md) — every MCP tool and argument, from the router that serves them
 
-These three are written by `cargo dev generate-all` and checked in CI with
+These five are written by `cargo dev generate-all` and checked in CI with
 `--mode check`, so a page that disagrees with the code fails the build rather
 than quietly misleading a reader.
 

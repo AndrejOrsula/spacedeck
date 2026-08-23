@@ -946,6 +946,17 @@ impl Spacedeck {
     }
 }
 
+/// Every tool this face advertises, without starting a server or touching a
+/// fleet.
+///
+/// The point is that a reference page can be generated from the same router the
+/// server answers `tools/list` from, rather than from a list somebody keeps up
+/// to date by hand.
+#[must_use]
+pub fn tool_manifest() -> Vec<rmcp::model::Tool> {
+    Spacedeck::tool_router().list_all()
+}
+
 #[rmcp::tool_handler]
 impl ServerHandler for Spacedeck {
     fn get_info(&self) -> ServerInfo {

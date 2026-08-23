@@ -3089,8 +3089,12 @@ name = "spacedeck_dev"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "rmcp",
  "serde",
+ "serde_json",
+ "spacedeck",
  "spacedeck_cli",
+ "spacedeck_server",
  "syn 2.0.119",
  "thiserror",
  "toml",

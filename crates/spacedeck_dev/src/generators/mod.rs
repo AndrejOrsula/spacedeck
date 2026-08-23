@@ -4,5 +4,7 @@
 //! [`generate_all::generators`](crate::generate_all::generators).
 
 pub mod cli;
+pub mod configuration;
 pub mod environment;
 pub mod errors;
+pub mod mcp;

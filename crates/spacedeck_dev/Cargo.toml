@@ -30,6 +30,20 @@ doc = true
 # wildcard is a dependency nobody has decided the bounds of.
 spacedeck_cli = { path = "../spacedeck_cli", version = "0.1.0" }
 
+# The configuration reference serialises `Config::default()` rather than
+# transcribing the numbers, so it needs the type itself. Types only — the
+# `system` feature is not wanted here.
+spacedeck = { workspace = true }
+
+# The MCP reference asks the tool router what it advertises, which is the same
+# list the server answers `tools/list` from. Only the `mcp` feature: this crate
+# has no use for the HTTP face, and pulling it in would drag axum into a
+# documentation tool.
+spacedeck_server = { workspace = true, default-features = false, features = ["mcp"] }
+# Reading the `schemars`-derived argument schemas out of that manifest.
+rmcp = { workspace = true }
+serde_json = { workspace = true }
+
 # This crate's own command line — and, more importantly, the same `clap` the CLI
 # resolves to. `CommandFactory` hands back a `clap::Command`, so a mismatched
 # major would be a type error rather than a silent bug; the requirement is

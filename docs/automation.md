@@ -21,8 +21,8 @@ Every command takes `--json`, and there are exactly two shapes to learn.
 ```
 
 **Commands that stream** (`run --stream`, `tail --follow`, `status --watch`,
-`sync --watch`) return NDJSON — one object per line, each with a `type`, closed
-by a final `summary`:
+`sync --watch`, and `submit`/`resume` whenever they place a job) return NDJSON —
+one object per line, each with a `type`, closed by a final `summary`:
 
 ```json
 {"schema":"spacedeck/v1","type":"line","host":"queue1","stream":"stdout","text":"epoch 3"}
@@ -32,6 +32,13 @@ by a final `summary`:
 
 An envelope cannot express a stream without buffering it to completion, which
 defeats the point of a stream; that is the whole reason there are two.
+
+Which shape a verb uses follows from whether it has anything to report while it
+works, so `submit` and `resume` are in both lists. Placing jobs takes as long as
+the jobs take, and you want the placements as they happen — that is a stream.
+`submit --plan`, and a `--token` whose submission already happened, do no work
+and answer in one envelope. Test the first line: an object with a `type` is the
+head of a stream, and one without it is the whole answer.
 
 ## Exit codes classify spacedeck, never the payload
 
