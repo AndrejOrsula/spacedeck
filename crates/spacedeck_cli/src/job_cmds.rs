@@ -33,7 +33,13 @@ pub struct SubmitArgs {
     #[arg(long)]
     pub drain: bool,
 
-    /// Print the placement plan and exit without contacting any host.
+    /// Print the placement plan and exit without launching anything.
+    ///
+    /// A matrix manifest contacts no host: placement is recomputed at drain
+    /// time anyway, so the plan is what the inventory says. A **gang** does
+    /// contact them, because admission is all-or-nothing up front and the
+    /// answer depends on how many slots are actually free — a plan drawn from
+    /// declared capacity would promise an admission that then fails.
     #[arg(long)]
     pub plan: bool,
 
@@ -861,6 +867,34 @@ async fn foreign_rows(
 /// # Errors
 ///
 /// Inventory or transport failures.
+/// One row of `spacedeck jobs`, built entirely from the poll line.
+///
+/// A tuple until the manifest and gang ids went in, at which point four
+/// anonymous fields became six and `a.1` stopped being readable.
+struct JobListRow {
+    host: String,
+    id: spacedeck::job::JobId,
+    tag: Option<String>,
+    manifest: Option<String>,
+    gang: Option<String>,
+    status: spacedeck::job::JobStatus,
+}
+
+impl JobListRow {
+    /// The row as `jobs --json` sends it, and as `/api/v1/jobs` sends the same
+    /// one — the two faces answered with different field sets until now.
+    fn as_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "job_id": self.id,
+            "host": self.host,
+            "tag": self.tag,
+            "manifest_id": self.manifest,
+            "gang_id": self.gang,
+            "status": self.status.to_string(),
+        })
+    }
+}
+
 pub async fn list(
     cli: &crate::Cli,
     args: &JobsArgs,
@@ -901,33 +935,29 @@ pub async fn list(
                     // job — sixteen jobs on a *loopback* host took 1.10 s
                     // against a 0.15 s baseline, and the whole point is
                     // that a host costs the same whatever it is running.
-                    rows.push((
-                        host.name.clone(),
-                        observation.id.clone(),
-                        observation.tag.clone(),
+                    rows.push(JobListRow {
+                        host: host.name.clone(),
+                        id: observation.id.clone(),
+                        tag: observation.tag.clone(),
+                        // Both are on the poll line already, so they cost
+                        // nothing here — and the HTTP face has been returning
+                        // them all along, so an agent could group jobs by
+                        // manifest over the network and not from a shell.
+                        manifest: observation.manifest.clone(),
+                        gang: observation.gang.clone(),
                         status,
-                    ));
+                    });
                 }
             }
             Err(_) => unreachable += 1,
         }
     }
-    rows.sort_by(|a, b| a.1.cmp(&b.1));
+    rows.sort_by(|a, b| a.id.cmp(&b.id));
 
     let (foreign, denied_total) = foreign_rows(&client, hosts, args.all_users).await;
 
     if cli.json {
-        let jobs: Vec<_> = rows
-            .iter()
-            .map(|(host, id, tag, status)| {
-                serde_json::json!({
-                    "job_id": id,
-                    "host": host,
-                    "tag": tag,
-                    "status": status.to_string(),
-                })
-            })
-            .collect();
+        let jobs: Vec<_> = rows.iter().map(JobListRow::as_json).collect();
         println!(
             "{}",
             serde_json::json!({
@@ -953,11 +983,13 @@ pub async fn list(
         if rows.is_empty() {
             println!("no jobs");
         }
-        for (host, id, tag, status) in &rows {
+        for row in &rows {
             println!(
-                "{id}  {host:<12}  {:<10}  {}",
-                status.to_string(),
-                tag.as_deref().unwrap_or("-")
+                "{}  {:<12}  {:<10}  {}",
+                row.id,
+                row.host,
+                row.status.to_string(),
+                row.tag.as_deref().unwrap_or("-")
             );
         }
         for (host, job) in &foreign {
@@ -1902,6 +1934,59 @@ fn show_admission(
 /// Admission is all-or-nothing, so this is a different shape from the matrix
 /// path: place every rank or place none, then launch what was admitted with its
 /// rendezvous environment.
+/// An admission refusal, with the network's share of the blame attached.
+fn admission_failure(refusal: &str, unreachable: &[&str], total: usize) -> String {
+    if unreachable.is_empty() {
+        return refusal.to_owned();
+    }
+    format!(
+        "{refusal}\n  {} of {total} candidate host(s) could not be reached and so counted as \
+         having no free slots: {}. That is a network answer, not a capacity one.",
+        unreachable.len(),
+        unreachable.join(", ")
+    )
+}
+
+/// Says when an admission succeeded against less than the whole fleet.
+///
+/// Placement would have differed had those hosts answered, which matters most
+/// under `--plan`: the reader is about to decide something from this map.
+fn warn_about_unreachable(cli: &crate::Cli, unreachable: &[&str]) {
+    if unreachable.is_empty() || cli.json {
+        return;
+    }
+    eprintln!(
+        "warning: {} candidate host(s) could not be reached and contributed no capacity: {}",
+        unreachable.len(),
+        unreachable.join(", ")
+    );
+}
+
+/// Free capacity per host, and the hosts that could not be asked.
+///
+/// An unreachable host contributes no capacity rather than failing the
+/// admission: it is simply not a candidate this round. Which is right, and is
+/// not the same thing as a host that answered and had no room — so the two are
+/// kept apart, because "only 0 of 2 ranks could be placed" read as a verdict on
+/// the gang when it was a verdict on the network.
+async fn gang_candidates<'h>(
+    client: &JobClient<'_>,
+    hosts: &'h [Host],
+) -> (Vec<(Host, u32)>, Vec<&'h str>) {
+    let mut candidates = Vec::with_capacity(hosts.len());
+    let mut unreachable = Vec::new();
+    for host in hosts {
+        let free = if let Ok(occupancy) = client.occupancy(host).await {
+            occupancy.free()
+        } else {
+            unreachable.push(host.name.as_str());
+            0
+        };
+        candidates.push((host.clone(), free));
+    }
+    (candidates, unreachable)
+}
+
 async fn submit_gang(
     cli: &crate::Cli,
     args: &SubmitArgs,
@@ -1921,14 +2006,7 @@ async fn submit_gang(
     let transport = crate::transport_for(cli)?;
     let client = JobClient::new(&transport);
 
-    // Capacity comes from the hosts, exactly as it does for a matrix.
-    let mut candidates = Vec::with_capacity(hosts.len());
-    for host in hosts {
-        // An unreachable host contributes no capacity rather than failing
-        // the admission: it is simply not a candidate this round.
-        let free = client.occupancy(host).await.map_or(0, |o| o.free());
-        candidates.push((host.clone(), free));
-    }
+    let (candidates, unreachable) = gang_candidates(&client, hosts).await;
 
     // Host-set resolution stays in the CLI; the planner only ever asks whether
     // a given host satisfies a given expression.
@@ -1937,7 +2015,8 @@ async fn submit_gang(
     };
     let admission = plan
         .admit(&candidates, &satisfies)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| admission_failure(&e.to_string(), &unreachable, hosts.len()))?;
+    warn_about_unreachable(cli, &unreachable);
 
     show_admission(cli, manifest, &plan, &admission);
     if args.plan {
@@ -2035,6 +2114,80 @@ pub struct WatchArgs {
 }
 
 /// Prints what happened to the workers that ended, and what the policy will do.
+/// Waits out one poll interval, or closes the stream and stops.
+///
+/// A gang watch is left running for hours and ended with Ctrl-C, which is the
+/// ordinary way it ends. Taking the signal's default disposition killed it
+/// mid-stream and reported the shell's 130 where the CLI spec's table says 4.
+///
+/// Stops every rank that is still running, best effort.
+///
+/// Best effort because a host that cannot be reached now is one whose rank is
+/// unreachable anyway, and reporting that as the gang's failure would say the
+/// wrong thing about which part went wrong.
+async fn kill_survivors(
+    client: &JobClient<'_>,
+    hosts: &[Host],
+    members: &[(String, spacedeck::JobMeta, spacedeck::job::JobStatus)],
+) {
+    for (host_name, meta, status) in members {
+        if status.is_terminal() {
+            continue;
+        }
+        if let Some(host) = hosts.iter().find(|h| &h.name == host_name) {
+            let _ = client
+                .cancel(
+                    host,
+                    &meta.job_id,
+                    spacedeck::launch::DEFAULT_KILL_GRACE_SECS,
+                )
+                .await;
+        }
+    }
+}
+
+/// Returns `false` when the watch was interrupted, having closed the stream.
+async fn sleep_or_cancel(
+    cli: &crate::Cli,
+    gang_id: &str,
+    total: usize,
+    interval: std::time::Duration,
+) -> bool {
+    tokio::select! {
+        () = tokio::time::sleep(interval) => true,
+        _ = tokio::signal::ctrl_c() => {
+            if !cli.json {
+                eprintln!("spacedeck: stopped watching {gang_id}; the gang is still running");
+            }
+            close_gang_stream(cli, gang_id, total, "cancelled", false);
+            false
+        }
+    }
+}
+
+/// The `summary` that closes a `watch`.
+///
+/// Every terminal path had one under `--json`: none. The verb emits
+/// `worker_exited` events, so it is a stream, and the design says a stream is "closed
+/// by a final `summary`" — a reader got the events and then silence, which is
+/// what a broken pipe looks like too.
+fn close_gang_stream(cli: &crate::Cli, gang_id: &str, total: usize, outcome: &str, ok: bool) {
+    if !cli.json {
+        return;
+    }
+    println!(
+        "{}",
+        serde_json::json!({
+            "schema": spacedeck::contract::SCHEMA,
+            "type": "summary",
+            "ok": ok,
+            "gang_id": gang_id,
+            "outcome": outcome,
+            "summary": { "total": total },
+        })
+    );
+}
+
 fn report_deaths(
     cli: &crate::Cli,
     gang_id: &str,
@@ -2142,7 +2295,9 @@ pub async fn watch(cli: &crate::Cli, args: &WatchArgs, hosts: &[Host]) -> Result
         let alive = members.len() - dead.len();
 
         if dead.is_empty() {
-            tokio::time::sleep(interval).await;
+            if !sleep_or_cancel(cli, &args.gang_id, members.len(), interval).await {
+                return Ok(ExitCode::Cancelled);
+            }
             continue;
         }
 
@@ -2157,36 +2312,39 @@ pub async fn watch(cli: &crate::Cli, args: &WatchArgs, hosts: &[Host]) -> Result
                     if !cli.json {
                         println!("gang {} is complete", args.gang_id);
                     }
+                    close_gang_stream(cli, &args.gang_id, members.len(), "complete", true);
                     return Ok(ExitCode::Success);
                 }
-                for (host_name, meta, status) in &members {
-                    if status.is_terminal() {
-                        continue;
-                    }
-                    if let Some(host) = hosts.iter().find(|h| &h.name == host_name) {
-                        let _ = client
-                            .cancel(
-                                host,
-                                &meta.job_id,
-                                spacedeck::launch::DEFAULT_KILL_GRACE_SECS,
-                            )
-                            .await;
-                    }
-                }
+                kill_survivors(&client, hosts, &members).await;
                 if !cli.json {
                     println!("gang {} failed: {} survivor(s) killed", args.gang_id, alive);
                 }
+                close_gang_stream(cli, &args.gang_id, members.len(), "killed", false);
                 return Ok(ExitCode::PartialFailure);
             }
             OnWorkerExit::Notify | OnWorkerExit::Ignore => {
                 if alive == 0 {
-                    return Ok(if members.iter().all(|(_, _, s)| s.is_success()) {
+                    let all_ok = members.iter().all(|(_, _, s)| s.is_success());
+                    close_gang_stream(
+                        cli,
+                        &args.gang_id,
+                        members.len(),
+                        if all_ok {
+                            "complete"
+                        } else {
+                            "finished_with_failures"
+                        },
+                        all_ok,
+                    );
+                    return Ok(if all_ok {
                         ExitCode::Success
                     } else {
                         ExitCode::PartialFailure
                     });
                 }
-                tokio::time::sleep(interval).await;
+                if !sleep_or_cancel(cli, &args.gang_id, members.len(), interval).await {
+                    return Ok(ExitCode::Cancelled);
+                }
             }
         }
     }

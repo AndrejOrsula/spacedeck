@@ -119,6 +119,44 @@ enum Command {
     Plans(PlansCommand),
 }
 
+impl Command {
+    /// The verb, as the `command` field of an envelope spells it.
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Status(_) => "status",
+            Self::Gpus(_) => "gpus",
+            Self::Run(_) => "run",
+            Self::Ping(_) => "ping",
+            Self::Submit(_) => "submit",
+            Self::Jobs(_) => "jobs",
+            Self::Job(_) => "job",
+            Self::Logs(_) => "logs",
+            Self::Tail(_) => "tail",
+            Self::Cancel(_) => "cancel",
+            Self::Sync(_) => "sync",
+            Self::Resume(_) => "resume",
+            Self::Mcp(_) => "mcp",
+            Self::Tui(_) => "tui",
+            Self::Serve(_) => "serve",
+            Self::Watch(_) => "watch",
+            Self::Sessions(_) => "sessions",
+            Self::Peek(_) => "peek",
+            Self::WatchSession(_) => "watch-session",
+            Self::Attach(_) => "attach",
+            Self::Config(sub) => match sub {
+                ConfigCommand::Check { .. } => "config check",
+                ConfigCommand::Hosts { .. } => "config hosts",
+                ConfigCommand::Print => "config print",
+                ConfigCommand::Init { .. } => "config init",
+            },
+            Self::Plans(sub) => match sub {
+                PlansCommand::List => "plans list",
+                PlansCommand::Revoke { .. } => "plans revoke",
+            },
+        }
+    }
+}
+
 /// `spacedeck plans`.
 ///
 /// The plan store had a `pending` and a `revoke` and no way to reach either.
@@ -336,6 +374,11 @@ async fn dispatch(cli: Cli) -> ExitCode {
                 let body = serde_json::json!({
                     "schema": spacedeck::contract::SCHEMA,
                     "ok": false,
+                    // Named here as well as on the success envelope. An agent
+                    // that switches on `command` had it whenever things went
+                    // right and lost it exactly when they did not, which is
+                    // the case worth being able to attribute.
+                    "command": cli.command.name(),
                     "error": message,
                 });
                 println!("{body}");

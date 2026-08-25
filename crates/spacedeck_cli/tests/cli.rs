@@ -245,6 +245,10 @@ fn the_json_error_shape_is_still_json_when_the_command_fails() {
     assert_eq!(body["schema"], "spacedeck/v1");
     assert_eq!(body["ok"], false);
     assert!(body["error"].is_string());
+    // The verb, which the success envelope has always carried and this one did
+    // not — so an agent switching on `command` had it whenever things went
+    // right and lost it exactly when they did not.
+    assert_eq!(body["command"], "run");
 }
 
 #[test]

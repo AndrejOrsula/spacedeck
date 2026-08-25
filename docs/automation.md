@@ -21,7 +21,8 @@ Every command takes `--json`, and there are exactly two shapes to learn.
 ```
 
 **Commands that stream** (`run --stream`, `tail --follow`, `status --watch`,
-`sync --watch`, and `submit`/`resume` whenever they place a job) return NDJSON —
+`sync --watch`, `watch-session`, `watch`, and `submit`/`resume` whenever they
+place a job) return NDJSON —
 one object per line, each with a `type`, closed by a final `summary`:
 
 ```json
@@ -32,6 +33,20 @@ one object per line, each with a `type`, closed by a final `summary`:
 
 An envelope cannot express a stream without buffering it to completion, which
 defeats the point of a stream; that is the whole reason there are two.
+
+**A failure is the envelope with the results missing**, never a bare message and
+never a non-JSON line:
+
+```json
+{"schema":"spacedeck/v1","ok":false,"command":"run",
+ "error":"stranger is not in the inventory; the inventory is the allowlist"}
+```
+
+`ok` and `command` are always there, so the same two fields tell you what
+happened and to what. The exit code says which class of failure it was; the
+`error` string says the fix, and `docs/reference/errors.md` lists every one of
+them. A per-host failure is *not* this shape — that is a field inside a
+successful envelope, because the query worked.
 
 Which shape a verb uses follows from whether it has anything to report while it
 works, so `submit` and `resume` are in both lists. Placing jobs takes as long as

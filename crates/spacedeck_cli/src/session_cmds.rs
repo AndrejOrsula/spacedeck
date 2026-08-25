@@ -274,7 +274,28 @@ pub async fn watch_session(
                 return Ok(ExitCode::PartialFailure);
             }
         }
-        tokio::time::sleep(WATCH_INTERVAL).await;
+        // Ctrl-C is the ordinary way a watch ends, and it has to close the
+        // stream rather than have the process shot mid-line. The other three
+        // streaming verbs were fixed for this; this one is a fourth and was
+        // missed, so it exited 130 with no closing `summary` — a reader saw the
+        // output stop and could not tell that from a broken pipe.
+        tokio::select! {
+            () = tokio::time::sleep(WATCH_INTERVAL) => {}
+            _ = tokio::signal::ctrl_c() => {
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "schema": spacedeck::contract::SCHEMA,
+                            "type": "summary",
+                            "ok": false,
+                            "summary": { "total": 1, "cancelled": 1 },
+                        })
+                    );
+                }
+                return Ok(ExitCode::Cancelled);
+            }
+        }
     }
 }
 

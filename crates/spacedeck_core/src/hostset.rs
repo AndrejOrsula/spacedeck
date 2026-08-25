@@ -385,6 +385,210 @@ mod tests {
     use super::*;
 
     /// A catalog standing in for a parsed inventory.
+    /// A deterministic generator, so a failure is reproducible from the seed
+    /// printed in the assertion rather than from a run nobody can repeat.
+    ///
+    /// `SplitMix64`, the same finalising mix the token hashing uses. `rand` is
+    /// not a dependency of this crate and a property test is not a reason to
+    /// make it one.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut x = self.0;
+            x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            x ^ (x >> 31)
+        }
+
+        fn below(&mut self, bound: usize) -> usize {
+            if bound == 0 {
+                return 0;
+            }
+            usize::try_from(self.next() % bound as u64).unwrap_or(0)
+        }
+
+        /// One term of an expression, drawn from what the algebra accepts.
+        fn term(&mut self) -> String {
+            let choices = [
+                "edge",
+                "relay01",
+                "nas",
+                "queue1",
+                "queue2",
+                "queue3",
+                "@queues",
+                "@work",
+                "%gpu",
+                "queue[1-3]",
+                "queue[1-2]",
+                "queue[2-3]",
+            ];
+            choices[self.below(choices.len())].to_owned()
+        }
+    }
+
+    /// Resolves, returning the hosts or `None` when the algebra refused.
+    ///
+    /// A refusal is a legitimate answer here — an expression that lands on the
+    /// empty set is a usage error by design — and a property about membership
+    /// has nothing to say about one.
+    fn resolve_opt(expr: &str) -> Option<Vec<String>> {
+        HostSet::resolve(expr, &FakeCatalog, Allowlist::Enforced)
+            .ok()
+            .map(HostSet::into_hosts)
+    }
+
+    /// How many random expressions each property is checked over.
+    const ROUNDS: usize = 400;
+
+    #[test]
+    fn union_is_a_set_union_whichever_order_it_is_written() {
+        // `a,b` and `b,a` may list hosts in different orders — order is the
+        // inventory's, and the algebra is documented as left to right — but
+        // they must contain the same hosts.
+        let mut rng = Rng(0x5eed_0001);
+        for round in 0..ROUNDS {
+            let (a, b) = (rng.term(), rng.term());
+            let left = resolve_opt(&format!("{a},{b}"));
+            let right = resolve_opt(&format!("{b},{a}"));
+            let sorted = |v: Option<Vec<String>>| {
+                v.map(|mut v| {
+                    v.sort();
+                    v
+                })
+            };
+            assert_eq!(
+                sorted(left),
+                sorted(right),
+                "round {round}: `{a},{b}` and `{b},{a}` disagree"
+            );
+        }
+    }
+
+    #[test]
+    fn a_union_never_repeats_a_host() {
+        // The blast-radius cap counts what this returns, so a duplicate is a
+        // host counted twice against `max_hosts_per_op` — and a command sent
+        // twice to one machine.
+        let mut rng = Rng(0x5eed_0002);
+        for round in 0..ROUNDS {
+            let expr = format!("{},{},{}", rng.term(), rng.term(), rng.term());
+            let Some(hosts) = resolve_opt(&expr) else {
+                continue;
+            };
+            let mut seen = std::collections::HashSet::new();
+            for host in &hosts {
+                assert!(
+                    seen.insert(host.clone()),
+                    "round {round}: `{expr}` repeats {host}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn exclusion_removes_exactly_what_it_names_and_nothing_else() {
+        // Two halves of one property: the result shares nothing with the
+        // excluded term, and takes nothing that was not already there.
+        let mut rng = Rng(0x5eed_0003);
+        for round in 0..ROUNDS {
+            let (a, b) = (rng.term(), rng.term());
+            let Some(base) = resolve_opt(&a) else {
+                continue;
+            };
+            let Some(removed) = resolve_opt(&b) else {
+                continue;
+            };
+            let Some(result) = resolve_opt(&format!("{a}!{b}")) else {
+                // Excluding everything leaves the empty set, which is refused.
+                assert!(
+                    base.iter().all(|h| removed.contains(h)),
+                    "round {round}: `{a}!{b}` refused but would not have been empty"
+                );
+                continue;
+            };
+            for host in &result {
+                assert!(
+                    !removed.contains(host),
+                    "round {round}: `{a}!{b}` kept {host}"
+                );
+                assert!(
+                    base.contains(host),
+                    "round {round}: `{a}!{b}` invented {host}"
+                );
+            }
+            for host in &base {
+                assert!(
+                    removed.contains(host) || result.contains(host),
+                    "round {round}: `{a}!{b}` dropped {host}, which {b} does not name"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_term_unioned_with_itself_is_itself() {
+        let mut rng = Rng(0x5eed_0004);
+        for round in 0..ROUNDS {
+            let a = rng.term();
+            assert_eq!(
+                resolve_opt(&format!("{a},{a}")),
+                resolve_opt(&a),
+                "round {round}: `{a},{a}` is not `{a}`"
+            );
+        }
+    }
+
+    #[test]
+    fn resolution_is_deterministic() {
+        // Two runs of the same expression must give the same list in the same
+        // order, or `--plan` shows one placement and the run does another.
+        let mut rng = Rng(0x5eed_0005);
+        for round in 0..ROUNDS {
+            let expr = format!("{},{}!{}", rng.term(), rng.term(), rng.term());
+            assert_eq!(
+                resolve_opt(&expr),
+                resolve_opt(&expr),
+                "round {round}: `{expr}` is not stable"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rangeset_expands_to_exactly_its_range() {
+        // Ascending, distinct, and as many names as the range has numbers.
+        let mut rng = Rng(0x5eed_0006);
+        for round in 0..ROUNDS {
+            let low = rng.below(40);
+            let span = rng.below(12);
+            let high = low + span;
+            let pattern = format!("node[{low}-{high}]");
+            let expanded = expand_rangeset(&pattern).unwrap();
+            assert_eq!(
+                expanded.len(),
+                span + 1,
+                "round {round}: `{pattern}` gave {expanded:?}"
+            );
+            let expected: Vec<String> = (low..=high).map(|n| format!("node{n}")).collect();
+            assert_eq!(expanded, expected, "round {round}: `{pattern}`");
+        }
+    }
+
+    #[test]
+    fn a_reversed_or_absurd_range_is_refused_rather_than_guessed() {
+        let mut rng = Rng(0x5eed_0007);
+        for _ in 0..ROUNDS {
+            let low = rng.below(50) + 1;
+            let high = rng.below(low);
+            assert!(
+                expand_rangeset(&format!("node[{low}-{high}]")).is_err(),
+                "`node[{low}-{high}]` must be refused"
+            );
+        }
+    }
+
     struct FakeCatalog;
 
     impl HostCatalog for FakeCatalog {

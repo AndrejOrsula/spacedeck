@@ -61,4 +61,11 @@ $ spacedeck tui                        # ratatui cockpit; same UI compiles to WA
 
 ## License
 
-MIT OR Apache-2.0.
+Dual-licensed under either [`LICENSE-MIT`](LICENSE-MIT) or
+[`LICENSE-APACHE`](LICENSE-APACHE) at your option — the Rust ecosystem's
+convention, and what every crate's `license` field declares.
+
+The repository is private for now; publication happens only after extensive
+personal use. The licence files are here because a dual-licence claim
+with no text is a claim a reader cannot check, and finding that out the week
+before publishing is the one time it costs something.

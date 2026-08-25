@@ -445,8 +445,14 @@ async fn jobs(
     };
     let client = JobClient::new(api.deck.transport());
     let mut rows = Vec::new();
+    let mut unreachable = 0usize;
     for host in &hosts {
         let Ok(report) = client.poll(host, &[]).await else {
+            // Counted, not merely skipped. A host that could not be polled
+            // contributes no rows, and without saying so the answer is a
+            // shorter list that looks complete — the cockpit's Jobs view then
+            // shows a quiet fleet rather than an unreachable one.
+            unreachable += 1;
             continue;
         };
         for observation in &report.jobs {
@@ -467,9 +473,18 @@ async fn jobs(
     }
     Json(json!({
         "schema": spacedeck::contract::SCHEMA,
+        // The query succeeded whatever the jobs did, which is the exit-code
+        // rule; a host that could not be *asked* is a different thing and is
+        // what `unreachable` reports. Its CLI twin has carried this summary
+        // from the start.
         "ok": true,
         "command": "jobs",
         "results": rows,
+        "summary": {
+            "total": rows.len(),
+            "hosts": hosts.len(),
+            "unreachable": unreachable,
+        },
     }))
     .into_response()
 }

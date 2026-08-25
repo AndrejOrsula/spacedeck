@@ -83,12 +83,40 @@ impl HttpOps {
             .send()
             .await
             .map_err(|e| e.to_string())?;
-        // A 401 deserves its own message: "expected value at line 1" tells a
-        // user nothing about the token they got wrong.
-        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-            return Err("the server refused the token".to_owned());
+        let status = response.status();
+        let body: serde_json::Value = response.json().await.unwrap_or(serde_json::Value::Null);
+        interpret(status, body)
+    }
+}
+
+/// Turns one response into a value or a message.
+///
+/// Only a 401 used to be looked at, so every other failure was handed on as a
+/// body and read for fields it does not have. The server answers a refusal with
+/// `{"ok": false, "error": …}` and no `results`, and the cockpit then rendered
+/// an *empty* jobs table for a 500 and a *blank* log pane for "no job … on any
+/// host in that set" — the server's own sentence, thrown away, replaced by the
+/// look of a fleet with nothing on it.
+fn interpret(
+    status: reqwest::StatusCode,
+    body: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    // A 401 deserves its own message: "expected value at line 1" tells a user
+    // nothing about the token they got wrong.
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err("the server refused the token".to_owned());
+    }
+    if status.is_success() {
+        if body.is_null() {
+            return Err(format!("{status}: the server sent no JSON body"));
         }
-        response.json().await.map_err(|e| e.to_string())
+        return Ok(body);
+    }
+    // The server's own sentence when it sent one — it names the fix, which is
+    // the whole reason the error catalogue exists.
+    match body.get("error").and_then(serde_json::Value::as_str) {
+        Some(message) => Err(message.to_owned()),
+        None => Err(format!("the server answered {status}")),
     }
 }
 
@@ -161,9 +189,16 @@ impl FleetOps for HttpOps {
             let body: serde_json::Value = response.json().await.map_err(|e| e.to_string())?;
             if accepted {
                 // The plan gate. Surfacing the summary rather than swallowing
-                // it is the whole point of the round trip.
+                // it is the whole point of the round trip — and the token with
+                // it, because this cockpit has nowhere to type a second call
+                // and the message used to end at "confirmation required",
+                // leaving a reader with a refusal and no next step. The token
+                // is on disk beside the audit log, so it can be confirmed from
+                // a shell, or revoked there.
+                let token = body["plan_token"].as_str().unwrap_or("(no token)");
                 return Err(format!(
-                    "confirmation required: {}",
+                    "confirmation required: {}\n  plan_token {token} — confirm from a shell or \
+                     an MCP client, or `spacedeck plans revoke {token}`",
                     body["summary"].as_str().unwrap_or("(no summary)")
                 ));
             }
@@ -188,5 +223,63 @@ impl FleetOps for HttpOps {
                 "cancelling {job} is not available over HTTP yet; use the CLI or the MCP face"
             ))
         })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use reqwest::StatusCode;
+
+    #[test]
+    fn a_refusal_becomes_the_message_the_server_sent() {
+        // 400 with the server's own sentence. This used to be handed on as a
+        // body, and `logs` then read `text` out of it — absent — so the pane
+        // was blank and said nothing, for a job that does not exist.
+        let body = serde_json::json!({
+            "schema": "spacedeck/v1",
+            "ok": false,
+            "error": "no job sd-01M0 on any host in that set",
+        });
+        assert_eq!(
+            interpret(StatusCode::BAD_REQUEST, body),
+            Err("no job sd-01M0 on any host in that set".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_failure_with_no_body_still_says_something() {
+        // A 404 from the router carries no JSON at all, and "expected value at
+        // line 1" is not an answer to what went wrong.
+        let error = interpret(StatusCode::NOT_FOUND, serde_json::Value::Null).unwrap_err();
+        assert!(error.contains("404"), "{error}");
+    }
+
+    #[test]
+    fn a_server_error_is_not_an_empty_fleet() {
+        // The shape that mattered: 500 used to arrive as a body with no
+        // `results`, which `jobs` read as an empty array — a broken server and
+        // an idle fleet looking identical.
+        let error = interpret(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({"ok": false, "error": "the inventory could not be read"}),
+        )
+        .unwrap_err();
+        assert_eq!(error, "the inventory could not be read");
+    }
+
+    #[test]
+    fn the_token_refusal_keeps_its_own_words() {
+        assert_eq!(
+            interpret(StatusCode::UNAUTHORIZED, serde_json::Value::Null),
+            Err("the server refused the token".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_success_is_passed_through_whole() {
+        let body = serde_json::json!({"ok": true, "results": [1, 2, 3]});
+        assert_eq!(interpret(StatusCode::OK, body.clone()), Ok(body));
     }
 }

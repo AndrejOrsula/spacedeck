@@ -151,7 +151,7 @@ $ spacedeck submit [OPTIONS] <MANIFEST>
 |--------|-------------|
 | `<MANIFEST>` | Path to the manifest<br><br>Required. |
 | `--drain` | Run the queue to completion instead of placing what fits and returning.<br><br>The drain runs in *this* process: jobs already launched survive its death, but the queue pauses. Run it inside a session on an always-on host, and use `resume` to pick it back up.<br><br>Default: `false` |
-| `--plan` | Print the placement plan and exit without contacting any host<br><br>Default: `false` |
+| `--plan` | Print the placement plan and exit without launching anything.<br><br>A matrix manifest contacts no host: placement is recomputed at drain time anyway, so the plan is what the inventory says. A **gang** does contact them, because admission is all-or-nothing up front and the answer depends on how many slots are actually free — a plan drawn from declared capacity would promise an admission that then fails.<br><br>Default: `false` |
 | `--allow-degraded` | Place onto hosts probed `degraded`, accepting a weaker cancel guarantee<br><br>Default: `false` |
 | `--max-parallel <N>` | Most jobs from this manifest running at once |
 | `--on <SET>` | Host-set expression, overriding the manifest's `on` |
