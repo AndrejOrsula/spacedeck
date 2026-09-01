@@ -81,13 +81,42 @@ async fn event_loop(
     app: &mut App,
     ops: &dyn FleetOps,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    perform(app, ops, Effect::RefreshFleet).await;
+    // The first fleet sweep is started rather than awaited, so the cockpit
+    // draws its frame immediately instead of showing nothing until the slowest
+    // host answers — which on a fleet with a machine switched off is the whole
+    // of `connect_timeout`.
+    let mut inflight = Some(ops.fleet());
+    app.busy = true;
     let mut last_refresh = Instant::now();
 
     loop {
         terminal.draw(|frame| view::draw(frame, app))?;
 
-        if event::poll(std::time::Duration::from_millis(200))? {
+        // A sweep in flight is polled between frames instead of being awaited,
+        // which is the difference between a cockpit that is thinking and one
+        // that is frozen. Awaiting it here used to stop the loop dead: no
+        // redraw and no key read for the duration, so the `busy` marker the
+        // view already knew how to draw could never appear on screen, and a
+        // keypress during a refresh was noticed a second later. Only the
+        // periodic fleet sweep is treated this way — an effect the operator
+        // asked for by pressing a key is one they are waiting on deliberately.
+        if let Some(fleet) = inflight.as_mut() {
+            tokio::select! {
+                biased;
+                result = fleet => {
+                    absorb_fleet(app, result);
+                    inflight = None;
+                    app.busy = false;
+                }
+                () = tokio::time::sleep(std::time::Duration::from_millis(30)) => {}
+            }
+        }
+
+        // Poll briefly while a sweep is running so the frame rate stays high
+        // enough for the marker to read as motion; the long poll is what keeps
+        // an idle cockpit from spinning the CPU.
+        let poll_for = if inflight.is_some() { 10 } else { 200 };
+        if event::poll(std::time::Duration::from_millis(poll_for))? {
             if let Event::Key(key) = event::read()? {
                 if key.kind != KeyEventKind::Release {
                     // Ctrl-T switches field in the run view; it is the one
@@ -108,15 +137,22 @@ async fn event_loop(
             }
         }
 
-        if last_refresh.elapsed() >= REFRESH_INTERVAL {
+        if last_refresh.elapsed() >= REFRESH_INTERVAL && inflight.is_none() {
             last_refresh = Instant::now();
-            let periodic = match app.view {
-                View::Fleet => Effect::RefreshFleet,
-                View::Jobs => Effect::RefreshJobs,
-                View::Logs if app.follow && app.log_job.is_some() => Effect::FetchLogs,
-                _ => Effect::None,
-            };
-            perform(app, ops, periodic).await;
+            match app.view {
+                // The fleet sweep is the slow one and the one that runs
+                // whether or not anybody asked, so it is the one that must not
+                // block the loop.
+                View::Fleet => {
+                    inflight = Some(ops.fleet());
+                    app.busy = true;
+                }
+                View::Jobs => perform(app, ops, Effect::RefreshJobs).await,
+                View::Logs if app.follow && app.log_job.is_some() => {
+                    perform(app, ops, Effect::FetchLogs).await;
+                }
+                _ => {}
+            }
         }
     }
 }
@@ -137,6 +173,29 @@ fn map_key(code: KeyCode) -> Option<Key> {
     })
 }
 
+/// Folds a finished fleet sweep into the state.
+///
+/// Split out because the sweep is started in one place and collected in
+/// another: the event loop polls it between frames so the cockpit stays live
+/// while it runs, and `perform` awaits it when an operator asked for it
+/// directly. Both have to reach the same state, so there is one copy of how.
+#[cfg(feature = "native")]
+fn absorb_fleet(app: &mut App, result: Result<Vec<spacedeck::telemetry::HostSample>, String>) {
+    match result {
+        Ok(hosts) => {
+            let count = hosts.len();
+            let down = hosts.iter().filter(|h| !h.reachable).count();
+            app.absorb_fleet(hosts);
+            app.status = if down == 0 {
+                format!("{count} host(s), all reachable")
+            } else {
+                format!("{count} host(s), {down} unreachable")
+            };
+        }
+        Err(error) => app.status = error,
+    }
+}
+
 /// Carries out one effect and folds the answer into the state.
 ///
 /// Every failure becomes a status line. The cockpit's job is to keep
@@ -148,19 +207,8 @@ async fn perform(app: &mut App, ops: &dyn FleetOps, effect: Effect) {
         Effect::None | Effect::Quit => {}
         Effect::RefreshFleet => {
             app.busy = true;
-            match ops.fleet().await {
-                Ok(hosts) => {
-                    let count = hosts.len();
-                    let down = hosts.iter().filter(|h| !h.reachable).count();
-                    app.absorb_fleet(hosts);
-                    app.status = if down == 0 {
-                        format!("{count} host(s), all reachable")
-                    } else {
-                        format!("{count} host(s), {down} unreachable")
-                    };
-                }
-                Err(error) => app.status = error,
-            }
+            let result = ops.fleet().await;
+            absorb_fleet(app, result);
             app.busy = false;
         }
         Effect::RefreshJobs => {

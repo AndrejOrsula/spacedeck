@@ -49,6 +49,17 @@ pub fn human(results: &[HostResult], no_fold: bool) {
         }
     }
 
+    // A host that failed *silently* is named here, because nothing else names
+    // it. Folding keeps two hosts apart when their exit codes differ, so
+    // `echo same` succeeding on one and failing on the other prints two
+    // identical lines and a summary saying "1 ok, 1 failed" — a count, with no
+    // way to tell which host it counted. A host that wrote to stderr has
+    // already identified itself, and repeating it would bury the message it
+    // gave. On stderr, like every other diagnostic here.
+    for line in silent_failures(results) {
+        eprintln!("{line}");
+    }
+
     let summary = Summary::of(results);
     eprintln!(
         "{} host(s): {} ok, {} failed, {} unreachable",
@@ -56,16 +67,63 @@ pub fn human(results: &[HostResult], no_fold: bool) {
     );
 }
 
+/// Names the hosts that failed without saying anything.
+///
+/// Folding keeps two hosts apart when their exit codes differ, so a command
+/// that succeeds on one host and fails on another with the same output prints
+/// two identical lines and a summary reading "1 ok, 1 failed" — a count, with
+/// no way to tell which host it counted. A host that wrote to stderr has
+/// already identified itself, and repeating it would bury the message it gave.
+fn silent_failures(results: &[HostResult]) -> Vec<String> {
+    results
+        .iter()
+        .filter(|r| r.status == HostStatus::Failed && r.stderr.trim().is_empty())
+        .map(|r| match r.exit {
+            Some(code) => format!("{}: exited {code}", r.host),
+            None => format!("{}: failed", r.host),
+        })
+        .collect()
+}
+
 fn print_one(label: &str, r: &HostResult) {
-    for line in r.stdout.trim_end_matches('\n').lines() {
-        println!("{label}: {line}");
+    let (out, err) = one_host_lines(label, r);
+    for line in out {
+        println!("{line}");
     }
-    for line in r.stderr.trim_end_matches('\n').lines() {
-        eprintln!("{label}: {line}");
+    for line in err {
+        eprintln!("{line}");
     }
-    if let Some(err) = &r.error {
-        eprintln!("{label}: {err}");
+}
+
+/// One host's rendering, as `(stdout, stderr)` lines.
+///
+/// Split out from the printing so the empty case can be tested: a host that
+/// ran and said nothing still has to appear. `--no-fold` used to drop it
+/// entirely, so the flag that means "show me every host separately" showed
+/// *fewer* hosts than folding did, and `ping` — which runs `true` and so has
+/// no output by construction — never named a single machine it had reached.
+fn one_host_lines(label: &str, r: &HostResult) -> (Vec<String>, Vec<String>) {
+    let out: Vec<String> = r
+        .stdout
+        .trim_end_matches('\n')
+        .lines()
+        .map(|line| format!("{label}: {line}"))
+        .collect();
+    let mut err: Vec<String> = r
+        .stderr
+        .trim_end_matches('\n')
+        .lines()
+        .map(|line| format!("{label}: {line}"))
+        .collect();
+    if let Some(e) = &r.error {
+        err.push(format!("{label}: {e}"));
     }
+    if out.is_empty() && err.is_empty() {
+        // The same bare label the folded branch prints for empty output, so
+        // the two renderings of the same result agree on which hosts exist.
+        return (vec![format!("{label}:")], err);
+    }
+    (out, err)
 }
 
 /// Prints one NDJSON event.
@@ -531,88 +589,108 @@ pub fn status(json: bool, samples: &[HostSample], gpus_only: bool, swept: Sweep)
     }
 
     if samples.is_empty() {
-        if swept.unreachable > 0 {
-            println!(
-                "no hosts matched ({} of {} unreachable)",
-                swept.unreachable, swept.total
-            );
-        } else {
-            println!("no hosts matched");
-        }
+        empty_sweep(swept);
+        return;
+    }
+
+    print_header(gpus_only);
+    for sample in samples {
+        print_row(sample, gpus_only);
+    }
+}
+
+/// What a sweep that kept no rows has to say for itself.
+///
+/// Separated so the streaming path can say it too: those rows are printed as
+/// they arrive, so by the end there is nothing left to render except this, and
+/// it cannot be known until the sweep is over.
+pub fn empty_sweep(swept: Sweep) {
+    if swept.unreachable > 0 {
+        println!(
+            "no hosts matched ({} of {} unreachable)",
+            swept.unreachable, swept.total
+        );
+    } else {
+        println!("no hosts matched");
+    }
+}
+
+/// The column header for whichever view is being rendered.
+///
+/// Public so a caller that streams rows as hosts answer can print it before
+/// the first one arrives — which is the point of streaming: the table's shape
+/// is known immediately and only its contents are waiting on the network.
+pub fn print_header(gpus_only: bool) {
+    if gpus_only {
+        println!("HOST           #   GPU                            MEMORY   UTIL  TEMP  PROCS");
+    } else {
+        println!("HOST           REACH            LOAD    MEM  DISKFREE  SLOTS  GPU");
+    }
+}
+
+/// One host's row, in either view.
+///
+/// Every column is a fixed width, which is what makes streaming safe: no row
+/// depends on a later one to know how wide to be, so printing them as they
+/// land produces exactly the table that printing them at the end would.
+pub fn print_row(s: &HostSample, gpus_only: bool) {
+    if !s.reachable {
+        // Kept in the GPU view deliberately: nothing was established about
+        // this host, so it is not one of the GPU-less hosts the view omits.
+        println!(
+            "{:<14} {:<12} {}",
+            s.host,
+            "unreachable",
+            s.error.as_deref().unwrap_or("")
+        );
         return;
     }
 
     if gpus_only {
-        println!("HOST           #   GPU                            MEMORY   UTIL  TEMP  PROCS");
-        for s in samples {
-            if !s.reachable {
-                // Kept deliberately: nothing was established about this host,
-                // so it is not one of the GPU-less hosts the view omits.
-                println!(
-                    "{:<14} {:<12} {}",
-                    s.host,
-                    "unreachable",
-                    s.error.as_deref().unwrap_or("")
-                );
-                continue;
-            }
-            for gpu in &s.gpus {
-                println!(
-                    "{:<14} {:<3} {:<26} {:>4}/{:<5} {:>5}% {:>4}C  {}",
-                    s.host,
-                    gpu.index,
-                    truncate(&gpu.name, 26),
-                    gpu.memory_used_mb,
-                    gpu.memory_total_mb,
-                    gpu.utilization_pct,
-                    gpu.temperature_c,
-                    s.gpu_processes
-                );
-            }
+        for gpu in &s.gpus {
+            println!(
+                "{:<14} {:<3} {:<26} {:>4}/{:<5} {:>5}% {:>4}C  {}",
+                s.host,
+                gpu.index,
+                truncate(&gpu.name, 26),
+                gpu.memory_used_mb,
+                gpu.memory_total_mb,
+                gpu.utilization_pct,
+                gpu.temperature_c,
+                s.gpu_processes
+            );
         }
         return;
     }
 
-    println!("HOST           REACH            LOAD    MEM  DISKFREE  SLOTS  GPU");
-    for s in samples {
-        if !s.reachable {
-            println!(
-                "{:<14} {:<12} {}",
-                s.host,
-                "unreachable",
-                s.error.as_deref().unwrap_or("")
-            );
-            continue;
-        }
-        let load = s
-            .load
-            .map_or_else(|| "-".to_owned(), |l| format!("{:.2}", l[0]));
-        let mem = s
-            .memory_used_pct()
-            .map_or_else(|| "-".to_owned(), |p| format!("{p}%"));
-        let disk = s
-            .disk_available_kb
-            .map_or_else(|| "-".to_owned(), human_kib);
-        let gpu = if s.gpus.is_empty() {
-            "-".to_owned()
-        } else {
-            format!(
-                "{}x {} ({} proc)",
-                s.gpus.len(),
-                truncate(&s.gpus[0].name, 20),
-                s.gpu_processes
-            )
-        };
-        let age = if s.age_ms > 0 {
-            format!(" (cached {}ms)", s.age_ms)
-        } else {
-            String::new()
-        };
-        println!(
-            "{:<14} {:<12} {:>8} {:>6} {:>9} {:>6}  {gpu}{age}",
-            s.host, "ok", load, mem, disk, s.slots
-        );
-    }
+    let load = s
+        .load
+        .map_or_else(|| "-".to_owned(), |l| format!("{:.2}", l[0]));
+    let mem = s
+        .memory_used_pct()
+        .map_or_else(|| "-".to_owned(), |p| format!("{p}%"));
+    let disk = s
+        .disk_available_kb
+        .map_or_else(|| "-".to_owned(), human_kib);
+    let gpu = if s.gpus.is_empty() {
+        "-".to_owned()
+    } else {
+        format!(
+            "{}x {} ({} proc)",
+            s.gpus.len(),
+            truncate(&s.gpus[0].name, 20),
+            s.gpu_processes
+        )
+    };
+    let age = if s.age_ms > 0 {
+        format!(" (cached {}ms)", s.age_ms)
+    } else {
+        String::new()
+    };
+    println!(
+        "{:<14} {:<12} {:>8} {:>6} {:>9} {:>6}  {gpu}{age}",
+        s.host, "ok", load, mem, disk, s.slots
+    );
 }
 
 fn truncate(text: &str, width: usize) -> String {
@@ -677,7 +755,75 @@ pub fn host_sets(inventory: &Inventory) {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use super::inventory_drift;
+    use super::{inventory_drift, one_host_lines};
+    use spacedeck::contract::{HostResult, HostStatus};
+
+    fn result(stdout: &str, stderr: &str, error: Option<&str>) -> HostResult {
+        HostResult {
+            host: "h".to_owned(),
+            status: if error.is_some() {
+                HostStatus::Unreachable
+            } else {
+                HostStatus::Ok
+            },
+            exit: Some(0),
+            stdout: stdout.to_owned(),
+            stderr: stderr.to_owned(),
+            error: error.map(ToOwned::to_owned),
+            duration_ms: 0,
+        }
+    }
+
+    // `ping` runs `true`, so every host it reaches has empty output. Dropping
+    // those rows made a successful ping name nothing at all.
+    #[test]
+    fn a_host_that_failed_silently_is_named_with_its_code() {
+        let mut failed = result("same\n", "", None);
+        failed.host = "worker01".to_owned();
+        failed.status = HostStatus::Failed;
+        failed.exit = Some(1);
+        let mut fine = result("same\n", "", None);
+        fine.host = "fieldnode".to_owned();
+        // Identical output, so the two rows on screen are indistinguishable.
+        assert_eq!(
+            super::silent_failures(&[fine, failed]),
+            vec!["worker01: exited 1".to_owned()]
+        );
+    }
+
+    #[test]
+    fn a_host_that_explained_itself_is_not_named_twice() {
+        let mut noisy = result("", "command not found\n", None);
+        noisy.status = HostStatus::Failed;
+        noisy.exit = Some(127);
+        assert!(super::silent_failures(&[noisy]).is_empty());
+    }
+
+    #[test]
+    fn a_fleet_that_worked_says_nothing_extra() {
+        assert!(super::silent_failures(&[result("out\n", "", None)]).is_empty());
+    }
+
+    #[test]
+    fn a_host_that_ran_and_said_nothing_still_appears() {
+        let (out, err) = one_host_lines("h", &result("", "", None));
+        assert_eq!(out, vec!["h:".to_owned()]);
+        assert!(err.is_empty(), "{err:?}");
+    }
+
+    #[test]
+    fn output_is_prefixed_and_errors_go_to_the_error_half() {
+        let (out, err) = one_host_lines("h", &result("a\nb\n", "warn\n", None));
+        assert_eq!(out, vec!["h: a".to_owned(), "h: b".to_owned()]);
+        assert_eq!(err, vec!["h: warn".to_owned()]);
+    }
+
+    #[test]
+    fn an_unreachable_host_reports_its_reason_and_no_bare_label() {
+        let (out, err) = one_host_lines("h", &result("", "", Some("no answer")));
+        assert!(out.is_empty(), "{out:?}");
+        assert_eq!(err, vec!["h: no answer".to_owned()]);
+    }
 
     fn host(gpus: u32, slots: u32) -> spacedeck::Host {
         spacedeck::Host {

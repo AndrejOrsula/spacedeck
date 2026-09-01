@@ -473,6 +473,10 @@ impl HostCatalog for Inventory {
         self.groups.get(name).cloned()
     }
 
+    fn group_names(&self) -> Vec<String> {
+        self.groups.keys().cloned().collect()
+    }
+
     fn hosts_with_tag(&self, tag: &str) -> Vec<String> {
         self.hosts
             .iter()

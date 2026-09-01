@@ -269,25 +269,55 @@ impl Sampler {
     }
 
     /// Samples every host, serving any entry younger than the TTL from cache.
+    ///
+    /// The result is in the order the hosts were given, whatever order they
+    /// answered in, because a caller that renders a table or a JSON array
+    /// wants the fleet's order rather than the network's.
     pub async fn sample(
         &self,
         transport: &dyn Transport,
         hosts: &[Host],
         max_concurrent: usize,
     ) -> Vec<HostSample> {
+        self.sample_each(transport, hosts, max_concurrent, |_| {})
+            .await
+    }
+
+    /// Samples every host, calling `each` the moment a host answers.
+    ///
+    /// A sweep takes as long as its slowest host, and the slowest host on a
+    /// fleet with a machine down is that machine: it costs the whole of
+    /// `connect_timeout` while every other host has already replied. Waiting
+    /// for it before showing anything is what makes an otherwise
+    /// half-second command feel like a second and a half — the answer was
+    /// there, and it was being withheld.
+    ///
+    /// So `each` fires in completion order, which is deliberately not the
+    /// order of the returned vector: the callback is for a person watching a
+    /// terminal, where the fastest host first is the useful order, and the
+    /// vector is for anything that has to be deterministic.
+    pub async fn sample_each(
+        &self,
+        transport: &dyn Transport,
+        hosts: &[Host],
+        max_concurrent: usize,
+        mut each: impl FnMut(&HostSample),
+    ) -> Vec<HostSample> {
         use std::sync::Arc;
+
+        use futures::stream::StreamExt as _;
         use tokio::sync::Semaphore;
 
         let permits = Arc::new(Semaphore::new(max_concurrent.max(1)));
         let wire = WireCommand::default();
         let command = wire.render(SAMPLE_SCRIPT);
 
-        let tasks = hosts.iter().map(|host| {
+        let tasks = hosts.iter().enumerate().map(|(index, host)| {
             let permits = Arc::clone(&permits);
             let command = command.clone();
             async move {
                 if let Some(cached) = self.cached(&host.name) {
-                    return cached;
+                    return (index, cached);
                 }
                 let _permit = permits.acquire().await;
                 let sample = match transport.exec(host, &command, None).await {
@@ -295,10 +325,21 @@ impl Sampler {
                     Err(e) => HostSample::unreachable(host, e.to_string()),
                 };
                 self.store(&sample);
-                sample
+                (index, sample)
             }
         });
-        futures::future::join_all(tasks).await
+
+        // `FuturesUnordered` rather than `join_all`, which is the whole point:
+        // it yields each future as it finishes instead of after the last one.
+        // The index rides along so the vector can be put back into the order
+        // the caller gave, which `join_all` used to provide for free.
+        let mut running: futures::stream::FuturesUnordered<_> = tasks.collect();
+        let mut done: Vec<Option<HostSample>> = (0..hosts.len()).map(|_| None).collect();
+        while let Some((index, sample)) = running.next().await {
+            each(&sample);
+            done[index] = Some(sample);
+        }
+        done.into_iter().flatten().collect()
     }
 
     fn cached(&self, host: &str) -> Option<HostSample> {
@@ -442,6 +483,29 @@ gpu_procs=1
     }
 
     #[cfg(feature = "system")]
+    #[cfg(feature = "system")]
+    #[tokio::test]
+    async fn streaming_reports_as_hosts_answer_without_reordering_the_result() {
+        // The two orders are deliberately different things: the callback is
+        // for a person watching a terminal and fires as each host lands, while
+        // the returned vector is what `--json` renders and has to stay in the
+        // fleet's order however the network behaved.
+        let sampler = Sampler::new(Duration::from_millis(0));
+        let hosts = [host("gamma", 1, 0), host("alpha", 1, 0), host("beta", 1, 0)];
+        let mut seen = Vec::new();
+        let taken = sampler
+            .sample_each(&LocalTransport::new(), &hosts, 4, |sample| {
+                seen.push(sample.host.clone());
+            })
+            .await;
+
+        let returned: Vec<&str> = taken.iter().map(|s| s.host.as_str()).collect();
+        assert_eq!(returned, ["gamma", "alpha", "beta"], "{returned:?}");
+        // Every host is reported exactly once, whatever order they arrived in.
+        seen.sort();
+        assert_eq!(seen, ["alpha", "beta", "gamma"], "{seen:?}");
+    }
+
     #[tokio::test]
     async fn a_second_look_inside_the_ttl_is_served_from_cache() {
         let sampler = Sampler::new(Duration::from_secs(60));

@@ -44,6 +44,8 @@ pub mod telemetry;
 #[cfg(feature = "system")]
 pub mod exec;
 #[cfg(feature = "system")]
+pub mod fanout;
+#[cfg(feature = "system")]
 pub mod jobs;
 #[cfg(feature = "system")]
 pub mod schedule;

@@ -379,6 +379,7 @@ $ spacedeck sessions [OPTIONS]
 | Option | Description |
 |--------|-------------|
 | `--on <SET>` | Host-set expression. Defaults to `@all`<br><br>Default: `@all` |
+| `--all` | Include sessions that have already exited.<br><br>zellij keeps an exited session listed so it can be resurrected, and they accumulate: on the reference fleet 151 of 154 rows were dead ones, which buries the two a person is actually looking for. `jobs` already answers about the running fleet and names `--all` for the rest; this is the same bargain.<br><br>Default: `false` |
 | `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |

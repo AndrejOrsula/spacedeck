@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.1.0] — Unreleased
+## [0.1.0] — 2026-09-01
 
 - SSH fleet execution with inventory allowlists, host-set selection, pooled connections,
   bounded fan-out, streaming output, telemetry and capability probing.

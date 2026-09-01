@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use russh::client::{self, Handler};
 use russh::keys::{check_known_hosts, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
@@ -289,6 +289,21 @@ pub struct SshTransport {
     sessions: tokio::sync::Mutex<HashMap<String, SessionCell>>,
     jump_sessions: tokio::sync::Mutex<HashMap<String, Session>>,
     connections_opened: AtomicUsize,
+    /// Hosts that did not answer, and when they were last asked.
+    ///
+    /// A command is several sweeps over the same fleet — `jobs` prunes, then
+    /// polls, then looks for other users' work — and each one used to pay a
+    /// switched-off host's `connect_timeout` again from scratch. Measured on
+    /// the reference fleet with one machine down: `jobs` took 4.00s, `--free`
+    /// 3.00s and `sessions` 2.00s, all of them exact multiples of a one-second
+    /// timeout, which is what dialling the same dead host once per phase looks
+    /// like.
+    ///
+    /// So a host that has just timed out is not dialled again for a short
+    /// window. Only a timeout is remembered: an authentication failure or a
+    /// refused host key is a state somebody is about to go and fix, and
+    /// answering from memory after they have would be its own bug.
+    unreachable: tokio::sync::Mutex<HashMap<String, (Instant, TransportError)>>,
 }
 
 impl std::fmt::Debug for SshTransport {
@@ -318,6 +333,7 @@ impl SshTransport {
             sessions: tokio::sync::Mutex::new(HashMap::new()),
             jump_sessions: tokio::sync::Mutex::new(HashMap::new()),
             connections_opened: AtomicUsize::new(0),
+            unreachable: tokio::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -369,9 +385,35 @@ impl SshTransport {
                 return Ok(Arc::clone(existing));
             }
         }
-        let fresh = Arc::new(self.connect(host).await?);
-        *guard = Some(Arc::clone(&fresh));
-        Ok(fresh)
+
+        // The window is deliberately short and tied to the timeout itself: it
+        // has to outlive one command's several sweeps and expire well inside
+        // the interval a `--watch` or the cockpit refreshes on, so a machine
+        // that comes back is seen on the next look rather than the next run.
+        let window = self.connect_timeout * 3;
+        if let Some((at, error)) = self.unreachable.lock().await.get(&host.name) {
+            if at.elapsed() < window {
+                return Err(error.clone());
+            }
+        }
+
+        match self.connect(host).await {
+            Ok(session) => {
+                self.unreachable.lock().await.remove(&host.name);
+                let fresh = Arc::new(session);
+                *guard = Some(Arc::clone(&fresh));
+                Ok(fresh)
+            }
+            Err(error) => {
+                if matches!(error, TransportError::Unreachable { .. }) {
+                    self.unreachable
+                        .lock()
+                        .await
+                        .insert(host.name.clone(), (Instant::now(), error.clone()));
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Drops a host's pooled session, so the next exec reconnects.
@@ -1055,6 +1097,61 @@ Host *
     /// proof, and neither should make an offline `cargo test` fail.
     ///
     /// Run with: `SPACEDECK_LIVE_HOST=<alias> cargo test --features system -- --ignored`
+    /// TEST-NET-1 (RFC 5737): guaranteed not to route anywhere, so a connect
+    /// attempt always runs out the clock rather than being refused quickly.
+    fn black_hole() -> Host {
+        Host {
+            name: "black-hole".to_owned(),
+            addr: "192.0.2.1".to_owned(),
+            peer_addr: None,
+            tags: Vec::new(),
+            gpus: 0,
+            slots: 1,
+            strict_gpu: false,
+            path: None,
+            state_root: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_host_that_just_timed_out_is_not_dialled_again_immediately() {
+        use std::time::Instant;
+
+        let timeout = Duration::from_millis(200);
+        let transport =
+            SshTransport::from_user_config("nobody".to_owned()).with_connect_timeout(timeout);
+        let host = black_hole();
+
+        let first = Instant::now();
+        assert!(transport.exec(&host, "true", None).await.is_err());
+        let first = first.elapsed();
+        assert!(
+            first >= timeout,
+            "the first attempt should pay the timeout: {first:?}"
+        );
+
+        // The second is answered from the memo, which is the whole point: a
+        // command is several sweeps and each used to pay this again.
+        let second = Instant::now();
+        assert!(transport.exec(&host, "true", None).await.is_err());
+        let second = second.elapsed();
+        assert!(
+            second < timeout / 2,
+            "the second attempt should be answered from memory: {second:?}"
+        );
+
+        // And the memo expires, so a machine that comes back is seen. The
+        // window is three times the timeout.
+        tokio::time::sleep(timeout * 4).await;
+        let third = Instant::now();
+        assert!(transport.exec(&host, "true", None).await.is_err());
+        let third = third.elapsed();
+        assert!(
+            third >= timeout,
+            "once the window passes the host must be dialled again: {third:?}"
+        );
+    }
+
     fn live_host() -> Option<Host> {
         let addr = std::env::var("SPACEDECK_LIVE_HOST").ok()?;
         Some(Host {

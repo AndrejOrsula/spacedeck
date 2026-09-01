@@ -444,10 +444,25 @@ async fn jobs(
         Err(error) => return error.into_response(),
     };
     let client = JobClient::new(api.deck.transport());
+    // Fanned out, like the CLI's `jobs`. Polled one at a time this endpoint
+    // paid every unreachable host's `connect_timeout` in series: against a
+    // fleet with sixteen hosts down it took 16.98s, where `spacedeck jobs`
+    // answered the same question in 1.02s. Both cockpits read this, so the
+    // whole Jobs view waited out the arithmetic.
+    // Collected with a loop rather than a closure: a closure here has to
+    // satisfy a higher-ranked bound the borrow of `client` cannot meet, and
+    // axum rejects the handler rather than the call.
+    let mut pending = Vec::with_capacity(hosts.len());
+    for host in &hosts {
+        pending.push(client.poll(host, &[]));
+    }
+    let polled =
+        spacedeck::fanout::buffered(pending, spacedeck::fanout::DEFAULT_PROBE_CONCURRENCY).await;
+
     let mut rows = Vec::new();
     let mut unreachable = 0usize;
-    for host in &hosts {
-        let Ok(report) = client.poll(host, &[]).await else {
+    for (host, result) in hosts.iter().zip(polled) {
+        let Ok(report) = result else {
             // Counted, not merely skipped. A host that could not be polled
             // contributes no rows, and without saying so the answer is a
             // shorter list that looks complete — the cockpit's Jobs view then
@@ -510,8 +525,22 @@ async fn logs(
     // Capped here as well as in the core: a caller that asks for a gigabyte
     // should get a bounded answer rather than a bounded wait.
     let max_bytes = query.max_bytes.unwrap_or(64 * 1024).min(1024 * 1024);
+
+    // The search for the host holding this job is fanned out for the same
+    // reason the jobs listing is: walked serially it paid every switched-off
+    // machine's `connect_timeout` before trying the next, so the cockpit's Log
+    // view waited on the whole fleet to read one file. `buffered` keeps the
+    // hosts' order, so the host that answers for a job is still the first one
+    // in the inventory that has it, exactly as before.
+    let mut pending = Vec::with_capacity(hosts.len());
     for host in &hosts {
-        let Ok(report) = client.poll(host, std::slice::from_ref(&job)).await else {
+        pending.push(client.poll(host, std::slice::from_ref(&job)));
+    }
+    let polled =
+        spacedeck::fanout::buffered(pending, spacedeck::fanout::DEFAULT_PROBE_CONCURRENCY).await;
+
+    for (host, result) in hosts.iter().zip(polled) {
+        let Ok(report) = result else {
             continue;
         };
         if !report.jobs.iter().any(|j| j.id == job) {
@@ -641,18 +670,34 @@ async fn stream_events(api: Api, mut socket: axum::extract::ws::WebSocket) {
     }
 }
 
-/// Serves until the process is stopped.
+/// The checks that stop a listener before it starts.
+///
+/// Public so a caller can run them *before* announcing that it is serving. The
+/// CLI printed "serving on ..." and then called `serve_http`, which refused a
+/// public bind or an empty token — so both failures that prevent a listener
+/// starting were announced as a successful start first.
 ///
 /// # Errors
 ///
-/// [`ServeError`] for a refused bind or a missing token.
-pub async fn serve_http(deck: Spacedeck, options: ServeOptions) -> Result<(), ServeError> {
+/// [`ServeError::NoToken`] for an empty token, [`ServeError::PublicBind`] for a
+/// non-private address nobody asked for.
+pub fn check_servable(options: &ServeOptions) -> Result<(), ServeError> {
     if options.token.is_empty() {
         return Err(ServeError::NoToken);
     }
     if !is_private(&options.addr) && !options.allow_public_bind {
         return Err(ServeError::PublicBind { addr: options.addr });
     }
+    Ok(())
+}
+
+/// Serves until the process is stopped.
+///
+/// # Errors
+///
+/// [`ServeError`] for a refused bind or a missing token.
+pub async fn serve_http(deck: Spacedeck, options: ServeOptions) -> Result<(), ServeError> {
+    check_servable(&options)?;
     let listener = tokio::net::TcpListener::bind(options.addr)
         .await
         .map_err(|e| ServeError::Bind {

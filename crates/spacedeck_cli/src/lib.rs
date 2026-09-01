@@ -427,7 +427,7 @@ async fn run_command(cli: &Cli) -> Result<ExitCode, String> {
         Command::Jobs(args) => {
             let (config, _) = load(cli)?;
             let hosts = hosts_matching(cli, &args.on)?;
-            job_cmds::list(cli, args, &hosts, config.defaults.job_retention_days).await
+            cmd_jobs(cli, args, &hosts, &config).await
         }
         Command::Job(args) => {
             let hosts = hosts_matching(cli, &args.on)?;
@@ -597,21 +597,29 @@ async fn cmd_serve(cli: &Cli, args: &ServeArgs) -> Result<ExitCode, String> {
         .ok_or_else(|| "no home directory, so there is nowhere to keep plan tokens".to_owned())?;
     let deck = spacedeck_server::Spacedeck::new(config, inventory, transport, plans);
 
+    let options = spacedeck_server::ServeOptions {
+        addr,
+        token,
+        allow_public_bind: args.allow_public_bind,
+        cockpit_dir: args.cockpit.clone(),
+    };
+    // Checked before the banner, not after it: a missing token and a public
+    // bind both stop the listener, and both used to be reported underneath a
+    // line saying the server was already serving.
+    spacedeck_server::check_servable(&options).map_err(|e| e.to_string())?;
+
     if !cli.json {
         println!("spacedeck: serving on http://{addr}");
-        println!("           every request needs `Authorization: Bearer <token>`");
+        // Precise about which requests. The cockpit bundle and `/health` are
+        // deliberately open — a browser has to load the bundle before it can
+        // send anything — and somebody putting this behind a proxy needs to
+        // know that rather than infer it from "every request".
+        println!("           every API request needs `Authorization: Bearer <token>`");
+        println!("           the cockpit bundle and /health are served without one");
     }
-    spacedeck_server::serve_http(
-        deck,
-        spacedeck_server::ServeOptions {
-            addr,
-            token,
-            allow_public_bind: args.allow_public_bind,
-            cockpit_dir: args.cockpit.clone(),
-        },
-    )
-    .await
-    .map_err(|e| e.to_string())?;
+    spacedeck_server::serve_http(deck, options)
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(ExitCode::Success)
 }
 
@@ -645,6 +653,23 @@ fn transport_for(cli: &Cli) -> Result<SshTransport, String> {
     Ok(transport(&config, false))
 }
 
+/// `spacedeck jobs`, split out only to keep `run_command` a table of one-liners.
+async fn cmd_jobs(
+    cli: &Cli,
+    args: &job_cmds::JobsArgs,
+    hosts: &[spacedeck::Host],
+    config: &spacedeck::Config,
+) -> Result<ExitCode, String> {
+    job_cmds::list(
+        cli,
+        args,
+        hosts,
+        config.defaults.job_retention_days,
+        config.defaults.max_concurrent,
+    )
+    .await
+}
+
 async fn cmd_submit(cli: &Cli, args: &job_cmds::SubmitArgs) -> Result<ExitCode, String> {
     let (config, _) = load(cli)?;
     let resolve = |expression: &str| exec_hosts_matching(cli, expression);
@@ -655,6 +680,37 @@ async fn cmd_submit(cli: &Cli, args: &job_cmds::SubmitArgs) -> Result<ExitCode, 
             .argv(vec![args.manifest.display().to_string()]),
     );
     Ok(code)
+}
+
+/// Reads the `~/.ssh/config` that `config init` imports from.
+///
+/// A missing file gets its own message for the same reason a missing inventory
+/// does. The missing-inventory message sends a first-time user straight to
+/// `config init`, so this is the second thing they see and the first that can
+/// strand them: a bare `No such file or directory` says nothing about there
+/// being another way to get an inventory.
+fn read_ssh_config(cli: &Cli, path: &std::path::Path) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!(
+                "no {} to import from\n\n\
+                 `config init` proposes an inventory by reading ~/.ssh/config, \
+                 and there is not one here.\n\n\
+                 To import from an ssh config kept somewhere else:\n\
+                 \x20   spacedeck config init --ssh-config <PATH>\n\n\
+                 Or write {} by hand — one block per host:\n\
+                 \x20   [hosts.\"discovery\"]\n\
+                 \x20   addr = \"discovery\"\n\
+                 \x20   tags = []",
+                path.display(),
+                config_file::path(cli.config.as_deref())
+                    .unwrap_or_default()
+                    .display(),
+            )
+        } else {
+            format!("could not read {}: {e}", path.display())
+        }
+    })
 }
 
 /// Loads the inventory, or explains why it could not.
@@ -835,8 +891,31 @@ async fn cmd_status(cli: &Cli, args: &StatusArgs, gpus_only: bool) -> Result<Exi
         return watch_status(&sampler, &transport, &hosts, &config, args, gpus_only).await;
     }
 
+    // Sweep duration follows the slowest host or its connection timeout.
+    //
+    // So the human table prints each row as its host answers. Streaming is
+    // safe here only because every column is a fixed width, so a row never
+    // depends on a later one to know how wide to be. It is deliberately not
+    // done when a filter has to see the whole sweep first, and never for
+    // `--json`, whose array stays in the fleet's order.
+    let streaming = !cli.json && !args.free;
+    if streaming {
+        output::print_header(gpus_only);
+    }
     let mut taken = sampler
-        .sample(&transport, &hosts, config.defaults.max_concurrent)
+        .sample_each(
+            &transport,
+            &hosts,
+            config.defaults.max_concurrent,
+            |sample| {
+                // The same rule the buffered path applies below: in the GPU
+                // view a host with no cards is absent, but an unreachable one
+                // established nothing and stays.
+                if streaming && !(gpus_only && sample.reachable && sample.gpus.is_empty()) {
+                    output::print_row(sample, gpus_only);
+                }
+            },
+        )
         .await;
 
     // Reachability is a fact about the sweep, not about the rows a filter kept.
@@ -856,7 +935,15 @@ async fn cmd_status(cli: &Cli, args: &StatusArgs, gpus_only: bool) -> Result<Exi
         retain_placement_candidates(&transport, &hosts, &mut taken).await;
     }
 
-    output::status(cli.json, &taken, gpus_only, swept);
+    if streaming {
+        // The rows are already on screen; only the "no hosts matched" line,
+        // which cannot be known until the sweep ends, is still owed.
+        if taken.is_empty() {
+            output::empty_sweep(swept);
+        }
+    } else {
+        output::status(cli.json, &taken, gpus_only, swept);
+    }
     Ok(swept.exit_code())
 }
 
@@ -885,9 +972,19 @@ async fn retain_placement_candidates(
     use std::collections::BTreeMap;
 
     let client = spacedeck::jobs::JobClient::new(transport);
+    let client = &client;
+    // Serially, this made `--free` cost a round trip per host on top of the
+    // sweep it filters, which is the one place a filter should not be the
+    // slowest part of the command.
+    let seen = job_cmds::for_each_host(
+        hosts,
+        job_cmds::DEFAULT_PROBE_CONCURRENCY,
+        move |host| async move { client.occupancy(host).await },
+    )
+    .await;
     let mut free: BTreeMap<String, u32> = BTreeMap::new();
-    for host in hosts {
-        if let Ok(occupancy) = client.occupancy(host).await {
+    for (host, occupancy) in hosts.iter().zip(seen) {
+        if let Ok(occupancy) = occupancy {
             free.insert(host.name.clone(), occupancy.free());
         }
     }
@@ -924,8 +1021,19 @@ async fn watch_status(
     let mut counts;
 
     loop {
+        let tick_began = tokio::time::Instant::now();
+        // `--free` is the one filter that cannot answer per-host: it reads
+        // slot leases across the fleet after the sweep, so its rows have to
+        // wait for all of them. Everything else emits the moment a host
+        // answers, which on a fleet with a machine down is half a second
+        // sooner than the tick ends.
+        let streaming = !args.free;
         let mut taken = sampler
-            .sample(transport, hosts, config.defaults.max_concurrent)
+            .sample_each(transport, hosts, config.defaults.max_concurrent, |sample| {
+                if streaming && !(gpus_only && sample.reachable && sample.gpus.is_empty()) {
+                    output::stream_event(&spacedeck::contract::StreamEvent::sample(sample.clone()));
+                }
+            })
             .await;
         let swept = output::Sweep::of(&taken);
         if gpus_only {
@@ -933,10 +1041,9 @@ async fn watch_status(
         }
         if args.free {
             retain_placement_candidates(transport, hosts, &mut taken).await;
-        }
-
-        for sample in &taken {
-            output::stream_event(&spacedeck::contract::StreamEvent::sample(sample.clone()));
+            for sample in &taken {
+                output::stream_event(&spacedeck::contract::StreamEvent::sample(sample.clone()));
+            }
         }
 
         // The closing summary reports the last tick, not the host count. It
@@ -956,8 +1063,15 @@ async fn watch_status(
             ..spacedeck::contract::Summary::default()
         };
 
+        // A watch starts its next sweep after the current one completes, so slower hosts can stretch the sample interval.
+        //
+        // A sweep slower than the interval means the fleet cannot be polled
+        // that fast; the next one starts immediately rather than trying to
+        // catch up, because sampling is not work that can be batched and a
+        // backlog of them would only ever report staler numbers.
+        let remaining = interval.saturating_sub(tick_began.elapsed());
         tokio::select! {
-            () = tokio::time::sleep(interval) => {}
+            () = tokio::time::sleep(remaining) => {}
             _ = tokio::signal::ctrl_c() => break,
         }
     }
@@ -1100,8 +1214,7 @@ async fn cmd_config(cli: &Cli, sub: &ConfigCommand) -> Result<ExitCode, String> 
             let path = ssh_config
                 .clone()
                 .unwrap_or_else(config_file::default_ssh_config);
-            let text = std::fs::read_to_string(&path)
-                .map_err(|e| format!("could not read {}: {e}", path.display()))?;
+            let text = read_ssh_config(cli, &path)?;
             let proposal = config_file::propose_inventory(&text);
 
             let written = if *write {

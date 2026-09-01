@@ -40,4 +40,4 @@ pub use state::{FaceError, Spacedeck};
 pub use mcp::serve_stdio;
 
 #[cfg(feature = "http")]
-pub use http::{serve_http, ServeOptions};
+pub use http::{check_servable, serve_http, ServeOptions};

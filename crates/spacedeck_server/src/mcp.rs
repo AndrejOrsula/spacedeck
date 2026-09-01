@@ -105,6 +105,13 @@ pub struct JobStatusArgs {
 pub struct ListSessionsArgs {
     /// Host-set expression to search. Defaults to `@all`.
     pub hosts: Option<String>,
+    /// Include sessions that have already exited. Defaults to false.
+    ///
+    /// zellij keeps an exited session listed so it can be resurrected, and they
+    /// accumulate: on the reference fleet 151 of 154 were dead. An agent asking
+    /// "is somebody working here" is answered wrongly by those, and pays for
+    /// them in context.
+    pub include_exited: Option<bool>,
 }
 
 /// Arguments for `peek_session`.
@@ -248,25 +255,42 @@ impl Spacedeck {
             std::collections::BTreeMap::new()
         };
 
-        let mut candidates = Vec::new();
-        for host in &hosts {
-            if !require.iter().all(|t| host.tags.iter().any(|h| h == t)) {
-                continue;
-            }
-            if let Some(want_mb) = args.min_free_mem_mb {
+        // Filtered first, then asked all at once. The filters are local — tags
+        // come from the inventory and memory from the sweep above — so nothing
+        // here needs a round trip to decide, and a host that survives them is a
+        // host worth dialling in parallel with the others. Serially, an
+        // unreachable machine cost its full `connect_timeout` before the next
+        // was tried, which is the same arithmetic that made the CLI's
+        // `status --free` take 3.0s where it now takes 1.24s.
+        let eligible: Vec<&spacedeck::Host> = hosts
+            .iter()
+            .filter(|host| require.iter().all(|t| host.tags.iter().any(|h| h == t)))
+            .filter(|host| {
                 // A host that could not be asked is not a host that qualifies:
                 // reporting it as a candidate on the strength of not knowing is
                 // the kind of confident wrong answer this tool exists to avoid.
-                let available_mb = memory
-                    .get(&host.name)
-                    .copied()
-                    .flatten()
-                    .map_or(0, |kb| kb / 1024);
-                if available_mb < want_mb {
-                    continue;
-                }
-            }
-            match client.occupancy(host).await {
+                args.min_free_mem_mb.is_none_or(|want_mb| {
+                    let available_mb = memory
+                        .get(&host.name)
+                        .copied()
+                        .flatten()
+                        .map_or(0, |kb| kb / 1024);
+                    available_mb >= want_mb
+                })
+            })
+            .collect();
+
+        let mut pending = Vec::with_capacity(eligible.len());
+        for host in &eligible {
+            pending.push(client.occupancy(host));
+        }
+        let occupancies =
+            spacedeck::fanout::buffered(pending, spacedeck::fanout::DEFAULT_PROBE_CONCURRENCY)
+                .await;
+
+        let mut candidates = Vec::new();
+        for (host, occupancy) in eligible.iter().zip(occupancies) {
+            match occupancy {
                 Ok(occupancy) => candidates.push(json!({
                     "host": host.name,
                     "free": occupancy.free(),
@@ -304,12 +328,31 @@ impl Spacedeck {
         let hosts = self.hosts(args.hosts.as_deref().unwrap_or("@all"))?;
         let client = JobClient::new(self.transport());
 
+        // Fanned out. Asked one at a time, an unreachable host put its whole
+        // `connect_timeout` in series with the rest — the same arithmetic the
+        // CLI's session verbs were fixed for, still being paid here.
+        let mut pending = Vec::with_capacity(hosts.len());
+        for host in &hosts {
+            pending.push(client.sessions(host));
+        }
+        let found_all =
+            spacedeck::fanout::buffered(pending, spacedeck::fanout::DEFAULT_PROBE_CONCURRENCY)
+                .await;
+
+        let include_exited = args.include_exited.unwrap_or(false);
         let mut sessions = Vec::new();
         let mut unreachable = 0usize;
-        for host in &hosts {
-            match client.sessions(host).await {
+        let mut exited_hidden = 0usize;
+        for (host, result) in hosts.iter().zip(found_all) {
+            match result {
                 Ok(found) => {
                     for session in found {
+                        if session.exited {
+                            exited_hidden += 1;
+                            if !include_exited {
+                                continue;
+                            }
+                        }
                         sessions.push(json!({
                             "host": host.name,
                             "backend": session.backend.as_str(),
@@ -330,7 +373,13 @@ impl Spacedeck {
         Ok(Json(json!({
             "schema": spacedeck::contract::SCHEMA,
             "sessions": sessions,
-            "summary": { "total": sessions.len(), "unreachable": unreachable },
+            "summary": {
+                "total": sessions.len(),
+                // Named rather than silently dropped, so an agent that wanted
+                // them knows they exist and which argument returns them.
+                "exited_hidden": if include_exited { 0 } else { exited_hidden },
+                "unreachable": unreachable,
+            },
         })))
     }
 
@@ -413,12 +462,17 @@ impl Spacedeck {
             // The MCP spec asks for this and for "the supervision state" beside it. Ranks
             // are matched on the gang id the launch recorded, falling back to
             // the manifest name for a gang launched before that was written.
-            let mut ranks = Vec::new();
+            let mut pending = Vec::with_capacity(hosts.len());
             for host in &hosts {
-                let Ok(report) = client
-                    .poll_scoped(host, &[], spacedeck::launch::PollScope::All)
-                    .await
-                else {
+                pending.push(client.poll_scoped(host, &[], spacedeck::launch::PollScope::All));
+            }
+            let polled =
+                spacedeck::fanout::buffered(pending, spacedeck::fanout::DEFAULT_PROBE_CONCURRENCY)
+                    .await;
+
+            let mut ranks = Vec::new();
+            for (host, result) in hosts.iter().zip(polled) {
+                let Ok(report) = result else {
                     continue;
                 };
                 for observation in &report.jobs {
@@ -472,8 +526,16 @@ impl Spacedeck {
         if let Some(raw) = &args.job_id {
             let id =
                 JobId::parse(raw).map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
+            let mut pending = Vec::with_capacity(hosts.len());
             for host in &hosts {
-                let Ok(report) = client.poll(host, std::slice::from_ref(&id)).await else {
+                pending.push(client.poll(host, std::slice::from_ref(&id)));
+            }
+            let polled =
+                spacedeck::fanout::buffered(pending, spacedeck::fanout::DEFAULT_PROBE_CONCURRENCY)
+                    .await;
+
+            for (host, result) in hosts.iter().zip(polled) {
+                let Ok(report) = result else {
                     continue;
                 };
                 let Some(observation) = report.jobs.iter().find(|j| j.id == id) else {
@@ -538,8 +600,19 @@ impl Spacedeck {
         let offset = args.offset.unwrap_or(0);
         let max_bytes = args.max_bytes.unwrap_or(64 * 1024).min(1024 * 1024);
 
+        // Fanned out to find the host holding the job, keeping the hosts' order
+        // so the same host answers as before. Serially, an agent tailing a log
+        // paid every switched-off machine's `connect_timeout` on every poll.
+        let mut pending = Vec::with_capacity(hosts.len());
         for host in &hosts {
-            let Ok(report) = client.poll(host, std::slice::from_ref(&id)).await else {
+            pending.push(client.poll(host, std::slice::from_ref(&id)));
+        }
+        let polled =
+            spacedeck::fanout::buffered(pending, spacedeck::fanout::DEFAULT_PROBE_CONCURRENCY)
+                .await;
+
+        for (host, result) in hosts.iter().zip(polled) {
+            let Ok(report) = result else {
                 continue;
             };
             if !report.jobs.iter().any(|j| j.id == id) {
@@ -577,14 +650,24 @@ impl Spacedeck {
             .host_set(&args.profile)
             .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
         let hosts = self.hosts(&expression)?;
-        let mut transfers = Vec::new();
+        let mut planned = Vec::with_capacity(hosts.len());
         for host in &hosts {
-            let transfer = profile
-                .transfer(&args.profile, &host.name, &host.addr, true)
-                .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
-            let outcome = spacedeck::sync::execute(&transfer, &[])
+            planned.push(
+                profile
+                    .transfer(&args.profile, &host.name, &host.addr, true)
+                    .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?,
+            );
+        }
+        // `execute_all` decides for itself whether these can overlap: a pull
+        // whose `into` has no `{host}` writes every machine into one directory,
+        // and running those at once would interleave them.
+        let outcomes =
+            spacedeck::sync::execute_all(&planned, &[], self.config().defaults.max_concurrent)
                 .await
                 .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+
+        let mut transfers = Vec::with_capacity(planned.len());
+        for ((host, transfer), outcome) in hosts.iter().zip(&planned).zip(outcomes) {
             transfers.push(json!({
                 "host": host.name,
                 "destination": transfer.destination,
@@ -927,14 +1010,24 @@ impl Spacedeck {
             return Ok(Json(plan));
         }
 
-        let mut results = Vec::new();
+        let mut transfers = Vec::with_capacity(hosts.len());
         for host in &hosts {
-            let transfer = profile
-                .transfer(&args.profile, &host.name, &host.addr, false)
-                .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
-            let outcome = spacedeck::sync::execute(&transfer, &profile.verify)
-                .await
-                .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+            transfers.push(
+                profile
+                    .transfer(&args.profile, &host.name, &host.addr, false)
+                    .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?,
+            );
+        }
+        let outcomes = spacedeck::sync::execute_all(
+            &transfers,
+            &profile.verify,
+            self.config().defaults.max_concurrent,
+        )
+        .await
+        .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+
+        let mut results = Vec::with_capacity(outcomes.len());
+        for (host, outcome) in hosts.iter().zip(outcomes) {
             results.push(json!({
                 "host": host.name,
                 "ok": outcome.ok(),

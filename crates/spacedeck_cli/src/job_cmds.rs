@@ -358,7 +358,13 @@ pub async fn submit(
     }
 
     store_manifest_best_effort(cli, &client, &hosts, &manifest.manifest.name, &text).await;
-    prune_old_jobs(&client, &hosts, config.defaults.job_retention_days).await;
+    prune_old_jobs(
+        &client,
+        &hosts,
+        config.defaults.job_retention_days,
+        config.defaults.max_concurrent,
+    )
+    .await;
 
     // Before the first placement, and fatal if it fails: the whole point of
     // `sync_before = ["push-code"]` is that the jobs run against what was just
@@ -508,14 +514,26 @@ fn resolve_job_host_sets(
 ///
 /// Best effort throughout. A host that cannot be reached keeps its directories
 /// until it can be, and a submit must not fail because a tidy-up did.
-async fn prune_old_jobs(client: &JobClient<'_>, hosts: &[Host], days: u32) {
+async fn prune_old_jobs(client: &JobClient<'_>, hosts: &[Host], days: u32, concurrency: usize) {
     if days == 0 {
         return;
     }
-    for host in hosts {
+    for_each_host(hosts, concurrency, move |host| async move {
         let _ = client.prune(host, days).await;
-    }
+    })
+    .await;
 }
+
+/// How many hosts a probe keeps in flight.
+///
+/// Re-exported from the core alongside the fan-out it bounds.
+pub(crate) use spacedeck::fanout::DEFAULT_PROBE_CONCURRENCY;
+
+/// Runs `task` against every host, with a bound on how many are in flight.
+///
+/// Re-exported from the core so the CLI and the server share one fan-out. It
+/// used to live here, which is why the server never got it.
+pub(crate) use spacedeck::fanout::for_each_host;
 
 /// Stores a manifest where `resume` can find it, without ever failing over it.
 ///
@@ -845,14 +863,19 @@ async fn foreign_rows(
     client: &JobClient<'_>,
     hosts: &[Host],
     wanted: bool,
+    concurrency: usize,
 ) -> (Vec<(String, spacedeck::launch::ForeignJob)>, u32) {
     let mut foreign = Vec::new();
     let mut denied = 0u32;
     if !wanted {
         return (foreign, denied);
     }
-    for host in hosts {
-        if let Ok((jobs, refused)) = client.foreign_jobs(host).await {
+    let found = for_each_host(hosts, concurrency, move |host| async move {
+        client.foreign_jobs(host).await
+    })
+    .await;
+    for (host, result) in hosts.iter().zip(found) {
+        if let Ok((jobs, refused)) = result {
             denied += refused;
             for job in jobs {
                 foreign.push((host.name.clone(), job));
@@ -900,6 +923,7 @@ pub async fn list(
     args: &JobsArgs,
     hosts: &[Host],
     retention_days: u32,
+    concurrency: usize,
 ) -> Result<ExitCode, String> {
     let transport = crate::transport_for(cli)?;
     let client = JobClient::new(&transport);
@@ -913,17 +937,23 @@ pub async fn list(
     // Here rather than in the drain's poll loop, which runs every few seconds:
     // this is the listing a person types, and one extra round trip on it is
     // affordable where one per poll is not.
-    prune_old_jobs(&client, hosts, retention_days).await;
+    prune_old_jobs(&client, hosts, retention_days, concurrency).await;
+
+    let scope = if args.all {
+        spacedeck::launch::PollScope::All
+    } else {
+        spacedeck::launch::PollScope::Active
+    };
+    let client = &client;
+    let reports = for_each_host(hosts, concurrency, move |host| async move {
+        client.poll_scoped(host, &[], scope).await
+    })
+    .await;
 
     let mut rows = Vec::new();
     let mut unreachable = 0usize;
-    for host in hosts {
-        let scope = if args.all {
-            spacedeck::launch::PollScope::All
-        } else {
-            spacedeck::launch::PollScope::Active
-        };
-        match client.poll_scoped(host, &[], scope).await {
+    for (host, report) in hosts.iter().zip(reports) {
+        match report {
             Ok(report) => {
                 for observation in &report.jobs {
                     let status = observation.reconcile(&report.boot_id);
@@ -954,7 +984,7 @@ pub async fn list(
     }
     rows.sort_by(|a, b| a.id.cmp(&b.id));
 
-    let (foreign, denied_total) = foreign_rows(&client, hosts, args.all_users).await;
+    let (foreign, denied_total) = foreign_rows(client, hosts, args.all_users, concurrency).await;
 
     if cli.json {
         let jobs: Vec<_> = rows.iter().map(JobListRow::as_json).collect();
@@ -1519,7 +1549,7 @@ pub async fn sync(
         // rather than the 4 that the CLI spec's table calls "cancelled by user/signal".
         return tokio::select! {
             result = sync::watch(&paths, || async {
-                let _ = run_profile(cli, &args.profile, profile, &hosts, false).await;
+                let _ = run_profile(cli, &args.profile, profile, &hosts, false, config.defaults.max_concurrent).await;
             }) => result.map(|()| ExitCode::Success).map_err(|e| e.to_string()),
             _ = tokio::signal::ctrl_c() => {
                 close_stream(cli, hosts.len());
@@ -1528,7 +1558,15 @@ pub async fn sync(
         };
     }
 
-    run_profile(cli, &args.profile, profile, &hosts, args.plan).await
+    run_profile(
+        cli,
+        &args.profile,
+        profile,
+        &hosts,
+        args.plan,
+        config.defaults.max_concurrent,
+    )
+    .await
 }
 
 /// Writes the `summary` line that closes an NDJSON stream.
@@ -1608,7 +1646,15 @@ async fn run_sync_hooks(
         if !cli.json {
             println!("{when}: sync {name} on {} host(s)", hosts.len());
         }
-        let code = run_profile(cli, name, profile, &hosts, false).await?;
+        let code = run_profile(
+            cli,
+            name,
+            profile,
+            &hosts,
+            false,
+            config.defaults.max_concurrent,
+        )
+        .await?;
         if code != ExitCode::Success {
             let message = format!("{when}: profile {name:?} did not complete");
             if fatal {
@@ -1626,6 +1672,7 @@ async fn run_profile(
     profile: &spacedeck::sync::SyncProfile,
     hosts: &[Host],
     plan_only: bool,
+    max_concurrent: usize,
 ) -> Result<ExitCode, String> {
     let mut transfers = Vec::with_capacity(hosts.len());
     for host in hosts {
@@ -1674,16 +1721,20 @@ async fn run_profile(
     // A dry run still executes: `rsync --dry-run` is what produces the list of
     // what *would* change, and printing the argv without running it would only
     // repeat the profile back at the user.
-    let mut outcomes = Vec::with_capacity(transfers.len());
-    for transfer in &transfers {
-        outcomes.push(
-            spacedeck::sync::execute(transfer, &profile.verify)
-                .await
-                .map_err(|e| e.to_string())?,
-        );
-    }
+    let outcomes = spacedeck::sync::execute_all(&transfers, &profile.verify, max_concurrent)
+        .await
+        .map_err(|e| e.to_string())?;
 
-    let failed = outcomes.iter().filter(|o| !o.ok()).count();
+    // A source that is not there is separated from a transfer that went wrong.
+    // It is only a fault when it is *every* host, which is what a mistyped
+    // path in the profile looks like and what a fleet that has simply not run
+    // the workload yet does not.
+    let absent = outcomes.iter().filter(|o| o.source_absent()).count();
+    let all_absent = absent > 0 && absent == outcomes.len();
+    let failed = outcomes
+        .iter()
+        .filter(|o| !o.ok() && (all_absent || !o.source_absent()))
+        .count();
     if cli.json {
         println!(
             "{}",
@@ -1703,25 +1754,12 @@ async fn run_profile(
                     "total": outcomes.len(),
                     "ok": outcomes.len() - failed,
                     "failed": failed,
+                    "source_absent": absent,
                 },
             })
         );
     } else {
-        for outcome in &outcomes {
-            if outcome.ok() {
-                let files = outcome
-                    .files_transferred()
-                    .map_or_else(|| "?".to_owned(), |n| n.to_string());
-                println!("{}: {files} file(s)", outcome.host);
-            } else {
-                println!(
-                    "{}: rsync exited {} {}",
-                    outcome.host,
-                    outcome.exit,
-                    outcome.stderr.trim()
-                );
-            }
-        }
+        report_transfers(&outcomes, all_absent);
     }
 
     Ok(if failed == 0 {
@@ -1731,6 +1769,41 @@ async fn run_profile(
     } else {
         ExitCode::PartialFailure
     })
+}
+
+/// Prints one line per transfer, human-facing.
+///
+/// `all_absent` decides how a missing source reads: on one host among several
+/// it is an idle machine, and on every host it is a profile pointing at a path
+/// that does not exist anywhere — so the second case keeps rsync's own words
+/// rather than being softened into "nothing there yet".
+fn report_transfers(outcomes: &[spacedeck::sync::TransferOutcome], all_absent: bool) {
+    for outcome in outcomes {
+        if outcome.ok() {
+            let files = outcome
+                .files_transferred()
+                .map_or_else(|| "?".to_owned(), |n| n.to_string());
+            println!("{}: {files} file(s)", outcome.host);
+        } else if outcome.source_absent() && !all_absent {
+            println!("{}: nothing there yet", outcome.host);
+        } else if outcome.unreachable() {
+            // One line, like every other verb gives for a machine that is off.
+            println!("{}: {}", outcome.host, outcome.unreachable_reason());
+        } else {
+            println!(
+                "{}: rsync exited {} {}",
+                outcome.host,
+                outcome.exit,
+                outcome.stderr.trim()
+            );
+        }
+    }
+    if all_absent {
+        println!(
+            "every host is missing the source, which is what a wrong path in the \
+             profile looks like rather than an idle fleet"
+        );
+    }
 }
 
 /// Arguments for `resume`.
@@ -1948,6 +2021,8 @@ fn show_admission(
                     "local_rank": a.local_rank,
                     "slots": a.slots,
                 })).collect::<Vec<_>>(),
+                "sync_before": manifest.manifest.sync_before,
+                "sync_after": manifest.manifest.sync_after,
             })
         );
         return;
@@ -1964,6 +2039,21 @@ fn show_admission(
     }
     println!("  coord {}:{}", admission.coord_addr, admission.coord_port);
     println!("  peers {}", admission.peers.join(", "));
+    // The matrix plan has always named these, and `--plan` promises "exactly
+    // what would happen": a plan that omits a file transfer to every host does
+    // not keep that promise.
+    if !manifest.manifest.sync_before.is_empty() {
+        println!(
+            "  first, sync: {} (and the submit stops if one fails)",
+            manifest.manifest.sync_before.join(", ")
+        );
+    }
+    if !manifest.manifest.sync_after.is_empty() {
+        println!(
+            "  afterwards, sync: {} (when --drain sees the last rank finish)",
+            manifest.manifest.sync_after.join(", ")
+        );
+    }
 }
 
 /// `spacedeck submit` for a gang manifest.
@@ -2012,8 +2102,12 @@ async fn gang_candidates<'h>(
 ) -> (Vec<(Host, u32)>, Vec<&'h str>) {
     let mut candidates = Vec::with_capacity(hosts.len());
     let mut unreachable = Vec::new();
-    for host in hosts {
-        let free = if let Ok(occupancy) = client.occupancy(host).await {
+    let seen = for_each_host(hosts, DEFAULT_PROBE_CONCURRENCY, move |host| async move {
+        client.occupancy(host).await
+    })
+    .await;
+    for (host, occupancy) in hosts.iter().zip(seen) {
+        let free = if let Ok(occupancy) = occupancy {
             occupancy.free()
         } else {
             unreachable.push(host.name.as_str());
@@ -2042,6 +2136,25 @@ async fn submit_gang(
 
     let transport = crate::transport_for(cli)?;
     let client = JobClient::new(&transport);
+
+    // The sync hooks are documented for manifests, not for matrices — the CLI spec says
+    // `sync_after` fires "after the last job reaches a terminal state, which is
+    // a `submit --drain` returning". The gang path read neither key, so a gang
+    // manifest naming them was accepted, said nothing about them in `--plan`,
+    // and ran neither. That is the failure the CLI spec calls out by name when it refuses
+    // `sync_each_after`: "a key that is accepted and ignored is the mistake the
+    // other two made."
+    if !args.plan {
+        run_sync_hooks(
+            cli,
+            config,
+            hosts_for,
+            &manifest.manifest.sync_before,
+            "sync_before",
+            true,
+        )
+        .await?;
+    }
 
     let (candidates, unreachable) = gang_candidates(&client, hosts).await;
 
@@ -2131,8 +2244,58 @@ async fn submit_gang(
             );
         }
     }
-    Ok(ExitCode::Success)
+
+    if !args.drain {
+        return Ok(ExitCode::Success);
+    }
+    supervise_gang(cli, args, manifest, hosts, hosts_for, config).await
 }
+
+/// Supervises a launched gang until it settles, then runs its `sync_after`.
+///
+/// `--drain` used to return having done nothing but launch, while reporting
+/// `"supervised": true` and — worse — suppressing the unsupervised warning,
+/// because that warning is printed only when `--drain` was *not* passed. So the
+/// one caller who had asked for supervision was the one caller never told there
+/// was none.
+async fn supervise_gang(
+    cli: &crate::Cli,
+    args: &SubmitArgs,
+    manifest: &Manifest,
+    hosts: &[Host],
+    hosts_for: &dyn Fn(&str) -> Result<Vec<Host>, String>,
+    config: &spacedeck::Config,
+) -> Result<ExitCode, String> {
+    let watch_args = WatchArgs {
+        gang_id: manifest.manifest.name.clone(),
+        on: args
+            .on
+            .clone()
+            .unwrap_or_else(|| manifest.manifest.on.clone()),
+        interval: DEFAULT_GANG_WATCH_INTERVAL_SECS,
+    };
+    let code = watch(cli, &watch_args, hosts).await?;
+
+    // The last rank has reached a terminal state, which is where `sync_after`
+    // is documented to fire. Not fatal: the ranks have run and their results
+    // are on the fleet whether or not collecting them worked.
+    run_sync_hooks(
+        cli,
+        config,
+        hosts_for,
+        &manifest.manifest.sync_after,
+        "sync_after",
+        false,
+    )
+    .await?;
+
+    Ok(code)
+}
+
+/// How often a `submit --drain` polls the gang it is supervising.
+///
+/// The same default `spacedeck watch` uses, because it is the same loop.
+const DEFAULT_GANG_WATCH_INTERVAL_SECS: u64 = 2;
 
 /// Arguments for `watch`.
 #[derive(Debug, Args)]
@@ -2225,20 +2388,33 @@ fn close_gang_stream(cli: &crate::Cli, gang_id: &str, total: usize, outcome: &st
     );
 }
 
+/// The label a worker's exit is announced under.
+///
+/// The `Kill` policy only kills when somebody is still running: a gang whose
+/// members have all finished succeeded rather than needing killing, which the
+/// caller already decides. This line is printed *first*, though, so a gang
+/// where every rank exited zero announced "killing the gang" once per rank and
+/// then said it was complete — alarming, and untrue.
+fn death_event(policy: spacedeck::gang::OnWorkerExit, survivors: usize) -> &'static str {
+    use spacedeck::gang::OnWorkerExit;
+
+    match policy {
+        OnWorkerExit::Kill if survivors > 0 => "worker_exited (killing the gang)",
+        OnWorkerExit::Kill => "worker_exited",
+        OnWorkerExit::Notify => "worker_exited (survivors left running)",
+        OnWorkerExit::Ignore => "worker_exited (ignored)",
+    }
+}
+
 fn report_deaths(
     cli: &crate::Cli,
     gang_id: &str,
     dead: &[&(String, spacedeck::JobMeta, spacedeck::job::JobStatus)],
     policy: spacedeck::gang::OnWorkerExit,
+    survivors: usize,
 ) {
-    use spacedeck::gang::OnWorkerExit;
-
     for (host, meta, status) in dead {
-        let event = match policy {
-            OnWorkerExit::Kill => "worker_exited (killing the gang)",
-            OnWorkerExit::Notify => "worker_exited (survivors left running)",
-            OnWorkerExit::Ignore => "worker_exited (ignored)",
-        };
+        let event = death_event(policy, survivors);
         if cli.json {
             println!(
                 "{}",
@@ -2338,7 +2514,7 @@ pub async fn watch(cli: &crate::Cli, args: &WatchArgs, hosts: &[Host]) -> Result
             continue;
         }
 
-        report_deaths(cli, &args.gang_id, &dead, plan.on_worker_exit);
+        report_deaths(cli, &args.gang_id, &dead, plan.on_worker_exit, alive);
 
         match plan.on_worker_exit {
             OnWorkerExit::Kill => {
@@ -2390,6 +2566,36 @@ pub async fn watch(cli: &crate::Cli, args: &WatchArgs, hosts: &[Host]) -> Result
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use super::death_event;
+    use spacedeck::gang::OnWorkerExit;
+
+    // A gang where every rank exited zero used to announce "killing the gang"
+    // once per rank, and then say it was complete.
+    #[test]
+    fn a_gang_with_nobody_left_to_kill_does_not_announce_a_kill() {
+        assert_eq!(death_event(OnWorkerExit::Kill, 0), "worker_exited");
+    }
+
+    #[test]
+    fn a_worker_dying_while_others_run_still_announces_the_kill() {
+        assert_eq!(
+            death_event(OnWorkerExit::Kill, 1),
+            "worker_exited (killing the gang)"
+        );
+    }
+
+    #[test]
+    fn the_other_policies_say_what_they_do() {
+        assert_eq!(
+            death_event(OnWorkerExit::Notify, 2),
+            "worker_exited (survivors left running)"
+        );
+        assert_eq!(
+            death_event(OnWorkerExit::Ignore, 2),
+            "worker_exited (ignored)"
+        );
+    }
+
     use super::*;
 
     fn empty_report() -> schedule::DrainReport {

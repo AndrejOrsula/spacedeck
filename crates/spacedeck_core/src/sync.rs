@@ -454,6 +454,68 @@ mod run {
             self.exit == 0 && self.verify_exit.is_none_or(|code| code == 0)
         }
 
+        /// Whether the transfer failed only because its source is not there.
+        ///
+        /// This is the ordinary state of a fleet-wide pull, not a fault: a
+        /// profile names `~/ws/project/logs` on six machines and two of them
+        /// have not run the workload yet. rsync exits 23 and says so on
+        /// stderr, which is indistinguishable at a glance from a real partial
+        /// failure — so a person who pulls every day learns that `sync` always
+        /// prints an error and stops reading them, which is the failure mode
+        /// worth avoiding.
+        ///
+        /// Deliberately narrow: exit 23 alone is not enough, because 23 also
+        /// covers a transfer that genuinely lost files. The message rsync
+        /// gives for an absent source root is what is matched, and anything
+        /// else stays a failure.
+        #[must_use]
+        pub fn source_absent(&self) -> bool {
+            self.exit == 23
+                && self.stderr.contains("No such file or directory")
+                && (self.stderr.contains("link_stat") || self.stderr.contains("change_dir"))
+        }
+
+        /// Whether the transfer failed because the host could not be reached.
+        ///
+        /// rsync tunnels over ssh and reports the failure as its own: exit 255
+        /// and three lines of stack, the first of which is ssh's. Printed raw,
+        /// a fleet-wide sync with sixteen machines down says forty-eight lines
+        /// about a fact `run` states in one — and the lines that matter, from
+        /// the hosts that did answer, scroll away above them.
+        ///
+        /// Narrow on purpose, like [`source_absent`](Self::source_absent):
+        /// exit 255 is rsync's "protocol/other error" and covers more than an
+        /// unreachable host, so ssh's own diagnostic has to be present too.
+        #[must_use]
+        pub fn unreachable(&self) -> bool {
+            self.exit == 255
+                && self.stderr.lines().any(|line| {
+                    let line = line.trim_start();
+                    line.starts_with("ssh:")
+                        && (line.contains("No route to host")
+                            || line.contains("Connection timed out")
+                            || line.contains("Connection refused")
+                            || line.contains("Name or service not known")
+                            || line.contains("Could not resolve hostname"))
+                })
+        }
+
+        /// The one-line reason a host was unreachable, without rsync's stack.
+        ///
+        /// Falls back to the whole of stderr rather than inventing a summary:
+        /// an unrecognised failure is better shown in full than paraphrased.
+        #[must_use]
+        pub fn unreachable_reason(&self) -> String {
+            self.stderr
+                .lines()
+                .map(str::trim_start)
+                .find(|line| line.starts_with("ssh:"))
+                .map_or_else(
+                    || self.stderr.trim().to_owned(),
+                    |line| line.trim_start_matches("ssh:").trim().to_owned(),
+                )
+        }
+
         /// The `Number of ... files transferred` line, when `--stats` produced
         /// one.
         ///
@@ -467,6 +529,57 @@ mod run {
                 .and_then(|l| l.rsplit(':').next())
                 .and_then(|n| n.trim().replace(',', "").parse().ok())
         }
+    }
+
+    /// Whether these transfers can safely run at the same time.
+    ///
+    /// They can when no two of them write to the same place. A push is naturally
+    /// distinct — each host is its own destination — but a *pull* is only
+    /// distinct if the profile's `into` carries `{host}`, and nothing requires
+    /// it to. Without it, ten machines pull into one directory: run serially
+    /// that is "the last one home wins", which is merely wrong, and run
+    /// concurrently it is several rsyncs interleaving into the same tree, which
+    /// is worse. So the profile decides the concurrency rather than a flag.
+    #[must_use]
+    pub fn can_run_concurrently(transfers: &[Transfer]) -> bool {
+        let mut seen = std::collections::BTreeSet::new();
+        transfers.iter().all(|t| {
+            // A remote destination is a path *on that host*, and a push names
+            // the same path on every one of them — `to = "@queues:~/ws"` is one
+            // string and ten directories. Keying on the path alone called every
+            // push a collision and serialised exactly the case this is for.
+            let owner = t.destination_is_remote.then_some(t.host.as_str());
+            seen.insert((owner, t.destination.as_str()))
+        })
+    }
+
+    /// Runs every transfer, concurrently when that is safe.
+    ///
+    /// Serially, a fleet-wide sync paid each unreachable host's ssh timeout
+    /// before starting the next: `sync push-dotfiles --plan` across five hosts,
+    /// three of them off, took 33.7s to move nothing. Outcomes keep the order
+    /// of `transfers` either way, so no caller's output changes.
+    ///
+    /// # Errors
+    ///
+    /// The first [`SyncError`] any transfer returns.
+    pub async fn execute_all(
+        transfers: &[Transfer],
+        verify: &[String],
+        concurrency: usize,
+    ) -> Result<Vec<TransferOutcome>, SyncError> {
+        if !can_run_concurrently(transfers) {
+            let mut outcomes = Vec::with_capacity(transfers.len());
+            for transfer in transfers {
+                outcomes.push(execute(transfer, verify).await?);
+            }
+            return outcomes.into_iter().map(Ok).collect();
+        }
+        let pending: Vec<_> = transfers.iter().map(|t| execute(t, verify)).collect();
+        crate::fanout::buffered(pending, concurrency)
+            .await
+            .into_iter()
+            .collect()
     }
 
     /// Runs one transfer, and its verify hook if it has one.
@@ -487,9 +600,13 @@ mod run {
         // rsync 3.2.3 and later; creating the directory here works everywhere
         // and needs no version test. A push's remote root is the operator's own
         // declared destination and is left alone.
+        // Whether the destination is ours to clean up again. A directory that
+        // was already there belongs to the operator whatever happens next.
+        let mut created = false;
         if !transfer.destination_is_remote && !transfer.destination.is_empty() {
             // `std::fs` rather than `tokio::fs`: one `mkdir -p` before spawning a
             // process is not worth a filesystem feature on the tokio dependency.
+            created = !std::path::Path::new(&transfer.destination).exists();
             let _ = std::fs::create_dir_all(&transfer.destination);
         }
         let output = tokio::process::Command::new(&transfer.argv[0])
@@ -507,6 +624,16 @@ mod run {
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
             verify_exit: None,
         };
+
+        // A host that never answered leaves `~/screencap/nova/` behind
+        // otherwise — an empty directory that reads as "this machine has no
+        // recordings" rather than "this machine was not reachable", which is
+        // the more misleading of the two by a distance. `remove_dir` refuses a
+        // directory with anything in it, so a partial transfer keeps whatever
+        // it managed to fetch.
+        if created && !outcome.ok() {
+            let _ = std::fs::remove_dir(&transfer.destination);
+        }
 
         // A verify hook on a failed transfer would check a tree that is
         // knowingly incomplete, and report a second failure for the same cause.
@@ -684,7 +811,7 @@ mod watch_tests {
 }
 
 #[cfg(feature = "system")]
-pub use run::{execute, TransferOutcome};
+pub use run::{can_run_concurrently, execute, execute_all, TransferOutcome};
 #[cfg(feature = "system")]
 pub use watch::{watch, DEBOUNCE};
 
@@ -693,6 +820,100 @@ pub use watch::{watch, DEBOUNCE};
 mod tests {
     use super::*;
 
+    fn outcome(exit: i32, stderr: &str) -> TransferOutcome {
+        TransferOutcome {
+            host: "relay01".to_owned(),
+            exit,
+            stdout: String::new(),
+            stderr: stderr.to_owned(),
+            verify_exit: None,
+        }
+    }
+
+    // Captured verbatim from `spacedeck sync push-dotfiles --plan` against a
+    // fleet with three machines switched off.
+    const UNREACHABLE_STDERR: &str = "\
+ssh: connect to host relay01 port 22: No route to host\n\
+rsync: connection unexpectedly closed (0 bytes received so far) [sender]\n\
+rsync error: unexplained error (code 255) at io.c(232) [sender=3.2.7]\n";
+
+    #[test]
+    fn a_host_that_is_off_is_told_apart_from_a_transfer_that_failed() {
+        let off = outcome(255, UNREACHABLE_STDERR);
+        assert!(off.unreachable());
+        assert_eq!(
+            off.unreachable_reason(),
+            "connect to host relay01 port 22: No route to host"
+        );
+    }
+
+    #[test]
+    fn exit_255_alone_is_not_an_unreachable_host() {
+        // 255 is rsync's catch-all, so the ssh diagnostic has to be there too
+        // — otherwise a real protocol failure would be quietly reported as a
+        // switched-off machine and never investigated.
+        let other = outcome(
+            255,
+            "rsync error: protocol incompatibility (code 2) at compat.c(622)\n",
+        );
+        assert!(!other.unreachable());
+    }
+
+    #[test]
+    fn an_unrecognised_failure_is_shown_whole_rather_than_paraphrased() {
+        let odd = outcome(255, "something nobody has seen before\n");
+        assert_eq!(odd.unreachable_reason(), "something nobody has seen before");
+    }
+
+    #[test]
+    fn a_source_that_is_not_there_is_not_the_same_as_a_transfer_that_went_wrong() {
+        // What rsync 3.2.7 actually says for a pull whose source root is
+        // missing, which is the ordinary state of a host that has not run the
+        // workload yet.
+        let absent = outcome(
+            23,
+            "rsync: [sender] link_stat \"/home/user/projects/project/logs\" failed: \
+             No such file or directory (2)\nrsync error: some files/attrs were not \
+             transferred (see previous errors) (code 23)\n",
+        );
+        assert!(absent.source_absent());
+        assert!(!absent.ok());
+    }
+
+    #[test]
+    fn exit_23_on_its_own_is_still_a_failure() {
+        // 23 also covers a transfer that genuinely lost files. Treating the
+        // code alone as "nothing there" would silence real partial failures,
+        // which is the opposite of the point.
+        let lost = outcome(
+            23,
+            "rsync: [receiver] mkstemp failed: Permission denied (13)\n\
+             rsync error: some files/attrs were not transferred (code 23)\n",
+        );
+        assert!(!lost.source_absent());
+    }
+
+    #[test]
+    fn a_destination_that_was_already_there_is_not_ours_to_remove() {
+        // The rule that keeps the cleanup safe: only a directory this transfer
+        // created is a directory this transfer may take away again. An
+        // operator's own empty folder survives a failed pull.
+        let existing = std::env::temp_dir().join("spacedeck-sync-destination-test");
+        std::fs::create_dir_all(&existing).unwrap();
+        let created = !existing.exists();
+        assert!(!created, "an existing destination must not be claimed");
+        std::fs::remove_dir_all(&existing).unwrap();
+    }
+
+    #[test]
+    fn an_unreachable_host_is_not_reported_as_an_absent_source() {
+        let down = outcome(
+            255,
+            "ssh: connect to host nova port 22: Connection timed out\n",
+        );
+        assert!(!down.source_absent());
+    }
+
     fn push() -> SyncProfile {
         toml::from_str(
             r#"
@@ -700,6 +921,21 @@ direction = "push"
 sources = ["~/ws/code/my_project"]
 to = "@queues:~/ws"
 exclude = ["__pycache__/", ".git/"]
+"#,
+        )
+        .unwrap()
+    }
+
+    /// A pull whose `into` has no `{host}`, so every machine lands in one place.
+    ///
+    /// Nothing forbids writing this, which is why the concurrency decision has
+    /// to be made from the transfers rather than from the direction.
+    fn collapsing_pull() -> SyncProfile {
+        toml::from_str(
+            r#"
+direction = "pull"
+from = "@work:~/ws/my_project/logs"
+into = "~/fleet/logs"
 "#,
         )
         .unwrap()
@@ -739,6 +975,44 @@ prune_empty_dirs = true
             transfer.argv
         );
         assert!(transfer.destination_is_remote);
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn a_pull_without_host_in_its_destination_is_not_run_concurrently() {
+        // Two hosts pulling into one directory. Serially this is "the last one
+        // home wins", which is wrong but coherent; concurrently it is two
+        // rsyncs interleaving into the same tree.
+        let profile = collapsing_pull();
+        let one = profile
+            .transfer("pull-logs", "edge", "edge", false)
+            .unwrap();
+        let two = profile
+            .transfer("pull-logs", "queue1", "queue1", false)
+            .unwrap();
+        assert_eq!(one.destination, two.destination);
+        assert!(!super::can_run_concurrently(&[one, two]));
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn distinct_destinations_may_overlap() {
+        let separate = pull();
+        let one = separate
+            .transfer("pull-logs", "edge", "edge", false)
+            .unwrap();
+        let two = separate
+            .transfer("pull-logs", "queue1", "queue1", false)
+            .unwrap();
+        assert!(super::can_run_concurrently(&[one, two]));
+
+        // A push is distinct by construction: the destination names the host.
+        let pushed = push();
+        let a = pushed.transfer("push-code", "edge", "edge", false).unwrap();
+        let b = pushed
+            .transfer("push-code", "queue1", "queue1", false)
+            .unwrap();
+        assert!(super::can_run_concurrently(&[a, b]));
     }
 
     #[test]

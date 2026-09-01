@@ -32,6 +32,16 @@ pub struct SessionsArgs {
     /// Host-set expression. Defaults to `@all`.
     #[arg(long, value_name = "SET", default_value = "@all")]
     pub on: String,
+
+    /// Include sessions that have already exited.
+    ///
+    /// zellij keeps an exited session listed so it can be resurrected, and
+    /// they accumulate: on the reference fleet 151 of 154 rows were dead ones,
+    /// which buries the two a person is actually looking for. `jobs` already
+    /// answers about the running fleet and names `--all` for the rest; this is
+    /// the same bargain.
+    #[arg(long)]
+    pub all: bool,
 }
 
 /// Arguments for `peek`.
@@ -88,18 +98,39 @@ pub struct AttachArgs {
 /// Inventory or transport failures.
 pub async fn list(
     cli: &crate::Cli,
-    _args: &SessionsArgs,
+    args: &SessionsArgs,
     hosts: &[Host],
 ) -> Result<ExitCode, String> {
     let transport = crate::transport_for(cli)?;
     let client = JobClient::new(&transport);
 
+    // One host at a time made this linear in the fleet, and a host that is
+    // switched off put its whole `connect_timeout` in series with the rest:
+    // `sessions` over six machines with one down took 3.8s. The order of the
+    // results is unchanged, because the fan-out keeps the hosts' order.
+    let client = &client;
+    let found = crate::job_cmds::for_each_host(
+        hosts,
+        crate::job_cmds::DEFAULT_PROBE_CONCURRENCY,
+        move |host| async move { client.sessions(host).await },
+    )
+    .await;
+
     let mut rows: Vec<(String, Session)> = Vec::new();
     let mut unreachable = 0usize;
-    for host in hosts {
-        match client.sessions(host).await {
+    // Counted whether or not they are shown, so the footer can say what was
+    // left out rather than letting a filtered view read as an empty fleet.
+    let mut hidden = 0usize;
+    for (host, result) in hosts.iter().zip(found) {
+        match result {
             Ok(sessions) => {
                 for session in sessions {
+                    if session.exited {
+                        hidden += 1;
+                        if !args.all {
+                            continue;
+                        }
+                    }
                     rows.push((host.name.clone(), session));
                 }
             }
@@ -125,13 +156,22 @@ pub async fn list(
                 })).collect::<Vec<_>>(),
                 "summary": {
                     "total": rows.len(),
+                    "exited_hidden": if args.all { 0 } else { hidden },
                     "unreachable": unreachable,
                 },
             })
         );
     } else {
         if rows.is_empty() {
-            println!("no sessions");
+            // Saying a bare "no sessions" to somebody who has just left a
+            // zellij session behind is telling them the wrong thing: the
+            // sessions are there, they have exited, and the flag that shows
+            // them has to be named where the absence is reported.
+            if hidden > 0 && !args.all {
+                println!("no live sessions ({hidden} exited; --all shows them)");
+            } else {
+                println!("no sessions");
+            }
         }
         for (host, s) in &rows {
             // An exited session is listed by zellij so it can be resurrected.
@@ -145,17 +185,25 @@ pub async fn list(
                 "detached"
             };
             let windows = s.windows.map_or_else(|| "-".to_owned(), |n| n.to_string());
+            // Padded as one field. Padding only the session name left the
+            // columns ragged, because the host in front of it varies in width.
+            let target = format!("{host}/{}", s.name);
             println!(
-                "{host}/{:<24}  {:<7}  {state:<8}  {windows:>3} window(s)",
-                s.name,
+                "{target:<32}  {:<7}  {state:<8}  {windows:>3} window(s)",
                 s.backend.as_str()
             );
+        }
+        if hidden > 0 && !args.all && !rows.is_empty() {
+            println!("{hidden} exited session(s) hidden; --all shows them");
         }
         if unreachable > 0 {
             println!("{unreachable} host(s) unreachable");
         }
     }
-    Ok(if unreachable > 0 && rows.is_empty() {
+    // `hidden` counts here as something found. Otherwise a fleet where the one
+    // reachable host holds only exited sessions would newly report total
+    // failure purely because the default view filtered its rows away.
+    Ok(if unreachable > 0 && rows.is_empty() && hidden == 0 {
         ExitCode::TotalFailure
     } else {
         ExitCode::Success
@@ -317,6 +365,13 @@ fn emit(cli: &crate::Cli, host: &str, name: &str, backend: Backend, pane: &[u8])
                 "text": String::from_utf8_lossy(pane),
             })
         );
+    } else if pane.is_empty() {
+        // A pane can genuinely be blank — a fresh shell that has printed
+        // nothing dumps zero bytes, and zellij says so too. Printing nothing at
+        // all and exiting zero is the same picture as a peek that silently
+        // failed, so the emptiness is stated rather than left to be inferred.
+        // On stderr, so a caller piping the pane somewhere still gets only it.
+        eprintln!("spacedeck: {host}/{name} has an empty pane");
     } else {
         let mut out = std::io::stdout();
         let _ = out.write_all(pane);

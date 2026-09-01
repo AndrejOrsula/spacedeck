@@ -33,6 +33,17 @@ pub fn emit(command: &mut clap::Command, shell: clap_complete::Shell) {
 
     if shell == clap_complete::Shell::Fish {
         print!("{}", fish_overlay(&name));
+    } else {
+        // On stderr, because stdout is being redirected into a completion file.
+        // The module doc above says the other shells "are told so", and until
+        // this existed they were not: the script simply had no `--on` or `sync`
+        // completions and nothing said why.
+        eprintln!(
+            "{name}: {shell} gets the static half only. `--on` and `sync` \
+             complete from config.toml under fish, which composes extra \
+             `complete` lines; bash and zsh generate one dispatching function \
+             that cannot be extended without patching generated text."
+        );
     }
 }
 

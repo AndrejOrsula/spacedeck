@@ -36,6 +36,14 @@ pub trait HostCatalog {
     fn all_hosts(&self) -> Vec<String>;
     /// The members of a named group, or `None` when no such group exists.
     fn group(&self, name: &str) -> Option<Vec<String>>;
+    /// Every group name, for the message a mistyped `@group` gets.
+    ///
+    /// Defaulted to empty so a catalog that cannot enumerate its groups is
+    /// still a catalog; the error then degrades to naming the group alone,
+    /// which is what it said before this existed.
+    fn group_names(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// Every host carrying `tag`, in inventory order.
     fn hosts_with_tag(&self, tag: &str) -> Vec<String>;
     /// Whether `host` is defined in the inventory.
@@ -95,10 +103,17 @@ pub enum HostSetError {
         cap: usize,
     },
     /// A group referenced by the expression is not defined in the inventory.
-    #[error("unknown group {name:?}")]
+    ///
+    /// The known names come with it. A mistyped `@group` is the same mistake
+    /// as a mistyped sync profile, and that one has always answered with the
+    /// list — leaving the reader to go and find `config sets` themselves was
+    /// the inconsistency.
+    #[error("unknown group {name:?}{known}")]
     UnknownGroup {
         /// The group name, without its leading `@`.
         name: String,
+        /// `; known groups: @a, @b`, or empty when none can be listed.
+        known: String,
     },
     /// A host resolved by the expression is not in the inventory allowlist.
     #[error("host {host:?} is not in the inventory; pass --unsafe-any-host to override")]
@@ -106,6 +121,23 @@ pub enum HostSetError {
         /// The host that is not in the inventory.
         host: String,
     },
+}
+
+/// `; known groups: @a, @b` for an error message, or empty when there are none.
+///
+/// `@all` is included because it is a group as far as the reader is concerned,
+/// even though it is answered without consulting the catalog.
+fn known_groups<C: HostCatalog + ?Sized>(catalog: &C) -> String {
+    let mut names = catalog.group_names();
+    if names.is_empty() {
+        return String::new();
+    }
+    names.sort_unstable();
+    names.dedup();
+    let listed: Vec<String> = std::iter::once("@all".to_owned())
+        .chain(names.into_iter().map(|n| format!("@{n}")))
+        .collect();
+    format!("; known groups: {}", listed.join(", "))
 }
 
 /// The largest number of hosts a single rangeset may expand to.
@@ -362,6 +394,7 @@ fn resolve_term<C: HostCatalog + ?Sized>(
             .group(group)
             .ok_or_else(|| HostSetError::UnknownGroup {
                 name: group.to_owned(),
+                known: known_groups(catalog),
             })
             .and_then(|members| {
                 // Group members are themselves patterns, so `queues =
@@ -605,6 +638,9 @@ mod tests {
                 _ => None,
             }
         }
+        fn group_names(&self) -> Vec<String> {
+            vec!["queues".to_owned(), "work".to_owned()]
+        }
         fn hosts_with_tag(&self, tag: &str) -> Vec<String> {
             match tag {
                 "gpu" => vec!["edge".to_owned(), "queue1".to_owned()],
@@ -776,8 +812,44 @@ mod tests {
     fn an_undefined_group_is_named_in_the_error() {
         assert!(matches!(
             HostSet::resolve("@nope", &FakeCatalog, Allowlist::Enforced),
-            Err(HostSetError::UnknownGroup { name }) if name == "nope"
+            Err(HostSetError::UnknownGroup { name, .. }) if name == "nope"
         ));
+    }
+
+    // A mistyped group used to name only itself, while a mistyped sync profile
+    // listed the alternatives. Same mistake, two answers.
+    #[test]
+    fn a_mistyped_group_is_told_which_groups_exist() {
+        let message = HostSet::resolve("@nope", &FakeCatalog, Allowlist::Enforced)
+            .expect_err("@nope is not a group")
+            .to_string();
+        assert!(message.contains("@all"), "{message}");
+        assert!(message.contains("@work"), "{message}");
+    }
+
+    // A catalog that cannot enumerate its groups keeps the older, shorter
+    // message rather than growing an empty list.
+    #[test]
+    fn a_catalog_with_no_group_names_says_only_the_name() {
+        struct Anonymous;
+        impl HostCatalog for Anonymous {
+            fn all_hosts(&self) -> Vec<String> {
+                Vec::new()
+            }
+            fn group(&self, _: &str) -> Option<Vec<String>> {
+                None
+            }
+            fn hosts_with_tag(&self, _: &str) -> Vec<String> {
+                Vec::new()
+            }
+            fn is_known(&self, _: &str) -> bool {
+                true
+            }
+        }
+        let message = HostSet::resolve("@nope", &Anonymous, Allowlist::Enforced)
+            .expect_err("@nope is not a group")
+            .to_string();
+        assert_eq!(message, "unknown group \"nope\"");
     }
 
     #[test]

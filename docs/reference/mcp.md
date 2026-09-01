@@ -123,6 +123,7 @@ asking for its GPUs.
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
 | `hosts` | `string` | no | Host-set expression to search. Defaults to `@all`. |
+| `include_exited` | `boolean` | no | Include sessions that have already exited. Defaults to false.  zellij keeps an exited session listed so it can be resurrected, and they accumulate: on the reference fleet 151 of 154 were dead. An agent asking "is somebody working here" is answered wrongly by those, and pays for them in context. |
 
 ### `peek_session`
 

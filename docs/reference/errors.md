@@ -62,7 +62,7 @@ Declared in `spacedeck_core::hostset` (`crates/spacedeck_core/src/hostset.rs`).
 | `UnclosedBracket { pattern }` | `unclosed '[' in host-set pattern {pattern:?}` | A rangeset bracket was never closed. |
 | `InvalidRange { range, pattern }` | `invalid range {range:?} in host-set pattern {pattern:?}` | A range bound was not a number, or the range ran backwards. |
 | `TooLarge { pattern, cap }` | `host-set pattern {pattern:?} expands to more than {cap} hosts` | The expression expands to more hosts than the cap allows.<br><br>Almost always a typo such as `node[1-100000]`. Nothing was executed. |
-| `UnknownGroup { name }` | `unknown group {name:?}` | A group referenced by the expression is not defined in the inventory. |
+| `UnknownGroup { name, known }` | `unknown group {name:?}{known}` | A group referenced by the expression is not defined in the inventory.<br><br>The known names come with it. A mistyped `@group` is the same mistake as a mistyped sync profile, and that one has always answered with the list — leaving the reader to go and find `config sets` themselves was the inconsistency. |
 | `UnknownHost { host }` | `host {host:?} is not in the inventory; pass --unsafe-any-host to override` | A host resolved by the expression is not in the inventory allowlist. |
 
 ## `ManifestError`
