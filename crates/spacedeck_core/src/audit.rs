@@ -241,6 +241,10 @@ pub fn rfc3339_utc(unix_seconds: u64) -> String {
 }
 
 /// Howard Hinnant's `civil_from_days`, for days since the Unix epoch.
+#[allow(
+    clippy::similar_names,
+    reason = "doe/doy/yoe are the published algorithm's names"
+)]
 fn civil_from_days(days_since_epoch: u64) -> (u64, u64, u64) {
     let z = days_since_epoch + 719_468;
     let era = z / 146_097;

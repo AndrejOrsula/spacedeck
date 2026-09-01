@@ -1845,9 +1845,9 @@ mod tests {
 
         // The reader, lifted verbatim out of the generated payload script.
         let generated = payload_script(&spec()).unwrap();
-        let start = generated.find("if [ -s").unwrap();
-        let end = generated.find("printf 'running").unwrap();
-        let reader = &generated[start..end];
+        let reader_start = generated.find("if [ -s").unwrap();
+        let reader_end = generated.find("printf 'running").unwrap();
+        let reader = &generated[reader_start..reader_end];
         let script = format!(
             "SD_DIR={}\n{reader}\nprintf '%s|%s|%s' \"$PLAIN\" \"$MULTI\" \"$TRICKY\"\n",
             sh_quote(dir.to_str().unwrap())

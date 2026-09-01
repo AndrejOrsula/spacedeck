@@ -559,8 +559,9 @@ impl Handler for KeyVerifier {
     // `async` because russh's `Handler` declares it so. Verifying a key is a
     // comparison against what is already in hand, and awaits nothing.
     #[allow(
+        unknown_lints,
         clippy::unused_async_trait_impl,
-        reason = "the trait signature is not ours"
+        reason = "the trait signature is not ours; the lint postdates the pinned MSRV"
     )]
     async fn check_server_key(
         &mut self,

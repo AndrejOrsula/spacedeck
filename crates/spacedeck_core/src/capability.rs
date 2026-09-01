@@ -399,7 +399,6 @@ pub struct HostCapabilities {
 
 /// Probes every host, with bounded concurrency.
 #[cfg(feature = "system")]
-#[cfg(feature = "system")]
 pub async fn probe_all(
     transport: &dyn Transport,
     hosts: &[Host],

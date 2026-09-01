@@ -16,7 +16,11 @@ permissions:
   contents: read
 
 env:
-  MSRV: "1.85"
+  # Dependency-driven, not a promise: ratzilla reaches beamterm 1.0, which
+  # requires 1.90, and ratatui 0.30 and the icu crates require 1.88. This said
+  # 1.85 until 2026-09-01, when CI ran for the first time and refused to
+  # resolve — nothing in the tree has ever built on 1.85.
+  MSRV: "1.90"
   CARGO_TERM_COLOR: always
 
 jobs:
@@ -133,6 +137,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.MSRV }}
+          # Both, because this job builds both: `cross` runs the compiler in
+          # a container but uses the *host's* rustup, and the cockpit step
+          # below needs wasm. A missing target stops the build at `cfg-if`
+          # with `can't find crate for core`, which reads like a broken
+          # container image and is neither that nor anything to do with the
+          # crate it names.
+          targets: aarch64-unknown-linux-musl, wasm32-unknown-unknown
 
       - uses: Swatinem/rust-cache@v2
         with:

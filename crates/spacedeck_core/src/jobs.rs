@@ -1392,6 +1392,10 @@ fn now_rfc3339() -> String {
 
 /// Howard Hinnant's `civil_from_days`, the standard shift-the-epoch-to-March
 /// algorithm. Exact for every date this program will ever see.
+#[allow(
+    clippy::similar_names,
+    reason = "doe/doy/yoe are the published algorithm's names"
+)]
 fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
