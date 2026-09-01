@@ -313,11 +313,18 @@ pub struct JobMeta {
 /// The target-side state root, host-scoped.
 ///
 /// The `<machine_id>` component is load-bearing rather than cosmetic. NFS home
-/// directories are normal on lab and university fleets — the reference
-/// inventory's own `lab[01-05]` block is one — and without host scoping a
-/// single `slots/` tree would serve five machines, collapsing five GPUs into
-/// one leasable slot, while the reconcile pass read every other host's pgids
-/// against the local `/proc` and declared them all lost on the first tick.
+/// directories are normal on lab and university fleets, and without host
+/// scoping a single `slots/` tree would serve every machine that mounts one:
+/// five GPUs collapsing into one leasable slot, while the reconcile pass read
+/// every other host's pgids against the local `/proc` and declared them all
+/// lost on the first tick.
+///
+/// The reference inventory's `lab[01-05]` block was cited as an instance of
+/// this until someone measured it on 2026-08-31 — those machines each have
+/// `$HOME` on their own disk. The design does not rest on that example: the
+/// scoping costs one path component and is the only thing that makes a shared
+/// `$HOME` survivable if one ever appears, which is why `config check` reports
+/// a shared home rather than assuming one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateRoot {
     base: String,

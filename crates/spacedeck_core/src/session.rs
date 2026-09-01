@@ -21,20 +21,28 @@
 //! # What the design said needed 0.44, and does not
 //!
 //! Older notes recorded `dump-screen` as a zellij 0.44 feature, which is why the session layer
-//! sat unbuilt behind a version upgrade. Measured against the 0.42.1 actually
-//! installed: `zellij list-sessions --no-formatting` and
+//! sat unbuilt behind a version upgrade. Measured against the 0.42.1 that was
+//! installed at the time: `zellij list-sessions --no-formatting` and
 //! `zellij --session <name> action dump-screen <file>` both work, the second
 //! against a session that is not the current one. The upgrade is still worth
 //! doing for `attach` over HTTPS; it was never needed for this.
 //!
+//! # Two spellings of `dump-screen`
+//!
+//! 0.45 moved the destination from a positional argument to `--path` and made
+//! STDOUT the default. The two spellings are mutually exclusive — 0.42 rejects
+//! `--path` as an unknown argument, 0.45 rejects the positional as an
+//! `unexpected argument` — so [`peek_script`] tries the newer one first and
+//! falls back. Measured against 0.45.1 and 0.42.1 on 2026-08-31.
+//!
 //! # One honest limitation
 //!
 //! zellij's `dump-screen` dumps the *focused pane* of a session, not the whole
-//! layout — there is no version-independent way to ask for a specific pane, and
-//! inventing one by sending focus commands would make a read-only verb change
-//! what the person at the keyboard is looking at. tmux's `capture-pane` has the
-//! same shape. A peek is therefore "what that session is showing", which is the
-//! question an agent is usually asking anyway.
+//! layout. 0.45 added `--pane-id` and tmux has always had `-t`, but 0.42 has
+//! no such flag, and inventing one by sending focus commands would make a
+//! read-only verb change what the person at the keyboard is looking at. A peek
+//! is therefore "what that session is showing", which is the question an agent
+//! is usually asking anyway; naming a pane waits until 0.42 is gone.
 
 use std::fmt::Write as _;
 
@@ -432,9 +440,15 @@ pub fn peek_script(backend: Backend, name: &str, lines: u32) -> String {
                 s,
                 "SD_T=$(mktemp 2>/dev/null || echo \"${{TMPDIR:-/tmp}}/spacedeck-peek.$$\")"
             );
+            // 0.45 renamed the destination to `--path` and made STDOUT the
+            // default; 0.42 takes it positionally and refuses to run without
+            // it. Neither spelling is accepted by the other version, and a
+            // fleet has both, so both are tried in that order — newest first,
+            // because the older form is the one that will disappear.
             let _ = writeln!(
                 s,
-                "zellij --session {quoted} action dump-screen \"$SD_T\" >/dev/null 2>&1 || true"
+                "zellij --session {quoted} action dump-screen --path \"$SD_T\" >/dev/null 2>&1 \
+                 || zellij --session {quoted} action dump-screen \"$SD_T\" >/dev/null 2>&1 || true"
             );
             let _ = writeln!(s, "printf 'data='");
             let _ = writeln!(
@@ -653,6 +667,22 @@ mod tests {
         // The scratch file holds whatever the person was looking at.
         assert!(zellij.contains("umask 077"), "{zellij}");
         assert!(zellij.contains("rm -f"), "{zellij}");
+    }
+
+    #[test]
+    fn a_peek_speaks_both_zellij_spellings_of_dump_screen() {
+        // 0.45 takes `--path`, 0.42 takes the positional, and each rejects the
+        // other's. A fleet has both versions on it, so the script carries both
+        // and lets the older one answer only when the newer one is not there.
+        let zellij = peek_script(Backend::Zellij, "work", 50);
+        assert!(zellij.contains("dump-screen --path \"$SD_T\""), "{zellij}");
+        assert!(zellij.contains("dump-screen \"$SD_T\""), "{zellij}");
+        // Newest first: the positional is the spelling on its way out.
+        let new = zellij.find("--path \"$SD_T\"").expect("the 0.45 spelling");
+        let old = zellij
+            .find("dump-screen \"$SD_T\"")
+            .expect("the 0.42 spelling");
+        assert!(new < old, "the 0.45 spelling is tried first:\n{zellij}");
     }
 
     #[test]

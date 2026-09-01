@@ -556,6 +556,12 @@ struct KeyVerifier {
 impl Handler for KeyVerifier {
     type Error = russh::Error;
 
+    // `async` because russh's `Handler` declares it so. Verifying a key is a
+    // comparison against what is already in hand, and awaits nothing.
+    #[allow(
+        clippy::unused_async_trait_impl,
+        reason = "the trait signature is not ours"
+    )]
     async fn check_server_key(
         &mut self,
         key: &PublicKeyOrCertificate,

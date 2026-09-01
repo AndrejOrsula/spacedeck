@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use spacedeck_core::inventory::Host;
 use spacedeck_core::job::{JobId, JobStatus};
-use spacedeck_core::jobs::{CancelOutcome, JobClient, SubmitRequest};
+use spacedeck_core::jobs::{CancelOutcome, JobClient, JobClientError, SubmitRequest};
 use spacedeck_core::manifest::{Manifest, RenderedCommand};
 use spacedeck_core::schedule::{drain, DrainOptions, SilentObserver};
 use spacedeck_core::token::TokenClaim;
@@ -143,6 +143,14 @@ fn request(argv: &[&str]) -> SubmitRequest {
         command: RenderedCommand::Argv(argv.iter().map(|s| (*s).to_owned()).collect()),
         log_cap_bytes: 0,
         ..SubmitRequest::default()
+    }
+}
+
+/// The same request, with the consent a degraded host requires.
+fn degraded(argv: &[&str]) -> SubmitRequest {
+    SubmitRequest {
+        allow_degraded: true,
+        ..request(argv)
     }
 }
 
@@ -660,4 +668,185 @@ async fn a_truncated_answer_is_an_error_and_not_a_shorter_truth() {
 
     truncate.store(false, Ordering::SeqCst);
     let _ = client.cancel(&fixture.host, &id, 5).await;
+}
+
+/// A transport that hides `setsid --wait` from everything it carries.
+///
+/// The degraded path is reached by a host whose `setsid` predates
+/// `--wait` — a `busybox` target, an old `util-linux` — and the whole point is
+/// that the client discovers this by *probing* rather than by being told. So
+/// the mask goes on the wire, not on a `LaunchSpec` field: the probe runs
+/// through it and reaches its own conclusion, and every script that follows is
+/// the one a real degraded host would get.
+///
+/// The shim passes plain `setsid` through, because the degraded launcher still
+/// needs it — what it loses is only the ability to wait.
+struct NoSetsidWait {
+    inner: LocalTransport,
+    bin: PathBuf,
+}
+
+impl NoSetsidWait {
+    fn new(root: &std::path::Path) -> Self {
+        let bin = root.join("mask-bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // The real one is found now rather than hardcoded: `setsid` is
+        // `/usr/bin` on Debian and `/bin` elsewhere, and a shim that cannot
+        // find it would degrade the host past what this test means to mask.
+        let real = String::from_utf8(
+            std::process::Command::new("sh")
+                .args(["-c", "command -v setsid"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        let real = real.trim().to_owned();
+        assert!(!real.is_empty(), "this test needs a real setsid to shadow");
+
+        let shim = bin.join("setsid");
+        std::fs::write(
+            &shim,
+            format!("#!/bin/sh\ncase \"$1\" in --wait) exit 1;; esac\nexec {real} \"$@\"\n"),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&shim).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+        std::fs::set_permissions(&shim, perms).unwrap();
+        Self {
+            inner: LocalTransport::new(),
+            bin,
+        }
+    }
+}
+
+impl Transport for NoSetsidWait {
+    fn exec<'a>(
+        &'a self,
+        host: &'a Host,
+        command: &'a str,
+        stdin: Option<&'a [u8]>,
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        let masked = format!("PATH={}:$PATH\nexport PATH\n{command}", self.bin.display());
+        Box::pin(async move {
+            let outcome = self.inner.exec(host, &masked, stdin).await?;
+            Ok(outcome)
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_host_without_setsid_wait_still_reports_a_real_exit_code() {
+    // The degraded launch path has been script-tested and never
+    // run. It is the half of the launcher where the supervisor cannot learn an
+    // exit status from `wait` and the payload has to record its own, so a bug
+    // here does not fail loudly — it reports the wrong exit code, or none, on
+    // exactly the hosts nobody develops against.
+    let fixture = Fixture::new("no-setsid-wait", 1);
+    let transport = NoSetsidWait::new(&fixture.root);
+
+    // The probe reaches its own conclusion through the mask; nothing here told
+    // it what to think.
+    let capabilities = spacedeck_core::capability::probe(&transport, &fixture.host)
+        .await
+        .unwrap();
+    assert!(
+        capabilities.has_setsid && !capabilities.setsid_wait,
+        "the mask has to leave `setsid` present and only `--wait` missing, \
+         or this test is exercising a different degradation: {capabilities:?}"
+    );
+
+    let client = JobClient::new(&transport);
+
+    // The gate is real: a degraded host is refused unless the caller says
+    // otherwise, so reaching the degraded launch path at all takes consent.
+    assert!(
+        matches!(
+            client
+                .submit(&fixture.host, &request(&["true"]))
+                .await
+                .unwrap_err(),
+            JobClientError::JobsDegraded { .. }
+        ),
+        "a degraded host took work nobody consented to"
+    );
+
+    let id = client
+        .submit(&fixture.host, &degraded(&["sh", "-c", "exit 42"]))
+        .await
+        .unwrap();
+
+    let status = await_status(
+        &client,
+        &fixture.host,
+        &id,
+        JobStatus::is_terminal,
+        Duration::from_secs(30),
+    )
+    .await;
+
+    // 42 and not 0: a degraded host that reported success for a failed job
+    // would be worse than one that refused the work.
+    assert_eq!(
+        status,
+        JobStatus::Exited(42),
+        "the payload's own exit record did not reach the client"
+    );
+    assert_eq!(read(&fixture.job_dir(&id), "payload_exit"), "42");
+
+    // And the slot comes back. The degraded supervisor polls rather than
+    // waits, so releasing the lease is a separate code path from the one every
+    // other test covers.
+    assert_eq!(client.occupancy(&fixture.host).await.unwrap().free(), 1);
+}
+
+#[tokio::test]
+async fn a_killed_job_on_a_degraded_host_is_not_mistaken_for_a_clean_exit() {
+    // The other half of the design, and the reason `payload_exit` is written only on
+    // a normal exit: on a degraded host the *absence* of that file is the only
+    // thing distinguishing "was killed" from "exited 0". If the payload ever
+    // wrote it unconditionally, every cancelled job on an old host would report
+    // success.
+    let fixture = Fixture::new("degraded-kill", 1);
+    let transport = NoSetsidWait::new(&fixture.root);
+    let client = JobClient::new(&transport);
+
+    let id = client
+        .submit(&fixture.host, &degraded(&["sleep", "60"]))
+        .await
+        .unwrap();
+    await_status(
+        &client,
+        &fixture.host,
+        &id,
+        |s| matches!(s, JobStatus::Running),
+        Duration::from_secs(30),
+    )
+    .await;
+
+    let outcome = client.cancel(&fixture.host, &id, 3).await.unwrap();
+    assert!(
+        matches!(outcome, CancelOutcome::Terminated | CancelOutcome::Killed),
+        "{outcome:?}"
+    );
+
+    let status = await_status(
+        &client,
+        &fixture.host,
+        &id,
+        JobStatus::is_terminal,
+        Duration::from_secs(30),
+    )
+    .await;
+    assert_eq!(
+        status,
+        JobStatus::Killed,
+        "a cancelled job on a degraded host reported an exit it never made"
+    );
+    assert_eq!(
+        read(&fixture.job_dir(&id), "payload_exit"),
+        "",
+        "a killed payload must not leave an exit record behind"
+    );
+    assert_eq!(client.occupancy(&fixture.host).await.unwrap().free(), 1);
 }
