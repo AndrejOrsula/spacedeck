@@ -25,12 +25,18 @@ pub fn human(results: &[HostResult], no_fold: bool) {
         for fold in fold_results(&ran) {
             let label = fold.label();
             let body = fold.output.trim_end_matches('\n');
-            if body.is_empty() {
+            let errors = fold.stderr.trim_end_matches('\n');
+            if body.is_empty() && errors.is_empty() {
                 println!("{label}:");
             } else {
                 for line in body.lines() {
                     println!("{label}: {line}");
                 }
+            }
+            // On stderr, so a pipeline reading stdout still gets only output,
+            // and a person watching the terminal still gets told why.
+            for line in errors.lines() {
+                eprintln!("{label}: {line}");
             }
         }
         // Reasons never fold: why a host was unreachable is specific to it.
@@ -635,6 +641,37 @@ fn human_kib(kb: u64) -> String {
         }
     }
     format!("{kb}K")
+}
+
+/// Prints every host-set expression the inventory accepts, one per line.
+///
+/// Plain lines rather than a table, and no `--json` variant: the caller is a
+/// shell completion, and the format that suits it is the format `for h in $(…)`
+/// also wants. Sorted within each kind and deduplicated, because a tag on
+/// twenty hosts is one thing to type.
+pub fn host_sets(inventory: &Inventory) {
+    let mut names: Vec<&str> = inventory.hosts().iter().map(|h| h.name.as_str()).collect();
+    names.sort_unstable();
+    for name in names {
+        println!("{name}");
+    }
+
+    let mut groups: Vec<&str> = inventory.group_names().collect();
+    groups.sort_unstable();
+    for group in groups {
+        println!("@{group}");
+    }
+
+    let mut tags: Vec<&str> = inventory
+        .hosts()
+        .iter()
+        .flat_map(|h| h.tags.iter().map(String::as_str))
+        .collect();
+    tags.sort_unstable();
+    tags.dedup();
+    for tag in tags {
+        println!("%{tag}");
+    }
 }
 
 #[cfg(test)]

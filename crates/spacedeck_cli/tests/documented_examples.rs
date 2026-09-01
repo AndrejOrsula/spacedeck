@@ -72,13 +72,20 @@ fn documented_lines() -> Vec<(String, String)> {
             let Some(rest) = line.strip_prefix("$ spacedeck") else {
                 continue;
             };
-            // A trailing `# …` is prose and a `| …` is the reader's own shell;
-            // `--` guards a payload whose arguments may contain either.
+            // A trailing `# …` is prose, and `| …` or `> …` is the reader's
+            // own shell rather than an argument; `--` guards a payload whose
+            // arguments may contain any of them. Redirection is cut for the
+            // same reason a pipe is: `completions fish > somewhere` is the
+            // honest way to document a command whose whole purpose is to be
+            // captured, and the part after the `>` is not spacedeck's to parse.
             let trim_shell = |text: &str| {
                 text.split('#')
                     .next()
                     .unwrap_or(text)
                     .split('|')
+                    .next()
+                    .unwrap_or(text)
+                    .split('>')
                     .next()
                     .unwrap_or(text)
                     .to_owned()

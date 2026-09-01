@@ -333,8 +333,13 @@ pub enum Stream {
 pub struct Fold {
     /// The hosts, in first-seen order.
     pub hosts: Vec<String>,
-    /// The shared output.
+    /// The shared standard output.
     pub output: String,
+    /// The shared standard error.
+    ///
+    /// Part of the fold key rather than dropped: a failing command says why on
+    /// stderr, and two hosts that failed differently are not one answer.
+    pub stderr: String,
     /// The shared exit code.
     pub exit: Option<i32>,
 }
@@ -351,12 +356,19 @@ impl Fold {
 ///
 /// Folding is what makes a 10-host `uname -m` one line instead of ten, and it
 /// is why the fleet stays readable as it grows.
+///
+/// Stderr is part of the key. It was not at first, and the result was that a
+/// command failing across the fleet printed the host names, a colon, and
+/// nothing — the diagnosis was in the JSON shape and nowhere a person could
+/// see it. Folding hosts whose stderr differs would be worse than dropping it:
+/// it would present several distinct failures as one.
 #[must_use]
 pub fn fold_results(results: &[HostResult]) -> Vec<Fold> {
-    let mut order: Vec<(String, Option<i32>)> = Vec::new();
-    let mut groups: BTreeMap<(String, Option<i32>), Vec<String>> = BTreeMap::new();
+    type Key = (String, String, Option<i32>);
+    let mut order: Vec<Key> = Vec::new();
+    let mut groups: BTreeMap<Key, Vec<String>> = BTreeMap::new();
     for r in results {
-        let key = (r.stdout.clone(), r.exit);
+        let key = (r.stdout.clone(), r.stderr.clone(), r.exit);
         if !groups.contains_key(&key) {
             order.push(key.clone());
         }
@@ -367,7 +379,8 @@ pub fn fold_results(results: &[HostResult]) -> Vec<Fold> {
         .map(|key| Fold {
             hosts: groups.get(&key).cloned().unwrap_or_default(),
             output: key.0,
-            exit: key.1,
+            stderr: key.1,
+            exit: key.2,
         })
         .collect()
 }
@@ -484,6 +497,24 @@ mod tests {
         assert_eq!(folds[0].label(), "queue[1-3]");
         assert_eq!(folds[0].output, "aarch64\n");
         assert_eq!(folds[1].label(), "edge");
+    }
+
+    #[test]
+    fn hosts_that_failed_differently_do_not_fold_into_one_answer() {
+        // Both wrote nothing to stdout and exited 127, which is all the fold
+        // key used to look at — so these arrived as one row with nothing after
+        // the colon, and the reason was visible only through `--json`.
+        let mut a = HostResult::ok("edge", 127, String::new(), 10);
+        a.status = HostStatus::Failed;
+        a.stderr = "sh: nvidia-smi: not found\n".to_owned();
+        let mut b = HostResult::ok("relay01", 127, String::new(), 10);
+        b.status = HostStatus::Failed;
+        b.stderr = "sh: rocm-smi: not found\n".to_owned();
+
+        let folds = fold_results(&[a, b]);
+        assert_eq!(folds.len(), 2, "{folds:#?}");
+        assert_eq!(folds[0].stderr, "sh: nvidia-smi: not found\n");
+        assert_eq!(folds[1].stderr, "sh: rocm-smi: not found\n");
     }
 
     #[test]

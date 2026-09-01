@@ -981,7 +981,17 @@ pub async fn list(
         );
     } else {
         if rows.is_empty() {
-            println!("no jobs");
+            // A job that has finished has left the active index, so somebody
+            // who just watched a drain succeed and then typed `jobs` is told
+            // "no jobs" about the very thing they ran. The default is right —
+            // reading every job directory on every host to answer the common
+            // question would be the wrong trade — but it is only right if the
+            // empty answer says what it did not look at.
+            if args.all {
+                println!("no jobs");
+            } else {
+                println!("no active jobs (finished ones are listed by `jobs --all`)");
+            }
         }
         for row in &rows {
             println!(

@@ -15,6 +15,7 @@
 //! Nothing else here is public. [`Cli`]'s fields are private, so the argument
 //! structs stay crate-internal even though clap builds a `Command` from them.
 
+mod completions;
 mod config_file;
 mod job_cmds;
 mod output;
@@ -117,6 +118,21 @@ enum Command {
     /// List or revoke the plan tokens waiting to be confirmed.
     #[command(subcommand)]
     Plans(PlansCommand),
+    /// Print a shell's tab-completion script.
+    Completions(CompletionsArgs),
+}
+
+/// `spacedeck completions <shell>`.
+#[derive(Debug, Args)]
+struct CompletionsArgs {
+    /// The shell to generate for.
+    ///
+    /// Install it where the shell looks. For fish that is
+    /// `~/.config/fish/completions/spacedeck.fish`; for bash, source the output
+    /// from `~/.bashrc`; for zsh, write it to a file named `_spacedeck` on
+    /// `$fpath`.
+    #[arg(value_name = "SHELL")]
+    shell: clap_complete::Shell,
 }
 
 impl Command {
@@ -145,6 +161,8 @@ impl Command {
             Self::Attach(_) => "attach",
             Self::Config(sub) => match sub {
                 ConfigCommand::Check { .. } => "config check",
+                ConfigCommand::Sets => "config sets",
+                ConfigCommand::Profiles => "config profiles",
                 ConfigCommand::Hosts { .. } => "config hosts",
                 ConfigCommand::Print => "config print",
                 ConfigCommand::Init { .. } => "config init",
@@ -153,6 +171,7 @@ impl Command {
                 PlansCommand::List => "plans list",
                 PlansCommand::Revoke { .. } => "plans revoke",
             },
+            Self::Completions(_) => "completions",
         }
     }
 }
@@ -319,6 +338,14 @@ enum ConfigCommand {
         #[arg(long)]
         no_probe: bool,
     },
+    /// List every host-set expression this configuration accepts.
+    ///
+    /// Host names, `@groups` and `%tags`, one per line — what `--on` will take.
+    /// Written for tab completion to read, and useful on its own for the
+    /// question "what groups do I have again?".
+    Sets,
+    /// List the sync profile names.
+    Profiles,
     /// List the inventory hosts.
     Hosts {
         /// Host-set expression to filter by.
@@ -482,6 +509,13 @@ async fn run_command(cli: &Cli) -> Result<ExitCode, String> {
         }
         Command::Config(sub) => cmd_config(cli, sub).await,
         Command::Plans(sub) => cmd_plans(cli, sub),
+        // Deliberately does not load the inventory: a shell sources this at
+        // startup, and a login must not fail because a config file is being
+        // edited.
+        Command::Completions(args) => {
+            completions::emit(&mut <Cli as clap::CommandFactory>::command(), args.shell);
+            Ok(ExitCode::Success)
+        }
     }
 }
 
@@ -624,10 +658,33 @@ async fn cmd_submit(cli: &Cli, args: &job_cmds::SubmitArgs) -> Result<ExitCode, 
 }
 
 /// Loads the inventory, or explains why it could not.
+///
+/// A missing file is separated from every other read error because it is the
+/// one a first-time user hits, and it is not really an error: there is nothing
+/// wrong except that onboarding has not happened yet. The design asks for that to take
+/// minutes, and a bare `No such file or directory` is a dead end — the reader
+/// has no way to learn from it that `config init` exists, let alone that
+/// `--write` is the flag that puts the proposal where the next command will
+/// look for it.
 fn load(cli: &Cli) -> Result<(spacedeck::Config, Inventory), String> {
     let path = config_file::path(cli.config.as_deref())?;
-    let text = std::fs::read_to_string(&path)
-        .map_err(|e| format!("could not read {}: {e}", path.display()))?;
+    let text = std::fs::read_to_string(&path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!(
+                "no inventory at {}\n\n\
+                 spacedeck needs one before it can do anything: it is also the allowlist, \
+                 so a host that is not named there is a host spacedeck refuses to touch.\n\n\
+                 To propose one from ~/.ssh/config and read it before it takes effect:\n\
+                 \x20   spacedeck config init\n\n\
+                 To write that proposal straight to {}:\n\
+                 \x20   spacedeck config init --write",
+                path.display(),
+                path.display(),
+            )
+        } else {
+            format!("could not read {}: {e}", path.display())
+        }
+    })?;
     Inventory::from_toml(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -1002,6 +1059,18 @@ async fn cmd_config(cli: &Cli, sub: &ConfigCommand) -> Result<ExitCode, String> 
                 capability::probe_all(&transport, &hosts, config.defaults.max_concurrent).await
             };
             output::check(cli.json, &config, &inventory, &probed);
+            Ok(ExitCode::Success)
+        }
+        ConfigCommand::Sets => {
+            let (_, inventory) = load(cli)?;
+            output::host_sets(&inventory);
+            Ok(ExitCode::Success)
+        }
+        ConfigCommand::Profiles => {
+            let (config, _) = load(cli)?;
+            for name in config.sync.keys() {
+                println!("{name}");
+            }
             Ok(ExitCode::Success)
         }
         ConfigCommand::Hosts { on } => {

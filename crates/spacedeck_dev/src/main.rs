@@ -35,7 +35,7 @@ struct Dev {
 enum Task {
     /// Build the browser cockpit bundle.
     BuildCockpit {
-        /// Where to write it. Defaults to `target/cockpit`.
+        /// Where to write it. Defaults to `cockpit` inside the cargo target directory.
         #[arg(long, value_name = "DIR")]
         out: Option<std::path::PathBuf>,
     },

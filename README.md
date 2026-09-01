@@ -4,10 +4,65 @@
 
 `spacedeck` (shell alias: `sd`, defined user-side only — the `sd` binary name is taken by a popular find-and-replace tool) targets the gap between ad-hoc `for host in ...; do ssh ...` loops and full cluster schedulers like Slurm: the **personal fleet**. It is built for anyone operating a handful-to-dozens of machines without dedicated ops — ML researchers with lab workstations, homelabbers and self-hosters (GPUs optional, never required), robotics engineers, small trusted teams — and for the coding agents that increasingly drive those fleets on their behalf. 
 
+## Install
+
+Build from source:
+
+```console
+$ git clone git@github.com:AndrejOrsula/spacedeck.git && cd spacedeck
+$ cargo build --release -p spacedeck_cli    # needs Rust 1.90 or newer
+$ install -m755 target/release/spacedeck ~/.local/bin/
+```
+
+Once a `v*` tag exists, the release workflow attaches an `x86_64-unknown-linux-musl`
+and an `aarch64-unknown-linux-musl` tarball, each with a `.sha256` beside it and
+the browser cockpit bundle inside it (`serve --cockpit ./cockpit`). Both are
+statically linked, so they carry no glibc floor and run on any kernel new enough
+to load them.
+
+## Getting started
+
+Nothing is installed on the machines you operate. The whole prerequisite is an
+SSH key you can already log in with, and hosts that `~/.ssh/config` knows how to
+reach.
+
+```console
+$ spacedeck config init            # propose an inventory from ~/.ssh/config; read it
+$ spacedeck config init --write    # ...or write it to ~/.config/spacedeck/config.toml
+$ spacedeck ping --on @all --accept-new   # first contact; records host keys
+$ spacedeck status                 # load, memory, disk, slots, GPUs
+$ spacedeck run --on @all -- uptime
+```
+
+Then teach your shell to type it for you:
+
+```console
+$ spacedeck completions fish > ~/.config/fish/completions/spacedeck.fish
+$ spacedeck config sets       # every host name, @group and %tag `--on` accepts
+$ spacedeck config profiles   # every sync profile name
+```
+
+Under fish the completion also offers your own host sets and sync profile names
+after `--on` and `sync`, by asking the binary at completion time — so a host you
+add to the inventory is completable immediately, without regenerating anything.
+Bash and zsh get the commands and flags; the two config-driven arguments are
+fish-only, because their generated scripts are a single dispatch function that a
+second one cannot extend without breaking when the generator's output changes.
+
+The inventory is also the **allowlist**: a host that is not named in
+`config.toml` is a host spacedeck refuses to touch, so `config init` deliberately
+leaves anything it could not vouch for commented out with the reason. Read it
+before uncommenting — an uncurated import puts machines inside `@all`, which is
+what fan-out expands to.
+
+`--accept-new` is needed only on first contact, and only records keys that are
+*absent*. A key that **changed** is refused whatever you pass, because a
+reinstall and a machine-in-the-middle are indistinguishable from this side.
+
 ## Status
 
-What works today, verified against a real sshd
-rather than only compiled:
+What works today, verified against a
+real sshd rather than only compiled:
 
 - **Exec** — `run`, `ping`, `status`, `gpus`, `config` over a russh transport
   with per-host connection pooling and one pooled bastion hop; host-set algebra
@@ -22,15 +77,19 @@ rather than only compiled:
 - **Gangs** — co-scheduled worker sets with quorum admission, per-rank
   overrides, rendezvous environment, an mpirun hostfile, and `watch` for the
   supervision `on_worker_exit` needs.
+- **Sessions** — `sessions`, `peek`, `attach`, `watch-session` across tmux and
+  zellij: what is running, whether anybody is attached, and a look at a pane
+  without taking anyone's focus.
 - **Sync** — named rsync profiles with `--plan` and `--watch`.
 - **Faces** — `mcp --stdio` for local agents, `serve` for the REST/WebSocket API
   and MCP over HTTP, `tui` for the terminal cockpit, and the same cockpit
   compiled to WASM for a browser.
 
-**What is not done**, stated rather than implied: sessions (`sessions`,
-`attach`, `peek`) wait on a zellij upgrade; nothing has been run on aarch64,
-because the Queues are not reachable from here; and every claim above rests on
-one reachable host, which is the machine that wrote them.
+**What is not done**, stated rather than implied: `aarch64-unknown-linux-musl`
+is built in CI but has never been *run*, because no machine of that class has
+been reachable; macOS and Windows/WSL are neither built nor run; and on
+a touch device the web cockpit is view-only, because ratzilla has no touch input
+and cannot raise a soft keyboard.
 
 ### Reference, generated from the code
 
@@ -41,7 +100,7 @@ one reachable host, which is the machine that wrote them.
 - [`docs/reference/configuration.md`](docs/reference/configuration.md) — every `config.toml` key, and what an absent one defaults to
 - [`docs/reference/mcp.md`](docs/reference/mcp.md) — every MCP tool and argument, from the router that serves them
 
-These five are written by `cargo dev generate-all` and checked in CI with
+These are written by `cargo dev generate-all` and checked in CI with
 `--mode check`, so a page that disagrees with the code fails the build rather
 than quietly misleading a reader.
 

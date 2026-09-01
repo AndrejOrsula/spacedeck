@@ -37,6 +37,12 @@ spacedeck_tui = { path = "crates/spacedeck_tui", version = "0.1.0", default-feat
 axum = { version = "0.8", features = ["ws"] }
 base64 = { version = "0.23", default-features = false, features = ["std"] }
 clap = { version = "4.6", features = ["derive", "wrap_help"] }
+# Static completion scripts only. The dynamic engine is behind
+# `unstable-dynamic`, and an unstable API is not what a release should rest on
+# for a convenience; the parts a person cannot remember — host sets and sync
+# profile names — are completed by a hand-written overlay that asks the binary,
+# which stays correct as the inventory changes rather than as the crate does.
+clap_complete = "4.6"
 # ratatui-core's layout cache uses `critical_section`, which has no
 # implementation on a bare wasm32 target — the browser build links with three
 # undefined symbols and no hint about where they came from. The `std` feature

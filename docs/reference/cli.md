@@ -57,6 +57,7 @@ $ spacedeck [OPTIONS] <COMMAND>
 | [`spacedeck attach`](#spacedeck-attach) | Print the command that attaches a terminal to a session |
 | [`spacedeck config`](#spacedeck-config) | Inspect and validate the configuration |
 | [`spacedeck plans`](#spacedeck-plans) | List or revoke the plan tokens waiting to be confirmed |
+| [`spacedeck completions`](#spacedeck-completions) | Print a shell's tab-completion script |
 
 ### `spacedeck status`
 
@@ -454,6 +455,8 @@ $ spacedeck config [OPTIONS] <COMMAND>
 | Subcommand | Description |
 |------------|-------------|
 | [`spacedeck config check`](#spacedeck-config-check) | Validate the configuration and report what it describes |
+| [`spacedeck config sets`](#spacedeck-config-sets) | List every host-set expression this configuration accepts |
+| [`spacedeck config profiles`](#spacedeck-config-profiles) | List the sync profile names |
 | [`spacedeck config hosts`](#spacedeck-config-hosts) | List the inventory hosts |
 | [`spacedeck config print`](#spacedeck-config-print) | Print the configuration as spacedeck understands it |
 | [`spacedeck config init`](#spacedeck-config-init) | Propose an inventory from `~/.ssh/config` |
@@ -469,6 +472,38 @@ $ spacedeck config check [OPTIONS]
 | Option | Description |
 |--------|-------------|
 | `--no-probe` | Skip first-contact capability probing and only check the file.<br><br>Probing needs the hosts; this is what to use offline.<br><br>Default: `false` |
+| `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
+| `--json` | Emit machine-readable output<br><br>Default: `false` |
+| `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
+| `-h, --help` | Print help (see a summary with '-h') |
+
+#### `spacedeck config sets`
+
+List every host-set expression this configuration accepts.
+
+Host names, `@groups` and `%tags`, one per line — what `--on` will take. Written for tab completion to read, and useful on its own for the question "what groups do I have again?".
+
+```console
+$ spacedeck config sets [OPTIONS]
+```
+
+| Option | Description |
+|--------|-------------|
+| `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
+| `--json` | Emit machine-readable output<br><br>Default: `false` |
+| `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
+| `-h, --help` | Print help (see a summary with '-h') |
+
+#### `spacedeck config profiles`
+
+List the sync profile names
+
+```console
+$ spacedeck config profiles [OPTIONS]
+```
+
+| Option | Description |
+|--------|-------------|
 | `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
@@ -568,6 +603,22 @@ $ spacedeck plans revoke [OPTIONS] <TOKEN>
 | Option | Description |
 |--------|-------------|
 | `<TOKEN>` | The token, as the plan reported it<br><br>Required. |
+| `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
+| `--json` | Emit machine-readable output<br><br>Default: `false` |
+| `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
+| `-h, --help` | Print help (see a summary with '-h') |
+
+### `spacedeck completions`
+
+Print a shell's tab-completion script
+
+```console
+$ spacedeck completions [OPTIONS] <SHELL>
+```
+
+| Option | Description |
+|--------|-------------|
+| `<SHELL>` | The shell to generate for.<br><br>Install it where the shell looks. For fish that is `~/.config/fish/completions/spacedeck.fish`; for bash, source the output from `~/.bashrc`; for zsh, write it to a file named `_spacedeck` on `$fpath`.<br><br>One of: `bash`, `elvish`, `fish`, `powershell`, `zsh`<br><br>Required. |
 | `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |

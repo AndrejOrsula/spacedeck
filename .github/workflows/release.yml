@@ -47,37 +47,36 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - target: x86_64-unknown-linux-gnu
-            cross: false
-          # Russh's crypto backend contains C under either available
-          # backend, so this target needs a cross toolchain rather than just a
-          # rustup target. `cross` supplies one in a container.
-          - target: aarch64-unknown-linux-musl
-            cross: true
+        target:
+          - x86_64-unknown-linux-musl
+          - aarch64-unknown-linux-musl
     steps:
       - uses: actions/checkout@v5
 
+      # `wasm32` is here because every archive carries the browser cockpit, not
+      # only the archives for browsers: the bundle is one pair of files and is
+      # architecture-independent, and a release that ships `serve` without it
+      # ships a web cockpit that says it is missing.
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.90"
-          targets: ${{ matrix.target }}
+          targets: wasm32-unknown-unknown
 
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
 
       - name: install cross
-        if: matrix.cross
         run: cargo install cross --locked --version 0.2.5
 
+      - name: install wasm-bindgen
+        run: cargo install wasm-bindgen-cli --locked
+
+      - name: build the cockpit
+        run: cargo run -p spacedeck_dev -- build-cockpit --out cockpit
+
       - name: build
-        run: |
-          if [ "${{ matrix.cross }}" = "true" ]; then
-            cross build --release --locked -p spacedeck_cli --target ${{ matrix.target }}
-          else
-            cargo build --release --locked -p spacedeck_cli --target ${{ matrix.target }}
-          fi
+        run: cross build --release --locked -p spacedeck_cli --target ${{ matrix.target }}
 
       # Named by target so the two archives cannot be confused on a machine
       # where both would run.
@@ -89,6 +88,7 @@ jobs:
           mkdir -p "$staging"
           cp "target/${{ matrix.target }}/release/spacedeck" "$staging/"
           cp README.md CHANGELOG.md LICENSE-APACHE LICENSE-MIT "$staging/"
+          cp -r cockpit "$staging/cockpit"
           tar czf "${staging}.tar.gz" "$staging"
           sha256sum "${staging}.tar.gz" > "${staging}.tar.gz.sha256"
 

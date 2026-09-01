@@ -23,7 +23,10 @@ const TASK: &str = "build-cockpit";
 /// bug in this code.
 pub fn build(out: Option<PathBuf>) -> Result<()> {
     let root = repo_root();
-    let out = out.unwrap_or_else(|| root.join("target").join("cockpit"));
+    // The same `target_dir` the artifact is read from, for the same reason: a
+    // `CARGO_TARGET_DIR` pointing elsewhere would otherwise have the bundle
+    // land in the repository while everything else it is built from does not.
+    let out = out.unwrap_or_else(|| target_dir(&root).join("cockpit"));
 
     run(
         "cargo",

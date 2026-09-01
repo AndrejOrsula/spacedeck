@@ -21,7 +21,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -418,10 +418,12 @@ impl SshTransport {
                 message: format!("bastion {} could not reach it: {e}", jump.host),
             })?;
 
+        let verdict = Arc::new(AtomicU8::new(KeyVerdict::Silent.as_u8()));
         let verifier = KeyVerifier {
             host: target.hostname.clone(),
             port: target.port,
             policy: self.policy,
+            verdict: Arc::clone(&verdict),
         };
         let connecting =
             client::connect_stream(Arc::clone(&self.config), channel.into_stream(), verifier);
@@ -430,7 +432,11 @@ impl SshTransport {
             Ok(Err(e)) => {
                 return Err(TransportError::Unreachable {
                     host: label.to_owned(),
-                    message: format!("through bastion {}: {e}", jump.host),
+                    message: format!(
+                        "through bastion {}: {}",
+                        jump.host,
+                        describe_failure(&e, &verdict, label, &target.hostname)
+                    ),
                 })
             }
             Err(_) => {
@@ -495,10 +501,12 @@ impl SshTransport {
         target: &ResolvedTarget,
         label: &str,
     ) -> Result<client::Handle<KeyVerifier>, TransportError> {
+        let verdict = Arc::new(AtomicU8::new(KeyVerdict::Silent.as_u8()));
         let verifier = KeyVerifier {
             host: target.hostname.clone(),
             port: target.port,
             policy: self.policy,
+            verdict: Arc::clone(&verdict),
         };
 
         let connecting = client::connect(
@@ -511,7 +519,7 @@ impl SshTransport {
             Ok(Err(e)) => {
                 return Err(TransportError::Unreachable {
                     host: label.to_owned(),
-                    message: e.to_string(),
+                    message: describe_failure(&e, &verdict, label, &target.hostname),
                 })
             }
             Err(_) => {
@@ -546,11 +554,85 @@ impl SshTransport {
     }
 }
 
+/// Turns a connection failure into something a reader can act on.
+///
+/// russh's own message is kept on the end whatever happens, because it is the
+/// only part that is certainly accurate about the protocol; the sentences in
+/// front of it are what the reader needs and cannot derive.
+fn describe_failure(
+    error: &russh::Error,
+    verdict: &AtomicU8,
+    label: &str,
+    hostname: &str,
+) -> String {
+    match KeyVerdict::from_u8(verdict.load(Ordering::Relaxed)) {
+        KeyVerdict::Silent => error.to_string(),
+        // `--on` takes the inventory name and `known_hosts` is keyed by the
+        // address, so the two suggestions deliberately name different things:
+        // suggesting the address to `--on` would fail the allowlist, and
+        // suggesting the alias to `ssh-keygen -R` would remove nothing.
+        KeyVerdict::Unknown => format!(
+            "no host key on file for {hostname}. \
+             Record it with `spacedeck ping --on {label} --accept-new`, \
+             or `ssh {label}` and answer the prompt. ({error})"
+        ),
+        KeyVerdict::Changed => format!(
+            "the host key for {hostname} CHANGED and spacedeck refused it. \
+             This is a reinstalled machine or a machine-in-the-middle, and from here the two look \
+             identical — confirm the new fingerprint out of band before removing the old entry \
+             with `ssh-keygen -R {hostname}`. `--accept-new` will not override this. ({error})"
+        ),
+    }
+}
+
+/// Why a host key was refused, recorded so the connect site can say which.
+///
+/// russh reports both refusals as the same `Unknown server key`, and they are
+/// not the same thing at all. A host nobody has connected to yet is ordinary —
+/// it is the first line of onboarding, and `ping --accept-new` is the answer. A
+/// host whose key *changed* is a security event: it is either a reinstall
+/// somebody should confirm, or a machine-in-the-middle, and the two are
+/// indistinguishable from here. Printing one sentence for both leaves the
+/// reader to guess which one they are looking at, and the safe guess is the
+/// one people do not make at 2am.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum KeyVerdict {
+    /// No refusal was recorded; the failure was something else.
+    Silent,
+    /// No key on file for this host.
+    Unknown,
+    /// A key is on file and the host presented a different one.
+    Changed,
+}
+
+impl KeyVerdict {
+    fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::Unknown,
+            2 => Self::Changed,
+            _ => Self::Silent,
+        }
+    }
+
+    const fn as_u8(self) -> u8 {
+        match self {
+            Self::Silent => 0,
+            Self::Unknown => 1,
+            Self::Changed => 2,
+        }
+    }
+}
+
 /// Per-connection host-key verification.
+///
+/// `verdict` is shared with the caller because russh consumes the handler: by
+/// the time `connect` returns an error the verifier is gone, so anything it
+/// learned has to have been written somewhere the connect site still holds.
 struct KeyVerifier {
     host: String,
     port: u16,
     policy: HostKeyPolicy,
+    verdict: Arc<AtomicU8>,
 }
 
 impl Handler for KeyVerifier {
@@ -581,11 +663,17 @@ impl Handler for KeyVerifier {
                     let _ = russh::keys::known_hosts::learn_known_hosts(&self.host, self.port, key);
                     Ok(true)
                 } else {
+                    self.verdict
+                        .store(KeyVerdict::Unknown.as_u8(), Ordering::Relaxed);
                     Ok(false)
                 }
             }
             // A key that changed is refused whatever the policy says.
-            Err(_) => Ok(false),
+            Err(_) => {
+                self.verdict
+                    .store(KeyVerdict::Changed.as_u8(), Ordering::Relaxed);
+                Ok(false)
+            }
         }
     }
 }
@@ -838,6 +926,52 @@ impl ResolutionCache {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    fn failure(verdict: KeyVerdict) -> String {
+        describe_failure(
+            &russh::Error::UnknownKey,
+            &AtomicU8::new(verdict.as_u8()),
+            "saturn",
+            "saturn.example",
+        )
+    }
+
+    #[test]
+    fn an_unrecorded_host_key_names_the_command_that_records_it() {
+        let message = failure(KeyVerdict::Unknown);
+        // `--on` is matched against the inventory, so the suggestion has to
+        // name the alias; suggesting the address would fail the allowlist.
+        assert!(
+            message.contains("ping --on saturn --accept-new"),
+            "{message}"
+        );
+        assert!(!message.contains("--on saturn.example"), "{message}");
+    }
+
+    #[test]
+    fn a_changed_host_key_is_not_described_as_a_missing_one() {
+        let message = failure(KeyVerdict::Changed);
+        // The whole point of separating the two: `--accept-new` is the answer
+        // to one of them and must never look like the answer to the other.
+        assert!(message.contains("CHANGED"), "{message}");
+        assert!(
+            !message.contains("ping --on saturn --accept-new"),
+            "{message}"
+        );
+        // `known_hosts` is keyed by address, so this one names the address.
+        assert!(
+            message.contains("ssh-keygen -R saturn.example"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_failure_that_is_not_about_keys_is_left_alone() {
+        assert_eq!(
+            failure(KeyVerdict::Silent),
+            russh::Error::UnknownKey.to_string()
+        );
+    }
 
     const SAMPLE: &str = r"
 # comment
