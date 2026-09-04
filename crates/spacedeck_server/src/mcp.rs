@@ -1439,9 +1439,18 @@ impl ServerHandler for Spacedeck {
         request: rmcp::model::CallToolRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::CallToolResponse, ErrorData> {
-        self.note_usage(Face::Mcp, &request.name);
+        let router = Self::tool_router();
+        // Only a name the router knows is counted. The name is the client's
+        // text, and the counter's file is line-oriented: a client that named
+        // a tool with a newline in it would otherwise write a line of its own
+        // choosing into a file the operator reads back. Nothing decides
+        // anything on that file, but it should not be writable by the far
+        // end of a socket either.
+        if router.get(&request.name).is_some() {
+            self.note_usage(Face::Mcp, &request.name);
+        }
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-        Self::tool_router().call(tcc).await
+        router.call(tcc).await
     }
 
     fn get_info(&self) -> ServerInfo {

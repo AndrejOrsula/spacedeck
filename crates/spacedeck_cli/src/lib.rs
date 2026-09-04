@@ -879,7 +879,7 @@ fn read_ssh_config(cli: &Cli, path: &std::path::Path) -> Result<String, String> 
 /// look for it.
 fn load(cli: &Cli) -> Result<(spacedeck::Config, Inventory), String> {
     let path = config_file::path(cli.config.as_deref())?;
-    let text = std::fs::read_to_string(&path).map_err(|e| {
+    let text = read_config_once(&path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             format!(
                 "no inventory at {}\n\n\
@@ -897,6 +897,36 @@ fn load(cli: &Cli) -> Result<(spacedeck::Config, Inventory), String> {
         }
     })?;
     Inventory::from_toml(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Reads the configuration file once per process, whatever asks.
+///
+/// `load` is called from most verbs more than once on the way to an answer —
+/// once for the configuration, once more inside host-set resolution, once for
+/// the read-path counter — and each call used to open the file again. Three
+/// reads of one small file cost nothing measurable; what they cost is
+/// coherence: a file saved between two of them gave one command two
+/// configurations, and a path that can be read only once (a pipe, a process
+/// substitution) gave the second read nothing. One invocation now sees one
+/// configuration, the one that was there when it started.
+///
+/// Per path, not blindly: a test that builds two `Cli`s by hand with two
+/// files gets two reads, as it should.
+fn read_config_once(path: &std::path::Path) -> std::io::Result<String> {
+    static CACHE: std::sync::Mutex<Option<(std::path::PathBuf, String)>> =
+        std::sync::Mutex::new(None);
+    if let Ok(guard) = CACHE.lock() {
+        if let Some((cached, text)) = guard.as_ref() {
+            if cached == path {
+                return Ok(text.clone());
+            }
+        }
+    }
+    let text = std::fs::read_to_string(path)?;
+    if let Ok(mut guard) = CACHE.lock() {
+        *guard = Some((path.to_path_buf(), text.clone()));
+    }
+    Ok(text)
 }
 
 fn allowlist(cli: &Cli) -> Allowlist {

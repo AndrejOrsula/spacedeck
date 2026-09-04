@@ -473,6 +473,13 @@ fn an_mcp_tool_call_is_counted_under_the_mcp_face_by_its_tool_name() {
             r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"plans_list","arguments":{{}}}}}}"#
         )
         .unwrap();
+        // A tool the server does not have, with a name that would be a line
+        // of its own in the counter's file if it were written as given.
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"nope\n2020-01-01\tmcp\tforged","arguments":{{}}}}}}"#
+        )
+        .unwrap();
     }
     let out = child.wait_with_output().unwrap();
     assert_eq!(
@@ -491,4 +498,13 @@ fn an_mcp_tool_call_is_counted_under_the_mcp_face_by_its_tool_name() {
     // Starting the server is a CLI verb; the call inside it is not.
     assert!(text.contains("\tcli\tmcp\n"), "{text:?}");
     assert!(!text.contains("\tmcp\tmcp\n"), "{text:?}");
+    // The unknown tool was answered with an error and counted as nothing:
+    // the client does not get to write lines into the operator's file.
+    assert!(
+        stdout(&out).contains(r#""id":3"#),
+        "the unknown tool was not answered"
+    );
+    assert!(!text.contains("nope"), "{text:?}");
+    assert!(!text.contains("forged"), "{text:?}");
+    assert_eq!(text.lines().count(), 2, "{text:?}");
 }

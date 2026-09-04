@@ -1719,7 +1719,7 @@ Host *
     }
 
     #[tokio::test]
-    #[ignore = "needs a real sshd; set SPACEDECK_LIVE_HOST"]
+    #[ignore = "needs a real sshd; set SPACEDECK_LIVE_HOST to this machine's own alias"]
     async fn a_command_runs_through_a_bastion() {
         // Uses the live host as both bastion and target: the session to it
         // carries a direct-tcpip channel back to its own sshd, and the real
@@ -1729,8 +1729,20 @@ Host *
             return;
         };
         let user = std::env::var("USER").unwrap_or_else(|_| "root".to_owned());
+        // The operator's own `~/.ssh/config` first, because the live host is
+        // ordinarily an alias from it and a jump host is resolved through the
+        // same file as everything else. Without it, `ProxyJump fieldnode` is
+        // a DNS lookup of the bare word, and the test failed in ten
+        // milliseconds without touching the network.
+        let own = std::fs::read_to_string(user_config_path()).unwrap_or_default();
+        // The second hop dials `127.0.0.1` *from the bastion*, so `known_hosts`
+        // must hold the live host's key under `127.0.0.1` — which is true when
+        // the live host is this machine and false on one with its own sshd,
+        // where the tunnelled hop is refused as a CHANGED key. That refusal is
+        // exactly right and not what this test asks, so it is run with
+        // `SPACEDECK_LIVE_HOST` naming the machine it runs on.
         let config = SshConfigFile::parse(&format!(
-            "Host through-bastion\n  HostName 127.0.0.1\n  ProxyJump {addr}\n"
+            "{own}\nHost through-bastion\n  HostName 127.0.0.1\n  ProxyJump {addr}\n"
         ));
         let transport =
             SshTransport::new(config, user).with_host_key_policy(HostKeyPolicy::AcceptNew);

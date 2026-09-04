@@ -152,6 +152,45 @@ jobs:
       - name: the cockpit's HTTP data source builds for the web target
         run: cargo check -p spacedeck_tui --target wasm32-unknown-unknown --no-default-features --features http
 
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 25
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.MSRV }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name == 'push' }}
+
+      # The client is the piece that has to run everywhere — a Linux fleet is
+      # very commonly driven from a Mac — and until this job it was the least
+      # tested piece in the project: never built, never run (the release checks).
+      # A build rather than a check, because the crypto backend's C and the
+      # link are the steps a check never reaches; and then the binary is
+      # started, because "it linked" and "it runs" have differed before.
+      #
+      # Only the client. The target-side recipe is POSIX sh over SSH and a Mac
+      # as a *target* is not a claim anybody has made.
+      - name: the client builds on macOS
+        run: cargo build --release -p spacedeck_cli --locked
+
+      - name: and starts
+        run: |
+          ./target/release/spacedeck --version
+          ./target/release/spacedeck --help >/dev/null
+
+      # The parts of the suite that need no fleet and nothing Linux-specific:
+      # the model, the scheduler, the rendering. A test that opens a listener
+      # opens it on the loopback, which a macOS runner has.
+      - name: the fleet-free tests pass on macOS
+        run: cargo test -p spacedeck_core --all-features --locked
+
   termux:
     runs-on: ubuntu-latest
     timeout-minutes: 25

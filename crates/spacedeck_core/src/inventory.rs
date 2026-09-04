@@ -634,7 +634,7 @@ impl Inventory {
     /// [`Inventory::from_config`] can return.
     pub fn from_toml(text: &str) -> Result<(Config, Self), InventoryError> {
         let config: Config = toml::from_str(text).map_err(|e| InventoryError::Parse {
-            message: e.to_string(),
+            message: explain_unknown_key(e.to_string()),
         })?;
         let inventory = Self::from_config(&config)?;
         Ok((config, inventory))
@@ -778,6 +778,28 @@ mod duration_str {
             _ => None,
         }
     }
+}
+
+/// Says what an "unknown field" actually means, because there are two things
+/// it can mean and the parser's sentence covers one.
+///
+/// Every table in the configuration is `deny_unknown_fields`, so a typo is a
+/// parse error rather than a silently ignored key — the design. The same rule
+/// makes a key from a *newer* spacedeck a parse error in an older binary, and
+/// the person reading the message has usually just edited the file to match a
+/// document that describes a release they are not running. The parser cannot
+/// tell the two apart; the message can at least say which release is reading,
+/// so the right fix — the binary, not the file — is the one they reach for.
+fn explain_unknown_key(message: String) -> String {
+    if !message.contains("unknown field") {
+        return message;
+    }
+    format!(
+        "{message}\n\nThis is spacedeck {}, and it checks every key: a key it does not know is either a \
+         typo or one that a newer release reads. If the key is documented, update spacedeck \
+         rather than the file.",
+        env!("CARGO_PKG_VERSION")
+    )
 }
 
 #[cfg(test)]
@@ -970,6 +992,32 @@ addr = "queue1"
             Inventory::from_toml(text),
             Err(InventoryError::Parse { .. })
         ));
+    }
+
+    /// An unknown key is a typo or a key from a newer release, and the parser
+    /// cannot tell which. The message names the release that is reading, so
+    /// the person who just copied a key out of a newer document knows to
+    /// update the binary rather than delete the line.
+    #[test]
+    fn an_unknown_key_names_the_release_that_did_not_know_it() {
+        let text = "[hosts.edge]\naddr = \"edge\"\n\n[from_the_future]\nkey = true\n";
+        let message = Inventory::from_toml(text).unwrap_err().to_string();
+        assert!(
+            message.contains("unknown field `from_the_future`"),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!("spacedeck {}", env!("CARGO_PKG_VERSION"))),
+            "{message}"
+        );
+        assert!(message.contains("newer release"), "{message}");
+
+        // A parse error that is not about a key is left exactly as the parser
+        // said it: a broken string gets no lecture about releases.
+        let message = Inventory::from_toml("[hosts.edge]\naddr = \"edge\n")
+            .unwrap_err()
+            .to_string();
+        assert!(!message.contains("newer release"), "{message}");
     }
 
     #[test]
