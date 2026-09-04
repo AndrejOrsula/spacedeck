@@ -86,15 +86,19 @@ pub async fn run(
         return Err(ExecError::NoHosts);
     }
     let command = wire.render_script(script)?;
+    // The channel-data half of values the script must not carry in its
+    // own text, because the text becomes the target's `/proc/<pid>/cmdline`.
+    let stdin = script.stdin_payload()?;
     let permits = Arc::new(Semaphore::new(options.max_concurrent.max(1)));
 
     let mut tasks = Vec::with_capacity(hosts.len());
     for host in hosts {
         let permits = Arc::clone(&permits);
         let command = command.clone();
+        let stdin = stdin.clone();
         tasks.push(async move {
             let _permit = permits.acquire().await;
-            run_one(transport, host, &command, options, None).await
+            run_one(transport, host, &command, options, None, stdin.as_deref()).await
         });
     }
 
@@ -121,12 +125,14 @@ pub async fn run_streamed(
         return Err(ExecError::NoHosts);
     }
     let command = wire.render_script(script)?;
+    let stdin = script.stdin_payload()?;
     let permits = Arc::new(Semaphore::new(options.max_concurrent.max(1)));
 
     let mut tasks = Vec::with_capacity(hosts.len());
     for host in hosts {
         let permits = Arc::clone(&permits);
         let command = command.clone();
+        let stdin = stdin.clone();
         let events = events.clone();
         tasks.push(async move {
             let _permit = permits.acquire().await;
@@ -138,7 +144,14 @@ pub async fn run_streamed(
             let (chunks, sink) = mpsc::channel(64);
             let pump = pump_lines(sink, &host.name, events.clone());
             let (result, ()) = tokio::join!(
-                run_one(transport, host, &command, options, Some(chunks)),
+                run_one(
+                    transport,
+                    host,
+                    &command,
+                    options,
+                    Some(chunks),
+                    stdin.as_deref()
+                ),
                 pump
             );
             let _ = events.send(StreamEvent::host_done(&result)).await;
@@ -201,14 +214,22 @@ async fn run_one(
     command: &str,
     options: &RunOptions,
     chunks: Option<mpsc::Sender<crate::transport::Chunk>>,
+    stdin: Option<&[u8]>,
 ) -> HostResult {
     let started = Instant::now();
     let mut backoff = options.retry_backoff;
     let mut attempt = 0;
 
     loop {
-        let outcome =
-            attempt_once(transport, host, command, options.timeout, chunks.as_ref()).await;
+        let outcome = attempt_once(
+            transport,
+            host,
+            command,
+            options.timeout,
+            chunks.as_ref(),
+            stdin,
+        )
+        .await;
         match outcome {
             Ok(out) => {
                 let mut result = HostResult::ok(
@@ -252,15 +273,16 @@ async fn attempt_once(
     command: &str,
     timeout: Duration,
     chunks: Option<&mpsc::Sender<crate::transport::Chunk>>,
+    stdin: Option<&[u8]>,
 ) -> Result<crate::transport::ExecOutcome, TransportError> {
     let attempt = async {
         match chunks {
             Some(sink) => {
                 transport
-                    .exec_streaming(host, command, None, sink.clone())
+                    .exec_streaming(host, command, stdin, sink.clone())
                     .await
             }
-            None => transport.exec(host, command, None).await,
+            None => transport.exec(host, command, stdin).await,
         }
     };
     if timeout.is_zero() {

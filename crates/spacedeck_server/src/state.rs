@@ -13,6 +13,7 @@ use spacedeck::audit::{AuditEntry, AuditLog, Face};
 use spacedeck::hostset::Allowlist;
 use spacedeck::plan::{self, PlanStore};
 use spacedeck::ssh::SshTransport;
+use spacedeck::usage::UsageCounter;
 use spacedeck::{Config, Host, HostSet, Inventory};
 
 /// The error type the faces translate into their own.
@@ -33,6 +34,7 @@ struct Inner {
     transport: SshTransport,
     plans: PlanStore,
     audit: Option<AuditLog>,
+    usage: Option<UsageCounter>,
 }
 
 /// The shared server state.
@@ -49,14 +51,61 @@ impl std::fmt::Debug for Spacedeck {
     }
 }
 
+/// One call's way through the plan-then-confirm gate.
+///
+/// A struct rather than eight positional parameters, because two of them are
+/// the fields whose absence made a plan record unreadable (`on` and `argv`) and
+/// a third is the face, which was hardcoded to [`Face::Mcp`] — so every plan a
+/// browser or the cockpit produced over HTTP was filed under the wrong face.
+/// Naming them at each call site is what stops the next one being wrong.
+pub struct Gate<'a> {
+    /// Which face is asking.
+    pub face: Face,
+    /// The verb, as it appears in the audit trail and in the token's scope.
+    pub action: &'a str,
+    /// A token from a previous plan, if this is the confirming call.
+    pub token: Option<&'a String>,
+    /// One line a person reads before approving.
+    pub summary: &'a str,
+    /// The host-set expression, as written.
+    pub on: &'a str,
+    /// The verb's arguments, in the same shape the completed record uses.
+    pub argv: Vec<String>,
+    /// The resolved host names.
+    pub hosts: &'a [String],
+    /// The payload the token is bound to, so a token cannot authorise a
+    /// different call.
+    pub payload: Value,
+}
+
 impl Spacedeck {
-    /// Builds a server over an inventory and a transport.
+    /// Builds a server over an inventory, a transport, and an audit log.
+    ///
+    /// The audit log is a parameter rather than something this constructor
+    /// finds for itself, and that is deliberate. It used to call
+    /// [`AuditLog::discover`], which resolves `XDG_STATE_HOME` or `$HOME` — so
+    /// every server built inside a test appended to the *operator's* real
+    /// security audit trail. 620 fabricated records, 31% of the file,
+    /// accumulated four per test run, and two revisions of the  drew
+    /// confident conclusions from them before anyone noticed. Passing it in
+    /// removes the ambient dependency rather than masking it, and makes what
+    /// was written assertable.
+    ///
+    /// Production callers pass [`AuditLog::discover`]; tests pass a temporary
+    /// path, or `None` to record nothing.
+    ///
+    /// `usage` is the read-path counter and follows the same rule for the same
+    /// reason: production passes [`UsageCounter::if_enabled`], which is `None`
+    /// unless the configuration turned counting on, and a test passes its own
+    /// path or nothing.
     #[must_use]
     pub fn new(
         config: Config,
         inventory: Inventory,
         transport: SshTransport,
         plans: PlanStore,
+        audit: Option<AuditLog>,
+        usage: Option<UsageCounter>,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -64,9 +113,42 @@ impl Spacedeck {
                 inventory,
                 transport,
                 plans,
-                audit: AuditLog::discover(),
+                audit,
+                usage,
             }),
         }
+    }
+
+    /// Counts one use of `verb` through `face`, when counting is on.
+    ///
+    /// The read-path counter: a date, the face and the
+    /// verb, and nothing else. A failure to count is not reported — the call
+    /// that was counted is the thing that matters, and it has not failed.
+    pub fn note_usage(&self, face: Face, verb: &str) {
+        if let Some(counter) = &self.inner.usage {
+            let _ = counter.note(face, verb);
+        }
+    }
+
+    /// The plan store this server mints and consumes tokens in.
+    #[must_use]
+    pub fn plans(&self) -> &PlanStore {
+        &self.inner.plans
+    }
+
+    /// The audit log, for the faces that read it back as history.
+    #[must_use]
+    pub fn audit_log(&self) -> Option<&AuditLog> {
+        self.inner.audit.as_ref()
+    }
+
+    /// Where this server records mutating actions, if anywhere.
+    ///
+    /// Exposed so a test can assert what a face wrote without knowing how the
+    /// server found the file.
+    #[must_use]
+    pub fn audit_path(&self) -> Option<&std::path::Path> {
+        self.inner.audit.as_ref().map(AuditLog::path)
     }
 
     /// The configuration, for the faces that render parts of it.
@@ -254,14 +336,17 @@ impl Spacedeck {
     /// [`FaceError::Refused`] for a token that is unknown, spent, expired or
     /// minted for another verb, and [`FaceError::Internal`] when the plan store
     /// cannot be written.
-    pub fn gate(
-        &self,
-        action: &str,
-        token: Option<&String>,
-        summary: &str,
-        hosts: &[String],
-        payload: Value,
-    ) -> Result<Option<Value>, FaceError> {
+    pub fn gate(&self, request: Gate<'_>) -> Result<Option<Value>, FaceError> {
+        let Gate {
+            face,
+            action,
+            token,
+            summary,
+            on,
+            argv,
+            hosts,
+            payload,
+        } = request;
         let now = plan::now_secs();
         if let Some(token) = token {
             let plan = self
@@ -293,9 +378,10 @@ impl Spacedeck {
             }
 
             self.record(
-                &AuditEntry::new(Face::Mcp, action)
+                &AuditEntry::new(face, action)
+                    .on(on)
                     .hosts(plan.hosts.clone())
-                    .argv([format!("plan_token={token}")]),
+                    .argv(argv.clone()),
             );
             return Ok(None);
         }
@@ -309,9 +395,15 @@ impl Spacedeck {
             .plans
             .mint(action, summary, hosts, payload, plan::DEFAULT_TTL_SECS, now)
             .map_err(|e| FaceError::Internal(e.to_string()))?;
+        // The same identifying fields a completed record carries. A plan-only
+        // record used to hold `hosts` and `plan_only` and nothing else — no
+        // `on`, no `argv` — so the trail could say that somebody looked but not
+        // what they looked at, while the CLI's plan records carried both.
         self.record(
-            &AuditEntry::new(Face::Mcp, action)
+            &AuditEntry::new(face, action)
+                .on(on)
                 .hosts(hosts.to_vec())
+                .argv(argv)
                 .plan_only(),
         );
         Ok(Some(json!({

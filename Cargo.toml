@@ -50,6 +50,7 @@ clap_complete = "4.6"
 critical-section = { version = "1.2", features = ["std"] }
 crossterm = "0.29"
 futures = "0.3"
+sigpipe = "0.1"
 # Watch mode for sync profiles. Replaces the fswatch/inotifywait pair the
 # current shell scripts use — two tools, two spellings, neither portable.
 notify = { version = "8.2", default-features = false, features = ["macos_fsevent"] }
@@ -93,3 +94,7 @@ unwrap_used = "warn"
 expect_used = "warn"
 panic = "warn"
 todo = "warn"
+unimplemented = "warn"
+unreachable = "warn"
+exit = "warn"
+panic_in_result_fn = "warn"

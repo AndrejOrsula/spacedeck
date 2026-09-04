@@ -174,6 +174,13 @@ fn authorised(headers: &HeaderMap, token: &str) -> Result<(), Box<Response>> {
 #[derive(Debug, Deserialize)]
 struct HostsQuery {
     hosts: Option<String>,
+    /// Include jobs that have already finished.
+    ///
+    /// A finished job has left the target's active index, so listing them
+    /// means reading job directories rather than one index per host — a
+    /// different and more expensive read, which is why it is opt-in and not a
+    /// filter applied to the answer.
+    all: Option<bool>,
 }
 
 /// Query parameters for a log read.
@@ -452,9 +459,14 @@ async fn jobs(
     // Collected with a loop rather than a closure: a closure here has to
     // satisfy a higher-ranked bound the borrow of `client` cannot meet, and
     // axum rejects the handler rather than the call.
+    let scope = if query.all.unwrap_or(false) {
+        spacedeck::launch::PollScope::All
+    } else {
+        spacedeck::launch::PollScope::Active
+    };
     let mut pending = Vec::with_capacity(hosts.len());
     for host in &hosts {
-        pending.push(client.poll(host, &[]));
+        pending.push(client.poll_scoped(host, &[], scope));
     }
     let polled =
         spacedeck::fanout::buffered(pending, spacedeck::fanout::DEFAULT_PROBE_CONCURRENCY).await;
@@ -587,13 +599,19 @@ async fn run(State(api): State<Api>, headers: HeaderMap, Json(body): Json<RunBod
     );
     // The same gate the MCP face passes through, from the same store: a plan
     // minted over HTTP can be confirmed from the CLI and the other way round.
-    match api.deck.gate(
-        "run",
-        body.plan_token.as_ref(),
-        &summary,
-        &names,
-        json!({"hosts": body.hosts, "command": body.command}),
-    ) {
+    match api.deck.gate(crate::state::Gate {
+        // `Face::Server`, not `Face::Mcp`. The gate hardcoded the MCP face, so
+        // every plan the cockpit or a browser produced over HTTP was filed
+        // under a face that had not been used.
+        face: Face::Server,
+        action: "run",
+        token: body.plan_token.as_ref(),
+        summary: &summary,
+        on: &body.hosts,
+        argv: body.command.clone(),
+        hosts: &names,
+        payload: json!({"hosts": body.hosts, "command": body.command}),
+    }) {
         Ok(Some(plan)) => return (StatusCode::ACCEPTED, Json(plan)).into_response(),
         Ok(None) => {}
         Err(error) => return error.into_response(),
@@ -781,6 +799,8 @@ mod tests {
             spacedeck::Inventory::default(),
             spacedeck::ssh::SshTransport::from_user_config("nobody".to_owned()),
             spacedeck::plan::PlanStore::at(std::env::temp_dir().join("spacedeck-serve-test")),
+            None,
+            None,
         );
         let public: SocketAddr = "0.0.0.0:0".parse().unwrap();
 

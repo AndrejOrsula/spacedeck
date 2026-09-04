@@ -132,9 +132,30 @@ pub fn start() -> Result<(), wasm_bindgen::JsValue> {
             }
             last_paint = now;
         }
+        // The browser's clock, so the job table dates its rows exactly as the
+        // terminal cockpit does. `performance.now()` is monotonic since page
+        // load and says nothing about the wall; adding `timeOrigin` is what
+        // turns it into an epoch time without reaching for another crate.
+        app_for_draw.borrow_mut().now_ms = wall_clock_ms();
         spacedeck_tui::view::draw(frame, &app_for_draw.borrow());
     });
     Ok(())
+}
+
+/// The wall clock, in milliseconds since the Unix epoch.
+///
+/// `timeOrigin` is when the page began, as an epoch time; `now()` is the
+/// monotonic span since. Their sum is the wall clock, and neither call needs a
+/// dependency this crate does not already have.
+fn wall_clock_ms() -> Option<u64> {
+    let performance = web_sys::window()?.performance()?;
+    let epoch_ms = performance.time_origin() + performance.now();
+    if epoch_ms.is_finite() && epoch_ms >= 0.0 {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        Some(epoch_ms as u64)
+    } else {
+        None
+    }
 }
 
 /// How long the e-ink mode leaves the screen alone between repaints.
@@ -251,10 +272,33 @@ fn translate(event: &KeyEvent) -> Option<Key> {
 /// Spawned rather than awaited: a browser has one thread, and blocking it means
 /// the tab stops repainting — including the status line that would have said
 /// what was taking so long.
+#[allow(clippy::too_many_lines)]
 fn perform(app: Rc<RefCell<App>>, ops: Rc<dyn spacedeck_tui::FleetOps>, effect: Effect) {
     wasm_bindgen_futures::spawn_local(async move {
+        app.borrow_mut().alarm = false;
         match effect {
             Effect::None | Effect::Quit => {}
+            // A browser tab has no terminal to hand over, and it is not the
+            // machine holding the keys or the configuration file either.
+            // Saying so is better than a key that looks bound and does nothing
+            // — and better than hiding the binding, which would put a `#[cfg]`
+            // in the shared view layer that exists to keep clean.
+            Effect::Exec { what, .. } => {
+                app.borrow_mut().status = match what {
+                    spacedeck_tui::ExecTarget::Shell { host } => {
+                        format!("{host}: open a shell from the terminal cockpit; a browser cannot")
+                    }
+                    spacedeck_tui::ExecTarget::Attach { host, session } => format!(
+                        "{host}/{session}: attach from the terminal cockpit; a browser cannot"
+                    ),
+                    spacedeck_tui::ExecTarget::EditConfig
+                    | spacedeck_tui::ExecTarget::EditManifest { .. }
+                    | spacedeck_tui::ExecTarget::EditLog { .. } => {
+                        "editing happens on the machine holding the file, not in a browser"
+                            .to_owned()
+                    }
+                };
+            }
             Effect::RefreshFleet => {
                 app.borrow_mut().busy = true;
                 let answer = ops.fleet().await;
@@ -266,21 +310,21 @@ fn perform(app: Rc<RefCell<App>>, ops: Rc<dyn spacedeck_tui::FleetOps>, effect: 
                         app.absorb_fleet(hosts);
                         app.status = format!("{count} host(s), {down} unreachable");
                     }
-                    Err(error) => app.status = error,
+                    Err(error) => app.fail(error),
                 }
                 app.busy = false;
             }
             Effect::RefreshJobs => {
                 app.borrow_mut().busy = true;
-                let answer = ops.jobs().await;
+                let all = app.borrow().jobs_all;
+                let answer = ops.jobs(all).await;
                 let mut app = app.borrow_mut();
                 match answer {
-                    Ok(jobs) => {
-                        let total = jobs.len();
-                        app.absorb_jobs(jobs);
-                        app.status = format!("{total} job(s)");
+                    Ok(listing) => {
+                        app.status = spacedeck_tui::app::jobs_summary(&listing);
+                        app.absorb_jobs(listing.rows);
                     }
-                    Err(error) => app.status = error,
+                    Err(error) => app.fail(error),
                 }
                 app.busy = false;
             }
@@ -292,23 +336,29 @@ fn perform(app: Rc<RefCell<App>>, ops: Rc<dyn spacedeck_tui::FleetOps>, effect: 
                 let Some(job) = job else {
                     return;
                 };
-                let answer = ops.logs(&job, offset).await;
+                let stderr = app.borrow().log_stderr;
+                let answer = ops.logs(&job, offset, stderr).await;
                 let mut app = app.borrow_mut();
                 match answer {
                     Ok(chunk) => app.absorb_logs(&chunk),
-                    Err(error) => app.status = error,
+                    Err(error) => app.fail(error),
                 }
             }
-            Effect::Run { host_set, command } => {
+            Effect::Run {
+                host_set,
+                command,
+                cwd,
+                env,
+            } => {
                 app.borrow_mut().busy = true;
-                let answer = ops.run(&host_set, &command).await;
+                let answer = ops.run(&host_set, &command, cwd.as_deref(), &env).await;
                 let mut app = app.borrow_mut();
                 match answer {
                     Ok(results) => {
                         app.status = format!("{} answer(s)", results.len());
                         app.run_results = results;
                     }
-                    Err(error) => app.status = error,
+                    Err(error) => app.fail(error),
                 }
                 app.busy = false;
             }
@@ -319,8 +369,79 @@ fn perform(app: Rc<RefCell<App>>, ops: Rc<dyn spacedeck_tui::FleetOps>, effect: 
                     Ok(message) | Err(message) => message,
                 };
             }
+            // A confirmation is answered by a keystroke, not performed: this
+            // arm exists so a plan that reached here is put back on screen
+            // rather than silently dropped.
+            Effect::Confirm { plan, then } => {
+                app.borrow_mut().overlay = spacedeck_tui::app::Overlay::Confirm { plan, then };
+            }
+            Effect::Yank(text) => {
+                // The browser's own clipboard API takes OSC 52's place behind
+                // the same effect, which is what keeps `y` meaning one thing in
+                // both frontends.
+                let clipboard = web_sys::window().map(|w| w.navigator().clipboard());
+                if let Some(clipboard) = clipboard {
+                    let _ = clipboard.write_text(&text);
+                }
+                app.borrow_mut().status = format!("copied: {text}");
+            }
+            Effect::RefreshSessions => {
+                let answer = ops.sessions().await;
+                let mut app = app.borrow_mut();
+                match answer {
+                    Ok(listing) => {
+                        app.status = spacedeck_tui::app::sessions_summary(&listing);
+                        app.absorb_sessions(listing.rows);
+                    }
+                    Err(error) => app.fail(error),
+                }
+            }
+            Effect::History => {
+                let answer = ops.history().await;
+                let mut app = app.borrow_mut();
+                match answer {
+                    Ok(rows) => app.history = rows,
+                    Err(error) => app.fail(error),
+                }
+            }
+            Effect::Plans => {
+                let answer = ops.plans().await;
+                let mut app = app.borrow_mut();
+                match answer {
+                    Ok(plans) => app.config_plans = plans,
+                    Err(error) => app.fail(error),
+                }
+                app.config_hosts = ops.config_hosts();
+                app.config_sets = ops.config_sets();
+            }
+            // Everything else needs something a browser does not have: a plan
+            // store on disk, an inventory file it may write, a capability probe
+            // over SSH. One sentence rather than five different silences.
+            other => {
+                app.borrow_mut().status = format!(
+                    "{} is not available in the browser cockpit; use `spacedeck tui`",
+                    verb_of(&other)
+                );
+            }
         }
     });
+}
+
+/// The verb an effect stands for, for the browser's one refusal sentence.
+fn verb_of(effect: &Effect) -> &'static str {
+    match effect {
+        Effect::Ping { .. } => "ping",
+        Effect::FreeSlots => "free slots",
+        Effect::HostDetail { .. } => "host detail",
+        Effect::JobDetail { .. } => "job detail",
+        Effect::Peek { .. } => "peek",
+        Effect::Sync { .. } => "sync",
+        Effect::Submit { .. } => "submit",
+        Effect::Resume { .. } => "resume",
+        Effect::RevokePlan { .. } => "revoking a plan",
+        Effect::ProposeHost { .. } | Effect::WriteHost { .. } => "adding a host",
+        _ => "that",
+    }
 }
 
 /// Sends a Rust panic to the browser console.

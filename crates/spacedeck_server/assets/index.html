@@ -38,12 +38,59 @@
       :root[data-theme="eink"] h1,
       :root[data-theme="eink"] code { color: #000; }
       :root[data-theme="eink"] .note { border-left-color: #000; }
+
+      /* The touch keypad. The frontend spec records the web cockpit as view-only on a touch
+         device — no touch handling, no soft keyboard — which makes a phone a
+         monitor rather than a cockpit. Two things fix that, and this is the
+         one that needs no layout knowledge: a row of keys that dispatch the
+         same events a physical keyboard would, so `?`, `/`, `:` and the digits
+         work identically in both frontends and nothing in the shared view
+         layer learns which one it is on.
+
+         Hidden until a touch device is detected, because a keypad under a
+         cockpit somebody is driving with a keyboard is clutter. */
+      #keypad { display: none; }
+      @media (hover: none) and (pointer: coarse) {
+        #keypad {
+          display: flex;
+          flex-wrap: wrap;
+          gap: 0.4rem;
+          margin-top: 1rem;
+          position: sticky;
+          bottom: 0;
+          padding: 0.5rem 0;
+          background: inherit;
+        }
+        #keypad button {
+          flex: 1 1 3rem;
+          min-height: 2.75rem; /* a thumb, not a cursor */
+          font: inherit;
+          color: inherit;
+          background: transparent;
+          border: 1px solid currentColor;
+          border-radius: 0.3rem;
+        }
+        #keypad button:active { background: currentColor; color: #101014; }
+      }
+      /* The input a tap focuses to raise the soft keyboard. Off-screen rather
+         than `display: none`, because a hidden element cannot take focus and a
+         keyboard that will not open is the whole problem. */
+      #softkey {
+        position: absolute;
+        left: -9999px;
+        width: 1px;
+        height: 1px;
+        opacity: 0;
+      }
     </style>
   </head>
   <body>
     <main>
       <h1>spacedeck</h1>
       <div id="cockpit"></div>
+      <input id="softkey" autocapitalize="off" autocorrect="off" autocomplete="off"
+             spellcheck="false" aria-hidden="true" tabindex="-1" />
+      <nav id="keypad" aria-label="cockpit keys"></nav>
       <noscript><p>The cockpit needs JavaScript. The CLI does not.</p></noscript>
       <div class="note" id="fallback">
         <p>
@@ -59,6 +106,76 @@
         </p>
       </div>
     </main>
+    <script>
+      // A soft keyboard and a keypad, so a phone is a cockpit rather than a
+      // monitor. Both dispatch ordinary `keydown` events on the document, which
+      // is what the WASM build already listens to — so there is one input path
+      // and the shared view layer never learns which device it is on.
+      (function () {
+        const send = (key) =>
+          document.dispatchEvent(
+            new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })
+          );
+
+        // Tapping the cockpit focuses an off-screen input, which is what makes
+        // the on-screen keyboard appear at all. Its own keystrokes are turned
+        // back into events and the field is emptied, so nothing accumulates in
+        // it and nothing is read from it.
+        //
+        // One key, one event. The cockpit listens for `keydown` on the
+        // document, and a keydown inside this input bubbles there — so a
+        // physical key typed into it already arrives once. The `input` event
+        // is only for keyboards that report no key: Android's soft keyboard
+        // sends `keydown` with `Unidentified` and the character in `input`.
+        // Re-sending from both paths doubled every keystroke.
+        const soft = document.getElementById('softkey');
+        const cockpit = document.getElementById('cockpit');
+        const touch = window.matchMedia('(hover: none) and (pointer: coarse)').matches;
+        if (cockpit && soft && touch) {
+          let named = false;
+          cockpit.addEventListener('click', () => soft.focus());
+          soft.addEventListener('keydown', (event) => {
+            named = event.key !== 'Unidentified' && event.key !== 'Process';
+            if (['Enter', 'Backspace', 'Escape', 'Tab'].includes(event.key)) {
+              // The document already has it; only the field's own reaction —
+              // a newline, a caret move, a focus change — is unwanted.
+              event.preventDefault();
+            }
+          });
+          soft.addEventListener('input', () => {
+            if (!named) for (const ch of soft.value) send(ch);
+            named = false;
+            soft.value = '';
+          });
+        }
+
+        // Two gestures and no swipes, per 06: a tab is a key, a row move is a
+        // key. Everything a cockpit needs without a physical keyboard, and
+        // nothing that has to know where anything is drawn.
+        const keys = [
+          ['1', 'Fleet'], ['2', 'Jobs'], ['3', 'Logs'], ['4', 'Run'],
+          ['5', 'Sync'], ['6', 'Sess'], ['7', 'Conf'],
+          ['k', '↑'], ['j', '↓'], ['Enter', '⏎'], ['Escape', 'esc'],
+          ['?', '?'], ['/', '/'], [':', ':'], ['r', 'r'], ['y', 'y'],
+        ];
+        const pad = document.getElementById('keypad');
+        if (pad) {
+          for (const [key, label] of keys) {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.textContent = label;
+            button.setAttribute('aria-label', key);
+            // `pointerdown`, not `click`: a click waits out the browser's
+            // double-tap delay, which makes every key feel broken.
+            button.addEventListener('pointerdown', (event) => {
+              event.preventDefault();
+              send(key);
+            });
+            pad.appendChild(button);
+          }
+        }
+      })();
+    </script>
     <script type="module">
       // The bundle is built separately and dropped in beside this file. Saying
       // plainly that it is absent beats an empty page that looks broken.

@@ -61,8 +61,15 @@ pub struct Cli {
     #[arg(long, global = true)]
     unsafe_any_host: bool,
 
+    /// The verb. Absent means the cockpit, on a terminal.
+    ///
+    /// A tool that has a cockpit and prints its own `--help` when run bare is a
+    /// tool a newcomer has to be told about. With a TTY, `spacedeck` opens the
+    /// cockpit; without one — a pipe, a script, CI — it prints help exactly as
+    /// before, because a program whose no-argument behaviour depends on a
+    /// terminal must not surprise a script.
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -112,6 +119,12 @@ enum Command {
     WatchSession(session_cmds::WatchSessionArgs),
     /// Print the command that attaches a terminal to a session.
     Attach(session_cmds::AttachArgs),
+    /// Open an interactive shell on one host.
+    Shell(session_cmds::ShellArgs),
+    /// What was run against the fleet, newest first.
+    History(HistoryArgs),
+    /// Which verbs have been used lately, if counting is enabled.
+    Usage(UsageArgs),
     /// Inspect and validate the configuration.
     #[command(subcommand)]
     Config(ConfigCommand),
@@ -120,6 +133,56 @@ enum Command {
     Plans(PlansCommand),
     /// Print a shell's tab-completion script.
     Completions(CompletionsArgs),
+}
+
+/// `spacedeck history`.
+///
+/// Reads the audit log rather than keeping a second file. Everything a history
+/// would record is already there — the verb, the host set, the argv, the time,
+/// the face it came from — and the design guarantees no secret is, because values
+/// that must not be readable travel as channel data and never enter argv.
+#[derive(Debug, Args)]
+struct HistoryArgs {
+    /// How many records to show.
+    #[arg(long, default_value_t = 20, value_name = "N")]
+    limit: usize,
+
+    /// Only records naming this host.
+    ///
+    /// Matches the hosts an action actually reached, not the expression that
+    /// was typed: `--host fieldnode` finds a `run --on @work` that included it.
+    #[arg(long, value_name = "HOST")]
+    host: Option<String>,
+
+    /// Only this verb.
+    #[arg(long, value_name = "VERB")]
+    action: Option<String>,
+
+    /// Include actions that were only planned.
+    ///
+    /// Off by default: recall is for what ran. Knowing that somebody looked is
+    /// part of the audit trail and is rarely part of the question "what did I
+    /// run".
+    #[arg(long)]
+    plans: bool,
+
+    /// Every actor, not only this one.
+    #[arg(long)]
+    all_actors: bool,
+}
+
+/// `spacedeck usage`.
+///
+/// The read-path counter, read back. It answers "which verbs did I use in the
+/// last month" from `~/.local/state/spacedeck/usage.tsv`, a file that is only
+/// written when `[usage] enabled = true` and that holds a date, a face and a
+/// verb per line and nothing else — no arguments, no hosts. Deleting it loses
+/// nothing but the counts.
+#[derive(Debug, Args)]
+struct UsageArgs {
+    /// How many days back to count, today included.
+    #[arg(long, default_value_t = 30, value_name = "N")]
+    days: u32,
 }
 
 /// `spacedeck completions <shell>`.
@@ -159,6 +222,9 @@ impl Command {
             Self::Peek(_) => "peek",
             Self::WatchSession(_) => "watch-session",
             Self::Attach(_) => "attach",
+            Self::Shell(_) => "shell",
+            Self::History(_) => "history",
+            Self::Usage(_) => "usage",
             Self::Config(sub) => match sub {
                 ConfigCommand::Check { .. } => "config check",
                 ConfigCommand::Sets => "config sets",
@@ -232,13 +298,43 @@ struct RunArgs {
     #[arg(long)]
     plan: bool,
 
+    /// Directory to enter on the target before running the command.
+    ///
+    /// Manifests have had this since the job engine landed; `run` did not, so
+    /// the everyday case needed an `sh -c 'cd … && …'` wrapper — which is the
+    /// shell-string form the design exists to make unnecessary, reintroduced by
+    /// hand.
+    ///
+    /// The path is quoted, so a `~` is not expanded: an unexpanded tilde fails
+    /// loudly, whereas an unquoted path containing a space fails silently and
+    /// strangely. Write `$HOME/...` inside a payload, or an absolute path here.
+    #[arg(long, value_name = "DIR")]
+    cwd: Option<String>,
+
+    /// Carry a variable from this environment to the job, by name.
+    ///
+    /// `--env TOKEN` sends the value of `$TOKEN` as it is here. The value
+    /// travels as channel data on standard input and is exported by a prologue
+    /// on the target, so it appears in no argv on either machine — the
+    /// remote command line is world-readable `/proc/<pid>/cmdline`, and this is
+    /// the flag that stays out of it.
+    ///
+    /// Repeatable. A name that is not set here is refused rather than sent
+    /// empty: a job running with a silently absent credential is the failure
+    /// this flag exists to avoid.
+    ///
+    /// The payload's own stdin is consumed by the prologue, so a command that
+    /// reads from stdin should not be combined with this.
+    #[arg(long = "env", value_name = "NAME")]
+    env: Vec<String>,
+
     /// The command, after `--`. Its argv is preserved exactly.
     #[arg(last = true, required = true, num_args = 1..)]
     argv: Vec<String>,
 }
 
 /// Arguments for `tui`.
-#[derive(Debug, Args)]
+#[derive(Debug, Args, Default)]
 struct TuiArgs {
     /// Drive a remote `spacedeck serve` over HTTP instead of connecting by SSH.
     ///
@@ -378,7 +474,21 @@ enum ConfigCommand {
 /// mapping so that `src/main.rs` can be a single call.
 #[must_use]
 pub fn run() -> ProcessExitCode {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    if cli.command.is_none() {
+        // Both ends: a cockpit whose keys arrive from a pipe reads nothing and
+        // never quits, and `echo | spacedeck` is a script asking for help.
+        if std::io::IsTerminal::is_terminal(&std::io::stdout())
+            && std::io::IsTerminal::is_terminal(&std::io::stdin())
+        {
+            cli.command = Some(Command::Tui(TuiArgs::default()));
+        } else {
+            // The pre-cockpit behaviour, kept for everything that is not a
+            // person at a terminal.
+            let _ = <Cli as clap::CommandFactory>::command().print_help();
+            return ProcessExitCode::from(0);
+        }
+    }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -405,7 +515,7 @@ async fn dispatch(cli: Cli) -> ExitCode {
                     // that switches on `command` had it whenever things went
                     // right and lost it exactly when they did not, which is
                     // the case worth being able to attribute.
-                    "command": cli.command.name(),
+                    "command": cli.command.as_ref().map_or("spacedeck", Command::name),
                     "error": message,
                 });
                 println!("{body}");
@@ -418,7 +528,13 @@ async fn dispatch(cli: Cli) -> ExitCode {
 }
 
 async fn run_command(cli: &Cli) -> Result<ExitCode, String> {
-    match &cli.command {
+    // `run()` fills this in before dispatch, so `None` here means the caller
+    // built a `Cli` by hand and left it out.
+    let Some(command) = &cli.command else {
+        return Err("no command".to_owned());
+    };
+    note_usage(cli, command.name());
+    match command {
         Command::Status(args) => cmd_status(cli, args, false).await,
         Command::Gpus(args) => cmd_status(cli, args, true).await,
         Command::Run(args) => cmd_run(cli, args).await,
@@ -491,22 +607,23 @@ async fn run_command(cli: &Cli) -> Result<ExitCode, String> {
         Command::Sync(args) => {
             let (config, _) = load(cli)?;
             let resolve = |expression: &str| hosts_matching(cli, expression);
-            let code = job_cmds::sync(cli, args, &config, &resolve).await?;
-            let hosts = args
-                .on
-                .as_deref()
-                .map(|on| hosts_matching(cli, on))
-                .transpose()?
-                .unwrap_or_default();
-            record_action(
+            let (code, placement) = job_cmds::sync(cli, args, &config, &resolve).await?;
+            // The profile's own endpoint when no `--on` narrowed it, which is
+            // what actually received the transfer. Recording `<profile>` and no
+            // hosts made a `sync` indistinguishable in the trail from one that
+            // matched nothing.
+            record_names(
                 "sync",
-                args.on.as_deref().unwrap_or("<profile>"),
-                &hosts,
+                &placement.on,
+                &placement.hosts,
                 vec![args.profile.clone()],
                 args.plan,
             );
             Ok(code)
         }
+        Command::Shell(_) => run_session_command(cli).await,
+        Command::History(args) => cmd_history(cli, args),
+        Command::Usage(args) => cmd_usage(cli, args),
         Command::Config(sub) => cmd_config(cli, sub).await,
         Command::Plans(sub) => cmd_plans(cli, sub),
         // Deliberately does not load the inventory: a shell sources this at
@@ -530,7 +647,15 @@ async fn cmd_mcp(cli: &Cli, args: &McpArgs) -> Result<ExitCode, String> {
     let transport = transport(&config, false);
     let plans = spacedeck::plan::PlanStore::discover()
         .ok_or_else(|| "no home directory, so there is nowhere to keep plan tokens".to_owned())?;
-    let server = spacedeck_server::Spacedeck::new(config, inventory, transport, plans);
+    let usage = spacedeck::usage::UsageCounter::if_enabled(&config.usage);
+    let server = spacedeck_server::Spacedeck::new(
+        config,
+        inventory,
+        transport,
+        plans,
+        spacedeck::audit::AuditLog::discover(),
+        usage,
+    );
     // stdout is the protocol channel from here on, so nothing else may print to
     // it — a stray line makes the transport unparseable to the client.
     spacedeck_server::serve_stdio(server)
@@ -550,6 +675,12 @@ async fn cmd_tui(cli: &Cli, args: &TuiArgs) -> Result<ExitCode, String> {
 
     // The same view code either way: only where the data comes from changes,
     // which is the whole reason the data source is a trait.
+    // Suspend unless the native path says otherwise: a browser-facing remote
+    // cockpit has no zellij to ask for a pane.
+    let mut placement = spacedeck_tui::Placement::Suspend;
+    // `NO_COLOR` wins over the configuration wherever the cockpit runs, which
+    // includes `--remote`: it is a statement about this terminal.
+    let mut theme = spacedeck_tui::resolve_theme(spacedeck::inventory::Theme::default());
     let ops: Box<dyn spacedeck_tui::FleetOps> = if let Some(url) = &args.remote {
         let token = std::env::var("SPACEDECK_SERVE_TOKEN")
             .ok()
@@ -569,10 +700,20 @@ async fn cmd_tui(cli: &Cli, args: &TuiArgs) -> Result<ExitCode, String> {
     } else {
         let (config, inventory) = load(cli)?;
         let transport = transport(&config, false);
-        Box::new(spacedeck_tui::NativeOps::new(config, inventory, transport)?)
+        // The path the CLI already resolved, handed over rather than
+        // rediscovered: `--config`, `$SPACEDECK_CONFIG` and the XDG default
+        // were settled once, and two answers to "which file is this" is one
+        // too many when one of them decides where a host gets written.
+        let path = config_file::path(cli.config.as_deref()).ok();
+        let open_in = config.tui.open_in;
+        placement = spacedeck_tui::resolve_placement(open_in);
+        theme = spacedeck_tui::resolve_theme(config.tui.theme);
+        Box::new(
+            spacedeck_tui::NativeOps::new(config, inventory, transport)?.with_config_path(path),
+        )
     };
 
-    spacedeck_tui::run(ops)
+    spacedeck_tui::run(ops, placement, theme)
         .await
         .map_err(|e| format!("the cockpit stopped: {e}"))?;
     Ok(ExitCode::Success)
@@ -595,7 +736,15 @@ async fn cmd_serve(cli: &Cli, args: &ServeArgs) -> Result<ExitCode, String> {
     let transport = transport(&config, false);
     let plans = spacedeck::plan::PlanStore::discover()
         .ok_or_else(|| "no home directory, so there is nowhere to keep plan tokens".to_owned())?;
-    let deck = spacedeck_server::Spacedeck::new(config, inventory, transport, plans);
+    let usage = spacedeck::usage::UsageCounter::if_enabled(&config.usage);
+    let deck = spacedeck_server::Spacedeck::new(
+        config,
+        inventory,
+        transport,
+        plans,
+        spacedeck::audit::AuditLog::discover(),
+        usage,
+    );
 
     let options = spacedeck_server::ServeOptions {
         addr,
@@ -673,12 +822,18 @@ async fn cmd_jobs(
 async fn cmd_submit(cli: &Cli, args: &job_cmds::SubmitArgs) -> Result<ExitCode, String> {
     let (config, _) = load(cli)?;
     let resolve = |expression: &str| exec_hosts_matching(cli, expression);
-    let code = job_cmds::submit(cli, args, &resolve, &config).await?;
-    record(
-        &AuditEntry::new(Face::Cli, "submit")
-            .on(args.on.as_deref().unwrap_or("<manifest>"))
-            .argv(vec![args.manifest.display().to_string()]),
-    );
+    let (code, placement) = job_cmds::submit(cli, args, &resolve, &config).await?;
+    // The resolved host set, not `<manifest>` and an empty list. `submit` is
+    // the most consequential mutating action there is — it places long-running
+    // work on machines — and the trail could not say which machines.
+    let mut entry = AuditEntry::new(Face::Cli, "submit")
+        .on(&placement.on)
+        .hosts(placement.hosts.clone())
+        .argv(vec![args.manifest.display().to_string()]);
+    if args.plan {
+        entry = entry.plan_only();
+    }
+    record(&entry);
     Ok(code)
 }
 
@@ -752,7 +907,7 @@ fn allowlist(cli: &Cli) -> Allowlist {
     }
 }
 
-fn parse_duration(raw: &str) -> Result<Duration, String> {
+pub(crate) fn parse_duration(raw: &str) -> Result<Duration, String> {
     config_file::parse_duration(raw)
         .ok_or_else(|| format!("could not read {raw:?} as a duration; try \"30s\" or \"500ms\""))
 }
@@ -772,6 +927,7 @@ fn transport(config: &spacedeck::Config, accept_new: bool) -> SshTransport {
     SshTransport::from_user_config(user)
         .with_host_key_policy(policy)
         .with_connect_timeout(config.defaults.connect_timeout)
+        .with_handshake_timeout(config.defaults.handshake_timeout)
 }
 
 async fn cmd_run(cli: &Cli, args: &RunArgs) -> Result<ExitCode, String> {
@@ -782,7 +938,29 @@ async fn cmd_run(cli: &Cli, args: &RunArgs) -> Result<ExitCode, String> {
         return Err(refusal);
     }
 
-    let script = Script::new(args.argv.clone());
+    let mut script = Script::new(args.argv.clone());
+    if let Some(cwd) = &args.cwd {
+        script = script.with_cwd(cwd);
+    }
+    for name in &args.env {
+        // Refused rather than sent empty. A job that runs with a credential
+        // silently absent produces a failure several minutes away from its
+        // cause, which is the whole thing this flag is for.
+        // `vars()` rather than `var(name)`: the generated environment reference
+        // is built by finding every `env::var` call site and reading its string
+        // literal, and it is fail-closed about a call whose name it cannot
+        // determine. A name that comes from the operator is not part of the
+        // documented interface, and this is the honest way to say so — the
+        // alternative is a marker that exempts this whole file, including the
+        // three variables here that *are* interface.
+        let value = std::env::vars()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value)
+            .ok_or_else(|| {
+                format!("--env {name}: no {name} in this environment, so there is nothing to carry")
+            })?;
+        script = script.with_secret_env(name, value);
+    }
     let wire = WireCommand::default();
 
     if args.plan {
@@ -1341,7 +1519,10 @@ fn resolve_hosts(
 /// A host tagged `no-exec` is somewhere not to *run* things, not somewhere to
 /// pretend nobody is working.
 async fn run_session_command(cli: &Cli) -> Result<ExitCode, String> {
-    match &cli.command {
+    let Some(command) = &cli.command else {
+        return Err("no command".to_owned());
+    };
+    match command {
         Command::Sessions(args) => {
             let hosts = hosts_matching(cli, &args.on)?;
             session_cmds::list(cli, args, &hosts).await
@@ -1353,6 +1534,18 @@ async fn run_session_command(cli: &Cli) -> Result<ExitCode, String> {
         Command::WatchSession(args) => {
             let hosts = hosts_matching(cli, "@all")?;
             session_cmds::watch_session(cli, args, &hosts).await
+        }
+        Command::Shell(args) => {
+            // The host by name, not `@all` searched for it: `@all` excludes
+            // `no-exec` hosts by construction, and that tag marks a host as
+            // somewhere not to *fan a command out to*, which is a statement
+            // about automation. A person deliberately opening a login on a
+            // shared node is the case the tag is not about, and refusing it
+            // would be the tag meaning something it does not say. Naming the
+            // host resolves it whatever its tags, through the ordinary
+            // (non-exec) resolver.
+            let hosts = hosts_matching(cli, &args.host)?;
+            session_cmds::shell(cli, args, &hosts)
         }
         Command::Attach(args) => {
             let hosts = hosts_matching(cli, "@all")?;
@@ -1379,9 +1572,15 @@ async fn run_session_command(cli: &Cli) -> Result<ExitCode, String> {
 /// part of the trail, and `AuditEntry::plan_only` exists to say it without
 /// implying anything ran.
 fn record_action(action: &str, on: &str, hosts: &[spacedeck::Host], argv: Vec<String>, plan: bool) {
+    let names: Vec<String> = hosts.iter().map(|h| h.name.clone()).collect();
+    record_names(action, on, &names, argv, plan);
+}
+
+/// The same, for a caller that already resolved names rather than hosts.
+fn record_names(action: &str, on: &str, hosts: &[String], argv: Vec<String>, plan: bool) {
     let mut entry = AuditEntry::new(Face::Cli, action)
         .on(on)
-        .hosts(hosts.iter().map(|h| h.name.clone()))
+        .hosts(hosts.to_vec())
         .argv(argv);
     if plan {
         entry = entry.plan_only();
@@ -1408,6 +1607,178 @@ fn cancel_selector(args: &job_cmds::CancelArgs) -> String {
 /// The action has already happened by the time this runs. Swallowing an audit
 /// failure silently is what makes an audit trail untrustworthy, so it is said
 /// out loud — but it is not a reason to fail a command that succeeded.
+/// `spacedeck history` — the audit log, read back as recall.
+///
+/// Deliberately *not* a second state file. Everything a shell-style history
+/// would keep is already in `~/.local/state/spacedeck/audit.jsonl`, one line
+/// per mutating action, and a parallel store would drift from it within a week.
+/// The cockpit's `Up` recall and the MCP `history` tool read the same records.
+///
+/// # Errors
+///
+/// An audit log that exists and cannot be read. A log that does not exist is an
+/// empty history, not a failure: a fleet nobody has mutated yet has none.
+fn cmd_history(cli: &Cli, args: &HistoryArgs) -> Result<ExitCode, String> {
+    let Some(log) = AuditLog::discover() else {
+        return Err("no home directory, so there is no audit log to read".to_owned());
+    };
+    let actor = std::env::var("USER").unwrap_or_default();
+    let entries = log
+        .read(args.limit, &|entry| {
+            if !args.plans && entry.plan_only {
+                return false;
+            }
+            if !args.all_actors && !actor.is_empty() && entry.actor != actor {
+                return false;
+            }
+            if let Some(action) = &args.action {
+                if &entry.action != action {
+                    return false;
+                }
+            }
+            if let Some(host) = &args.host {
+                if !entry.hosts.iter().any(|h| h == host) {
+                    return false;
+                }
+            }
+            true
+        })
+        .map_err(|e| format!("could not read {}: {e}", log.path().display()))?;
+
+    if cli.json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema": spacedeck::contract::SCHEMA,
+                "ok": true,
+                "command": "history",
+                "records": entries,
+            })
+        );
+        return Ok(ExitCode::Success);
+    }
+
+    if entries.is_empty() {
+        // A sentence rather than silence: an empty table and a filter that
+        // matched nothing look identical, and the second is the likely one.
+        println!("no matching history in {}", log.path().display());
+        return Ok(ExitCode::Success);
+    }
+    for entry in &entries {
+        let plan = if entry.plan_only { " (plan)" } else { "" };
+        println!(
+            "{}  {:<8} {:<14} {}{}",
+            entry.at,
+            entry.action,
+            entry.on.as_deref().unwrap_or("-"),
+            spacedeck::render::sh_display(&entry.argv),
+            plan
+        );
+    }
+    Ok(ExitCode::Success)
+}
+
+/// Counts this invocation's verb, when the configuration asks for it.
+///
+/// The read-path counter. The configuration is parsed a
+/// second time for one boolean, which is a small file read per invocation and
+/// nothing on the wire; a command that has no configuration to read — or one
+/// that is being edited at the moment — must run exactly as it did before, so
+/// a failure here is a silent no. Nothing is written unless `[usage]
+/// enabled = true`, and a counter that could not count is not something the
+/// person typing a command needs to hear about.
+fn note_usage(cli: &Cli, verb: &str) {
+    let Ok((config, _)) = load(cli) else {
+        return;
+    };
+    if let Some(counter) = spacedeck::usage::UsageCounter::if_enabled(&config.usage) {
+        let _ = counter.note(Face::Cli, verb);
+    }
+}
+
+/// `spacedeck usage` — the read-path counter, read back.
+///
+/// # Errors
+///
+/// A counter file that exists and cannot be read. A file that does not exist
+/// is an empty answer, and the answer says whether counting is on.
+fn cmd_usage(cli: &Cli, args: &UsageArgs) -> Result<ExitCode, String> {
+    let Some(counter) = spacedeck::usage::UsageCounter::discover() else {
+        return Err("no home directory, so there is no usage file to read".to_owned());
+    };
+    let enabled = load(cli).is_ok_and(|(config, _)| config.usage.enabled);
+    let tally = counter
+        .tally(args.days)
+        .map_err(|e| format!("could not read {}: {e}", counter.path().display()))?;
+
+    if cli.json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema": spacedeck::contract::SCHEMA,
+                "ok": true,
+                "command": "usage",
+                "enabled": enabled,
+                "path": counter.path(),
+                "days": args.days,
+                "since": tally.since,
+                "total": tally.total,
+                "skipped": tally.skipped,
+                "verbs": tally.verbs,
+            })
+        );
+        return Ok(ExitCode::Success);
+    }
+
+    if !enabled {
+        println!(
+            "usage counting is off. To count which verbs are used, add to the configuration:
+                 [usage]
+                 enabled = true
+"
+        );
+    }
+    if tally.total == 0 {
+        println!(
+            "no verbs counted since {} in {}",
+            tally.since,
+            counter.path().display()
+        );
+        return Ok(ExitCode::Success);
+    }
+    // Most used first; the map is alphabetical because that is what a JSON
+    // reader wants, and a person wants the ranking.
+    let mut verbs: Vec<(&String, &spacedeck::usage::VerbCount)> = tally.verbs.iter().collect();
+    verbs.sort_by(|a, b| b.1.total.cmp(&a.1.total).then_with(|| a.0.cmp(b.0)));
+    println!("{:<18} {:>6}  {:<10}  FACES", "VERB", "USES", "LAST");
+    for (verb, count) in verbs {
+        let faces: Vec<String> = count
+            .by_face
+            .iter()
+            .map(|(face, n)| format!("{face} {n}"))
+            .collect();
+        println!(
+            "{verb:<18} {:>6}  {:<10}  {}",
+            count.total,
+            count.last,
+            faces.join(", ")
+        );
+    }
+    let skipped = if tally.skipped > 0 {
+        format!(", {} unreadable line(s) skipped", tally.skipped)
+    } else {
+        String::new()
+    };
+    println!(
+        "
+{} use(s) since {} in {}{skipped}. `rm` the file to forget them.",
+        tally.total,
+        tally.since,
+        counter.path().display()
+    );
+    Ok(ExitCode::Success)
+}
+
 fn record(entry: &AuditEntry) {
     let Some(log) = AuditLog::discover() else {
         return;

@@ -23,7 +23,10 @@ critical-section.workspace = true
 ratzilla.workspace = true
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
-web-sys = { workspace = true, features = ["Storage", "Window", "Location", "History", "console"] }
+# `Performance` is named here rather than inherited from another crate's
+# feature selection: this crate calls `performance()` itself, for the e-ink
+# repaint throttle and for the wall clock the job table's age column needs.
+web-sys = { workspace = true, features = ["Storage", "Window", "Location", "History", "console", "Performance"] }
 
 [lints]
 workspace = true

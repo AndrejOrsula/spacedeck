@@ -52,6 +52,31 @@ jobs:
       - name: test
         run: cargo test --workspace --all-features
 
+      # The audit log is a security record of every mutating action taken
+      # against a fleet, and for a fortnight `cargo test` appended to it: the
+      # server fixtures reached `AuditLog::discover()` through a constructor
+      # that found `$HOME`, and the CLI suite spawned the real binary with no
+      # `XDG_STATE_HOME`. 620 fabricated records accumulated — 31% of the file,
+      # naming six hosts that do not exist — and two revisions of the 
+      # drew confident, wrong conclusions from them before anyone noticed.
+      #
+      # Both call paths now take the log explicitly. This step is what keeps
+      # that true: it plants a file where a test would write if one ever
+      # reached for the default location again, and fails if anything appeared.
+      - name: the test suite does not write to the operator's audit log
+        run: |
+          set -euo pipefail
+          log="$HOME/.local/state/spacedeck/audit.jsonl"
+          mkdir -p "$(dirname "$log")"
+          : > "$log"
+          cargo test --workspace --all-features >/dev/null
+          if [ -s "$log" ]; then
+            echo "::error::the test suite wrote to $log:"
+            cat "$log"
+            exit 1
+          fi
+          echo "audit log untouched by the test suite"
+
       - name: doc
         run: cargo doc --workspace --all-features --no-deps
         env:

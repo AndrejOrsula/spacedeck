@@ -9,10 +9,10 @@
 
 use clap::Args;
 use spacedeck::contract::ExitCode;
-use spacedeck::job::{JobId, JobStatus};
+use spacedeck::job::{JobId, JobStatus, JOB_ID_PREFIX};
 use spacedeck::jobs::{CancelOutcome, JobClient};
 use spacedeck::manifest::{Command as ManifestCommand, Manifest};
-use spacedeck::schedule::{self, DrainObserver, DrainOptions, JobOutcome};
+use spacedeck::schedule::{self, resolve_job_host_sets, DrainObserver, DrainOptions, JobOutcome};
 use spacedeck::Host;
 
 /// Arguments for `submit`.
@@ -87,12 +87,32 @@ pub struct JobsArgs {
     /// one is `strict_gpu`.
     #[arg(long)]
     pub all_users: bool,
+
+    /// Keep listing until interrupted.
+    ///
+    /// `status` has had this since the sampler landed; `jobs` did not, so
+    /// following a drain from a second terminal meant a `watch` loop around the
+    /// verb — which re-resolves the inventory and reopens a connection every
+    /// tick. Same flag, same interval, same NDJSON-per-tick shape under
+    /// `--json`.
+    #[arg(long)]
+    pub watch: bool,
+
+    /// How long to wait between ticks of `--watch`.
+    #[arg(long, value_name = "DURATION", default_value = "5s")]
+    pub interval: String,
 }
 
 /// Arguments for the verbs that name one job.
 #[derive(Debug, Args)]
 pub struct JobArgs {
-    /// The job id.
+    /// The job id, or enough of its start to name one job.
+    ///
+    /// A prefix is matched against the jobs the fleet holds, so `sd-01M1EG`
+    /// works where the whole twenty-nine characters were the only accepted
+    /// spelling. The `sd-` is optional and case does not matter. A prefix
+    /// costs a walk of every retained job on every host in the set; a whole id
+    /// costs nothing.
     #[arg(value_name = "ID")]
     pub id: String,
 
@@ -104,7 +124,13 @@ pub struct JobArgs {
 /// Arguments for `logs` and `tail`.
 #[derive(Debug, Args)]
 pub struct LogArgs {
-    /// The job id.
+    /// The job id, or enough of its start to name one job.
+    ///
+    /// A prefix is matched against the jobs the fleet holds, so `sd-01M1EG`
+    /// works where the whole twenty-nine characters were the only accepted
+    /// spelling. The `sd-` is optional and case does not matter. A prefix
+    /// costs a walk of every retained job on every host in the set; a whole id
+    /// costs nothing.
     #[arg(value_name = "ID")]
     pub id: String,
 
@@ -137,7 +163,13 @@ pub struct LogArgs {
     ["id", "manifest", "gang", "all_mine"]
 )))]
 pub struct CancelArgs {
-    /// The job id.
+    /// The job id, or enough of its start to name one job.
+    ///
+    /// A prefix is matched against the jobs the fleet holds, so `sd-01M1EG`
+    /// works where the whole twenty-nine characters were the only accepted
+    /// spelling. The `sd-` is optional and case does not matter. A prefix
+    /// costs a walk of every retained job on every host in the set; a whole id
+    /// costs nothing.
     #[arg(value_name = "ID")]
     pub id: Option<String>,
 
@@ -205,9 +237,176 @@ fn parse_id(raw: &str) -> Result<JobId, String> {
     JobId::parse(raw).map_err(|e| e.to_string())
 }
 
+/// The Crockford body of an id, as a prefix an operator might have typed.
+///
+/// Accepts the id with or without its `sd-`, and in either case, because the
+/// text being matched came off a screen and a person retyping twenty-six
+/// characters of base32 will not shift-hold through all of them. Returns
+/// `None` when the text could not be the start of any id, which is the case
+/// that deserves the strict parser's error rather than a fruitless fleet scan.
+fn as_id_prefix(raw: &str) -> Option<String> {
+    let body = raw
+        .strip_prefix(JOB_ID_PREFIX)
+        .unwrap_or(raw)
+        .to_uppercase();
+    let plausible = !body.is_empty()
+        && body.len() < 26
+        && body
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b.is_ascii_uppercase());
+    plausible.then_some(body)
+}
+
+/// Turns what the operator typed into the job it names.
+///
+/// A whole id is used as it stands and costs nothing. Anything shorter is
+/// treated as a prefix and resolved against the jobs the fleet actually holds,
+/// so **the id that becomes a path component on a target is always one a target
+/// handed back**, never text off a command line. That is the reason
+/// [`JobId::parse`] stays strict and this is a separate step rather than a
+/// looser parser: the traversal defence it provides is not something a
+/// convenience should be allowed to spend.
+///
+/// The scan is [`PollScope::All`], because the job somebody wants the log of
+/// has usually finished, and it is O(jobs) on each host — the cost the design keeps
+/// out of the default listing. It is paid only by someone who typed a prefix,
+/// and never by a caller who gave a whole id.
+///
+/// An ambiguous prefix is refused with every candidate named. Picking the
+/// newest would be defensible right up to the first time it cancels the wrong
+/// job.
+async fn resolve_job_id(
+    cli: &crate::Cli,
+    client: &JobClient<'_>,
+    hosts: &[Host],
+    raw: &str,
+    scope_expression: &str,
+) -> Result<JobId, String> {
+    if let Ok(id) = JobId::parse(raw) {
+        return Ok(id);
+    }
+    let Some(prefix) = as_id_prefix(raw) else {
+        // Text that could not begin any id gets the strict parser's sentence,
+        // because it is the same mistake: `../etc` is not a short job id, it
+        // is not a job id at all, and a fleet scan for it would find nothing
+        // slowly.
+        return Err(parse_id(raw)
+            .err()
+            .map_or_else(|| format!("{raw:?} is not a job id"), |e| e.clone()));
+    };
+
+    let reports = for_each_host(hosts, DEFAULT_PROBE_CONCURRENCY, move |host| async move {
+        client
+            .poll_scoped(host, &[], spacedeck::launch::PollScope::All)
+            .await
+    })
+    .await;
+
+    let mut matches: Vec<(String, JobId, JobStatus)> = Vec::new();
+    let mut unreachable = 0usize;
+    for (host, report) in hosts.iter().zip(reports) {
+        let Ok(report) = report else {
+            unreachable += 1;
+            continue;
+        };
+        for observation in &report.jobs {
+            let body = observation
+                .id
+                .as_str()
+                .strip_prefix(JOB_ID_PREFIX)
+                .unwrap_or_default();
+            if body.starts_with(&prefix) {
+                matches.push((
+                    host.name.clone(),
+                    observation.id.clone(),
+                    observation.reconcile(&report.boot_id),
+                ));
+            }
+        }
+    }
+
+    // Sorted so an ambiguous prefix lists its candidates oldest first, which
+    // is the order the ids themselves are in and the order `jobs` prints.
+    matches.sort_by(|a, b| a.1.cmp(&b.1));
+
+    match matches.len() {
+        0 => {
+            // The unreachable count belongs in this sentence: "no such job"
+            // and "the host holding it did not answer" are different facts and
+            // only one of them means the operator mistyped something.
+            let gap = if unreachable > 0 {
+                format!(
+                    "; {unreachable} of {} host(s) did not answer, so this is not the whole fleet",
+                    hosts.len()
+                )
+            } else {
+                String::new()
+            };
+            Err(format!(
+                "no job on {scope_expression} has an id starting {JOB_ID_PREFIX}{prefix}{gap}"
+            ))
+        }
+        1 => {
+            let (host, id, _) = matches.remove(0);
+            // On stderr, and only for a person: a machine reader gets the
+            // whole id in the result and has no use for this, while a person
+            // is about to see an id they did not type and should be told it
+            // is the one they asked for.
+            if !cli.json {
+                eprintln!("{JOB_ID_PREFIX}{prefix} is {id} on {host}");
+            }
+            Ok(id)
+        }
+        _ => Err(ambiguous(&prefix, &matches)),
+    }
+}
+
+/// What to say when a prefix names more than one job.
+///
+/// Capped, because the prefix that goes wrong is the short one, and the short
+/// one over a fifty-point sweep matches fifty jobs — a screen of them buries
+/// the sentence saying what to do about it. The first few are enough to see
+/// which character would tell them apart.
+fn ambiguous(prefix: &str, matches: &[(String, JobId, JobStatus)]) -> String {
+    use std::fmt::Write as _;
+
+    /// How many candidates are worth showing before the count says the rest.
+    const SHOWN: usize = 8;
+
+    let width = matches
+        .iter()
+        .take(SHOWN)
+        .map(|(host, _, _)| host.len())
+        .max()
+        .unwrap_or(0);
+    let mut message = format!("{JOB_ID_PREFIX}{prefix} names {} jobs:", matches.len());
+    for (host, id, status) in matches.iter().take(SHOWN) {
+        let _ = write!(message, "\n  {id}  {host:<width$}  {status}");
+    }
+    if let Some(rest) = matches.len().checked_sub(SHOWN).filter(|n| *n > 0) {
+        let _ = write!(message, "\n  ...and {rest} more");
+    }
+    message.push_str("\ngive enough of an id to tell them apart");
+    message
+}
+
 /// Prints a drain's progress as it happens.
 struct Printer {
     json: bool,
+    /// The argv to run locally when a job reaches a terminal state.
+    ///
+    /// Empty unless `[hooks] job_done` is configured, which is the ordinary
+    /// case. It lives on the observer rather than in the scheduler because the
+    /// scheduler is the part that must work identically for every face: a hook
+    /// is a thing the *watching client* does, and if nothing is watching,
+    /// nothing fires.
+    job_done: Vec<String>,
+    /// Whether a failed hook has already been reported.
+    ///
+    /// Once, not once per job. A misspelled program name on a fifty-job sweep
+    /// would otherwise produce fifty identical lines interleaved with the
+    /// results they are burying.
+    hook_reported: std::sync::atomic::AtomicBool,
 }
 
 impl DrainObserver for Printer {
@@ -251,6 +450,22 @@ impl DrainObserver for Printer {
                 "done    {}  {}  {}",
                 outcome.id, outcome.host, outcome.status
             );
+        }
+        if let Some(problem) = spacedeck::inventory::fire_hook(
+            &self.job_done,
+            &[
+                ("job_id", outcome.id.as_str()),
+                ("host", &outcome.host),
+                ("tag", outcome.tag.as_deref().unwrap_or("")),
+                ("status", &outcome.status.to_string()),
+            ],
+        ) {
+            if !self
+                .hook_reported
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                eprintln!("spacedeck: {problem}");
+            }
         }
     }
 }
@@ -312,20 +527,41 @@ pub async fn submit(
     args: &SubmitArgs,
     hosts_for: &dyn Fn(&str) -> Result<Vec<Host>, String>,
     config: &spacedeck::Config,
-) -> Result<ExitCode, String> {
+) -> Result<(ExitCode, Placement), String> {
     let limits = &config.limits;
     let text = std::fs::read_to_string(&args.manifest)
         .map_err(|e| format!("could not read {}: {e}", args.manifest.display()))?;
-    let manifest =
+    let mut manifest =
         Manifest::from_toml(&text).map_err(|e| format!("{}: {e}", args.manifest.display()))?;
     let expression = args
         .on
         .clone()
         .unwrap_or_else(|| manifest.manifest.on.clone());
 
+    // The override has to land on the manifest *before* `expand`, not beside
+    // it. `expand` copies `manifest.on` onto every planned job, placement then
+    // filters candidates by the job's own `on` (`schedule.rs`), and
+    // `resolve_job_host_sets` unions the file's hosts into the pool — so an
+    // override applied only to the host lookup widened the candidate list and
+    // was then filtered straight back out. The job ran where the file said
+    // while `--plan` listed the host the operator asked for. Measured, and it
+    // is the one bug in this file that sends work to the wrong machine.
+    //
+    // A `[job]` block's own `on` is deliberately left alone: `--on` documents
+    // itself as overriding *the manifest's* host set, and a job that names its
+    // own machine is a narrower statement than the flag makes. The candidate
+    // list stays honest either way, because it is the union of what every
+    // planned job can reach.
+    if args.on.is_some() {
+        manifest.manifest.on.clone_from(&expression);
+    }
+    let manifest = manifest;
+
     if manifest.manifest.kind == spacedeck::manifest::ManifestKind::Gang {
         let hosts = hosts_for(&expression)?;
-        return submit_gang(cli, args, &manifest, &text, &hosts, hosts_for, config).await;
+        let placement = Placement::of(&expression, &hosts);
+        let code = submit_gang(cli, args, &manifest, &text, &hosts, hosts_for, config).await?;
+        return Ok((code, placement));
     }
 
     let planned = manifest
@@ -334,9 +570,11 @@ pub async fn submit(
     let (hosts, host_sets) =
         resolve_job_host_sets(&planned, &hosts_for(&expression)?, &expression, hosts_for)?;
 
+    let placement = Placement::of(&expression, &hosts);
+
     if args.plan {
         plan(cli.json, &manifest, &planned, &hosts, &expression);
-        return Ok(ExitCode::Success);
+        return Ok((ExitCode::Success, placement));
     }
 
     // A manifest may lower the configured cap but never raise it: a
@@ -349,11 +587,15 @@ pub async fn submit(
 
     let transport = crate::transport_for(cli)?;
     let client = JobClient::new(&transport);
-    let observer = Printer { json: cli.json };
+    let observer = Printer {
+        json: cli.json,
+        job_done: config.hooks.job_done.clone(),
+        hook_reported: std::sync::atomic::AtomicBool::new(false),
+    };
 
     if let Some(token) = &args.token {
         if let Some(code) = claim(cli, &client, &hosts, token, &manifest.manifest.name).await? {
-            return Ok(code);
+            return Ok((code, placement));
         }
     }
 
@@ -380,7 +622,7 @@ pub async fn submit(
     .await?;
 
     if !args.drain {
-        return submit_without_drain(
+        let code = submit_without_drain(
             cli,
             config,
             &client,
@@ -392,12 +634,53 @@ pub async fn submit(
             args.allow_degraded,
             host_sets.clone(),
         )
-        .await;
+        .await?;
+        return Ok((code, placement));
     }
 
+    let code = drain_submitted(
+        cli,
+        config,
+        hosts_for,
+        &client,
+        &hosts,
+        &manifest,
+        &planned,
+        &observer,
+        DrainSettings {
+            max_parallel,
+            allow_degraded: args.allow_degraded,
+            host_sets,
+        },
+    )
+    .await?;
+    Ok((code, placement))
+}
+
+/// The three things a submit decides before draining, kept together so the
+/// drain half can be its own function.
+struct DrainSettings {
+    max_parallel: usize,
+    allow_degraded: bool,
+    host_sets: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+}
+
+/// Drains a submitted manifest to completion, then runs its `sync_after` hooks.
+#[allow(clippy::too_many_arguments)]
+async fn drain_submitted(
+    cli: &crate::Cli,
+    config: &spacedeck::Config,
+    hosts_for: &dyn Fn(&str) -> Result<Vec<Host>, String>,
+    client: &JobClient<'_>,
+    hosts: &[Host],
+    manifest: &Manifest,
+    planned: &[spacedeck::PlannedJob],
+    observer: &Printer,
+    settings: DrainSettings,
+) -> Result<ExitCode, String> {
     let options = DrainOptions {
-        max_parallel,
-        allow_degraded: args.allow_degraded,
+        max_parallel: settings.max_parallel,
+        allow_degraded: settings.allow_degraded,
         log_cap_bytes: manifest
             .manifest
             .log_cap_bytes
@@ -407,9 +690,9 @@ pub async fn submit(
         wait_for_completion: true,
         env_passthrough: config.defaults.env_passthrough.clone(),
         max_tenants: Some(config.limits.max_tenants),
-        host_sets: host_sets.clone(),
+        host_sets: settings.host_sets,
     };
-    let report = schedule::drain(&client, &hosts, &manifest, &planned, &options, &observer)
+    let report = schedule::drain(client, hosts, manifest, planned, &options, observer)
         .await
         .map_err(|e| e.to_string())?;
     summarise(cli.json, "submit", &report, planned.len());
@@ -444,64 +727,29 @@ fn print_already_placed(existing: &[(String, spacedeck::job::JobMeta, spacedeck:
     }
 }
 
-/// A host list, and which hosts each `on` expression resolved to.
-type PlacementScope = (
-    Vec<Host>,
-    std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
-);
+/// What a mutating verb resolved before it acted, for the audit trail.
+///
+/// `submit` and `sync` used to record `hosts: []`. The audit log therefore
+/// could not answer "which machines did manifest X place work on" — for the
+/// single most consequential action there is, the one that puts long-running
+/// work on other people's machines — and analysing the log for real fleet
+/// activity had to fall back to guessing from job state. `run` recorded its
+/// host set from the start; these two now do the same.
+#[derive(Debug, Clone, Default)]
+pub struct Placement {
+    /// The host-set expression that was actually used, override included.
+    pub on: String,
+    /// The inventory names it resolved to.
+    pub hosts: Vec<String>,
+}
 
-/// Resolves every distinct `on` a manifest's jobs name, and the hosts they need.
-///
-/// A `[job]` block may narrow placement with its own `on`. `expand` puts the
-/// resolved expression on every planned job and placement ignored it, so a job
-/// saying `on = "edge"` went wherever the manifest's set allowed — an existing
-/// test asserted the override was carried, and nothing acted on it.
-///
-/// Two things come out of this. The map placement filters with, and a host list
-/// widened to the *union* of the manifest's set and every job's: a job whose own
-/// `on` names a machine outside the manifest's set is still a job that has to be
-/// placed somewhere, and a host nobody polled has no capacity to offer.
-///
-/// # Errors
-///
-/// Whatever resolving a host-set expression did.
-fn resolve_job_host_sets(
-    planned: &[spacedeck::PlannedJob],
-    manifest_hosts: &[Host],
-    manifest_expression: &str,
-    hosts_for: &dyn Fn(&str) -> Result<Vec<Host>, String>,
-) -> Result<PlacementScope, String> {
-    use std::collections::{BTreeMap, BTreeSet};
-
-    let mut sets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut hosts = manifest_hosts.to_vec();
-
-    for expression in planned
-        .iter()
-        .map(|job| job.on.clone())
-        .collect::<BTreeSet<_>>()
-    {
-        if expression == manifest_expression {
-            // The ordinary case, and the one worth not paying for: every job
-            // inherits the manifest's set, which is already resolved.
-            sets.insert(
-                expression,
-                manifest_hosts.iter().map(|h| h.name.clone()).collect(),
-            );
-            continue;
-        }
-        let resolved = hosts_for(&expression)?;
-        sets.insert(
-            expression,
-            resolved.iter().map(|h| h.name.clone()).collect(),
-        );
-        for host in resolved {
-            if !hosts.iter().any(|h| h.name == host.name) {
-                hosts.push(host);
-            }
+impl Placement {
+    fn of(on: &str, hosts: &[Host]) -> Self {
+        Self {
+            on: on.to_owned(),
+            hosts: hosts.iter().map(|h| h.name.clone()).collect(),
         }
     }
-    Ok((hosts, sets))
 }
 
 /// Drops finished job directories older than the retention window.
@@ -925,6 +1173,42 @@ pub async fn list(
     retention_days: u32,
     concurrency: usize,
 ) -> Result<ExitCode, String> {
+    if !args.watch {
+        return list_once(cli, args, hosts, retention_days, concurrency).await;
+    }
+    let interval = crate::parse_duration(&args.interval)
+        .map_err(|e| format!("--interval {}: {e}", args.interval))?;
+    loop {
+        tokio::select! {
+            // Ctrl-C is how a watch ends, so it is an outcome rather than a
+            // death: the default disposition would kill the process mid-stream,
+            // leaving an NDJSON reader without the closing summary it waits for
+            // and the shell reporting 130 rather than the 4 that the CLI spec's table
+            // calls "cancelled by user/signal".
+            () = async {
+                // A tick that fails is said, not swallowed: a watch that loops
+                // silently over a broken transport looks like a fleet with no
+                // jobs. It keeps going, because the next tick may answer.
+                if let Err(message) = list_once(cli, args, hosts, retention_days, concurrency).await {
+                    eprintln!("spacedeck: {message}");
+                }
+                tokio::time::sleep(interval).await;
+            } => {}
+            _ = tokio::signal::ctrl_c() => {
+                close_stream(cli, hosts.len());
+                return Ok(ExitCode::Cancelled);
+            }
+        }
+    }
+}
+
+async fn list_once(
+    cli: &crate::Cli,
+    args: &JobsArgs,
+    hosts: &[Host],
+    retention_days: u32,
+    concurrency: usize,
+) -> Result<ExitCode, String> {
     let transport = crate::transport_for(cli)?;
     let client = JobClient::new(&transport);
 
@@ -1010,42 +1294,14 @@ pub async fn list(
             })
         );
     } else {
-        if rows.is_empty() {
-            // A job that has finished has left the active index, so somebody
-            // who just watched a drain succeed and then typed `jobs` is told
-            // "no jobs" about the very thing they ran. The default is right —
-            // reading every job directory on every host to answer the common
-            // question would be the wrong trade — but it is only right if the
-            // empty answer says what it did not look at.
-            if args.all {
-                println!("no jobs");
-            } else {
-                println!("no active jobs (finished ones are listed by `jobs --all`)");
-            }
-        }
-        for row in &rows {
-            println!(
-                "{}  {:<12}  {:<10}  {}",
-                row.id,
-                row.host,
-                row.status.to_string(),
-                row.tag.as_deref().unwrap_or("-")
-            );
-        }
-        for (host, job) in &foreign {
-            println!(
-                "{}  {host:<12}  {:<10}  (user {})",
-                job.job_id, job.status, job.owner
-            );
-        }
-        if denied_total > 0 {
-            // Said out loud, because "no other users" and "I could not read
-            // their home directories" look identical otherwise.
-            println!(
-                "{denied_total} home director{} could not be read; other users may have jobs here",
-                if denied_total == 1 { "y" } else { "ies" }
-            );
-        }
+        print_job_listing(
+            args,
+            &rows,
+            &foreign,
+            denied_total,
+            unreachable,
+            hosts.len(),
+        );
     }
 
     // A query that succeeded exits 0 whatever the jobs did: otherwise an agent
@@ -1058,15 +1314,108 @@ pub async fn list(
     })
 }
 
+/// The wall clock, in milliseconds since the Unix epoch.
+///
+/// A job id carries the moment it was minted, so dating a listing needs a
+/// `now` and nothing else — no round trip, and no per-job read of the kind
+/// The design exists to avoid.
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// One age cell: the span, or a dash when the id does not say.
+fn age_column(seconds: Option<u64>) -> String {
+    seconds.map_or_else(|| "-".to_owned(), spacedeck::job::short_span)
+}
+
+/// The human form of a job listing: the rows, then every way the listing may
+/// be incomplete, each said out loud.
+fn print_job_listing(
+    args: &JobsArgs,
+    rows: &[JobListRow],
+    foreign: &[(String, spacedeck::launch::ForeignJob)],
+    denied_total: u32,
+    unreachable: usize,
+    host_count: usize,
+) {
+    if rows.is_empty() {
+        // A job that has finished has left the active index, so somebody
+        // who just watched a drain succeed and then typed `jobs` is told
+        // "no jobs" about the very thing they ran. The default is right —
+        // reading every job directory on every host to answer the common
+        // question would be the wrong trade — but it is only right if the
+        // empty answer says what it did not look at.
+        if args.all {
+            println!("no jobs");
+        } else {
+            println!("no active jobs (finished ones are listed by `jobs --all`)");
+        }
+    }
+    if !rows.is_empty() || !foreign.is_empty() {
+        // A header, as every other table this tool prints has. Without one,
+        // the third column of a job listing is a status only because the
+        // reader already knew, and the age column below would be a bare
+        // number with nothing saying what it counts.
+        println!(
+            "{:<29}  {:<12}  {:<10}  {:>4}  TAG",
+            "JOB ID", "HOST", "STATUS", "AGE"
+        );
+    }
+    let now_ms = now_unix_ms();
+    for row in rows {
+        println!(
+            "{:<29}  {:<12}  {:<10}  {:>4}  {}",
+            row.id.to_string(),
+            row.host,
+            row.status.to_string(),
+            age_column(row.id.age_seconds(now_ms)),
+            row.tag.as_deref().unwrap_or("-")
+        );
+    }
+    for (host, job) in foreign {
+        // Another user's id is text this client has never validated, so it is
+        // dated only when it decodes as one of ours. A foreign job tree may
+        // hold anything.
+        let age = spacedeck::job::JobId::parse(&job.job_id)
+            .ok()
+            .and_then(|id| id.age_seconds(now_ms));
+        println!(
+            "{:<29}  {host:<12}  {:<10}  {:>4}  (user {})",
+            job.job_id,
+            job.status,
+            age_column(age),
+            job.owner
+        );
+    }
+    if denied_total > 0 {
+        // Said out loud, because "no other users" and "I could not read
+        // their home directories" look identical otherwise.
+        println!(
+            "{denied_total} home director{} could not be read; other users may have jobs here",
+            if denied_total == 1 { "y" } else { "ies" }
+        );
+    }
+    // Likewise for the hosts that answered nothing. The JSON form has
+    // carried this count from the start; the human one said "no active
+    // jobs" over a fleet with four hosts down, which reads as an idle
+    // fleet rather than a half-visible one, and a job on a rebooting host
+    // simply disappears from the list.
+    if unreachable > 0 {
+        println!("{unreachable} of {host_count} host(s) unreachable; their jobs are not listed");
+    }
+}
+
 /// `spacedeck job <id>`.
 ///
 /// # Errors
 ///
 /// When the job cannot be found on any host in the set.
 pub async fn show(cli: &crate::Cli, args: &JobArgs, hosts: &[Host]) -> Result<ExitCode, String> {
-    let id = parse_id(&args.id)?;
     let transport = crate::transport_for(cli)?;
     let client = JobClient::new(&transport);
+    let id = resolve_job_id(cli, &client, hosts, &args.id, &args.on).await?;
 
     let Some((host, status)) = locate(&client, hosts, &id).await else {
         return Err(format!("no job {id} on any host matching {}", args.on));
@@ -1134,9 +1483,9 @@ pub async fn show(cli: &crate::Cli, args: &JobArgs, hosts: &[Host]) -> Result<Ex
 ///
 /// When the job cannot be found, or a read fails.
 pub async fn logs(cli: &crate::Cli, args: &LogArgs, hosts: &[Host]) -> Result<ExitCode, String> {
-    let id = parse_id(&args.id)?;
     let transport = crate::transport_for(cli)?;
     let client = JobClient::new(&transport);
+    let id = resolve_job_id(cli, &client, hosts, &args.id, &args.on).await?;
 
     let Some((host, mut status)) = locate(&client, hosts, &id).await else {
         return Err(format!("no job {id} on any host matching {}", args.on));
@@ -1251,11 +1600,19 @@ pub async fn cancel(
 
     // Resolve the selector into a list of (host, job) first, whichever form it
     // took. Everything after this point is the same for one job and for fifty.
-    let targets = resolve_cancel_targets(&client, args, hosts).await?;
+    let targets = resolve_cancel_targets(cli, &client, args, hosts).await?;
+    // What a single-id selector actually resolved to. A prefix is the operator's
+    // shorthand; the sentence that reads a cancel back should name the job that
+    // would stop, not the six characters that found it.
+    let named = args
+        .id
+        .as_ref()
+        .and_then(|_| targets.first())
+        .map(|(_, id)| id);
     if targets.is_empty() {
         return Err(format!(
             "nothing to cancel: {} matched no running job on {}",
-            selector_description(args),
+            selector_description(args, named),
             args.on
         ));
     }
@@ -1272,7 +1629,7 @@ pub async fn cancel(
                     "ok": true,
                     "command": "cancel",
                     "plan": {
-                        "selector": selector_description(args),
+                        "selector": selector_description(args, named),
                         "grace_secs": args.grace,
                         "jobs": targets.iter().map(|(host, id)| serde_json::json!({
                             "host": host.name,
@@ -1285,7 +1642,7 @@ pub async fn cancel(
             println!(
                 "would cancel {} job(s) for {}, {}s grace:",
                 targets.len(),
-                selector_description(args),
+                selector_description(args, named),
                 args.grace
             );
             for (host, id) in &targets {
@@ -1347,7 +1704,12 @@ pub async fn cancel(
 }
 
 /// How the selector reads back, for a message that names what was asked for.
-fn selector_description(args: &CancelArgs) -> String {
+fn selector_description(args: &CancelArgs, resolved: Option<&JobId>) -> String {
+    // The resolved id when there is one, so a prefix reads back as the job it
+    // named rather than as itself.
+    if let Some(id) = resolved {
+        return format!("job {id}");
+    }
     if let Some(id) = &args.id {
         return format!("job {id}");
     }
@@ -1380,12 +1742,15 @@ fn selector_description(args: &CancelArgs) -> String {
 /// three jobs on one named host took 3.6 s, and the same cancel across `@all`
 /// had not returned after ten minutes.
 async fn resolve_cancel_targets<'h>(
+    cli: &crate::Cli,
     client: &JobClient<'_>,
     args: &CancelArgs,
     hosts: &'h [Host],
 ) -> Result<Vec<(&'h Host, JobId)>, String> {
     if let Some(raw) = &args.id {
-        let id = parse_id(raw)?;
+        // Resolved before the plan is drawn, so the confirmation names the job
+        // that would actually be stopped rather than the prefix that was typed.
+        let id = resolve_job_id(cli, client, hosts, raw, &args.on).await?;
         let Some((host, _status)) = locate(client, hosts, &id).await else {
             return Err(format!("no job {id} on any host matching {}", args.on));
         };
@@ -1507,7 +1872,7 @@ pub async fn sync(
     args: &SyncArgs,
     config: &spacedeck::Config,
     hosts_for: &dyn Fn(&str) -> Result<Vec<Host>, String>,
-) -> Result<ExitCode, String> {
+) -> Result<(ExitCode, Placement), String> {
     use spacedeck::sync::{self, Direction};
 
     let profile = sync::lookup(&config.sync, &args.profile).map_err(|e| e.to_string())?;
@@ -1521,6 +1886,7 @@ pub async fn sync(
     if hosts.is_empty() {
         return Err(format!("{expression} matched no hosts"));
     }
+    let placement = Placement::of(&expression, &hosts);
 
     if args.watch {
         if profile.direction != Direction::Push {
@@ -1547,7 +1913,7 @@ pub async fn sync(
         // death: without this the default disposition killed the process, no
         // closing `summary` was written, and the exit code was the shell's 130
         // rather than the 4 that the CLI spec's table calls "cancelled by user/signal".
-        return tokio::select! {
+        let code = tokio::select! {
             result = sync::watch(&paths, || async {
                 let _ = run_profile(cli, &args.profile, profile, &hosts, false, config.defaults.max_concurrent).await;
             }) => result.map(|()| ExitCode::Success).map_err(|e| e.to_string()),
@@ -1555,10 +1921,11 @@ pub async fn sync(
                 close_stream(cli, hosts.len());
                 Ok(ExitCode::Cancelled)
             }
-        };
+        }?;
+        return Ok((code, placement));
     }
 
-    run_profile(
+    let code = run_profile(
         cli,
         &args.profile,
         profile,
@@ -1566,7 +1933,8 @@ pub async fn sync(
         args.plan,
         config.defaults.max_concurrent,
     )
-    .await
+    .await?;
+    Ok((code, placement))
 }
 
 /// Writes the `summary` line that closes an NDJSON stream.
@@ -1778,6 +2146,11 @@ async fn run_profile(
 /// that does not exist anywhere — so the second case keeps rsync's own words
 /// rather than being softened into "nothing there yet".
 fn report_transfers(outcomes: &[spacedeck::sync::TransferOutcome], all_absent: bool) {
+    // Parsed at most once, and only if some host's failure turns out to be a
+    // name rather than a machine. A fan-out where every host is off would
+    // otherwise re-read and re-parse `~/.ssh/config` once per host to print a
+    // hint that depends on none of them.
+    let mut ssh_config: Option<(std::path::PathBuf, spacedeck::ssh::SshConfigFile)> = None;
     for outcome in outcomes {
         if outcome.ok() {
             let files = outcome
@@ -1789,6 +2162,20 @@ fn report_transfers(outcomes: &[spacedeck::sync::TransferOutcome], all_absent: b
         } else if outcome.unreachable() {
             // One line, like every other verb gives for a machine that is off.
             println!("{}: {}", outcome.host, outcome.unreachable_reason());
+            // Except when the failure was a name, not a machine. Then the fact
+            // worth printing is that spacedeck's own host table has an answer
+            // and rsync's does not, which is otherwise invisible: `run` reaches
+            // the host, `sync` does not, and ssh's message blames the name.
+            if let Some(alias) = outcome.alias_unresolved() {
+                let (path, ssh) = ssh_config.get_or_insert_with(|| {
+                    let path = spacedeck::ssh::user_config_path();
+                    let parsed = spacedeck::ssh::SshConfigFile::load(&path);
+                    (path, parsed)
+                });
+                if let Some(hint) = spacedeck::sync::alias_resolution_hint(alias, ssh, path) {
+                    println!("{}: {hint}", outcome.host);
+                }
+            }
         } else {
             println!(
                 "{}: rsync exited {} {}",
@@ -1918,7 +2305,11 @@ pub async fn resume(
         max_tenants: Some(config.limits.max_tenants),
         host_sets: host_sets.clone(),
     };
-    let observer = Printer { json: cli.json };
+    let observer = Printer {
+        json: cli.json,
+        job_done: config.hooks.job_done.clone(),
+        hook_reported: std::sync::atomic::AtomicBool::new(false),
+    };
     let report = schedule::drain(&client, &hosts, &manifest, &remaining, &options, &observer)
         .await
         .map_err(|e| e.to_string())?;
@@ -2569,6 +2960,70 @@ mod tests {
     use super::death_event;
     use spacedeck::gang::OnWorkerExit;
 
+    #[test]
+    fn a_prefix_is_taken_however_it_was_typed() {
+        // All four spellings of the same eight characters, because the text is
+        // being retyped off a screen.
+        for text in ["01M1EGR1", "01m1egr1", "sd-01M1EGR1", "sd-01m1egr1"] {
+            assert_eq!(
+                super::as_id_prefix(text).as_deref(),
+                Some("01M1EGR1"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn text_that_could_not_start_an_id_is_not_treated_as_a_prefix() {
+        // Each of these has to reach the strict parser's error rather than a
+        // fleet scan that will find nothing: a traversal attempt is the case
+        // `JobId::parse` exists for, and "" would otherwise match every job.
+        for text in ["", "sd-", "../etc", "sd-../..", "01M1-EGR1", "01m1 egr1"] {
+            assert_eq!(super::as_id_prefix(text), None, "{text}");
+        }
+
+        // A whole id is not a prefix either — it is handled before this, and
+        // admitting it here would turn the one free lookup into a fleet scan.
+        assert_eq!(super::as_id_prefix("sd-01M1EGR1YHKYJP90VW9KK3DS2K"), None);
+    }
+
+    #[test]
+    fn an_ambiguous_prefix_names_candidates_without_filling_the_screen() {
+        let matches: Vec<(String, spacedeck::job::JobId, spacedeck::job::JobStatus)> = (0..21)
+            .map(|n| {
+                // Six characters of shared prefix, then twenty that differ.
+                let id =
+                    spacedeck::job::JobId::parse(&format!("sd-01M1FH{:0>20}", format!("{n:X}")))
+                        .unwrap();
+                (
+                    "fieldnode".to_owned(),
+                    id,
+                    spacedeck::job::JobStatus::Exited(0),
+                )
+            })
+            .collect();
+
+        let message = super::ambiguous("01M1FH", &matches);
+        assert!(message.starts_with("sd-01M1FH names 21 jobs:"), "{message}");
+        assert_eq!(
+            message.lines().filter(|l| l.starts_with("  sd-")).count(),
+            8,
+            "a fifty-point sweep must not answer with fifty lines"
+        );
+        assert!(message.contains("...and 13 more"), "{message}");
+        assert!(
+            message.ends_with("give enough of an id to tell them apart"),
+            "the sentence saying what to do is the last thing read"
+        );
+    }
+
+    #[test]
+    fn an_age_cell_says_unknown_rather_than_guessing() {
+        assert_eq!(super::age_column(Some(0)), "0s");
+        assert_eq!(super::age_column(Some(3600)), "1h");
+        assert_eq!(super::age_column(None), "-");
+    }
+
     // A gang where every rank exited zero used to announce "killing the gang"
     // once per rank, and then say it was complete.
     #[test]
@@ -2597,6 +3052,99 @@ mod tests {
     }
 
     use super::*;
+
+    fn test_host(name: &str) -> Host {
+        Host {
+            name: name.to_string(),
+            addr: name.to_string(),
+            peer_addr: None,
+            tags: Vec::new(),
+            gpus: 0,
+            slots: 1,
+            strict_gpu: false,
+            path: None,
+            state_root: None,
+        }
+    }
+
+    /// `--on` moves placement, and the candidate list is exactly what it names.
+    ///
+    /// The bug this pins: `submit --on fieldnode` against a manifest saying
+    /// `on = "edge"` ran the job on `edge` and printed `fieldnode` among the
+    /// candidates. Overriding the *host lookup* alone is not enough, because
+    /// `expand` copies `manifest.on` onto every planned job and the scheduler
+    /// filters candidates by that copy. The override has to reach the manifest
+    /// before expansion, which is what `submit` now does.
+    #[test]
+    fn an_on_override_moves_placement_and_the_candidate_list() {
+        let text = r#"
+[manifest]
+name = "ontest"
+on = "edge"
+
+[job]
+command = ["true"]
+"#;
+        let mut manifest = Manifest::from_toml(text).expect("manifest parses");
+        assert_eq!(manifest.manifest.on, "edge");
+
+        // What `submit` does with `--on fieldnode`.
+        manifest.manifest.on = "fieldnode".to_string();
+        let planned = manifest.expand(64).expect("expands");
+        assert_eq!(planned.len(), 1);
+        assert_eq!(
+            planned[0].on, "fieldnode",
+            "the planned job carries the override, so the scheduler's filter agrees with it"
+        );
+
+        let fieldnode = vec![test_host("fieldnode")];
+        let (hosts, sets) =
+            resolve_job_host_sets(&planned, &fieldnode, "fieldnode", &|expression| {
+                panic!("no second resolution should be needed, got {expression}")
+            })
+            .expect("resolves");
+        assert_eq!(
+            hosts.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(),
+            vec!["fieldnode"],
+            "the candidate pool is the override's hosts, not the union with the file's"
+        );
+        assert_eq!(
+            sets["fieldnode"].iter().collect::<Vec<_>>(),
+            vec!["fieldnode"]
+        );
+    }
+
+    /// A `[job]` block's own `on` survives the manifest-level override.
+    ///
+    /// `--on` documents itself as overriding *the manifest's* host set. A job
+    /// that names its own machine is a narrower statement, and the candidate
+    /// pool is honestly the union — the job really can land there.
+    #[test]
+    fn a_job_level_on_is_not_overridden_and_widens_the_pool_honestly() {
+        let text = r#"
+[manifest]
+name = "ontest"
+on = "edge"
+
+[job]
+on = "worker01"
+command = ["true"]
+"#;
+        let mut manifest = Manifest::from_toml(text).expect("manifest parses");
+        manifest.manifest.on = "fieldnode".to_string();
+        let planned = manifest.expand(64).expect("expands");
+        assert_eq!(planned[0].on, "worker01");
+
+        let fieldnode = vec![test_host("fieldnode")];
+        let (hosts, _) = resolve_job_host_sets(&planned, &fieldnode, "fieldnode", &|expression| {
+            assert_eq!(expression, "worker01");
+            Ok(vec![test_host("worker01")])
+        })
+        .expect("resolves");
+        let mut names = hosts.iter().map(|h| h.name.as_str()).collect::<Vec<_>>();
+        names.sort_unstable();
+        assert_eq!(names, vec!["fieldnode", "worker01"]);
+    }
 
     fn empty_report() -> schedule::DrainReport {
         schedule::DrainReport {
@@ -2666,7 +3214,7 @@ mod tests {
         ] {
             let sentence = format!(
                 "nothing to cancel: {} matched no running job on {}",
-                selector_description(&args),
+                selector_description(&args, None),
                 args.on
             );
             assert!(sentence.contains(expected), "{sentence}");
@@ -2675,6 +3223,21 @@ mod tests {
                 "{sentence}"
             );
         }
+
+        // A prefix reads back as the job it named. The operator typed six
+        // characters; what would stop is a whole job, and that is what the
+        // sentence they confirm has to say.
+        let typed = CancelArgs {
+            id: Some("01M1EGR1".to_owned()),
+            ..base()
+        };
+        let resolved = spacedeck::job::JobId::parse("sd-01M1EGR1YHKYJP90VW9KK3DS2K").unwrap();
+        assert_eq!(
+            selector_description(&typed, Some(&resolved)),
+            "job sd-01M1EGR1YHKYJP90VW9KK3DS2K"
+        );
+        // And with nothing resolved it still says what was asked for.
+        assert_eq!(selector_description(&typed, None), "job 01M1EGR1");
     }
 
     #[test]

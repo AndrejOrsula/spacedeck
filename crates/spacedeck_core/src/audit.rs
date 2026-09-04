@@ -177,6 +177,54 @@ impl AuditLog {
         &self.path
     }
 
+    /// Reads records back, newest first.
+    ///
+    /// The audit log is a security record of mutating actions, and it is also —
+    /// for free, with no second state file — the answer to "what did I run on
+    /// that host yesterday". Nothing else in the tree keeps command history,
+    /// and the design guarantees no secret is in this file, so reading it is the
+    /// honest way to offer recall rather than starting a parallel store that
+    /// would drift from it.
+    ///
+    /// `filter` decides which records are wanted; `limit` bounds the answer.
+    /// The whole file is read: it is one line per mutating action and grows at
+    /// human speed, so streaming it backwards would be complexity bought for a
+    /// case that does not exist yet.
+    ///
+    /// A malformed line is skipped rather than fatal. A truncated final write,
+    /// or a record from a future schema, must not make history unreadable — the
+    /// file is append-only from several processes and the point of reading it
+    /// is to answer a question, not to validate it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying I/O error. A missing file is not one: a fleet
+    /// nobody has mutated yet has no history, which is an empty answer rather
+    /// than a failure.
+    pub fn read(
+        &self,
+        limit: usize,
+        filter: &dyn Fn(&AuditEntry) -> bool,
+    ) -> std::io::Result<Vec<AuditEntry>> {
+        let text = match std::fs::read_to_string(&self.path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let mut out = Vec::new();
+        for line in text.lines().rev() {
+            if out.len() >= limit {
+                break;
+            }
+            if let Ok(entry) = serde_json::from_str::<AuditEntry>(line) {
+                if filter(&entry) {
+                    out.push(entry);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Appends one record.
     ///
     /// # Errors

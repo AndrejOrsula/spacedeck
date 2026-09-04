@@ -68,6 +68,18 @@ if command -v nvidia-smi >/dev/null 2>&1; then
   echo "gpu_count=$(nvidia-smi -L 2>/dev/null | grep -c '^GPU ')"
 fi
 echo "nproc=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)"
+# The delivery prerequisites. None of them is needed to run a command, which is
+# why they were not here; all of them decide whether anything can be *put on*
+# the host, which is the first question anyone asks of a new machine. `rsync` in
+# particular is a hard requirement of `sync` that surfaced as an rsync error
+# several minutes into a transfer rather than as a probe result.
+# With the user's own bin directories, because a payload runs under sh with no
+# rc file and a chezmoi installed by provisioning lives in ~/.local/bin — which
+# is exactly the host this line would otherwise report as lacking it. The
+# reported `path` line below stays the login PATH, unchanged.
+for tool in rsync curl wget git sudo chezmoi; do
+  PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH" command -v "$tool" >/dev/null 2>&1 && echo "has_$tool=yes" || echo "has_$tool=no"
+done
 echo "path=$PATH"
 echo "home=$HOME"
 "#;
@@ -152,6 +164,15 @@ pub struct Capabilities {
     pub gpu_count: Option<u32>,
     /// Visible processor count.
     pub nproc: u32,
+    /// Which delivery tools the host has, by name.
+    ///
+    /// A map rather than a field each, because the interesting question is
+    /// "what is missing" and the set will grow. Absent keys mean an older probe
+    /// answered, which is a different thing from `false` and is why
+    /// [`Self::lacks`] distinguishes them: a client must not report `rsync`
+    /// missing on a host whose probe predates the question.
+    #[serde(default)]
+    pub tools: BTreeMap<String, bool>,
     /// The PATH a payload would see.
     pub path: String,
     /// The remote home directory.
@@ -218,6 +239,13 @@ impl Capabilities {
             gpu_tool: some("gpu"),
             gpu_count: get("gpu_count").parse().ok(),
             nproc: get("nproc").parse().unwrap_or(1),
+            tools: fields
+                .iter()
+                .filter_map(|(key, value)| {
+                    key.strip_prefix("has_")
+                        .map(|tool| (tool.to_owned(), *value == "yes"))
+                })
+                .collect(),
             path: get("path").to_owned(),
             home: get("home").to_owned(),
         }
@@ -321,7 +349,49 @@ impl Capabilities {
                     .to_owned(),
             );
         }
+        // Delivery, last, because none of it stops a command running — and all
+        // of it stops something being *put on* the machine, which is the first
+        // thing anyone does to a new one.
+        if self.lacks("rsync") {
+            out.push(
+                "no rsync: every `sync` profile fails here, and the failure arrives as an \
+                 rsync error several minutes into a transfer rather than as a refusal. \
+                 install it before adding this host to a profile's host set"
+                    .to_owned(),
+            );
+        }
+        if self.lacks("curl") && self.lacks("wget") {
+            out.push(
+                "neither curl nor wget: this host cannot fetch an installer, so anything \
+                 bootstrapped from a URL has to be delivered to it instead"
+                    .to_owned(),
+            );
+        }
+        if self.lacks("git") {
+            out.push(
+                "no git: this host cannot clone a repository, so code has to reach it by \
+                 `sync` rather than by a pull"
+                    .to_owned(),
+            );
+        }
         out
+    }
+
+    /// Whether the probe positively reported a tool as absent.
+    ///
+    /// `false` for a host whose probe predates the question, which is a
+    /// different thing from a host that answered "no". Reporting the two the
+    /// same way would make every host on an older client look broken the day
+    /// the probe grew a line.
+    #[must_use]
+    pub fn lacks(&self, tool: &str) -> bool {
+        self.tools.get(tool) == Some(&false)
+    }
+
+    /// Whether the probe positively reported a tool as present.
+    #[must_use]
+    pub fn has(&self, tool: &str) -> bool {
+        self.tools.get(tool) == Some(&true)
     }
 }
 
@@ -512,6 +582,47 @@ home=/home/user
         assert_eq!(c.base64_decode_flag.as_deref(), Some("-d"));
         assert_eq!(c.job_support(), JobSupport::Supported);
         assert!(c.warnings().is_empty(), "{:?}", c.warnings());
+    }
+
+    /// The delivery prerequisites are reported, and an older probe is not
+    /// mistaken for a host that answered "no".
+    ///
+    /// `config check` has to be able to name a host that cannot be synced to
+    /// *before* a transfer is attempted — an rsync error several minutes in is
+    /// not a probe result. And the probe grew this line after hosts were
+    /// already in the field, so a fixture with no `has_*` keys at all must
+    /// produce no delivery warnings rather than five.
+    #[test]
+    fn the_delivery_prerequisites_are_reported_and_an_older_probe_is_not() {
+        let with = Capabilities::parse(&format!(
+            "{LINUX}has_rsync=no\nhas_curl=yes\nhas_wget=no\nhas_git=no\nhas_sudo=no\nhas_chezmoi=no\n"
+        ));
+        assert!(with.lacks("rsync"));
+        assert!(with.has("curl"));
+        let warnings = with.warnings();
+        assert!(
+            warnings.iter().any(|w| w.contains("no rsync")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("no git")),
+            "{warnings:?}"
+        );
+        // curl is present, so the fetcher warning must not fire on wget alone.
+        assert!(
+            !warnings.iter().any(|w| w.contains("neither curl nor wget")),
+            "{warnings:?}"
+        );
+
+        let older = Capabilities::parse(LINUX);
+        assert!(older.tools.is_empty());
+        assert!(!older.lacks("rsync"), "an unanswered question is not a no");
+        assert!(!older.has("rsync"), "and it is not a yes either");
+        assert!(
+            older.warnings().is_empty(),
+            "a host probed by an older client must not look broken: {:?}",
+            older.warnings()
+        );
     }
 
     #[test]

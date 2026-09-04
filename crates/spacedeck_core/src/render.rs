@@ -139,9 +139,31 @@ pub struct Script {
     /// can read it. Secret values travel as channel data on stdin instead,
     /// which the encoding in [`WireCommand`] deliberately leaves free.
     pub env: Vec<(String, String)>,
+    /// Environment values delivered on stdin rather than inside the script.
+    ///
+    /// This is the path for anything that must not be readable by another user
+    /// on the target. [`Self::env`] is rendered into the script, the
+    /// script is base64-encoded into the SSH exec command string, and that
+    /// string is the remote process's `/proc/<pid>/cmdline` — mode 0444. These
+    /// values travel as channel data instead, are read by a prologue the script
+    /// carries, and never appear in any argv on either machine.
+    ///
+    /// The cost, stated because it is a real one: the command's own stdin is
+    /// consumed up to the terminator, so a payload that reads from stdin gets
+    /// what is left, which is nothing. Every value is base64-encoded on the
+    /// wire, so a value may hold any bytes except that trailing newlines are
+    /// lost to command substitution.
+    pub secret_env: Vec<(String, String)>,
     /// The command to run, as an argv array. Element zero is the program.
     pub argv: Vec<String>,
 }
+
+/// The line that ends the stdin environment block.
+///
+/// Deliberately not a byte count: a length prefix has to agree with what the
+/// far side counts, and a terminator only has to be unambiguous. Base64 has no
+/// underscores, so no encoded value can contain this line.
+const STDIN_ENV_END: &str = "__spacedeck_env_end__";
 
 impl Script {
     /// Creates a script that runs `argv` with no directory or environment
@@ -150,6 +172,7 @@ impl Script {
         Self {
             cwd: None,
             env: Vec::new(),
+            secret_env: Vec::new(),
             argv: argv.into_iter().map(Into::into).collect(),
         }
     }
@@ -168,6 +191,39 @@ impl Script {
         self
     }
 
+    /// Adds one environment assignment delivered on stdin.
+    #[must_use]
+    pub fn with_secret_env<K: Into<String>, V: Into<String>>(mut self, key: K, value: V) -> Self {
+        self.secret_env.push((key.into(), value.into()));
+        self
+    }
+
+    /// The bytes to write to the remote command's stdin, if any.
+    ///
+    /// One `NAME base64value` line per assignment, then a terminator. Empty
+    /// when nothing is delivered this way, so the ordinary path still leaves
+    /// stdin untouched.
+    ///
+    /// # Errors
+    ///
+    /// [`RenderError::InvalidEnvName`] for a name `export` could not accept.
+    pub fn stdin_payload(&self) -> Result<Option<Vec<u8>>, RenderError> {
+        if self.secret_env.is_empty() {
+            return Ok(None);
+        }
+        let mut out = String::new();
+        for (key, value) in &self.secret_env {
+            if !is_portable_env_name(key) {
+                return Err(RenderError::InvalidEnvName { name: key.clone() });
+            }
+            let encoded = base64::engine::general_purpose::STANDARD.encode(value.as_bytes());
+            let _ = writeln!(out, "{key} {encoded}");
+        }
+        out.push_str(STDIN_ENV_END);
+        out.push('\n');
+        Ok(Some(out.into_bytes()))
+    }
+
     /// Renders the script as POSIX `sh` source.
     ///
     /// # Errors
@@ -177,11 +233,43 @@ impl Script {
     /// a portable name — a name containing `=` or a shell metacharacter would
     /// otherwise turn an assignment into a second command.
     pub fn render(&self) -> Result<String, RenderError> {
+        self.render_with(&WireCommand::default().decoder)
+    }
+
+    /// The same, with the decoder spelling the target actually has.
+    ///
+    /// Only matters when [`Self::secret_env`] is in use: the prologue decodes
+    /// each value on the target, and `base64 -d` is `-D` on older BSD
+    /// userlands, which is a capability the probe settles.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::render`].
+    pub fn render_with(&self, decoder: &[String]) -> Result<String, RenderError> {
         if self.argv.is_empty() {
             return Err(RenderError::EmptyArgv);
         }
         let mut out = String::new();
         out.push_str("set -e\n");
+        if !self.secret_env.is_empty() {
+            // Read before `cd`, so a failure to enter the directory does not
+            // leave the values sitting unread in the channel.
+            //
+            // `while read` rather than a count: the loop stops at a terminator
+            // it cannot be fooled about, and POSIX `read` on a pipe does not
+            // consume past the newline, so whatever follows still belongs to
+            // the payload. The names are checked here as well as when the
+            // payload is built, because this script runs against whatever
+            // arrives — a name is the one part of a stdin line that becomes
+            // shell syntax.
+            let decoder = decoder.join(" ");
+            let _ = writeln!(
+                out,
+                "while IFS=' ' read -r __sd_name __sd_value; do\n                   [ \"$__sd_name\" = {} ] && break\n                   case \"$__sd_name\" in [!A-Za-z_]*|*[!A-Za-z0-9_]*) \
+                 echo \"spacedeck: refusing environment name $__sd_name\" >&2; exit 1 ;; esac\n                   export \"$__sd_name=$(printf %s \"$__sd_value\" | {decoder})\"\n                 done\nunset __sd_name __sd_value",
+                sh_quote(STDIN_ENV_END)
+            );
+        }
         if let Some(cwd) = &self.cwd {
             let _ = writeln!(out, "cd -- {}", sh_quote(cwd));
         }
@@ -274,7 +362,7 @@ impl WireCommand {
     ///
     /// Propagates any [`RenderError`] from [`Script::render`].
     pub fn render_script(&self, script: &Script) -> Result<String, RenderError> {
-        Ok(self.render(&script.render()?))
+        Ok(self.render(&script.render_with(&self.decoder)?))
     }
 }
 
@@ -284,6 +372,81 @@ mod tests {
     use std::process::Command;
 
     use super::*;
+
+    /// A `secret_env` value reaches the process and appears in no command line.
+    ///
+    /// The claim, made checkable. `Script::env` is rendered into the script,
+    /// the script is base64-encoded into the SSH exec command string, and that
+    /// string is the remote process's `/proc/<pid>/cmdline` at mode 0444 — so on
+    /// a shared host every other user can read it. These values travel as
+    /// channel data instead. The assertion that matters is the second one:
+    /// the value is nowhere in the wire command.
+    #[test]
+    fn a_stdin_environment_value_arrives_and_is_in_no_command_line() {
+        use std::io::Write as _;
+
+        const SECRET: &str = "hunter2 with a space and a 'quote'";
+        let script =
+            Script::new(["sh", "-c", "printf %s \"$TOKEN\""]).with_secret_env("TOKEN", SECRET);
+
+        let wire = WireCommand::default();
+        let command = wire.render_script(&script).unwrap();
+        assert!(
+            !command.contains("hunter2"),
+            "the value must not be in the exec command string: {command}"
+        );
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(
+                command
+                    .split('=')
+                    .nth(1)
+                    .unwrap()
+                    .split(' ')
+                    .next()
+                    .unwrap(),
+            )
+            .unwrap();
+        let source = String::from_utf8(decoded).unwrap();
+        assert!(
+            !source.contains("hunter2"),
+            "nor in the script it decodes to: {source}"
+        );
+
+        let payload = script.stdin_payload().unwrap().expect("there is a payload");
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(&source)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(&payload).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), SECRET);
+    }
+
+    /// An ordinary script still leaves stdin alone.
+    #[test]
+    fn a_script_with_no_stdin_environment_has_no_payload_and_no_prologue() {
+        let script = Script::new(["true"]);
+        assert_eq!(script.stdin_payload().unwrap(), None);
+        assert!(!script.render().unwrap().contains("__sd_name"));
+    }
+
+    /// A name that is not a POSIX name is refused rather than escaped.
+    #[test]
+    fn a_stdin_environment_name_that_is_not_a_name_is_refused() {
+        let script = Script::new(["true"]).with_secret_env("NOT A NAME", "x");
+        assert!(matches!(
+            script.stdin_payload(),
+            Err(RenderError::InvalidEnvName { .. })
+        ));
+    }
 
     #[test]
     fn quoting_wraps_an_ordinary_word_in_single_quotes() {

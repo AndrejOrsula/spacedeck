@@ -570,6 +570,69 @@ async fn read_capacity<'a>(client: &JobClient<'_>, hosts: &'a [Host]) -> Vec<Can
     out
 }
 
+/// A candidate pool, and which hosts each job-level `on` expression names.
+pub type PlacementScope = (
+    Vec<Host>,
+    BTreeMap<String, std::collections::BTreeSet<String>>,
+);
+
+/// Resolves every job-level `on` in a planned set, and widens the pool to
+/// match.
+///
+/// A job may name its own host set, narrower or wider than the manifest's.
+/// [`drain`] filters candidates by [`DrainOptions::host_sets`], so a face that
+/// leaves that map empty places such a job anywhere the manifest's set reaches
+/// — which is the 4.1 class of bug, from the other side. In the core rather
+/// than in one face so that the CLI and the MCP server cannot disagree about
+/// where a job is allowed to land.
+///
+/// `manifest_hosts` is what `manifest_expression` already resolved to; jobs
+/// inheriting that expression get exactly that set, unresolved again, so an
+/// operator's `--on` narrowing holds. Every other expression goes through
+/// `hosts_for`, and its hosts join the pool.
+///
+/// # Errors
+///
+/// Whatever `hosts_for` returns for an expression it cannot resolve.
+pub fn resolve_job_host_sets(
+    planned: &[PlannedJob],
+    manifest_hosts: &[Host],
+    manifest_expression: &str,
+    hosts_for: &dyn Fn(&str) -> Result<Vec<Host>, String>,
+) -> Result<PlacementScope, String> {
+    use std::collections::BTreeSet;
+
+    let mut sets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut hosts = manifest_hosts.to_vec();
+
+    for expression in planned
+        .iter()
+        .map(|job| job.on.clone())
+        .collect::<BTreeSet<_>>()
+    {
+        if expression == manifest_expression {
+            // The ordinary case, and the one worth not paying for: every job
+            // inherits the manifest's set, which is already resolved.
+            sets.insert(
+                expression,
+                manifest_hosts.iter().map(|h| h.name.clone()).collect(),
+            );
+            continue;
+        }
+        let resolved = hosts_for(&expression)?;
+        sets.insert(
+            expression,
+            resolved.iter().map(|h| h.name.clone()).collect(),
+        );
+        for host in resolved {
+            if !hosts.iter().any(|h| h.name == host.name) {
+                hosts.push(host);
+            }
+        }
+    }
+    Ok((hosts, sets))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {

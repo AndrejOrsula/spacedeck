@@ -199,6 +199,49 @@ pub struct SyncArgs {
     pub plan_token: Option<String>,
 }
 
+/// Arguments for `config_check`.
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct ConfigCheckArgs {
+    /// Host-set expression. Defaults to `@all`.
+    pub hosts: Option<String>,
+}
+
+/// Arguments for `history`.
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct HistoryArgs {
+    /// How many records to return. Defaults to 20, capped at 200.
+    pub limit: Option<usize>,
+    /// Only records naming this host among the ones an action reached.
+    pub host: Option<String>,
+    /// Only this verb.
+    pub action: Option<String>,
+    /// Include actions that were only planned. Off by default.
+    pub plans: Option<bool>,
+    /// Every actor, not only the one running this server. Off by default,
+    /// as the CLI verb's `--all-actors` is.
+    pub all_actors: Option<bool>,
+}
+
+/// Arguments for `plans_revoke`.
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct PlansRevokeArgs {
+    /// The token to revoke.
+    pub plan_token: String,
+}
+
+/// Arguments for `resume`.
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct ResumeArgs {
+    /// The manifest's name, as its `[manifest] name` gives it.
+    pub manifest_id: String,
+    /// Host-set expression to search and place on. Defaults to `@all`.
+    pub hosts: Option<String>,
+    /// Report what is left and place nothing.
+    pub plan: Option<bool>,
+    /// A token from a previous `resume` answer, to confirm it.
+    pub plan_token: Option<String>,
+}
+
 #[rmcp::tool_router]
 impl Spacedeck {
     /// Per-host reachability, load, memory, disk and GPU snapshot.
@@ -697,13 +740,16 @@ impl Spacedeck {
             names.len(),
             names.join(", ")
         );
-        if let Some(plan) = self.gate(
-            "run",
-            args.plan_token.as_ref(),
-            &summary,
-            &names,
-            json!({"hosts": args.hosts, "command": args.command}),
-        )? {
+        if let Some(plan) = self.gate(crate::state::Gate {
+            face: Face::Mcp,
+            action: "run",
+            token: args.plan_token.as_ref(),
+            summary: &summary,
+            on: &args.hosts,
+            argv: args.command.clone(),
+            hosts: &names,
+            payload: json!({"hosts": args.hosts, "command": args.command}),
+        })? {
             return Ok(Json(plan));
         }
 
@@ -775,7 +821,19 @@ impl Spacedeck {
             .hosts
             .clone()
             .unwrap_or_else(|| manifest.manifest.on.clone());
-        let hosts = self.exec_hosts(&expression)?;
+        // The candidate pool is the union of what every planned job can reach,
+        // and `host_sets` is what confines each job to its own `on`. Without
+        // it the drain placed a job that named its own host anywhere the
+        // manifest's set reached — the CLI resolved this from the start and
+        // this face did not, which is two faces disagreeing about where work
+        // is allowed to land.
+        let (hosts, host_sets) = schedule::resolve_job_host_sets(
+            &planned,
+            &self.exec_hosts(&expression)?,
+            &expression,
+            &|on| self.exec_hosts(on).map_err(|e| e.to_string()),
+        )
+        .map_err(|e| ErrorData::invalid_params(e, None))?;
         let names: Vec<String> = hosts.iter().map(|h| h.name.clone()).collect();
 
         // The plan names the job set, not the placement: placement is
@@ -790,13 +848,16 @@ impl Spacedeck {
             names.len(),
             names.join(", ")
         );
-        if let Some(plan) = self.gate(
-            "submit",
-            args.plan_token.as_ref(),
-            &summary,
-            &names,
-            json!({"manifest": args.manifest, "hosts": expression}),
-        )? {
+        if let Some(plan) = self.gate(crate::state::Gate {
+            face: Face::Mcp,
+            action: "submit",
+            token: args.plan_token.as_ref(),
+            summary: &summary,
+            on: &expression,
+            argv: vec![args.manifest.clone()],
+            hosts: &names,
+            payload: json!({"manifest": args.manifest, "hosts": expression}),
+        })? {
             return Ok(Json(plan));
         }
 
@@ -852,6 +913,7 @@ impl Spacedeck {
             // same configuration.
             env_passthrough: self.config().defaults.env_passthrough.clone(),
             max_tenants: Some(self.config().limits.max_tenants),
+            host_sets,
             ..DrainOptions::default()
         };
         let report = schedule::drain(
@@ -900,6 +962,284 @@ impl Spacedeck {
         })))
     }
 
+    /// Whether each host can carry detached jobs, and what it is missing.
+    ///
+    /// The `config check` verb, which had no tool at all — so an agent could
+    /// place work on a host and only then discover that it has no `setsid`, or
+    /// push to one that has no `rsync`. Read-only, and it answers before a
+    /// transfer rather than during one.
+    #[rmcp::tool(annotations(read_only_hint = true))]
+    async fn config_check(
+        &self,
+        Parameters(args): Parameters<ConfigCheckArgs>,
+    ) -> Result<Json<Value>, ErrorData> {
+        let hosts = self.hosts(args.hosts.as_deref().unwrap_or("@all"))?;
+        let reports = spacedeck::capability::probe_all(
+            self.transport(),
+            &hosts,
+            self.config().defaults.max_concurrent,
+        )
+        .await;
+        Ok(Json(json!({
+            "schema": spacedeck::contract::SCHEMA,
+            "hosts": reports,
+        })))
+    }
+
+    /// What was run against this fleet, newest first.
+    ///
+    /// Reads the audit log rather than a second store: every mutating action is
+    /// already one line there, and the design guarantees no secret is, because values
+    /// that must not be readable travel as channel data and never enter argv.
+    /// The question it answers is "what did I run on that host yesterday",
+    /// which an agent otherwise has no way to ask at all.
+    #[rmcp::tool(annotations(read_only_hint = true))]
+    fn history(&self, Parameters(args): Parameters<HistoryArgs>) -> Result<Json<Value>, ErrorData> {
+        let Some(log) = self.audit_log() else {
+            return Ok(Json(json!({
+                "schema": spacedeck::contract::SCHEMA,
+                "records": [],
+                "note": "this server records no audit trail, so it has no history",
+            })));
+        };
+        let plans = args.plans.unwrap_or(false);
+        let limit = args.limit.unwrap_or(20).min(200);
+        let actor = if args.all_actors.unwrap_or(false) {
+            String::new()
+        } else {
+            std::env::var("USER").unwrap_or_default()
+        };
+        let records = log
+            .read(limit, &|entry| {
+                if !plans && entry.plan_only {
+                    return false;
+                }
+                if !actor.is_empty() && entry.actor != actor {
+                    return false;
+                }
+                if let Some(action) = &args.action {
+                    if &entry.action != action {
+                        return false;
+                    }
+                }
+                if let Some(host) = &args.host {
+                    if !entry.hosts.iter().any(|h| h == host) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        Ok(Json(json!({
+            "schema": spacedeck::contract::SCHEMA,
+            "records": records,
+        })))
+    }
+
+    /// The plan tokens this fleet has minted and not yet consumed.
+    ///
+    /// An agent that issued a plan and changed its mind had no way to see it,
+    /// let alone withdraw it — so the token sat until it expired, still able to
+    /// authorise the call.
+    #[rmcp::tool(annotations(read_only_hint = true))]
+    fn plans_list(&self) -> Result<Json<Value>, ErrorData> {
+        let pending = self
+            .plans()
+            .pending(spacedeck::plan::now_secs())
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        Ok(Json(json!({
+            "schema": spacedeck::contract::SCHEMA,
+            "plans": pending,
+        })))
+    }
+
+    /// Withdraw a plan token before it is used or expires.
+    ///
+    /// Not destructive in the sense the annotation means: revoking a token
+    /// removes an *authorisation*, so the failure mode is that something does
+    /// not happen. That is the safe direction, and it is why this needs no gate
+    /// of its own.
+    #[rmcp::tool(annotations(read_only_hint = false, destructive_hint = false))]
+    fn plans_revoke(&self, Parameters(args): Parameters<PlansRevokeArgs>) -> Json<Value> {
+        // A missing token is not an error: an agent revoking something that
+        // has already been used, revoked or expired has got the outcome it
+        // wanted, and reporting a failure would invite a retry loop over a
+        // token that will never exist again.
+        let revoked = self.plans().revoke(&args.plan_token).is_ok();
+        self.record(&AuditEntry::new(Face::Mcp, "plans revoke").argv([args.plan_token.clone()]));
+        Json(json!({
+            "schema": spacedeck::contract::SCHEMA,
+            "ok": true,
+            "revoked": revoked,
+            "note": if revoked {
+                "the token can no longer authorise anything"
+            } else {
+                "no such token; it was already used, revoked, or expired"
+            },
+        }))
+    }
+
+    /// Re-adopt a half-drained manifest and place what is left.
+    ///
+    /// The whole point, reachable from an agent: the manifest's text and
+    /// every job it produced live on the targets, so this works from a process
+    /// that has never seen the file. An agent whose session ended mid-drain had
+    /// no way back before this — the jobs kept running, and nothing would ever
+    /// place the rest of the queue.
+    ///
+    /// It places what fits and returns, rather than draining to completion. A
+    /// tool call that blocked for the length of a sweep is not a tool an agent
+    /// can use; poll `job_status`, and call this again for the rest.
+    #[rmcp::tool(annotations(read_only_hint = false, destructive_hint = true))]
+    async fn resume(
+        &self,
+        Parameters(args): Parameters<ResumeArgs>,
+    ) -> Result<Json<Value>, ErrorData> {
+        let expression = args.hosts.clone().unwrap_or_else(|| "@all".to_owned());
+        let hosts = self.exec_hosts(&expression)?;
+        let client = JobClient::new(self.transport());
+
+        let Some((found_on, text)) = client
+            .find_manifest(&hosts, &args.manifest_id)
+            .await
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?
+        else {
+            return Err(ErrorData::invalid_params(
+                format!(
+                    "no stored manifest {:?} on any host matching {expression}; submit it once \
+                     and it becomes resumable",
+                    args.manifest_id
+                ),
+                None,
+            ));
+        };
+        let manifest = Manifest::from_toml(&text).map_err(|e| {
+            ErrorData::internal_error(
+                format!("the manifest stored on {found_on} no longer parses: {e}"),
+                None,
+            )
+        })?;
+        let planned = manifest
+            .expand(self.config().limits.max_jobs_per_manifest)
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        let existing = client
+            .jobs_of_manifest(&hosts, &args.manifest_id)
+            .await
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        let placed: std::collections::BTreeSet<usize> = existing
+            .iter()
+            .filter_map(|(_, meta, _)| meta.axes.get("index").and_then(|i| i.parse().ok()))
+            .collect();
+        let remaining: Vec<_> = planned
+            .iter()
+            .filter(|job| !placed.contains(&job.index))
+            .cloned()
+            .collect();
+
+        if args.plan.unwrap_or(false) || remaining.is_empty() {
+            return Ok(Json(json!({
+                "schema": spacedeck::contract::SCHEMA,
+                "ok": true,
+                "manifest_id": args.manifest_id,
+                "found_on": found_on,
+                "total": planned.len(),
+                "already_placed": existing.len(),
+                "remaining": remaining.len(),
+                "placed_now": 0,
+            })));
+        }
+
+        // The same resolution `submit` does: a job whose own `on` narrows
+        // placement narrows it here too, and `hosts` — the search set — is what
+        // the manifest's own expression means, so an agent's `hosts` argument
+        // narrows where the rest of the queue lands.
+        let (hosts, host_sets) =
+            schedule::resolve_job_host_sets(&remaining, &hosts, &manifest.manifest.on, &|on| {
+                self.exec_hosts(on).map_err(|e| e.to_string())
+            })
+            .map_err(|e| ErrorData::invalid_params(e, None))?;
+        let names: Vec<String> = hosts.iter().map(|h| h.name.clone()).collect();
+
+        // Gated like `submit`, because it is a submit: this places work on
+        // machines, and an agent that had a gated `submit` refused must not
+        // find the same placement ungated one verb over.
+        let summary = format!(
+            "resume manifest {:?}: {} of {} job(s) left, placed among {} candidate host(s) ({}). \
+             Placement is chosen at drain time, so this approves the job set rather \
+             than a host assignment.",
+            args.manifest_id,
+            remaining.len(),
+            planned.len(),
+            names.len(),
+            names.join(", ")
+        );
+        if let Some(plan) = self.gate(crate::state::Gate {
+            face: Face::Mcp,
+            action: "resume",
+            token: args.plan_token.as_ref(),
+            summary: &summary,
+            on: &expression,
+            argv: vec![args.manifest_id.clone()],
+            hosts: &names,
+            payload: json!({"manifest_id": args.manifest_id, "hosts": expression}),
+        })? {
+            return Ok(Json(plan));
+        }
+
+        let max_parallel = manifest
+            .manifest
+            .max_parallel
+            .unwrap_or(self.config().limits.max_running_per_manifest)
+            .min(self.config().limits.max_running_per_manifest);
+        let options = DrainOptions {
+            max_parallel,
+            log_cap_bytes: manifest
+                .manifest
+                .log_cap_bytes
+                .unwrap_or(spacedeck::launch::DEFAULT_LOG_CAP_BYTES),
+            poll_interval: schedule::ACTIVE_POLL_INTERVAL,
+            max_placements: Some(max_parallel),
+            wait_for_completion: false,
+            env_passthrough: self.config().defaults.env_passthrough.clone(),
+            max_tenants: Some(self.config().limits.max_tenants),
+            host_sets,
+            ..DrainOptions::default()
+        };
+        let report = schedule::drain(
+            &client,
+            &hosts,
+            &manifest,
+            &remaining,
+            &options,
+            &SilentObserver,
+        )
+        .await
+        .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+
+        self.record(
+            &AuditEntry::new(Face::Mcp, "resume")
+                .on(&expression)
+                .hosts(names)
+                .argv([args.manifest_id.clone()]),
+        );
+        Ok(Json(json!({
+            "schema": spacedeck::contract::SCHEMA,
+            "ok": report.unplaced.is_empty(),
+            "manifest_id": args.manifest_id,
+            "found_on": found_on,
+            "total": planned.len(),
+            "already_placed": existing.len(),
+            "remaining": remaining.len(),
+            "running": report.running.iter().map(|j| json!({
+                "job_id": j.id, "host": j.host, "tag": j.tag,
+            })).collect::<Vec<_>>(),
+            "unplaced": report.unplaced.iter().map(|(index, why)| json!({
+                "index": index, "reason": why,
+            })).collect::<Vec<_>>(),
+            "note": "what fitted now was placed; call resume again for the rest",
+        })))
+    }
+
     /// Stop a job, killing its whole process group.
     #[rmcp::tool(annotations(read_only_hint = false, destructive_hint = true))]
     async fn job_cancel(
@@ -932,12 +1272,15 @@ impl Spacedeck {
             targets.len(),
             names.join(", ")
         );
-        if let Some(plan) = self.gate(
-            "job_cancel",
-            args.plan_token.as_ref(),
-            &summary,
-            &names,
-            json!({
+        if let Some(plan) = self.gate(crate::state::Gate {
+            face: Face::Mcp,
+            action: "job_cancel",
+            token: args.plan_token.as_ref(),
+            summary: &summary,
+            on: args.hosts.as_deref().unwrap_or("@all"),
+            argv: vec![what.clone()],
+            hosts: &names,
+            payload: json!({
                 "job_id": args.job_id,
                 "manifest_id": args.manifest_id,
                 "gang_id": args.gang_id,
@@ -946,7 +1289,7 @@ impl Spacedeck {
                     "job_id": id,
                 })).collect::<Vec<_>>(),
             }),
-        )? {
+        })? {
             return Ok(Json(plan));
         }
 
@@ -1000,13 +1343,16 @@ impl Spacedeck {
             names.len(),
             names.join(", ")
         );
-        if let Some(plan) = self.gate(
-            "sync",
-            args.plan_token.as_ref(),
-            &summary,
-            &names,
-            json!({"profile": args.profile}),
-        )? {
+        if let Some(plan) = self.gate(crate::state::Gate {
+            face: Face::Mcp,
+            action: "sync",
+            token: args.plan_token.as_ref(),
+            summary: &summary,
+            on: &args.profile,
+            argv: vec![args.profile.clone()],
+            hosts: &names,
+            payload: json!({"profile": args.profile}),
+        })? {
             return Ok(Json(plan));
         }
 
@@ -1084,6 +1430,20 @@ pub fn tool_manifest() -> Vec<rmcp::model::Tool> {
 )]
 #[rmcp::tool_handler]
 impl ServerHandler for Spacedeck {
+    // Written out rather than generated, so that every tool call passes one
+    // place on its way to the router: the read-path counter sees the tool's
+    // name here and nowhere else, and a tool added later is counted without
+    // anyone remembering to. The body is what the macro would have written.
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, ErrorData> {
+        self.note_usage(Face::Mcp, &request.name);
+        let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        Self::tool_router().call(tcc).await
+    }
+
     fn get_info(&self) -> ServerInfo {
         let mut identity = Implementation::from_build_env();
         "spacedeck".clone_into(&mut identity.name);
@@ -1094,7 +1454,7 @@ impl ServerHandler for Spacedeck {
         info.server_info = identity;
         info.instructions = Some(
             "Command deck for a personal compute fleet.\n\n\
-                 Mutating tools (run, submit, job_cancel, sync) answer with a plan and a \
+                 Mutating tools (run, submit, resume, job_cancel, sync) answer with a plan and a \
                  one-shot plan_token instead of acting, whenever they would touch more \
                  hosts than the configured autoconfirm limit. Read the summary, then call \
                  the same tool again with plan_token to execute. A token is valid for one \

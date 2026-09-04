@@ -29,8 +29,8 @@ Where the configuration lives, when `$SPACEDECK_CONFIG` is unset. Falls back to 
 scope = "user"
 origin = "read"
 summary = """
-Where the audit log lives (`spacedeck/audit.jsonl`). Falls back to \
-`$HOME/.local/state`."""
+Where the audit log (`spacedeck/audit.jsonl`), the plan store and the read-path \
+counter (`spacedeck/usage.tsv`) live. Falls back to `$HOME/.local/state`."""
 
 [vars.HOME]
 scope = "user"
@@ -81,3 +81,44 @@ summary = """
 The bearer token every `spacedeck serve` request must carry. Preferred over \
 `--token`, and read first: an argument is visible in `/proc/<pid>/cmdline` to \
 every other user on the machine, which is the same reason to keep job secrets out of argv."""
+
+[vars.EDITOR]
+scope = "user"
+origin = "read"
+summary = """
+The editor the cockpit opens for `E` on a log, `e` on the configuration, and \
+`e` on a manifest in the submit modal. `$VISUAL` is preferred where both are \
+set, which is the convention every other terminal tool follows; neither set \
+falls back to `vi`. Inside zellij the editor replaces the cockpit's own pane \
+and blocks, so that "on return, re-validate" means something."""
+
+[vars.VISUAL]
+scope = "user"
+origin = "read"
+summary = """
+Preferred over `$EDITOR` for the cockpit's editor bindings, per the usual \
+convention: `$VISUAL` names a full-screen editor and `$EDITOR` may name a line \
+editor."""
+
+[vars.ZELLIJ]
+scope = "user"
+origin = "read"
+summary = """
+Set by zellij inside a session, and read to decide where the cockpit opens a \
+shell, an attach or an editor. With it set, `tui.open_in = "auto"` means a pane \
+beside the cockpit; without it, the cockpit suspends and hands the terminal \
+over. A placement naming a pane falls back to suspending outside zellij rather \
+than failing, because the operator asked to open a shell and where it lands is \
+the smaller half of that."""
+
+[vars.NO_COLOR]
+scope = "user"
+origin = "read"
+summary = """
+Set and non-empty, this forces the cockpit's `mono` theme whatever \
+`tui.theme` says — the cross-program convention at <https://no-color.org>. \
+It costs nothing here because colour is never the only carrier of state: a \
+job's status is a word, an unreachable host says "unreachable", an exited \
+session says "exited". An *empty* value is deliberately not honoured, per the \
+convention, so a bare `export NO_COLOR=` in a shell profile does not silently \
+drop every colour."""

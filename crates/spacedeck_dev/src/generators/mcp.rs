@@ -273,7 +273,12 @@ mod tests {
         // those breaks would end the table at the first one.
         let page = McpReference.render().unwrap();
         let rows = page.lines().filter(|line| line.starts_with("| [`")).count();
-        assert_eq!(rows, 11, "one row per tool, each on its own line:\n{page}");
+        // A count rather than a list, so adding a tool is one number and
+        // forgetting to add one is a failure. The catalog is the MCP spec's, and the five
+        // most recent entries closed the parity gap that page named: an agent
+        // could not ask whether a host can run jobs, could not get back to a
+        // drain it lost, and could not see or withdraw a plan it had issued.
+        assert_eq!(rows, 16, "one row per tool, each on its own line:\n{page}");
         assert_eq!(
             first_sentence("Placement candidates.\nNamed for capacity. Because."),
             "Placement candidates."

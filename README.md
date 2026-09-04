@@ -30,9 +30,14 @@ reach.
 $ spacedeck config init            # propose an inventory from ~/.ssh/config; read it
 $ spacedeck config init --write    # ...or write it to ~/.config/spacedeck/config.toml
 $ spacedeck ping --on @all --accept-new   # first contact; records host keys
-$ spacedeck status                 # load, memory, disk, slots, GPUs
+$ spacedeck status                 # load, memory, disk, free capacity
 $ spacedeck run --on @all -- uptime
+$ spacedeck                        # the cockpit, on a terminal
 ```
+
+Nothing above mentions a GPU, and nothing above needs one: a host with no GPU
+gets one schedulable slot and is a first-class member of a fleet. If yours do
+have GPUs, `status` grows columns for them and `submit` schedules against them.
 
 Then teach your shell to type it for you:
 
@@ -59,6 +64,23 @@ what fan-out expands to.
 *absent*. A key that **changed** is refused whatever you pass, because a
 reinstall and a machine-in-the-middle are indistinguishable from this side.
 
+## What this looks like for you
+
+The primitives are the same four in every case: reach a set of machines, run
+something, queue something longer, move files.
+
+| You | The fleet | A first command |
+|---|---|---|
+| Homelabber, self-hoster | a NAS, two mini PCs, a Pi | `spacedeck run --on @all -- sudo apt list --upgradable` |
+| Someone with one machine that is not this one | a VPS | `spacedeck run --on vps -- systemctl --failed` |
+| Robotics or lab engineer | a few workstations and a robot | `spacedeck sync pull-bags --plan` |
+| ML researcher | GPU workstations, a couple of Queues | `spacedeck submit sweep.toml --drain` |
+| A coding agent, on your behalf | any of the above | `spacedeck mcp --stdio` |
+
+The reference deployment is a mixed GPU fleet, because that is what the author
+has. It is not the design boundary, and the GPU-free path is the one that gets
+tested first.
+
 ## Status
 
 What works today, verified against a
@@ -83,13 +105,16 @@ real sshd rather than only compiled:
 - **Sync** — named rsync profiles with `--plan` and `--watch`.
 - **Faces** — `mcp --stdio` for local agents, `serve` for the REST/WebSocket API
   and MCP over HTTP, `tui` for the terminal cockpit, and the same cockpit
-  compiled to WASM for a browser.
+  compiled to WASM for a browser and for a phone.
+- **The cockpit** — seven views over one fleet, a help overlay on `?`, a filter
+  on `/`, a command line on `:`, a confirmation before anything wide, and
+  OSC 52 yank. Inside zellij it opens shells and editors in panes beside itself
+  rather than taking the terminal; outside it, it suspends. `spacedeck shell
+  <host>` is the same login from a shell prompt.
 
 **What is not done**, stated rather than implied: `aarch64-unknown-linux-musl`
 is built in CI but has never been *run*, because no machine of that class has
-been reachable; macOS and Windows/WSL are neither built nor run; and on
-a touch device the web cockpit is view-only, because ratzilla has no touch input
-and cannot raise a soft keyboard.
+been reachable; macOS and Windows/WSL are neither built nor run.
 
 ### Reference, generated from the code
 
@@ -107,7 +132,9 @@ than quietly misleading a reader.
 ## Elevator pitch
 
 ```console
+$ spacedeck run --on @all -- sudo apt list --upgradable   # twelve boxes, one command
 $ spacedeck run --on 'queue[1-10]' -- nvidia-smi --query-gpu=memory.used --format=csv
+$ spacedeck sync pull-logs             # named rsync profiles, with a dry run
 $ spacedeck submit train.toml          # matrix of jobs, queued against per-host capacity slots
 $ spacedeck submit gang.toml           # co-scheduled worker set with rendezvous env
                                        # (rank / coordinator / peers) — distributed
@@ -115,8 +142,15 @@ $ spacedeck submit gang.toml           # co-scheduled worker set with rendezvous
 $ spacedeck jobs --json                # machine-readable state for agents
 $ spacedeck tail <job> --follow        # byte-offset log tailing
 $ spacedeck mcp                        # expose the fleet to coding agents over MCP
+$ spacedeck shell nova                 # a login, resolved the way every other verb resolves
+$ spacedeck history                    # what you ran, from the audit log
+$ spacedeck usage                      # which verbs you use, if [usage] enabled = true
 $ spacedeck tui                        # ratatui cockpit; same UI compiles to WASM for phones
 ```
+
+A [zellij layout](docs/zellij/cockpit.kdl) for the shape this is meant to be
+driven in — cockpit, a pane to drain a manifest, a pane following a log — ships
+as documentation. spacedeck never applies it.
 
 ## License
 

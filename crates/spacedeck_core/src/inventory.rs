@@ -40,6 +40,205 @@ pub struct Config {
     /// a host set only means something against this file's hosts.
     #[serde(default)]
     pub sync: BTreeMap<String, crate::sync::SyncProfile>,
+    /// Local commands run by whichever client observed an event.
+    #[serde(default)]
+    pub hooks: Hooks,
+    /// Cockpit preferences.
+    #[serde(default)]
+    pub tui: Tui,
+    /// The read-path counter, off unless enabled.
+    #[serde(default)]
+    pub usage: crate::usage::Usage,
+}
+
+/// Substitutes a hook's template variables and runs it, locally, best effort.
+///
+/// Returns the message to report when it could not run, and `None` when it
+/// either ran or was not configured. Never an error the caller must handle: the
+/// jobs have run, and a missing `notify-send` is not a reason to report
+/// otherwise.
+///
+/// The child is spawned and not waited *for*. A hook that blocks — a `zellij
+/// pipe` into a plugin that is not listening, a `ntfy` against a host that is
+/// down — must not hold up the next job's completion, and the drain's own
+/// output is the record of what happened. It is still reaped, on a thread of
+/// its own: a child nobody waits on is a zombie until this process exits, and
+/// a fifty-job sweep would leave fifty of them.
+#[cfg(feature = "system")]
+#[must_use]
+pub fn fire_hook(argv: &[String], vars: &[(&str, &str)]) -> Option<String> {
+    if argv.is_empty() {
+        return None;
+    }
+    let rendered: Vec<String> = argv.iter().map(|a| expand_hook(a, vars)).collect();
+    match std::process::Command::new(&rendered[0])
+        .args(&rendered[1..])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            None
+        }
+        Err(e) => Some(format!(
+            "hook {:?} could not be run: {e}",
+            rendered.join(" ")
+        )),
+    }
+}
+
+/// Substitutes `{name}` placeholders in one hook argument.
+///
+/// One pass, left to right. Sequential `replace` calls would expand a
+/// placeholder that arrived *inside* a substituted value — a job tag containing
+/// `{status}` would be rewritten by the next substitution — and a value is
+/// data, never template. An unknown placeholder is left as written, so a typo
+/// is visible in the notification rather than silently blank.
+#[cfg(feature = "system")]
+fn expand_hook(text: &str, vars: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('}') else {
+            out.push_str(&rest[open..]);
+            return out;
+        };
+        let name = &after[..close];
+        if let Some((_, value)) = vars.iter().find(|(n, _)| *n == name) {
+            out.push_str(value);
+        } else {
+            out.push('{');
+            out.push_str(name);
+            out.push('}');
+        }
+        rest = &after[close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Local commands run when something happens on the fleet.
+///
+/// The generic answer to "notify me". A job's terminal transition is observed
+/// by whichever client is watching — the drain client, `tail --follow`,
+/// `watch`, or the cockpit's refresh — and that client runs the argv *locally*.
+/// That serves `notify-send`, `ntfy`, a `zellij pipe` into a plugin, a phone
+/// push through `termux-notification`, or a bell, and spacedeck learns none of
+/// them.
+///
+/// Deliberately not a daemon. If no client is watching, nothing fires, and the
+/// job record on the target is still the truth — the honesty about
+/// supervision, applied to notifications. A hook is a convenience for a person
+/// sitting there, never a delivery guarantee.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Hooks {
+    /// Run when a job reaches a terminal state.
+    ///
+    /// An argv array, never a shell string. `{job_id}`, `{host}`,
+    /// `{tag}`, `{manifest}` and `{status}` are substituted inside each
+    /// element:
+    ///
+    /// ```toml
+    /// [hooks]
+    /// job_done = ["notify-send", "spacedeck", "{job_id} on {host}: {status}"]
+    /// ```
+    ///
+    /// A hook that fails, or that names a program this machine does not have,
+    /// is reported once and does not fail the drain: the jobs ran, and a
+    /// missing `notify-send` is not a reason to report otherwise.
+    #[serde(default)]
+    pub job_done: Vec<String>,
+}
+
+/// Cockpit preferences.
+///
+/// Every key has a default, so the whole table may be absent — which it is on
+/// every configuration written before it existed.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Tui {
+    /// How often the Fleet and Jobs views re-read.
+    ///
+    /// The same default `status --watch` uses. Refresh pauses while a sweep is
+    /// in flight and while a text field has focus, so this is a floor on how
+    /// often the cockpit asks, not a promise about how often it redraws.
+    #[serde(default = "default_tui_refresh", with = "duration_str")]
+    pub refresh: Duration,
+    /// Where the cockpit opens a shell, an editor or an attach.
+    #[serde(default)]
+    pub open_in: OpenIn,
+    /// Directories the submit picker offers manifests from.
+    #[serde(default = "default_manifest_dirs")]
+    pub manifest_dirs: Vec<String>,
+    /// Colour scheme.
+    #[serde(default)]
+    pub theme: Theme,
+}
+
+impl Default for Tui {
+    fn default() -> Self {
+        Self {
+            refresh: default_tui_refresh(),
+            open_in: OpenIn::default(),
+            manifest_dirs: default_manifest_dirs(),
+            theme: Theme::default(),
+        }
+    }
+}
+
+fn default_tui_refresh() -> Duration {
+    Duration::from_secs(5)
+}
+
+fn default_manifest_dirs() -> Vec<String> {
+    vec!["~/.config/spacedeck/manifests".to_owned()]
+}
+
+/// Where the cockpit puts something that needs a terminal of its own.
+///
+/// The cockpit is nearly always inside zellij — the fleet's shells auto-attach
+/// one on every interactive login — and inside a multiplexer, suspending the
+/// whole cockpit to hand over the terminal is the wrong default: the
+/// multiplexer exists to hold both.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenIn {
+    /// A pane inside zellij when `$ZELLIJ` is set, and [`Self::Suspend`]
+    /// otherwise.
+    #[default]
+    Auto,
+    /// A new zellij pane beside the cockpit.
+    Pane,
+    /// A new zellij tab.
+    Tab,
+    /// A floating zellij pane.
+    Floating,
+    /// Hand over this terminal and take it back on exit.
+    Suspend,
+}
+
+/// The cockpit's colour scheme.
+///
+/// Colour is never the only carrier of state: a job's status is a word, not a
+/// hue. `mono` exists for e-ink and for ssh-through-a-phone, and `NO_COLOR`
+/// selects it whatever this says.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Theme {
+    /// The default.
+    #[default]
+    Dark,
+    /// For a light terminal background.
+    Light,
+    /// No colour at all.
+    Mono,
 }
 
 /// Client-wide defaults.
@@ -52,9 +251,20 @@ pub struct Defaults {
     /// In-flight SSH operations per command.
     #[serde(default = "default_max_concurrent")]
     pub max_concurrent: usize,
-    /// How long to wait for a connection before calling a host unreachable.
+    /// How long to wait for the TCP dial before calling a host unreachable.
+    ///
+    /// The dial alone, which is what OpenSSH's `ConnectTimeout` bounds too. A
+    /// host that does not answer it is off, so this can be short.
     #[serde(default = "default_connect_timeout", with = "duration_str")]
     pub connect_timeout: Duration,
+    /// How long the SSH handshake may take after the dial succeeded.
+    ///
+    /// Its own bound because a loaded machine accepts instantly and then takes
+    /// its time over key exchange. Sharing `connect_timeout` made a busy host
+    /// report as unreachable, and the memo then held that verdict for three
+    /// times the timeout.
+    #[serde(default = "default_handshake_timeout", with = "duration_str")]
+    pub handshake_timeout: Duration,
     /// How long a remote command may run; zero means unlimited.
     #[serde(default = "default_command_timeout", with = "duration_str")]
     pub command_timeout: Duration,
@@ -98,6 +308,7 @@ impl Default for Defaults {
             user: None,
             max_concurrent: default_max_concurrent(),
             connect_timeout: default_connect_timeout(),
+            handshake_timeout: default_handshake_timeout(),
             command_timeout: default_command_timeout(),
             sampler_ttl: default_sampler_ttl(),
             env_passthrough: Vec::new(),
@@ -112,6 +323,9 @@ fn default_max_concurrent() -> usize {
 }
 fn default_connect_timeout() -> Duration {
     Duration::from_secs(15)
+}
+fn default_handshake_timeout() -> Duration {
+    Duration::from_secs(10)
 }
 fn default_command_timeout() -> Duration {
     Duration::ZERO
@@ -569,6 +783,18 @@ mod duration_str {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    /// A substituted value is data, not template.
+    #[cfg(feature = "system")]
+    #[test]
+    fn a_hook_value_containing_a_placeholder_is_not_expanded_again() {
+        let vars = [("host", "edge"), ("tag", "{status}"), ("status", "exited")];
+        assert_eq!(
+            super::expand_hook("{tag} on {host}: {status}", &vars),
+            "{status} on edge: exited"
+        );
+        assert_eq!(super::expand_hook("{nope} {", &vars), "{nope} {");
+    }
+
     use super::*;
     use crate::hostset::{Allowlist, HostSet};
 

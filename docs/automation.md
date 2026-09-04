@@ -73,6 +73,18 @@ would collide with spacedeck's usage code.
 
 Per-host remote exit codes are always fields in the results.
 
+## Job ids: give the whole one
+
+`jobs --json` hands you `job_id` in full, and that is what to pass back. The
+shell face also accepts a *prefix* — `spacedeck job sd-01M1EG` — which is there
+for a person retyping an id off a screen, and it costs a walk of every retained
+job on every host in the set. You have the whole id already, so you never pay
+that. The MCP and HTTP faces take whole ids only, for the same reason.
+
+Ids sort chronologically and carry their own timestamp, so `jobs --json` can be
+ordered newest-first without asking anything, and the age of a job is readable
+from its name.
+
 ## Pay only for new bytes
 
 `tail` and `logs` take `--offset` and return `next_offset`. Following a two-hour
@@ -191,10 +203,31 @@ template, and when it fires.
 ## The MCP face
 
 `spacedeck mcp --stdio` for a local agent, or `/mcp` on a running
-`spacedeck serve` for a remote one. Same tools either way:
-`fleet_status`, `free_slots`, `job_status`, `job_logs`, `list_sessions`,
-`peek_session`, `sync_plan` (read-only), and `run`, `submit`, `job_cancel`,
-`sync` (each behind plan-then-confirm).
+`spacedeck serve` for a remote one. Same tools either way.
+
+Read-only: `fleet_status`, `free_slots`, `job_status`, `job_logs`,
+`list_sessions`, `peek_session`, `sync_plan`, `config_check`, `history`,
+`plans_list`.
+
+Behind plan-then-confirm: `run`, `submit`, `job_cancel`, `sync`, `resume`.
+`plans_revoke` mutates and needs no gate, because it removes an
+*authorisation* — the failure mode is that something does not happen.
+
+Three of those are worth knowing about before you need them:
+
+- **`config_check`** answers "can this host run jobs, and can I put files on
+  it" before you try. It reports `setsid`, `/proc`, the coreutils spellings,
+  and whether `rsync`, `curl`, `git`, `sudo` and `chezmoi` are there. A host
+  that cannot be synced to is named here rather than several minutes into a
+  transfer.
+- **`resume`** is how you get back to a drain you lost. The manifest's text and
+  every job it produced live on the targets, so this works from a process that
+  has never seen the file. It places what fits and returns rather than draining
+  to completion — a tool call that blocked for the length of a sweep is not one
+  you can use — so call it again for the rest, and poll `job_status` meanwhile.
+- **`history`** is the audit log read back: what was run, on which hosts, when.
+  There is no second store, and no secret is in it — values that must not be
+  readable travel as channel data and never enter argv.
 
 One tool named in the design is deliberately **absent**: `watch`, which would
 attach supervision to a gang. Supervision is a property of a live client, and

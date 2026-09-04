@@ -22,7 +22,7 @@ overwrites it. Everything outside them is prose, and survives.
 Command-line interface for spacedeck
 
 ```console
-$ spacedeck [OPTIONS] <COMMAND>
+$ spacedeck [OPTIONS] [COMMAND]
 ```
 
 | Option | Description |
@@ -55,6 +55,9 @@ $ spacedeck [OPTIONS] <COMMAND>
 | [`spacedeck peek`](#spacedeck-peek) | Read a session's visible pane without attaching to it |
 | [`spacedeck watch-session`](#spacedeck-watch-session) | Follow a session's pane, printing it when it changes |
 | [`spacedeck attach`](#spacedeck-attach) | Print the command that attaches a terminal to a session |
+| [`spacedeck shell`](#spacedeck-shell) | Open an interactive shell on one host |
+| [`spacedeck history`](#spacedeck-history) | What was run against the fleet, newest first |
+| [`spacedeck usage`](#spacedeck-usage) | Which verbs have been used lately, if counting is enabled |
 | [`spacedeck config`](#spacedeck-config) | Inspect and validate the configuration |
 | [`spacedeck plans`](#spacedeck-plans) | List or revoke the plan tokens waiting to be confirmed |
 | [`spacedeck completions`](#spacedeck-completions) | Print a shell's tab-completion script |
@@ -117,6 +120,8 @@ $ spacedeck run [OPTIONS] --on <SET> -- <ARGV>...
 | `--retries <RETRIES>` | Retry a host that was unreachable this many times<br><br>Default: `0` |
 | `--max-concurrent <N>` | Most hosts to operate on at once |
 | `--plan` | Show what would run, and exit<br><br>Default: `false` |
+| `--cwd <DIR>` | Directory to enter on the target before running the command.<br><br>Manifests have had this since the job engine landed; `run` did not, so the everyday case needed an `sh -c 'cd … && …'` wrapper — which is the shell-string form the design exists to make unnecessary, reintroduced by hand.<br><br>The path is quoted, so a `~` is not expanded: an unexpanded tilde fails loudly, whereas an unquoted path containing a space fails silently and strangely. Write `$HOME/...` inside a payload, or an absolute path here. |
+| `--env <NAME>` | Carry a variable from this environment to the job, by name.<br><br>`--env TOKEN` sends the value of `$TOKEN` as it is here. The value travels as channel data on standard input and is exported by a prologue on the target, so it appears in no argv on either machine — the remote command line is world-readable `/proc/<pid>/cmdline`, and this is the flag that stays out of it.<br><br>Repeatable. A name that is not set here is refused rather than sent empty: a job running with a silently absent credential is the failure this flag exists to avoid.<br><br>The payload's own stdin is consumed by the prologue, so a command that reads from stdin should not be combined with this. |
 | `<ARGV>...` | The command, after `--`. Its argv is preserved exactly<br><br>Required. |
 | `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
@@ -175,6 +180,8 @@ $ spacedeck jobs [OPTIONS]
 | `--on <SET>` | Host-set expression. Defaults to `@all`<br><br>Default: `@all` |
 | `--all` | Include jobs that have already finished.<br><br>Off by default because finished jobs leave the active index, so listing them means reading job directories rather than one index per host.<br><br>Default: `false` |
 | `--all-users` | Also list jobs belonging to other UNIX users on each host.<br><br>The slot lease is per user, so on a machine shared under separate accounts two people can hold a lease on the same GPU and both be right. This is the human answer to "who else is on this box"; the mechanical one is `strict_gpu`.<br><br>Default: `false` |
+| `--watch` | Keep listing until interrupted.<br><br>`status` has had this since the sampler landed; `jobs` did not, so following a drain from a second terminal meant a `watch` loop around the verb — which re-resolves the inventory and reopens a connection every tick. Same flag, same interval, same NDJSON-per-tick shape under `--json`.<br><br>Default: `false` |
+| `--interval <DURATION>` | How long to wait between ticks of `--watch`<br><br>Default: `5s` |
 | `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
@@ -190,7 +197,7 @@ $ spacedeck job [OPTIONS] <ID>
 
 | Option | Description |
 |--------|-------------|
-| `<ID>` | The job id<br><br>Required. |
+| `<ID>` | The job id, or enough of its start to name one job.<br><br>A prefix is matched against the jobs the fleet holds, so `sd-01M1EG` works where the whole twenty-nine characters were the only accepted spelling. The `sd-` is optional and case does not matter. A prefix costs a walk of every retained job on every host in the set; a whole id costs nothing.<br><br>Required. |
 | `--on <SET>` | Host-set expression to search. Defaults to `@all`<br><br>Default: `@all` |
 | `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
@@ -207,7 +214,7 @@ $ spacedeck logs [OPTIONS] <ID>
 
 | Option | Description |
 |--------|-------------|
-| `<ID>` | The job id<br><br>Required. |
+| `<ID>` | The job id, or enough of its start to name one job.<br><br>A prefix is matched against the jobs the fleet holds, so `sd-01M1EG` works where the whole twenty-nine characters were the only accepted spelling. The `sd-` is optional and case does not matter. A prefix costs a walk of every retained job on every host in the set; a whole id costs nothing.<br><br>Required. |
 | `--on <SET>` | Host-set expression to search. Defaults to `@all`<br><br>Default: `@all` |
 | `--stderr` | Read the error stream instead of the output stream<br><br>Default: `false` |
 | `--offset <BYTES>` | Start at this byte offset<br><br>Default: `0` |
@@ -227,7 +234,7 @@ $ spacedeck tail [OPTIONS] <ID>
 
 | Option | Description |
 |--------|-------------|
-| `<ID>` | The job id<br><br>Required. |
+| `<ID>` | The job id, or enough of its start to name one job.<br><br>A prefix is matched against the jobs the fleet holds, so `sd-01M1EG` works where the whole twenty-nine characters were the only accepted spelling. The `sd-` is optional and case does not matter. A prefix costs a walk of every retained job on every host in the set; a whole id costs nothing.<br><br>Required. |
 | `--on <SET>` | Host-set expression to search. Defaults to `@all`<br><br>Default: `@all` |
 | `--stderr` | Read the error stream instead of the output stream<br><br>Default: `false` |
 | `--offset <BYTES>` | Start at this byte offset<br><br>Default: `0` |
@@ -247,7 +254,7 @@ $ spacedeck cancel [OPTIONS] <ID|--manifest <MANIFEST_ID>|--gang <GANG_ID>|--all
 
 | Option | Description |
 |--------|-------------|
-| `<ID>` | The job id |
+| `<ID>` | The job id, or enough of its start to name one job.<br><br>A prefix is matched against the jobs the fleet holds, so `sd-01M1EG` works where the whole twenty-nine characters were the only accepted spelling. The `sd-` is optional and case does not matter. A prefix costs a walk of every retained job on every host in the set; a whole id costs nothing. |
 | `--manifest <MANIFEST_ID>` | Every job of one manifest |
 | `--gang <GANG_ID>` | Every rank of one gang |
 | `--all-mine` | Every job of yours that is still running.<br><br>"Yours" is not a filter but a fact about where the state lives: the job tree is under your own `$HOME` on each host, so another operator's jobs are not reachable from here at all. `jobs --all-users` is what sees theirs, and it cannot stop them either.<br><br>That reasoning holds for the default location and only for it. A configured `state_root` — the escape hatch, whose stated use is pointing the tree at local scratch on an NFS-home fleet — is one path two accounts can share, and then "everything under it is mine" stops being true. This warns when it is about to sweep such a host rather than repeating the claim.<br><br>Default: `false` |
@@ -433,6 +440,58 @@ $ spacedeck attach [OPTIONS] <HOST[/SESSION]>
 |--------|-------------|
 | `<HOST[/SESSION]>` | The session, as `<host>` or `<host>/<session>`<br><br>Required. |
 | `--exec` | Run the printed command instead of printing it<br><br>Default: `false` |
+| `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
+| `--json` | Emit machine-readable output<br><br>Default: `false` |
+| `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
+| `-h, --help` | Print help (see a summary with '-h') |
+
+### `spacedeck shell`
+
+Open an interactive shell on one host
+
+```console
+$ spacedeck shell [OPTIONS] <HOST>
+```
+
+| Option | Description |
+|--------|-------------|
+| `<HOST>` | The host, by its inventory name<br><br>Required. |
+| `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
+| `--json` | Emit machine-readable output<br><br>Default: `false` |
+| `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
+| `-h, --help` | Print help (see a summary with '-h') |
+
+### `spacedeck history`
+
+What was run against the fleet, newest first
+
+```console
+$ spacedeck history [OPTIONS]
+```
+
+| Option | Description |
+|--------|-------------|
+| `--limit <N>` | How many records to show<br><br>Default: `20` |
+| `--host <HOST>` | Only records naming this host.<br><br>Matches the hosts an action actually reached, not the expression that was typed: `--host fieldnode` finds a `run --on @work` that included it. |
+| `--action <VERB>` | Only this verb |
+| `--plans` | Include actions that were only planned.<br><br>Off by default: recall is for what ran. Knowing that somebody looked is part of the audit trail and is rarely part of the question "what did I run".<br><br>Default: `false` |
+| `--all-actors` | Every actor, not only this one<br><br>Default: `false` |
+| `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
+| `--json` | Emit machine-readable output<br><br>Default: `false` |
+| `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
+| `-h, --help` | Print help (see a summary with '-h') |
+
+### `spacedeck usage`
+
+Which verbs have been used lately, if counting is enabled
+
+```console
+$ spacedeck usage [OPTIONS]
+```
+
+| Option | Description |
+|--------|-------------|
+| `--days <N>` | How many days back to count, today included<br><br>Default: `30` |
 | `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |

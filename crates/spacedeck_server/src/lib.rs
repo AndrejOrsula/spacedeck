@@ -34,7 +34,7 @@ pub mod http;
 pub mod mcp;
 pub mod state;
 
-pub use state::{FaceError, Spacedeck};
+pub use state::{FaceError, Gate, Spacedeck};
 
 #[cfg(feature = "mcp")]
 pub use mcp::serve_stdio;

@@ -11,11 +11,12 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt as _;
+use spacedeck::audit::{AuditLog, Face};
 use spacedeck::plan::PlanStore;
 use spacedeck::ssh::SshTransport;
 use spacedeck::Inventory;
 use spacedeck_server::http::router;
-use spacedeck_server::state::FaceError;
+use spacedeck_server::state::{FaceError, Gate};
 use spacedeck_server::Spacedeck;
 use tower::ServiceExt as _;
 
@@ -35,11 +36,17 @@ work = ["h[1-6]"]
     let (config, inventory) = Inventory::from_toml(text).unwrap();
     let dir = std::env::temp_dir().join(format!("spacedeck-http-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
+    // An audit log inside the fixture's own directory, never the operator's.
+    // These tests used to reach `AuditLog::discover()` through the constructor
+    // and append four records per run to `~/.local/state/spacedeck/audit.jsonl`
+    // — a security trail interleaved with six fabricated hosts named `h1`..`h6`.
     Spacedeck::new(
         config,
         inventory,
         SshTransport::from_user_config("nobody".to_owned()),
-        PlanStore::at(dir),
+        PlanStore::at(dir.clone()),
+        Some(AuditLog::at(dir.join("audit.jsonl"))),
+        None,
     )
 }
 
@@ -86,6 +93,25 @@ async fn every_other_endpoint_refuses_without_a_token() {
     }
 }
 
+fn gate_of<'a>(
+    action: &'a str,
+    token: Option<&'a String>,
+    summary: &'a str,
+    hosts: &'a [String],
+    payload: serde_json::Value,
+) -> Gate<'a> {
+    Gate {
+        face: Face::Mcp,
+        action,
+        token,
+        summary,
+        on: "@work",
+        argv: vec!["echo".to_owned(), "hi".to_owned()],
+        hosts,
+        payload,
+    }
+}
+
 #[tokio::test]
 async fn a_plan_token_authorises_the_plan_and_not_the_verb() {
     // The rail exists so a person reads what will happen before it happens. The
@@ -103,14 +129,20 @@ async fn a_plan_token_authorises_the_plan_and_not_the_verb() {
     let approved = serde_json::json!({"command": ["echo", "hi"]});
 
     let plan = deck
-        .gate("run", None, "run echo hi", &hosts, approved.clone())
+        .gate(gate_of(
+            "run",
+            None,
+            "run echo hi",
+            &hosts,
+            approved.clone(),
+        ))
         .unwrap()
         .expect("three hosts is past the autoconfirm limit, so this mints a plan");
     let token = plan["plan_token"].as_str().unwrap().to_owned();
 
     // The same token, a different command.
     let substituted = serde_json::json!({"command": ["echo", "SUBSTITUTED"]});
-    let refused = deck.gate("run", Some(&token), "run", &hosts, substituted);
+    let refused = deck.gate(gate_of("run", Some(&token), "run", &hosts, substituted));
     assert!(
         matches!(refused, Err(FaceError::Refused(_))),
         "a token minted for one call executed another"
@@ -120,7 +152,7 @@ async fn a_plan_token_authorises_the_plan_and_not_the_verb() {
     // Keeping it would let a caller try variations until one is accepted,
     // which is the opposite of what one-shot is for.
     assert!(deck
-        .gate("run", Some(&token), "run", &hosts, approved)
+        .gate(gate_of("run", Some(&token), "run", &hosts, approved))
         .is_err());
 }
 
@@ -133,14 +165,14 @@ async fn a_plan_token_confirms_the_call_it_was_minted_for() {
     let payload = serde_json::json!({"command": ["echo", "hi"]});
 
     let plan = deck
-        .gate("run", None, "run echo hi", &hosts, payload.clone())
+        .gate(gate_of("run", None, "run echo hi", &hosts, payload.clone()))
         .unwrap()
         .expect("mints a plan");
     let token = plan["plan_token"].as_str().unwrap().to_owned();
 
     // `None` means "proceed": the plan matched, so the call executes.
     assert_eq!(
-        deck.gate("run", Some(&token), "run", &hosts, payload)
+        deck.gate(gate_of("run", Some(&token), "run", &hosts, payload))
             .unwrap(),
         None
     );
@@ -205,7 +237,9 @@ work = ["h[1-6]"]
         config,
         inventory,
         SshTransport::from_user_config("nobody".to_owned()),
-        PlanStore::at(dir),
+        PlanStore::at(dir.clone()),
+        Some(AuditLog::at(dir.join("audit.jsonl"))),
+        None,
     );
 
     let (status, body) = call(deck, get("/api/v1/sync", Some(TOKEN))).await;
@@ -281,6 +315,110 @@ async fn a_wide_run_answers_with_a_plan_rather_than_acting() {
     let summary = body["summary"].as_str().unwrap();
     assert!(summary.contains("6 host(s)"), "{summary}");
     assert!(summary.contains("rm -rf /tmp/x"), "{summary}");
+}
+
+/// Every record a face writes lands in this fixture's directory, and nowhere
+/// near the operator's.
+///
+/// The regression: `Spacedeck::new` used to call `AuditLog::discover()`, which
+/// resolves `XDG_STATE_HOME` or `$HOME`, so `cargo test` appended to
+/// `~/.local/state/spacedeck/audit.jsonl` — four records per run, 620 of them
+/// in the end, naming six hosts that do not exist. Two revisions of the
+///  reasoned from that file before anyone noticed it was 31% fixture.
+///
+/// The log is a constructor parameter now, so this is checkable rather than a
+/// convention: the path is the fixture's, and the record actually written is
+/// the one the plan gate produced.
+#[tokio::test]
+async fn the_audit_trail_a_test_writes_is_the_fixture_s_and_not_the_operator_s() {
+    let deck = deck("audit");
+    let path = deck
+        .audit_path()
+        .expect("the fixture injects a log")
+        .to_path_buf();
+    assert!(
+        path.starts_with(std::env::temp_dir()),
+        "a test must never be able to write to {}",
+        path.display()
+    );
+    let before = std::fs::read_to_string(&path).unwrap_or_default();
+
+    let request = Request::builder()
+        .uri("/api/v1/run")
+        .method("POST")
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            serde_json::json!({"hosts": "@work", "command": ["true"]}).to_string(),
+        ))
+        .unwrap();
+    let (status, _) = call(deck, request).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+
+    let after = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        after.len() > before.len(),
+        "the plan-gate record went somewhere, and it should be here"
+    );
+    // `server`, not `mcp`. The gate hardcoded the MCP face, so every plan a
+    // browser or the cockpit produced over HTTP was filed under a face that had
+    // not been used — which is how 620 fixture records all looked like MCP
+    // traffic in the first place.
+    assert!(
+        after.contains("\"face\":\"server\""),
+        "the record names the face that wrote it: {after}"
+    );
+    // The identifying fields a completed record carries, on the plan record
+    // too: `on` and `argv` used to be absent, so the trail could say somebody
+    // looked but not what at.
+    assert!(after.contains("\"on\":\"@work\""), "{after}");
+    assert!(after.contains("\"argv\":[\"true\"]"), "{after}");
+    assert!(after.contains("\"plan_only\":true"), "{after}");
+}
+
+/// A plan record and a completed record carry the same identifying fields.
+///
+/// The golden test  §4.2 asks for. Without it, "the plan record is
+/// missing `on` and `argv`" is a thing someone has to notice again.
+#[tokio::test]
+async fn a_plan_record_and_a_completed_record_identify_the_same_call() {
+    fn identifying(line: &str) -> (String, String, String, String) {
+        let value: serde_json::Value = serde_json::from_str(line).expect("a record is JSON");
+        (
+            value["face"].to_string(),
+            value["action"].to_string(),
+            value["on"].to_string(),
+            value["argv"].to_string(),
+        )
+    }
+
+    let deck = deck("gate-fields");
+    let path = deck.audit_path().expect("injected").to_path_buf();
+    let hosts = vec!["h1".to_owned(), "h2".to_owned(), "h3".to_owned()];
+    let payload = serde_json::json!({"command": ["echo", "hi"]});
+
+    let plan = deck
+        .gate(gate_of("run", None, "run echo hi", &hosts, payload.clone()))
+        .unwrap()
+        .expect("three hosts is past the autoconfirm limit");
+    let token = plan["plan_token"].as_str().unwrap().to_owned();
+    assert_eq!(
+        deck.gate(gate_of("run", Some(&token), "run", &hosts, payload))
+            .unwrap(),
+        None,
+        "the token confirms the call it was minted for"
+    );
+
+    let text = std::fs::read_to_string(&path).expect("two records were written");
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "one plan, one confirmation: {text}");
+    assert_eq!(
+        identifying(lines[0]),
+        identifying(lines[1]),
+        "a reader should not have to know which half of the trail they are in"
+    );
+    assert!(lines[0].contains("\"plan_only\":true"), "{}", lines[0]);
+    assert!(!lines[1].contains("plan_only"), "{}", lines[1]);
 }
 
 #[tokio::test]
@@ -395,6 +533,43 @@ async fn the_cockpit_shell_is_public_and_the_api_is_not() {
 
     let (status, _) = call(deck("shell-api"), get("/api/v1/fleet", None)).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+/// The shell ships the touch input the phone tier needs.
+///
+/// The frontend spec records the web cockpit as view-only on a touch device — no touch
+/// handling, no soft keyboard — which makes a phone a monitor rather than a
+/// cockpit, and the acceptance is a run submitted from one without a
+/// physical keyboard. Both pieces are in the page rather than in the WASM
+/// bundle, on purpose: they dispatch the same `keydown` events a keyboard
+/// would, so there is one input path and the shared view layer never learns
+/// which device it is on.
+#[tokio::test]
+async fn the_shell_gives_a_phone_a_keyboard_and_a_keypad() {
+    let response = router(deck("touch"), TOKEN.to_owned())
+        .oneshot(get("/", None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body = String::from_utf8_lossy(&bytes).into_owned();
+    assert!(
+        body.contains("id=\"softkey\""),
+        "an input to focus, or no keyboard opens"
+    );
+    assert!(body.contains("id=\"keypad\""), "{body}");
+    assert!(
+        body.contains("new KeyboardEvent('keydown'"),
+        "the keypad must produce the events the cockpit already reads"
+    );
+    // The digits reach all seven tabs, and the three global affordances are
+    // there: without them a phone can look at the fleet and do nothing to it.
+    for key in ['1', '7'] {
+        assert!(body.contains(&format!("['{key}',")), "tab {key} has no key");
+    }
+    for key in ["'?'", "'/'", "':'"] {
+        assert!(body.contains(&format!("[{key},")), "{key} has no key");
+    }
 }
 
 #[tokio::test]

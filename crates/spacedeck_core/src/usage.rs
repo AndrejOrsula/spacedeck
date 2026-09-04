@@ -1,0 +1,313 @@
+//! The read-path counter.
+//!
+//! The audit log records every mutating action and nothing else, which is
+//! right for a security record and leaves half the surface unmeasured: nothing
+//! says whether `status`, `sessions` or the cockpit's Sessions tab are used at
+//! all, and two revisions of the  were re-ranked on guesses about that.
+//!
+//! This is the other half, and it is deliberately not an extension of the
+//! audit log. It is **off unless enabled**, **local**, and records **a date, a
+//! face and a verb** — no arguments, no hosts, no payloads, no actor — so that
+//! turning it on costs nothing in privacy and deleting it costs one `rm`. Its
+//! only reader is `spacedeck usage`, whose question is "which verbs did I use
+//! last month", and its only purpose is to let real use, rather than another
+//! analysis, decide what gets built next.
+//!
+//! The file is `~/.local/state/spacedeck/usage.tsv`: one line per use, three
+//! tab-separated fields, appended with `O_APPEND` so concurrent faces on one
+//! machine do not interleave a line. A line the reader does not understand is
+//! skipped, never fatal — the file exists to answer a question.
+
+use std::collections::BTreeMap;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::audit::{rfc3339_utc, Face};
+
+/// The `[usage]` table of `config.toml`.
+///
+/// Every key has a default, so the whole table may be absent — which it is on
+/// every configuration written before it existed.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Usage {
+    /// Count which verbs are used, locally, so `spacedeck usage` can answer.
+    ///
+    /// Off by default. When on, every CLI verb, MCP tool call and cockpit view
+    /// change appends one line — the date, the face and the verb, nothing else
+    /// — to `~/.local/state/spacedeck/usage.tsv`. Nothing reads the file but
+    /// `spacedeck usage`, and deleting it loses nothing but the counts.
+    ///
+    /// ```toml
+    /// [usage]
+    /// enabled = true
+    /// ```
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+/// The counter's file.
+#[derive(Debug, Clone)]
+pub struct UsageCounter {
+    path: PathBuf,
+}
+
+/// The counts for one verb.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct VerbCount {
+    /// Every face together.
+    pub total: u64,
+    /// Broken down by the face that used it, keyed by the face's wire name.
+    pub by_face: BTreeMap<String, u64>,
+    /// The most recent date it was used, `YYYY-MM-DD`.
+    pub last: String,
+}
+
+/// What the file says about a window of days.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Tally {
+    /// The first day inside the window, `YYYY-MM-DD`.
+    pub since: String,
+    /// Per verb, most used first is the reader's job; this is alphabetical.
+    pub verbs: BTreeMap<String, VerbCount>,
+    /// Lines in the window, across every verb.
+    pub total: u64,
+    /// Lines the reader could not parse, for honesty rather than for action.
+    pub skipped: u64,
+}
+
+impl UsageCounter {
+    /// Opens the counter at an explicit path.
+    #[must_use]
+    pub fn at(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    /// The conventional location, `~/.local/state/spacedeck/usage.tsv`.
+    ///
+    /// Beside the audit log on purpose: one directory to point `XDG_STATE_HOME`
+    /// at, one to exclude from a sync profile, one to delete.
+    #[must_use]
+    pub fn default_path() -> Option<PathBuf> {
+        let base = std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("state"))
+            })?;
+        Some(base.join("spacedeck").join("usage.tsv"))
+    }
+
+    /// The conventional counter, if a home directory can be determined.
+    #[must_use]
+    pub fn discover() -> Option<Self> {
+        Self::default_path().map(Self::at)
+    }
+
+    /// The conventional counter, only when the configuration turns it on.
+    ///
+    /// The one constructor a face should use: it folds the opt-in into the
+    /// handle, so a face holds `None` when recording is off and cannot record
+    /// by mistake.
+    #[must_use]
+    pub fn if_enabled(usage: &Usage) -> Option<Self> {
+        usage.enabled.then(Self::discover).flatten()
+    }
+
+    /// Where this counter writes.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Appends one use of `verb` through `face`, dated today.
+    ///
+    /// # Errors
+    ///
+    /// When the state directory or the file cannot be created or written. A
+    /// caller should not fail its own work over this — a counter that could
+    /// not count is not an event worth reporting to someone using the tool.
+    pub fn note(&self, face: Face, verb: &str) -> std::io::Result<()> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or_default();
+        self.note_on(&rfc3339_utc(now)[..10], face, verb)
+    }
+
+    /// [`Self::note`] with the date supplied, for tests and for replay.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::note`].
+    pub fn note_on(&self, date: &str, face: Face, verb: &str) -> std::io::Result<()> {
+        if let Some(dir) = self.path.parent() {
+            crate::statedir::create_private_dir(dir)?;
+        }
+        let mut file = crate::statedir::open_private(&self.path, true)?;
+        // One `write_all` of one line: with `O_APPEND` that is one atomic
+        // append on every platform this runs on, so two faces writing at once
+        // cannot leave half a line each.
+        file.write_all(format!("{date}\t{}\t{verb}\n", face_name(face)).as_bytes())
+    }
+
+    /// Counts the lines dated within the last `days` days, today included.
+    ///
+    /// A file that does not exist is an empty tally, not an error: a counter
+    /// that was never turned on has nothing to say and that is an answer.
+    ///
+    /// # Errors
+    ///
+    /// When the file exists and cannot be read.
+    pub fn tally(&self, days: u32) -> std::io::Result<Tally> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or_default();
+        Ok(self.tally_at(now, days))
+    }
+
+    /// [`Self::tally`] as of `now_unix`, for tests.
+    #[must_use]
+    pub fn tally_at(&self, now_unix: u64, days: u32) -> Tally {
+        let text = std::fs::read_to_string(&self.path).unwrap_or_default();
+        let since =
+            rfc3339_utc(now_unix.saturating_sub(u64::from(days.saturating_sub(1)) * 86_400))[..10]
+                .to_owned();
+        tally_lines(&text, &since)
+    }
+}
+
+/// The face's wire name, the same spelling the audit log uses.
+fn face_name(face: Face) -> &'static str {
+    match face {
+        Face::Cli => "cli",
+        Face::Mcp => "mcp",
+        Face::Tui => "tui",
+        Face::Server => "server",
+    }
+}
+
+/// Counts every well-formed line dated `since` or later.
+///
+/// Dates are `YYYY-MM-DD`, so the comparison is on the text; that is the
+/// reason the file uses that shape and not a timestamp.
+fn tally_lines(text: &str, since: &str) -> Tally {
+    let mut tally = Tally {
+        since: since.to_owned(),
+        ..Tally::default()
+    };
+    for line in text.lines() {
+        let mut fields = line.splitn(3, '\t');
+        let (Some(date), Some(face), Some(verb)) = (fields.next(), fields.next(), fields.next())
+        else {
+            tally.skipped += 1;
+            continue;
+        };
+        if date.len() != 10 || verb.is_empty() {
+            tally.skipped += 1;
+            continue;
+        }
+        if date < since {
+            continue;
+        }
+        let count = tally.verbs.entry(verb.to_owned()).or_default();
+        count.total += 1;
+        *count.by_face.entry(face.to_owned()).or_default() += 1;
+        if date > count.last.as_str() {
+            date.clone_into(&mut count.last);
+        }
+        tally.total += 1;
+    }
+    tally
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> UsageCounter {
+        let dir =
+            std::env::temp_dir().join(format!("spacedeck-usage-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        UsageCounter::at(dir.join("usage.tsv"))
+    }
+
+    // 2026-09-04T12:00:00Z
+    const NOW: u64 = 1_788_523_200;
+
+    #[test]
+    fn off_by_default_and_a_missing_file_is_an_empty_tally() {
+        assert!(!Usage::default().enabled);
+        assert!(UsageCounter::if_enabled(&Usage::default()).is_none());
+        let counter = scratch("missing");
+        let tally = counter.tally_at(NOW, 30);
+        assert_eq!(tally.total, 0);
+        assert!(tally.verbs.is_empty());
+        assert_eq!(tally.since, "2026-08-06");
+    }
+
+    #[test]
+    fn a_line_is_a_date_a_face_and_a_verb_and_nothing_else() {
+        let counter = scratch("shape");
+        counter
+            .note_on("2026-09-04", Face::Cli, "config sets")
+            .unwrap();
+        counter
+            .note_on("2026-09-04", Face::Tui, "view sessions")
+            .unwrap();
+        let text = std::fs::read_to_string(counter.path()).unwrap();
+        assert_eq!(
+            text,
+            "2026-09-04\tcli\tconfig sets\n2026-09-04\ttui\tview sessions\n"
+        );
+    }
+
+    #[test]
+    fn the_window_counts_today_and_the_days_before_it_and_no_more() {
+        let counter = scratch("window");
+        counter.note_on("2026-08-05", Face::Cli, "status").unwrap(); // day 31: out
+        counter.note_on("2026-08-06", Face::Cli, "status").unwrap(); // day 30: in
+        counter.note_on("2026-09-04", Face::Mcp, "status").unwrap();
+        counter
+            .note_on("2026-09-04", Face::Cli, "sessions")
+            .unwrap();
+        let tally = counter.tally_at(NOW, 30);
+        assert_eq!(tally.total, 3);
+        let status = &tally.verbs["status"];
+        assert_eq!(status.total, 2);
+        assert_eq!(status.by_face["cli"], 1);
+        assert_eq!(status.by_face["mcp"], 1);
+        assert_eq!(status.last, "2026-09-04");
+        assert_eq!(tally.verbs["sessions"].total, 1);
+        // One day means today only.
+        assert_eq!(counter.tally_at(NOW, 1).total, 2);
+    }
+
+    #[test]
+    fn a_line_the_reader_does_not_understand_is_counted_as_skipped_not_fatal() {
+        let tally = tally_lines(
+            "garbage\n2026-09-04\tcli\tstatus\n2026-9-4\tcli\tx\n",
+            "2026-01-01",
+        );
+        assert_eq!(tally.total, 1);
+        assert_eq!(tally.skipped, 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let counter = scratch("mode");
+        counter.note(Face::Cli, "status").unwrap();
+        let mode = std::fs::metadata(counter.path())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o077, 0, "usage file is readable by others");
+    }
+}

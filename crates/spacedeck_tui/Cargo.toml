@@ -19,7 +19,7 @@ default = ["native"]
 # data source. A member cannot turn off an inherited dependency's default
 # features, which is why `spacedeck` is default-features-off at the workspace
 # level and `system` is named here instead.
-native = ["dep:tokio", "dep:crossterm", "ratatui/crossterm", "spacedeck/system"]
+native = ["dep:tokio", "dep:crossterm", "dep:base64", "ratatui/crossterm", "spacedeck/system"]
 # Talk to a `spacedeck serve` over HTTP instead of over SSH. This is what the
 # web cockpit uses, and it is equally useful natively: `tui --remote <url>`
 # drives a fleet the local machine has no SSH reach into.
@@ -27,6 +27,9 @@ http = ["dep:reqwest", "dep:serde_json"]
 
 [dependencies]
 spacedeck.workspace = true
+# For OSC 52, which is how a yank reaches the terminal a person is actually
+# sitting at rather than the fleet host's own clipboard.
+base64 = { workspace = true, optional = true }
 ratatui.workspace = true
 reqwest = { workspace = true, optional = true }
 crossterm = { workspace = true, optional = true }

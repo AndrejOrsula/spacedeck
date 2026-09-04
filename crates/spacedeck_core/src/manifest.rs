@@ -104,12 +104,30 @@ pub struct ManifestMeta {
     #[serde(default)]
     pub max_parallel: Option<usize>,
     /// Sync profiles run once before the first job is placed.
+    ///
+    /// **A hook resolves against the profile's own host set, not this
+    /// manifest's `on` and not a `--on` override.** That is deliberate for the
+    /// case these exist for — `push-code` sends the same tree to the same
+    /// machines whoever is submitting — and it is a surprise the other way
+    /// round: `sync_before = ["push-dotfiles"]` on a manifest aimed at one new
+    /// host pushes to every host the *profile* names.
+    ///
+    /// When a transfer has to follow the same hosts the jobs will land on, make
+    /// it a step of its own with `sync --on <the same set>` rather than a hook
+    /// here. A failing `sync_before` is fatal, because the point of it is that
+    /// the jobs run against what was just pushed.
     #[serde(default)]
     pub sync_before: Vec<String>,
     /// Sync profiles run once after the last job reaches a terminal state.
+    ///
+    /// Resolved against the profile's own host set, as `sync_before` is.
+    /// Not fatal: the jobs have run and their results are on the fleet whether
+    /// or not collecting them worked.
     #[serde(default)]
     pub sync_after: Vec<String>,
     /// Sync profiles run after each individual job.
+    ///
+    /// Resolved against the profile's own host set, as `sync_before` is.
     #[serde(default)]
     pub sync_each_after: Vec<String>,
     /// Per-manifest override of the log size cap, in bytes.

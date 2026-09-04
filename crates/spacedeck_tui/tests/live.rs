@@ -67,7 +67,7 @@ async fn the_fleet_view_renders_a_real_host() {
     // The jobs view has to render whatever the fleet actually has, including
     // nothing at all.
     app.view = View::Jobs;
-    app.absorb_jobs(ops.jobs().await.unwrap());
+    app.absorb_jobs(ops.jobs(false).await.unwrap().rows);
     let rendered = screen(&app);
     assert!(rendered.contains("Jobs"), "{rendered}");
 

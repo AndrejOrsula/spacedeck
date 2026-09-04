@@ -13,7 +13,7 @@ use crate::ops::OpsFuture;
 use spacedeck::job::JobStatus;
 use spacedeck::telemetry::HostSample;
 
-use crate::ops::{FleetOps, JobRow, LogChunk, RunRow, SyncRow};
+use crate::ops::{FleetOps, JobRow, Listing, LogChunk, RunRow, SyncRow};
 
 /// A cockpit data source backed by the REST API.
 pub struct HttpOps {
@@ -25,7 +25,69 @@ pub struct HttpOps {
     profiles: Vec<SyncRow>,
 }
 
+/// How long a connection attempt to the server may take.
+///
+/// Native only, and gated to say so: a browser `fetch` is bounded by the
+/// browser, `reqwest`'s builder has no such knob there, and a constant nothing
+/// can read is a warning in the WASM build rather than documentation.
+#[cfg(not(target_arch = "wasm32"))]
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long any one request may take, connection included.
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// A client with both bounds set.
+///
+/// The browser build has neither knob: a `fetch` is bounded by the browser,
+/// not by reqwest, and the builder does not offer the methods there.
+#[cfg(not(target_arch = "wasm32"))]
+fn build_client(request_timeout: std::time::Duration) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(request_timeout)
+        .build()
+        .map_err(|e| format!("could not build an HTTP client: {e}"))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn build_client(_request_timeout: std::time::Duration) -> Result<reqwest::Client, String> {
+    Ok(reqwest::Client::new())
+}
+
+/// The whole of what went wrong, not only its first line.
+///
+/// `reqwest::Error`'s `Display` is "error sending request for url (…)" for a
+/// timeout, a refused connection and a failed name lookup alike; the reason is
+/// in the source chain. An operator whose cockpit says only that the request
+/// failed cannot tell a wrong port from a dead server.
+fn describe(error: &reqwest::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        let line = cause.to_string();
+        if !text.contains(&line) {
+            text.push_str(": ");
+            text.push_str(&line);
+        }
+        source = cause.source();
+    }
+    text
+}
+
 impl HttpOps {
+    /// Bounds how long one request may take, connection included.
+    ///
+    /// The default is generous because a `run` over a fleet legitimately
+    /// takes as long as its slowest host; a caller that only reads may want a
+    /// much shorter one.
+    ///
+    /// # Errors
+    ///
+    /// When the client cannot be rebuilt with the new bound.
+    pub fn with_request_timeout(mut self, timeout: std::time::Duration) -> Result<Self, String> {
+        self.client = build_client(timeout)?;
+        Ok(self)
+    }
+
     /// Points a cockpit at a running `spacedeck serve`.
     ///
     /// # Errors
@@ -36,10 +98,19 @@ impl HttpOps {
         if base.is_empty() {
             return Err("a base URL is required, e.g. http://localhost:7878".to_owned());
         }
+        // Bounded, both ways. A client built with `Client::new()` waits
+        // forever for a server that accepts the connection and never answers,
+        // or for a route that swallows the SYN — which is what a laptop on the
+        // wrong side of a tailnet sees. The cockpit's fleet sweep then never
+        // completes, `busy` never clears, and no refresh ever runs again: a
+        // cockpit that looks alive and is not. The connect bound is the tight
+        // one; the per-request bound is loose because a `run` over a fleet
+        // legitimately takes as long as the slowest host.
+        let client = build_client(REQUEST_TIMEOUT)?;
         Ok(Self {
             base,
             token: token.to_owned(),
-            client: reqwest::Client::new(),
+            client,
             profiles: Vec::new(),
         })
     }
@@ -82,7 +153,7 @@ impl HttpOps {
             .bearer_auth(&self.token)
             .send()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| describe(&e))?;
         let status = response.status();
         let body: serde_json::Value = response.json().await.unwrap_or(serde_json::Value::Null);
         interpret(status, body)
@@ -128,11 +199,18 @@ impl FleetOps for HttpOps {
         })
     }
 
-    fn jobs(&self) -> OpsFuture<'_, Result<Vec<JobRow>, String>> {
+    fn jobs(&self, all: bool) -> OpsFuture<'_, Result<Listing<JobRow>, String>> {
         Box::pin(async move {
-            let body = self.get("/api/v1/jobs").await?;
+            let body = self.get(&format!("/api/v1/jobs?all={all}")).await?;
             let rows = body["results"].as_array().cloned().unwrap_or_default();
-            Ok(rows
+            // The server has counted the hosts it could not poll since the
+            // fan-out landed there; a client that did not read the count
+            // showed a quiet fleet where there was an unreachable one.
+            let unreachable = body["summary"]["unreachable"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(0);
+            let rows = rows
                 .iter()
                 .map(|row| JobRow {
                     id: row["job_id"].as_str().unwrap_or_default().to_owned(),
@@ -147,14 +225,22 @@ impl FleetOps for HttpOps {
                         .and_then(|s| JobStatus::parse(s).ok())
                         .unwrap_or(JobStatus::Lost),
                 })
-                .collect())
+                .collect();
+            Ok(Listing { rows, unreachable })
         })
     }
 
-    fn logs<'a>(&'a self, job: &'a str, offset: u64) -> OpsFuture<'a, Result<LogChunk, String>> {
+    fn logs<'a>(
+        &'a self,
+        job: &'a str,
+        offset: u64,
+        stderr: bool,
+    ) -> OpsFuture<'a, Result<LogChunk, String>> {
         Box::pin(async move {
             let body = self
-                .get(&format!("/api/v1/jobs/{job}/logs?offset={offset}"))
+                .get(&format!(
+                    "/api/v1/jobs/{job}/logs?offset={offset}&stderr={stderr}"
+                ))
                 .await?;
             Ok(LogChunk {
                 text: body["text"].as_str().unwrap_or_default().to_owned(),
@@ -167,6 +253,15 @@ impl FleetOps for HttpOps {
         })
     }
 
+    // The HTTP backend serves both the browser cockpit and `tui --remote`. A
+    // browser cannot open an ssh session at all, and a `--remote` operator is
+    // by definition on a machine that reaches the *server* rather than the
+    // fleet — it may hold neither the keys nor the ssh_config. Answering
+    // `None` makes the cockpit say so rather than launch something that fails.
+    fn ssh_target(&self, _host: &str) -> Option<String> {
+        None
+    }
+
     fn sync_profiles(&self) -> Vec<SyncRow> {
         self.profiles.clone()
     }
@@ -175,8 +270,22 @@ impl FleetOps for HttpOps {
         &'a self,
         host_set: &'a str,
         command: &'a [String],
+        cwd: Option<&'a str>,
+        env: &'a [String],
     ) -> OpsFuture<'a, Result<Vec<RunRow>, String>> {
         Box::pin(async move {
+            // Neither travels over HTTP. A directory could, but an environment
+            // name cannot mean anything: the value would be read from the
+            // *server's* environment, which is not the machine the operator
+            // typed the name on. Refusing both keeps the two fields honest
+            // rather than silently running the command without them.
+            if cwd.is_some() || !env.is_empty() {
+                return Err(
+                    "cwd and env are not carried over HTTP; clear both fields, or run this \
+                     from the machine holding the keys"
+                        .to_owned(),
+                );
+            }
             let response = self
                 .client
                 .post(self.url("/api/v1/run"))
@@ -184,9 +293,9 @@ impl FleetOps for HttpOps {
                 .json(&serde_json::json!({"hosts": host_set, "command": command}))
                 .send()
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| describe(&e))?;
             let accepted = response.status() == reqwest::StatusCode::ACCEPTED;
-            let body: serde_json::Value = response.json().await.map_err(|e| e.to_string())?;
+            let body: serde_json::Value = response.json().await.map_err(|e| describe(&e))?;
             if accepted {
                 // The plan gate. Surfacing the summary rather than swallowing
                 // it is the whole point of the round trip — and the token with
@@ -231,6 +340,70 @@ impl FleetOps for HttpOps {
 mod tests {
     use super::*;
     use reqwest::StatusCode;
+
+    /// A server that accepts the connection and never answers is a failure
+    /// the cockpit hears about, not one it waits on forever.
+    ///
+    /// `Client::new()` has no bound at all. The fleet sweep then never
+    /// completes, `busy` never clears, and no refresh runs again — a cockpit
+    /// that looks alive and is not, which is exactly the failure a cockpit
+    /// exists to show.
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn a_server_that_never_answers_is_a_timeout_not_a_hang() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bound = listener.local_addr().unwrap();
+        // Accept and hold: the socket stays open and nothing is ever written.
+        let hold = tokio::spawn(async move {
+            let mut kept = Vec::new();
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                kept.push(socket);
+            }
+        });
+        let ops = HttpOps::new(&format!("http://{bound}"), "t")
+            .unwrap()
+            .with_request_timeout(std::time::Duration::from_millis(300))
+            .unwrap();
+        let started = std::time::Instant::now();
+        let error = ops.fleet().await.unwrap_err();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{error}"
+        );
+        assert!(
+            error.contains("timed out") || error.contains("timeout"),
+            "{error}"
+        );
+        hold.abort();
+    }
+
+    /// The count of hosts the server could not poll reaches the listing.
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn the_servers_unreachable_count_reaches_the_listing() {
+        use axum::routing::get;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bound = listener.local_addr().unwrap();
+        let router = axum::Router::new().route(
+            "/api/v1/jobs",
+            get(|| async {
+                axum::Json(serde_json::json!({
+                    "ok": true,
+                    "results": [{"job_id": "sd-1", "host": "edge", "status": "running"}],
+                    "summary": {"total": 1, "hosts": 3, "unreachable": 2},
+                }))
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let ops = HttpOps::new(&format!("http://{bound}"), "t").unwrap();
+        let listing = ops.jobs(false).await.unwrap();
+        assert_eq!(listing.rows.len(), 1);
+        assert_eq!(listing.unreachable, 2);
+        server.abort();
+    }
 
     #[test]
     fn a_refusal_becomes_the_message_the_server_sent() {

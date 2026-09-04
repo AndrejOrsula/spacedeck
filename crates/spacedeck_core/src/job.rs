@@ -81,6 +81,84 @@ impl JobId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// When this id was minted, in milliseconds since the Unix epoch.
+    ///
+    /// A ULID's leading 48 bits *are* that timestamp, so a job's age is
+    /// readable from its name alone. That is worth a method rather than a
+    /// round trip: `jobs` lists a whole fleet from one poll per host, and
+    /// asking each job when it started would cost one read per job — the
+    /// expense the design exists to avoid. It also means a browser, which has no
+    /// host to ask, dates a job exactly as the terminal does.
+    ///
+    /// Returns `None` when the body is not decodable as Crockford base32.
+    /// [`Self::parse`] admits the four letters Crockford excludes (`I`, `L`,
+    /// `O`, `U`) because rejecting a *minted* id would be worse than admitting
+    /// an impossible one, so an id that cannot be decoded is reachable and is
+    /// reported as unknown rather than guessed at.
+    #[must_use]
+    pub fn submitted_at_ms(&self) -> Option<u64> {
+        let body = self.0.strip_prefix(JOB_ID_PREFIX)?;
+        let mut ms: u64 = 0;
+        for byte in body.bytes().take(ULID_TIME_CHARS) {
+            ms = ms * 32 + u64::from(crockford_value(byte)?);
+        }
+        Some(ms)
+    }
+
+    /// How many seconds old this job was at `now_ms`.
+    ///
+    /// The moment is a parameter rather than something read here, so that this
+    /// crate keeps compiling for `wasm32-unknown-unknown`, where there is no
+    /// system clock to read and [`std::time::SystemTime::now`] panics. Each
+    /// face supplies the clock it has.
+    ///
+    /// Saturates at zero: a fleet whose clocks disagree by a second should
+    /// render `0s`, never a negative age or a span from the far future.
+    #[must_use]
+    pub fn age_seconds(&self, now_ms: u64) -> Option<u64> {
+        Some(now_ms.saturating_sub(self.submitted_at_ms()?) / 1000)
+    }
+}
+
+/// How many leading characters of a ULID encode its timestamp.
+///
+/// 48 bits at five bits per character.
+const ULID_TIME_CHARS: usize = 10;
+
+/// The value of one Crockford base32 digit.
+///
+/// Crockford's alphabet omits `I`, `L`, `O` and `U` so that a human reading an
+/// id aloud cannot confuse them with `1` and `0`. Those four are the reason
+/// this is a table and not arithmetic on the byte.
+fn crockford_value(byte: u8) -> Option<u8> {
+    const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    #[allow(clippy::cast_possible_truncation)]
+    ALPHABET.iter().position(|c| *c == byte).map(|i| i as u8)
+}
+
+/// Renders a span the way an operator reads one at a glance.
+///
+/// Three characters wherever it can manage it, because this is a table column
+/// beside an id that is already twenty-nine characters wide. The unit steps up
+/// rather than the number growing: nobody reading a job list wants to count the
+/// digits in `172800s` to find out that it is two days.
+///
+/// Lives here, next to the id it is usually rendering the age of, because the
+/// terminal cockpit, the browser cockpit and the CLI all print this column and
+/// a face that disagreed with another about how old a job is would be a bug
+/// (06: the faces hold no logic of their own).
+#[must_use]
+pub fn short_span(seconds: u64) -> String {
+    const MINUTE: u64 = 60;
+    const HOUR: u64 = 60 * MINUTE;
+    const DAY: u64 = 24 * HOUR;
+    match seconds {
+        s if s < MINUTE => format!("{s}s"),
+        s if s < HOUR => format!("{}m", s / MINUTE),
+        s if s < DAY => format!("{}h", s / HOUR),
+        s => format!("{}d", s / DAY),
+    }
 }
 
 impl fmt::Display for JobId {
@@ -728,6 +806,55 @@ impl PollReport {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_id_carries_the_moment_it_was_minted() {
+        // Measured against a real job's own record: `spacedeck job` read
+        // `began 2026-09-02T15:49:44Z` from the target for this id, and the
+        // id alone says the same thing without asking anybody.
+        let id = JobId::parse("sd-01M1HCZPRJTK0RXK0JM3BKNJQ0").unwrap();
+        let ms = id.submitted_at_ms().unwrap();
+        assert_eq!(ms, 1_788_364_184_338);
+
+        // And the ordering the type claims is the ordering of those moments,
+        // which is the whole reason job ids are ULIDs rather than random.
+        let later = JobId::parse("sd-01M1HCZPRJTK0RXK0JM3BKNJQ1").unwrap();
+        assert!(later > id);
+    }
+
+    #[test]
+    fn an_id_that_cannot_be_decoded_says_so_rather_than_guessing() {
+        // `parse` admits the four letters Crockford excludes, because refusing
+        // a minted id would be the worse failure. So this case is reachable,
+        // and the answer is "unknown" rather than a plausible wrong number.
+        let id = JobId::parse("sd-01IIIIIIIIIIIIIIIIIIIIIIII").unwrap();
+        assert_eq!(id.submitted_at_ms(), None);
+        assert_eq!(id.age_seconds(1_788_450_584_000), None);
+    }
+
+    #[test]
+    fn an_age_is_measured_from_a_moment_the_caller_supplies() {
+        let id = JobId::parse("sd-01M1HCZPRJTK0RXK0JM3BKNJQ0").unwrap();
+        let minted = id.submitted_at_ms().unwrap();
+        assert_eq!(id.age_seconds(minted), Some(0));
+        assert_eq!(id.age_seconds(minted + 90_000), Some(90));
+
+        // Clocks on a fleet disagree. An id minted by a host running a second
+        // ahead of this one must render as new, not as a job from the future.
+        assert_eq!(id.age_seconds(minted - 5_000), Some(0));
+    }
+
+    #[test]
+    fn a_span_steps_up_its_unit_rather_than_growing_digits() {
+        assert_eq!(short_span(0), "0s");
+        assert_eq!(short_span(59), "59s");
+        assert_eq!(short_span(60), "1m");
+        assert_eq!(short_span(3599), "59m");
+        assert_eq!(short_span(3600), "1h");
+        assert_eq!(short_span(86_399), "23h");
+        assert_eq!(short_span(86_400), "1d");
+        assert_eq!(short_span(86_400 * 400), "400d");
+    }
 
     #[test]
     fn a_job_id_round_trips() {

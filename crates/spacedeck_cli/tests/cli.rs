@@ -50,9 +50,27 @@ fn config_path() -> &'static PathBuf {
     })
 }
 
+/// A disposable state directory shared by every test in this file.
+///
+/// Every mutating verb appends to `~/.local/state/spacedeck/audit.jsonl` unless
+/// `XDG_STATE_HOME` says otherwise, so this suite used to write `run` records
+/// naming `ghost1` and `ghost2` into the operator's real security trail — the
+/// same class of pollution the HTTP suite had, from the other face. Two
+/// revisions of the  reasoned from that file. A child process gets its
+/// own environment, so this is isolation rather than a convention.
+fn state_dir() -> &'static PathBuf {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("spacedeck-cli-state-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    })
+}
+
 fn spacedeck(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_spacedeck"))
         .env("SPACEDECK_CONFIG", config_path())
+        .env("XDG_STATE_HOME", state_dir())
         .args(args)
         .output()
         .expect("failed to run the spacedeck binary")
@@ -330,4 +348,147 @@ fn revoking_a_token_that_does_not_exist_is_an_error_rather_than_a_shrug() {
     assert_ne!(out.status.code(), Some(0));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("plan-nosuchtoken"), "{stderr}");
+}
+
+/// A configuration with the read-path counter on, in its own directory, with
+/// its own state directory beside it.
+///
+/// The shared fixture keeps counting off, so no other test in this file writes
+/// a usage line, and this one can assert exact counts.
+fn counting_fixture(name: &str) -> (PathBuf, PathBuf) {
+    let dir =
+        std::env::temp_dir().join(format!("spacedeck-cli-usage-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = dir.join("config.toml");
+    std::fs::write(&config, format!("{CONFIG}\n[usage]\nenabled = true\n")).unwrap();
+    (config, dir.join("state"))
+}
+
+fn spacedeck_counting(config: &std::path::Path, state: &std::path::Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_spacedeck"))
+        .env("SPACEDECK_CONFIG", config)
+        .env("XDG_STATE_HOME", state)
+        .args(args)
+        .output()
+        .expect("failed to run the spacedeck binary")
+}
+
+#[test]
+fn usage_is_off_by_default_and_says_so_instead_of_counting_quietly() {
+    let dir = std::env::temp_dir().join(format!("spacedeck-cli-usage-off-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let out = spacedeck_with_state(&dir, &["config", "sets"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        !dir.join("spacedeck").join("usage.tsv").exists(),
+        "a verb was counted with counting off"
+    );
+    let out = spacedeck_with_state(&dir, &["usage"]);
+    assert_eq!(out.status.code(), Some(0));
+    let text = stdout(&out);
+    assert!(text.contains("usage counting is off"), "{text}");
+    assert!(text.contains("enabled = true"), "{text}");
+    assert!(text.contains("no verbs counted"), "{text}");
+}
+
+#[test]
+fn every_cli_verb_is_counted_once_by_name_when_counting_is_on() {
+    let (config, state) = counting_fixture("cli");
+    assert_eq!(
+        spacedeck_counting(&config, &state, &["config", "sets"])
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        spacedeck_counting(&config, &state, &["config", "sets"])
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        spacedeck_counting(&config, &state, &["plans", "list"])
+            .status
+            .code(),
+        Some(0)
+    );
+
+    let out = spacedeck_counting(&config, &state, &["--json", "usage", "--days", "1"]);
+    assert_eq!(out.status.code(), Some(0));
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["command"], "usage");
+    assert_eq!(body["enabled"], true);
+    assert_eq!(body["verbs"]["config sets"]["total"], 2);
+    assert_eq!(body["verbs"]["config sets"]["by_face"]["cli"], 2);
+    assert_eq!(body["verbs"]["plans list"]["total"], 1);
+    // `usage` counts itself: it is a verb, and the counter does not get to
+    // decide which verbs are interesting.
+    assert_eq!(body["verbs"]["usage"]["total"], 1);
+    assert_eq!(body["total"], 4);
+
+    // The file is what the documentation says it is: a date, a face and a
+    // verb per line, and no more. Nothing typed after the verb is in it.
+    let text = std::fs::read_to_string(state.join("spacedeck").join("usage.tsv")).unwrap();
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split('\t').collect();
+        assert_eq!(fields.len(), 3, "{line:?}");
+        assert_eq!(fields[1], "cli");
+    }
+    assert!(!text.contains("--json"), "{text}");
+}
+
+#[test]
+fn an_mcp_tool_call_is_counted_under_the_mcp_face_by_its_tool_name() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let (config, state) = counting_fixture("mcp");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_spacedeck"))
+        .env("SPACEDECK_CONFIG", &config)
+        .env("XDG_STATE_HOME", &state)
+        .args(["mcp", "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to start the MCP server");
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        // The handshake, then one read-only tool that needs no host. Closing
+        // stdin afterwards is how a client leaves, and the server exits with
+        // it.
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-06-18","capabilities":{{}},"clientInfo":{{"name":"test","version":"0"}}}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"plans_list","arguments":{{}}}}}}"#
+        )
+        .unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout(&out).contains(r#""id":2"#),
+        "the tool call was not answered"
+    );
+
+    let text = std::fs::read_to_string(state.join("spacedeck").join("usage.tsv")).unwrap();
+    assert!(text.contains("\tmcp\tplans_list\n"), "{text:?}");
+    // Starting the server is a CLI verb; the call inside it is not.
+    assert!(text.contains("\tcli\tmcp\n"), "{text:?}");
+    assert!(!text.contains("\tmcp\tmcp\n"), "{text:?}");
 }

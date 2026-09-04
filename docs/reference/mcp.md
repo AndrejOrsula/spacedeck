@@ -41,17 +41,34 @@ from a shell inside a session is what attaches it.
 
 | Tool | Reads or writes | What it does |
 |------|-----------------|--------------|
+| [`config_check`](#config_check) | read-only | Whether each host can carry detached jobs, and what it is missing. |
 | [`fleet_status`](#fleet_status) | read-only | Per-host reachability, load, memory, disk and GPU snapshot. |
 | [`free_slots`](#free_slots) | read-only | Placement candidates: hosts and how many capacity slots each has free. |
+| [`history`](#history) | read-only | What was run against this fleet, newest first. |
 | [`job_cancel`](#job_cancel) | mutating — plan then confirm | Stop a job, killing its whole process group. |
 | [`job_logs`](#job_logs) | read-only | A slice of one job's log, with the offset to ask for next. |
 | [`job_status`](#job_status) | read-only | Lifecycle state, placement, timing and `result_line` for jobs. |
 | [`list_sessions`](#list_sessions) | read-only | Terminal sessions per host: who is working where, and on what. |
 | [`peek_session`](#peek_session) | read-only | The text a session is currently showing, without attaching to it. |
+| [`plans_list`](#plans_list) | read-only | The plan tokens this fleet has minted and not yet consumed. |
+| [`plans_revoke`](#plans_revoke) | mutating — plan then confirm | Withdraw a plan token before it is used or expires. |
+| [`resume`](#resume) | mutating — plan then confirm | Re-adopt a half-drained manifest and place what is left. |
 | [`run`](#run) | mutating — plan then confirm | Run one command across a host set and fold identical answers together. |
 | [`submit`](#submit) | mutating — plan then confirm | Queue a manifest's jobs onto the fleet. |
 | [`sync`](#sync) | mutating — plan then confirm | Execute a named sync profile. |
 | [`sync_plan`](#sync_plan) | read-only | What a sync profile would transfer, without transferring it. |
+
+### `config_check`
+
+Whether each host can carry detached jobs, and what it is missing.
+The `config check` verb, which had no tool at all — so an agent could
+place work on a host and only then discover that it has no `setsid`, or
+push to one that has no `rsync`. Read-only, and it answers before a
+transfer rather than during one.
+
+| Argument | Type | Required | What it does |
+|----------|------|----------|--------------|
+| `hosts` | `string` | no | Host-set expression. Defaults to `@all`. |
 
 ### `fleet_status`
 
@@ -73,6 +90,23 @@ second operator's jobs are visible.
 | `hosts` | `string` | no | Host-set expression. Defaults to `@all`. |
 | `min_free_mem_mb` | `integer` | no | Mebibytes of memory a candidate must have available.  A slot says how many jobs a host will take, not how much memory each one needs. A host with a free slot and 400 MiB left will accept a job and then have it OOM-killed, which spacedeck reports faithfully as a job that died — true, and not the answer that helps. |
 | `require` | `array of string` | no | Tags every candidate must carry, as bare names. |
+
+### `history`
+
+What was run against this fleet, newest first.
+Reads the audit log rather than a second store: every mutating action is
+already one line there, and the design guarantees no secret is, because values
+that must not be readable travel as channel data and never enter argv.
+The question it answers is "what did I run on that host yesterday",
+which an agent otherwise has no way to ask at all.
+
+| Argument | Type | Required | What it does |
+|----------|------|----------|--------------|
+| `action` | `string` | no | Only this verb. |
+| `all_actors` | `boolean` | no | Every actor, not only the one running this server. Off by default, as the CLI verb's `--all-actors` is. |
+| `host` | `string` | no | Only records naming this host among the ones an action reached. |
+| `limit` | `integer` | no | How many records to return. Defaults to 20, capped at 200. |
+| `plans` | `boolean` | no | Include actions that were only planned. Off by default. |
 
 ### `job_cancel`
 
@@ -142,6 +176,47 @@ read-only.
 | `host` | `string` | yes | The host the session is on. |
 | `lines` | `integer` | no | How many lines of the pane to return. Defaults to 200. |
 | `session` | `string` | yes | The session name, as `list_sessions` reported it. |
+
+### `plans_list`
+
+The plan tokens this fleet has minted and not yet consumed.
+An agent that issued a plan and changed its mind had no way to see it,
+let alone withdraw it — so the token sat until it expired, still able to
+authorise the call.
+
+| Argument | Type | Required | What it does |
+|----------|------|----------|--------------|
+
+### `plans_revoke`
+
+Withdraw a plan token before it is used or expires.
+Not destructive in the sense the annotation means: revoking a token
+removes an *authorisation*, so the failure mode is that something does
+not happen. That is the safe direction, and it is why this needs no gate
+of its own.
+
+| Argument | Type | Required | What it does |
+|----------|------|----------|--------------|
+| `plan_token` | `string` | yes | The token to revoke. |
+
+### `resume`
+
+Re-adopt a half-drained manifest and place what is left.
+The whole point, reachable from an agent: the manifest's text and
+every job it produced live on the targets, so this works from a process
+that has never seen the file. An agent whose session ended mid-drain had
+no way back before this — the jobs kept running, and nothing would ever
+place the rest of the queue.
+It places what fits and returns, rather than draining to completion. A
+tool call that blocked for the length of a sweep is not a tool an agent
+can use; poll `job_status`, and call this again for the rest.
+
+| Argument | Type | Required | What it does |
+|----------|------|----------|--------------|
+| `hosts` | `string` | no | Host-set expression to search and place on. Defaults to `@all`. |
+| `manifest_id` | `string` | yes | The manifest's name, as its `[manifest] name` gives it. |
+| `plan` | `boolean` | no | Report what is left and place nothing. |
+| `plan_token` | `string` | no | A token from a previous `resume` answer, to confirm it. |
 
 ### `run`
 

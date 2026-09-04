@@ -32,6 +32,7 @@ pub mod session;
 pub mod statedir;
 pub mod sync;
 pub mod token;
+pub mod usage;
 
 // `capability` and `telemetry` are model modules: their types are what a
 // browser frontend renders, so they must exist without the `system` feature.
@@ -49,6 +50,13 @@ pub mod fanout;
 pub mod jobs;
 #[cfg(feature = "system")]
 pub mod schedule;
+// Behind the feature because it reads `~/.ssh/config` through `ssh`, which is
+// system-gated. Nothing is lost in the browser build: the cockpit's host
+// proposer is refused there anyway — the inventory is the allowlist and it
+// belongs to the machine holding the keys, not to a phone driving the fleet
+// over HTTP.
+#[cfg(feature = "system")]
+pub mod propose;
 #[cfg(feature = "system")]
 pub mod ssh;
 #[cfg(feature = "system")]

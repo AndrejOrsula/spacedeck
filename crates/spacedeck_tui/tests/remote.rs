@@ -45,7 +45,7 @@ async fn the_cockpit_renders_the_same_fleet_over_http_as_over_ssh() {
     let transport =
         SshTransport::from_user_config(user).with_host_key_policy(HostKeyPolicy::Strict);
     let plans = PlanStore::at(std::env::temp_dir().join("spacedeck-remote-test-plans"));
-    let deck = spacedeck_server::Spacedeck::new(config, inventory, transport, plans);
+    let deck = spacedeck_server::Spacedeck::new(config, inventory, transport, plans, None, None);
 
     // A port the operating system chooses, so two runs of this suite cannot
     // collide on a fixed one.
@@ -71,7 +71,7 @@ async fn the_cockpit_renders_the_same_fleet_over_http_as_over_ssh() {
 
     // The job table comes back too, even when it is empty.
     app.view = View::Jobs;
-    app.absorb_jobs(ops.jobs().await.unwrap());
+    app.absorb_jobs(ops.jobs(false).await.unwrap().rows);
     assert!(screen(&app).contains("Jobs"));
 
     // And a wrong token is a message a person can act on, not a parse error.

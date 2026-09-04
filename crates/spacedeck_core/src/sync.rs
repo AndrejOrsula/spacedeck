@@ -73,6 +73,25 @@ pub struct SyncProfile {
     /// Drop directories that end up empty after filtering.
     #[serde(default)]
     pub prune_empty_dirs: bool,
+    /// Remove destination files the source no longer has.
+    ///
+    /// Off by default, and deliberately so: `rsync --delete` is the one flag in
+    /// this file that destroys data on the far side, and a profile whose
+    /// `exclude` list has a typo would take the excluded files with it. A
+    /// profile that opts in is saying the destination is a mirror of the source
+    /// rather than a place things accumulate.
+    ///
+    /// Without it, deletion never reaches a target at all. That is a rollback
+    /// weakness — a file removed from the dotfiles source stays on every host —
+    /// and, more sharply, a forward hazard: renaming a `run_once_` provisioning
+    /// wrapper leaves the old one on every machine, still inside the source
+    /// directory, still hashed, so a later version bump re-runs a script that
+    /// no longer exists upstream.
+    ///
+    /// `--plan` shows what would go. Read it: this is the flag to have read the
+    /// dry run for.
+    #[serde(default)]
+    pub delete: bool,
     /// Integrity check to run in the destination after each transfer.
     ///
     /// An argv array like every other command. The `sha256sum` versus
@@ -150,6 +169,21 @@ pub enum SyncError {
         /// The profile.
         name: String,
     },
+    /// A pull sets `delete` into a directory every host shares.
+    ///
+    /// `{host}` is what keeps a fleet-wide pull from having ten hosts overwrite
+    /// each other. With `delete` on and without it, they do worse than
+    /// overwrite: each host in turn removes everything the previous ones
+    /// brought, and the profile ends having collected one host's files and
+    /// destroyed the rest. Refused, because there is no reading of that
+    /// configuration under which it is what someone meant.
+    #[error("sync profile {name:?} pulls into {into:?} with delete = true, and that path is the same for every host — each host would delete the files the previous one just fetched. Put {{host}} in `into`, or drop `delete`")]
+    DeleteIntoSharedPath {
+        /// The profile.
+        name: String,
+        /// The destination template, as written.
+        into: String,
+    },
     /// `rsync` could not be started.
     #[error("could not run rsync: {message}")]
     NotRunnable {
@@ -226,7 +260,7 @@ impl SyncProfile {
     fn endpoint(&self, name: &str) -> Result<Endpoint, SyncError> {
         match self.direction {
             Direction::Push => {
-                let raw = self.to.as_ref().ok_or(SyncError::Incomplete {
+                let raw = self.to.as_ref().ok_or_else(|| SyncError::Incomplete {
                     name: name.to_owned(),
                     direction: self.direction,
                     missing: "to",
@@ -234,7 +268,7 @@ impl SyncProfile {
                 Endpoint::parse(name, "to", raw)
             }
             Direction::Pull => {
-                let raw = self.from.as_ref().ok_or(SyncError::Incomplete {
+                let raw = self.from.as_ref().ok_or_else(|| SyncError::Incomplete {
                     name: name.to_owned(),
                     direction: self.direction,
                     missing: "from",
@@ -250,7 +284,17 @@ impl SyncProfile {
     ///
     /// Any of the schema-level [`SyncError`] variants.
     pub fn validate(&self, name: &str) -> Result<(), SyncError> {
-        self.endpoint(name)?;
+        self.checked_endpoint(name).map(|_| ())
+    }
+
+    /// [`Self::validate`], keeping the endpoint it had to parse to do it.
+    ///
+    /// `transfer` needs both the checks and the endpoint, and asking for them
+    /// separately meant parsing the endpoint twice for every host in the
+    /// fan-out — the second time to get back exactly what the first had just
+    /// thrown away.
+    fn checked_endpoint(&self, name: &str) -> Result<Endpoint, SyncError> {
+        let endpoint = self.endpoint(name)?;
         match self.direction {
             Direction::Push => {
                 if self.sources.is_empty() {
@@ -267,7 +311,7 @@ impl SyncProfile {
                 }
             }
             Direction::Pull => {
-                let into = self.into.as_ref().ok_or(SyncError::Incomplete {
+                let into = self.into.as_ref().ok_or_else(|| SyncError::Incomplete {
                     name: name.to_owned(),
                     direction: self.direction,
                     missing: "into",
@@ -282,9 +326,15 @@ impl SyncProfile {
                         variable: unknown,
                     });
                 }
+                if self.delete && !into.contains("{host}") {
+                    return Err(SyncError::DeleteIntoSharedPath {
+                        name: name.to_owned(),
+                        into: into.clone(),
+                    });
+                }
             }
         }
-        Ok(())
+        Ok(endpoint)
     }
 
     /// Builds the transfer for one host.
@@ -305,8 +355,7 @@ impl SyncProfile {
         addr: &str,
         dry_run: bool,
     ) -> Result<Transfer, SyncError> {
-        self.validate(name)?;
-        let endpoint = self.endpoint(name)?;
+        let endpoint = self.checked_endpoint(name)?;
 
         let mut argv = vec!["rsync".to_owned(), "-a".to_owned(), "--compress".to_owned()];
         // Partial transfers are the norm on a fleet link that drops, and
@@ -321,6 +370,19 @@ impl SyncProfile {
             // Required by the include idiom below: without it, `--include=*/`
             // recreates the whole directory tree even where nothing matched.
             argv.push("--prune-empty-dirs".to_owned());
+        }
+        if self.delete {
+            // `--delete-after`, not the default `--delete-during`: a transfer
+            // that dies partway through has then already sent everything it was
+            // going to send, so the destination is never left both missing the
+            // new file and missing the old one. It costs one more pass over the
+            // file list and buys the failure mode being additive.
+            argv.push("--delete-after".to_owned());
+            // Deletions are the reason someone turns this on, so they are
+            // reported rather than counted: a `--plan` that says "sent 0 files"
+            // while silently planning to remove forty is the dry run failing at
+            // its only job.
+            argv.push("--itemize-changes".to_owned());
         }
         // Excludes first, so a user exclusion beats an inclusion rather than
         // losing to it — rsync takes the first matching rule.
@@ -341,7 +403,7 @@ impl SyncProfile {
                 argv.extend(self.sources.iter().map(|source| expand_home(source)));
                 let remote = format!("{addr}:{}", endpoint.path);
                 argv.push(remote);
-                (endpoint.path.clone(), true)
+                (endpoint.path, true)
             }
             Direction::Pull => {
                 argv.push(format!("{addr}:{}", endpoint.path));
@@ -428,6 +490,34 @@ pub fn lookup<'a>(
     })
 }
 
+/// Why `sync` alone could not reach a host, when spacedeck's own host table
+/// can.
+///
+/// Returns a sentence only when there is a real disagreement to report: the
+/// alias OpenSSH refused to resolve is one `ssh_config` gives a `HostName` for.
+/// Silence otherwise — a name that neither side knows is a typo, and rsync has
+/// already said so.
+///
+/// Gated with the rest of the `rsync` machinery: `ssh_config` resolution and
+/// running a transfer are the same feature, and the browser build has neither.
+#[cfg(feature = "system")]
+#[must_use]
+pub fn alias_resolution_hint(
+    alias: &str,
+    ssh_config: &crate::ssh::SshConfigFile,
+    config_path: &std::path::Path,
+) -> Option<String> {
+    let resolved = ssh_config.resolve(alias, "");
+    if resolved.hostname == alias {
+        return None;
+    }
+    Some(format!(
+        "sync hands the alias to rsync, which resolves it with the system ssh;          every other verb resolves it here, from {}, where {alias} is {}.          The two are not reading the same file",
+        config_path.display(),
+        resolved.hostname,
+    ))
+}
+
 #[cfg(feature = "system")]
 mod run {
     use super::{SyncError, Transfer};
@@ -498,6 +588,28 @@ mod run {
                             || line.contains("Name or service not known")
                             || line.contains("Could not resolve hostname"))
                 })
+        }
+
+        /// The alias OpenSSH could not turn into an address, when that is why
+        /// this transfer failed.
+        ///
+        /// Worth separating from the other unreachable causes because it is the
+        /// one that means *the two host tables disagree* rather than *the
+        /// machine is off*. `sync` is the only verb that goes through the
+        /// system `ssh` (the stated exception), and OpenSSH roots
+        /// `~/.ssh/config` at the passwd home while spacedeck roots it at
+        /// `$HOME`. Where those differ, a host every other verb reaches is one
+        /// `sync` cannot, and ssh's own message names neither cause.
+        #[must_use]
+        pub fn alias_unresolved(&self) -> Option<&str> {
+            const MARK: &str = "Could not resolve hostname ";
+            self.stderr
+                .lines()
+                .map(str::trim_start)
+                .filter(|line| line.starts_with("ssh:"))
+                .find_map(|line| line.split_once(MARK))
+                .map(|(_, rest)| rest.split(':').next().unwrap_or(rest).trim())
+                .filter(|alias| !alias.is_empty())
         }
 
         /// The one-line reason a host was unreachable, without rsync's stack.
@@ -847,6 +959,44 @@ rsync error: unexplained error (code 255) at io.c(232) [sender=3.2.7]\n";
         );
     }
 
+    // What the system `ssh` says when the alias is absent from the file *it*
+    // reads. Captured from a container reached by every other verb through an
+    // ssh_config that OpenSSH did not read, because OpenSSH roots the path at
+    // the passwd home and spacedeck roots it at `$HOME`.
+    const UNRESOLVED_STDERR: &str = "\
+ssh: Could not resolve hostname bare-box: Name or service not known\n\
+rsync: connection unexpectedly closed (0 bytes received so far) [sender]\n\
+rsync error: unexplained error (code 255) at io.c(232) [sender=3.2.7]\n";
+
+    #[test]
+    fn a_name_ssh_could_not_resolve_is_told_apart_from_a_machine_that_is_off() {
+        let unresolved = outcome(255, UNRESOLVED_STDERR);
+        assert!(unresolved.unreachable());
+        assert_eq!(unresolved.alias_unresolved(), Some("bare-box"));
+
+        // The ordinary switched-off host must not be mistaken for one, or every
+        // fleet-wide sync against a sleeping machine grows a paragraph about
+        // configuration files.
+        assert_eq!(outcome(255, UNREACHABLE_STDERR).alias_unresolved(), None);
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn the_hint_is_given_only_when_the_two_host_tables_actually_disagree() {
+        let ssh =
+            crate::ssh::SshConfigFile::parse("Host bare-box\n  HostName 127.0.0.1\n  Port 2222\n");
+        let path = std::path::Path::new("/scratch/.ssh/config");
+
+        let hint = alias_resolution_hint("bare-box", &ssh, path)
+            .expect("spacedeck resolves this alias and rsync's ssh did not");
+        assert!(hint.contains("/scratch/.ssh/config"), "{hint}");
+        assert!(hint.contains("bare-box is 127.0.0.1"), "{hint}");
+
+        // A name neither side knows is a typo. rsync has already said so, and a
+        // second sentence blaming the configuration would be wrong.
+        assert_eq!(alias_resolution_hint("typo", &ssh, path), None);
+    }
+
     #[test]
     fn exit_255_alone_is_not_an_unreachable_host() {
         // 255 is rsync's catch-all, so the ssh diagnostic has to be there too
@@ -1052,6 +1202,80 @@ prune_empty_dirs = true
             ]
         );
         assert!(transfer.argv.contains(&"--prune-empty-dirs".to_owned()));
+    }
+
+    /// `delete = true` reaches rsync, and says what it is about to remove.
+    ///
+    /// Without the key, deletion never reaches a target at all: a file removed
+    /// from a pushed source stays on every host, and a renamed provisioning
+    /// wrapper lingers there hashed and re-runnable. `--delete-after` rather
+    /// than the default `--delete-during`, so a transfer that dies partway has
+    /// already sent everything before it removes anything.
+    #[test]
+    fn a_delete_profile_removes_after_sending_and_itemises_what_goes() {
+        let profile: SyncProfile = toml::from_str(
+            r#"
+direction = "push"
+sources = ["~/.local/share/chezmoi/"]
+to = "@dotfile-hosts:~/.local/share/chezmoi/"
+exclude = [".git/"]
+delete = true
+"#,
+        )
+        .unwrap();
+        let transfer = profile
+            .transfer("push-dotfiles", "fieldnode", "fieldnode", true)
+            .unwrap();
+        assert!(transfer.argv.contains(&"--delete-after".to_owned()));
+        assert!(transfer.argv.contains(&"--itemize-changes".to_owned()));
+        assert!(transfer.argv.contains(&"--dry-run".to_owned()));
+
+        // Off unless asked for: this is the one flag here that destroys data on
+        // the far side.
+        let plain: SyncProfile = toml::from_str(
+            r#"
+direction = "push"
+sources = ["~/code/"]
+to = "@work:~/code/"
+"#,
+        )
+        .unwrap();
+        let transfer = plain.transfer("push-code", "edge", "edge", false).unwrap();
+        assert!(!transfer.argv.iter().any(|a| a.starts_with("--delete")));
+    }
+
+    /// A fleet-wide pull that deletes into one shared directory is refused.
+    ///
+    /// Each host in turn would remove everything the previous ones fetched, so
+    /// the profile ends having collected one host's files and destroyed the
+    /// rest. There is no reading of that configuration under which it is what
+    /// someone meant.
+    #[test]
+    fn deleting_into_a_path_every_host_shares_is_refused_rather_than_run() {
+        let shared: SyncProfile = toml::from_str(
+            r#"
+direction = "pull"
+from = "@work:~/logs"
+into = "~/fleet/logs"
+delete = true
+"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            shared.validate("pull-logs"),
+            Err(SyncError::DeleteIntoSharedPath { .. })
+        ));
+
+        let scoped: SyncProfile = toml::from_str(
+            r#"
+direction = "pull"
+from = "@work:~/logs"
+into = "~/fleet/logs/{host}"
+delete = true
+"#,
+        )
+        .unwrap();
+        assert!(scoped.validate("pull-logs").is_ok());
     }
 
     #[test]

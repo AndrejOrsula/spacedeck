@@ -5,5 +5,11 @@
 //! binary crate exposes no types to walk.
 
 fn main() -> std::process::ExitCode {
+    // Rust ignores SIGPIPE at start-up, so a reader that closes early —
+    // `spacedeck config hosts | head` — turns into a panic on the next
+    // `println!` and a 101 exit with a backtrace, where every other Unix
+    // tool quietly stops. Restoring the default disposition is what makes this
+    // binary safe on the left of a pipe, which is where a script puts it.
+    sigpipe::reset();
     spacedeck_cli::run()
 }
