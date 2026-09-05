@@ -148,8 +148,15 @@ pub struct JobLogsArgs {
 pub struct RunArgs {
     /// Host-set expression.
     pub hosts: String,
-    /// The command, as an argv array. Element zero is the program.
+    /// The command, as an argv array. Element zero is the program. Omit it
+    /// when `script` carries the payload.
+    #[serde(default)]
     pub command: Vec<String>,
+    /// A shell script to run instead of a command: the body itself, not a
+    /// path. It runs under `sh` with `set -e`, so the first failing line ends
+    /// it and is the host's exit status. At most 65536 bytes. One of
+    /// `command` and `script`, never both.
+    pub script: Option<String>,
     /// Seconds before a host is given up on. Zero means no limit.
     pub timeout_secs: Option<u64>,
     /// Hosts to operate on at once. May lower the configured cap, never raise.
@@ -729,14 +736,12 @@ impl Spacedeck {
     /// Run one command across a host set and fold identical answers together.
     #[rmcp::tool(annotations(read_only_hint = false, destructive_hint = true))]
     async fn run(&self, Parameters(args): Parameters<RunArgs>) -> Result<Json<Value>, ErrorData> {
-        if args.command.is_empty() {
-            return Err(ErrorData::invalid_params("command is empty", None));
-        }
+        let (script, recorded) = crate::state::run_payload(&args.command, args.script.as_deref())?;
         let hosts = self.exec_hosts(&args.hosts)?;
         let names: Vec<String> = hosts.iter().map(|h| h.name.clone()).collect();
         let summary = format!(
             "run {} on {} host(s): {}",
-            spacedeck::render::sh_display(&args.command),
+            spacedeck::render::sh_display(&recorded),
             names.len(),
             names.join(", ")
         );
@@ -746,14 +751,13 @@ impl Spacedeck {
             token: args.plan_token.as_ref(),
             summary: &summary,
             on: &args.hosts,
-            argv: args.command.clone(),
+            argv: recorded.clone(),
             hosts: &names,
-            payload: json!({"hosts": args.hosts, "command": args.command}),
+            payload: json!({"hosts": args.hosts, "command": args.command, "script": args.script}),
         })? {
             return Ok(Json(plan));
         }
 
-        let script = spacedeck::Script::new(args.command.clone());
         let options = spacedeck::exec::RunOptions {
             // Lower, never raise: the configured cap is a ceiling that a tool
             // call may choose to stay under.
@@ -784,7 +788,7 @@ impl Spacedeck {
             &AuditEntry::new(Face::Mcp, "run")
                 .on(&args.hosts)
                 .hosts(names)
-                .argv(args.command.clone())
+                .argv(recorded)
                 .summary(summary_counts),
         );
         // Folded, so ten identical Queue answers cost one string rather than

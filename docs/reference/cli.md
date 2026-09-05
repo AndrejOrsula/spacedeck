@@ -19,7 +19,7 @@ overwrites it. Everything outside them is prose, and survives.
 
 ## `spacedeck`
 
-Command-line interface for spacedeck
+Command deck for a personal compute fleet: run, queue, sync and watch over SSH, with nothing installed on the hosts
 
 ```console
 $ spacedeck [OPTIONS] [COMMAND]

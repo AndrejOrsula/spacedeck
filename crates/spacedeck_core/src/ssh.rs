@@ -1499,36 +1499,46 @@ Host *
         // refused" from memory for the rest of the window.
         //
         // Bound and dropped to get a port nothing is listening on, then bound
-        // again for real once the refusal has been observed.
-        let port = {
-            let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            probe.local_addr().unwrap().port()
-        };
-
+        // again for real once the refusal has been observed. Between the two,
+        // another test in this binary — they all bind `127.0.0.1:0` — or
+        // anything else on the machine can take the port, and did, about one
+        // full run in three. An attempt where either half fails is abandoned
+        // and a fresh port tried: the assertions are about the memo, not about
+        // who owns a port. A new transport per attempt, so a foreign listener
+        // that timed out is not remembered into the attempt that counts.
         let timeout = Duration::from_millis(200);
-        let transport = SshTransport::new(
-            SshConfigFile::parse(&format!("Host mute\n  HostName 127.0.0.1\n  Port {port}\n")),
-            "nobody".to_owned(),
-        )
-        .with_connect_timeout(Duration::from_secs(30))
-        .with_handshake_timeout(timeout);
         let host = black_hole();
+        let mut attempts = 0;
+        let (transport, listener) = loop {
+            attempts += 1;
+            let port = {
+                let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                probe.local_addr().unwrap().port()
+            };
+            let transport = SshTransport::new(
+                SshConfigFile::parse(&format!("Host mute\n  HostName 127.0.0.1\n  Port {port}\n")),
+                "nobody".to_owned(),
+            )
+            .with_connect_timeout(Duration::from_secs(30))
+            .with_handshake_timeout(timeout);
 
-        let refused = transport
-            .exec(&host, "true", None)
-            .await
-            .expect_err("nothing is listening on that port");
-        let refused = refused.to_string();
-        assert!(
-            refused.contains("Connection refused"),
-            "expected a refusal, got: {refused}"
-        );
+            let refused = transport
+                .exec(&host, "true", None)
+                .await
+                .expect_err("nothing is listening on that port")
+                .to_string();
+            if !refused.contains("Connection refused") {
+                assert!(attempts < 8, "expected a refusal, got: {refused}");
+                continue;
+            }
 
-        // sshd comes back, well inside the window a timeout would have been
-        // remembered for.
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
-            .await
-            .expect("the port should still be free");
+            // sshd comes back, well inside the window a timeout would have
+            // been remembered for.
+            match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+                Ok(listener) => break (transport, listener),
+                Err(error) => assert!(attempts < 8, "the port should still be free: {error}"),
+            }
+        };
         let _mute = tokio::spawn(async move {
             let mut open = Vec::new();
             while let Ok((stream, _)) = listener.accept().await {

@@ -224,10 +224,11 @@ Run one command across a host set and fold identical answers together.
 
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
-| `command` | `array of string` | yes | The command, as an argv array. Element zero is the program. |
+| `command` | `array of string` | no | The command, as an argv array. Element zero is the program. Omit it when `script` carries the payload. |
 | `hosts` | `string` | yes | Host-set expression. |
 | `max_concurrent` | `integer` | no | Hosts to operate on at once. May lower the configured cap, never raise. |
 | `plan_token` | `string` | no | A token from a previous call's plan. |
+| `script` | `string` | no | A shell script to run instead of a command: the body itself, not a path. It runs under `sh` with `set -e`, so the first failing line ends it and is the host's exit status. At most 65536 bytes. One of `command` and `script`, never both. |
 | `timeout_secs` | `integer` | no | Seconds before a host is given up on. Zero means no limit. |
 
 ### `submit`

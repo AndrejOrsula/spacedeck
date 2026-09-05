@@ -32,6 +32,34 @@ use base64::Engine as _;
 /// Name of the environment variable carrying the encoded script to the target.
 pub const SCRIPT_ENV_VAR: &str = "SPACEDECK_SCRIPT_B64";
 
+/// The largest script body a face sends, in bytes.
+///
+/// The wire carries the whole rendered script base64-encoded inside one
+/// argument of the remote command line, and Linux caps a single argument at
+/// 128 KiB (`MAX_ARG_STRLEN`). Half of that, before encoding, leaves room for
+/// the prologue and the encoding's own third.
+pub const SCRIPT_CEILING: usize = 64 * 1024;
+
+/// Why a script body cannot be sent, or `None` when it can.
+///
+/// One answer for every face, so `run --script`, the MCP tool and the HTTP
+/// endpoint refuse the same bodies for the same reasons.
+#[must_use]
+pub fn body_refusal(body: &str) -> Option<String> {
+    if body.trim().is_empty() {
+        return Some("the script is empty; there is nothing to run".to_owned());
+    }
+    if body.len() > SCRIPT_CEILING {
+        return Some(format!(
+            "the script is {} bytes and the most a script payload carries is {SCRIPT_CEILING} \
+             — the wire carries the whole script inside one argument. Move it with a `sync` \
+             profile and `run` it from where it lands.",
+            body.len()
+        ));
+    }
+    None
+}
+
 /// The fixed shell fragment that decodes and runs the script.
 ///
 /// Every character here is deliberate. It is wrapped in single quotes by
@@ -777,6 +805,20 @@ mod tests {
             "{stdout}"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_empty_body_and_one_past_the_ceiling_are_refused_by_name() {
+        assert!(body_refusal("uptime\n").is_none());
+        let empty = body_refusal("  \n\t").unwrap();
+        assert!(empty.contains("nothing to run"), "{empty}");
+        let long = "x".repeat(SCRIPT_CEILING + 1);
+        let refused = body_refusal(&long).unwrap();
+        assert!(
+            refused.contains(&(SCRIPT_CEILING + 1).to_string()),
+            "{refused}"
+        );
+        assert!(refused.contains("`sync`"), "{refused}");
     }
 
     #[test]

@@ -42,7 +42,16 @@ use tokio::sync::mpsc;
 // move the same fields one level down.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Parser)]
-#[command(name = "spacedeck", version, about, long_about = None)]
+#[command(
+    name = "spacedeck",
+    version,
+    about = "Command deck for a personal compute fleet: run, queue, sync and watch over SSH, \
+             with nothing installed on the hosts",
+    long_about = None,
+    after_help = "Start with `spacedeck config init`, which proposes an inventory from \
+                  ~/.ssh/config; the inventory is also the allowlist. Then `spacedeck ping @all \
+                  --accept-new` for first contact, and `spacedeck <verb> --help` for any verb."
+)]
 pub struct Cli {
     /// Path to the configuration file.
     ///
@@ -360,14 +369,6 @@ struct RunArgs {
     argv: Vec<String>,
 }
 
-/// The largest script `--script` sends, in bytes.
-///
-/// The wire carries the whole rendered script base64-encoded inside one
-/// argument of the remote command line, and Linux caps a single argument at
-/// 128 KiB (`MAX_ARG_STRLEN`). Half of that, before encoding, leaves room for
-/// the prologue and the encoding's own third.
-const SCRIPT_CEILING: usize = 64 * 1024;
-
 impl RunArgs {
     /// The host set and the command, however the line spelled them.
     fn target(&self) -> Result<(&str, &[String]), String> {
@@ -416,21 +417,13 @@ impl RunArgs {
             std::fs::read_to_string(path)
                 .map_err(|e| format!("could not read {}: {e}", path.display()))?
         };
-        if text.trim().is_empty() {
-            return Err(format!(
-                "{} is empty; there is nothing to run",
-                path.display()
-            ));
-        }
-        if text.len() > SCRIPT_CEILING {
-            return Err(format!(
-                "{} is {} bytes and the most `--script` sends is {} — the wire carries the \
-                 whole script inside one argument. Move it with a `sync` profile and `run` it \
-                 from where it lands.",
-                path.display(),
-                text.len(),
-                SCRIPT_CEILING
-            ));
+        if let Some(why) = spacedeck::render::body_refusal(&text) {
+            let source = if path.as_os_str() == "-" {
+                "standard input".to_owned()
+            } else {
+                path.display().to_string()
+            };
+            return Err(format!("{source}: {why}"));
         }
         Ok(Script::from_body(text))
     }
@@ -1915,10 +1908,7 @@ fn cmd_usage(cli: &Cli, args: &UsageArgs) -> Result<ExitCode, String> {
 
     if !enabled {
         println!(
-            "usage counting is off. To count which verbs are used, add to the configuration:
-                 [usage]
-                 enabled = true
-"
+            "usage counting is off. To count which verbs are used, add to the configuration:\n    [usage]\n    enabled = true\n"
         );
     }
     if tally.total == 0 {

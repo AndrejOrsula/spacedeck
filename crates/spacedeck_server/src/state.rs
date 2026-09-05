@@ -51,6 +51,40 @@ impl std::fmt::Debug for Spacedeck {
     }
 }
 
+/// The payload a `run` call names: a command or a script, never both.
+///
+/// Shared by the MCP tool and the HTTP endpoint so the two faces accept and
+/// refuse the same shapes as `run --script` does. Returns the script and the
+/// argv the plan, the summary and the audit record carry — the command
+/// itself, or `--script inline`, because a script body is not something a
+/// one-line summary or a trail should quote.
+///
+/// # Errors
+///
+/// Refuses an empty command, an empty or over-long script, and both at once.
+pub fn run_payload(
+    command: &[String],
+    script: Option<&str>,
+) -> Result<(spacedeck::Script, Vec<String>), FaceError> {
+    match (script, command.is_empty()) {
+        (Some(body), true) => {
+            if let Some(why) = spacedeck::render::body_refusal(body) {
+                return Err(FaceError::Refused(why));
+            }
+            Ok((
+                spacedeck::Script::from_body(body.to_owned()),
+                vec!["--script".to_owned(), "inline".to_owned()],
+            ))
+        }
+        (Some(_), false) => Err(FaceError::Refused(
+            "a script and a command are two things to run; pass `command` or `script`, not both"
+                .to_owned(),
+        )),
+        (None, true) => Err(FaceError::Refused("command is empty".to_owned())),
+        (None, false) => Ok((spacedeck::Script::new(command.to_vec()), command.to_vec())),
+    }
+}
+
 /// One call's way through the plan-then-confirm gate.
 ///
 /// A struct rather than eight positional parameters, because two of them are

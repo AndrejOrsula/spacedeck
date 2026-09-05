@@ -422,6 +422,65 @@ async fn a_plan_record_and_a_completed_record_identify_the_same_call() {
 }
 
 #[tokio::test]
+async fn a_script_body_is_a_payload_and_a_wide_one_is_planned_like_a_command() {
+    let request = Request::builder()
+        .uri("/api/v1/run")
+        .method("POST")
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            serde_json::json!({"hosts": "@work", "script": "set -x\nuptime\nfalse\n"}).to_string(),
+        ))
+        .unwrap();
+    let (status, body) = call(deck("script"), request).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert!(body["plan_token"].as_str().is_some_and(|t| !t.is_empty()));
+    // The summary names the payload without quoting it: a body is not a line.
+    let summary = body["summary"].as_str().unwrap();
+    assert!(summary.contains("--script inline"), "{summary}");
+    assert!(summary.contains("6 host(s)"), "{summary}");
+}
+
+#[tokio::test]
+async fn a_script_and_a_command_together_are_refused_as_two_things_to_run() {
+    let request = Request::builder()
+        .uri("/api/v1/run")
+        .method("POST")
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            serde_json::json!({"hosts": "h1", "command": ["true"], "script": "uptime\n"})
+                .to_string(),
+        ))
+        .unwrap();
+    let (status, body) = call(deck("script-and-command"), request).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("two things to run"),
+        "{body}"
+    );
+
+    let request = Request::builder()
+        .uri("/api/v1/run")
+        .method("POST")
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            serde_json::json!({"hosts": "h1", "script": "   \n"}).to_string(),
+        ))
+        .unwrap();
+    let (status, body) = call(deck("script-empty"), request).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("nothing to run"),
+        "{body}"
+    );
+}
+
+#[tokio::test]
 async fn an_empty_command_is_refused() {
     let request = Request::builder()
         .uri("/api/v1/run")

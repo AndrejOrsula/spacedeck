@@ -196,7 +196,11 @@ struct LogQuery {
 #[derive(Debug, Deserialize)]
 struct RunBody {
     hosts: String,
+    /// Empty when `script` carries the payload.
+    #[serde(default)]
     command: Vec<String>,
+    /// A shell script body, run under `set -e`; one of the two, never both.
+    script: Option<String>,
     plan_token: Option<String>,
 }
 
@@ -583,9 +587,11 @@ async fn run(State(api): State<Api>, headers: HeaderMap, Json(body): Json<RunBod
     if let Err(response) = authorised(&headers, &api.token) {
         return *response;
     }
-    if body.command.is_empty() {
-        return FaceError::Refused("command is empty".to_owned()).into_response();
-    }
+    let (script, recorded) = match crate::state::run_payload(&body.command, body.script.as_deref())
+    {
+        Ok(payload) => payload,
+        Err(error) => return error.into_response(),
+    };
     let hosts = match api.deck.exec_hosts(&body.hosts) {
         Ok(hosts) => hosts,
         Err(error) => return error.into_response(),
@@ -593,7 +599,7 @@ async fn run(State(api): State<Api>, headers: HeaderMap, Json(body): Json<RunBod
     let names: Vec<String> = hosts.iter().map(|h| h.name.clone()).collect();
     let summary = format!(
         "run {} on {} host(s): {}",
-        spacedeck::render::sh_display(&body.command),
+        spacedeck::render::sh_display(&recorded),
         names.len(),
         names.join(", ")
     );
@@ -608,16 +614,15 @@ async fn run(State(api): State<Api>, headers: HeaderMap, Json(body): Json<RunBod
         token: body.plan_token.as_ref(),
         summary: &summary,
         on: &body.hosts,
-        argv: body.command.clone(),
+        argv: recorded.clone(),
         hosts: &names,
-        payload: json!({"hosts": body.hosts, "command": body.command}),
+        payload: json!({"hosts": body.hosts, "command": body.command, "script": body.script}),
     }) {
         Ok(Some(plan)) => return (StatusCode::ACCEPTED, Json(plan)).into_response(),
         Ok(None) => {}
         Err(error) => return error.into_response(),
     }
 
-    let script = spacedeck::Script::new(body.command.clone());
     let options = spacedeck::exec::RunOptions {
         max_concurrent: api.deck.config().defaults.max_concurrent,
         timeout: api.deck.config().defaults.command_timeout,
@@ -639,7 +644,7 @@ async fn run(State(api): State<Api>, headers: HeaderMap, Json(body): Json<RunBod
         &AuditEntry::new(Face::Server, "run")
             .on(&body.hosts)
             .hosts(names)
-            .argv(body.command.clone())
+            .argv(recorded)
             .summary(spacedeck::contract::Summary::of(&results)),
     );
     Json(spacedeck::contract::Envelope::new("run", results)).into_response()

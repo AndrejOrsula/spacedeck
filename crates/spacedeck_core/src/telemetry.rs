@@ -77,9 +77,16 @@ pub struct GpuSample {
     /// Marketing name.
     pub name: String,
     /// Total memory, in mebibytes.
-    pub memory_total_mb: u64,
-    /// Used memory, in mebibytes.
-    pub memory_used_mb: u64,
+    ///
+    /// Absent when the driver does not report one. A unified-memory part —
+    /// the GB10 in a DGX Spark, a Jetson — answers `[N/A]` for both memory
+    /// figures because the GPU has no memory of its own to count; it is still
+    /// a GPU, and `mem_total_kb` on the host is the pool it draws from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_total_mb: Option<u64>,
+    /// Used memory, in mebibytes; absent under the same condition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_used_mb: Option<u64>,
     /// Utilisation percentage.
     pub utilization_pct: u32,
     /// Temperature in degrees Celsius.
@@ -96,8 +103,8 @@ impl GpuSample {
         Some(Self {
             index: cells[0].parse().ok()?,
             name: cells[1].to_owned(),
-            memory_total_mb: cells[2].parse().ok()?,
-            memory_used_mb: cells[3].parse().ok()?,
+            memory_total_mb: cells[2].parse().ok(),
+            memory_used_mb: cells[3].parse().ok(),
             utilization_pct: cells[4].parse().unwrap_or(0),
             temperature_c: cells[5].parse().unwrap_or(0),
         })
@@ -418,10 +425,31 @@ gpu_procs=1
         let gpu = &s.gpus[0];
         assert_eq!(gpu.index, 0);
         assert_eq!(gpu.name, "NVIDIA GeForce RTX 4090");
-        assert_eq!(gpu.memory_total_mb, 24_564);
-        assert_eq!(gpu.memory_used_mb, 7_242);
+        assert_eq!(gpu.memory_total_mb, Some(24_564));
+        assert_eq!(gpu.memory_used_mb, Some(7_242));
         assert_eq!(gpu.utilization_pct, 38);
         assert_eq!(gpu.temperature_c, 52);
+    }
+
+    #[test]
+    fn a_unified_memory_gpu_with_no_memory_figures_is_still_a_gpu() {
+        // What a DGX Spark's GB10 answers: the memory cells read `[N/A]`
+        // because the part shares the host's memory. Before this test the
+        // row failed to parse and ten Queues showed no GPU at all.
+        let text = "uptime=1
+gpu=0, NVIDIA GB10, [N/A], [N/A], 0, 28
+gpu_procs=0
+";
+        let s = HostSample::parse(&host("queue1", 1, 1), text);
+        assert_eq!(s.gpus.len(), 1);
+        let gpu = &s.gpus[0];
+        assert_eq!(gpu.name, "NVIDIA GB10");
+        assert_eq!(gpu.memory_total_mb, None);
+        assert_eq!(gpu.memory_used_mb, None);
+        assert_eq!(gpu.temperature_c, 28);
+        let json = serde_json::to_value(gpu).unwrap();
+        assert!(json.get("memory_total_mb").is_none(), "{json}");
+        assert!(json.get("memory_used_mb").is_none(), "{json}");
     }
 
     #[test]

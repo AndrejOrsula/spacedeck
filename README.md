@@ -29,7 +29,7 @@ reach.
 ```console
 $ spacedeck config init            # propose an inventory from ~/.ssh/config; read it
 $ spacedeck config init --write    # ...or write it to ~/.config/spacedeck/config.toml
-$ spacedeck ping --on @all --accept-new   # first contact; records host keys
+$ spacedeck ping @all --accept-new  # first contact; records host keys
 $ spacedeck status                 # load, memory, disk, free capacity
 $ spacedeck run @all uptime         # or `run --on @all -- uptime`, the same
 $ spacedeck                        # the cockpit, on a terminal
@@ -48,8 +48,11 @@ $ spacedeck config profiles   # every sync profile name
 ```
 
 Under fish the completion also offers your own host sets and sync profile names
-after `--on` and `sync`, by asking the binary at completion time — so a host you
-add to the inventory is completable immediately, without regenerating anything.
+where they go — the first word after `run`, `status` or `ping`, after `--on`,
+and after `sync` — by asking the binary at completion time, so a host you add to
+the inventory is completable immediately, without regenerating anything. What
+follows the set on a `run` line completes as the command it is: `run @work git
+che<Tab>` offers git's branches.
 Bash and zsh get the commands and flags; the two config-driven arguments are
 fish-only, because their generated scripts are a single dispatch function that a
 second one cannot extend without breaking when the generator's output changes.
@@ -71,8 +74,8 @@ something, queue something longer, move files.
 
 | You | The fleet | A first command |
 |---|---|---|
-| Homelabber, self-hoster | a NAS, two mini PCs, a Pi | `spacedeck run --on @all -- sudo apt list --upgradable` |
-| Someone with one machine that is not this one | a VPS | `spacedeck run --on vps -- systemctl --failed` |
+| Homelabber, self-hoster | a NAS, two mini PCs, a Pi | `spacedeck run @all sudo apt list --upgradable` |
+| Someone with one machine that is not this one | a VPS | `spacedeck run vps systemctl --failed` |
 | Robotics or lab engineer | a few workstations and a robot | `spacedeck sync pull-bags --plan` |
 | ML researcher | GPU workstations, a couple of Queues | `spacedeck submit sweep.toml --drain` |
 | A coding agent, on your behalf | any of the above | `spacedeck mcp --stdio` |

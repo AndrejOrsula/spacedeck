@@ -671,13 +671,16 @@ pub fn print_row(s: &HostSample, gpus_only: bool) {
 
     if gpus_only {
         for gpu in &s.gpus {
+            // A unified-memory part reports no figures of its own; `?` says
+            // the driver did not answer, where `0` would say it did.
+            let figure = |mb: Option<u64>| mb.map_or_else(|| "?".to_owned(), |v| v.to_string());
             println!(
                 "{:<14} {:<3} {:<26} {:>4}/{:<5} {:>5}% {:>4}C  {}",
                 s.host,
                 gpu.index,
                 truncate(&gpu.name, 26),
-                gpu.memory_used_mb,
-                gpu.memory_total_mb,
+                figure(gpu.memory_used_mb),
+                figure(gpu.memory_total_mb),
                 gpu.utilization_pct,
                 gpu.temperature_c,
                 s.gpu_processes
