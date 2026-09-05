@@ -28,6 +28,18 @@ count, scoped by host count alone.
 refused, and there is no override — `--unsafe-any-host` exists on the CLI and
 deliberately has no counterpart here.
 
+**What the trail records about you.** Every action a client takes through this
+face is an audit record, and since 2026-09-05 the record carries what the
+client declared at `initialize`: its name and version, the protocol version the
+two sides settled on, and the extension identifiers it listed under
+`capabilities.extensions`, sorted — under a `client` key, absent on records
+from the other faces. That is how "does the user's client support
+`io.modelcontextprotocol/tasks`" is answered from `spacedeck history --json`
+rather than from a vendor's announcement, and it is the measurement the
+long-running-task shapes wait on. A client that
+declares no extension has no `extensions` key. Reading the schema resource is
+not an action and leaves no record.
+
 One tool named in the MCP spec's design table is deliberately absent: `watch`, which would
 attach supervision to a gang. Supervision is a property of a live client, and
 over MCP that client is the conversation — it ends when you do. A gang

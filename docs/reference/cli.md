@@ -61,6 +61,7 @@ $ spacedeck [OPTIONS] [COMMAND]
 | [`spacedeck history`](#spacedeck-history) | What was run against the fleet, newest first |
 | [`spacedeck usage`](#spacedeck-usage) | Which verbs have been used lately, if counting is enabled |
 | [`spacedeck ledger`](#spacedeck-ledger) | Slot-hours per manifest, actor or host, as the drain client saw them |
+| [`spacedeck doctor`](#spacedeck-doctor) | Explain this machine: configuration, state, agent, trail, hosts |
 | [`spacedeck schema`](#spacedeck-schema) | Describe this command line as one JSON document |
 | [`spacedeck config`](#spacedeck-config) | Inspect and validate the configuration |
 | [`spacedeck plans`](#spacedeck-plans) | List or revoke the plan tokens waiting to be confirmed |
@@ -674,6 +675,28 @@ Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fiel
 
 ```console
 $ spacedeck ledger --by host --json
+```
+
+### `spacedeck doctor`
+
+Explain this machine: configuration, state, agent, trail, hosts
+
+```console
+$ spacedeck doctor [OPTIONS]
+```
+
+| Option | Description |
+|--------|-------------|
+| `--no-probe` | Skip the per-host capability probe and report this machine only.<br><br>Probing needs the hosts; this is what to use offline.<br><br>Default: `false` |
+| `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
+| `--json` | Emit machine-readable output<br><br>Default: `false` |
+| `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
+| `-h, --help` | Print help (see a summary with '-h') |
+
+Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
+
+```console
+$ spacedeck doctor --no-probe
 ```
 
 ### `spacedeck schema`

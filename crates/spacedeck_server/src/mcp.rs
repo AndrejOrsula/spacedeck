@@ -1506,8 +1506,11 @@ impl ServerHandler for Spacedeck {
         if router.get(&request.name).is_some() {
             self.note_usage(Face::Mcp, &request.name);
         }
+        // What the client declared when it connected, in scope for the
+        // audit record of whatever this call does (§12 A0).
+        let client = context.peer.peer_info().map(|info| client_record(&info));
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-        router.call(tcc).await
+        crate::state::CLIENT.scope(client, router.call(tcc)).await
     }
 
     async fn list_resources(
@@ -1577,6 +1580,33 @@ impl ServerHandler for Spacedeck {
                 .to_owned(),
         );
         info
+    }
+}
+
+/// The audit record's view of a connected client.
+///
+/// The protocol is what the two sides settled on: the client's own version
+/// when this server knows it, and the server's latest otherwise, which is the
+/// negotiation `rmcp` performs at `initialize`.
+fn client_record(info: &rmcp::model::InitializeRequestParams) -> spacedeck::audit::ClientRecord {
+    let known = ProtocolVersion::KNOWN_VERSIONS.contains(&info.protocol_version);
+    let protocol = if known {
+        info.protocol_version.clone()
+    } else {
+        ProtocolVersion::LATEST
+    };
+    let mut extensions: Vec<String> = info
+        .capabilities
+        .extensions
+        .as_ref()
+        .map(|map| map.keys().cloned().collect())
+        .unwrap_or_default();
+    extensions.sort();
+    spacedeck::audit::ClientRecord {
+        name: info.client_info.name.clone(),
+        version: info.client_info.version.clone(),
+        protocol: protocol.to_string(),
+        extensions,
     }
 }
 

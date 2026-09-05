@@ -17,6 +17,7 @@
 
 mod completions;
 mod config_file;
+mod doctor;
 mod job_cmds;
 mod output;
 pub mod schema;
@@ -137,6 +138,8 @@ enum Command {
     Usage(UsageArgs),
     /// Slot-hours per manifest, actor or host, as the drain client saw them.
     Ledger(LedgerArgs),
+    /// Explain this machine: configuration, state, agent, trail, hosts.
+    Doctor(doctor::DoctorArgs),
     /// Describe this command line as one JSON document.
     ///
     /// Every verb with its arguments, flags, defaults and possible values;
@@ -246,6 +249,7 @@ impl Command {
             Self::History(_) => "history",
             Self::Usage(_) => "usage",
             Self::Ledger(_) => "ledger",
+            Self::Doctor(_) => "doctor",
             Self::Schema => "schema",
             Self::Config(sub) => match sub {
                 ConfigCommand::Check { .. } => "config check",
@@ -831,6 +835,7 @@ async fn run_command(cli: &Cli) -> Result<ExitCode, String> {
         Command::History(args) => cmd_history(cli, args),
         Command::Usage(args) => cmd_usage(cli, args),
         Command::Ledger(args) => cmd_ledger(cli, args),
+        Command::Doctor(args) => doctor::run(cli, args).await,
         Command::Schema => cmd_schema(),
         Command::Config(sub) => cmd_config(cli, sub).await,
         Command::Plans(sub) => cmd_plans(cli, sub),

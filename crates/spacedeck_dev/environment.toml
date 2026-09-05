@@ -34,6 +34,15 @@ counter (`spacedeck/usage.tsv`), the telemetry ring (`spacedeck/telemetry/`) \
 and the ledger (`spacedeck/ledger.jsonl`) live. Falls back to \
 `$HOME/.local/state`."""
 
+[vars.SSH_AUTH_SOCK]
+scope = "user"
+origin = "read"
+summary = """
+Read by `doctor` only, to say whether an agent is reachable before the first \
+fan-out; the transport itself asks `russh` for the agent the way `ssh` would. \
+Unset, `doctor` warns that every host will need a key file or a prompt, which \
+the MCP face cannot answer."""
+
 [vars.HOME]
 scope = "user"
 origin = "read"

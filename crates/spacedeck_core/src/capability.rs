@@ -77,7 +77,7 @@ echo "nproc=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo
 # rc file and a chezmoi installed by provisioning lives in ~/.local/bin — which
 # is exactly the host this line would otherwise report as lacking it. The
 # reported `path` line below stays the login PATH, unchanged.
-for tool in rsync curl wget git sudo chezmoi; do
+for tool in rsync curl wget git sudo chezmoi python3 zellij tmux ethtool; do
   PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH" command -v "$tool" >/dev/null 2>&1 && echo "has_$tool=yes" || echo "has_$tool=no"
 done
 echo "path=$PATH"
@@ -396,7 +396,11 @@ impl Capabilities {
 }
 
 /// Whether a filesystem type or device name indicates a network filesystem.
-fn looks_shared(fstype: Option<&str>, device: Option<&str>) -> bool {
+///
+/// Public so `doctor` can ask the same question of the driver's own `$HOME`
+/// that the probe asks of a target's.
+#[must_use]
+pub fn looks_shared(fstype: Option<&str>, device: Option<&str>) -> bool {
     const NETWORK_FS: [&str; 9] = [
         "nfs", "nfs4", "cifs", "smb2", "smb3", "lustre", "gpfs", "beegfs", "afs",
     ];

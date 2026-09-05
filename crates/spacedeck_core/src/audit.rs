@@ -33,6 +33,28 @@ pub enum Face {
     Server,
 }
 
+/// What an MCP client said about itself when it connected.
+///
+/// Recorded on every action the client takes, because "does the user's
+/// client support tasks" should be a line in `spacedeck history --json` and
+/// not a question about a vendor's blog post. The
+/// extensions are the identifiers the client declared under
+/// `capabilities.extensions`; the protocol is the version the two sides
+/// settled on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientRecord {
+    /// The client's name, as it introduced itself.
+    pub name: String,
+    /// Its version.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub version: String,
+    /// The protocol version negotiated with it.
+    pub protocol: String,
+    /// The extension identifiers it declared, sorted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extensions: Vec<String>,
+}
+
 /// One audit record.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AuditEntry {
@@ -78,6 +100,9 @@ pub struct AuditEntry {
     /// Whether the action was only planned.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plan_only: bool,
+    /// The MCP client that issued it, when the face was MCP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<ClientRecord>,
 }
 
 impl AuditEntry {
@@ -102,6 +127,7 @@ impl AuditEntry {
             argv: Vec::new(),
             summary: None,
             plan_only: false,
+            client: None,
         }
     }
 
@@ -137,6 +163,13 @@ impl AuditEntry {
     #[must_use]
     pub fn plan_only(mut self) -> Self {
         self.plan_only = true;
+        self
+    }
+
+    /// Names the MCP client that issued the action.
+    #[must_use]
+    pub fn client(mut self, client: ClientRecord) -> Self {
+        self.client = Some(client);
         self
     }
 }

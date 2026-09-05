@@ -9,12 +9,19 @@
 use std::sync::Arc;
 
 use serde_json::{json, Value};
-use spacedeck::audit::{AuditEntry, AuditLog, Face};
+use spacedeck::audit::{AuditEntry, AuditLog, ClientRecord, Face};
 use spacedeck::hostset::Allowlist;
 use spacedeck::plan::{self, PlanStore};
 use spacedeck::ssh::SshTransport;
 use spacedeck::usage::UsageCounter;
 use spacedeck::{Config, Host, HostSet, Inventory};
+
+tokio::task_local! {
+    /// The MCP client behind the request being served, set by the MCP face
+    /// around every tool call so that [`Spacedeck::record`] can name it
+    /// without every tool threading it through by hand.
+    pub static CLIENT: Option<ClientRecord>;
+}
 
 /// The error type the faces translate into their own.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -411,8 +418,20 @@ impl Spacedeck {
     /// completed action over: the action already happened, and the record is a
     /// reconstruction aid rather than a control.
     pub fn record(&self, entry: &AuditEntry) {
-        if let Some(log) = &self.inner.audit {
-            let _ = log.append(entry);
+        let Some(log) = &self.inner.audit else {
+            return;
+        };
+        // The client, when a face put one in scope and the entry does not
+        // already name one.
+        let client = CLIENT.try_with(Clone::clone).ok().flatten();
+        match (client, entry.client.is_none()) {
+            (Some(client), true) => {
+                let named = entry.clone().client(client);
+                let _ = log.append(&named);
+            }
+            _ => {
+                let _ = log.append(entry);
+            }
         }
     }
 

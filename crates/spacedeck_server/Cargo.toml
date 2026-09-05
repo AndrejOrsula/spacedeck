@@ -37,6 +37,9 @@ tracing.workspace = true
 [dev-dependencies]
 http-body-util = "0.1"
 tower = { version = "0.5", features = ["util"] }
+# The stdio test speaks to the server as a client over an in-memory pipe, so
+# what a client declared at `initialize` can be seen in the audit record.
+rmcp = { workspace = true, features = ["client", "server", "transport-io", "macros"] }
 
 [lints]
 workspace = true

@@ -883,3 +883,58 @@ fn a_sweep_that_reaches_nothing_still_leaves_a_summary_and_no_points_to_judge() 
         "an unreachable point is not a sample: {body}"
     );
 }
+
+#[test]
+fn doctor_names_every_missing_thing_under_a_scratch_home() {
+    let home = std::env::temp_dir().join(format!("spacedeck-doctor-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_spacedeck"))
+        .env("HOME", &home)
+        .env("XDG_STATE_HOME", home.join("state"))
+        .env("SPACEDECK_CONFIG", home.join("none.toml"))
+        .env("SSH_AUTH_SOCK", "")
+        .env_remove("SPACEDECK_SERVE_TOKEN")
+        .args(["--json", "doctor", "--no-probe"])
+        .output()
+        .unwrap();
+    // The worst verdict is the exit code: no configuration is a `fail`, 3.
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(body["command"], "doctor");
+    assert_eq!(body["ok"], false);
+    let checks = body["checks"].as_array().unwrap();
+    let find = |name: &str| checks.iter().find(|c| c["name"] == name).unwrap().clone();
+    assert_eq!(find("config")["verdict"], "fail");
+    assert!(find("config")["detail"]
+        .as_str()
+        .unwrap()
+        .contains("none.toml"));
+    assert_eq!(find("ssh-agent")["verdict"], "warn");
+    assert!(find("ssh-agent")["detail"]
+        .as_str()
+        .unwrap()
+        .contains("not set"));
+    assert_eq!(find("state")["verdict"], "ok");
+    assert_eq!(
+        find("audit")["detail"],
+        format!(
+            "{}: no record yet",
+            home.join("state/spacedeck/audit.jsonl").display()
+        )
+    );
+    assert_eq!(find("hosts")["verdict"], "ok");
+    assert_eq!(body["summary"]["fail"], 1);
+
+    // With the test inventory the configuration line is `ok` and names it.
+    let out = spacedeck_with_state(&home.join("state"), &["doctor", "--no-probe"]);
+    let text = stdout(&out);
+    assert!(text.contains("ok    config"), "{text}");
+    assert!(text.contains("4 host(s)"), "{text}");
+    let _ = std::fs::remove_dir_all(&home);
+}
