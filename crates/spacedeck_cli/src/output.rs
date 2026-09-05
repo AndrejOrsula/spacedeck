@@ -135,17 +135,25 @@ pub fn stream_event(event: &StreamEvent) {
 }
 
 /// Prints what a run would do, without doing it.
-pub fn plan(json: bool, hosts: &[Host], argv: &[String], rendered: &str) {
+pub fn plan(json: bool, hosts: &[Host], argv: &[String], script: Option<&str>, rendered: &str) {
     if json {
+        let mut plan = serde_json::json!({
+            "hosts": hosts.iter().map(|h| &h.name).collect::<Vec<_>>(),
+            "argv": argv,
+            "wire_command": rendered,
+        });
+        if let Some(script) = script {
+            plan["script"] = serde_json::json!({
+                "lines": script.lines().count(),
+                "bytes": script.len(),
+                "text": script,
+            });
+        }
         let body = serde_json::json!({
             "schema": spacedeck::contract::SCHEMA,
             "ok": true,
             "command": "run",
-            "plan": {
-                "hosts": hosts.iter().map(|h| &h.name).collect::<Vec<_>>(),
-                "argv": argv,
-                "wire_command": rendered,
-            }
+            "plan": plan,
         });
         println!("{body}");
         return;
@@ -154,9 +162,24 @@ pub fn plan(json: bool, hosts: &[Host], argv: &[String], rendered: &str) {
     for h in hosts {
         println!("  {} ({})", h.name, h.addr);
     }
-    println!("argv (each element is one argument, never re-split):");
-    for (i, a) in argv.iter().enumerate() {
-        println!("  [{i}] {a:?}");
+    if let Some(script) = script {
+        let source = argv
+            .get(1)
+            .filter(|path| *path != "-")
+            .map_or("standard input", String::as_str);
+        println!(
+            "script ({} line(s), {} bytes, from {source}):",
+            script.lines().count(),
+            script.len(),
+        );
+        for line in script.lines() {
+            println!("  {line}");
+        }
+    } else {
+        println!("argv (each element is one argument, never re-split):");
+        for (i, a) in argv.iter().enumerate() {
+            println!("  [{i}] {a:?}");
+        }
     }
     println!("wire command:\n  {rendered}");
 }
@@ -727,19 +750,11 @@ fn human_kib(kb: u64) -> String {
 /// shell completion, and the format that suits it is the format `for h in $(…)`
 /// also wants. Sorted within each kind and deduplicated, because a tag on
 /// twenty hosts is one thing to type.
-pub fn host_sets(inventory: &Inventory) {
+pub fn host_sets(json: bool, inventory: &Inventory) {
     let mut names: Vec<&str> = inventory.hosts().iter().map(|h| h.name.as_str()).collect();
     names.sort_unstable();
-    for name in names {
-        println!("{name}");
-    }
-
     let mut groups: Vec<&str> = inventory.group_names().collect();
     groups.sort_unstable();
-    for group in groups {
-        println!("@{group}");
-    }
-
     let mut tags: Vec<&str> = inventory
         .hosts()
         .iter()
@@ -747,6 +762,28 @@ pub fn host_sets(inventory: &Inventory) {
         .collect();
     tags.sort_unstable();
     tags.dedup();
+
+    if json {
+        // Bare names, without the sigils the text form carries: a client that
+        // wants an expression adds `@` or `%` itself, and one that wants to
+        // look a name up does not have to strip them first.
+        let body = serde_json::json!({
+            "schema": spacedeck::contract::SCHEMA,
+            "ok": true,
+            "command": "config sets",
+            "hosts": names,
+            "groups": groups,
+            "tags": tags,
+        });
+        println!("{body}");
+        return;
+    }
+    for name in names {
+        println!("{name}");
+    }
+    for group in groups {
+        println!("@{group}");
+    }
     for tag in tags {
         println!("%{tag}");
     }

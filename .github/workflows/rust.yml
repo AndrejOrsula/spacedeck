@@ -25,7 +25,7 @@ env:
 
 jobs:
   gate:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.SPACEDECK_RUNNER || 'ubuntu-latest' }}
     # A bound, because the default is GitHub's six hours: a hung job holds a
     # runner and reports nothing until then. Generous against the observed cost,
     # so it fires on a hang rather than on a slow runner.
@@ -49,33 +49,31 @@ jobs:
       - name: clippy
         run: cargo clippy --workspace --all-features --all-targets -- -D warnings
 
+      - name: plant files where a test would write if it reached the operator's state
+        run: |
+          set -euo pipefail
+          state="$RUNNER_TEMP/xdg-state"
+          mkdir -p "$state/spacedeck"
+          : > "$state/spacedeck/audit.jsonl"
+          : > "$state/spacedeck/usage.tsv"
+          echo "XDG_STATE_HOME=$state" >> "$GITHUB_ENV"
+
       - name: test
         run: cargo test --workspace --all-features
 
-      # The audit log is a security record of every mutating action taken
-      # against a fleet, and for a fortnight `cargo test` appended to it: the
-      # server fixtures reached `AuditLog::discover()` through a constructor
-      # that found `$HOME`, and the CLI suite spawned the real binary with no
-      # `XDG_STATE_HOME`. 620 fabricated records accumulated — 31% of the file,
-      # naming six hosts that do not exist — and two revisions of the 
-      # drew confident, wrong conclusions from them before anyone noticed.
-      #
-      # Both call paths now take the log explicitly. This step is what keeps
-      # that true: it plants a file where a test would write if one ever
-      # reached for the default location again, and fails if anything appeared.
-      - name: the test suite does not write to the operator's audit log
+      - name: the test suite did not write to the operator's state
         run: |
           set -euo pipefail
-          log="$HOME/.local/state/spacedeck/audit.jsonl"
-          mkdir -p "$(dirname "$log")"
-          : > "$log"
-          cargo test --workspace --all-features >/dev/null
-          if [ -s "$log" ]; then
-            echo "::error::the test suite wrote to $log:"
-            cat "$log"
-            exit 1
-          fi
-          echo "audit log untouched by the test suite"
+          status=0
+          for file in "$XDG_STATE_HOME"/spacedeck/audit.jsonl "$XDG_STATE_HOME"/spacedeck/usage.tsv; do
+            if [ -s "$file" ]; then
+              echo "::error::the test suite wrote to $file:"
+              cat "$file"
+              status=1
+            fi
+          done
+          [ "$status" -eq 0 ] && echo "audit log and usage file untouched by the test suite"
+          exit "$status"
 
       - name: doc
         run: cargo doc --workspace --all-features --no-deps
@@ -89,7 +87,7 @@ jobs:
         run: cargo dev generate-all --mode check
 
   deny:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.SPACEDECK_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 15
 
     steps:
@@ -107,7 +105,7 @@ jobs:
           command: check
 
   wasm:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.SPACEDECK_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 15
 
     steps:
@@ -194,6 +192,13 @@ jobs:
   termux:
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    # Seven of the ten minutes a push to `dev` used to bill, most of it
+    # installing `cross` and `wasm-bindgen-cli` and pulling a container —
+    # against an allowance the whole organization shares, and which ran out
+    # on 2026-09-04. The evidence it produces changes when the lock file or
+    # the crypto backend does, not on every push; so, like `macos`: on demand,
+    # and on `main`.
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
 
     steps:
       - uses: actions/checkout@v5

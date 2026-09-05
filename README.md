@@ -31,7 +31,7 @@ $ spacedeck config init            # propose an inventory from ~/.ssh/config; re
 $ spacedeck config init --write    # ...or write it to ~/.config/spacedeck/config.toml
 $ spacedeck ping --on @all --accept-new   # first contact; records host keys
 $ spacedeck status                 # load, memory, disk, free capacity
-$ spacedeck run --on @all -- uptime
+$ spacedeck run @all uptime         # or `run --on @all -- uptime`, the same
 $ spacedeck                        # the cockpit, on a terminal
 ```
 
@@ -132,8 +132,8 @@ than quietly misleading a reader.
 ## Elevator pitch
 
 ```console
-$ spacedeck run --on @all -- sudo apt list --upgradable   # twelve boxes, one command
-$ spacedeck run --on 'queue[1-10]' -- nvidia-smi --query-gpu=memory.used --format=csv
+$ spacedeck run @all sudo apt list --upgradable   # twelve boxes, one command
+$ spacedeck run 'queue[1-10]' nvidia-smi --query-gpu=memory.used --format=csv
 $ spacedeck sync pull-logs             # named rsync profiles, with a dry run
 $ spacedeck submit train.toml          # matrix of jobs, queued against per-host capacity slots
 $ spacedeck submit gang.toml           # co-scheduled worker set with rendezvous env

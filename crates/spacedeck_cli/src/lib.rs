@@ -266,8 +266,11 @@ enum PlansCommand {
 #[derive(Debug, Args)]
 struct RunArgs {
     /// Host-set expression, such as `@work`, `queue[1-10]` or `%gpu!edge`.
+    ///
+    /// A flag, or the first word: `spacedeck run @work uptime` and
+    /// `spacedeck run --on @work -- uptime` are the same command.
     #[arg(long, value_name = "SET")]
-    on: String,
+    on: Option<String>,
 
     /// Emit one NDJSON object per line as output arrives, rather than folding
     /// at the end.
@@ -311,6 +314,20 @@ struct RunArgs {
     #[arg(long, value_name = "DIR")]
     cwd: Option<String>,
 
+    /// A local shell script to run on every host, in place of a command.
+    ///
+    /// `-` reads it from standard input. The text travels the way a command
+    /// does — inside the connection, in no argv on either machine — and the
+    /// script runs under `set -e`, so its first failing line is its exit
+    /// status. Nothing is copied to the target: a script that needs files
+    /// there is a `sync` profile followed by a `run`. The same ceiling as a
+    /// command applies, 64 KiB, because the wire carries the whole rendered
+    /// script inside one argument.
+    ///
+    /// With `--script` the line carries the host set and nothing after it.
+    #[arg(long, value_name = "FILE")]
+    script: Option<std::path::PathBuf>,
+
     /// Carry a variable from this environment to the job, by name.
     ///
     /// `--env TOKEN` sends the value of `$TOKEN` as it is here. The value
@@ -328,9 +345,103 @@ struct RunArgs {
     #[arg(long = "env", value_name = "NAME")]
     env: Vec<String>,
 
-    /// The command, after `--`. Its argv is preserved exactly.
-    #[arg(last = true, required = true, num_args = 1..)]
+    /// The host set and then the command, or only the command when `--on`
+    /// named the set. Argv is preserved exactly: everything from the first
+    /// command word on belongs to the command, so spacedeck's own flags go
+    /// before the set, as they do for `ssh`. A `--` still separates the two
+    /// when the command's first word could be mistaken for a flag.
+    #[arg(
+        value_name = "ARGV",
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        required_unless_present = "script",
+        num_args = 0..
+    )]
     argv: Vec<String>,
+}
+
+/// The largest script `--script` sends, in bytes.
+///
+/// The wire carries the whole rendered script base64-encoded inside one
+/// argument of the remote command line, and Linux caps a single argument at
+/// 128 KiB (`MAX_ARG_STRLEN`). Half of that, before encoding, leaves room for
+/// the prologue and the encoding's own third.
+const SCRIPT_CEILING: usize = 64 * 1024;
+
+impl RunArgs {
+    /// The host set and the command, however the line spelled them.
+    fn target(&self) -> Result<(&str, &[String]), String> {
+        if let Some(on) = &self.on {
+            return Ok((on, &self.argv));
+        }
+        // `required = true` with `num_args = 1..` means clap has already
+        // refused an empty list.
+        let Some((set, argv)) = self.argv.split_first() else {
+            return Err("nothing to run".to_owned());
+        };
+        // clap swallows a `--` only when it comes before the first word; after
+        // the set it is one more word, and here it means what it always means.
+        let argv = match argv.first() {
+            Some(word) if word == "--" => &argv[1..],
+            _ => argv,
+        };
+        if argv.is_empty() && self.script.is_none() {
+            return Err(format!(
+                "nothing to run: `{set}` names the hosts, and the command comes after it, \
+                 as in `spacedeck run {set} uptime`"
+            ));
+        }
+        Ok((set, argv))
+    }
+
+    /// The payload: the script's text, or the command words.
+    fn payload(&self, command: &[String]) -> Result<Script, String> {
+        let Some(path) = &self.script else {
+            return Ok(Script::new(command.to_vec()));
+        };
+        if !command.is_empty() {
+            return Err(format!(
+                "a script and a command are two things to run; `--script {}` takes the host \
+                 set and nothing after it (got `{}`)",
+                path.display(),
+                command.join(" ")
+            ));
+        }
+        let text = if path.as_os_str() == "-" {
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
+                .map_err(|e| format!("could not read the script from standard input: {e}"))?;
+            text
+        } else {
+            std::fs::read_to_string(path)
+                .map_err(|e| format!("could not read {}: {e}", path.display()))?
+        };
+        if text.trim().is_empty() {
+            return Err(format!(
+                "{} is empty; there is nothing to run",
+                path.display()
+            ));
+        }
+        if text.len() > SCRIPT_CEILING {
+            return Err(format!(
+                "{} is {} bytes and the most `--script` sends is {} — the wire carries the \
+                 whole script inside one argument. Move it with a `sync` profile and `run` it \
+                 from where it lands.",
+                path.display(),
+                text.len(),
+                SCRIPT_CEILING
+            ));
+        }
+        Ok(Script::from_body(text))
+    }
+
+    /// What the audit record and the plan call the payload.
+    fn recorded_argv(&self, command: &[String]) -> Vec<String> {
+        match &self.script {
+            Some(path) => vec!["--script".to_owned(), path.display().to_string()],
+            None => command.to_vec(),
+        }
+    }
 }
 
 /// Arguments for `tui`.
@@ -391,8 +502,12 @@ struct McpArgs {
 #[derive(Debug, Args)]
 struct StatusArgs {
     /// Host-set expression. Defaults to `@all`.
-    #[arg(long, value_name = "SET", default_value = "@all")]
-    on: String,
+    #[arg(long = "on", value_name = "SET", default_value = "@all")]
+    on_flag: String,
+
+    /// The host set as the first word instead of `--on`: `spacedeck status @work`.
+    #[arg(value_name = "SET", conflicts_with = "on_flag")]
+    set: Option<String>,
 
     /// Show only hosts that look like placement candidates.
     #[arg(long)]
@@ -411,17 +526,35 @@ struct StatusArgs {
     interval: String,
 }
 
+impl StatusArgs {
+    /// The host set, however the line spelled it.
+    fn on(&self) -> &str {
+        self.set.as_deref().unwrap_or(&self.on_flag)
+    }
+}
+
 #[derive(Debug, Args)]
 struct PingArgs {
     /// Host-set expression. Defaults to `@all`.
-    #[arg(long, value_name = "SET", default_value = "@all")]
-    on: String,
+    #[arg(long = "on", value_name = "SET", default_value = "@all")]
+    on_flag: String,
+
+    /// The host set as the first word instead of `--on`: `spacedeck ping @queues`.
+    #[arg(value_name = "SET", conflicts_with = "on_flag")]
+    set: Option<String>,
 
     /// Accept and record the key of a host that has none yet.
     ///
     /// A host whose key *changed* is still refused.
     #[arg(long)]
     accept_new: bool,
+}
+
+impl PingArgs {
+    /// The host set, however the line spelled it.
+    fn on(&self) -> &str {
+        self.set.as_deref().unwrap_or(&self.on_flag)
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -447,6 +580,9 @@ enum ConfigCommand {
         /// Host-set expression to filter by.
         #[arg(long, value_name = "SET", default_value = "@all")]
         on: String,
+        /// The host set as the first word instead of `--on`: `spacedeck config hosts @work`.
+        #[arg(value_name = "SET", conflicts_with = "on")]
+        set: Option<String>,
     },
     /// Print the configuration as spacedeck understands it.
     Print,
@@ -542,7 +678,7 @@ async fn run_command(cli: &Cli) -> Result<ExitCode, String> {
         Command::Submit(args) => cmd_submit(cli, args).await,
         Command::Jobs(args) => {
             let (config, _) = load(cli)?;
-            let hosts = hosts_matching(cli, &args.on)?;
+            let hosts = hosts_matching(cli, args.on())?;
             cmd_jobs(cli, args, &hosts, &config).await
         }
         Command::Job(args) => {
@@ -960,15 +1096,42 @@ fn transport(config: &spacedeck::Config, accept_new: bool) -> SshTransport {
         .with_handshake_timeout(config.defaults.handshake_timeout)
 }
 
+/// `run --plan`: what would run, where, and the exact wire command — then the
+/// record that says it was only planned.
+fn plan_run(
+    cli: &Cli,
+    expression: &str,
+    hosts: &[spacedeck::inventory::Host],
+    script: &Script,
+    wire: &WireCommand,
+    recorded: &[String],
+) -> Result<ExitCode, String> {
+    let rendered = wire
+        .render_script(script)
+        .map_err(|e| format!("could not render the command: {e}"))?;
+    output::plan(cli.json, hosts, recorded, script.body.as_deref(), &rendered);
+    record(
+        &AuditEntry::new(Face::Cli, "run")
+            .on(expression)
+            .hosts(hosts.iter().map(|h| h.name.clone()))
+            .argv(recorded.to_vec())
+            .plan_only(),
+    );
+    Ok(ExitCode::Success)
+}
+
 async fn cmd_run(cli: &Cli, args: &RunArgs) -> Result<ExitCode, String> {
     let (config, inventory) = load(cli)?;
-    let set = HostSet::resolve(&args.on, &inventory, allowlist(cli)).map_err(|e| e.to_string())?;
+    let (expression, command) = args.target()?;
+    let set =
+        HostSet::resolve(expression, &inventory, allowlist(cli)).map_err(|e| e.to_string())?;
     let hosts = resolve_hosts(&set, &inventory, &config)?;
     if let Some(refusal) = spacedeck::inventory::no_exec_refusal(&hosts) {
         return Err(refusal);
     }
 
-    let mut script = Script::new(args.argv.clone());
+    let mut script = args.payload(command)?;
+    let recorded = args.recorded_argv(command);
     if let Some(cwd) = &args.cwd {
         script = script.with_cwd(cwd);
     }
@@ -994,18 +1157,7 @@ async fn cmd_run(cli: &Cli, args: &RunArgs) -> Result<ExitCode, String> {
     let wire = WireCommand::default();
 
     if args.plan {
-        let rendered = wire
-            .render_script(&script)
-            .map_err(|e| format!("could not render the command: {e}"))?;
-        output::plan(cli.json, &hosts, &args.argv, &rendered);
-        record(
-            &AuditEntry::new(Face::Cli, "run")
-                .on(&args.on)
-                .hosts(hosts.iter().map(|h| h.name.clone()))
-                .argv(args.argv.clone())
-                .plan_only(),
-        );
-        return Ok(ExitCode::Success);
+        return plan_run(cli, expression, &hosts, &script, &wire, &recorded);
     }
 
     let options = RunOptions {
@@ -1062,9 +1214,9 @@ async fn cmd_run(cli: &Cli, args: &RunArgs) -> Result<ExitCode, String> {
         // left one — a hole of exactly the shape 03 forbids.
         record(
             &AuditEntry::new(Face::Cli, "run")
-                .on(&args.on)
+                .on(expression)
                 .hosts(hosts.iter().map(|h| h.name.clone()))
-                .argv(args.argv.clone())
+                .argv(recorded.clone())
                 .summary(summary),
         );
         return Ok(code);
@@ -1077,9 +1229,9 @@ async fn cmd_run(cli: &Cli, args: &RunArgs) -> Result<ExitCode, String> {
     let summary = Summary::of(&results);
     record(
         &AuditEntry::new(Face::Cli, "run")
-            .on(&args.on)
+            .on(expression)
             .hosts(hosts.iter().map(|h| h.name.clone()))
-            .argv(args.argv.clone())
+            .argv(recorded.clone())
             .summary(summary),
     );
     let code = summary.exit_code();
@@ -1089,7 +1241,7 @@ async fn cmd_run(cli: &Cli, args: &RunArgs) -> Result<ExitCode, String> {
 
 async fn cmd_status(cli: &Cli, args: &StatusArgs, gpus_only: bool) -> Result<ExitCode, String> {
     let (config, inventory) = load(cli)?;
-    let set = HostSet::resolve(&args.on, &inventory, allowlist(cli)).map_err(|e| e.to_string())?;
+    let set = HostSet::resolve(args.on(), &inventory, allowlist(cli)).map_err(|e| e.to_string())?;
     let hosts = resolve_hosts(&set, &inventory, &config)?;
 
     let transport = transport(&config, false);
@@ -1294,7 +1446,7 @@ async fn watch_status(
 
 async fn cmd_ping(cli: &Cli, args: &PingArgs) -> Result<ExitCode, String> {
     let (config, inventory) = load(cli)?;
-    let set = HostSet::resolve(&args.on, &inventory, allowlist(cli)).map_err(|e| e.to_string())?;
+    let set = HostSet::resolve(args.on(), &inventory, allowlist(cli)).map_err(|e| e.to_string())?;
     let hosts = resolve_hosts(&set, &inventory, &config)?;
 
     let transport = transport(&config, args.accept_new);
@@ -1385,7 +1537,7 @@ async fn cmd_config(cli: &Cli, sub: &ConfigCommand) -> Result<ExitCode, String> 
         }
         ConfigCommand::Sets => {
             let (_, inventory) = load(cli)?;
-            output::host_sets(&inventory);
+            output::host_sets(cli.json, &inventory);
             Ok(ExitCode::Success)
         }
         ConfigCommand::Profiles => {
@@ -1395,8 +1547,9 @@ async fn cmd_config(cli: &Cli, sub: &ConfigCommand) -> Result<ExitCode, String> 
             }
             Ok(ExitCode::Success)
         }
-        ConfigCommand::Hosts { on } => {
+        ConfigCommand::Hosts { on, set } => {
             let (config, inventory) = load(cli)?;
+            let on = set.as_deref().unwrap_or(on);
             let set =
                 HostSet::resolve(on, &inventory, allowlist(cli)).map_err(|e| e.to_string())?;
             let hosts = resolve_hosts(&set, &inventory, &config)?;
@@ -1554,7 +1707,7 @@ async fn run_session_command(cli: &Cli) -> Result<ExitCode, String> {
     };
     match command {
         Command::Sessions(args) => {
-            let hosts = hosts_matching(cli, &args.on)?;
+            let hosts = hosts_matching(cli, args.on())?;
             session_cmds::list(cli, args, &hosts).await
         }
         Command::Peek(args) => {

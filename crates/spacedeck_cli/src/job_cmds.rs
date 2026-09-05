@@ -69,8 +69,12 @@ pub struct SubmitArgs {
 #[derive(Debug, Args)]
 pub struct JobsArgs {
     /// Host-set expression. Defaults to `@all`.
-    #[arg(long, value_name = "SET", default_value = "@all")]
-    pub on: String,
+    #[arg(long = "on", value_name = "SET", default_value = "@all")]
+    pub on_flag: String,
+
+    /// The host set as the first word instead of `--on`: `spacedeck jobs @work`.
+    #[arg(value_name = "SET", conflicts_with = "on_flag")]
+    pub set: Option<String>,
 
     /// Include jobs that have already finished.
     ///
@@ -101,6 +105,13 @@ pub struct JobsArgs {
     /// How long to wait between ticks of `--watch`.
     #[arg(long, value_name = "DURATION", default_value = "5s")]
     pub interval: String,
+}
+
+impl JobsArgs {
+    /// The host set, however the line spelled it.
+    pub fn on(&self) -> &str {
+        self.set.as_deref().unwrap_or(&self.on_flag)
+    }
 }
 
 /// Arguments for the verbs that name one job.

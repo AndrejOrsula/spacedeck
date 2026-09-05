@@ -62,8 +62,8 @@ Declared in `spacedeck_core::hostset` (`crates/spacedeck_core/src/hostset.rs`).
 | `UnclosedBracket { pattern }` | `unclosed '[' in host-set pattern {pattern:?}` | A rangeset bracket was never closed. |
 | `InvalidRange { range, pattern }` | `invalid range {range:?} in host-set pattern {pattern:?}` | A range bound was not a number, or the range ran backwards. |
 | `TooLarge { pattern, cap }` | `host-set pattern {pattern:?} expands to more than {cap} hosts` | The expression expands to more hosts than the cap allows.<br><br>Almost always a typo such as `node[1-100000]`. Nothing was executed. |
-| `UnknownGroup { name, known }` | `unknown group {name:?}{known}` | A group referenced by the expression is not defined in the inventory.<br><br>The known names come with it. A mistyped `@group` is the same mistake as a mistyped sync profile, and that one has always answered with the list — leaving the reader to go and find `config sets` themselves was the inconsistency. |
-| `UnknownHost { host }` | `host {host:?} is not in the inventory; pass --unsafe-any-host to override` | A host resolved by the expression is not in the inventory allowlist. |
+| `UnknownGroup { name, hint, known }` | `unknown group {name:?}{hint}{known}` | A group referenced by the expression is not defined in the inventory.<br><br>The known names come with it, and the closest of them when one is close. A mistyped `@group` is the same mistake as a mistyped sync profile, and that one has always answered with the list — leaving the reader to go and find `config sets` themselves was the inconsistency. |
+| `UnknownHost { host, hint }` | `host {host:?} is not in the inventory{hint}; pass --unsafe-any-host to override` | A host resolved by the expression is not in the inventory allowlist.<br><br>Two different mistakes end here and the message serves both: a typo, which the hint answers, and a host that is deliberately outside the inventory, which the override answers. |
 
 ## `ManifestError`
 
@@ -160,7 +160,7 @@ Declared in `spacedeck_core::sync` (`crates/spacedeck_core/src/sync.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
-| `NoSuchProfile { name, known }` | `no sync profile named {name:?}; known profiles: {known}` | The named profile is not in the configuration. |
+| `NoSuchProfile { name, hint, known }` | `no sync profile named {name:?}{hint}; known profiles: {known}` | The named profile is not in the configuration. |
 | `Incomplete { name, direction, missing }` | `sync profile {name:?} is a {direction} but has no {missing}` | A profile is missing a key its direction requires. |
 | `MalformedEndpoint { name, field, value }` | `sync profile {name:?}: {field} = {value:?} is not <host-set>:<path>` | A remote endpoint is not `<host-set>:<path>`. |
 | `UnknownVariable { name, value, variable }` | `sync profile {name:?}: into = {value:?} uses {{{variable}}}, which is not a variable here (only {{host}} is)` | A pull profile's `into` uses a variable that does not exist. |

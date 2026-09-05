@@ -156,6 +156,16 @@ pub struct Script {
     pub secret_env: Vec<(String, String)>,
     /// The command to run, as an argv array. Element zero is the program.
     pub argv: Vec<String>,
+    /// A script body to run in place of `argv`.
+    ///
+    /// Rendered verbatim after the prologue, in the same `sh` and under the
+    /// same `set -e`, so it exits at its first failing command and its exit
+    /// status is the job's. It is a body and not a file: nothing is copied to
+    /// the target, and the text travels the way an `argv` does. That puts a
+    /// ceiling on it — the wire carries the whole rendered script inside one
+    /// argument, and Linux caps one at 128 KiB — which the caller enforces,
+    /// because the caller is the one who can say what to do instead.
+    pub body: Option<String>,
 }
 
 /// The line that ends the stdin environment block.
@@ -174,6 +184,16 @@ impl Script {
             env: Vec::new(),
             secret_env: Vec::new(),
             argv: argv.into_iter().map(Into::into).collect(),
+            body: None,
+        }
+    }
+
+    /// A script whose payload is `body`, a shell script, rather than an argv.
+    #[must_use]
+    pub fn from_body<S: Into<String>>(body: S) -> Self {
+        Self {
+            body: Some(body.into()),
+            ..Self::default()
         }
     }
 
@@ -246,7 +266,7 @@ impl Script {
     ///
     /// As [`Self::render`].
     pub fn render_with(&self, decoder: &[String]) -> Result<String, RenderError> {
-        if self.argv.is_empty() {
+        if self.argv.is_empty() && self.body.is_none() {
             return Err(RenderError::EmptyArgv);
         }
         let mut out = String::new();
@@ -279,7 +299,20 @@ impl Script {
             }
             let _ = writeln!(out, "export {}={}", key, sh_quote(value));
         }
-        let _ = writeln!(out, "exec {}", render_argv(&self.argv));
+        match &self.body {
+            // The body runs in this shell rather than being `exec`ed: it is
+            // a script, and `set -e` above is what makes its first failure
+            // its exit status.
+            Some(body) => {
+                out.push_str(body);
+                if !body.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+            None => {
+                let _ = writeln!(out, "exec {}", render_argv(&self.argv));
+            }
+        }
         Ok(out)
     }
 }
@@ -715,6 +748,43 @@ mod tests {
         assert_ne!(
             got, arg,
             "fish no longer mangles unencoded POSIX escaping; revisit this behavior"
+        );
+    }
+    #[test]
+    fn a_body_runs_after_the_prologue_under_set_e_and_its_failure_is_the_exit_status() {
+        let dir = std::env::temp_dir().join(format!("spacedeck-body-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script =
+            Script::from_body("printf '%s %s\n' \"$PWD\" \"$GREETING\"\nfalse\necho not reached")
+                .with_cwd(dir.to_str().unwrap())
+                .with_env("GREETING", "hi there");
+        let source = script.render().unwrap();
+        assert!(source.starts_with("set -e\n"), "{source}");
+        assert!(!source.contains("exec "), "a body is not exec'd: {source}");
+        assert!(source.ends_with("echo not reached\n"), "{source}");
+
+        let out = Command::new("sh").arg("-c").arg(&source).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            stdout.trim_end(),
+            format!("{} hi there", dir.display()),
+            "{stdout}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_body_with_no_argv_is_not_an_empty_script() {
+        assert!(Script::from_body("true").render().is_ok());
+        assert_eq!(
+            Script::new(Vec::<String>::new()).render(),
+            Err(RenderError::EmptyArgv)
         );
     }
 }

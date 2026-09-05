@@ -30,8 +30,12 @@ const WATCH_INTERVAL: Duration = Duration::from_secs(1);
 #[derive(Debug, Args)]
 pub struct SessionsArgs {
     /// Host-set expression. Defaults to `@all`.
-    #[arg(long, value_name = "SET", default_value = "@all")]
-    pub on: String,
+    #[arg(long = "on", value_name = "SET", default_value = "@all")]
+    pub on_flag: String,
+
+    /// The host set as the first word instead of `--on`: `spacedeck sessions @work`.
+    #[arg(value_name = "SET", conflicts_with = "on_flag")]
+    pub set: Option<String>,
 
     /// Include sessions that have already exited.
     ///
@@ -42,6 +46,13 @@ pub struct SessionsArgs {
     /// the same bargain.
     #[arg(long)]
     pub all: bool,
+}
+
+impl SessionsArgs {
+    /// The host set, however the line spelled it.
+    pub fn on(&self) -> &str {
+        self.set.as_deref().unwrap_or(&self.on_flag)
+    }
 }
 
 /// Arguments for `peek`.

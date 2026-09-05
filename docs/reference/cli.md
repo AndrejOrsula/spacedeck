@@ -67,12 +67,13 @@ $ spacedeck [OPTIONS] [COMMAND]
 Fleet snapshot: reachability, load, capacity
 
 ```console
-$ spacedeck status [OPTIONS]
+$ spacedeck status [OPTIONS] [SET]
 ```
 
 | Option | Description |
 |--------|-------------|
 | `--on <SET>` | Host-set expression. Defaults to `@all`<br><br>Default: `@all` |
+| `<SET>` | The host set as the first word instead of `--on`: `spacedeck status @work` |
 | `--free` | Show only hosts that look like placement candidates<br><br>Default: `false` |
 | `--watch` | Keep sampling, emitting NDJSON until interrupted.<br><br>An interval shorter than `defaults.sampler_ttl` is served from the sampler cache rather than re-probing, and each object carries how old its measurement is.<br><br>Default: `false` |
 | `--interval <DURATION>` | How long to wait between ticks of `--watch`<br><br>Default: `5s` |
@@ -88,12 +89,13 @@ GPU-focused view of the same data. GPU-less hosts are simply absent.
 A host that could not be reached is not one of them: the probe established nothing about it, so it is listed as unreachable and counted in the exit code rather than quietly dropped.
 
 ```console
-$ spacedeck gpus [OPTIONS]
+$ spacedeck gpus [OPTIONS] [SET]
 ```
 
 | Option | Description |
 |--------|-------------|
 | `--on <SET>` | Host-set expression. Defaults to `@all`<br><br>Default: `@all` |
+| `<SET>` | The host set as the first word instead of `--on`: `spacedeck status @work` |
 | `--free` | Show only hosts that look like placement candidates<br><br>Default: `false` |
 | `--watch` | Keep sampling, emitting NDJSON until interrupted.<br><br>An interval shorter than `defaults.sampler_ttl` is served from the sampler cache rather than re-probing, and each object carries how old its measurement is.<br><br>Default: `false` |
 | `--interval <DURATION>` | How long to wait between ticks of `--watch`<br><br>Default: `5s` |
@@ -107,12 +109,12 @@ $ spacedeck gpus [OPTIONS]
 Run a command on a set of hosts
 
 ```console
-$ spacedeck run [OPTIONS] --on <SET> -- <ARGV>...
+$ spacedeck run [OPTIONS] [ARGV]...
 ```
 
 | Option | Description |
 |--------|-------------|
-| `--on <SET>` | Host-set expression, such as `@work`, `queue[1-10]` or `%gpu!edge`<br><br>Required. |
+| `--on <SET>` | Host-set expression, such as `@work`, `queue[1-10]` or `%gpu!edge`.<br><br>A flag, or the first word: `spacedeck run @work uptime` and `spacedeck run --on @work -- uptime` are the same command. |
 | `--stream` | Emit one NDJSON object per line as output arrives, rather than folding at the end<br><br>Default: `false` |
 | `--collect` | Gather all output and fold identical answers together. The default<br><br>Default: `false` |
 | `--no-fold` | Print every host's output separately instead of folding identical ones<br><br>Default: `false` |
@@ -121,8 +123,9 @@ $ spacedeck run [OPTIONS] --on <SET> -- <ARGV>...
 | `--max-concurrent <N>` | Most hosts to operate on at once |
 | `--plan` | Show what would run, and exit<br><br>Default: `false` |
 | `--cwd <DIR>` | Directory to enter on the target before running the command.<br><br>Manifests have had this since the job engine landed; `run` did not, so the everyday case needed an `sh -c 'cd … && …'` wrapper — which is the shell-string form the design exists to make unnecessary, reintroduced by hand.<br><br>The path is quoted, so a `~` is not expanded: an unexpanded tilde fails loudly, whereas an unquoted path containing a space fails silently and strangely. Write `$HOME/...` inside a payload, or an absolute path here. |
+| `--script <FILE>` | A local shell script to run on every host, in place of a command.<br><br>`-` reads it from standard input. The text travels the way a command does — inside the connection, in no argv on either machine — and the script runs under `set -e`, so its first failing line is its exit status. Nothing is copied to the target: a script that needs files there is a `sync` profile followed by a `run`. The same ceiling as a command applies, 64 KiB, because the wire carries the whole rendered script inside one argument.<br><br>With `--script` the line carries the host set and nothing after it. |
 | `--env <NAME>` | Carry a variable from this environment to the job, by name.<br><br>`--env TOKEN` sends the value of `$TOKEN` as it is here. The value travels as channel data on standard input and is exported by a prologue on the target, so it appears in no argv on either machine — the remote command line is world-readable `/proc/<pid>/cmdline`, and this is the flag that stays out of it.<br><br>Repeatable. A name that is not set here is refused rather than sent empty: a job running with a silently absent credential is the failure this flag exists to avoid.<br><br>The payload's own stdin is consumed by the prologue, so a command that reads from stdin should not be combined with this. |
-| `<ARGV>...` | The command, after `--`. Its argv is preserved exactly<br><br>Required. |
+| `<ARGV>...` | The host set and then the command, or only the command when `--on` named the set. Argv is preserved exactly: everything from the first command word on belongs to the command, so spacedeck's own flags go before the set, as they do for `ssh`. A `--` still separates the two when the command's first word could be mistaken for a flag |
 | `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
@@ -133,12 +136,13 @@ $ spacedeck run [OPTIONS] --on <SET> -- <ARGV>...
 Check transport-level reachability, and nothing else
 
 ```console
-$ spacedeck ping [OPTIONS]
+$ spacedeck ping [OPTIONS] [SET]
 ```
 
 | Option | Description |
 |--------|-------------|
 | `--on <SET>` | Host-set expression. Defaults to `@all`<br><br>Default: `@all` |
+| `<SET>` | The host set as the first word instead of `--on`: `spacedeck ping @queues` |
 | `--accept-new` | Accept and record the key of a host that has none yet.<br><br>A host whose key *changed* is still refused.<br><br>Default: `false` |
 | `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
@@ -172,12 +176,13 @@ $ spacedeck submit [OPTIONS] <MANIFEST>
 List jobs across the fleet
 
 ```console
-$ spacedeck jobs [OPTIONS]
+$ spacedeck jobs [OPTIONS] [SET]
 ```
 
 | Option | Description |
 |--------|-------------|
 | `--on <SET>` | Host-set expression. Defaults to `@all`<br><br>Default: `@all` |
+| `<SET>` | The host set as the first word instead of `--on`: `spacedeck jobs @work` |
 | `--all` | Include jobs that have already finished.<br><br>Off by default because finished jobs leave the active index, so listing them means reading job directories rather than one index per host.<br><br>Default: `false` |
 | `--all-users` | Also list jobs belonging to other UNIX users on each host.<br><br>The slot lease is per user, so on a machine shared under separate accounts two people can hold a lease on the same GPU and both be right. This is the human answer to "who else is on this box"; the mechanical one is `strict_gpu`.<br><br>Default: `false` |
 | `--watch` | Keep listing until interrupted.<br><br>`status` has had this since the sampler landed; `jobs` did not, so following a drain from a second terminal meant a `watch` loop around the verb — which re-resolves the inventory and reopens a connection every tick. Same flag, same interval, same NDJSON-per-tick shape under `--json`.<br><br>Default: `false` |
@@ -380,12 +385,13 @@ $ spacedeck watch [OPTIONS] <GANG-ID>
 List the terminal sessions on each host
 
 ```console
-$ spacedeck sessions [OPTIONS]
+$ spacedeck sessions [OPTIONS] [SET]
 ```
 
 | Option | Description |
 |--------|-------------|
 | `--on <SET>` | Host-set expression. Defaults to `@all`<br><br>Default: `@all` |
+| `<SET>` | The host set as the first word instead of `--on`: `spacedeck sessions @work` |
 | `--all` | Include sessions that have already exited.<br><br>zellij keeps an exited session listed so it can be resurrected, and they accumulate: on the reference fleet 151 of 154 rows were dead ones, which buries the two a person is actually looking for. `jobs` already answers about the running fleet and names `--all` for the rest; this is the same bargain.<br><br>Default: `false` |
 | `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
@@ -574,12 +580,13 @@ $ spacedeck config profiles [OPTIONS]
 List the inventory hosts
 
 ```console
-$ spacedeck config hosts [OPTIONS]
+$ spacedeck config hosts [OPTIONS] [SET]
 ```
 
 | Option | Description |
 |--------|-------------|
 | `--on <SET>` | Host-set expression to filter by<br><br>Default: `@all` |
+| `<SET>` | The host set as the first word instead of `--on`: `spacedeck config hosts @work` |
 | `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |

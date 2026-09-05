@@ -116,10 +116,12 @@ pub struct SyncProfile {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SyncError {
     /// The named profile is not in the configuration.
-    #[error("no sync profile named {name:?}; known profiles: {known}")]
+    #[error("no sync profile named {name:?}{hint}; known profiles: {known}")]
     NoSuchProfile {
         /// The name that was asked for.
         name: String,
+        /// ` (did you mean pull-logs?)`, or empty when nothing is close enough.
+        hint: String,
         /// Comma-separated list of names that would have worked.
         known: String,
     },
@@ -482,6 +484,9 @@ pub fn lookup<'a>(
 ) -> Result<&'a SyncProfile, SyncError> {
     profiles.get(name).ok_or_else(|| SyncError::NoSuchProfile {
         name: name.to_owned(),
+        hint: crate::hostset::did_you_mean(name, profiles.keys().map(String::as_str))
+            .map(|known| format!(" (did you mean {known}?)"))
+            .unwrap_or_default(),
         known: profiles
             .keys()
             .map(String::as_str)

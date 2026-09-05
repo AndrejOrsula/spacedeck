@@ -156,6 +156,206 @@ fn a_host_outside_the_inventory_is_a_usage_error() {
 }
 
 #[test]
+fn the_host_set_can_be_the_first_word_and_the_flags_go_before_it() {
+    let out = spacedeck(&["run", "--plan", "@work", "echo", "hi"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = stdout(&out);
+    assert!(text.contains("would run on 3 host(s)"), "{text}");
+    assert!(
+        text.contains("[0] \"echo\"") && text.contains("[1] \"hi\""),
+        "{text}"
+    );
+
+    // The old spelling is the same command.
+    let old = spacedeck(&["run", "--plan", "--on", "@work", "--", "echo", "hi"]);
+    assert_eq!(stdout(&old), text);
+
+    // A `--` still separates the set from a command whose first word could be
+    // taken for a flag.
+    let dashed = spacedeck(&["run", "--plan", "@work", "--", "--version"]);
+    assert_eq!(
+        dashed.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&dashed.stderr)
+    );
+    assert!(
+        stdout(&dashed).contains("[0] \"--version\""),
+        "{}",
+        stdout(&dashed)
+    );
+}
+
+#[test]
+fn a_flag_after_the_first_word_belongs_to_the_command_not_to_spacedeck() {
+    // `ssh host --plan` would hand `--plan` to the remote shell; so does this.
+    let out = spacedeck(&["run", "--on", "@work", "--plan", "true"]);
+    assert_eq!(out.status.code(), Some(0));
+    let text = stdout(&out);
+    assert!(text.contains("[0] \"true\""), "{text}");
+    let after = spacedeck(&["run", "--plan", "@work", "true", "--plan"]);
+    assert_eq!(after.status.code(), Some(0));
+    assert!(
+        stdout(&after).contains("[1] \"--plan\""),
+        "{}",
+        stdout(&after)
+    );
+}
+
+#[test]
+fn a_set_with_no_command_after_it_says_where_the_command_goes() {
+    let out = spacedeck(&["run", "@work"]);
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("nothing to run"), "{stderr}");
+    assert!(stderr.contains("spacedeck run @work uptime"), "{stderr}");
+}
+
+#[test]
+fn a_mistyped_group_or_host_is_told_the_nearest_name() {
+    let out = spacedeck(&["run", "--on", "@wrok", "--", "true"]);
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("did you mean @work?"), "{stderr}");
+    assert!(stderr.contains("known groups:"), "{stderr}");
+
+    let out = spacedeck(&["run", "--on", "egde", "--", "true"]);
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("did you mean \"edge\"?"), "{stderr}");
+    assert!(stderr.contains("--unsafe-any-host"), "{stderr}");
+}
+
+#[test]
+fn config_sets_as_json_lists_hosts_groups_and_tags_without_their_sigils() {
+    let out = spacedeck(&["--json", "config", "sets"]);
+    assert_eq!(out.status.code(), Some(0));
+    let body: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("json");
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["command"], "config sets");
+    let hosts: Vec<&str> = body["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(hosts.contains(&"edge"), "{hosts:?}");
+    let groups: Vec<&str> = body["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(groups.contains(&"work"), "{groups:?}");
+    assert!(groups.iter().all(|g| !g.starts_with('@')), "{groups:?}");
+    assert!(body["tags"].is_array());
+}
+
+#[test]
+fn the_read_verbs_take_the_host_set_as_their_first_word_too() {
+    let flag = spacedeck(&["--json", "config", "hosts", "--on", "@work"]);
+    let word = spacedeck(&["--json", "config", "hosts", "@work"]);
+    assert_eq!(
+        word.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&word.stderr)
+    );
+    assert_eq!(stdout(&word), stdout(&flag));
+    let body: serde_json::Value = serde_json::from_str(&stdout(&word)).expect("json");
+    assert_eq!(body["hosts"].as_array().map(Vec::len), Some(3));
+
+    // Both at once is a contradiction, refused before anything is contacted.
+    let both = spacedeck(&["status", "@work", "--on", "@all"]);
+    assert_eq!(both.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&both.stderr);
+    assert!(stderr.contains("cannot be used with"), "{stderr}");
+}
+
+#[test]
+fn a_script_file_is_sent_as_the_payload_and_the_plan_shows_it() {
+    let dir = std::env::temp_dir().join(format!("spacedeck-script-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("deploy.sh");
+    std::fs::write(&path, "echo one\nfalse\necho never\n").unwrap();
+    let path_str = path.to_str().unwrap();
+
+    let out = spacedeck(&["run", "--plan", "--script", path_str, "@work"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = stdout(&out);
+    assert!(text.contains("script (3 line(s), 26 bytes, from"), "{text}");
+    assert!(text.contains("  echo never"), "{text}");
+    assert!(!text.contains("argv ("), "{text}");
+
+    // The same, as JSON, and with `--on`.
+    let out = spacedeck(&[
+        "--json", "run", "--plan", "--on", "@work", "--script", path_str,
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("json");
+    assert_eq!(body["plan"]["script"]["lines"], 3);
+    assert_eq!(body["plan"]["argv"][0], "--script");
+    let wire = body["plan"]["wire_command"].as_str().unwrap();
+    assert!(!wire.contains("exec "), "a script is not exec'd: {wire}");
+
+    // A script and a command are two things to run.
+    let out = spacedeck(&["run", "--plan", "--script", path_str, "@work", "echo", "hi"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("two things to run"));
+
+    // The ceiling, and what to do instead.
+    let big = dir.join("big.sh");
+    std::fs::write(&big, format!("# {}\n", "x".repeat(70 * 1024))).unwrap();
+    let out = spacedeck(&["run", "--plan", "--script", big.to_str().unwrap(), "@work"]);
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("65536"), "{stderr}");
+    assert!(stderr.contains("`sync` profile"), "{stderr}");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_script_can_come_from_standard_input() {
+    use std::io::Write as _;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_spacedeck"))
+        .env("SPACEDECK_CONFIG", config_path())
+        .env("XDG_STATE_HOME", state_dir())
+        .args(["run", "--plan", "--script", "-", "@work"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"uptime\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("from standard input"), "{text}");
+    assert!(text.contains("  uptime"), "{text}");
+}
+
+#[test]
 fn plan_shows_the_wire_command_without_executing_anything() {
     let out = spacedeck(&["run", "--on", "@work", "--plan", "--", "echo", "hi"]);
     assert_eq!(out.status.code(), Some(0));

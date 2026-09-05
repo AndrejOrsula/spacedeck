@@ -702,6 +702,10 @@ impl HostCatalog for Inventory {
     fn is_known(&self, host: &str) -> bool {
         self.index.contains_key(host)
     }
+
+    fn host_names(&self) -> Vec<String> {
+        self.hosts.iter().map(|h| h.name.clone()).collect()
+    }
 }
 
 /// Expands an address-shaped field so it lines up with the host names.

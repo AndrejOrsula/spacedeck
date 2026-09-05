@@ -59,6 +59,21 @@ fn fish_overlay(name: &str) -> String {
          # Asked of the binary at completion time, so a host added to the\n\
          # inventory is completable immediately and without regenerating this.\n\
          complete -c {name} -l on -x -a \"({name} config sets 2>/dev/null)\"\n\
+         # The same values as the first word of the verbs that take one there.\n\
+         # `__fish_is_nth_token` counts tokens that do not start with `-`, so a\n\
+         # flag that takes a value (`--timeout 30s`) written before the set\n\
+         # puts the count off by one and the offer is files instead of sets —\n\
+         # a missed completion, never a wrong one.\n\
+         complete -c {name} -n \"__fish_seen_subcommand_from run status gpus ping jobs sessions; \
+         and __fish_is_nth_token 2\" -f -a \"({name} config sets 2>/dev/null)\"\n\
+         complete -c {name} -n \"__fish_seen_subcommand_from hosts; and __fish_is_nth_token 3\" \
+         -f -a \"({name} config sets 2>/dev/null)\"\n\
+         # After the set, `run` takes a command line, so it completes as one:\n\
+         # `run @work git che<Tab>` offers git's branches, as it would after\n\
+         # `sudo` or `ssh host`. Three tokens are skipped: the binary, the\n\
+         # verb, the set.\n\
+         complete -c {name} -n \"__fish_seen_subcommand_from run; and not __fish_is_nth_token 2\" \
+         -x -a \"(__fish_complete_subcommand --fcs-skip=3)\"\n\
          complete -c {name} -n \"__fish_seen_subcommand_from sync\" -f \
          -a \"({name} config profiles 2>/dev/null)\"\n"
     )
@@ -76,6 +91,13 @@ mod tests {
         assert!(overlay.contains("spacedeck config profiles"), "{overlay}");
         // A completion that prints an error into the prompt is worse than one
         // that offers nothing.
-        assert_eq!(overlay.matches("2>/dev/null").count(), 2, "{overlay}");
+        assert_eq!(overlay.matches("2>/dev/null").count(), 4, "{overlay}");
+        // The command after the set completes as a command line, the way it
+        // does after `sudo`, and it skips exactly the binary, the verb and the
+        // set.
+        assert!(
+            overlay.contains("__fish_complete_subcommand --fcs-skip=3"),
+            "{overlay}"
+        );
     }
 }

@@ -51,6 +51,13 @@ pub trait HostCatalog {
     /// The inventory doubles as the allowlist, so this is what stops a typo
     /// from becoming an operation against an unintended machine.
     fn is_known(&self, host: &str) -> bool;
+    /// Every host the inventory defines, for the suggestion a mistyped name
+    /// gets. Includes hosts tagged `no-exec`: a typo of a login node is still
+    /// a typo. Defaulted to `all_hosts` so a catalog that cannot say more is
+    /// still a catalog.
+    fn host_names(&self) -> Vec<String> {
+        self.all_hosts()
+    }
 }
 
 /// How strictly a resolved host set is checked against the inventory.
@@ -104,23 +111,93 @@ pub enum HostSetError {
     },
     /// A group referenced by the expression is not defined in the inventory.
     ///
-    /// The known names come with it. A mistyped `@group` is the same mistake
-    /// as a mistyped sync profile, and that one has always answered with the
-    /// list — leaving the reader to go and find `config sets` themselves was
-    /// the inconsistency.
-    #[error("unknown group {name:?}{known}")]
+    /// The known names come with it, and the closest of them when one is
+    /// close. A mistyped `@group` is the same mistake as a mistyped sync
+    /// profile, and that one has always answered with the list — leaving the
+    /// reader to go and find `config sets` themselves was the inconsistency.
+    #[error("unknown group {name:?}{hint}{known}")]
     UnknownGroup {
         /// The group name, without its leading `@`.
         name: String,
+        /// ` (did you mean @work?)`, or empty when nothing is close enough.
+        hint: String,
         /// `; known groups: @a, @b`, or empty when none can be listed.
         known: String,
     },
     /// A host resolved by the expression is not in the inventory allowlist.
-    #[error("host {host:?} is not in the inventory; pass --unsafe-any-host to override")]
+    ///
+    /// Two different mistakes end here and the message serves both: a typo,
+    /// which the hint answers, and a host that is deliberately outside the
+    /// inventory, which the override answers.
+    #[error("host {host:?} is not in the inventory{hint}; pass --unsafe-any-host to override")]
     UnknownHost {
         /// The host that is not in the inventory.
         host: String,
+        /// ` (did you mean "fieldnode"?)`, or empty when nothing is close enough.
+        hint: String,
     },
+}
+
+/// The one candidate close enough to `name` to be what was meant, if any.
+///
+/// Case-insensitive, and a transposition counts as one edit rather than two —
+/// `wrok` is one slip away from `work`, whichever way the fingers went. The
+/// distance allowed grows with the name, one edit for anything up to seven
+/// characters and one more per four after that, so a short name is only ever
+/// one slip away from a suggestion and a long one is never matched to
+/// something unrelated. Ties go to the first candidate in sorted order, so
+/// the answer does not depend on the order the caller listed them in.
+///
+/// Exact matches are not asked about: a caller has already established that
+/// `name` is unknown, so a candidate at distance zero is the same letters in
+/// a different case, and that is exactly the kind of suggestion worth making.
+#[must_use]
+pub fn did_you_mean<'a>(
+    name: &str,
+    candidates: impl IntoIterator<Item = &'a str>,
+) -> Option<String> {
+    let allowed = 1 + name.len().saturating_sub(4) / 4;
+    let needle: Vec<char> = name.to_lowercase().chars().collect();
+    let mut sorted: Vec<&str> = candidates.into_iter().collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut best: Option<(usize, &str)> = None;
+    for candidate in sorted {
+        let hay: Vec<char> = candidate.to_lowercase().chars().collect();
+        let distance = edit_distance(&needle, &hay);
+        if distance <= allowed && best.is_none_or(|(d, _)| distance < d) {
+            best = Some((distance, candidate));
+        }
+    }
+    best.map(|(_, candidate)| candidate.to_owned())
+}
+
+/// Optimal string alignment distance: insertions, deletions, substitutions and
+/// adjacent transpositions, each costing one.
+fn edit_distance(a: &[char], b: &[char]) -> usize {
+    let mut rows: Vec<Vec<usize>> = (0..=a.len())
+        .map(|i| {
+            let mut row = vec![0; b.len() + 1];
+            row[0] = i;
+            row
+        })
+        .collect();
+    for (j, cell) in rows[0].iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut best = (rows[i - 1][j] + 1)
+                .min(rows[i][j - 1] + 1)
+                .min(rows[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                best = best.min(rows[i - 2][j - 2] + 1);
+            }
+            rows[i][j] = best;
+        }
+    }
+    rows[a.len()][b.len()]
 }
 
 /// `; known groups: @a, @b` for an error message, or empty when there are none.
@@ -296,7 +373,14 @@ impl HostSet {
         if allowlist == Allowlist::Enforced {
             for host in &hosts {
                 if !catalog.is_known(host) {
-                    return Err(HostSetError::UnknownHost { host: host.clone() });
+                    let names = catalog.host_names();
+                    let hint = did_you_mean(host, names.iter().map(String::as_str))
+                        .map(|name| format!(" (did you mean {name:?}?)"))
+                        .unwrap_or_default();
+                    return Err(HostSetError::UnknownHost {
+                        host: host.clone(),
+                        hint,
+                    });
                 }
             }
         }
@@ -392,9 +476,16 @@ fn resolve_term<C: HostCatalog + ?Sized>(
         }
         return catalog
             .group(group)
-            .ok_or_else(|| HostSetError::UnknownGroup {
-                name: group.to_owned(),
-                known: known_groups(catalog),
+            .ok_or_else(|| {
+                let names = catalog.group_names();
+                let hint = did_you_mean(group, names.iter().map(String::as_str))
+                    .map(|name| format!(" (did you mean @{name}?)"))
+                    .unwrap_or_default();
+                HostSetError::UnknownGroup {
+                    name: group.to_owned(),
+                    hint,
+                    known: known_groups(catalog),
+                }
             })
             .and_then(|members| {
                 // Group members are themselves patterns, so `queues =
@@ -856,7 +947,7 @@ mod tests {
     fn a_host_outside_the_inventory_is_refused_by_default() {
         assert!(matches!(
             HostSet::resolve("stranger", &FakeCatalog, Allowlist::Enforced),
-            Err(HostSetError::UnknownHost { host }) if host == "stranger"
+            Err(HostSetError::UnknownHost { host, .. }) if host == "stranger"
         ));
     }
 
@@ -876,5 +967,59 @@ mod tests {
             HostSet::resolve("edge,,relay01", &FakeCatalog, Allowlist::Enforced),
             Err(HostSetError::Empty)
         );
+    }
+    #[test]
+    fn a_mistyped_host_is_told_the_host_it_is_one_slip_from() {
+        let message = HostSet::resolve("qeuue1", &FakeCatalog, Allowlist::Enforced)
+            .expect_err("qeuue1 is not a host")
+            .to_string();
+        assert_eq!(
+            message,
+            "host \"qeuue1\" is not in the inventory (did you mean \"queue1\"?); pass --unsafe-any-host to override"
+        );
+    }
+
+    #[test]
+    fn a_host_nothing_like_any_known_one_gets_no_suggestion() {
+        let message = HostSet::resolve("stranger", &FakeCatalog, Allowlist::Enforced)
+            .expect_err("stranger is not a host")
+            .to_string();
+        assert_eq!(
+            message,
+            "host \"stranger\" is not in the inventory; pass --unsafe-any-host to override"
+        );
+    }
+
+    #[test]
+    fn a_mistyped_group_is_told_the_group_and_still_the_list() {
+        let message = HostSet::resolve("@wrok", &FakeCatalog, Allowlist::Enforced)
+            .expect_err("@wrok is not a group")
+            .to_string();
+        assert_eq!(
+            message,
+            "unknown group \"wrok\" (did you mean @work?); known groups: @all, @queues, @work"
+        );
+    }
+
+    #[test]
+    fn did_you_mean_allows_one_slip_on_a_short_name_and_more_on_a_long_one() {
+        let names = ["edge", "fieldnode", "queue1", "queue10"];
+        let ask = |name: &str| did_you_mean(name, names);
+        assert_eq!(ask("edg").as_deref(), Some("edge"));
+        assert_eq!(ask("Edge").as_deref(), Some("edge"));
+        assert_eq!(ask("fieldnod").as_deref(), Some("fieldnode"));
+        assert_eq!(ask("feildnoed").as_deref(), Some("fieldnode"));
+        assert_eq!(
+            ask("queue11").as_deref(),
+            Some("queue1"),
+            "ties go to sorted-first"
+        );
+        assert_eq!(
+            ask("ed"),
+            None,
+            "two edits on a four-letter name is a different name"
+        );
+        assert_eq!(ask("nas"), None);
+        assert_eq!(did_you_mean("edge", []), None);
     }
 }
