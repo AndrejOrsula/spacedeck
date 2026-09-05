@@ -32,6 +32,8 @@ $ spacedeck config init --write    # ...or write it to ~/.config/spacedeck/confi
 $ spacedeck ping @all --accept-new  # first contact; records host keys
 $ spacedeck status                 # load, memory, disk, free capacity
 $ spacedeck run @all uptime         # or `run --on @all -- uptime`, the same
+$ spacedeck run --diff @all -- cat /etc/os-release   # the host that differs, and only it
+$ spacedeck doctor                  # this machine, on one screen
 $ spacedeck                        # the cockpit, on a terminal
 ```
 

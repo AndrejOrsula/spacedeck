@@ -62,6 +62,7 @@ $ spacedeck [OPTIONS] [COMMAND]
 | [`spacedeck usage`](#spacedeck-usage) | Which verbs have been used lately, if counting is enabled |
 | [`spacedeck ledger`](#spacedeck-ledger) | Slot-hours per manifest, actor or host, as the drain client saw them |
 | [`spacedeck doctor`](#spacedeck-doctor) | Explain this machine: configuration, state, agent, trail, hosts |
+| [`spacedeck wake`](#spacedeck-wake) | Send the wake-on-LAN packet to hosts that have a `mac` |
 | [`spacedeck schema`](#spacedeck-schema) | Describe this command line as one JSON document |
 | [`spacedeck config`](#spacedeck-config) | Inspect and validate the configuration |
 | [`spacedeck plans`](#spacedeck-plans) | List or revoke the plan tokens waiting to be confirmed |
@@ -174,6 +175,7 @@ $ spacedeck ping [OPTIONS] [SET]
 | `--on <SET>` | Host-set expression. Defaults to `@all`<br><br>Default: `@all` |
 | `<SET>` | The host set as the first word instead of `--on`: `spacedeck ping @queues` |
 | `--accept-new` | Accept and record the key of a host that has none yet.<br><br>A host whose key *changed* is still refused.<br><br>Default: `false` |
+| `--wait <DURATION>` | Keep trying until every host answers or this long has passed, e.g. `90s`; for a host that was just woken or rebooted.<br><br>Rounds are five seconds apart. The exit code is the last round's, so a host still down when the time is up is still a failure. |
 | `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
@@ -700,6 +702,29 @@ Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fiel
 
 ```console
 $ spacedeck doctor --no-probe
+```
+
+### `spacedeck wake`
+
+Send the wake-on-LAN packet to hosts that have a `mac`
+
+```console
+$ spacedeck wake [OPTIONS] <SET>
+```
+
+| Option | Description |
+|--------|-------------|
+| `<SET>` | Host-set expression naming the hosts to wake. Each needs a `mac`<br><br>Required. |
+| `--via <SET>` | Hosts to relay the packet through, as a host-set expression, when this machine is not on the targets' LAN.<br><br>Each relay runs a `python3` one-liner that broadcasts the packet on its own network; a relay without `python3` is refused by name. |
+| `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
+| `--json` | Emit machine-readable output<br><br>Default: `false` |
+| `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
+| `-h, --help` | Print help (see a summary with '-h') |
+
+Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
+
+```console
+$ spacedeck wake relay01 --via edge
 ```
 
 ### `spacedeck schema`

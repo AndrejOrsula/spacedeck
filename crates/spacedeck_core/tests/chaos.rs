@@ -53,6 +53,7 @@ impl Fixture {
                 strict_gpu: false,
                 path: None,
                 state_root: Some(root.to_string_lossy().into_owned()),
+                mac: None,
             },
             root,
         }

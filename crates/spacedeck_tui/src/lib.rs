@@ -437,6 +437,19 @@ fn start<'a>(app: &mut App, ops: &'a dyn FleetOps, effect: Effect) -> Option<Ans
                 }
             }
             app.status = format!("running on {host_set}");
+            // Line by line where the source can, so the view folds as the
+            // answers grow (clush's `-bL`); the one-shot path otherwise.
+            match ops.run_live(&host_set, &command, cwd.as_deref(), &env) {
+                Ok(Some(events)) => {
+                    app.begin_live_run(events);
+                    return None;
+                }
+                Ok(None) => {}
+                Err(message) => {
+                    app.fail(message);
+                    return None;
+                }
+            }
             Box::pin(async move {
                 Answer::Run(ops.run(&host_set, &command, cwd.as_deref(), &env).await)
             })
@@ -741,7 +754,8 @@ async fn event_loop(
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
 
     loop {
-        app.busy = sweep.is_some() || action.is_some();
+        app.drain_live();
+        app.busy = sweep.is_some() || action.is_some() || app.live.is_some();
         // Per frame rather than once: the cockpit stays open for hours, and a
         // clock read at start-up would have the job table ageing backwards
         // relative to the wall.

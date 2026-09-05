@@ -236,6 +236,12 @@ impl<T> Threadsafe for T {}
 /// the host was down.
 pub type Trends = BTreeMap<String, Vec<Option<u64>>>;
 
+/// A run's events as they arrive, for the Run view to fold line by line.
+///
+/// A standard-library channel rather than an async one, so the event loop can
+/// drain it between frames with `try_recv` on any target.
+pub type LiveRun = std::sync::mpsc::Receiver<spacedeck::contract::StreamEvent>;
+
 /// What the cockpit can ask of a fleet.
 ///
 /// Deliberately small. Anything a view needs that is not here is a sign the
@@ -291,6 +297,26 @@ pub trait FleetOps: Threadsafe {
         cwd: Option<&'a str>,
         env: &'a [String],
     ) -> OpsFuture<'a, Result<Vec<RunRow>, String>>;
+
+    /// Start a run whose output arrives line by line, or say that this source
+    /// cannot: `Ok(None)` means "use [`FleetOps::run`]", which every source
+    /// supports. clush's `-bL` gathers by line as results arrive rather than
+    /// after completion; over SSH that is `run --stream`'s event set, and the
+    /// Run view folds each partial answer as it grows.
+    ///
+    /// # Errors
+    ///
+    /// The same refusals as [`FleetOps::run`] — an unknown set, a `no-exec`
+    /// host, an environment name that is not set here.
+    fn run_live(
+        &self,
+        _host_set: &str,
+        _command: &[String],
+        _cwd: Option<&str>,
+        _env: &[String],
+    ) -> Result<Option<LiveRun>, String> {
+        Ok(None)
+    }
 
     /// Stop a job.
     fn cancel<'a>(&'a self, job: &'a str) -> OpsFuture<'a, Result<String, String>>;
@@ -703,6 +729,50 @@ mod native {
                 .unwrap_or_default()
         }
 
+        /// The hosts and the script a run needs, with the same rails the other
+        /// faces apply: a fan-out typed into the Run view reaches the same
+        /// fleet as one typed at a shell.
+        fn prepare_run(
+            &self,
+            host_set: &str,
+            command: &[String],
+            cwd: Option<&str>,
+            env: &[String],
+        ) -> Result<(Vec<Host>, spacedeck::Script), String> {
+            let hosts = self.exec_hosts(host_set)?;
+            let mut script = spacedeck::Script::new(command.to_vec());
+            if let Some(cwd) = cwd {
+                script = script.with_cwd(cwd);
+            }
+            for name in env {
+                // Refused rather than sent empty, as `run --env` refuses: a
+                // command running with a credential silently absent is the
+                // failure the field exists to avoid.
+                let value = std::env::vars()
+                    .find(|(key, _)| key == name)
+                    .map(|(_, value)| value)
+                    .ok_or_else(|| {
+                        format!(
+                            "env {name}: no {name} in this environment, so there is nothing to carry"
+                        )
+                    })?;
+                script = script.with_secret_env(name, value);
+            }
+            Ok((hosts, script))
+        }
+
+        /// The bounds every other face applies to a run.
+        ///
+        /// Left at the type's default this was *no* bound, and the cockpit had
+        /// no way out of a command that hung.
+        fn run_options(&self) -> spacedeck::exec::RunOptions {
+            spacedeck::exec::RunOptions {
+                max_concurrent: self.config.defaults.max_concurrent,
+                timeout: self.config.defaults.command_timeout,
+                ..spacedeck::exec::RunOptions::default()
+            }
+        }
+
         /// The hosts a verb may *run something on*: resolved, capped, and with
         /// the `no-exec` refusal the CLI and MCP faces apply.
         ///
@@ -917,39 +987,13 @@ mod native {
             env: &'a [String],
         ) -> OpsFuture<'a, Result<Vec<RunRow>, String>> {
             Box::pin(async move {
-                // The same rails the other faces apply: a fan-out typed into
-                // the Run view reaches the same fleet as one typed at a shell.
-                let hosts = self.exec_hosts(host_set)?;
-                let mut script = spacedeck::Script::new(command.to_vec());
-                if let Some(cwd) = cwd {
-                    script = script.with_cwd(cwd);
-                }
-                for name in env {
-                    // Refused rather than sent empty, as `run --env` refuses:
-                    // a command running with a credential silently absent is
-                    // the failure the field exists to avoid.
-                    let value = std::env::vars()
-                        .find(|(key, _)| key == name)
-                        .map(|(_, value)| value)
-                        .ok_or_else(|| {
-                            format!("env {name}: no {name} in this environment, so there is nothing to carry")
-                        })?;
-                    script = script.with_secret_env(name, value);
-                }
+                let (hosts, script) = self.prepare_run(host_set, command, cwd, env)?;
                 let results = spacedeck::exec::run(
                     self.transport.as_ref(),
                     &hosts,
                     &script,
                     &spacedeck::WireCommand::default(),
-                    &spacedeck::exec::RunOptions {
-                        max_concurrent: self.config.defaults.max_concurrent,
-                        // The same bound every other face applies. Left at the
-                        // type's default this was *no* bound, and the cockpit
-                        // — which awaits a run it asked for with no key read
-                        // meanwhile — had no way out of a command that hung.
-                        timeout: self.config.defaults.command_timeout,
-                        ..spacedeck::exec::RunOptions::default()
-                    },
+                    &self.run_options(),
                 )
                 .await
                 .map_err(|e| e.to_string())?;
@@ -968,6 +1012,55 @@ mod native {
                     })
                     .collect())
             })
+        }
+
+        fn run_live(
+            &self,
+            host_set: &str,
+            command: &[String],
+            cwd: Option<&str>,
+            env: &[String],
+        ) -> Result<Option<super::LiveRun>, String> {
+            let (hosts, script) = self.prepare_run(host_set, command, cwd, env)?;
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (events, mut incoming) = tokio::sync::mpsc::channel(256);
+            let transport = Arc::clone(&self.transport);
+            let options = self.run_options();
+            let audit = self.audit.clone();
+            let on = host_set.to_owned();
+            let argv = command.to_vec();
+            let names: Vec<String> = hosts.iter().map(|h| h.name.clone()).collect();
+            // The run itself, on the runtime; the events cross to the event
+            // loop's channel as they come, and the trail is written when the
+            // run ends, as the one-shot path writes it.
+            tokio::spawn(async move {
+                let forward = async {
+                    while let Some(event) = incoming.recv().await {
+                        if tx.send(event).is_err() {
+                            break;
+                        }
+                    }
+                };
+                let wire = spacedeck::WireCommand::default();
+                let run = spacedeck::exec::run_streamed(
+                    transport.as_ref(),
+                    &hosts,
+                    &script,
+                    &wire,
+                    &options,
+                    events,
+                );
+                let ((), _finished) = tokio::join!(forward, run);
+                if let Some(log) = audit {
+                    let _ = log.append(
+                        &spacedeck::audit::AuditEntry::new(spacedeck::audit::Face::Tui, "run")
+                            .on(on)
+                            .hosts(names)
+                            .argv(argv),
+                    );
+                }
+            });
+            Ok(Some(rx))
         }
 
         fn cancel<'a>(&'a self, job: &'a str) -> OpsFuture<'a, Result<String, String>> {

@@ -20,6 +20,7 @@ pub mod hostset;
 pub mod inventory;
 pub mod render;
 pub mod ring;
+pub mod wake;
 
 // The job layer is model-and-strings only: manifests parse and expand, job
 // state is a type, and the target-side recipe is generated text. None of it

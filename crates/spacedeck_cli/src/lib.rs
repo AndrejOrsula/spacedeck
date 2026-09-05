@@ -20,6 +20,7 @@ mod config_file;
 mod doctor;
 mod job_cmds;
 mod output;
+mod qr;
 pub mod schema;
 mod session_cmds;
 
@@ -140,6 +141,8 @@ enum Command {
     Ledger(LedgerArgs),
     /// Explain this machine: configuration, state, agent, trail, hosts.
     Doctor(doctor::DoctorArgs),
+    /// Send the wake-on-LAN packet to hosts that have a `mac`.
+    Wake(WakeArgs),
     /// Describe this command line as one JSON document.
     ///
     /// Every verb with its arguments, flags, defaults and possible values;
@@ -270,6 +273,7 @@ impl Command {
             Self::Usage(_) => "usage",
             Self::Ledger(_) => "ledger",
             Self::Doctor(_) => "doctor",
+            Self::Wake(_) => "wake",
             Self::Schema => "schema",
             Self::Config(sub) => match sub {
                 ConfigCommand::Check { .. } => "config check",
@@ -595,6 +599,35 @@ struct StatusArgs {
     last: bool,
 }
 
+/// `spacedeck wake`.
+///
+/// The magic packet is broadcast from this machine, and — where this machine
+/// is not on the target's LAN, a tailnet carrying no broadcast — relayed
+/// through peers named with `--via`, as a payload over the ordinary `run`
+/// path. The peer's sender is `python3`, which the first-contact probe
+/// records; a peer without it is refused by name.
+///
+/// Waking is the half spacedeck can do without `sudo`. Enabling wake-on-LAN
+/// on a NIC and putting a host to sleep both need it on the target, so they
+/// are the operator's, as `run` lines:
+/// `spacedeck run relay01 -- sudo ethtool -s eno1 wol g` and
+/// `spacedeck run relay01 -- sudo systemctl suspend`. Then `ping relay01
+/// --wait 90s` says when it is back.
+#[derive(Debug, Args)]
+struct WakeArgs {
+    /// Host-set expression naming the hosts to wake. Each needs a `mac`.
+    #[arg(value_name = "SET")]
+    set: String,
+
+    /// Hosts to relay the packet through, as a host-set expression, when
+    /// this machine is not on the targets' LAN.
+    ///
+    /// Each relay runs a `python3` one-liner that broadcasts the packet on
+    /// its own network; a relay without `python3` is refused by name.
+    #[arg(long, value_name = "SET")]
+    via: Option<String>,
+}
+
 /// `spacedeck ledger`.
 ///
 /// Slot-hours per manifest, actor or host, from the lines the drain client
@@ -647,6 +680,14 @@ struct PingArgs {
     /// A host whose key *changed* is still refused.
     #[arg(long)]
     accept_new: bool,
+
+    /// Keep trying until every host answers or this long has passed, e.g.
+    /// `90s`; for a host that was just woken or rebooted.
+    ///
+    /// Rounds are five seconds apart. The exit code is the last round's, so
+    /// a host still down when the time is up is still a failure.
+    #[arg(long, value_name = "DURATION")]
+    wait: Option<String>,
 }
 
 impl PingArgs {
@@ -768,7 +809,13 @@ async fn run_command(cli: &Cli) -> Result<ExitCode, String> {
     let Some(command) = &cli.command else {
         return Err("no command".to_owned());
     };
-    note_usage(cli, command.name());
+    // `status --last` is what a prompt runs on every keystroke's Enter; a
+    // counter that saw it would rank `status` by how often a shell was used,
+    // not by how often the fleet was asked.
+    let prompt_read = matches!(command, Command::Status(args) if args.last);
+    if !prompt_read {
+        note_usage(cli, command.name());
+    }
     match command {
         Command::Status(args) => cmd_status(cli, args, false).await,
         Command::Gpus(args) => cmd_status(cli, args, true).await,
@@ -788,19 +835,7 @@ async fn run_command(cli: &Cli) -> Result<ExitCode, String> {
             let hosts = hosts_matching(cli, &args.on)?;
             job_cmds::logs(cli, args, &hosts).await
         }
-        Command::Tail(args) => {
-            let hosts = hosts_matching(cli, &args.on)?;
-            // `tail` is `logs --follow` with the flag implied, which is the
-            // distinction the CLI tree draws between them.
-            let followed = job_cmds::LogArgs {
-                id: args.id.clone(),
-                on: args.on.clone(),
-                stderr: args.stderr,
-                offset: args.offset,
-                follow: true,
-            };
-            job_cmds::logs(cli, &followed, &hosts).await
-        }
+        Command::Tail(args) => cmd_tail(cli, args).await,
         Command::Cancel(args) => {
             let hosts = hosts_matching(cli, &args.on)?;
             let code = job_cmds::cancel(cli, args, &hosts).await?;
@@ -861,6 +896,7 @@ async fn run_command(cli: &Cli) -> Result<ExitCode, String> {
         Command::Usage(args) => cmd_usage(cli, args),
         Command::Ledger(args) => cmd_ledger(cli, args),
         Command::Doctor(args) => doctor::run(cli, args).await,
+        Command::Wake(args) => cmd_wake(cli, args).await,
         Command::Schema => cmd_schema(),
         Command::Config(sub) => cmd_config(cli, sub).await,
         Command::Plans(sub) => cmd_plans(cli, sub),
@@ -1025,6 +1061,13 @@ async fn cmd_serve(cli: &Cli, args: &ServeArgs) -> Result<ExitCode, String> {
         // know that rather than infer it from "every request".
         println!("           every API request needs `Authorization: Bearer <token>`");
         println!("           the cockpit bundle and /health are served without one");
+        // The phone's way in: scan, open, install. Only on a terminal, where
+        // the blocks render; in a log they would be noise.
+        if std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+            if let Some(code) = qr::render(&format!("http://{addr}/")) {
+                println!("{code}");
+            }
+        }
     }
     spacedeck_server::serve_http(deck, options)
         .await
@@ -1680,15 +1723,38 @@ async fn cmd_ping(cli: &Cli, args: &PingArgs) -> Result<ExitCode, String> {
     };
     // `true` is the cheapest thing that proves a session opened and a command
     // ran; ping is deliberately transport-level only.
-    let results = exec::run(
-        &transport,
-        &hosts,
-        &Script::new(["true"]),
-        &WireCommand::default(),
-        &options,
-    )
-    .await
-    .map_err(|e| e.to_string())?;
+    let deadline = match &args.wait {
+        Some(raw) => Some(std::time::Instant::now() + parse_duration(raw)?),
+        None => None,
+    };
+    let results = loop {
+        let results = exec::run(
+            &transport,
+            &hosts,
+            &Script::new(["true"]),
+            &WireCommand::default(),
+            &options,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let all_up = results
+            .iter()
+            .all(|r| r.status == spacedeck::contract::HostStatus::Ok);
+        match deadline {
+            Some(until) if !all_up && std::time::Instant::now() < until => {
+                let down: Vec<&str> = results
+                    .iter()
+                    .filter(|r| r.status != spacedeck::contract::HostStatus::Ok)
+                    .map(|r| r.host.as_str())
+                    .collect();
+                if !cli.json {
+                    eprintln!("waiting for {}", down.join(", "));
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+            _ => break results,
+        }
+    };
 
     // ping's whole purpose is to answer "can I reach these", so the exit code
     // has to carry that answer. Returning Success unconditionally made `ping`
@@ -1697,6 +1763,131 @@ async fn cmd_ping(cli: &Cli, args: &PingArgs) -> Result<ExitCode, String> {
     let code = Summary::of(&results).exit_code();
     report(cli, "ping", results, true);
     Ok(code)
+}
+
+/// `tail` is `logs --follow` with the flag implied, which is the distinction
+/// the CLI tree draws between them.
+async fn cmd_tail(cli: &Cli, args: &job_cmds::LogArgs) -> Result<ExitCode, String> {
+    let hosts = hosts_matching(cli, &args.on)?;
+    let followed = job_cmds::LogArgs {
+        id: args.id.clone(),
+        on: args.on.clone(),
+        stderr: args.stderr,
+        offset: args.offset,
+        follow: true,
+    };
+    job_cmds::logs(cli, &followed, &hosts).await
+}
+
+/// `spacedeck wake`.
+async fn cmd_wake(cli: &Cli, args: &WakeArgs) -> Result<ExitCode, String> {
+    let (config, _) = load(cli)?;
+    let hosts = hosts_matching(cli, &args.set)?;
+    // Every target needs a `mac`, and the refusal names the ones without
+    // before anything is sent: half a fleet woken is a surprise, not a result.
+    let missing: Vec<&str> = hosts
+        .iter()
+        .filter(|h| h.mac.is_none())
+        .map(|h| h.name.as_str())
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "no mac for {}: `wake` needs `mac = \"..\"` on the host in the inventory",
+            missing.join(", ")
+        ));
+    }
+    let mut packets = Vec::with_capacity(hosts.len());
+    for host in &hosts {
+        let mac = spacedeck::wake::parse_mac(host.mac.as_deref().unwrap_or_default())
+            .map_err(|e| format!("{}: {e}", host.name))?;
+        packets.push((host.name.clone(), spacedeck::wake::magic_packet(mac)));
+    }
+
+    // From here, always: the packet is harmless where it cannot reach.
+    let mut local: Vec<(String, Option<String>)> = Vec::new();
+    for (name, packet) in &packets {
+        local.push((
+            name.clone(),
+            spacedeck::wake::send_broadcast(packet)
+                .err()
+                .map(|e| e.to_string()),
+        ));
+    }
+
+    // And through the relays, when named.
+    let relayed = match &args.via {
+        Some(via) => relay_wake(cli, &config, via, &packets).await?,
+        None => Vec::new(),
+    };
+
+    record(
+        &AuditEntry::new(Face::Cli, "wake")
+            .on(&args.set)
+            .hosts(hosts.iter().map(|h| h.name.clone()))
+            .argv(
+                args.via
+                    .iter()
+                    .flat_map(|v| ["--via".to_owned(), v.clone()]),
+            ),
+    );
+
+    let relay_summary = Summary::of(&relayed);
+    let code = if args.via.is_some() && relay_summary.ok == 0 && !relayed.is_empty() {
+        ExitCode::TotalFailure
+    } else {
+        ExitCode::Success
+    };
+    output::wake(
+        cli.json,
+        &args.set,
+        &local,
+        &relayed,
+        code == ExitCode::Success,
+    );
+    Ok(code)
+}
+
+/// Sends every packet through every relay, refusing a relay without a sender.
+async fn relay_wake(
+    cli: &Cli,
+    config: &spacedeck::Config,
+    via: &str,
+    packets: &[(String, Vec<u8>)],
+) -> Result<Vec<HostResult>, String> {
+    let peers = exec_hosts_matching(cli, via)?;
+    let transport = transport(config, false);
+    for peer in &peers {
+        let caps = capability::probe(&transport, peer)
+            .await
+            .map_err(|e| format!("{}: {e}", peer.name))?;
+        if caps.lacks("python3") {
+            return Err(format!(
+                "{} has no python3, which is the sender a relay needs; wake through another \
+                 peer or install it there",
+                peer.name
+            ));
+        }
+    }
+    let options = RunOptions {
+        max_concurrent: config.defaults.max_concurrent,
+        timeout: config.defaults.connect_timeout,
+        ..RunOptions::default()
+    };
+    let mut relayed = Vec::new();
+    for (_, packet) in packets {
+        let script = spacedeck::wake::relay_script(packet);
+        let results = exec::run(
+            &transport,
+            &peers,
+            &script,
+            &WireCommand::default(),
+            &options,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        relayed.extend(results);
+    }
+    Ok(relayed)
 }
 
 /// `spacedeck plans`.
@@ -1914,6 +2105,7 @@ fn resolve_hosts(
                     strict_gpu: false,
                     path: None,
                     state_root: None,
+                    mac: None,
                 })
         })
         .collect())

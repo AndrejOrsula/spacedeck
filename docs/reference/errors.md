@@ -47,6 +47,8 @@ Declared in `spacedeck_core::inventory` (`crates/spacedeck_core/src/inventory.rs
 | `PatternArityMismatch { pattern, field, hosts, addrs }` | `host pattern {pattern:?} expands to {hosts} hosts but its {field} pattern expands to {addrs}; the two must match one to one` | A host pattern and its `addr` pattern expand to different counts.<br><br>`[hosts."queue[1-10]"]` with `addr = "queue[1-3]…"` is a typo, and guessing which address belongs to which host would be worse than refusing. |
 | `DuplicateHost { name, first, second }` | `host {name:?} is defined more than once (from patterns {first:?} and {second:?})` | Two `[hosts.*]` blocks expand to the same host name. |
 | `GroupNamesUnknownHost { group, host }` | `group {group:?} names host {host:?}, which is not defined in [hosts.*]` | A group names a host that no `[hosts.*]` block defines.<br><br>The inventory is the allowlist, so this fails `config check` rather than silently refusing the host at run time. |
+| `MacOnPattern { pattern, count }` | `[hosts.{pattern:?}] names {count} hosts and one mac; a MAC address is one NIC's, so give each host its own block` | A host pattern naming several hosts carries a `mac`, which is one NIC's address and cannot belong to all of them. |
+| `BadMac { pattern, reason }` | `[hosts.{pattern:?}] mac: {reason}` | A `mac` that is not a MAC address. |
 | `Pattern(…)` | `in host pattern: {0}` | A pattern in the inventory could not be expanded. |
 | `Parse { message }` | `could not parse configuration: {message}` | The configuration file could not be parsed. |
 

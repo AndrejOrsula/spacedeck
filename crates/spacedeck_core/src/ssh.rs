@@ -1358,6 +1358,7 @@ Host *
             strict_gpu: false,
             path: None,
             state_root: None,
+            mac: None,
         }
     }
 
@@ -1612,6 +1613,7 @@ Host *
             strict_gpu: false,
             path: None,
             state_root: None,
+            mac: None,
         })
     }
 
@@ -1766,6 +1768,7 @@ Host *
             strict_gpu: false,
             path: None,
             state_root: None,
+            mac: None,
         };
         let wire = crate::render::WireCommand::default()
             .render_script(&crate::render::Script::new(["printf", "%s", "tunnelled"]))

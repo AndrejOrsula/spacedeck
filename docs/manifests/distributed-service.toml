@@ -1,0 +1,26 @@
+# Use a test inventory. Planning may probe selected hosts.
+# spacedeck submit docs/manifests/distributed-service.toml --plan
+# Configure a compatible pinned vLLM image, MODEL, and reachable network interface.
+[manifest]
+name = "distributed-service"
+kind = "gang"
+workers = 2
+on = "@queues"
+require = ["gpu"]
+placement = "spread"
+coord_port = 6379
+on_worker_exit = "kill"
+
+[job]
+
+env = { NCCL_SOCKET_IFNAME = "eth0", UCX_NET_DEVICES = "eth0", IMAGE = "nvcr.io/nvidia/vllm:pinned-by-you" }
+command = ["docker", "run", "--rm", "--gpus", "all", "--network", "host", "--ipc", "host",
+           "-e", "NCCL_SOCKET_IFNAME", "-e", "UCX_NET_DEVICES",
+           "{IMAGE}", "ray", "start", "--block", "--address", "{coord}"]
+
+[rank.0]
+
+command = ["docker", "run", "--rm", "--gpus", "all", "--network", "host", "--ipc", "host",
+           "-e", "NCCL_SOCKET_IFNAME", "-e", "UCX_NET_DEVICES",
+           "{IMAGE}", "sh", "-c",
+           "ray start --head --port={coord_port} && vllm serve $MODEL --tensor-parallel-size {world_size} --distributed-executor-backend ray --host 0.0.0.0 --port 8000"]

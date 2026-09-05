@@ -436,6 +436,15 @@ pub struct HostSpec {
     /// PATH for payloads, which run under `sh` and so source no rc file.
     #[serde(default)]
     pub path: Option<String>,
+    /// The MAC address `wake` sends the magic packet to, when the host can be
+    /// woken over the LAN.
+    ///
+    /// Six hex pairs, `02:aa:bb:12:34:56`. One NIC per host, so a pattern
+    /// naming several hosts cannot carry one; give each host its own block.
+    /// Enabling wake-on-LAN on the NIC (`ethtool -s <if> wol g`) needs `sudo`
+    /// on the target and is the operator's, not spacedeck's.
+    #[serde(default)]
+    pub mac: Option<String>,
     /// Base directory for this host's job state, overriding `~/.local/state`.
     ///
     /// The machine ID keeps each host's state separate, even when home
@@ -465,6 +474,8 @@ pub struct Host {
     pub path: Option<String>,
     /// Base directory for job state, when the inventory overrides it.
     pub state_root: Option<String>,
+    /// The MAC address `wake` sends to, when the host can be woken.
+    pub mac: Option<String>,
 }
 
 impl Host {
@@ -565,6 +576,26 @@ pub enum InventoryError {
         /// The undefined host.
         host: String,
     },
+    /// A host pattern naming several hosts carries a `mac`, which is one
+    /// NIC's address and cannot belong to all of them.
+    #[error(
+        "[hosts.{pattern:?}] names {count} hosts and one mac; a MAC address is one NIC's, so \
+         give each host its own block"
+    )]
+    MacOnPattern {
+        /// The pattern.
+        pattern: String,
+        /// How many hosts it names.
+        count: usize,
+    },
+    /// A `mac` that is not a MAC address.
+    #[error("[hosts.{pattern:?}] mac: {reason}")]
+    BadMac {
+        /// The pattern.
+        pattern: String,
+        /// What was wrong with it.
+        reason: String,
+    },
     /// A pattern in the inventory could not be expanded.
     #[error("in host pattern: {0}")]
     Pattern(#[from] HostSetError),
@@ -590,6 +621,18 @@ impl Inventory {
 
         for (pattern, spec) in &config.hosts {
             let names = expand_rangeset(pattern)?;
+            if spec.mac.is_some() && names.len() > 1 {
+                return Err(InventoryError::MacOnPattern {
+                    pattern: pattern.clone(),
+                    count: names.len(),
+                });
+            }
+            if let Some(mac) = &spec.mac {
+                crate::wake::parse_mac(mac).map_err(|reason| InventoryError::BadMac {
+                    pattern: pattern.clone(),
+                    reason,
+                })?;
+            }
             let addrs = expand_field(pattern, "addr", spec.addr.as_deref(), &names)?;
             let peers = match spec.peer_addr.as_deref() {
                 Some(p) => expand_field(pattern, "peer_addr", Some(p), &names)?
@@ -627,6 +670,7 @@ impl Inventory {
                         .state_root
                         .clone()
                         .or_else(|| config.defaults.state_root.clone()),
+                    mac: spec.mac.clone(),
                 });
             }
         }
@@ -824,8 +868,74 @@ fn explain_unknown_key(message: String) -> String {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    /// A substituted value is data, not template.
+    #[test]
     #[cfg(feature = "system")]
+    fn the_documented_ntfy_line_delivers_one_post_per_terminal_transition() {
+        // The recipe in `docs/reference/configuration.md`, run against a
+        // listener on this machine standing in for ntfy. Skipped, not failed,
+        // where there is no `curl` to run it with.
+        if std::process::Command::new("curl")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/fleet", listener.local_addr().unwrap());
+        let argv: Vec<String> = [
+            "curl",
+            "-fsS",
+            "-H",
+            "Title: {job_id} on {host}",
+            "-d",
+            "{status}",
+            &url,
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let reader = std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap();
+                requests.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+            }
+            requests
+        });
+        for (job, status) in [("sd-01A", "exited:0"), ("sd-01B", "killed")] {
+            assert!(fire_hook(
+                &argv,
+                &[
+                    ("job_id", job),
+                    ("host", "queue1"),
+                    ("tag", ""),
+                    ("status", status)
+                ],
+            )
+            .is_none());
+        }
+        let mut requests = reader.join().unwrap();
+        requests.sort();
+        assert_eq!(requests.len(), 2);
+        for (request, (job, status)) in requests
+            .iter()
+            .zip([("sd-01A", "exited:0"), ("sd-01B", "killed")])
+        {
+            assert!(request.starts_with("POST /fleet "), "{request}");
+            assert!(
+                request.contains(&format!("Title: {job} on queue1")),
+                "{request}"
+            );
+            assert!(request.ends_with(status), "{request}");
+        }
+    }
+
+    /// A substituted value is data, not template.
     #[test]
     fn a_hook_value_containing_a_placeholder_is_not_expanded_again() {
         let vars = [("host", "edge"), ("tag", "{status}"), ("status", "exited")];
@@ -1051,5 +1161,37 @@ addr = "queue1"
         let inv = sample();
         let set = HostSet::resolve("%aarch64", &inv, Allowlist::Enforced).unwrap();
         assert_eq!(set.hosts(), ["queue1", "queue2", "queue3"]);
+    }
+
+    #[test]
+    fn a_mac_belongs_to_one_host_and_has_to_be_one() {
+        let one = r#"
+[hosts.relay01]
+addr = "relay01"
+mac = "02:aa:bb:12:34:56"
+"#;
+        let (_, inventory) = Inventory::from_toml(one).unwrap();
+        assert_eq!(
+            inventory.get("relay01").unwrap().mac.as_deref(),
+            Some("02:aa:bb:12:34:56")
+        );
+        let many = r#"
+[hosts."queue[1-2]"]
+addr = "queue[1-2]"
+mac = "02:aa:bb:12:34:56"
+"#;
+        assert!(matches!(
+            Inventory::from_toml(many),
+            Err(InventoryError::MacOnPattern { count: 2, .. })
+        ));
+        let bad = r#"
+[hosts.relay01]
+addr = "relay01"
+mac = "not-a-mac"
+"#;
+        assert!(matches!(
+            Inventory::from_toml(bad),
+            Err(InventoryError::BadMac { .. })
+        ));
     }
 }

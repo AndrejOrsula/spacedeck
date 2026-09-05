@@ -290,6 +290,51 @@ pub fn ledger(
     }
 }
 
+/// `spacedeck wake`: what was broadcast from here, what was relayed.
+pub fn wake(
+    json: bool,
+    set: &str,
+    local: &[(String, Option<String>)],
+    relayed: &[HostResult],
+    ok: bool,
+) {
+    if json {
+        envelope(&serde_json::json!({
+            "schema": spacedeck::contract::SCHEMA,
+            "ok": ok,
+            "command": "wake",
+            "woken": local.iter().map(|(name, error)| serde_json::json!({
+                "host": name,
+                "broadcast": error.is_none(),
+                "error": error,
+            })).collect::<Vec<_>>(),
+            "via": relayed,
+        }));
+        return;
+    }
+    for (name, error) in local {
+        match error {
+            None => println!("{name}: magic packet broadcast from here"),
+            Some(e) => println!("{name}: could not broadcast from here: {e}"),
+        }
+    }
+    for r in relayed {
+        match r.status {
+            HostStatus::Ok => println!("{}: relayed", r.host),
+            _ => println!(
+                "{}: relay failed: {}",
+                r.host,
+                r.error
+                    .clone()
+                    .unwrap_or_else(|| r.stderr.trim().to_owned())
+            ),
+        }
+    }
+    eprintln!(
+        "wake sends and cannot confirm; `spacedeck ping {set} --wait 90s` says when they answer"
+    );
+}
+
 /// Names the hosts that failed without saying anything.
 ///
 /// Folding keeps two hosts apart when their exit codes differ, so a command
@@ -1099,6 +1144,7 @@ mod tests {
             strict_gpu: false,
             path: None,
             state_root: None,
+            mac: None,
         }
     }
 

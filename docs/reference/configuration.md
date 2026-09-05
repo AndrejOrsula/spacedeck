@@ -117,6 +117,7 @@ Parsed by `HostSpec` (`crates/spacedeck_core/src/inventory.rs`).
 | `slots` | `u32` | Schedulable capacity. Defaults to the GPU count where GPUs exist, else 1. |
 | `strict_gpu` | `bool` | Refuse a slot when a foreign GPU process is present, rather than warning. |
 | `path` | `String` | PATH for payloads, which run under `sh` and so source no rc file. |
+| `mac` | `String` | The MAC address `wake` sends the magic packet to, when the host can be woken over the LAN.<br><br>Six hex pairs, `02:aa:bb:12:34:56`. One NIC per host, so a pattern naming several hosts cannot carry one; give each host its own block. Enabling wake-on-LAN on the NIC (`ethtool -s <if> wol g`) needs `sudo` on the target and is the operator's, not spacedeck's. |
 | `state_root` | `String` | Base directory for this host's job state, overriding `~/.local/state`.<br><br>The machine ID keeps each host's state separate, even when home directories are shared. The machine ID is appended to this path. |
 
 ## `[sync.<name>]`
@@ -198,3 +199,34 @@ Parsed by `Config` (`crates/spacedeck_core/src/inventory.rs`).
 | `usage` | `Usage` | The read-path counter, off unless enabled. |
 
 <!-- End auto-generated configuration -->
+
+## A notification, without a transport
+
+`[hooks] job_done` runs an argv on the client that observed a job reach a
+terminal state — once per job, spawned and not waited for, so a slow or absent
+program never holds up the next job. That argv already reaches a phone: ntfy's
+apps deliver a `POST`, and a self-hosted server keeps it on the tailnet.
+
+```toml
+[hooks]
+job_done = ["curl", "-fsS", "-H", "Title: {job_id} on {host}", "-d", "{status}", "https://ntfy.example/fleet"]
+```
+
+The placeholders are `{job_id}`, `{host}`, `{tag}` and `{status}`, expanded in
+one pass, so a value that happens to contain a placeholder is data and not
+template. A server that needs a token gets it from a wrapper script that reads
+an environment variable — never from a value in this file, which is committed
+to a dotfiles repository more often than not:
+
+```sh
+#!/bin/sh
+# ~/.local/bin/fleet-notify: the token stays in the environment.
+exec curl -fsS -H "Authorization: Bearer $NTFY_TOKEN" -H "Title: $1" -d "$2" https://ntfy.example/fleet
+```
+
+```toml
+[hooks]
+job_done = ["fleet-notify", "{job_id} on {host}", "{status}"]
+```
+
+A failing hook is reported once per drain and fails nothing; the jobs have run.

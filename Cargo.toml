@@ -80,6 +80,10 @@ web-sys = "0.3"
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.7", features = ["fs", "set-header", "trace"] }
 tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "time", "io-util", "sync", "process", "signal"] }
+# `serve` prints the cockpit's URL as a QR code, so the phone installs the PWA
+# without typing a tailnet address. Default features off: the image and SVG
+# renderers pull dependencies a terminal never uses.
+qrcode = { version = "0.14", default-features = false }
 toml = "1.1"
 tracing = "0.1"
 ulid = "3.0"

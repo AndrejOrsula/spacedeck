@@ -30,6 +30,10 @@ tags = ["work"]
 [hosts.vault]
 tags = ["no-exec"]
 
+[hosts.sleeper]
+addr = "sleeper.invalid"
+mac = "02:aa:bb:12:34:56"
+
 [groups]
 work = ["edge", "ghost[1-2]"]
 "#;
@@ -98,7 +102,7 @@ fn stdout(out: &Output) -> String {
 fn config_check_describes_the_inventory_and_exits_zero() {
     let out = spacedeck(&["config", "check", "--no-probe"]);
     assert_eq!(out.status.code(), Some(0));
-    assert!(stdout(&out).contains("4 host(s)"));
+    assert!(stdout(&out).contains("5 host(s)"));
 }
 
 #[test]
@@ -826,6 +830,22 @@ fn the_ring_readers_answer_from_an_empty_state_directory() {
     assert_eq!(body["results"][0]["samples"], 0);
     assert_eq!(body["results"][0]["idle"], serde_json::json!([]));
 
+    // A prompt's read of the summary leaves no line in the usage counter, or
+    // `status` would be ranked by how often a shell was used.
+    let counting = dir.join("counting.toml");
+    std::fs::write(&counting, format!("{CONFIG}\n[usage]\nenabled = true\n")).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_spacedeck"))
+        .env("SPACEDECK_CONFIG", &counting)
+        .env("XDG_STATE_HOME", &dir)
+        .args(["status", "--last"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        !dir.join("spacedeck/usage.tsv").exists(),
+        "a prompt read was counted"
+    );
+
     // The two readers belong to their own verbs.
     assert_eq!(
         spacedeck_with_state(&dir, &["status", "--idle", "1h"])
@@ -935,7 +955,7 @@ fn doctor_names_every_missing_thing_under_a_scratch_home() {
     let out = spacedeck_with_state(&home.join("state"), &["doctor", "--no-probe"]);
     let text = stdout(&out);
     assert!(text.contains("ok    config"), "{text}");
-    assert!(text.contains("4 host(s)"), "{text}");
+    assert!(text.contains("5 host(s)"), "{text}");
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -1053,4 +1073,24 @@ fn a_submit_record_replays_the_manifest_it_recorded_and_refuses_a_changed_file()
     let out = spacedeck_with_state(&dir, &["history", "--replay", &id, "--plan"]);
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("has changed since record"));
+}
+
+#[test]
+fn wake_needs_a_mac_and_broadcasts_from_here_when_it_has_one() {
+    let out = spacedeck(&["wake", "edge"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no mac for edge"));
+
+    let out = spacedeck(&["--json", "wake", "sleeper"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(body["command"], "wake");
+    assert_eq!(body["woken"][0]["host"], "sleeper");
+    assert_eq!(body["woken"][0]["broadcast"], true);
+    assert_eq!(body["via"], serde_json::json!([]));
 }

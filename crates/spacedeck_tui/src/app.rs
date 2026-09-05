@@ -430,6 +430,10 @@ pub struct App {
     pub watching: Vec<String>,
     /// The last fan-out's folded answers.
     pub run_results: Vec<RunRow>,
+    /// A run in progress, arriving line by line.
+    pub live: Option<crate::ops::LiveRun>,
+    /// Each host's answer so far, while a live run is in progress.
+    pub live_partial: BTreeMap<String, spacedeck::contract::HostResult>,
     /// Rows marked for the side-by-side diff.
     pub diff_marks: Vec<usize>,
     /// Selected row in the results table.
@@ -1810,6 +1814,126 @@ impl App {
         self.log_offset = chunk.next_offset;
     }
 
+    /// Starts folding a live run's events as they arrive.
+    pub fn begin_live_run(&mut self, events: crate::ops::LiveRun) {
+        self.live = Some(events);
+        self.live_partial.clear();
+        self.run_results.clear();
+        self.diff_marks.clear();
+        self.result_cursor = 0;
+    }
+
+    /// Drains whatever the live run has sent since the last frame.
+    ///
+    /// Between frames rather than awaited, for the reason every other refresh
+    /// is: a cockpit that waits for the slowest host is one that has stopped
+    /// drawing. A closed channel with no summary is a run that died with its
+    /// task, and the rows stay as they were.
+    pub fn drain_live(&mut self) {
+        let Some(events) = &self.live else {
+            return;
+        };
+        let mut done = false;
+        let mut closed = false;
+        let mut batch = Vec::new();
+        loop {
+            match events.try_recv() {
+                Ok(event) => batch.push(event),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    closed = true;
+                    break;
+                }
+            }
+        }
+        for event in &batch {
+            done |= self.absorb_stream_event(event);
+        }
+        if done || closed {
+            self.live = None;
+        }
+    }
+
+    /// Folds one event of a live run into the partial answers, and says
+    /// whether it was the closing summary.
+    ///
+    /// The fold is the same one the finished view uses, applied to what each
+    /// host has said so far: hosts that agree so far share a row, and a host
+    /// still running keeps `exit` empty, which the table shows as `-`.
+    pub fn absorb_stream_event(&mut self, event: &spacedeck::contract::StreamEvent) -> bool {
+        use spacedeck::contract::{HostResult, HostStatus, Stream, StreamEvent};
+        match event {
+            StreamEvent::Line {
+                host, stream, text, ..
+            } => {
+                let partial = self
+                    .live_partial
+                    .entry(host.clone())
+                    .or_insert_with(|| HostResult {
+                        host: host.clone(),
+                        status: HostStatus::Ok,
+                        exit: None,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        duration_ms: 0,
+                        error: None,
+                    });
+                let target = match stream {
+                    Stream::Stdout => &mut partial.stdout,
+                    Stream::Stderr => &mut partial.stderr,
+                };
+                target.push_str(text);
+                target.push('\n');
+            }
+            StreamEvent::HostDone {
+                host,
+                exit,
+                status,
+                duration_ms,
+                ..
+            } => {
+                let partial = self
+                    .live_partial
+                    .entry(host.clone())
+                    .or_insert_with(|| HostResult::ok(host.clone(), 0, String::new(), 0));
+                partial.exit = *exit;
+                partial.status = *status;
+                partial.duration_ms = *duration_ms;
+            }
+            StreamEvent::Sample { .. } => {}
+            StreamEvent::Summary { .. } => {
+                self.refold_live();
+                self.status = format!("{} distinct answer(s)", self.run_results.len());
+                return true;
+            }
+        }
+        self.refold_live();
+        let running = self
+            .live_partial
+            .values()
+            .filter(|r| r.exit.is_none())
+            .count();
+        self.status = format!("running: {running} host(s) still answering");
+        false
+    }
+
+    /// The partial answers, folded as the finished view folds.
+    fn refold_live(&mut self) {
+        let results: Vec<spacedeck::contract::HostResult> =
+            self.live_partial.values().cloned().collect();
+        self.run_results = spacedeck::contract::fold_results(&results)
+            .iter()
+            .map(|fold| RunRow {
+                hosts: fold.label(),
+                exit: fold.exit,
+                output: fold.output.clone(),
+            })
+            .collect();
+        self.result_cursor = self
+            .result_cursor
+            .min(self.run_results.len().saturating_sub(1));
+    }
+
     /// Records a fleet snapshot, keeping the cursor inside the list.
     pub fn absorb_fleet(&mut self, hosts: Vec<HostSample>) {
         self.hosts = hosts;
@@ -2695,5 +2819,43 @@ mod tests {
                 alias: "newbox".to_owned()
             }
         );
+    }
+
+    #[test]
+    fn a_live_run_folds_partial_answers_as_they_arrive() {
+        use spacedeck::contract::{HostResult, Stream, StreamEvent, Summary};
+        let mut app = App::new(Vec::new());
+        // Interleaved: queue1 says "a", queue2 says "a", queue1 says "b".
+        assert!(!app.absorb_stream_event(&StreamEvent::line("queue1", Stream::Stdout, "a")));
+        assert!(!app.absorb_stream_event(&StreamEvent::line("queue2", Stream::Stdout, "a")));
+        let rows: Vec<&str> = app.run_results.iter().map(|r| r.hosts.as_str()).collect();
+        assert_eq!(rows, vec!["queue[1-2]"], "agreeing so far, one row");
+        assert!(!app.absorb_stream_event(&StreamEvent::line("queue1", Stream::Stdout, "b")));
+        let rows: Vec<(&str, &str)> = app
+            .run_results
+            .iter()
+            .map(|r| (r.hosts.as_str(), r.output.as_str()))
+            .collect();
+        assert_eq!(rows, vec![("queue1", "a\nb\n"), ("queue2", "a\n")]);
+        assert!(
+            app.status.contains("2 host(s) still answering"),
+            "{}",
+            app.status
+        );
+        // queue2 catches up and both finish: one row again, exit 0.
+        assert!(!app.absorb_stream_event(&StreamEvent::line("queue2", Stream::Stdout, "b")));
+        let done = HostResult::ok("queue1", 0, String::new(), 5);
+        assert!(!app.absorb_stream_event(&StreamEvent::host_done(&done)));
+        let done = HostResult::ok("queue2", 0, String::new(), 6);
+        assert!(!app.absorb_stream_event(&StreamEvent::host_done(&done)));
+        assert!(app.absorb_stream_event(&StreamEvent::summary(Summary {
+            total: 2,
+            ok: 2,
+            ..Summary::default()
+        })));
+        assert_eq!(app.run_results.len(), 1);
+        assert_eq!(app.run_results[0].hosts, "queue[1-2]");
+        assert_eq!(app.run_results[0].exit, Some(0));
+        assert_eq!(app.status, "1 distinct answer(s)");
     }
 }
