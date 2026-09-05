@@ -60,6 +60,14 @@ pub struct ClientRecord {
 pub struct AuditEntry {
     /// Schema identifier, matching the rest of the machine-readable surface.
     pub schema: String,
+    /// The record's own name, for `history --replay <id>`.
+    ///
+    /// The instant in hex and a short tail that separates two records the
+    /// same process wrote in the same millisecond. Absent on records written
+    /// before it existed, which a replay refuses by name rather than guessing
+    /// at.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
     /// Milliseconds since the Unix epoch.
     pub at_unix_ms: u64,
     /// The same instant as an RFC 3339 timestamp in UTC, for humans.
@@ -103,6 +111,26 @@ pub struct AuditEntry {
     /// The MCP client that issued it, when the face was MCP.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client: Option<ClientRecord>,
+    /// The directory `run` entered on the target, when one was asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// The environment variables `run --env` carried, by name and never by
+    /// value.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env: Vec<String>,
+    /// The local path of a `run --script`, when the script came from a file.
+    ///
+    /// Never the body: the MCP and HTTP faces record `--script inline` in
+    /// `argv` and nothing else, and a replay refuses those by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<String>,
+    /// A digest of the manifest a `submit` read, so a replay can refuse a file
+    /// that has changed since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+    /// The record this one re-ran, when it was a replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_of: Option<String>,
 }
 
 impl AuditEntry {
@@ -114,6 +142,7 @@ impl AuditEntry {
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
         Self {
             schema: crate::contract::SCHEMA.to_owned(),
+            id: record_id(at_unix_ms),
             at_unix_ms,
             at: rfc3339_utc(at_unix_ms / 1000),
             face,
@@ -128,7 +157,47 @@ impl AuditEntry {
             summary: None,
             plan_only: false,
             client: None,
+            cwd: None,
+            env: Vec::new(),
+            script: None,
+            digest: None,
+            replay_of: None,
         }
+    }
+
+    /// Records the directory the command entered on the target.
+    #[must_use]
+    pub fn cwd(mut self, cwd: Option<String>) -> Self {
+        self.cwd = cwd;
+        self
+    }
+
+    /// Records the names of the environment variables carried.
+    #[must_use]
+    pub fn env<S: Into<String>, I: IntoIterator<Item = S>>(mut self, names: I) -> Self {
+        self.env = names.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Records the local path a script was read from.
+    #[must_use]
+    pub fn script(mut self, path: Option<String>) -> Self {
+        self.script = path;
+        self
+    }
+
+    /// Records a digest of the manifest that was read.
+    #[must_use]
+    pub fn digest(mut self, digest: Option<String>) -> Self {
+        self.digest = digest;
+        self
+    }
+
+    /// Names the record this one re-ran.
+    #[must_use]
+    pub fn replay_of(mut self, id: Option<String>) -> Self {
+        self.replay_of = id;
+        self
     }
 
     /// Records the host-set expression as the user wrote it.
@@ -172,6 +241,16 @@ impl AuditEntry {
         self.client = Some(client);
         self
     }
+}
+
+/// A record id: the instant in hex, then four hex digits from a per-process
+/// counter, so two records this process writes in one millisecond differ.
+fn record_id(at_unix_ms: u64) -> String {
+    use std::sync::atomic::{AtomicU16, Ordering};
+    static TAIL: AtomicU16 = AtomicU16::new(0);
+    let salt = u16::try_from(std::process::id() & 0xffff).unwrap_or(0);
+    let tail = TAIL.fetch_add(1, Ordering::Relaxed) ^ salt;
+    format!("{at_unix_ms:x}-{tail:04x}")
 }
 
 /// An append-only audit file.
@@ -408,6 +487,20 @@ mod tests {
         assert_eq!(parsed.hosts, ["edge", "queue1"]);
         assert_eq!(parsed.argv, ["uname", "-m"]);
         assert_eq!(parsed.on.as_deref(), Some("@work"));
+    }
+
+    #[test]
+    fn every_record_has_an_id_and_two_in_one_millisecond_differ() {
+        let a = AuditEntry::new(Face::Cli, "run");
+        let b = AuditEntry::new(Face::Cli, "run");
+        assert!(!a.id.is_empty());
+        assert_ne!(a.id, b.id);
+        // An old record without the field reads back with an empty id rather
+        // than failing to parse.
+        let old = r#"{"schema":"spacedeck/v1","at_unix_ms":1,"at":"x","face":"cli","actor":"a","from":"h","action":"run","hosts":[]}"#;
+        let parsed: AuditEntry = serde_json::from_str(old).unwrap();
+        assert!(parsed.id.is_empty());
+        assert!(parsed.cwd.is_none() && parsed.env.is_empty() && parsed.replay_of.is_none());
     }
 
     #[test]

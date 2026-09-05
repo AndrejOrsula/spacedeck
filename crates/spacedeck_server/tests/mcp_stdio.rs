@@ -7,6 +7,9 @@
 
 #![cfg(feature = "mcp")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+// The legacy subscribe pair is exactly what a pre-2026-07-28 client sends,
+// and exercising it is the point of the test that calls it.
+#![allow(deprecated)]
 
 use std::collections::BTreeMap;
 
@@ -139,7 +142,19 @@ async fn the_resource_list_names_the_schema() {
     let client = connect(deck, ProtocolVersion::LATEST, &[]).await;
     let listed = client.list_resources(None).await.unwrap();
     let uris: Vec<&str> = listed.resources.iter().map(|r| r.uri.as_str()).collect();
-    assert_eq!(uris, vec!["spacedeck://schema"]);
+    assert_eq!(
+        uris,
+        vec![
+            "spacedeck://schema",
+            "spacedeck://fleet/status",
+            "spacedeck://jobs"
+        ]
+    );
+    let templates = client.list_resource_templates(None).await.unwrap();
+    assert_eq!(
+        templates.resource_templates[0].uri_template,
+        "spacedeck://jobs/{id}/log"
+    );
 
     let read = client
         .read_resource(rmcp::model::ReadResourceRequestParams::new(
@@ -154,5 +169,63 @@ async fn the_resource_list_names_the_schema() {
         serde_json::from_str::<serde_json::Value>(text).unwrap()["schema"],
         "spacedeck/v1"
     );
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_jobs_resource_reads_as_the_tool_does_and_subscribes_by_name() {
+    let (deck, _) = deck("subscribe");
+    let client = connect(deck, ProtocolVersion::V_2025_11_25, &[]).await;
+    // Six hosts nobody can reach: an empty active index, not an error.
+    let read = client
+        .read_resource(rmcp::model::ReadResourceRequestParams::new(
+            "spacedeck://jobs",
+        ))
+        .await
+        .unwrap();
+    let rmcp::model::ResourceContents::TextResourceContents {
+        text, mime_type, ..
+    } = &read.contents[0]
+    else {
+        panic!("json text");
+    };
+    assert_eq!(mime_type.as_deref(), Some("application/json"));
+    let body: serde_json::Value = serde_json::from_str(text).unwrap();
+    assert_eq!(body["active"], serde_json::json!([]));
+
+    // The legacy pair: a known URI is watched, an unknown one is refused by
+    // name, and unsubscribing is idempotent.
+    client
+        .subscribe(rmcp::model::SubscribeRequestParams::new("spacedeck://jobs"))
+        .await
+        .unwrap();
+    client
+        .subscribe(rmcp::model::SubscribeRequestParams::new(
+            "spacedeck://jobs/sd-01X/log",
+        ))
+        .await
+        .unwrap();
+    let refused = client
+        .subscribe(rmcp::model::SubscribeRequestParams::new("spacedeck://nope"))
+        .await;
+    assert!(refused.is_err());
+    client
+        .unsubscribe(rmcp::model::UnsubscribeRequestParams::new(
+            "spacedeck://jobs",
+        ))
+        .await
+        .unwrap();
+    client
+        .unsubscribe(rmcp::model::UnsubscribeRequestParams::new(
+            "spacedeck://jobs",
+        ))
+        .await
+        .unwrap();
+    let missing = client
+        .read_resource(rmcp::model::ReadResourceRequestParams::new(
+            "spacedeck://nope",
+        ))
+        .await;
+    assert!(missing.is_err());
     client.cancel().await.unwrap();
 }

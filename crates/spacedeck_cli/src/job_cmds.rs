@@ -63,6 +63,11 @@ pub struct SubmitArgs {
     /// nothing.
     #[arg(long, value_name = "TOKEN")]
     pub token: Option<String>,
+
+    /// The record this submit replays, set by `history --replay` and by
+    /// nothing on the command line.
+    #[arg(skip)]
+    pub replay_of: Option<String>,
 }
 
 /// Arguments for `jobs`.
@@ -721,6 +726,11 @@ async fn drain_submitted(
         wait_for_completion: true,
         env_passthrough: config.defaults.env_passthrough.clone(),
         max_tenants: Some(config.limits.max_tenants),
+        sampler: Some(std::sync::Arc::new(
+            spacedeck::telemetry::Sampler::new(config.defaults.sampler_ttl).with_ring(
+                spacedeck::ring::Ring::discover(config.defaults.ring_samples),
+            ),
+        )),
         host_sets: settings.host_sets,
     };
     let report = schedule::drain(client, hosts, manifest, planned, &options, observer)
@@ -869,6 +879,11 @@ async fn submit_without_drain(
         wait_for_completion: false,
         env_passthrough: config.defaults.env_passthrough.clone(),
         max_tenants: Some(config.limits.max_tenants),
+        sampler: Some(std::sync::Arc::new(
+            spacedeck::telemetry::Sampler::new(config.defaults.sampler_ttl).with_ring(
+                spacedeck::ring::Ring::discover(config.defaults.ring_samples),
+            ),
+        )),
         host_sets,
     };
     let report = schedule::drain(client, hosts, manifest, planned, &options, observer)
@@ -924,6 +939,7 @@ fn plan(
                 "on": expression,
                 "shell_form": shell_form,
                 "candidates": hosts.iter().map(|h| &h.name).collect::<Vec<_>>(),
+                "prefer": manifest.manifest.prefer.map(|p| p.to_string()),
                 // The hooks move files before and after the jobs, so a plan
                 // that omits them is not "exactly what would happen".
                 "sync_before": manifest.manifest.sync_before,
@@ -989,6 +1005,14 @@ fn plan(
     println!("  candidates: {}", eligible.join(", "));
     if eligible.is_empty() {
         println!("  nothing matches the required tags, so nothing would be placed");
+    }
+    match manifest.manifest.prefer {
+        Some(spacedeck::Prefer::Coolest) => println!(
+            "  prefer: coolest — among equally free hosts, the one whose hottest GPU is \
+             coolest; least-loaded where no GPU reports a temperature"
+        ),
+        Some(prefer) => println!("  prefer: {prefer} — among equally free hosts only"),
+        None => {}
     }
 }
 
@@ -2334,6 +2358,11 @@ pub async fn resume(
         wait_for_completion: true,
         env_passthrough: config.defaults.env_passthrough.clone(),
         max_tenants: Some(config.limits.max_tenants),
+        sampler: Some(std::sync::Arc::new(
+            spacedeck::telemetry::Sampler::new(config.defaults.sampler_ttl).with_ring(
+                spacedeck::ring::Ring::discover(config.defaults.ring_samples),
+            ),
+        )),
         host_sets: host_sets.clone(),
     };
     let observer = Printer {

@@ -620,6 +620,9 @@ $ spacedeck history [OPTIONS]
 | `--action <VERB>` | Only this verb |
 | `--plans` | Include actions that were only planned.<br><br>Off by default: recall is for what ran. Knowing that somebody looked is part of the audit trail and is rarely part of the question "what did I run".<br><br>Default: `false` |
 | `--all-actors` | Every actor, not only this one<br><br>Default: `false` |
+| `--replay <ID>` | Re-run one record, by its id or a unique prefix of it.<br><br>A `run` record re-runs with the same command, working directory and environment names, against the same host set unless `--on` moves it; a `submit` record re-reads the manifest path it recorded and refuses when the file has changed since. A record whose script came in as a body (`--script inline`, the MCP and HTTP faces) is refused, because the body was never recorded and must not be. The replay is recorded with `replay_of` naming the original. |
+| `--on <SET>` | Host-set expression for the replay, in place of the record's |
+| `--plan` | Show what the replay would run, and exit<br><br>Default: `false` |
 | `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |

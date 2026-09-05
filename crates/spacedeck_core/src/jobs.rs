@@ -307,6 +307,13 @@ impl<'a> JobClient<'a> {
         }
     }
 
+    /// The transport this client reaches hosts through, for a sampler that
+    /// rides the same connections.
+    #[must_use]
+    pub fn transport(&self) -> &'a dyn Transport {
+        self.transport
+    }
+
     /// The per-host context, probing on first use.
     ///
     /// # Errors

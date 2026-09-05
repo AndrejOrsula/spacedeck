@@ -70,5 +70,5 @@ pub use hostset::{Allowlist, HostCatalog, HostSet, HostSetError};
 pub use inventory::{Config, Host, Inventory, InventoryError};
 pub use job::{JobError, JobId, JobMeta, JobStatus, LogSlice, PollReport, StateRoot};
 pub use launch::{Launch, LaunchError, LaunchSpec};
-pub use manifest::{Manifest, ManifestError, PlannedJob, RenderedCommand, RenderedJob};
+pub use manifest::{Manifest, ManifestError, PlannedJob, Prefer, RenderedCommand, RenderedJob};
 pub use render::{RenderError, Script, WireCommand};

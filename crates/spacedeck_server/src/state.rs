@@ -49,6 +49,13 @@ struct Inner {
     /// round. So the value arrives from the one caller that has it and the
     /// faces serve it as the resource and the endpoint they promise.
     schema: std::sync::OnceLock<Arc<Value>>,
+    /// The MCP resource watchers, keyed by session and URI.
+    ///
+    /// A legacy `resources/subscribe` spawns one; `unsubscribe` aborts it.
+    /// A `subscriptions/listen` runs inside its own request and needs no
+    /// entry here.
+    watchers:
+        std::sync::Mutex<std::collections::HashMap<(usize, String), tokio::task::JoinHandle<()>>>,
 }
 
 /// The shared server state.
@@ -164,7 +171,26 @@ impl Spacedeck {
                 audit,
                 usage,
                 schema: std::sync::OnceLock::new(),
+                watchers: std::sync::Mutex::new(std::collections::HashMap::new()),
             }),
+        }
+    }
+
+    /// Keeps a watcher, aborting any earlier one for the same session and URI.
+    pub fn add_watcher(&self, session: usize, uri: String, handle: tokio::task::JoinHandle<()>) {
+        if let Ok(mut watchers) = self.inner.watchers.lock() {
+            if let Some(old) = watchers.insert((session, uri), handle) {
+                old.abort();
+            }
+        }
+    }
+
+    /// Aborts a watcher, if there is one.
+    pub fn remove_watcher(&self, session: usize, uri: &str) {
+        if let Ok(mut watchers) = self.inner.watchers.lock() {
+            if let Some(old) = watchers.remove(&(session, uri.to_owned())) {
+                old.abort();
+            }
         }
     }
 

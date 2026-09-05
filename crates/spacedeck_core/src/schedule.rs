@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 use crate::inventory::Host;
 use crate::job::{JobId, JobStatus};
 use crate::jobs::{JobClient, JobClientError, SubmitRequest};
-use crate::manifest::{Manifest, PlannedJob};
+use crate::manifest::{Manifest, PlannedJob, Prefer};
 
 /// How often the poller runs while a manifest is draining.
 pub const ACTIVE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
@@ -38,12 +38,43 @@ const SILENT_ROUNDS_BEFORE_GIVING_UP: u32 = 10;
 const BARREN_ROUNDS_BEFORE_GIVING_UP: u32 = 60;
 
 /// One host's state during a placement round.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Candidate<'a> {
     /// The host itself.
     pub host: &'a Host,
     /// Slots free right now, as the host reports them.
     pub free: u32,
+    /// This round's telemetry, when the manifest asked for a preference.
+    pub sample: Option<crate::telemetry::HostSample>,
+}
+
+impl<'a> Candidate<'a> {
+    /// A candidate with no sample.
+    #[must_use]
+    pub fn new(host: &'a Host, free: u32) -> Self {
+        Self {
+            host,
+            free,
+            sample: None,
+        }
+    }
+
+    /// The hottest GPU's temperature, when any GPU reported one.
+    fn gpu_temp(&self) -> Option<u32> {
+        self.sample
+            .as_ref()
+            .and_then(|s| s.gpus.iter().map(|g| g.temperature_c).max())
+    }
+
+    /// The one-minute load average, when the host answered.
+    fn load(&self) -> Option<f64> {
+        self.sample.as_ref().and_then(|s| s.load.map(|l| l[0]))
+    }
+
+    /// Slots in use, by lease.
+    fn used(&self) -> u32 {
+        self.host.slots.saturating_sub(self.free)
+    }
 }
 
 /// Chooses a host for one job, or `None` when nothing fits.
@@ -58,11 +89,19 @@ pub struct Candidate<'a> {
 /// The tiebreak advances `cursor`, so a run of identical single-slot jobs on an
 /// empty fleet still spreads rather than piling onto whichever host sorts
 /// first — the degenerate case fill-first would otherwise handle badly.
+///
+/// With a `prefer`, the tie among equally free hosts is broken by that
+/// preference first and the cursor second: `coolest` takes the host whose
+/// hottest GPU is coolest, `least-loaded` the lowest one-minute load,
+/// `fewest-jobs` the fewest leased slots. A host without the figure sorts
+/// last; `coolest` among hosts with no GPU temperature at all is
+/// `least-loaded`.
 #[must_use]
 pub fn choose<'a>(
     job: &PlannedJob,
     candidates: &[Candidate<'a>],
     cursor: &mut usize,
+    prefer: Option<Prefer>,
 ) -> Option<&'a Host> {
     let mut eligible: Vec<usize> = candidates
         .iter()
@@ -91,13 +130,56 @@ pub fn choose<'a>(
     });
 
     let tightest = candidates[eligible[0]].free;
-    let tied: Vec<usize> = eligible
+    let mut tied: Vec<usize> = eligible
         .into_iter()
         .filter(|&i| candidates[i].free == tightest)
         .collect();
+    if let Some(prefer) = prefer {
+        tied = preferred(candidates, &tied, prefer);
+    }
     let pick = tied[*cursor % tied.len()];
     *cursor = cursor.wrapping_add(1);
     Some(candidates[pick].host)
+}
+
+/// The subset of `tied` a preference picks, in the same order.
+///
+/// Never empty when `tied` is not: a preference narrows a tie and cannot
+/// refuse a host, because it is a preference and not a constraint.
+fn preferred(candidates: &[Candidate<'_>], tied: &[usize], prefer: Prefer) -> Vec<usize> {
+    let effective = match prefer {
+        // Where no tied host reports a GPU temperature the question has no
+        // answer, and the honest fallback is the load.
+        Prefer::Coolest if tied.iter().all(|&i| candidates[i].gpu_temp().is_none()) => {
+            Prefer::LeastLoaded
+        }
+        other => other,
+    };
+    // A missing figure sorts after every present one: an unreachable host is
+    // still a candidate — it had a free slot when asked — but it is not the
+    // host the preference would name.
+    let key = |i: usize| -> (bool, u64) {
+        match effective {
+            Prefer::Coolest => candidates[i]
+                .gpu_temp()
+                .map_or((true, 0), |t| (false, u64::from(t))),
+            Prefer::LeastLoaded => candidates[i]
+                .load()
+                .map_or((true, 0), |l| (false, load_key(l))),
+            Prefer::FewestJobs => (false, u64::from(candidates[i].used())),
+        }
+    };
+    let best = tied.iter().map(|&i| key(i)).min();
+    tied.iter()
+        .copied()
+        .filter(|&i| Some(key(i)) == best)
+        .collect()
+}
+
+/// A load average as an ordering key, in hundredths and never negative.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn load_key(load: f64) -> u64 {
+    (load.max(0.0) * 100.0).round() as u64
 }
 
 /// Knobs for a drain.
@@ -150,6 +232,12 @@ pub struct DrainOptions {
     /// A manifest with `slots_per_job = 0` places jobs the slot mutex cannot
     /// see, so without this the cap the CLI spec documents applies to nothing.
     pub max_tenants: Option<usize>,
+    /// The sampler a manifest's `prefer` reads one fresh sample per round
+    /// from. Absent, a preference is named in the plan and breaks no tie.
+    ///
+    /// Passed in rather than built here so that the face's ring — the one
+    /// `status` appends to — is the one these samples land in too.
+    pub sampler: Option<std::sync::Arc<crate::telemetry::Sampler>>,
 }
 
 impl Default for DrainOptions {
@@ -164,6 +252,7 @@ impl Default for DrainOptions {
             env_passthrough: Vec::new(),
             host_sets: BTreeMap::new(),
             max_tenants: None,
+            sampler: None,
         }
     }
 }
@@ -366,6 +455,8 @@ pub async fn drain(
 /// Returns the number placed, and how many hosts answered — or `None` when no
 /// host was contacted at all. That distinction is what lets the caller tell
 /// "the fleet is full" from "the fleet is gone".
+// One line over the limit for the drain's one loop, which reads top to bottom.
+#[allow(clippy::too_many_lines)]
 async fn place_round(
     client: &JobClient<'_>,
     hosts: &[Host],
@@ -382,6 +473,9 @@ async fn place_round(
     let mut room = read_capacity(client, hosts).await;
     let seen = Some(room.len());
     let mut placed = 0usize;
+    if let (Some(_), Some(sampler)) = (manifest.manifest.prefer, &options.sampler) {
+        sample_room(client, hosts, sampler, &mut room).await;
+    }
 
     // `in_flight` already grows on each placement, so adding `placed` counts
     // every new job twice and halves the effective cap: `max_parallel = 8`
@@ -405,7 +499,7 @@ async fn place_round(
                 .collect(),
             None => room.clone(),
         };
-        let Some(host) = choose(job, &eligible, &mut state.cursor) else {
+        let Some(host) = choose(job, &eligible, &mut state.cursor, manifest.manifest.prefer) else {
             observer.waiting(
                 job.index,
                 if eligible.is_empty() && !room.is_empty() {
@@ -544,6 +638,29 @@ async fn observe_round(
     (finished, Some(polled))
 }
 
+/// Attaches one fresh telemetry sample to every candidate.
+///
+/// Only when a preference will read it: the same O(hosts) round trip occupancy
+/// already paid, and no ring needed. A host that did not answer keeps no
+/// sample and sorts last under the preference, without ceasing to be a
+/// candidate.
+async fn sample_room(
+    client: &JobClient<'_>,
+    hosts: &[Host],
+    sampler: &crate::telemetry::Sampler,
+    room: &mut [Candidate<'_>],
+) {
+    let fresh = sampler
+        .sample(client.transport(), hosts, room.len().max(1))
+        .await;
+    for candidate in room {
+        candidate.sample = fresh
+            .iter()
+            .find(|s| s.host == candidate.host.name)
+            .cloned();
+    }
+}
+
 /// Reads free capacity from every host, skipping the ones that do not answer.
 ///
 /// An unreachable host is simply not a candidate this round. Treating it as an
@@ -572,7 +689,7 @@ async fn read_capacity<'a>(client: &JobClient<'_>, hosts: &'a [Host]) -> Vec<Can
                 }
             }
         }
-        out.push(Candidate { host, free });
+        out.push(Candidate::new(host, free));
     }
     out
 }
@@ -645,6 +762,143 @@ pub fn resolve_job_host_sets(
 mod tests {
     use super::*;
 
+    fn sampled(host: &Host, free: u32, load: f64, temp: Option<u32>) -> Candidate<'_> {
+        let mut sample = crate::telemetry::HostSample {
+            host: host.name.clone(),
+            reachable: true,
+            load: Some([load, load, load]),
+            slots: host.slots,
+            ..crate::telemetry::HostSample::default()
+        };
+        if let Some(temp) = temp {
+            sample.gpus.push(crate::telemetry::GpuSample {
+                index: 0,
+                name: "GB10".to_owned(),
+                memory_total_mb: None,
+                memory_used_mb: None,
+                utilization_pct: 0,
+                temperature_c: temp,
+            });
+        }
+        Candidate {
+            host,
+            free,
+            sample: Some(sample),
+        }
+    }
+
+    #[test]
+    fn a_preference_breaks_a_tie_and_nothing_else() {
+        // Two hosts, equal free slots, one running hotter: `coolest` takes
+        // the cooler one, and without it the first by name wins as before.
+        let hot = host("a", &["gpu"], 2);
+        let cool = host("b", &["gpu"], 2);
+        let candidates = vec![
+            sampled(&hot, 2, 0.5, Some(70)),
+            sampled(&cool, 2, 0.5, Some(40)),
+        ];
+        let mut cursor = 0;
+        assert_eq!(
+            choose(
+                &job(1, &[]),
+                &candidates,
+                &mut cursor,
+                Some(Prefer::Coolest)
+            )
+            .unwrap()
+            .name,
+            "b"
+        );
+        let mut cursor = 0;
+        assert_eq!(
+            choose(&job(1, &[]), &candidates, &mut cursor, None)
+                .unwrap()
+                .name,
+            "a"
+        );
+        // Not a constraint: a tighter host still wins on free slots, however
+        // hot it is.
+        let tighter = host("c", &["gpu"], 2);
+        let with_tighter = vec![
+            sampled(&hot, 2, 0.5, Some(70)),
+            sampled(&cool, 2, 0.5, Some(40)),
+            sampled(&tighter, 1, 0.5, Some(90)),
+        ];
+        let mut cursor = 0;
+        assert_eq!(
+            choose(
+                &job(1, &[]),
+                &with_tighter,
+                &mut cursor,
+                Some(Prefer::Coolest)
+            )
+            .unwrap()
+            .name,
+            "c"
+        );
+    }
+
+    #[test]
+    fn coolest_on_a_gpu_less_pair_is_least_loaded() {
+        let busy = host("a", &[], 2);
+        let idle = host("b", &[], 2);
+        let candidates = vec![sampled(&busy, 2, 3.0, None), sampled(&idle, 2, 0.1, None)];
+        let mut cursor = 0;
+        assert_eq!(
+            choose(
+                &job(1, &[]),
+                &candidates,
+                &mut cursor,
+                Some(Prefer::Coolest)
+            )
+            .unwrap()
+            .name,
+            "b"
+        );
+        let mut cursor = 0;
+        assert_eq!(
+            choose(
+                &job(1, &[]),
+                &candidates,
+                &mut cursor,
+                Some(Prefer::LeastLoaded)
+            )
+            .unwrap()
+            .name,
+            "b"
+        );
+    }
+
+    #[test]
+    fn fewest_jobs_reads_the_leases_and_needs_no_sample() {
+        // Equal free slots but different sizes: the four-slot host with two
+        // free runs two jobs, the two-slot host with two free runs none.
+        let big = host("a", &[], 4);
+        let small = host("b", &[], 2);
+        let candidates = vec![Candidate::new(&big, 2), Candidate::new(&small, 2)];
+        let mut cursor = 0;
+        assert_eq!(
+            choose(
+                &job(1, &[]),
+                &candidates,
+                &mut cursor,
+                Some(Prefer::FewestJobs)
+            )
+            .unwrap()
+            .name,
+            "b"
+        );
+        // A host without a sample is still a candidate and sorts last.
+        let mut cursor = 0;
+        let mixed = vec![Candidate::new(&big, 2), sampled(&small, 2, 5.0, None)];
+        assert_eq!(
+            choose(&job(1, &[]), &mixed, &mut cursor, Some(Prefer::LeastLoaded))
+                .unwrap()
+                .name,
+            "b"
+        );
+    }
+
     #[test]
     fn a_job_s_own_host_set_narrows_the_candidates() {
         // `[job] on` is a per-job override that `expand` resolves onto every
@@ -656,10 +910,7 @@ mod tests {
         // which is why this exercises the same shape `place_round` builds.
         let a = host("a", &[], 4);
         let b = host("b", &[], 4);
-        let room = [
-            Candidate { host: &a, free: 4 },
-            Candidate { host: &b, free: 4 },
-        ];
+        let room = [Candidate::new(&a, 4), Candidate::new(&b, 4)];
         let job = PlannedJob {
             index: 0,
             axes: BTreeMap::new(),
@@ -676,7 +927,7 @@ mod tests {
             .collect();
         let mut cursor = 0;
         assert_eq!(
-            choose(&job, &eligible, &mut cursor).map(|h| h.name.as_str()),
+            choose(&job, &eligible, &mut cursor, None).map(|h| h.name.as_str()),
             Some("b"),
             "the job went outside its own host set"
         );
@@ -688,7 +939,7 @@ mod tests {
             .filter(|c| c.host.name == "nowhere")
             .cloned()
             .collect();
-        assert!(choose(&job, &none, &mut cursor).is_none());
+        assert!(choose(&job, &none, &mut cursor, None).is_none());
     }
 
     fn host(name: &str, tags: &[&str], slots: u32) -> Host {
@@ -719,15 +970,14 @@ mod tests {
     fn placement_fills_the_tightest_host_that_still_fits() {
         let a = host("a", &[], 4);
         let b = host("b", &[], 4);
-        let candidates = vec![
-            Candidate { host: &a, free: 4 },
-            Candidate { host: &b, free: 1 },
-        ];
+        let candidates = vec![Candidate::new(&a, 4), Candidate::new(&b, 1)];
         let mut cursor = 0;
         // Fill-first: `b` has one slot left and the job needs one, so it goes
         // there and `a` stays whole for a job that needs more.
         assert_eq!(
-            choose(&job(1, &[]), &candidates, &mut cursor).unwrap().name,
+            choose(&job(1, &[]), &candidates, &mut cursor, None)
+                .unwrap()
+                .name,
             "b"
         );
     }
@@ -736,13 +986,12 @@ mod tests {
     fn a_job_that_does_not_fit_the_tightest_host_goes_to_the_next() {
         let a = host("a", &[], 4);
         let b = host("b", &[], 4);
-        let candidates = vec![
-            Candidate { host: &a, free: 4 },
-            Candidate { host: &b, free: 1 },
-        ];
+        let candidates = vec![Candidate::new(&a, 4), Candidate::new(&b, 1)];
         let mut cursor = 0;
         assert_eq!(
-            choose(&job(2, &[]), &candidates, &mut cursor).unwrap().name,
+            choose(&job(2, &[]), &candidates, &mut cursor, None)
+                .unwrap()
+                .name,
             "a"
         );
     }
@@ -753,14 +1002,14 @@ mod tests {
         let b = host("b", &[], 4);
         let c = host("c", &[], 4);
         let candidates = vec![
-            Candidate { host: &a, free: 4 },
-            Candidate { host: &b, free: 4 },
-            Candidate { host: &c, free: 4 },
+            Candidate::new(&a, 4),
+            Candidate::new(&b, 4),
+            Candidate::new(&c, 4),
         ];
         let mut cursor = 0;
         let picks: Vec<String> = (0..4)
             .map(|_| {
-                choose(&job(1, &[]), &candidates, &mut cursor)
+                choose(&job(1, &[]), &candidates, &mut cursor, None)
                     .unwrap()
                     .name
                     .clone()
@@ -773,32 +1022,23 @@ mod tests {
     fn tag_constraints_exclude_hosts_that_lack_them() {
         let cpu = host("cpu", &[], 4);
         let gpu = host("gpu", &["gpu"], 4);
-        let candidates = vec![
-            Candidate {
-                host: &cpu,
-                free: 4,
-            },
-            Candidate {
-                host: &gpu,
-                free: 4,
-            },
-        ];
+        let candidates = vec![Candidate::new(&cpu, 4), Candidate::new(&gpu, 4)];
         let mut cursor = 0;
         assert_eq!(
-            choose(&job(1, &["gpu"]), &candidates, &mut cursor)
+            choose(&job(1, &["gpu"]), &candidates, &mut cursor, None)
                 .unwrap()
                 .name,
             "gpu"
         );
-        assert!(choose(&job(1, &["aarch64"]), &candidates, &mut cursor).is_none());
+        assert!(choose(&job(1, &["aarch64"]), &candidates, &mut cursor, None).is_none());
     }
 
     #[test]
     fn a_full_fleet_places_nothing_rather_than_overcommitting() {
         let a = host("a", &[], 1);
-        let candidates = vec![Candidate { host: &a, free: 0 }];
+        let candidates = vec![Candidate::new(&a, 0)];
         let mut cursor = 0;
-        assert!(choose(&job(1, &[]), &candidates, &mut cursor).is_none());
+        assert!(choose(&job(1, &[]), &candidates, &mut cursor, None).is_none());
     }
 
     #[test]
@@ -806,10 +1046,12 @@ mod tests {
         // A coordinator occupies no slot, so a full GPU host is still a
         // legitimate home for it (the CPU tenants).
         let a = host("a", &[], 1);
-        let candidates = vec![Candidate { host: &a, free: 0 }];
+        let candidates = vec![Candidate::new(&a, 0)];
         let mut cursor = 0;
         assert_eq!(
-            choose(&job(0, &[]), &candidates, &mut cursor).unwrap().name,
+            choose(&job(0, &[]), &candidates, &mut cursor, None)
+                .unwrap()
+                .name,
             "a"
         );
     }
@@ -819,19 +1061,15 @@ mod tests {
         // `--plan` has to print the same placement twice, or it is not a plan.
         let a = host("a", &[], 4);
         let b = host("b", &[], 4);
-        let forward = vec![
-            Candidate { host: &a, free: 2 },
-            Candidate { host: &b, free: 2 },
-        ];
-        let backward = vec![
-            Candidate { host: &b, free: 2 },
-            Candidate { host: &a, free: 2 },
-        ];
+        let forward = vec![Candidate::new(&a, 2), Candidate::new(&b, 2)];
+        let backward = vec![Candidate::new(&b, 2), Candidate::new(&a, 2)];
         let mut one = 0;
         let mut two = 0;
         assert_eq!(
-            choose(&job(1, &[]), &forward, &mut one).unwrap().name,
-            choose(&job(1, &[]), &backward, &mut two).unwrap().name
+            choose(&job(1, &[]), &forward, &mut one, None).unwrap().name,
+            choose(&job(1, &[]), &backward, &mut two, None)
+                .unwrap()
+                .name
         );
     }
 

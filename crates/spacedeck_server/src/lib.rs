@@ -32,6 +32,8 @@
 pub mod http;
 #[cfg(feature = "mcp")]
 pub mod mcp;
+#[cfg(feature = "mcp")]
+pub mod resources;
 pub mod state;
 
 pub use state::{FaceError, Gate, Spacedeck};

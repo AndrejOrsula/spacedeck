@@ -90,6 +90,38 @@ fn render_resources(out: &mut String) -> Result<()> {
         );
     }
     out.push('\n');
+
+    let templates = spacedeck_server::mcp::template_manifest();
+    if !templates.is_empty() {
+        let _ = writeln!(out, "Templates, read by filling the placeholder:\n");
+        let _ = writeln!(out, "| URI template | Type | What it holds |");
+        let _ = writeln!(out, "|--------------|------|---------------|");
+        for template in &templates {
+            let description = template.description.as_deref().unwrap_or_default();
+            if description.is_empty() {
+                return Err(Error::unclassifiable(
+                    GENERATOR,
+                    format!("template {} has no description", template.uri_template),
+                ));
+            }
+            let _ = writeln!(
+                out,
+                "| `{}` | `{}` | {} |",
+                template.uri_template,
+                template.mime_type.as_deref().unwrap_or("text/plain"),
+                escape(&description.split_whitespace().collect::<Vec<_>>().join(" ")),
+            );
+        }
+        out.push('\n');
+    }
+    let _ = writeln!(
+        out,
+        "Subscribe to `spacedeck://jobs`, `spacedeck://fleet/status` or a job's log — \
+         `subscriptions/listen` under 2026-07-28, `resources/subscribe` before it — and \
+         `notifications/resources/updated` arrives when a job reaches a terminal state, a \
+         host changes reachability, or the log grows. The watching is done by this \
+         connection, on a fixed cadence, and ends with it.\n"
+    );
     Ok(())
 }
 
@@ -282,6 +314,11 @@ mod tests {
         let page = McpReference.render().unwrap();
         assert!(
             page.contains("| `spacedeck://schema` | `application/json` |"),
+            "{page}"
+        );
+        assert!(page.contains("| `spacedeck://jobs` |"), "{page}");
+        assert!(
+            page.contains("| `spacedeck://jobs/{id}/log` | `text/plain` |"),
             "{page}"
         );
     }

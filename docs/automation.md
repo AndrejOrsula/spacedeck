@@ -189,6 +189,24 @@ $ spacedeck --json cancel <id>
   nobody recorded why: a reboot, a host wipe, an OOM-killed supervisor. It is
   not a failure of the query.
 
+## Do that again
+
+Every `run` and `submit` leaves a record with an `id`, and `history --json`
+hands them back with the argv, the working directory, the environment variable
+*names* (never values), the script's path and the manifest's digest:
+
+```console
+$ spacedeck --json history --limit 5
+$ spacedeck history --replay <id> --plan
+$ spacedeck history --replay <id> --on queue2
+```
+
+A replayed `run` re-runs with everything the record carried, against the same
+set unless `--on` moves it; a replayed `submit` re-reads the manifest path it
+recorded and is refused when the file has changed since. A record whose script
+arrived as a body over MCP or HTTP is refused by name: the body was never
+recorded. The new record's `replay_of` names the old one.
+
 ## Look before you act
 
 Every mutating verb takes `--plan`, which expands exactly what would happen and

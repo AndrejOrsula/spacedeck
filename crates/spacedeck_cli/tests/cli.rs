@@ -938,3 +938,119 @@ fn doctor_names_every_missing_thing_under_a_scratch_home() {
     assert!(text.contains("4 host(s)"), "{text}");
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[test]
+fn a_run_record_replays_with_its_argv_cwd_env_and_set_and_names_the_original() {
+    let dir = state_dir().join("replay-run");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = spacedeck_with_state(
+        &dir,
+        &[
+            "run", "--plan", "--cwd", "/tmp", "--env", "HOME", "@work", "echo", "hi",
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let out = spacedeck_with_state(&dir, &["--json", "history", "--plans"]);
+    let body: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let original = body["records"][0].clone();
+    let id = original["id"].as_str().unwrap().to_owned();
+    assert!(!id.is_empty());
+    assert_eq!(original["cwd"], "/tmp");
+    assert_eq!(original["env"], serde_json::json!(["HOME"]));
+
+    // The replay, planned, against the same set; then moved with `--on`.
+    let out = spacedeck_with_state(&dir, &["history", "--replay", &id, "--plan"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout(&out).contains("would run on 3 host(s)"),
+        "{}",
+        stdout(&out)
+    );
+    let out = spacedeck_with_state(
+        &dir,
+        &["history", "--replay", &id, "--plan", "--on", "edge"],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let out = spacedeck_with_state(&dir, &["--json", "history", "--plans"]);
+    let body: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let records = body["records"].as_array().unwrap();
+    assert_eq!(records.len(), 3, "{records:?}");
+    // Newest first: the moved replay, then the faithful one, then the original.
+    let moved = &records[0];
+    let faithful = &records[1];
+    assert_eq!(faithful["replay_of"], id);
+    assert_eq!(faithful["argv"], original["argv"]);
+    assert_eq!(faithful["cwd"], original["cwd"]);
+    assert_eq!(faithful["env"], original["env"]);
+    assert_eq!(faithful["on"], original["on"]);
+    assert_eq!(moved["replay_of"], id);
+    assert_eq!(moved["on"], "edge");
+    assert_ne!(faithful["id"], id);
+
+    // A prefix that names two records is refused rather than guessed at.
+    let out = spacedeck_with_state(&dir, &["history", "--replay", &id[..3], "--plan"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("give more of the id"));
+    let out = spacedeck_with_state(&dir, &["history", "--replay", "zzzz", "--plan"]);
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn a_submit_record_replays_the_manifest_it_recorded_and_refuses_a_changed_file() {
+    let dir = state_dir().join("replay-submit");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = dir.join("sweep.toml");
+    std::fs::write(
+        &manifest,
+        "[manifest]\nname = \"sweep\"\non = \"@work\"\n[matrix]\nseed = [1, 2]\n[job]\ncommand = [\"true\"]\n",
+    )
+    .unwrap();
+    let path = manifest.to_str().unwrap();
+    let out = spacedeck_with_state(&dir, &["submit", "--plan", path]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = spacedeck_with_state(
+        &dir,
+        &["--json", "history", "--plans", "--action", "submit"],
+    );
+    let body: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let id = body["records"][0]["id"].as_str().unwrap().to_owned();
+    assert!(body["records"][0]["digest"].is_string(), "{body}");
+
+    let out = spacedeck_with_state(&dir, &["history", "--replay", &id, "--plan"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout(&out).contains("2 job(s)"), "{}", stdout(&out));
+
+    std::fs::write(&manifest, "[manifest]\nname = \"sweep\"\non = \"@work\"\n[matrix]\nseed = [1, 2, 3]\n[job]\ncommand = [\"true\"]\n").unwrap();
+    let out = spacedeck_with_state(&dir, &["history", "--replay", &id, "--plan"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("has changed since record"));
+}

@@ -192,6 +192,26 @@ struct HistoryArgs {
     /// Every actor, not only this one.
     #[arg(long)]
     all_actors: bool,
+
+    /// Re-run one record, by its id or a unique prefix of it.
+    ///
+    /// A `run` record re-runs with the same command, working directory and
+    /// environment names, against the same host set unless `--on` moves it;
+    /// a `submit` record re-reads the manifest path it recorded and refuses
+    /// when the file has changed since. A record whose script came in as a
+    /// body (`--script inline`, the MCP and HTTP faces) is refused, because
+    /// the body was never recorded and must not be. The replay is recorded
+    /// with `replay_of` naming the original.
+    #[arg(long, value_name = "ID")]
+    replay: Option<String>,
+
+    /// Host-set expression for the replay, in place of the record's.
+    #[arg(long, value_name = "SET", requires = "replay")]
+    on: Option<String>,
+
+    /// Show what the replay would run, and exit.
+    #[arg(long, requires = "replay")]
+    plan: bool,
 }
 
 /// `spacedeck usage`.
@@ -394,6 +414,11 @@ struct RunArgs {
         num_args = 0..
     )]
     argv: Vec<String>,
+
+    /// The record this run replays, set by `history --replay` and by nothing
+    /// on the command line.
+    #[arg(skip)]
+    replay_of: Option<String>,
 }
 
 impl RunArgs {
@@ -832,7 +857,7 @@ async fn run_command(cli: &Cli) -> Result<ExitCode, String> {
             Ok(code)
         }
         Command::Shell(_) => run_session_command(cli).await,
-        Command::History(args) => cmd_history(cli, args),
+        Command::History(args) => cmd_history_or_replay(cli, args).await,
         Command::Usage(args) => cmd_usage(cli, args),
         Command::Ledger(args) => cmd_ledger(cli, args),
         Command::Doctor(args) => doctor::run(cli, args).await,
@@ -1061,10 +1086,17 @@ async fn cmd_submit(cli: &Cli, args: &job_cmds::SubmitArgs) -> Result<ExitCode, 
     // The resolved host set, not `<manifest>` and an empty list. `submit` is
     // the most consequential mutating action there is — it places long-running
     // work on machines — and the trail could not say which machines.
+    // The digest of what was read, so a replay can tell whether the file it
+    // is about to read is the one this record describes.
+    let digest = std::fs::read_to_string(&args.manifest)
+        .ok()
+        .map(|text| spacedeck::token::digest(&text));
     let mut entry = AuditEntry::new(Face::Cli, "submit")
         .on(&placement.on)
         .hosts(placement.hosts.clone())
-        .argv(vec![args.manifest.display().to_string()]);
+        .argv(vec![args.manifest.display().to_string()])
+        .digest(digest)
+        .replay_of(args.replay_of.clone());
     if args.plan {
         entry = entry.plan_only();
     }
@@ -1199,6 +1231,7 @@ fn transport(config: &spacedeck::Config, accept_new: bool) -> SshTransport {
 /// record that says it was only planned.
 fn plan_run(
     cli: &Cli,
+    args: &RunArgs,
     expression: &str,
     hosts: &[spacedeck::inventory::Host],
     script: &Script,
@@ -1209,14 +1242,31 @@ fn plan_run(
         .render_script(script)
         .map_err(|e| format!("could not render the command: {e}"))?;
     output::plan(cli.json, hosts, recorded, script.body.as_deref(), &rendered);
-    record(
-        &AuditEntry::new(Face::Cli, "run")
-            .on(expression)
-            .hosts(hosts.iter().map(|h| h.name.clone()))
-            .argv(recorded.to_vec())
-            .plan_only(),
-    );
+    record(&run_entry(args, expression, hosts, recorded).plan_only());
     Ok(ExitCode::Success)
+}
+
+/// The audit record of a `run`, with everything a replay needs: the argv,
+/// the working directory, the environment names, the script's path.
+fn run_entry(
+    args: &RunArgs,
+    expression: &str,
+    hosts: &[spacedeck::inventory::Host],
+    recorded: &[String],
+) -> AuditEntry {
+    AuditEntry::new(Face::Cli, "run")
+        .on(expression)
+        .hosts(hosts.iter().map(|h| h.name.clone()))
+        .argv(recorded.to_vec())
+        .cwd(args.cwd.clone())
+        .env(args.env.clone())
+        .script(
+            args.script
+                .as_ref()
+                .filter(|p| p.as_os_str() != "-")
+                .map(|p| p.display().to_string()),
+        )
+        .replay_of(args.replay_of.clone())
 }
 
 async fn cmd_run(cli: &Cli, args: &RunArgs) -> Result<ExitCode, String> {
@@ -1256,7 +1306,7 @@ async fn cmd_run(cli: &Cli, args: &RunArgs) -> Result<ExitCode, String> {
     let wire = WireCommand::default();
 
     if args.plan {
-        return plan_run(cli, expression, &hosts, &script, &wire, &recorded);
+        return plan_run(cli, args, expression, &hosts, &script, &wire, &recorded);
     }
 
     let options = RunOptions {
@@ -1311,13 +1361,7 @@ async fn cmd_run(cli: &Cli, args: &RunArgs) -> Result<ExitCode, String> {
         // This branch returned before reaching the audit call below, so a
         // `run --stream` left no record while the same command without the flag
         // left one — a hole of exactly the shape 03 forbids.
-        record(
-            &AuditEntry::new(Face::Cli, "run")
-                .on(expression)
-                .hosts(hosts.iter().map(|h| h.name.clone()))
-                .argv(recorded.clone())
-                .summary(summary),
-        );
+        record(&run_entry(args, expression, &hosts, &recorded).summary(summary));
         return Ok(code);
     } else {
         exec::run(&transport, &hosts, &script, &wire, &options)
@@ -1326,13 +1370,7 @@ async fn cmd_run(cli: &Cli, args: &RunArgs) -> Result<ExitCode, String> {
     };
 
     let summary = Summary::of(&results);
-    record(
-        &AuditEntry::new(Face::Cli, "run")
-            .on(expression)
-            .hosts(hosts.iter().map(|h| h.name.clone()))
-            .argv(recorded.clone())
-            .summary(summary),
-    );
+    record(&run_entry(args, expression, &hosts, &recorded).summary(summary));
     let code = summary.exit_code();
     if args.diff {
         output::diff(cli.json, &results);
@@ -1986,6 +2024,188 @@ fn cancel_selector(args: &job_cmds::CancelArgs) -> String {
 ///
 /// An audit log that exists and cannot be read. A log that does not exist is an
 /// empty history, not a failure: a fleet nobody has mutated yet has none.
+/// What a record asks to be re-run as.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Replay {
+    /// A `run`, with everything the record carried.
+    Run {
+        on: String,
+        argv: Vec<String>,
+        cwd: Option<String>,
+        env: Vec<String>,
+        script: Option<std::path::PathBuf>,
+    },
+    /// A `submit` of the manifest at this path, whose digest must still match.
+    Submit {
+        on: Option<String>,
+        manifest: std::path::PathBuf,
+        digest: String,
+    },
+}
+
+/// Reads a record back into the call that produced it, or says why it cannot.
+///
+/// Pure, so the refusals can be tested without a log: a record with no id, a
+/// script that came in as a body, a `submit` from before the digest was kept,
+/// and every verb that is not `run` or `submit`.
+fn replay_of(entry: &AuditEntry) -> Result<Replay, String> {
+    if entry.id.is_empty() {
+        return Err("this record predates record ids and cannot be replayed by name".to_owned());
+    }
+    match entry.action.as_str() {
+        "run" => {
+            if entry.argv.len() == 2 && entry.argv[0] == "--script" && entry.argv[1] == "inline" {
+                return Err(format!(
+                    "record {} ran a script that arrived as a body over the {} face; the body was \
+                     never recorded, so there is nothing to replay",
+                    entry.id,
+                    match entry.face {
+                        Face::Mcp => "MCP",
+                        Face::Server => "HTTP",
+                        Face::Cli => "CLI",
+                        Face::Tui => "cockpit",
+                    }
+                ));
+            }
+            let on = entry
+                .on
+                .clone()
+                .ok_or_else(|| format!("record {} names no host set", entry.id))?;
+            let script = entry.script.clone().map(std::path::PathBuf::from);
+            let argv = if script.is_some() {
+                Vec::new()
+            } else {
+                entry.argv.clone()
+            };
+            if script.is_none() && argv.is_empty() {
+                return Err(format!("record {} carries no command", entry.id));
+            }
+            Ok(Replay::Run {
+                on,
+                argv,
+                cwd: entry.cwd.clone(),
+                env: entry.env.clone(),
+                script,
+            })
+        }
+        "submit" => {
+            let Some(path) = entry.argv.first() else {
+                return Err(format!("record {} names no manifest", entry.id));
+            };
+            let Some(digest) = entry.digest.clone() else {
+                return Err(format!(
+                    "record {} predates the manifest digest, so a replay could not tell whether \
+                     {path} is still the file it submitted",
+                    entry.id
+                ));
+            };
+            Ok(Replay::Submit {
+                on: entry.on.clone(),
+                manifest: std::path::PathBuf::from(path),
+                digest,
+            })
+        }
+        other => Err(format!(
+            "record {} is a `{other}`; only `run` and `submit` records replay",
+            entry.id
+        )),
+    }
+}
+
+/// `history`, or `history --replay`.
+async fn cmd_history_or_replay(cli: &Cli, args: &HistoryArgs) -> Result<ExitCode, String> {
+    match &args.replay {
+        Some(id) => cmd_replay(cli, args, id).await,
+        None => cmd_history(cli, args),
+    }
+}
+
+/// `history --replay <id>`: the record, through the same verb it came from.
+async fn cmd_replay(cli: &Cli, args: &HistoryArgs, id: &str) -> Result<ExitCode, String> {
+    let Some(log) = AuditLog::discover() else {
+        return Err("no home directory, so there is no audit log to read".to_owned());
+    };
+    let actor = std::env::var("USER").unwrap_or_default();
+    let matches = log
+        .read(usize::MAX, &|entry| {
+            (args.all_actors || actor.is_empty() || entry.actor == actor)
+                && !entry.id.is_empty()
+                && entry.id.starts_with(id)
+        })
+        .map_err(|e| format!("could not read {}: {e}", log.path().display()))?;
+    let entry = match matches.as_slice() {
+        [one] => one,
+        [] => {
+            return Err(format!(
+                "no record with id {id} in {}",
+                log.path().display()
+            ))
+        }
+        many => {
+            let ids: Vec<&str> = many.iter().map(|e| e.id.as_str()).take(5).collect();
+            return Err(format!(
+                "{id} names {} records; give more of the id: {}",
+                many.len(),
+                ids.join(", ")
+            ));
+        }
+    };
+    match replay_of(entry)? {
+        Replay::Run {
+            on,
+            argv,
+            cwd,
+            env,
+            script,
+        } => {
+            let run = RunArgs {
+                on: Some(args.on.clone().unwrap_or(on)),
+                stream: false,
+                collect: false,
+                no_fold: false,
+                diff: false,
+                timeout: None,
+                retries: 0,
+                max_concurrent: None,
+                plan: args.plan,
+                cwd,
+                script,
+                env,
+                argv,
+                replay_of: Some(entry.id.clone()),
+            };
+            cmd_run(cli, &run).await
+        }
+        Replay::Submit {
+            on,
+            manifest,
+            digest,
+        } => {
+            let text = std::fs::read_to_string(&manifest)
+                .map_err(|e| format!("could not read {}: {e}", manifest.display()))?;
+            if spacedeck::token::digest(&text) != digest {
+                return Err(format!(
+                    "{} has changed since record {} submitted it; submit it afresh rather than \
+                     replaying a record of a different file",
+                    manifest.display(),
+                    entry.id
+                ));
+            }
+            let submit = job_cmds::SubmitArgs {
+                manifest,
+                drain: false,
+                plan: args.plan,
+                allow_degraded: false,
+                max_parallel: None,
+                on: args.on.clone().or(on),
+                token: None,
+                replay_of: Some(entry.id.clone()),
+            };
+            cmd_submit(cli, &submit).await
+        }
+    }
+}
+
 fn cmd_history(cli: &Cli, args: &HistoryArgs) -> Result<ExitCode, String> {
     let Some(log) = AuditLog::discover() else {
         return Err("no home directory, so there is no audit log to read".to_owned());
@@ -2034,13 +2254,17 @@ fn cmd_history(cli: &Cli, args: &HistoryArgs) -> Result<ExitCode, String> {
     }
     for entry in &entries {
         let plan = if entry.plan_only { " (plan)" } else { "" };
+        let replay = entry
+            .replay_of
+            .as_deref()
+            .map_or_else(String::new, |of| format!(" (replay of {of})"));
         println!(
-            "{}  {:<8} {:<14} {}{}",
+            "{:<18} {}  {:<8} {:<14} {}{plan}{replay}",
+            if entry.id.is_empty() { "-" } else { &entry.id },
             entry.at,
             entry.action,
             entry.on.as_deref().unwrap_or("-"),
             spacedeck::render::sh_display(&entry.argv),
-            plan
         );
     }
     Ok(ExitCode::Success)
@@ -2162,5 +2386,81 @@ fn report(cli: &Cli, command: &str, results: Vec<HostResult>, no_fold: bool) {
         }
     } else {
         output::human(&results, no_fold);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod replay_tests {
+    use super::*;
+
+    #[test]
+    fn a_run_record_replays_with_everything_it_carried() {
+        let entry = AuditEntry::new(Face::Cli, "run")
+            .on("@work")
+            .argv(["uname", "-m"])
+            .cwd(Some("/tmp".to_owned()))
+            .env(["TOKEN"]);
+        assert_eq!(
+            replay_of(&entry).unwrap(),
+            Replay::Run {
+                on: "@work".to_owned(),
+                argv: vec!["uname".to_owned(), "-m".to_owned()],
+                cwd: Some("/tmp".to_owned()),
+                env: vec!["TOKEN".to_owned()],
+                script: None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_script_from_a_file_replays_by_path_and_a_body_is_refused_by_name() {
+        let from_file = AuditEntry::new(Face::Cli, "run")
+            .on("edge")
+            .argv(["--script", "deploy.sh"])
+            .script(Some("deploy.sh".to_owned()));
+        match replay_of(&from_file).unwrap() {
+            Replay::Run { argv, script, .. } => {
+                assert!(argv.is_empty());
+                assert_eq!(script, Some(std::path::PathBuf::from("deploy.sh")));
+            }
+            other @ Replay::Submit { .. } => panic!("{other:?}"),
+        }
+        let inline = AuditEntry::new(Face::Mcp, "run")
+            .on("edge")
+            .argv(["--script", "inline"]);
+        let why = replay_of(&inline).unwrap_err();
+        assert!(
+            why.contains("MCP face") && why.contains("never recorded"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn a_submit_needs_its_digest_and_other_verbs_do_not_replay() {
+        let old = AuditEntry::new(Face::Cli, "submit")
+            .on("@queues")
+            .argv(["sweep.toml"]);
+        assert!(replay_of(&old)
+            .unwrap_err()
+            .contains("predates the manifest digest"));
+        let with = old.clone().digest(Some("abc".to_owned()));
+        assert_eq!(
+            replay_of(&with).unwrap(),
+            Replay::Submit {
+                on: Some("@queues".to_owned()),
+                manifest: std::path::PathBuf::from("sweep.toml"),
+                digest: "abc".to_owned(),
+            }
+        );
+        let cancel = AuditEntry::new(Face::Cli, "cancel").argv(["sd-1"]);
+        assert!(replay_of(&cancel)
+            .unwrap_err()
+            .contains("only `run` and `submit`"));
+        let mut unnamed = AuditEntry::new(Face::Cli, "run").on("edge").argv(["true"]);
+        unnamed.id.clear();
+        assert!(replay_of(&unnamed)
+            .unwrap_err()
+            .contains("predates record ids"));
     }
 }

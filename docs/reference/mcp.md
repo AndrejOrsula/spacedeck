@@ -40,6 +40,17 @@ long-running-task shapes wait on. A client that
 declares no extension has no `extensions` key. Reading the schema resource is
 not an action and leaves no record.
 
+**Resources, and what a subscription buys.** The fleet, the active jobs and a
+job's log are resources as well as tools: `resources/read` of
+`spacedeck://fleet/status`, `spacedeck://jobs` or `spacedeck://jobs/<id>/log`
+answers what `fleet_status`, `job_status` and `job_logs` answer with their
+defaults, from the same code. Subscribing turns two polls into notifications — a
+job reaching a terminal state, a host changing reachability, a watched log
+growing — through `subscriptions/listen` under 2026-07-28 and
+`resources/subscribe` before it. The watching is done by this connection on a
+five-second cadence, one active-index read per host and one sweep, and ends
+with the connection: over stdio that is the conversation.
+
 One tool named in the MCP spec's design table is deliberately absent: `watch`, which would
 attach supervision to a gang. Supervision is a property of a live client, and
 over MCP that client is the conversation — it ends when you do. A gang
@@ -283,5 +294,15 @@ Read with `resources/read`; listed by `resources/list` from the same table.
 | URI | Type | What it holds |
 |-----|------|---------------|
 | `spacedeck://schema` | `application/json` | Every verb of the `spacedeck` binary with its arguments, flags and defaults; which of the two machine-readable shapes each prints and the JSON Schema of those shapes; the exit codes; one example per verb. The same document `spacedeck schema` prints and `GET /api/v1/schema` serves. |
+| `spacedeck://fleet/status` | `application/json` | Per-host reachability, load, memory, disk and GPU snapshot of every host not tagged `no-exec` — what `fleet_status` answers. Subscribed, it updates when a host's reachability changes. |
+| `spacedeck://jobs` | `application/json` | Every job in the active index of every host, with its status — what `job_status` answers with no arguments. Subscribed, it updates when a job reaches a terminal state. |
+
+Templates, read by filling the placeholder:
+
+| URI template | Type | What it holds |
+|--------------|------|---------------|
+| `spacedeck://jobs/{id}/log` | `text/plain` | The job's standard output from the beginning, up to a mebibyte — the same bytes `logs <id>` prints. Subscribed, it updates when the log grows and when the job ends. |
+
+Subscribe to `spacedeck://jobs`, `spacedeck://fleet/status` or a job's log — `subscriptions/listen` under 2026-07-28, `resources/subscribe` before it — and `notifications/resources/updated` arrives when a job reaches a terminal state, a host changes reachability, or the log grows. The watching is done by this connection, on a fixed cadence, and ends with it.
 
 <!-- End auto-generated mcp -->

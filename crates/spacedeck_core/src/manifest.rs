@@ -76,6 +76,29 @@ pub struct Manifest {
     pub rank: BTreeMap<String, JobSpec>,
 }
 
+/// A placement preference: which of two equally free hosts to fill first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Prefer {
+    /// The host whose hottest GPU is coolest; `least-loaded` where no GPU
+    /// reports a temperature.
+    Coolest,
+    /// The host with the lowest one-minute load average.
+    LeastLoaded,
+    /// The host running the fewest jobs, by leased slots.
+    FewestJobs,
+}
+
+impl std::fmt::Display for Prefer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Coolest => "coolest",
+            Self::LeastLoaded => "least-loaded",
+            Self::FewestJobs => "fewest-jobs",
+        })
+    }
+}
+
 /// The `[manifest]` table.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -133,6 +156,16 @@ pub struct ManifestMeta {
     /// Per-manifest override of the log size cap, in bytes.
     #[serde(default)]
     pub log_cap_bytes: Option<u64>,
+    /// How to break a tie between hosts with equal free slots.
+    ///
+    /// Off by default, never a constraint, and named in `--plan`. With it set
+    /// the drain takes one fresh telemetry sample of the candidates per
+    /// placement round — the same O(hosts) round trip it already pays for
+    /// occupancy — and among the hosts that tie on free slots prefers the one
+    /// this names. `coolest` is defined only where a GPU temperature exists;
+    /// on a GPU-less host it degrades to `least-loaded`, and `--plan` says so.
+    #[serde(default)]
+    pub prefer: Option<Prefer>,
     /// Gang worker count.
     #[serde(default)]
     pub workers: Option<u32>,
@@ -943,6 +976,23 @@ tag = "{algo}-s{seed}"
             argv,
             vec!["scripts/train.sh", "--algo", "sac", "--seed", "1"]
         );
+    }
+
+    #[test]
+    fn a_preference_parses_by_its_kebab_name_and_is_off_by_default() {
+        assert_eq!(sweep().manifest.prefer, None);
+        let text = r#"
+[manifest]
+name = "n"
+on = "edge"
+prefer = "least-loaded"
+[job]
+command = ["true"]
+"#;
+        let manifest = Manifest::from_toml(text).unwrap();
+        assert_eq!(manifest.manifest.prefer, Some(Prefer::LeastLoaded));
+        assert_eq!(Prefer::Coolest.to_string(), "coolest");
+        assert!(Manifest::from_toml(&text.replace("least-loaded", "hottest")).is_err());
     }
 
     #[test]
