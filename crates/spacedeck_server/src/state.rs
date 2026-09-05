@@ -35,6 +35,13 @@ struct Inner {
     plans: PlanStore,
     audit: Option<AuditLog>,
     usage: Option<UsageCounter>,
+    /// The `spacedeck schema` document, handed in by the CLI face.
+    ///
+    /// The server crate cannot build it: the document is a walk of the CLI's
+    /// own `clap` tree, and the CLI depends on this crate, not the other way
+    /// round. So the value arrives from the one caller that has it and the
+    /// faces serve it as the resource and the endpoint they promise.
+    schema: std::sync::OnceLock<Arc<Value>>,
 }
 
 /// The shared server state.
@@ -149,8 +156,26 @@ impl Spacedeck {
                 plans,
                 audit,
                 usage,
+                schema: std::sync::OnceLock::new(),
             }),
         }
+    }
+
+    /// Attaches the `spacedeck schema` document, for `spacedeck://schema` and
+    /// `GET /api/v1/schema`.
+    ///
+    /// Set once by the face that built the server. A second call is ignored
+    /// rather than replacing the first: the document describes one binary.
+    #[must_use]
+    pub fn with_schema(self, schema: Value) -> Self {
+        let _ = self.inner.schema.set(Arc::new(schema));
+        self
+    }
+
+    /// The schema document, when the constructing face attached one.
+    #[must_use]
+    pub fn schema(&self) -> Option<Arc<Value>> {
+        self.inner.schema.get().cloned()
     }
 
     /// Counts one use of `verb` through `face`, when counting is on.

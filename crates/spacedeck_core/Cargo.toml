@@ -17,6 +17,11 @@ default = []
 # this feature, so the crate without it is wasm32-unknown-unknown-clean and can
 # still supply the model types a WASM frontend renders.
 system = ["dep:tokio", "dep:russh", "dep:futures", "dep:ulid", "dep:notify"]
+# JSON Schema for the machine-readable contracts, for `spacedeck schema`. A
+# derive rather than a hand-written document, so the shape an agent validates
+# against is the serde type itself. Off by default: the browser build
+# renders these types and never describes them.
+schema = ["dep:schemars"]
 
 [dependencies]
 base64.workspace = true
@@ -29,6 +34,7 @@ tracing.workspace = true
 futures = { workspace = true, optional = true }
 notify = { workspace = true, optional = true }
 russh = { workspace = true, optional = true }
+schemars = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 # Job IDs, and gated because *minting* one needs randomness: `ulid` pulls
 # `rand` and then `getrandom`, which refuses to build for

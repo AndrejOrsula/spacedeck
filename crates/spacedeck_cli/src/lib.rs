@@ -19,6 +19,7 @@ mod completions;
 mod config_file;
 mod job_cmds;
 mod output;
+pub mod schema;
 mod session_cmds;
 
 use std::process::ExitCode as ProcessExitCode;
@@ -134,6 +135,14 @@ enum Command {
     History(HistoryArgs),
     /// Which verbs have been used lately, if counting is enabled.
     Usage(UsageArgs),
+    /// Describe this command line as one JSON document.
+    ///
+    /// Every verb with its arguments, flags, defaults and possible values;
+    /// which of the two machine-readable shapes each verb prints and the JSON
+    /// Schema of those shapes; the exit codes; and one example per verb. Read
+    /// it once instead of `--help` many times. The same document is the MCP
+    /// resource `spacedeck://schema` and `GET /api/v1/schema` on `serve`.
+    Schema,
     /// Inspect and validate the configuration.
     #[command(subcommand)]
     Config(ConfigCommand),
@@ -234,6 +243,7 @@ impl Command {
             Self::Shell(_) => "shell",
             Self::History(_) => "history",
             Self::Usage(_) => "usage",
+            Self::Schema => "schema",
             Self::Config(sub) => match sub {
                 ConfigCommand::Check { .. } => "config check",
                 ConfigCommand::Sets => "config sets",
@@ -291,8 +301,18 @@ struct RunArgs {
     collect: bool,
 
     /// Print every host's output separately instead of folding identical ones.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "diff")]
     no_fold: bool,
+
+    /// Show every answer as a diff against the fleet's majority answer.
+    ///
+    /// The reference is the largest fold, ties going to the one that exited 0;
+    /// every other fold is a unified diff against it under its rangeset. The
+    /// drift verb: `run @work --diff -- cat /etc/os-release` prints the host
+    /// that differs and nothing else. Under `--json` the envelope carries
+    /// `reference` and `diffs`.
+    #[arg(long, conflicts_with = "stream")]
+    diff: bool,
 
     /// Give up on a host after this long, e.g. `30s`.
     #[arg(long, value_name = "DURATION")]
@@ -753,6 +773,7 @@ async fn run_command(cli: &Cli) -> Result<ExitCode, String> {
         Command::Shell(_) => run_session_command(cli).await,
         Command::History(args) => cmd_history(cli, args),
         Command::Usage(args) => cmd_usage(cli, args),
+        Command::Schema => cmd_schema(),
         Command::Config(sub) => cmd_config(cli, sub).await,
         Command::Plans(sub) => cmd_plans(cli, sub),
         // Deliberately does not load the inventory: a shell sources this at
@@ -784,13 +805,34 @@ async fn cmd_mcp(cli: &Cli, args: &McpArgs) -> Result<ExitCode, String> {
         plans,
         spacedeck::audit::AuditLog::discover(),
         usage,
-    );
+    )
+    .with_schema(schema_value()?);
     // stdout is the protocol channel from here on, so nothing else may print to
     // it — a stray line makes the transport unparseable to the client.
     spacedeck_server::serve_stdio(server)
         .await
         .map_err(|e| format!("the MCP server stopped: {e}"))?;
     Ok(ExitCode::Success)
+}
+
+/// `spacedeck schema`.
+///
+/// Loads nothing: the document describes the binary, not a fleet, and it must
+/// answer on a machine that has no inventory yet.
+fn cmd_schema() -> Result<ExitCode, String> {
+    let text = serde_json::to_string_pretty(&schema::current())
+        .map_err(|e| format!("could not render the schema: {e}"))?;
+    println!("{text}");
+    Ok(ExitCode::Success)
+}
+
+/// The schema document as the server faces carry it.
+///
+/// Built here rather than in the server crate because the document is a walk
+/// of this crate's `Cli`, and the server crate is a dependency of this one;
+/// the faces hold the value and never the walk.
+fn schema_value() -> Result<serde_json::Value, String> {
+    serde_json::to_value(schema::current()).map_err(|e| format!("could not render the schema: {e}"))
 }
 
 async fn cmd_tui(cli: &Cli, args: &TuiArgs) -> Result<ExitCode, String> {
@@ -873,7 +915,8 @@ async fn cmd_serve(cli: &Cli, args: &ServeArgs) -> Result<ExitCode, String> {
         plans,
         spacedeck::audit::AuditLog::discover(),
         usage,
-    );
+    )
+    .with_schema(schema_value()?);
 
     let options = spacedeck_server::ServeOptions {
         addr,
@@ -1228,7 +1271,11 @@ async fn cmd_run(cli: &Cli, args: &RunArgs) -> Result<ExitCode, String> {
             .summary(summary),
     );
     let code = summary.exit_code();
-    report(cli, "run", results, args.no_fold);
+    if args.diff {
+        output::diff(cli.json, &results);
+    } else {
+        report(cli, "run", results, args.no_fold);
+    }
     Ok(code)
 }
 

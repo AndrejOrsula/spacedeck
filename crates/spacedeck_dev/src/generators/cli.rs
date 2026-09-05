@@ -1,18 +1,18 @@
-//! The `cli` generator: `docs/reference/cli.md` from the real command line.
+//! The `cli` generator: `docs/reference/cli.md` from the schema document.
 //!
-//! The source of truth is `spacedeck_cli::Cli` itself, walked through
-//! `clap::CommandFactory` — the same type the shipped binary parses with, so a
-//! new subcommand, flag, default or possible value appears on the page because
-//! clap knows about it, never because someone remembered to add a row.
-//! This is what the CLI's library target bought: the alternative was scraping
-//! recursive `--help` text, which is parsing output that was written to be read.
+//! The source of truth is `spacedeck_cli::schema::current()` — the document
+//! `spacedeck schema` prints — which is itself a walk of `spacedeck_cli::Cli`
+//! through `clap::CommandFactory`, the same type the shipped binary parses
+//! with. A new subcommand, flag, default or possible value appears on the page
+//! because clap knows about it, never because someone remembered to add a row.
+//! This page used to walk clap on its own; rendering the schema
+//! instead makes the page a view of the document rather than a second reading
+//! of the tree, so the two cannot say different things about the same flag.
 //!
-//! Two deliberate omissions, both to keep the page about *spacedeck*:
-//!
-//! - the `help` subcommand clap synthesises (`spacedeck help <cmd>`) is not a
-//!   subcommand of spacedeck's;
-//! - a `hide`-flagged command or argument is absent from `--help`, and is absent
-//!   here for the same reason.
+//! Two deliberate omissions, both to keep the page about *spacedeck*, and both
+//! the schema's: the `help` subcommand clap synthesises is not a subcommand of
+//! spacedeck's, and a `hide`-flagged command or argument is absent from
+//! `--help` and absent here.
 //!
 //! `-h, --help` and `-V, --version` *are* documented: they are real flags that
 //! `--help` shows, and filtering them would make the page disagree with the
@@ -24,7 +24,7 @@
 
 use crate::error::Result;
 use crate::generated_doc::GeneratedDoc;
-use clap::{Arg, Command, CommandFactory};
+use spacedeck_cli::schema::{Argument, OutputKind, Schema, Verb};
 use std::fmt::Write as _;
 
 /// Generates the CLI reference page.
@@ -41,72 +41,82 @@ impl GeneratedDoc for CliReference {
     }
 
     fn render(&self) -> Result<String> {
-        let mut command = spacedeck_cli::Cli::command();
-        // Populates the synthesised `--help`/`--version` arguments, the
-        // subcommand display names and the usage strings. Without it the getters
-        // below describe a half-built command, and *which* half depends on
-        // whether `render_usage` happened to be called first.
-        command.build();
-
+        let schema = spacedeck_cli::schema::current();
         let mut out = String::new();
-        render_command(&mut out, &mut command, "");
+        render_root(&mut out, &schema);
+        for verb in &schema.verbs {
+            render_verb(&mut out, verb);
+        }
         Ok(out.trim_end().to_owned())
     }
 }
 
-/// The clap-synthesised subcommand, which is not part of spacedeck's surface.
-const SYNTHETIC_SUBCOMMAND: &str = "help";
-
-/// Is this a command the page should carry?
-fn is_documented(command: &Command) -> bool {
-    !command.is_hide_set() && command.get_name() != SYNTHETIC_SUBCOMMAND
-}
-
-/// Writes one command's section, then recurses into its subcommands.
-fn render_command(out: &mut String, command: &mut Command, ancestry: &str) {
-    let name = command.get_name().to_owned();
-    let full_name = if ancestry.is_empty() {
-        name
-    } else {
-        format!("{ancestry} {name}")
+/// The binary itself: its global options and the verb index.
+fn render_root(out: &mut String, schema: &Schema) {
+    let root = Verb {
+        name: schema.binary.clone(),
+        summary: String::new(),
+        about: String::new(),
+        usage: String::new(),
+        aliases: Vec::new(),
+        arguments: schema.global_options.clone(),
+        subcommands: schema.verbs.clone(),
+        output: None,
+        example: None,
     };
-
-    // Everything is read into owned values first: `render_usage` wants `&mut`,
-    // and the getters borrow.
+    // The root's prose and usage are not in the document's top level — they
+    // are what `--help` prints for the bare binary — so they are re-read from
+    // clap here, the one place the page needs something the schema does not
+    // carry. Both are static strings on `Cli`.
+    let mut command = <spacedeck_cli::Cli as clap::CommandFactory>::command();
+    command.build();
     let about = command
         .get_long_about()
         .or_else(|| command.get_about())
-        .map(ToString::to_string);
-    let aliases: Vec<String> = command
-        .get_visible_aliases()
-        .map(ToOwned::to_owned)
-        .collect();
-    let subcommands: Vec<(String, String)> = command
-        .get_subcommands()
-        .filter(|sub| is_documented(sub))
-        .map(|sub| {
-            (
-                sub.get_name().to_owned(),
-                sub.get_about().map(ToString::to_string).unwrap_or_default(),
-            )
-        })
-        .collect();
-    let arguments: Vec<String> = command
-        .get_arguments()
-        .filter(|arg| !arg.is_hide_set())
-        .map(render_argument)
-        .collect();
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    let usage = command.render_usage().to_string();
+    let usage = usage
+        .strip_prefix("Usage: ")
+        .unwrap_or(&usage)
+        .trim()
+        .to_owned();
+    render_section(
+        out,
+        &Verb {
+            about,
+            usage,
+            ..root
+        },
+        1,
+    );
+}
 
-    let depth = full_name.split(' ').count();
+/// One verb's section, then its subcommands'.
+fn render_verb(out: &mut String, verb: &Verb) {
+    let depth = verb.name.split(' ').count() + 1;
+    render_section(out, verb, depth);
+    for sub in &verb.subcommands {
+        render_verb(out, sub);
+    }
+}
+
+fn render_section(out: &mut String, verb: &Verb, depth: usize) {
+    let full_name = if depth == 1 {
+        verb.name.clone()
+    } else {
+        format!("spacedeck {}", verb.name)
+    };
     let hashes = "#".repeat(depth.min(5) + 1);
     let _ = writeln!(out, "{hashes} `{full_name}`");
     out.push('\n');
 
-    if let Some(about) = about {
-        let _ = writeln!(out, "{about}\n");
+    if !verb.about.is_empty() {
+        let _ = writeln!(out, "{}\n", verb.about);
     }
-    if !aliases.is_empty() {
-        let list = aliases
+    if !verb.aliases.is_empty() {
+        let list = verb
+            .aliases
             .iter()
             .map(|alias| format!("`{alias}`"))
             .collect::<Vec<_>>()
@@ -114,107 +124,112 @@ fn render_command(out: &mut String, command: &mut Command, ancestry: &str) {
         let _ = writeln!(out, "Aliases: {list}\n");
     }
 
-    let usage = command.render_usage().to_string();
-    // clap prefixes its usage with "Usage: "; the page carries the line itself.
-    let usage = usage.strip_prefix("Usage: ").unwrap_or(&usage).trim();
-    let _ = writeln!(out, "```console\n$ {usage}\n```\n");
+    let _ = writeln!(out, "```console\n$ {}\n```\n", verb.usage);
 
-    if !arguments.is_empty() {
+    if !verb.arguments.is_empty() {
         let _ = writeln!(out, "| Option | Description |");
         let _ = writeln!(out, "|--------|-------------|");
-        for row in &arguments {
-            let _ = writeln!(out, "{row}");
+        for arg in &verb.arguments {
+            let _ = writeln!(out, "{}", render_argument(arg));
         }
         out.push('\n');
     }
 
-    if !subcommands.is_empty() {
+    if let Some(output) = &verb.output {
+        let _ = writeln!(out, "Prints: {}.\n", describe_output(output.kind));
+    }
+    if let Some(example) = &verb.example {
+        let _ = writeln!(out, "```console\n$ {example}\n```\n");
+    }
+
+    if !verb.subcommands.is_empty() {
         let _ = writeln!(out, "| Subcommand | Description |");
         let _ = writeln!(out, "|------------|-------------|");
-        for (name, about) in &subcommands {
+        for sub in &verb.subcommands {
             let _ = writeln!(
                 out,
-                "| [`{full_name} {name}`](#{anchor}) | {} |",
-                escape(about),
-                anchor = anchor(&format!("{full_name} {name}"))
+                "| [`spacedeck {name}`](#{anchor}) | {} |",
+                escape(&sub.summary),
+                name = sub.name,
+                anchor = anchor(&format!("spacedeck {}", sub.name))
             );
         }
         out.push('\n');
     }
+}
 
-    let children: Vec<String> = command
-        .get_subcommands()
-        .filter(|sub| is_documented(sub))
-        .map(|sub| sub.get_name().to_owned())
-        .collect();
-    for child in children {
-        if let Some(sub) = command.find_subcommand_mut(&child) {
-            render_command(out, sub, &full_name);
+/// What the output kind means, in the page's words.
+fn describe_output(kind: OutputKind) -> &'static str {
+    match kind {
+        OutputKind::Envelope => "one result envelope under `--json`",
+        OutputKind::Ndjson => "an NDJSON stream, with or without `--json`",
+        OutputKind::Either => {
+            "one result envelope under `--json`, or an NDJSON stream when there is \
+             something to report while it works"
         }
+        OutputKind::Json => {
+            "a JSON object under `--json` carrying `schema`, `ok`, `command` and \
+             fields of its own"
+        }
+        OutputKind::Text => "text for a person or a shell; `--json` does not apply",
+        OutputKind::None => "nothing on stdout; `--json` does not apply",
     }
 }
 
 /// One row of the option table.
-fn render_argument(arg: &Arg) -> String {
+fn render_argument(arg: &Argument) -> String {
     let mut spelling = Vec::new();
-    if let Some(short) = arg.get_short() {
+    if let Some(short) = arg.short {
         spelling.push(format!("-{short}"));
     }
-    if let Some(long) = arg.get_long() {
+    if let Some(long) = &arg.long {
         spelling.push(format!("--{long}"));
     }
+    let values: Vec<String> = arg
+        .value_names
+        .iter()
+        .map(|name| format!("<{name}>"))
+        .collect();
+
     // A positional has no spelling of its own, so its value name *is* its
     // label. Appending the value name to the id as well would print
     // `<argv> <ARGV>`, which is not a thing anyone can type.
-    let positional = spelling.is_empty();
-    let values: Vec<String> = arg
-        .get_value_names()
-        .filter(|_| arg.get_action().takes_values())
-        .map(|names| names.iter().map(|name| format!("<{name}>")).collect())
-        .unwrap_or_default();
-
-    let mut label = if positional {
+    let mut label = if arg.positional {
         if values.is_empty() {
-            format!("<{}>", arg.get_id())
+            format!("<{}>", arg.name)
         } else {
             values.join(" ")
         }
     } else {
         spelling.join(", ")
     };
-    if !positional && !values.is_empty() {
+    if !arg.positional && !values.is_empty() {
         label = format!("{label} {}", values.join(" "));
     }
-    if positional && matches!(arg.get_num_args(), Some(range) if range.max_values() > 1) {
+    if arg.positional && arg.variadic {
         label.push_str("...");
     }
 
-    let mut description = arg
-        .get_long_help()
-        .or_else(|| arg.get_help())
-        .map(ToString::to_string)
-        .unwrap_or_default();
-
-    let possible: Vec<String> = arg
-        .get_possible_values()
-        .iter()
-        .filter(|value| !value.is_hide_set())
-        .map(|value| format!("`{}`", value.get_name()))
-        .collect();
-    if !possible.is_empty() {
-        description = format!("{description}\n\nOne of: {}", possible.join(", "));
+    let mut description = arg.help.clone();
+    if !arg.possible_values.is_empty() {
+        let list = arg
+            .possible_values
+            .iter()
+            .map(|value| format!("`{value}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        description = format!("{description}\n\nOne of: {list}");
     }
-
-    let defaults: Vec<String> = arg
-        .get_default_values()
-        .iter()
-        .map(|value| format!("`{}`", value.to_string_lossy()))
-        .collect();
-    if !defaults.is_empty() {
-        description = format!("{description}\n\nDefault: {}", defaults.join(", "));
+    if !arg.defaults.is_empty() {
+        let list = arg
+            .defaults
+            .iter()
+            .map(|value| format!("`{value}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        description = format!("{description}\n\nDefault: {list}");
     }
-
-    if arg.is_required_set() {
+    if arg.required {
         description = format!("{description}\n\nRequired.");
     }
 
@@ -248,12 +263,10 @@ mod tests {
     }
 
     #[test]
-    fn every_subcommand_of_the_real_binary_has_a_section() {
+    fn every_verb_of_the_schema_has_a_section() {
         let rendered = page();
-        let mut command = spacedeck_cli::Cli::command();
-        command.build();
-        for sub in command.get_subcommands().filter(|sub| is_documented(sub)) {
-            let heading = format!("`spacedeck {}`", sub.get_name());
+        for verb in spacedeck_cli::schema::current().verbs {
+            let heading = format!("`spacedeck {}`", verb.name);
             assert!(
                 rendered.contains(&heading),
                 "{heading} is missing from the generated page"
@@ -281,6 +294,15 @@ mod tests {
         // `status --on` defaults to `@all`; a page that dropped defaults would
         // send a reader to `--help` for the one thing they came for.
         assert!(page().contains("Default: `@all`"));
+    }
+
+    #[test]
+    fn every_leaf_says_what_it_prints_and_shows_an_example() {
+        let rendered = page();
+        let prints = rendered.matches("Prints: ").count();
+        let leaves = spacedeck_cli::schema::current().leaves().len();
+        assert_eq!(prints, leaves, "{rendered}");
+        assert!(rendered.contains("$ spacedeck run @work uptime"));
     }
 
     /// The number of cells a Markdown renderer would see in one table row.

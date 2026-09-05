@@ -756,9 +756,10 @@ fn draw_run(frame: &mut Frame, area: Rect, app: &App) {
         .split(area);
     draw_run_fields(frame, &areas, app);
 
-    // Two marked rows become a comparison, which is the question fleet exec
-    // exists to answer: why is this host different from that one.
-    if app.diff_marks.len() == 2 {
+    // A marked row becomes a comparison, which is the question fleet exec
+    // exists to answer: why is this host different from the rest. One mark
+    // diffs against the majority answer; two diff against each other.
+    if !app.diff_marks.is_empty() && !app.run_results.is_empty() {
         draw_diff(frame, areas[3], app);
         return;
     }
@@ -815,27 +816,76 @@ fn draw_run(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(table, areas[3]);
 }
 
-/// Two marked answers, side by side.
+/// A marked answer as a unified diff: against the majority answer with one
+/// mark, against the other mark with two.
+///
+/// The same rule `run --diff` applies: the reference is the largest fold,
+/// ties going to the one that exited 0. The rows are already folded, so the
+/// largest is the one naming the most hosts.
 fn draw_diff(frame: &mut Frame, area: Rect, app: &App) {
-    let halves = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(area);
-    for (slot, index) in app.diff_marks.iter().enumerate().take(2) {
-        let Some(result) = app.run_results.get(*index) else {
-            continue;
-        };
+    let palette = Palette::of(app);
+    let Some(&marked) = app.diff_marks.last() else {
+        return;
+    };
+    let Some(to) = app.run_results.get(marked) else {
+        return;
+    };
+    let from = if app.diff_marks.len() >= 2 {
+        app.diff_marks
+            .first()
+            .and_then(|index| app.run_results.get(*index))
+    } else {
+        app.run_results
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != marked)
+            .max_by(|(ia, a), (ib, b)| {
+                host_count(&a.hosts)
+                    .cmp(&host_count(&b.hosts))
+                    .then_with(|| (a.exit == Some(0)).cmp(&(b.exit == Some(0))))
+                    .then_with(|| ib.cmp(ia))
+            })
+            .map(|(_, row)| row)
+    };
+    let Some(from) = from else {
         frame.render_widget(
-            Paragraph::new(result.output.clone())
-                .wrap(Wrap { trim: false })
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .title(format!("{} — D unmarks", result.hosts)),
-                ),
-            halves[slot],
+            placeholder("one answer; nothing to diff against — D unmarks"),
+            area,
         );
-    }
+        return;
+    };
+    let (text, hunks) = spacedeck::diff::unified(&from.output, &to.output, &from.hosts, &to.hosts);
+    let lines: Vec<Line> = text
+        .lines()
+        .map(|line| {
+            let style = match line.as_bytes().first() {
+                Some(b'+') => Style::default().fg(palette.good),
+                Some(b'-') => Style::default().fg(palette.bad),
+                Some(b'@') => Style::default().fg(palette.accent),
+                _ => Style::default(),
+            };
+            Line::from(Span::styled(line.to_owned(), style))
+        })
+        .collect();
+    let title = if hunks == 0 {
+        format!("{} vs {} — same output; D unmarks", from.hosts, to.hosts)
+    } else {
+        format!(
+            "{} vs {} — {hunks} hunk(s); D unmarks",
+            from.hosts, to.hosts
+        )
+    };
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(Block::default().borders(Borders::ALL).title(title)),
+        area,
+    );
+}
+
+/// How many hosts a folded label names.
+fn host_count(label: &str) -> usize {
+    spacedeck::hostset::expand_rangeset(label).map_or(1, |hosts| hosts.len())
 }
 
 fn draw_sync(frame: &mut Frame, area: Rect, app: &App) {
@@ -1440,6 +1490,30 @@ mod tests {
         let screen = screen(&app);
         assert!(screen.contains("queue[1-10]"), "{screen}");
         assert!(screen.contains("Linux aarch64"), "{screen}");
+    }
+
+    #[test]
+    fn one_marked_row_is_diffed_against_the_majority_answer() {
+        let mut app = App::new(Vec::new());
+        app.view = View::Run;
+        app.run_results = vec![
+            RunRow {
+                hosts: "queue[1-5]".to_owned(),
+                exit: Some(0),
+                output: "NAME=Ubuntu\nVERSION_ID=24.04\n".to_owned(),
+            },
+            RunRow {
+                hosts: "queue6".to_owned(),
+                exit: Some(0),
+                output: "NAME=Ubuntu\nVERSION_ID=22.04\n".to_owned(),
+            },
+        ];
+        app.diff_marks = vec![1];
+        let screen = screen_sized(&app, 100, 24);
+        assert!(screen.contains("queue[1-5] vs queue6"), "{screen}");
+        assert!(screen.contains("1 hunk(s)"), "{screen}");
+        assert!(screen.contains("-VERSION_ID=24.04"), "{screen}");
+        assert!(screen.contains("+VERSION_ID=22.04"), "{screen}");
     }
 
     #[test]

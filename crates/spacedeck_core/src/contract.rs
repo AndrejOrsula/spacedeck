@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 pub const SCHEMA: &str = "spacedeck/v1";
 
 /// How one host's participation in a fan-out ended.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HostStatus {
@@ -41,6 +42,7 @@ pub enum HostStatus {
 }
 
 /// One host's result within a fan-out.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostResult {
     /// Inventory name of the host.
@@ -105,6 +107,7 @@ impl HostResult {
 }
 
 /// Counts across a fan-out.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Summary {
     /// Hosts addressed.
@@ -170,6 +173,7 @@ impl Summary {
 }
 
 /// spacedeck's stable process exit codes.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum ExitCode {
@@ -185,6 +189,47 @@ pub enum ExitCode {
     Cancelled = 4,
 }
 
+impl ExitCode {
+    /// Every code, in numeric order.
+    ///
+    /// The table `spacedeck schema` carries, and the one `docs/automation.md`
+    /// transcribes; a test keeps the two agreeing.
+    pub const ALL: [Self; 5] = [
+        Self::Success,
+        Self::PartialFailure,
+        Self::Usage,
+        Self::TotalFailure,
+        Self::Cancelled,
+    ];
+
+    /// The code's name, as the schema document spells it.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::PartialFailure => "partial_failure",
+            Self::Usage => "usage",
+            Self::TotalFailure => "total_failure",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    /// One line saying what the code classifies.
+    ///
+    /// It classifies spacedeck's outcome and never the payload's: a job that
+    /// exits 2 is a field in the results, not this process's code.
+    #[must_use]
+    pub fn meaning(self) -> &'static str {
+        match self {
+            Self::Success => "everything succeeded",
+            Self::PartialFailure => "partial failure: some hosts or jobs failed",
+            Self::Usage => "usage or configuration error; nothing ran",
+            Self::TotalFailure => "total failure: every target failed or was unreachable",
+            Self::Cancelled => "cancelled by the user or a signal",
+        }
+    }
+}
+
 impl From<ExitCode> for i32 {
     fn from(code: ExitCode) -> Self {
         code as Self
@@ -192,6 +237,7 @@ impl From<ExitCode> for i32 {
 }
 
 /// The result envelope emitted by commands that terminate.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Envelope {
     /// Schema identifier; always [`SCHEMA`] within v1.
@@ -228,6 +274,7 @@ impl Envelope {
 ///
 /// Not `Eq`: a telemetry sample carries load averages, and floats have no
 /// total equality.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StreamEvent {
@@ -319,6 +366,7 @@ impl StreamEvent {
 }
 
 /// Which of a process's output streams a line came from.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Stream {

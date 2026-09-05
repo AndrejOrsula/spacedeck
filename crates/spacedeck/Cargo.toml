@@ -15,6 +15,7 @@ categories.workspace = true
 default = ["system"]
 # Re-exported from spacedeck_core; see that crate for what it gates.
 system = ["spacedeck_core/system"]
+schema = ["spacedeck_core/schema"]
 
 [dependencies]
 spacedeck_core.workspace = true

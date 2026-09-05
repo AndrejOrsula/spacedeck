@@ -703,3 +703,29 @@ async fn the_bundle_is_served_only_when_one_was_built() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn the_schema_endpoint_serves_what_the_cli_attached_and_needs_the_token() {
+    // The document is the CLI's to build — it is a walk of the CLI's own
+    // command tree — so the server holds a value and serves it as given.
+    let server = deck("schema").with_schema(serde_json::json!({
+        "schema": "spacedeck/v1",
+        "verbs": [{"name": "run"}],
+    }));
+    let (status, body) = call(server.clone(), get("/api/v1/schema", Some(TOKEN))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["verbs"][0]["name"], "run");
+
+    // A map of the surface is for the holder of the key.
+    let (status, _) = call(server, get("/api/v1/schema", None)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // A server nothing attached the document to says so rather than serving
+    // an empty one.
+    let (status, body) = call(deck("schema-absent"), get("/api/v1/schema", Some(TOKEN))).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(
+        body["error"].as_str().unwrap().contains("not attached"),
+        "{body}"
+    );
+}

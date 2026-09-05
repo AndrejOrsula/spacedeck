@@ -70,6 +70,7 @@ pub fn gpu_tool_is_readable(tool: &str) -> bool {
 }
 
 /// One GPU's state.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GpuSample {
     /// Index as the driver reports it.
@@ -112,6 +113,7 @@ impl GpuSample {
 }
 
 /// One host's telemetry at one moment.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct HostSample {
     /// Inventory name.

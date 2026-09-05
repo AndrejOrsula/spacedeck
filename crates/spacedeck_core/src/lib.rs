@@ -14,6 +14,7 @@
 
 pub mod audit;
 pub mod contract;
+pub mod diff;
 pub mod env;
 pub mod hostset;
 pub mod inventory;

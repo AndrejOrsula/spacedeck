@@ -708,3 +708,84 @@ fn an_mcp_tool_call_is_counted_under_the_mcp_face_by_its_tool_name() {
     assert!(!text.contains("forged"), "{text:?}");
     assert_eq!(text.lines().count(), 2, "{text:?}");
 }
+
+#[test]
+fn schema_lists_one_verb_per_line_of_help_and_needs_no_inventory() {
+    // The acceptance line of the item: `spacedeck schema | jq '.verbs | length'`
+    // equals the verb count in `--help`. Counted from the real help text, so
+    // a verb added to one and not the other is a failure here.
+    let help = spacedeck(&["--help"]);
+    let text = stdout(&help);
+    let commands = text
+        .split("Commands:")
+        .nth(1)
+        .unwrap()
+        .lines()
+        .skip(1)
+        .take_while(|line| !line.trim().is_empty())
+        .filter(|line| line.starts_with("  ") && !line.starts_with("   "))
+        .filter(|line| !line.trim_start().starts_with("help"))
+        .count();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_spacedeck"))
+        // No configuration at all: the document describes the binary.
+        .env("SPACEDECK_CONFIG", "/nonexistent/config.toml")
+        .env("XDG_STATE_HOME", state_dir())
+        .arg("schema")
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(body["schema"], "spacedeck/v1");
+    assert_eq!(body["verbs"].as_array().unwrap().len(), commands);
+    assert!(body["shapes"]["envelope"]["properties"]["summary"].is_object());
+    assert_eq!(body["exit_codes"][2]["code"], 2);
+    let run = body["verbs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["name"] == "run")
+        .unwrap();
+    assert_eq!(run["output"]["kind"], "either");
+    assert_eq!(run["example"], "spacedeck run @work uptime");
+}
+
+#[test]
+fn run_diff_answers_with_the_envelope_plus_a_reference_and_diffs() {
+    // Nothing reachable, so there is no fold to be the reference: the keys are
+    // still there, empty, because an agent reads the shape before the values.
+    let out = spacedeck(&[
+        "--json",
+        "run",
+        "--diff",
+        "--on",
+        "ghost[1-2]",
+        "--timeout",
+        "3s",
+        "--",
+        "true",
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(body["command"], "run");
+    assert_eq!(body["summary"]["unreachable"], 2);
+    assert!(body["reference"].is_null(), "{body}");
+    assert_eq!(body["diffs"], serde_json::json!([]));
+
+    // Streaming and diffing are two renderings of one run; `--no-fold` and
+    // `--diff` contradict each other.
+    let out = spacedeck(&["run", "--diff", "--stream", "@work", "true"]);
+    assert_eq!(out.status.code(), Some(2));
+    let out = spacedeck(&["run", "--diff", "--no-fold", "@work", "true"]);
+    assert_eq!(out.status.code(), Some(2));
+}

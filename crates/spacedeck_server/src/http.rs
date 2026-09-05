@@ -295,6 +295,7 @@ pub fn router_with_cockpit(
         .route("/api/v1/jobs", get(jobs))
         .route("/api/v1/jobs/{id}/logs", get(logs))
         .route("/api/v1/sync", get(sync_profiles))
+        .route("/api/v1/schema", get(schema))
         .route("/api/v1/run", post(run))
         .route("/api/v1/events", get(events))
         .with_state(api.clone());
@@ -370,6 +371,25 @@ async fn health() -> impl IntoResponse {
 /// from the local config — so a laptop showed its own profiles while acting on
 /// somebody else's fleet — and the browser cockpit, which has no local config
 /// at all, showed an empty tab. Same views, two targets, different answers.
+/// `GET /api/v1/schema`: the `spacedeck schema` document.
+///
+/// Behind the token like every other API request: the document names every
+/// verb and flag, which is a map of the surface, and a map is for the holder
+/// of the key.
+async fn schema(State(api): State<Api>, headers: HeaderMap) -> Response {
+    if let Err(response) = authorised(&headers, &api.token) {
+        return *response;
+    }
+    api.deck.note_usage(Face::Server, "schema");
+    match api.deck.schema() {
+        Some(schema) => Json(schema.as_ref().clone()).into_response(),
+        None => {
+            FaceError::Internal("the schema document was not attached to this server".to_owned())
+                .into_response()
+        }
+    }
+}
+
 async fn sync_profiles(State(api): State<Api>, headers: HeaderMap) -> Response {
     if let Err(response) = authorised(&headers, &api.token) {
         return *response;

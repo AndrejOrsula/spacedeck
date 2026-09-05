@@ -67,6 +67,88 @@ pub fn human(results: &[HostResult], no_fold: bool) {
     );
 }
 
+/// `run --diff`: the majority answer named, every other answer as a diff.
+///
+/// Only hosts that ran take part, as in [`human`]; an unreachable host has no
+/// answer to compare and is reported by name on stderr, as it is there.
+pub fn diff(json: bool, results: &[HostResult]) {
+    let ran: Vec<HostResult> = results
+        .iter()
+        .filter(|r| r.status != HostStatus::Unreachable)
+        .cloned()
+        .collect();
+    let report = spacedeck::diff::diff_folds(&fold_results(&ran));
+
+    if json {
+        // The envelope, with the report beside the results: `reference` and
+        // `diffs` are additive keys on the `run` envelope.
+        let envelope = spacedeck::contract::Envelope::new("run", results.to_vec());
+        let mut body = serde_json::to_value(&envelope).unwrap_or_default();
+        if let serde_json::Value::Object(map) = &mut body {
+            let (reference, diffs) = report.as_ref().map_or(
+                (
+                    serde_json::Value::Null,
+                    serde_json::Value::Array(Vec::new()),
+                ),
+                |report| {
+                    (
+                        serde_json::to_value(&report.reference).unwrap_or_default(),
+                        serde_json::to_value(&report.diffs).unwrap_or_default(),
+                    )
+                },
+            );
+            map.insert("reference".to_owned(), reference);
+            map.insert("diffs".to_owned(), diffs);
+        }
+        println!("{body}");
+        return;
+    }
+
+    if let Some(report) = &report {
+        let hosts = report.reference.hosts.len();
+        println!(
+            "{}: reference ({hosts} host(s){})",
+            report.reference.label,
+            report
+                .reference
+                .exit
+                .map_or_else(String::new, |e| format!(", exit {e}"))
+        );
+        for diff in &report.diffs {
+            print!("{}", diff.unified);
+            if diff.hunks == 0 {
+                // Same stdout, separate fold: the reason is the exit or stderr.
+                println!(
+                    "{}: same output, exit {}",
+                    diff.label,
+                    diff.exit.map_or_else(|| "-".to_owned(), |e| e.to_string())
+                );
+            }
+            for line in diff.stderr.trim_end_matches('\n').lines() {
+                eprintln!("{}: {line}", diff.label);
+            }
+        }
+        if report.diffs.is_empty() {
+            eprintln!("no differences");
+        }
+    }
+    for r in results {
+        if r.status == HostStatus::Unreachable {
+            if let Some(err) = &r.error {
+                eprintln!("{}: {err}", r.host);
+            }
+        }
+    }
+    for line in silent_failures(results) {
+        eprintln!("{line}");
+    }
+    let summary = Summary::of(results);
+    eprintln!(
+        "{} host(s): {} ok, {} failed, {} unreachable",
+        summary.total, summary.ok, summary.failed, summary.unreachable
+    );
+}
+
 /// Names the hosts that failed without saying anything.
 ///
 /// Folding keeps two hosts apart when their exit codes differ, so a command

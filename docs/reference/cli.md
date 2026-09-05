@@ -3,10 +3,12 @@
 Every command, flag and default of the `spacedeck` binary.
 
 **This page is generated.** The region below is written by
-`cargo dev generate-all --mode write` from `spacedeck_cli::Cli` itself, walked
-through `clap::CommandFactory` — the same type the binary parses with. A flag
-appears here because clap knows about it, not because anyone remembered. CI runs
-`--mode check`, so a page that has drifted from the code is a red build.
+`cargo dev generate-all --mode write` from the document `spacedeck schema`
+prints, which is itself `spacedeck_cli::Cli` walked through
+`clap::CommandFactory` — the same type the binary parses with. A flag appears
+here because clap knows about it, not because anyone remembered; what a verb
+prints and its example come from the same document. CI runs `--mode check`, so
+a page that has drifted from the code is a red build.
 
 Two things are deliberately absent: the `help` subcommand clap synthesises, which
 is not one of spacedeck's, and anything marked `hide`, which `--help` does not
@@ -58,6 +60,7 @@ $ spacedeck [OPTIONS] [COMMAND]
 | [`spacedeck shell`](#spacedeck-shell) | Open an interactive shell on one host |
 | [`spacedeck history`](#spacedeck-history) | What was run against the fleet, newest first |
 | [`spacedeck usage`](#spacedeck-usage) | Which verbs have been used lately, if counting is enabled |
+| [`spacedeck schema`](#spacedeck-schema) | Describe this command line as one JSON document |
 | [`spacedeck config`](#spacedeck-config) | Inspect and validate the configuration |
 | [`spacedeck plans`](#spacedeck-plans) | List or revoke the plan tokens waiting to be confirmed |
 | [`spacedeck completions`](#spacedeck-completions) | Print a shell's tab-completion script |
@@ -82,6 +85,12 @@ $ spacedeck status [OPTIONS] [SET]
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
 
+Prints: one result envelope under `--json`, or an NDJSON stream when there is something to report while it works.
+
+```console
+$ spacedeck status @work --json
+```
+
 ### `spacedeck gpus`
 
 GPU-focused view of the same data. GPU-less hosts are simply absent.
@@ -104,6 +113,12 @@ $ spacedeck gpus [OPTIONS] [SET]
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
 
+Prints: one result envelope under `--json`, or an NDJSON stream when there is something to report while it works.
+
+```console
+$ spacedeck gpus --free --json
+```
+
 ### `spacedeck run`
 
 Run a command on a set of hosts
@@ -118,6 +133,7 @@ $ spacedeck run [OPTIONS] [ARGV]...
 | `--stream` | Emit one NDJSON object per line as output arrives, rather than folding at the end<br><br>Default: `false` |
 | `--collect` | Gather all output and fold identical answers together. The default<br><br>Default: `false` |
 | `--no-fold` | Print every host's output separately instead of folding identical ones<br><br>Default: `false` |
+| `--diff` | Show every answer as a diff against the fleet's majority answer.<br><br>The reference is the largest fold, ties going to the one that exited 0; every other fold is a unified diff against it under its rangeset. The drift verb: `run @work --diff -- cat /etc/os-release` prints the host that differs and nothing else. Under `--json` the envelope carries `reference` and `diffs`.<br><br>Default: `false` |
 | `--timeout <DURATION>` | Give up on a host after this long, e.g. `30s` |
 | `--retries <RETRIES>` | Retry a host that was unreachable this many times<br><br>Default: `0` |
 | `--max-concurrent <N>` | Most hosts to operate on at once |
@@ -130,6 +146,12 @@ $ spacedeck run [OPTIONS] [ARGV]...
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
+
+Prints: one result envelope under `--json`, or an NDJSON stream when there is something to report while it works.
+
+```console
+$ spacedeck run @work uptime
+```
 
 ### `spacedeck ping`
 
@@ -148,6 +170,12 @@ $ spacedeck ping [OPTIONS] [SET]
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
+
+Prints: one result envelope under `--json`.
+
+```console
+$ spacedeck ping @all --accept-new
+```
 
 ### `spacedeck submit`
 
@@ -171,6 +199,12 @@ $ spacedeck submit [OPTIONS] <MANIFEST>
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
 
+Prints: one result envelope under `--json`, or an NDJSON stream when there is something to report while it works.
+
+```console
+$ spacedeck submit sweep.toml --token my-unique-token
+```
+
 ### `spacedeck jobs`
 
 List jobs across the fleet
@@ -192,6 +226,12 @@ $ spacedeck jobs [OPTIONS] [SET]
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
 
+Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
+
+```console
+$ spacedeck jobs --json
+```
+
 ### `spacedeck job`
 
 Show one job
@@ -208,6 +248,12 @@ $ spacedeck job [OPTIONS] <ID>
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
+
+Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
+
+```console
+$ spacedeck job <id> --json
+```
 
 ### `spacedeck logs`
 
@@ -229,6 +275,12 @@ $ spacedeck logs [OPTIONS] <ID>
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
 
+Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
+
+```console
+$ spacedeck logs <id> --offset 0 --json
+```
+
 ### `spacedeck tail`
 
 Follow a job's log
@@ -248,6 +300,12 @@ $ spacedeck tail [OPTIONS] <ID>
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
+
+Prints: an NDJSON stream, with or without `--json`.
+
+```console
+$ spacedeck tail <id>
+```
 
 ### `spacedeck cancel`
 
@@ -271,6 +329,12 @@ $ spacedeck cancel [OPTIONS] <ID|--manifest <MANIFEST_ID>|--gang <GANG_ID>|--all
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
 
+Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
+
+```console
+$ spacedeck cancel <id>
+```
+
 ### `spacedeck sync`
 
 Run a named sync profile
@@ -289,6 +353,12 @@ $ spacedeck sync [OPTIONS] <PROFILE>
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
+
+Prints: one result envelope under `--json`, or an NDJSON stream when there is something to report while it works.
+
+```console
+$ spacedeck sync checkpoints --plan
+```
 
 ### `spacedeck resume`
 
@@ -310,6 +380,12 @@ $ spacedeck resume [OPTIONS] <MANIFEST-ID>
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
 
+Prints: one result envelope under `--json`, or an NDJSON stream when there is something to report while it works.
+
+```console
+$ spacedeck resume <manifest-id>
+```
+
 ### `spacedeck mcp`
 
 Serve the MCP tool interface to callers
@@ -325,6 +401,12 @@ $ spacedeck mcp [OPTIONS]
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
+
+Prints: nothing on stdout; `--json` does not apply.
+
+```console
+$ spacedeck mcp --stdio
+```
 
 ### `spacedeck tui`
 
@@ -342,6 +424,12 @@ $ spacedeck tui [OPTIONS]
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
+
+Prints: nothing on stdout; `--json` does not apply.
+
+```console
+$ spacedeck tui
+```
 
 ### `spacedeck serve`
 
@@ -362,6 +450,12 @@ $ spacedeck serve [OPTIONS]
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
 
+Prints: nothing on stdout; `--json` does not apply.
+
+```console
+$ spacedeck serve --addr 127.0.0.1:7878
+```
+
 ### `spacedeck watch`
 
 Attach supervision to a running gang
@@ -379,6 +473,12 @@ $ spacedeck watch [OPTIONS] <GANG-ID>
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
+
+Prints: an NDJSON stream, with or without `--json`.
+
+```console
+$ spacedeck watch <gang-id>
+```
 
 ### `spacedeck sessions`
 
@@ -398,6 +498,12 @@ $ spacedeck sessions [OPTIONS] [SET]
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
 
+Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
+
+```console
+$ spacedeck sessions @work --json
+```
+
 ### `spacedeck peek`
 
 Read a session's visible pane without attaching to it
@@ -415,6 +521,12 @@ $ spacedeck peek [OPTIONS] <HOST/SESSION>
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
+
+Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
+
+```console
+$ spacedeck peek <host> --json
+```
 
 ### `spacedeck watch-session`
 
@@ -434,6 +546,12 @@ $ spacedeck watch-session [OPTIONS] <HOST/SESSION>
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
 
+Prints: an NDJSON stream, with or without `--json`.
+
+```console
+$ spacedeck watch-session <host>
+```
+
 ### `spacedeck attach`
 
 Print the command that attaches a terminal to a session
@@ -451,6 +569,12 @@ $ spacedeck attach [OPTIONS] <HOST[/SESSION]>
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
 
+Prints: text for a person or a shell; `--json` does not apply.
+
+```console
+$ spacedeck attach <host>
+```
+
 ### `spacedeck shell`
 
 Open an interactive shell on one host
@@ -466,6 +590,12 @@ $ spacedeck shell [OPTIONS] <HOST>
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
+
+Prints: nothing on stdout; `--json` does not apply.
+
+```console
+$ spacedeck shell edge
+```
 
 ### `spacedeck history`
 
@@ -487,6 +617,12 @@ $ spacedeck history [OPTIONS]
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
 
+Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
+
+```console
+$ spacedeck history --limit 10 --json
+```
+
 ### `spacedeck usage`
 
 Which verbs have been used lately, if counting is enabled
@@ -502,6 +638,35 @@ $ spacedeck usage [OPTIONS]
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
+
+Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
+
+```console
+$ spacedeck usage --days 30 --json
+```
+
+### `spacedeck schema`
+
+Describe this command line as one JSON document.
+
+Every verb with its arguments, flags, defaults and possible values; which of the two machine-readable shapes each verb prints and the JSON Schema of those shapes; the exit codes; and one example per verb. Read it once instead of `--help` many times. The same document is the MCP resource `spacedeck://schema` and `GET /api/v1/schema` on `serve`.
+
+```console
+$ spacedeck schema [OPTIONS]
+```
+
+| Option | Description |
+|--------|-------------|
+| `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
+| `--json` | Emit machine-readable output<br><br>Default: `false` |
+| `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
+| `-h, --help` | Print help (see a summary with '-h') |
+
+Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
+
+```console
+$ spacedeck schema
+```
 
 ### `spacedeck config`
 
@@ -543,6 +708,12 @@ $ spacedeck config check [OPTIONS]
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
 
+Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
+
+```console
+$ spacedeck config check --no-probe
+```
+
 #### `spacedeck config sets`
 
 List every host-set expression this configuration accepts.
@@ -560,6 +731,12 @@ $ spacedeck config sets [OPTIONS]
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
 
+Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
+
+```console
+$ spacedeck config sets --json
+```
+
 #### `spacedeck config profiles`
 
 List the sync profile names
@@ -574,6 +751,12 @@ $ spacedeck config profiles [OPTIONS]
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
+
+Prints: text for a person or a shell; `--json` does not apply.
+
+```console
+$ spacedeck config profiles
+```
 
 #### `spacedeck config hosts`
 
@@ -592,6 +775,12 @@ $ spacedeck config hosts [OPTIONS] [SET]
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
 
+Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
+
+```console
+$ spacedeck config hosts @work --json
+```
+
 #### `spacedeck config print`
 
 Print the configuration as spacedeck understands it
@@ -606,6 +795,12 @@ $ spacedeck config print [OPTIONS]
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
+
+Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
+
+```console
+$ spacedeck config print --json
+```
 
 #### `spacedeck config init`
 
@@ -623,6 +818,12 @@ $ spacedeck config init [OPTIONS]
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
+
+Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
+
+```console
+$ spacedeck config init --write
+```
 
 ### `spacedeck plans`
 
@@ -659,6 +860,12 @@ $ spacedeck plans list [OPTIONS]
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
 
+Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
+
+```console
+$ spacedeck plans list --json
+```
+
 #### `spacedeck plans revoke`
 
 Refuse a token from here on
@@ -675,6 +882,12 @@ $ spacedeck plans revoke [OPTIONS] <TOKEN>
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
 
+Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
+
+```console
+$ spacedeck plans revoke <token>
+```
+
 ### `spacedeck completions`
 
 Print a shell's tab-completion script
@@ -690,6 +903,12 @@ $ spacedeck completions [OPTIONS] <SHELL>
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
+
+Prints: text for a person or a shell; `--json` does not apply.
+
+```console
+$ spacedeck completions fish
+```
 
 <!-- End auto-generated cli -->
 

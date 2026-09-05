@@ -52,8 +52,45 @@ impl GeneratedDoc for McpReference {
         for tool in &tools {
             render_tool(&mut out, tool)?;
         }
+        render_resources(&mut out)?;
         Ok(out)
     }
+}
+
+/// The resources, from the same function `resources/list` answers from.
+fn render_resources(out: &mut String) -> Result<()> {
+    let resources = spacedeck_server::mcp::resource_manifest();
+    if resources.is_empty() {
+        return Err(Error::unclassifiable(
+            GENERATOR,
+            "the face advertises no resources, which cannot be right".to_owned(),
+        ));
+    }
+    let _ = writeln!(out, "## The resources\n");
+    let _ = writeln!(
+        out,
+        "Read with `resources/read`; listed by `resources/list` from the same table.\n"
+    );
+    let _ = writeln!(out, "| URI | Type | What it holds |");
+    let _ = writeln!(out, "|-----|------|---------------|");
+    for resource in &resources {
+        let description = resource.description.as_deref().unwrap_or_default();
+        if description.is_empty() {
+            return Err(Error::unclassifiable(
+                GENERATOR,
+                format!("resource {} has no description", resource.uri),
+            ));
+        }
+        let _ = writeln!(
+            out,
+            "| `{}` | `{}` | {} |",
+            resource.uri,
+            resource.mime_type.as_deref().unwrap_or("text/plain"),
+            escape(&description.split_whitespace().collect::<Vec<_>>().join(" ")),
+        );
+    }
+    out.push('\n');
+    Ok(())
 }
 
 /// The table of contents, which is also the answer to "what can this thing do".
@@ -238,6 +275,15 @@ mod tests {
         ] {
             assert!(page.contains(&format!("### `{tool}`")), "{tool} is missing");
         }
+    }
+
+    #[test]
+    fn the_schema_resource_is_on_the_page() {
+        let page = McpReference.render().unwrap();
+        assert!(
+            page.contains("| `spacedeck://schema` | `application/json` |"),
+            "{page}"
+        );
     }
 
     #[test]

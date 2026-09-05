@@ -264,4 +264,12 @@ What a sync profile would transfer, without transferring it.
 | `plan_token` | `string` | no | A token from a previous call's plan. |
 | `profile` | `string` | yes | Profile name, as declared under `[sync.<name>]`. |
 
+## The resources
+
+Read with `resources/read`; listed by `resources/list` from the same table.
+
+| URI | Type | What it holds |
+|-----|------|---------------|
+| `spacedeck://schema` | `application/json` | Every verb of the `spacedeck` binary with its arguments, flags and defaults; which of the two machine-readable shapes each prints and the JSON Schema of those shapes; the exit codes; one example per verb. The same document `spacedeck schema` prints and `GET /api/v1/schema` serves. |
+
 <!-- End auto-generated mcp -->

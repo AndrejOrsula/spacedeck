@@ -41,7 +41,11 @@
 //! than one that is missing, because absence is discoverable and a lie is not.
 
 use rmcp::handler::server::wrapper::{Json, Parameters};
-use rmcp::model::{Implementation, ProtocolVersion, ServerCapabilities, ServerInfo};
+use rmcp::model::{
+    Implementation, ListResourcesResult, PaginatedRequestParams, ProtocolVersion,
+    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
+    ResourceContents, ServerCapabilities, ServerInfo,
+};
 use rmcp::{ErrorData, ServerHandler};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1414,6 +1418,26 @@ impl Spacedeck {
     }
 }
 
+/// The URI of the schema resource.
+pub const SCHEMA_RESOURCE_URI: &str = "spacedeck://schema";
+
+/// Every resource this face advertises, without starting a server.
+///
+/// The reference page lists these from the same function `resources/list`
+/// answers from, for the reason [`tool_manifest`] gives.
+#[must_use]
+pub fn resource_manifest() -> Vec<Resource> {
+    vec![Resource::new(SCHEMA_RESOURCE_URI, "schema")
+        .with_title("The command line, described")
+        .with_description(
+            "Every verb of the `spacedeck` binary with its arguments, flags and \
+             defaults; which of the two machine-readable shapes each prints and the \
+             JSON Schema of those shapes; the exit codes; one example per verb. The \
+             same document `spacedeck schema` prints and `GET /api/v1/schema` serves.",
+        )
+        .with_mime_type("application/json")]
+}
+
 /// Every tool this face advertises, without starting a server or touching a
 /// fleet.
 ///
@@ -1457,13 +1481,57 @@ impl ServerHandler for Spacedeck {
         router.call(tcc).await
     }
 
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<ListResourcesResult, ErrorData> {
+        Ok(ListResourcesResult::with_all_items(resource_manifest()))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<ReadResourceResponse, ErrorData> {
+        if request.uri != SCHEMA_RESOURCE_URI {
+            return Err(ErrorData::resource_not_found(
+                format!("no resource at {}", request.uri),
+                None,
+            ));
+        }
+        self.note_usage(Face::Mcp, "schema");
+        let Some(schema) = self.schema() else {
+            // Listed and unreadable would be a lie; this is the one face that
+            // can be built without the document, and it says so by name.
+            return Err(ErrorData::internal_error(
+                "the schema document was not attached to this server".to_owned(),
+                None,
+            ));
+        };
+        let text = serde_json::to_string(schema.as_ref())
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        Ok(
+            ReadResourceResult::new(vec![ResourceContents::TextResourceContents {
+                uri: SCHEMA_RESOURCE_URI.to_owned(),
+                mime_type: Some("application/json".to_owned()),
+                text,
+                meta: None,
+            }])
+            .into(),
+        )
+    }
+
     fn get_info(&self) -> ServerInfo {
         let mut identity = Implementation::from_build_env();
         "spacedeck".clone_into(&mut identity.name);
         spacedeck::VERSION.clone_into(&mut identity.version);
         let mut info = ServerInfo::default();
         info.protocol_version = ProtocolVersion::LATEST;
-        info.capabilities = ServerCapabilities::builder().enable_tools().build();
+        info.capabilities = ServerCapabilities::builder()
+            .enable_tools()
+            .enable_resources()
+            .build();
         info.server_info = identity;
         info.instructions = Some(
             "Command deck for a personal compute fleet.\n\n\

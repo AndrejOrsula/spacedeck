@@ -27,12 +27,15 @@ path = "src/main.rs"
 doc = false
 
 [dependencies]
-spacedeck = { workspace = true, features = ["system"] }
+spacedeck = { workspace = true, features = ["system", "schema"] }
 spacedeck_server.workspace = true
 spacedeck_tui = { workspace = true, features = ["native", "http"] }
 
 clap.workspace = true
 clap_complete.workspace = true
+# `spacedeck schema` renders the contract types' JSON Schema alongside the
+# clap tree; the derives live in the core behind its `schema` feature.
+schemars.workspace = true
 futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true

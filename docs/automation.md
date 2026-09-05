@@ -55,6 +55,20 @@ the jobs take, and you want the placements as they happen — that is a stream.
 and answer in one envelope. Test the first line: an object with a `type` is the
 head of a stream, and one without it is the whole answer.
 
+## Ask it to describe itself
+
+```console
+$ spacedeck schema
+```
+
+One JSON document: every verb with its arguments, flags, defaults and possible
+values; which of the two shapes it prints and the JSON Schema of both; the
+exit-code table below; one example per verb. It is walked out of the same
+parser the binary uses, so it cannot say something `--help` does not, and it
+needs no inventory. Over MCP the same document is the resource
+`spacedeck://schema`; over `serve` it is `GET /api/v1/schema`. Read it once
+instead of `--help` many times.
+
 ## Exit codes classify spacedeck, never the payload
 
 | Code | Meaning |
@@ -111,6 +125,13 @@ Two rules about that loop:
 `run` folds identical answers together, so ten Queues agreeing costs one string
 and a rangeset rather than ten copies. Use `--no-fold` only when you genuinely
 need per-host output.
+
+`run --diff` goes one step further: the largest fold is the reference, ties
+going to the one that exited 0, and every other fold is a unified diff against
+it under its rangeset. `run @work --diff -- cat /etc/os-release` prints the
+host that differs and the lines it differs on, and nothing else. Under
+`--json` the envelope gains `reference` and `diffs[]`, each diff with its
+`label`, `hosts`, `exit`, `hunks` and the `unified` text.
 
 ## Say what you mean about hosts
 
