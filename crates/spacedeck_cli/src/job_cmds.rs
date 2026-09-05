@@ -404,6 +404,14 @@ fn ambiguous(prefix: &str, matches: &[(String, JobId, JobStatus)]) -> String {
 /// Prints a drain's progress as it happens.
 struct Printer {
     json: bool,
+    /// The manifest being drained, for the ledger line.
+    manifest: Option<String>,
+    /// Where the ledger line goes, when there is a state directory.
+    ///
+    /// Written here, on the client that saw the transition, for the reason
+    /// the hook fires here: the target's job directory is pruned, and this
+    /// is the moment and the machine that knows the job ended.
+    ledger: Option<spacedeck::ledger::Ledger>,
     /// The argv to run locally when a job reaches a terminal state.
     ///
     /// Empty unless `[hooks] job_done` is configured, which is the ordinary
@@ -461,6 +469,16 @@ impl DrainObserver for Printer {
                 "done    {}  {}  {}",
                 outcome.id, outcome.host, outcome.status
             );
+        }
+        if let Some(ledger) = &self.ledger {
+            let entry = spacedeck::ledger::LedgerEntry::of(
+                outcome,
+                self.manifest.as_deref(),
+                spacedeck::ring::now_unix_ms(),
+            );
+            if let Err(e) = ledger.append(&entry) {
+                eprintln!("spacedeck: could not write the ledger line: {e}");
+            }
         }
         if let Some(problem) = spacedeck::inventory::fire_hook(
             &self.job_done,
@@ -600,6 +618,8 @@ pub async fn submit(
     let client = JobClient::new(&transport);
     let observer = Printer {
         json: cli.json,
+        manifest: Some(manifest.manifest.name.clone()),
+        ledger: spacedeck::ledger::Ledger::discover(),
         job_done: config.hooks.job_done.clone(),
         hook_reported: std::sync::atomic::AtomicBool::new(false),
     };
@@ -2318,6 +2338,8 @@ pub async fn resume(
     };
     let observer = Printer {
         json: cli.json,
+        manifest: Some(manifest.manifest.name.clone()),
+        ledger: spacedeck::ledger::Ledger::discover(),
         job_done: config.hooks.job_done.clone(),
         hook_reported: std::sync::atomic::AtomicBool::new(false),
     };
@@ -3177,6 +3199,8 @@ command = ["true"]
             host: "here".to_owned(),
             tag: None,
             status,
+            slots: 1,
+            placed_at_unix_ms: 0,
         };
         let mut finished = Vec::new();
         for _ in 0..succeeded {

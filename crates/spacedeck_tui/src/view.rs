@@ -288,6 +288,12 @@ fn draw_fleet(frame: &mut Frame, area: Rect, app: &App) {
                     .map_or_else(|| "-".to_owned(), |l| format!("{:.2}", l[0])),
                 memory(sample),
                 gpus(sample),
+                // The ring's last points as a row of bars, a space where the
+                // host was down: a gap, not a zero it never reported.
+                app.trends
+                    .get(&sample.host)
+                    .map(|series| spacedeck::ring::sparkline(series))
+                    .unwrap_or_default(),
             ];
             if app.show_free {
                 // Slots are a lease fact rather than a telemetry one, so this
@@ -313,8 +319,9 @@ fn draw_fleet(frame: &mut Frame, area: Rect, app: &App) {
         Constraint::Length(7),
         Constraint::Length(14),
         Constraint::Min(10),
+        Constraint::Length(u16::try_from(spacedeck::ring::TREND_POINTS).unwrap_or(12)),
     ];
-    let mut header_cells = vec!["host", "state", "load", "memory", "gpu"];
+    let mut header_cells = vec!["host", "state", "load", "memory", "gpu", "trend"];
     if app.show_free {
         widths.push(Constraint::Length(6));
         header_cells.push("free");
@@ -1490,6 +1497,17 @@ mod tests {
         let screen = screen(&app);
         assert!(screen.contains("queue[1-10]"), "{screen}");
         assert!(screen.contains("Linux aarch64"), "{screen}");
+    }
+
+    #[test]
+    fn the_fleet_trend_shows_a_gap_where_the_host_was_down() {
+        let mut app = App::new(Vec::new());
+        app.absorb_fleet(vec![sample("queue1", true)]);
+        app.trends
+            .insert("queue1".to_owned(), vec![Some(1), None, Some(3)]);
+        let screen = screen(&app);
+        assert!(screen.contains("trend"), "{screen}");
+        assert!(screen.contains("▃ █"), "{screen}");
     }
 
     #[test]

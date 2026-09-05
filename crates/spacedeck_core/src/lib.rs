@@ -19,6 +19,7 @@ pub mod env;
 pub mod hostset;
 pub mod inventory;
 pub mod render;
+pub mod ring;
 
 // The job layer is model-and-strings only: manifests parse and expand, job
 // state is a type, and the target-side recipe is generated text. None of it
@@ -49,6 +50,8 @@ pub mod exec;
 pub mod fanout;
 #[cfg(feature = "system")]
 pub mod jobs;
+#[cfg(feature = "system")]
+pub mod ledger;
 #[cfg(feature = "system")]
 pub mod schedule;
 // Behind the feature because it reads `~/.ssh/config` through `ssh`, which is

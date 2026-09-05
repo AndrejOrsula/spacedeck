@@ -181,6 +181,11 @@ pub struct JobOutcome {
     pub tag: Option<String>,
     /// How it ended.
     pub status: JobStatus,
+    /// Slots it holds, for the ledger.
+    pub slots: u32,
+    /// When this client placed it, milliseconds since the Unix epoch on this
+    /// client's clock — the start of the wall time the ledger charges.
+    pub placed_at_unix_ms: u64,
 }
 
 /// The result of draining a manifest.
@@ -469,6 +474,8 @@ async fn place_round(
                     host: host_name,
                     tag: rendered.tag,
                     status: JobStatus::Launching,
+                    slots: job.slots,
+                    placed_at_unix_ms: crate::ring::now_unix_ms(),
                 };
                 observer.placed(&outcome);
                 state.in_flight.insert(id, outcome);
@@ -836,6 +843,8 @@ mod tests {
             host: "a".to_owned(),
             tag: None,
             status,
+            slots: 1,
+            placed_at_unix_ms: 0,
         };
         let report = DrainReport {
             finished: vec![

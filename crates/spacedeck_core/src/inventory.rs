@@ -271,6 +271,16 @@ pub struct Defaults {
     /// Telemetry cache lifetime.
     #[serde(default = "default_sampler_ttl", with = "duration_str")]
     pub sampler_ttl: Duration,
+    /// Samples kept per host in the telemetry ring under the state directory.
+    ///
+    /// Every fresh probe — a `status` or `gpus` call, the cockpit's refresh,
+    /// a placement preference's sample — appends one point per host, and the
+    /// ring keeps the last this many. There is no daemon, so the window is
+    /// as dense as those calls make it; `gpus --idle` says how many samples
+    /// it judged from. The default holds a day of five-minute samples. Zero
+    /// keeps nothing.
+    #[serde(default = "default_ring_samples")]
+    pub ring_samples: u32,
     /// Environment variable names lifted from the client environment into job
     /// environments.
     ///
@@ -311,6 +321,7 @@ impl Default for Defaults {
             handshake_timeout: default_handshake_timeout(),
             command_timeout: default_command_timeout(),
             sampler_ttl: default_sampler_ttl(),
+            ring_samples: default_ring_samples(),
             env_passthrough: Vec::new(),
             job_retention_days: default_job_retention_days(),
             state_root: None,
@@ -332,6 +343,10 @@ fn default_command_timeout() -> Duration {
 }
 fn default_sampler_ttl() -> Duration {
     Duration::from_secs(5)
+}
+
+fn default_ring_samples() -> u32 {
+    288
 }
 
 /// Blast-radius caps. A face may lower these, never raise them.

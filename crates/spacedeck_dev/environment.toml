@@ -29,8 +29,10 @@ Where the configuration lives, when `$SPACEDECK_CONFIG` is unset. Falls back to 
 scope = "user"
 origin = "read"
 summary = """
-Where the audit log (`spacedeck/audit.jsonl`), the plan store and the read-path \
-counter (`spacedeck/usage.tsv`) live. Falls back to `$HOME/.local/state`."""
+Where the audit log (`spacedeck/audit.jsonl`), the plan store, the read-path \
+counter (`spacedeck/usage.tsv`), the telemetry ring (`spacedeck/telemetry/`) \
+and the ledger (`spacedeck/ledger.jsonl`) live. Falls back to \
+`$HOME/.local/state`."""
 
 [vars.HOME]
 scope = "user"

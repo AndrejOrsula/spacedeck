@@ -255,7 +255,7 @@ impl AuditLog {
 /// Read from the kernel rather than from `$HOSTNAME`, which a shell may not
 /// export and which anything can set. `unknown` rather than a guess when it
 /// cannot be read: a wrong name in an audit log is worse than an absent one.
-fn local_hostname() -> String {
+pub(crate) fn local_hostname() -> String {
     for path in ["/proc/sys/kernel/hostname", "/etc/hostname"] {
         if let Ok(name) = std::fs::read_to_string(path) {
             let name = name.trim();

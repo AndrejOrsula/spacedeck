@@ -37,6 +37,7 @@ connect_timeout = "15s"
 handshake_timeout = "10s"
 command_timeout = "0"
 sampler_ttl = "5s"
+ring_samples = 288
 env_passthrough = []
 job_retention_days = 7
 
@@ -82,6 +83,7 @@ Parsed by `Defaults` (`crates/spacedeck_core/src/inventory.rs`).
 | `handshake_timeout` | `Duration` | How long the SSH handshake may take after the dial succeeded.<br><br>Its own bound because a loaded machine accepts instantly and then takes its time over key exchange. Sharing `connect_timeout` made a busy host report as unreachable, and the memo then held that verdict for three times the timeout. |
 | `command_timeout` | `Duration` | How long a remote command may run; zero means unlimited. |
 | `sampler_ttl` | `Duration` | Telemetry cache lifetime. |
+| `ring_samples` | `u32` | Samples kept per host in the telemetry ring under the state directory.<br><br>Every fresh probe — a `status` or `gpus` call, the cockpit's refresh, a placement preference's sample — appends one point per host, and the ring keeps the last this many. There is no daemon, so the window is as dense as those calls make it; `gpus --idle` says how many samples it judged from. The default holds a day of five-minute samples. Zero keeps nothing. |
 | `env_passthrough` | `Vec<String>` | Environment variable names lifted from the client environment into job environments.<br><br>Values travel as channel data on stdin, never in argv. |
 | `job_retention_days` | `u32` | Days a finished job's directory is kept on the target. Zero never prunes.<br><br>The architecture promises that "job dirs older than a retention window are garbage-collected on next contact", and for a long time there was no window and no collection: every target accumulated every job it had ever run, logs and all — and each directory holds the mode-0600 `env` file, so a forwarded secret sat at rest indefinitely on every machine.<br><br>Collection happens on `submit` and on `jobs`. Submit alone was not enough: a fleet nobody submits to any more is precisely the one where directories sit untouched, which is the case the window exists for. Not on the drain's own poll loop, which runs every few seconds and would pay for a sweep each time.<br><br>Whole days because the check is `find -mtime`, which is POSIX where `-mmin` is not. |
 | `state_root` | `String` | Fleet-wide base directory for job state, overriding `~/.local/state`.<br><br>A per-host `state_root` wins over this. |

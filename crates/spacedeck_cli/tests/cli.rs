@@ -789,3 +789,97 @@ fn run_diff_answers_with_the_envelope_plus_a_reference_and_diffs() {
     let out = spacedeck(&["run", "--diff", "--no-fold", "@work", "true"]);
     assert_eq!(out.status.code(), Some(2));
 }
+
+#[test]
+fn the_ring_readers_answer_from_an_empty_state_directory() {
+    let dir = state_dir().join("empty-ring");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // No sweep has run here, so there is no summary to print — and nothing is
+    // printed rather than a stale or invented figure.
+    let out = spacedeck_with_state(&dir, &["status", "--last"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(stdout(&out), "");
+    let out = spacedeck_with_state(&dir, &["--json", "status", "--last"]);
+    let body: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(body["command"], "status");
+    assert!(body["last"].is_null(), "{body}");
+
+    // No samples, so no verdict, and the count says so per host.
+    let out = spacedeck_with_state(&dir, &["--json", "gpus", "--idle", "24h", "edge"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(body["command"], "gpus");
+    assert_eq!(body["window_s"], 86_400);
+    assert_eq!(body["results"][0]["host"], "edge");
+    assert_eq!(body["results"][0]["samples"], 0);
+    assert_eq!(body["results"][0]["idle"], serde_json::json!([]));
+
+    // The two readers belong to their own verbs.
+    assert_eq!(
+        spacedeck_with_state(&dir, &["status", "--idle", "1h"])
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        spacedeck_with_state(&dir, &["gpus", "--last"])
+            .status
+            .code(),
+        Some(2)
+    );
+
+    // An empty ledger is an empty answer, not an error.
+    let out = spacedeck_with_state(&dir, &["--json", "ledger", "--by", "host"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(body["command"], "ledger");
+    assert_eq!(body["by"], "host");
+    assert_eq!(body["totals"], serde_json::json!([]));
+}
+
+#[test]
+fn a_sweep_that_reaches_nothing_still_leaves_a_summary_and_no_points_to_judge() {
+    let dir = state_dir().join("ghost-ring");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // `status` on an empty ring is unchanged: the same envelope as before the
+    // ring existed, and the sweep is what fills it.
+    let out = spacedeck_with_state(&dir, &["--json", "status", "ghost[1-2]"]);
+    assert_eq!(out.status.code(), Some(3));
+    let body: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(body["command"], "status");
+    assert_eq!(body["hosts"].as_array().unwrap().len(), 2);
+    assert!(
+        body.get("trends").is_none(),
+        "the CLI envelope did not grow a key: {body}"
+    );
+
+    // Two unreachable hosts: the summary says so, and their points are gaps.
+    let out = spacedeck_with_state(&dir, &["--json", "status", "--last"]);
+    let body: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(body["last"]["total"], 2);
+    assert_eq!(body["last"]["unreachable"], 2);
+    let out = spacedeck_with_state(&dir, &["--json", "gpus", "--idle", "1h", "ghost1"]);
+    let body: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(
+        body["results"][0]["samples"], 0,
+        "an unreachable point is not a sample: {body}"
+    );
+}

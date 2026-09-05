@@ -393,6 +393,9 @@ pub struct App {
     pub filter: String,
     /// The last fleet snapshot.
     pub hosts: Vec<HostSample>,
+    /// The trend behind each host, from the telemetry ring: activity per
+    /// point, oldest first, `None` where the host was down.
+    pub trends: crate::ops::Trends,
     /// Free capacity per host, once `f` has asked for it.
     pub free_slots: BTreeMap<String, u32>,
     /// Whether the fleet table shows the free-slots column.

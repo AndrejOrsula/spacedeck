@@ -432,7 +432,7 @@ async fn fleet(
         Ok(hosts) => hosts,
         Err(error) => return error.into_response(),
     };
-    let telemetry = spacedeck::telemetry::Sampler::new(api.deck.config().defaults.sampler_ttl);
+    let telemetry = api.deck.sampler();
     let samples = telemetry
         .sample(
             api.deck.transport(),
@@ -440,6 +440,9 @@ async fn fleet(
             api.deck.config().defaults.max_concurrent,
         )
         .await;
+    // The trend behind each row, from the ring this sweep just appended to,
+    // so the web cockpit draws the same sparkline the terminal one does.
+    let trends = api.deck.trends(&hosts);
     // Reachability, not a constant. This said `ok: true` for a fleet with
     // three machines down, while `spacedeck status --json` over the same core
     // said `false` and exited 3 — so the cockpit's own fleet view could not
@@ -453,6 +456,7 @@ async fn fleet(
         "ok": unreachable == 0,
         "command": "status",
         "results": samples,
+        "trends": trends,
         "summary": {
             "total": samples.len(),
             "reachable": samples.len() - unreachable,
@@ -686,7 +690,7 @@ async fn events(State(api): State<Api>, headers: HeaderMap, upgrade: WebSocketUp
 async fn stream_events(api: Api, mut socket: axum::extract::ws::WebSocket) {
     use axum::extract::ws::Message;
 
-    let telemetry = spacedeck::telemetry::Sampler::new(api.deck.config().defaults.sampler_ttl);
+    let telemetry = api.deck.sampler();
     let Ok(hosts) = api.deck.hosts("@all") else {
         return;
     };

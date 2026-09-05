@@ -149,6 +149,147 @@ pub fn diff(json: bool, results: &[HostResult]) {
     );
 }
 
+/// One host's idle verdict, for `gpus --idle`.
+pub struct IdleRow {
+    /// The host.
+    pub host: String,
+    /// Reachable samples in the window.
+    pub samples: usize,
+    /// The cards that stayed idle.
+    pub idle: Vec<spacedeck::ring::IdleGpu>,
+}
+
+/// `gpus --idle`.
+pub fn idle(json: bool, rows: &[IdleRow], window: std::time::Duration, threshold: u32) {
+    if json {
+        envelope(&serde_json::json!({
+            "schema": spacedeck::contract::SCHEMA,
+            "ok": true,
+            "command": "gpus",
+            "window_s": window.as_secs(),
+            "idle_threshold_pct": threshold,
+            "results": rows.iter().map(|row| serde_json::json!({
+                "host": row.host,
+                "samples": row.samples,
+                "idle": row.idle,
+            })).collect::<Vec<_>>(),
+        }));
+        return;
+    }
+    let mut any = false;
+    println!(
+        "{:<16} {:>4} {:>8} {:>8}  window",
+        "host", "gpu", "samples", "max"
+    );
+    for row in rows {
+        for gpu in &row.idle {
+            any = true;
+            println!(
+                "{:<16} {:>4} {:>8} {:>7}%  {}s at or under {threshold}%",
+                row.host,
+                gpu.index,
+                gpu.samples,
+                gpu.max_util,
+                window.as_secs(),
+            );
+        }
+    }
+    if !any {
+        let sampled = rows.iter().filter(|r| r.samples > 0).count();
+        eprintln!(
+            "no idle GPU in the window: {sampled} of {} host(s) have samples in it",
+            rows.len()
+        );
+    }
+}
+
+/// `status --last`.
+pub fn last(json: bool, summary: Option<&spacedeck::ring::SweepSummary>) {
+    if json {
+        envelope(&serde_json::json!({
+            "schema": spacedeck::contract::SCHEMA,
+            "ok": true,
+            "command": "status",
+            "last": summary,
+        }));
+        return;
+    }
+    if let Some(summary) = summary {
+        println!("{}", summary.glyphs());
+    }
+}
+
+/// `spacedeck ledger`.
+pub fn ledger(
+    json: bool,
+    entries: &[spacedeck::ledger::LedgerEntry],
+    by: spacedeck::ledger::By,
+    days: u32,
+    jobs: bool,
+    path: &std::path::Path,
+) {
+    let rows = spacedeck::ledger::tally(entries, by);
+    if json {
+        envelope(&serde_json::json!({
+            "schema": spacedeck::contract::SCHEMA,
+            "ok": true,
+            "command": "ledger",
+            "days": days,
+            "by": match by {
+                spacedeck::ledger::By::Manifest => "manifest",
+                spacedeck::ledger::By::Actor => "actor",
+                spacedeck::ledger::By::Host => "host",
+            },
+            "totals": rows,
+            "jobs": if jobs { serde_json::to_value(entries).unwrap_or_default() } else { serde_json::Value::Null },
+        }));
+        return;
+    }
+    if entries.is_empty() {
+        println!(
+            "no job was seen ending in the last {days} day(s) ({})",
+            path.display()
+        );
+        return;
+    }
+    if jobs {
+        println!(
+            "{:<24} {:<28} {:<14} {:<12} {:>5} {:>8} {:>10}",
+            "at", "job", "host", "status", "slots", "wall", "slot-h"
+        );
+        for entry in entries {
+            println!(
+                "{:<24} {:<28} {:<14} {:<12} {:>5} {:>7}s {:>10.2}",
+                entry.at,
+                entry.job_id,
+                entry.host,
+                entry.status,
+                entry.slots,
+                entry.wall_s,
+                entry.slot_hours
+            );
+        }
+        return;
+    }
+    println!(
+        "{:<28} {:>5} {:>5} {:>10}  last {days} day(s)",
+        match by {
+            spacedeck::ledger::By::Manifest => "manifest",
+            spacedeck::ledger::By::Actor => "actor",
+            spacedeck::ledger::By::Host => "host",
+        },
+        "jobs",
+        "ok",
+        "slot-h"
+    );
+    for row in rows {
+        println!(
+            "{:<28} {:>5} {:>5} {:>10.2}",
+            row.key, row.jobs, row.succeeded, row.slot_hours
+        );
+    }
+}
+
 /// Names the hosts that failed without saying anything.
 ///
 /// Folding keeps two hosts apart when their exit codes differ, so a command

@@ -53,7 +53,7 @@ use spacedeck::audit::{AuditEntry, Face};
 use spacedeck::contract::Summary;
 use spacedeck::job::JobId;
 use spacedeck::jobs::JobClient;
-use spacedeck::schedule::{self, DrainOptions, SilentObserver};
+use spacedeck::schedule::{self, DrainObserver, DrainOptions, JobOutcome};
 use spacedeck::Manifest;
 
 use crate::state::{FaceError, Spacedeck};
@@ -262,7 +262,7 @@ impl Spacedeck {
         Parameters(args): Parameters<HostsArgs>,
     ) -> Result<Json<Value>, ErrorData> {
         let hosts = self.hosts(args.hosts.as_deref().unwrap_or("@all"))?;
-        let sampler = spacedeck::telemetry::Sampler::new(self.config().defaults.sampler_ttl);
+        let sampler = self.sampler();
         let samples = sampler
             .sample(
                 self.transport(),
@@ -294,7 +294,7 @@ impl Spacedeck {
         // trip per host, and most callers want capacity rather than a full
         // telemetry sweep.
         let memory = if args.min_free_mem_mb.is_some() {
-            let sampler = spacedeck::telemetry::Sampler::new(self.config().defaults.sampler_ttl);
+            let sampler = self.sampler();
             sampler
                 .sample(
                     self.transport(),
@@ -930,7 +930,7 @@ impl Spacedeck {
             &manifest,
             &planned,
             &options,
-            &SilentObserver,
+            &LedgerObserver::for_manifest(&manifest.manifest.name),
         )
         .await
         .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
@@ -1219,7 +1219,7 @@ impl Spacedeck {
             &manifest,
             &remaining,
             &options,
-            &SilentObserver,
+            &LedgerObserver::for_manifest(&manifest.manifest.name),
         )
         .await
         .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
@@ -1415,6 +1415,35 @@ impl Spacedeck {
                 "failed": failed,
             },
         })))
+    }
+}
+
+/// The drain observer for this face: silent on the wire, and the ledger's
+/// writer, because this is the client that saw each job end.
+struct LedgerObserver {
+    manifest: String,
+    ledger: Option<spacedeck::ledger::Ledger>,
+}
+
+impl LedgerObserver {
+    fn for_manifest(manifest: &str) -> Self {
+        Self {
+            manifest: manifest.to_owned(),
+            ledger: spacedeck::ledger::Ledger::discover(),
+        }
+    }
+}
+
+impl DrainObserver for LedgerObserver {
+    fn finished(&self, outcome: &JobOutcome) {
+        if let Some(ledger) = &self.ledger {
+            let entry = spacedeck::ledger::LedgerEntry::of(
+                outcome,
+                Some(&self.manifest),
+                spacedeck::ring::now_unix_ms(),
+            );
+            let _ = ledger.append(&entry);
+        }
     }
 }
 

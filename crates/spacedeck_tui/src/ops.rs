@@ -232,6 +232,10 @@ pub trait Threadsafe {}
 #[cfg(target_arch = "wasm32")]
 impl<T> Threadsafe for T {}
 
+/// The trend series per host: activity per point, oldest first, a gap where
+/// the host was down.
+pub type Trends = BTreeMap<String, Vec<Option<u64>>>;
+
 /// What the cockpit can ask of a fleet.
 ///
 /// Deliberately small. Anything a view needs that is not here is a sign the
@@ -239,6 +243,15 @@ impl<T> Threadsafe for T {}
 pub trait FleetOps: Threadsafe {
     /// A telemetry snapshot of every host.
     fn fleet(&self) -> OpsFuture<'_, Result<Vec<HostSample>, String>>;
+
+    /// The trend behind each host's row: the last few points' activity from
+    /// the telemetry ring, oldest first, a gap where the host was down.
+    ///
+    /// Asked after [`FleetOps::fleet`], which is what appends to the ring.
+    /// Empty by default, for a source that keeps no history.
+    fn trends(&self) -> OpsFuture<'_, Result<Trends, String>> {
+        Box::pin(async { Ok(BTreeMap::new()) })
+    }
 
     /// Every job the fleet knows about.
     ///
@@ -592,7 +605,10 @@ impl FleetOps for CannedOps {
 
 #[cfg(feature = "native")]
 mod native {
+    use std::collections::BTreeMap;
     use std::sync::Arc;
+
+    use super::Trends;
 
     use spacedeck::hostset::Allowlist;
     use spacedeck::jobs::JobClient;
@@ -612,6 +628,8 @@ mod native {
         transport: Arc<SshTransport>,
         hosts: Vec<Host>,
         sampler: Sampler,
+        /// The telemetry ring the sampler appends to, read back for trends.
+        ring: Option<spacedeck::ring::Ring>,
         /// Where plan tokens live, so the Config view can show and revoke them.
         plans: Option<spacedeck::plan::PlanStore>,
         /// The audit log, read back as history and as the Run view's recall.
@@ -644,7 +662,8 @@ mod native {
             if hosts.is_empty() {
                 return Err("the inventory has no hosts to show".to_owned());
             }
-            let sampler = Sampler::new(config.defaults.sampler_ttl);
+            let ring = spacedeck::ring::Ring::discover(config.defaults.ring_samples);
+            let sampler = Sampler::new(config.defaults.sampler_ttl).with_ring(ring.clone());
             let usage = spacedeck::usage::UsageCounter::if_enabled(&config.usage);
             Ok(Self {
                 usage,
@@ -653,6 +672,7 @@ mod native {
                 transport: Arc::new(transport),
                 hosts,
                 sampler,
+                ring,
                 plans: spacedeck::plan::PlanStore::discover(),
                 audit: spacedeck::audit::AuditLog::discover(),
                 config_path: None,
@@ -755,6 +775,29 @@ mod native {
                         self.config.defaults.max_concurrent,
                     )
                     .await)
+            })
+        }
+
+        fn trends(&self) -> OpsFuture<'_, Result<Trends, String>> {
+            Box::pin(async move {
+                let Some(ring) = &self.ring else {
+                    return Ok(BTreeMap::new());
+                };
+                Ok(self
+                    .hosts
+                    .iter()
+                    .map(|host| {
+                        let points = ring.read(&host.name);
+                        (
+                            host.name.clone(),
+                            spacedeck::ring::series(
+                                &points,
+                                spacedeck::ring::TREND_POINTS,
+                                spacedeck::ring::Point::activity,
+                            ),
+                        )
+                    })
+                    .collect())
             })
         }
 

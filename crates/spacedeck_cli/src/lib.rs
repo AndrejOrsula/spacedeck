@@ -135,6 +135,8 @@ enum Command {
     History(HistoryArgs),
     /// Which verbs have been used lately, if counting is enabled.
     Usage(UsageArgs),
+    /// Slot-hours per manifest, actor or host, as the drain client saw them.
+    Ledger(LedgerArgs),
     /// Describe this command line as one JSON document.
     ///
     /// Every verb with its arguments, flags, defaults and possible values;
@@ -243,6 +245,7 @@ impl Command {
             Self::Shell(_) => "shell",
             Self::History(_) => "history",
             Self::Usage(_) => "usage",
+            Self::Ledger(_) => "ledger",
             Self::Schema => "schema",
             Self::Config(sub) => match sub {
                 ConfigCommand::Check { .. } => "config check",
@@ -537,6 +540,60 @@ struct StatusArgs {
     /// How long to wait between ticks of `--watch`.
     #[arg(long, value_name = "DURATION", default_value = "5s")]
     interval: String,
+
+    /// List the GPUs that stayed idle through this window, e.g. `24h`.
+    ///
+    /// `gpus` only. Read from the telemetry ring under the state directory,
+    /// which every `status`, `gpus` and cockpit refresh appends to; no host is
+    /// contacted. A card is idle when every sample that saw it in the window
+    /// was at or under `--idle-threshold`, and each row says how many samples
+    /// that was — there is no daemon, so the window is only as dense as the
+    /// sweeps that were run.
+    #[arg(long, value_name = "DURATION", conflicts_with_all = ["watch", "free", "last"])]
+    idle: Option<String>,
+
+    /// Utilisation at or under this percentage counts as idle.
+    #[arg(long, value_name = "PCT", default_value_t = 5)]
+    idle_threshold: u32,
+
+    /// Print the last sweep's one-line summary from the ring, without asking
+    /// the fleet.
+    ///
+    /// `status` only. For a prompt: `▲16 ▼2 ●3` — hosts up, hosts down, GPUs
+    /// busy — and nothing at all when the last sweep is older than ten
+    /// minutes, so a stale number is never shown as a current one.
+    #[arg(long, conflicts_with_all = ["watch", "free"])]
+    last: bool,
+}
+
+/// `spacedeck ledger`.
+///
+/// Slot-hours per manifest, actor or host, from the lines the drain client
+/// wrote as it saw each job end. A job nobody watched to its end has no line.
+#[derive(Debug, Args)]
+struct LedgerArgs {
+    /// How many days back to total, today included.
+    #[arg(long, default_value_t = 30, value_name = "N")]
+    days: u32,
+
+    /// What to total by.
+    #[arg(long, value_enum, default_value_t = LedgerBy::Manifest)]
+    by: LedgerBy,
+
+    /// List every line instead of totalling them.
+    #[arg(long)]
+    jobs: bool,
+}
+
+/// The keys `ledger` totals by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum LedgerBy {
+    /// Per manifest name.
+    Manifest,
+    /// Per submitting user.
+    Actor,
+    /// Per target host.
+    Host,
 }
 
 impl StatusArgs {
@@ -773,6 +830,7 @@ async fn run_command(cli: &Cli) -> Result<ExitCode, String> {
         Command::Shell(_) => run_session_command(cli).await,
         Command::History(args) => cmd_history(cli, args),
         Command::Usage(args) => cmd_usage(cli, args),
+        Command::Ledger(args) => cmd_ledger(cli, args),
         Command::Schema => cmd_schema(),
         Command::Config(sub) => cmd_config(cli, sub).await,
         Command::Plans(sub) => cmd_plans(cli, sub),
@@ -1281,11 +1339,29 @@ async fn cmd_run(cli: &Cli, args: &RunArgs) -> Result<ExitCode, String> {
 
 async fn cmd_status(cli: &Cli, args: &StatusArgs, gpus_only: bool) -> Result<ExitCode, String> {
     let (config, inventory) = load(cli)?;
+    if args.last {
+        if gpus_only {
+            return Err(
+                "--last belongs to `status`; `gpus --idle` is the ring's other reader".to_owned(),
+            );
+        }
+        return Ok(status_last(cli, &config));
+    }
     let set = HostSet::resolve(args.on(), &inventory, allowlist(cli)).map_err(|e| e.to_string())?;
     let hosts = resolve_hosts(&set, &inventory, &config)?;
+    if let Some(window) = &args.idle {
+        if !gpus_only {
+            return Err(
+                "--idle belongs to `gpus`; `status --last` is the ring's other reader".to_owned(),
+            );
+        }
+        return gpus_idle(cli, args, &hosts, &config, window);
+    }
 
     let transport = transport(&config, false);
-    let sampler = Sampler::new(config.defaults.sampler_ttl);
+    let sampler = Sampler::new(config.defaults.sampler_ttl).with_ring(
+        spacedeck::ring::Ring::discover(config.defaults.ring_samples),
+    );
 
     if args.watch {
         return watch_status(&sampler, &transport, &hosts, &config, args, gpus_only).await;
@@ -1345,6 +1421,70 @@ async fn cmd_status(cli: &Cli, args: &StatusArgs, gpus_only: bool) -> Result<Exi
         output::status(cli.json, &taken, gpus_only, swept);
     }
     Ok(swept.exit_code())
+}
+
+/// `status --last`: the last sweep's summary, when it is fresh.
+///
+/// Ten minutes is the freshness rule, applied here rather than by the reader:
+/// a prompt that printed a two-day-old `▲16` would be lying in the place a
+/// person looks most.
+fn status_last(cli: &Cli, config: &spacedeck::Config) -> ExitCode {
+    const FRESH_MS: u64 = 10 * 60 * 1000;
+    let summary = spacedeck::ring::Ring::discover(config.defaults.ring_samples)
+        .and_then(|ring| ring.read_summary())
+        .filter(|s| spacedeck::ring::now_unix_ms().saturating_sub(s.at) <= FRESH_MS);
+    output::last(cli.json, summary.as_ref());
+    ExitCode::Success
+}
+
+/// `gpus --idle`: the cards the ring saw idle through the window.
+fn gpus_idle(
+    cli: &Cli,
+    args: &StatusArgs,
+    hosts: &[spacedeck::Host],
+    config: &spacedeck::Config,
+    window: &str,
+) -> Result<ExitCode, String> {
+    let window = parse_duration(window)?;
+    let Some(ring) = spacedeck::ring::Ring::discover(config.defaults.ring_samples) else {
+        return Err(
+            "the telemetry ring is off (`defaults.ring_samples = 0`) or there is no state \
+             directory, so there is nothing to judge idleness from"
+                .to_owned(),
+        );
+    };
+    let now = spacedeck::ring::now_unix_ms();
+    let window_ms = u64::try_from(window.as_millis()).unwrap_or(u64::MAX);
+    let rows: Vec<output::IdleRow> = hosts
+        .iter()
+        .map(|host| {
+            let points = ring.since(&host.name, now, window_ms);
+            output::IdleRow {
+                host: host.name.clone(),
+                samples: points.iter().filter(|p| p.reachable).count(),
+                idle: spacedeck::ring::idle_gpus(&points, args.idle_threshold),
+            }
+        })
+        .collect();
+    output::idle(cli.json, &rows, window, args.idle_threshold);
+    Ok(ExitCode::Success)
+}
+
+/// `spacedeck ledger`.
+fn cmd_ledger(cli: &Cli, args: &LedgerArgs) -> Result<ExitCode, String> {
+    let ledger = spacedeck::ledger::Ledger::discover()
+        .ok_or_else(|| "no state directory: $HOME and $XDG_STATE_HOME are both unset".to_owned())?;
+    let now = spacedeck::ring::now_unix_ms();
+    let entries = ledger
+        .read(now, args.days)
+        .map_err(|e| format!("could not read {}: {e}", ledger.path().display()))?;
+    let by = match args.by {
+        LedgerBy::Manifest => spacedeck::ledger::By::Manifest,
+        LedgerBy::Actor => spacedeck::ledger::By::Actor,
+        LedgerBy::Host => spacedeck::ledger::By::Host,
+    };
+    output::ledger(cli.json, &entries, by, args.days, args.jobs, ledger.path());
+    Ok(ExitCode::Success)
 }
 
 /// Narrows a telemetry sweep to the hosts a job could actually be placed on.

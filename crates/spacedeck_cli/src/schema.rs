@@ -228,6 +228,11 @@ const LEAVES: &[(&str, OutputKind, &str)] = &[
         OutputKind::Json,
         "spacedeck usage --days 30 --json",
     ),
+    (
+        "ledger",
+        OutputKind::Json,
+        "spacedeck ledger --by host --json",
+    ),
     ("schema", OutputKind::Json, "spacedeck schema"),
     (
         "config check",

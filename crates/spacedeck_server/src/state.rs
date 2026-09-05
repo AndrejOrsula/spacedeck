@@ -178,6 +178,38 @@ impl Spacedeck {
         self.inner.schema.get().cloned()
     }
 
+    /// A sampler that keeps what it probes in the telemetry ring.
+    #[must_use]
+    pub fn sampler(&self) -> spacedeck::telemetry::Sampler {
+        spacedeck::telemetry::Sampler::new(self.inner.config.defaults.sampler_ttl).with_ring(
+            spacedeck::ring::Ring::discover(self.inner.config.defaults.ring_samples),
+        )
+    }
+
+    /// The trend series per host, from the ring: the last few points'
+    /// activity, a gap where the host was down.
+    #[must_use]
+    pub fn trends(&self, hosts: &[Host]) -> std::collections::BTreeMap<String, Vec<Option<u64>>> {
+        let Some(ring) = spacedeck::ring::Ring::discover(self.inner.config.defaults.ring_samples)
+        else {
+            return std::collections::BTreeMap::new();
+        };
+        hosts
+            .iter()
+            .map(|host| {
+                let points = ring.read(&host.name);
+                (
+                    host.name.clone(),
+                    spacedeck::ring::series(
+                        &points,
+                        spacedeck::ring::TREND_POINTS,
+                        spacedeck::ring::Point::activity,
+                    ),
+                )
+            })
+            .collect()
+    }
+
     /// Counts one use of `verb` through `face`, when counting is on.
     ///
     /// The read-path counter: a date, the face and the

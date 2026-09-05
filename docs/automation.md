@@ -69,6 +69,23 @@ needs no inventory. Over MCP the same document is the resource
 `spacedeck://schema`; over `serve` it is `GET /api/v1/schema`. Read it once
 instead of `--help` many times.
 
+## What the fleet has been doing
+
+Every `status`, `gpus` and cockpit refresh appends one point per host to a
+telemetry ring under the state directory; nothing else samples, so the ring is
+as dense as the sweeps that were run. Three readers, none of which contacts a
+host:
+
+```console
+$ spacedeck --json gpus --idle 24h        # cards at or under 5% in every sample of the window
+$ spacedeck --json ledger --by manifest   # slot-hours per manifest, as the drain client saw jobs end
+$ spacedeck status --last                 # the last sweep in one line, or nothing when it is stale
+```
+
+`gpus --idle` reports how many samples each verdict rests on. The ledger has
+a line for every job a client watched to its end and none for a job nobody
+watched; hours are slot-hours, which are GPU-hours where a slot is a GPU.
+
 ## Exit codes classify spacedeck, never the payload
 
 | Code | Meaning |

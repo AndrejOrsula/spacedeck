@@ -264,6 +264,10 @@ impl HostSample {
 pub struct Sampler {
     ttl: Duration,
     cache: Mutex<HashMap<String, (Instant, HostSample)>>,
+    /// Where fresh samples are kept after they have been served, when a ring
+    /// was attached. A cached answer is not recorded again: the ring is a
+    /// record of probes, not of reads.
+    ring: Option<crate::ring::Ring>,
 }
 
 #[cfg(feature = "system")]
@@ -274,7 +278,25 @@ impl Sampler {
         Self {
             ttl,
             cache: Mutex::new(HashMap::new()),
+            ring: None,
         }
+    }
+
+    /// Keeps every fresh sample in `ring`, and the sweep summary beside it.
+    ///
+    /// A write that fails is not reported: the sample was taken and served,
+    /// and a full disk under the state directory is not a reason to call the
+    /// host unreachable.
+    #[must_use]
+    pub fn with_ring(mut self, ring: Option<crate::ring::Ring>) -> Self {
+        self.ring = ring;
+        self
+    }
+
+    /// The attached ring, for readers that want the history behind a sample.
+    #[must_use]
+    pub fn ring(&self) -> Option<&crate::ring::Ring> {
+        self.ring.as_ref()
     }
 
     /// Samples every host, serving any entry younger than the TTL from cache.
@@ -334,6 +356,9 @@ impl Sampler {
                     Err(e) => HostSample::unreachable(host, e.to_string()),
                 };
                 self.store(&sample);
+                if let Some(ring) = &self.ring {
+                    let _ = ring.record(&sample);
+                }
                 (index, sample)
             }
         });
@@ -348,7 +373,12 @@ impl Sampler {
             each(&sample);
             done[index] = Some(sample);
         }
-        done.into_iter().flatten().collect()
+        let samples: Vec<HostSample> = done.into_iter().flatten().collect();
+        if let Some(ring) = &self.ring {
+            let summary = crate::ring::SweepSummary::of(&samples, crate::ring::now_unix_ms());
+            let _ = ring.write_summary(&summary);
+        }
+        samples
     }
 
     fn cached(&self, host: &str) -> Option<HostSample> {

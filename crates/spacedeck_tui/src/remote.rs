@@ -9,11 +9,13 @@
 //! browser-only client written against `web-sys` — is a second codebase that
 //! nobody exercises on the way to work every day, and it would rot.
 
+use std::collections::BTreeMap;
+
 use crate::ops::OpsFuture;
 use spacedeck::job::JobStatus;
 use spacedeck::telemetry::HostSample;
 
-use crate::ops::{FleetOps, JobRow, Listing, LogChunk, RunRow, SyncRow};
+use crate::ops::{FleetOps, JobRow, Listing, LogChunk, RunRow, SyncRow, Trends};
 
 /// A cockpit data source backed by the REST API.
 pub struct HttpOps {
@@ -23,6 +25,9 @@ pub struct HttpOps {
     /// Profiles are configuration, not fleet state, so they are fetched once at
     /// construction rather than on every frame.
     profiles: Vec<SyncRow>,
+    /// The `trends` the last fleet answer carried, served to
+    /// [`FleetOps::trends`] without a second round trip.
+    trends: std::sync::Mutex<Trends>,
 }
 
 /// How long a connection attempt to the server may take.
@@ -112,6 +117,7 @@ impl HttpOps {
             token: token.to_owned(),
             client,
             profiles: Vec::new(),
+            trends: std::sync::Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -195,7 +201,22 @@ impl FleetOps for HttpOps {
     fn fleet(&self) -> OpsFuture<'_, Result<Vec<HostSample>, String>> {
         Box::pin(async move {
             let body = self.get("/api/v1/fleet").await?;
+            if let Ok(trends) = serde_json::from_value(body["trends"].clone()) {
+                if let Ok(mut slot) = self.trends.lock() {
+                    *slot = trends;
+                }
+            }
             serde_json::from_value(body["results"].clone()).map_err(|e| e.to_string())
+        })
+    }
+
+    fn trends(&self) -> OpsFuture<'_, Result<Trends, String>> {
+        Box::pin(async move {
+            Ok(self
+                .trends
+                .lock()
+                .map(|slot| slot.clone())
+                .unwrap_or_default())
         })
     }
 

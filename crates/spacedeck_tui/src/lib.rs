@@ -236,7 +236,11 @@ pub async fn run(
 /// its way, and splicing it into the wrong one renders a log that never
 /// existed.
 enum Answer {
-    Fleet(Result<Vec<spacedeck::telemetry::HostSample>, String>),
+    Fleet(
+        Result<Vec<spacedeck::telemetry::HostSample>, String>,
+        /// The trend series per host, read after the sweep.
+        crate::ops::Trends,
+    ),
     Jobs(Result<Listing<JobRow>, String>),
     Sessions(Result<Listing<ops::SessionRow>, String>),
     Logs {
@@ -310,7 +314,10 @@ fn start_sweep<'a>(app: &App, ops: &'a dyn FleetOps, repeek: bool) -> Option<Ans
                 }
             }))
         }
-        View::Fleet => Some(Box::pin(async move { Answer::Fleet(ops.fleet().await) })),
+        View::Fleet => Some(Box::pin(async move {
+            let fleet = ops.fleet().await;
+            Answer::Fleet(fleet, ops.trends().await.unwrap_or_default())
+        })),
         View::Jobs => {
             let all = app.jobs_all;
             Some(Box::pin(async move { Answer::Jobs(ops.jobs(all).await) }))
@@ -379,7 +386,10 @@ fn start<'a>(app: &mut App, ops: &'a dyn FleetOps, effect: Effect) -> Option<Ans
             };
             return None;
         }
-        Effect::RefreshFleet => Box::pin(async move { Answer::Fleet(ops.fleet().await) }),
+        Effect::RefreshFleet => Box::pin(async move {
+            let fleet = ops.fleet().await;
+            Answer::Fleet(fleet, ops.trends().await.unwrap_or_default())
+        }),
         Effect::RefreshJobs => Box::pin(async move { Answer::Jobs(ops.jobs(all).await) }),
         Effect::RefreshSessions => Box::pin(async move { Answer::Sessions(ops.sessions().await) }),
         Effect::FetchLogs => {
@@ -548,11 +558,12 @@ impl Freshness {
 fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answer) {
     app.alarm = false;
     match answer {
-        Answer::Fleet(Ok(hosts)) => {
+        Answer::Fleet(Ok(hosts), trends) => {
             fresh.mark(View::Fleet);
+            app.trends = trends;
             absorb_fleet(app, Ok(hosts));
         }
-        Answer::Fleet(Err(error)) => app.fail(fresh.stale(View::Fleet, error)),
+        Answer::Fleet(Err(error), _) => app.fail(fresh.stale(View::Fleet, error)),
         Answer::Jobs(Ok(listing)) => {
             fresh.mark(View::Jobs);
             app.status = crate::app::jobs_summary(&listing);
@@ -720,8 +731,10 @@ async fn event_loop(
     // cockpit draws its frame immediately instead of showing nothing until
     // the slowest host answers — which on a fleet with a machine switched off
     // is the whole of `connect_timeout`.
-    let mut sweep: Option<AnswerFuture<'_>> =
-        Some(Box::pin(async move { Answer::Fleet(ops.fleet().await) }));
+    let mut sweep: Option<AnswerFuture<'_>> = Some(Box::pin(async move {
+        let fleet = ops.fleet().await;
+        Answer::Fleet(fleet, ops.trends().await.unwrap_or_default())
+    }));
     let mut action: Option<AnswerFuture<'_>> = None;
     let mut fresh = Freshness::default();
     let mut last_refresh = Instant::now();
@@ -1262,7 +1275,7 @@ mod sweep_tests {
             &mut app,
             &mut fresh,
             &CannedOps::default(),
-            Answer::Fleet(Err("down".to_owned())),
+            Answer::Fleet(Err("down".to_owned()), std::collections::BTreeMap::new()),
         );
         assert_eq!(app.status, "down");
     }

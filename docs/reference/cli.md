@@ -60,6 +60,7 @@ $ spacedeck [OPTIONS] [COMMAND]
 | [`spacedeck shell`](#spacedeck-shell) | Open an interactive shell on one host |
 | [`spacedeck history`](#spacedeck-history) | What was run against the fleet, newest first |
 | [`spacedeck usage`](#spacedeck-usage) | Which verbs have been used lately, if counting is enabled |
+| [`spacedeck ledger`](#spacedeck-ledger) | Slot-hours per manifest, actor or host, as the drain client saw them |
 | [`spacedeck schema`](#spacedeck-schema) | Describe this command line as one JSON document |
 | [`spacedeck config`](#spacedeck-config) | Inspect and validate the configuration |
 | [`spacedeck plans`](#spacedeck-plans) | List or revoke the plan tokens waiting to be confirmed |
@@ -80,6 +81,9 @@ $ spacedeck status [OPTIONS] [SET]
 | `--free` | Show only hosts that look like placement candidates<br><br>Default: `false` |
 | `--watch` | Keep sampling, emitting NDJSON until interrupted.<br><br>An interval shorter than `defaults.sampler_ttl` is served from the sampler cache rather than re-probing, and each object carries how old its measurement is.<br><br>Default: `false` |
 | `--interval <DURATION>` | How long to wait between ticks of `--watch`<br><br>Default: `5s` |
+| `--idle <DURATION>` | List the GPUs that stayed idle through this window, e.g. `24h`.<br><br>`gpus` only. Read from the telemetry ring under the state directory, which every `status`, `gpus` and cockpit refresh appends to; no host is contacted. A card is idle when every sample that saw it in the window was at or under `--idle-threshold`, and each row says how many samples that was — there is no daemon, so the window is only as dense as the sweeps that were run. |
+| `--idle-threshold <PCT>` | Utilisation at or under this percentage counts as idle<br><br>Default: `5` |
+| `--last` | Print the last sweep's one-line summary from the ring, without asking the fleet.<br><br>`status` only. For a prompt: `▲16 ▼2 ●3` — hosts up, hosts down, GPUs busy — and nothing at all when the last sweep is older than ten minutes, so a stale number is never shown as a current one.<br><br>Default: `false` |
 | `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
@@ -108,6 +112,9 @@ $ spacedeck gpus [OPTIONS] [SET]
 | `--free` | Show only hosts that look like placement candidates<br><br>Default: `false` |
 | `--watch` | Keep sampling, emitting NDJSON until interrupted.<br><br>An interval shorter than `defaults.sampler_ttl` is served from the sampler cache rather than re-probing, and each object carries how old its measurement is.<br><br>Default: `false` |
 | `--interval <DURATION>` | How long to wait between ticks of `--watch`<br><br>Default: `5s` |
+| `--idle <DURATION>` | List the GPUs that stayed idle through this window, e.g. `24h`.<br><br>`gpus` only. Read from the telemetry ring under the state directory, which every `status`, `gpus` and cockpit refresh appends to; no host is contacted. A card is idle when every sample that saw it in the window was at or under `--idle-threshold`, and each row says how many samples that was — there is no daemon, so the window is only as dense as the sweeps that were run. |
+| `--idle-threshold <PCT>` | Utilisation at or under this percentage counts as idle<br><br>Default: `5` |
+| `--last` | Print the last sweep's one-line summary from the ring, without asking the fleet.<br><br>`status` only. For a prompt: `▲16 ▼2 ●3` — hosts up, hosts down, GPUs busy — and nothing at all when the last sweep is older than ten minutes, so a stale number is never shown as a current one.<br><br>Default: `false` |
 | `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
@@ -643,6 +650,30 @@ Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fiel
 
 ```console
 $ spacedeck usage --days 30 --json
+```
+
+### `spacedeck ledger`
+
+Slot-hours per manifest, actor or host, as the drain client saw them
+
+```console
+$ spacedeck ledger [OPTIONS]
+```
+
+| Option | Description |
+|--------|-------------|
+| `--days <N>` | How many days back to total, today included<br><br>Default: `30` |
+| `--by <BY>` | What to total by<br><br>One of: `manifest`, `actor`, `host`<br><br>Default: `manifest` |
+| `--jobs` | List every line instead of totalling them<br><br>Default: `false` |
+| `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
+| `--json` | Emit machine-readable output<br><br>Default: `false` |
+| `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
+| `-h, --help` | Print help (see a summary with '-h') |
+
+Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
+
+```console
+$ spacedeck ledger --by host --json
 ```
 
 ### `spacedeck schema`
