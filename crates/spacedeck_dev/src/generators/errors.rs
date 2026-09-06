@@ -29,6 +29,9 @@ const GENERATOR: &str = "errors";
 /// The exit-code enum, which is not an error type but is what a script reads.
 const EXIT_CODES: (&str, &str) = ("crates/spacedeck_core/src/contract.rs", "ExitCode");
 
+/// The refusal-code enum, which is what an agent branches on.
+const ERROR_CODES: (&str, &str) = ("crates/spacedeck_core/src/contract.rs", "ErrorCode");
+
 /// Every error enum on the page, in the order a reader meets them: what the
 /// command line rejects first, then what the fleet model rejects, then what the
 /// network does.
@@ -74,6 +77,11 @@ const ERROR_ENUMS: &[(&str, &str, &str)] = &[
         "spacedeck_core::plan",
     ),
     (
+        "crates/spacedeck_core/src/plan.rs",
+        "GateError",
+        "spacedeck_core::plan",
+    ),
+    (
         "crates/spacedeck_core/src/sync.rs",
         "SyncError",
         "spacedeck_core::sync",
@@ -99,15 +107,33 @@ const ERROR_ENUMS: &[(&str, &str, &str)] = &[
         "spacedeck_core::jobs",
     ),
     (
+        "crates/spacedeck_core/src/jobs.rs",
+        "CancelError",
+        "spacedeck_core::jobs",
+    ),
+    (
+        "crates/spacedeck_core/src/schedule.rs",
+        "PrepareError",
+        "spacedeck_core::schedule",
+    ),
+    (
+        "crates/spacedeck_core/src/schedule.rs",
+        "SubmitError",
+        "spacedeck_core::schedule",
+    ),
+    (
+        "crates/spacedeck_core/src/schedule.rs",
+        "ResumeError",
+        "spacedeck_core::schedule",
+    ),
+    (
         "crates/spacedeck_core/src/session.rs",
         "SessionError",
         "spacedeck_core::session",
     ),
-    (
-        "crates/spacedeck_server/src/state.rs",
-        "FaceError",
-        "spacedeck_server::state",
-    ),
+    // `FaceError` is not here because it is a struct carrying an
+    // `ErrorCode` and a sentence, and the codes are the
+    // table above.
     (
         "crates/spacedeck_server/src/http.rs",
         "ServeError",
@@ -209,6 +235,7 @@ impl GeneratedDoc for ErrorCatalog {
         refuse_unlisted_enums()?;
         let mut out = String::new();
         render_exit_codes(&mut out)?;
+        render_error_codes(&mut out)?;
         for (path, name, module) in ERROR_ENUMS {
             render_error_enum(&mut out, path, name, module)?;
         }
@@ -265,6 +292,56 @@ fn render_exit_codes(out: &mut String) -> Result<()> {
     }
     out.push('\n');
     Ok(())
+}
+
+/// Writes the refusal-code table.
+///
+/// The wire form is the variant name in `snake_case`, which is what
+/// `#[serde(rename_all = "snake_case")]` produces and what `ErrorCode::as_str`
+/// returns; a core test pins the two against each other, so computing it here
+/// cannot drift from what a face actually sends.
+fn render_error_codes(out: &mut String) -> Result<()> {
+    let (path, name) = ERROR_CODES;
+    let declaration = find_enum(path, name)?;
+
+    let _ = writeln!(out, "## Refusal codes\n");
+    if let Some(about) = doc_comment(&declaration.attrs) {
+        let _ = writeln!(out, "{}\n", escape(&about));
+    }
+    let _ = writeln!(out, "| Code | Meaning |");
+    let _ = writeln!(out, "|------|---------|");
+    for variant in &declaration.variants {
+        let meaning = doc_comment(&variant.attrs).ok_or_else(|| {
+            Error::unclassifiable(
+                GENERATOR,
+                format!("{name}::{} has no doc comment", variant.ident),
+            )
+        })?;
+        let _ = writeln!(
+            out,
+            "| `{}` | {} |",
+            snake_case(&variant.ident.to_string()),
+            escape(&meaning)
+        );
+    }
+    out.push('\n');
+    Ok(())
+}
+
+/// `UnknownHost` as `unknown_host`, the way serde renames it.
+fn snake_case(ident: &str) -> String {
+    let mut out = String::with_capacity(ident.len() + 4);
+    for (index, ch) in ident.char_indices() {
+        if ch.is_uppercase() {
+            if index != 0 {
+                out.push('_');
+            }
+            out.extend(ch.to_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Writes one error enum's table.

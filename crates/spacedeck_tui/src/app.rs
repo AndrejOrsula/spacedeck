@@ -141,6 +141,18 @@ pub enum Effect {
         /// Names to carry from the client environment.
         env: Vec<String>,
     },
+    /// Re-send a run the remote face's gate held, with the token it minted.
+    ///
+    /// Raised by a confirmation the operator answered here, so the second call
+    /// carries the approval the first one was asked for.
+    ConfirmRun {
+        /// The host-set expression, as the held call named it.
+        host_set: String,
+        /// The command, unchanged: a token is bound to these arguments.
+        command: Vec<String>,
+        /// The token the face minted for exactly this call.
+        plan_token: String,
+    },
     /// Stop the selected job.
     Cancel {
         /// Which job.

@@ -34,10 +34,10 @@ use spacedeck::contract::{Envelope, ExitCode, HostResult, Summary};
 // `exec::run` is reached through its module rather than imported bare: this
 // crate's own entry point is `run`, and a bare import would shadow it.
 use spacedeck::exec::{self, run_streamed, RunOptions};
-use spacedeck::hostset::Allowlist;
+use spacedeck::hostset::{Allowlist, Usage};
 use spacedeck::ssh::{HostKeyPolicy, SshTransport};
 use spacedeck::telemetry::Sampler;
-use spacedeck::{HostSet, Inventory, Script, WireCommand};
+use spacedeck::{Inventory, Script, WireCommand};
 use tokio::sync::mpsc;
 
 /// Command deck for a personal compute fleet.
@@ -370,6 +370,19 @@ struct RunArgs {
     /// Show what would run, and exit.
     #[arg(long)]
     plan: bool,
+
+    /// Spend a plan token minted by another face.
+    ///
+    /// A plan is the confirmation rail the MCP and HTTP faces put in front of
+    /// a wide call: the first call answers with a summary and a token, and the
+    /// second executes it. The token names the hosts and the arguments it
+    /// approved, so it authorises *that* call and no other, and it is spent
+    /// whether or not it is accepted.
+    ///
+    /// Not `--token`, which is taken: that is `submit`'s fleet-wide
+    /// idempotency key, a different thing that must not be overloaded.
+    #[arg(long, value_name = "TOKEN", conflicts_with = "plan")]
+    plan_token: Option<String>,
 
     /// Directory to enter on the target before running the command.
     ///
@@ -1103,11 +1116,29 @@ async fn cmd_serve(cli: &Cli, args: &ServeArgs) -> Result<ExitCode, String> {
 }
 
 /// Resolves a host-set expression against the configured inventory.
+///
+/// Read-only: the caller is describing or querying these hosts, so a host
+/// tagged `no-exec` comes back like any other. [`exec_hosts_matching`] is the
+/// one for verbs that run something.
 fn hosts_matching(cli: &Cli, expression: &str) -> Result<Vec<spacedeck::Host>, String> {
     let (config, inventory) = load(cli)?;
-    let set =
-        HostSet::resolve(expression, &inventory, allowlist(cli)).map_err(|e| e.to_string())?;
-    resolve_hosts(&set, &inventory, &config)
+    resolved_hosts(cli, expression, &inventory, &config, Usage::ReadOnly)
+}
+
+/// [`spacedeck::hostset::resolve_hosts`] with this invocation's allowlist.
+///
+/// The rules — matched nothing, the cap, the `no-exec` refusal, and the host a
+/// `--unsafe-any-host` name stands for — all live in core. This is only
+/// the place `--unsafe-any-host` is read.
+fn resolved_hosts(
+    cli: &Cli,
+    expression: &str,
+    inventory: &Inventory,
+    config: &spacedeck::Config,
+    usage: Usage,
+) -> Result<Vec<spacedeck::Host>, String> {
+    spacedeck::hostset::resolve_hosts(expression, inventory, allowlist(cli), &config.limits, usage)
+        .map_err(|e| e.to_string())
 }
 
 /// Resolves a host set for a verb that will run something on every host in it.
@@ -1116,11 +1147,8 @@ fn hosts_matching(cli: &Cli, expression: &str) -> Result<Vec<spacedeck::Host>, S
 /// about jobs, telemetry and sync keep seeing tagged hosts — the tag says
 /// "do not run things here", not "pretend this machine does not exist".
 fn exec_hosts_matching(cli: &Cli, expression: &str) -> Result<Vec<spacedeck::Host>, String> {
-    let hosts = hosts_matching(cli, expression)?;
-    if let Some(refusal) = spacedeck::inventory::no_exec_refusal(&hosts) {
-        return Err(refusal);
-    }
-    Ok(hosts)
+    let (config, inventory) = load(cli)?;
+    resolved_hosts(cli, expression, &inventory, &config, Usage::Exec)
 }
 
 /// The transport the job verbs use.
@@ -1316,6 +1344,71 @@ fn plan_run(
     Ok(ExitCode::Success)
 }
 
+/// Spends a plan token against this `run`, or says why it cannot be spent.
+///
+/// The payload is the shape the other faces mint: the expression as written,
+/// the command as an argv array, and the script *body* when one was sent — a
+/// token minted for a script body is therefore spendable here only by passing
+/// the same file, which is the point. The audit record the gate produced is
+/// appended, so the trail shows the confirmed call rather than a second
+/// unexplained execution.
+fn spend_plan_token(
+    args: &RunArgs,
+    token: &str,
+    expression: &str,
+    hosts: &[spacedeck::Host],
+    config: &spacedeck::Config,
+    command: &[String],
+) -> Result<(), String> {
+    let Some(store) = spacedeck::plan::PlanStore::discover() else {
+        return Err(
+            "there is no plan store on this machine, so there is no token to spend".to_owned(),
+        );
+    };
+    let names: Vec<String> = hosts.iter().map(|h| h.name.clone()).collect();
+    let script = match &args.script {
+        Some(path) if path.as_os_str() != "-" => Some(
+            std::fs::read_to_string(path)
+                .map_err(|e| format!("could not read {}: {e}", path.display()))?,
+        ),
+        _ => None,
+    };
+    let request = spacedeck::plan::Gate {
+        face: Face::Cli,
+        action: "run",
+        token: Some(token),
+        summary: "",
+        on: expression,
+        argv: command.to_vec(),
+        hosts: &names,
+        payload: serde_json::json!({
+            "hosts": expression,
+            "command": command,
+            "script": script,
+        }),
+    };
+    match spacedeck::plan::check(
+        &store,
+        &request,
+        config.limits.autoconfirm_max_hosts,
+        spacedeck::plan::now_secs(),
+    )
+    .map_err(|e| e.to_string())?
+    {
+        spacedeck::plan::Gated::Proceed { entry } => {
+            if let Some(entry) = entry {
+                record(&entry);
+            }
+            Ok(())
+        }
+        // Unreachable with a token in hand — `check` only mints when none was
+        // given — and a refusal rather than a silent execution if it ever is.
+        spacedeck::plan::Gated::Confirm { .. } => {
+            Err(format!("plan token {token:?} was not accepted"))
+        }
+    }
+}
+
 /// The audit record of a `run`, with everything a replay needs: the argv,
 /// the working directory, the environment names, the script's path.
 fn run_entry(
@@ -1324,30 +1417,28 @@ fn run_entry(
     hosts: &[spacedeck::inventory::Host],
     recorded: &[String],
 ) -> AuditEntry {
-    AuditEntry::new(Face::Cli, "run")
-        .on(expression)
-        .hosts(hosts.iter().map(|h| h.name.clone()))
-        .argv(recorded.to_vec())
-        .cwd(args.cwd.clone())
-        .env(args.env.clone())
-        .script(
-            args.script
-                .as_ref()
-                .filter(|p| p.as_os_str() != "-")
-                .map(|p| p.display().to_string()),
-        )
-        .replay_of(args.replay_of.clone())
+    let names: Vec<String> = hosts.iter().map(|h| h.name.clone()).collect();
+    let script = args
+        .script
+        .as_ref()
+        .filter(|p| p.as_os_str() != "-")
+        .map(|p| p.display().to_string());
+    AuditEntry::for_run(spacedeck::audit::RunRecord {
+        face: Face::Cli,
+        on: expression,
+        hosts: &names,
+        argv: recorded,
+        cwd: args.cwd.as_deref(),
+        env: &args.env,
+        script: script.as_deref(),
+        replay_of: args.replay_of.as_deref(),
+    })
 }
 
 async fn cmd_run(cli: &Cli, args: &RunArgs) -> Result<ExitCode, String> {
     let (config, inventory) = load(cli)?;
     let (expression, command) = args.target()?;
-    let set =
-        HostSet::resolve(expression, &inventory, allowlist(cli)).map_err(|e| e.to_string())?;
-    let hosts = resolve_hosts(&set, &inventory, &config)?;
-    if let Some(refusal) = spacedeck::inventory::no_exec_refusal(&hosts) {
-        return Err(refusal);
-    }
+    let hosts = resolved_hosts(cli, expression, &inventory, &config, Usage::Exec)?;
 
     let mut script = args.payload(command)?;
     let recorded = args.recorded_argv(command);
@@ -1377,6 +1468,14 @@ async fn cmd_run(cli: &Cli, args: &RunArgs) -> Result<ExitCode, String> {
 
     if args.plan {
         return plan_run(cli, args, expression, &hosts, &script, &wire, &recorded);
+    }
+
+    // A token minted by another face, spent here. The gate is
+    // core's, so the token is checked against the same rules the server
+    // applies: right verb, not expired, one shot, and bound to these hosts and
+    // these arguments.
+    if let Some(token) = &args.plan_token {
+        spend_plan_token(args, token, expression, &hosts, &config, command)?;
     }
 
     let options = RunOptions {
@@ -1513,8 +1612,7 @@ async fn cmd_status(cli: &Cli, args: &StatusArgs, gpus_only: bool) -> Result<Exi
         }
         return Ok(status_last(cli, &config));
     }
-    let set = HostSet::resolve(args.on(), &inventory, allowlist(cli)).map_err(|e| e.to_string())?;
-    let hosts = resolve_hosts(&set, &inventory, &config)?;
+    let hosts = resolved_hosts(cli, args.on(), &inventory, &config, Usage::ReadOnly)?;
     if let Some(window) = &args.idle {
         if !gpus_only {
             return Err(
@@ -1822,8 +1920,7 @@ async fn watch_status(
 
 async fn cmd_ping(cli: &Cli, args: &PingArgs) -> Result<ExitCode, String> {
     let (config, inventory) = load(cli)?;
-    let set = HostSet::resolve(args.on(), &inventory, allowlist(cli)).map_err(|e| e.to_string())?;
-    let hosts = resolve_hosts(&set, &inventory, &config)?;
+    let hosts = resolved_hosts(cli, args.on(), &inventory, &config, Usage::ReadOnly)?;
 
     let transport = transport(&config, args.accept_new);
     let options = RunOptions {
@@ -2074,9 +2171,7 @@ async fn cmd_config(cli: &Cli, sub: &ConfigCommand) -> Result<ExitCode, String> 
         ConfigCommand::Hosts { on, set } => {
             let (config, inventory) = load(cli)?;
             let on = set.as_deref().unwrap_or(on);
-            let set =
-                HostSet::resolve(on, &inventory, allowlist(cli)).map_err(|e| e.to_string())?;
-            let hosts = resolve_hosts(&set, &inventory, &config)?;
+            let hosts = resolved_hosts(cli, on, &inventory, &config, Usage::ReadOnly)?;
             output::hosts(cli.json, &hosts);
             Ok(ExitCode::Success)
         }
@@ -2178,47 +2273,6 @@ fn write_proposal(cli: &Cli, rendered: &str) -> Result<std::path::PathBuf, Strin
     file.write_all(rendered.as_bytes())
         .map_err(|e| format!("could not write {}: {e}", path.display()))?;
     Ok(path)
-}
-
-/// Maps resolved names onto inventory hosts, honouring the blast-radius cap.
-fn resolve_hosts(
-    set: &HostSet,
-    inventory: &Inventory,
-    config: &spacedeck::Config,
-) -> Result<Vec<spacedeck::Host>, String> {
-    if set.is_empty() {
-        return Err("the host set matched no hosts".to_owned());
-    }
-    if set.len() > config.limits.max_hosts_per_op {
-        // The core owns this message. Writing a second one here is how the two
-        // drift, and the variant was otherwise dead code.
-        return Err(spacedeck::exec::ExecError::TooManyHosts {
-            count: set.len(),
-            cap: config.limits.max_hosts_per_op,
-        }
-        .to_string());
-    }
-    Ok(set
-        .hosts()
-        .iter()
-        .map(|name| {
-            inventory
-                .get(name)
-                .cloned()
-                .unwrap_or_else(|| spacedeck::Host {
-                    name: name.clone(),
-                    addr: name.clone(),
-                    peer_addr: None,
-                    tags: Vec::new(),
-                    gpus: 0,
-                    slots: 1,
-                    strict_gpu: false,
-                    path: None,
-                    state_root: None,
-                    mac: None,
-                })
-        })
-        .collect())
 }
 
 /// The four session verbs, which share one property worth grouping them
@@ -2470,6 +2524,9 @@ async fn cmd_replay(cli: &Cli, args: &HistoryArgs, id: &str) -> Result<ExitCode,
                 retries: 0,
                 max_concurrent: None,
                 plan: args.plan,
+                // A replay is not a confirmation: the token that authorised
+                // the original call was spent then and there.
+                plan_token: None,
                 cwd,
                 script,
                 env,
@@ -2713,6 +2770,40 @@ mod replay_tests {
                 script: None,
             }
         );
+    }
+
+    /// The cockpit's `run` recorded only the expression, the hosts and the
+    /// argv, so replaying one from `history` re-ran it in the wrong directory
+    /// and without the credentials it was given. `AuditEntry::for_run` names
+    /// every field a replay needs, so a face has to say `None` on purpose.
+    #[test]
+    fn a_cockpit_run_replays_with_its_directory_and_its_environment() {
+        let hosts = vec!["edge".to_owned()];
+        let argv = vec!["python".to_owned(), "train.py".to_owned()];
+        let env = vec!["WANDB_API_KEY".to_owned()];
+        let entry = AuditEntry::for_run(spacedeck::audit::RunRecord {
+            face: Face::Tui,
+            on: "@work",
+            hosts: &hosts,
+            argv: &argv,
+            cwd: Some("/srv/work"),
+            env: &env,
+            script: None,
+            replay_of: None,
+        });
+        assert_eq!(
+            replay_of(&entry).unwrap(),
+            Replay::Run {
+                on: "@work".to_owned(),
+                argv,
+                cwd: Some("/srv/work".to_owned()),
+                env,
+                script: None,
+            }
+        );
+        // The names are recorded and the values are not: a secret never enters
+        // this file.
+        assert!(!serde_json::to_string(&entry).unwrap().contains("secret"));
     }
 
     #[test]

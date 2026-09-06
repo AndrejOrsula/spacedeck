@@ -1529,9 +1529,211 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     )
 }
 
+/// What a `cancel` names.
+///
+/// Three faces each had their own version of "which jobs does this stop", and
+/// they disagreed in ways nobody would choose: one dropped terminal jobs and
+/// one did not, one matched a gang by its id alone, and the sort order that
+/// makes two runs against an unchanged fleet cancel the same jobs in the same
+/// order existed in two of the three.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CancelSelector {
+    /// One job, by its full id. A prefix is a face's shorthand and is resolved
+    /// before it gets here, so that the confirmation names the job that would
+    /// actually stop.
+    Job(JobId),
+    /// Every non-terminal job of one manifest.
+    Manifest(String),
+    /// Every non-terminal job of one gang, by gang id or by the manifest name
+    /// it launched under.
+    Gang(String),
+    /// Every non-terminal job reachable under this operator's state root.
+    AllMine,
+}
+
+impl CancelSelector {
+    /// Builds a selector from the three mutually exclusive arguments every
+    /// face offers, plus `--all-mine`.
+    ///
+    /// # Errors
+    ///
+    /// [`CancelError::Selector`] when the count is not exactly one, and
+    /// [`CancelError::Job`] when a job id does not parse.
+    pub fn from_parts(
+        job: Option<&str>,
+        manifest: Option<&str>,
+        gang: Option<&str>,
+        all_mine: bool,
+    ) -> Result<Self, CancelError> {
+        let given = usize::from(job.is_some())
+            + usize::from(manifest.is_some())
+            + usize::from(gang.is_some())
+            + usize::from(all_mine);
+        if given != 1 {
+            return Err(CancelError::Selector);
+        }
+        if let Some(raw) = job {
+            return Ok(Self::Job(JobId::parse(raw)?));
+        }
+        if let Some(name) = manifest {
+            return Ok(Self::Manifest(name.to_owned()));
+        }
+        if let Some(name) = gang {
+            return Ok(Self::Gang(name.to_owned()));
+        }
+        Ok(Self::AllMine)
+    }
+
+    /// How a confirmation names this selector.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Job(id) => format!("job {id}"),
+            Self::Manifest(name) => format!("manifest {name}"),
+            Self::Gang(name) => format!("gang {name}"),
+            Self::AllMine => "every job of yours".to_owned(),
+        }
+    }
+}
+
+/// Why a cancel could not be resolved.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CancelError {
+    /// Not exactly one of job, manifest, gang or `--all-mine` was given.
+    #[error("give exactly one of job_id, manifest_id, gang_id or --all-mine")]
+    Selector,
+    /// A job id did not parse.
+    #[error(transparent)]
+    Job(#[from] crate::job::JobError),
+}
+
+/// The jobs a selector names, in a stable order.
+///
+/// A host that cannot be reached contributes nothing rather than failing the
+/// resolution: a cancel over a fleet with one machine down should still stop
+/// what it can reach, and the caller sees which hosts answered by what comes
+/// back.
+///
+/// Terminal jobs are dropped for every selector *except* a single job id: that
+/// one names a specific job, and the caller asked about it deserves its real
+/// answer rather than "nothing to cancel".
+pub async fn resolve_cancel<'h>(
+    client: &JobClient<'_>,
+    hosts: &'h [Host],
+    selector: &CancelSelector,
+) -> Vec<(&'h Host, JobId)> {
+    if let CancelSelector::Job(id) = selector {
+        for host in hosts {
+            if let Ok(report) = client.poll(host, std::slice::from_ref(id)).await {
+                if report.jobs.iter().any(|j| j.id == *id) {
+                    return vec![(host, id.clone())];
+                }
+            }
+        }
+        return Vec::new();
+    }
+
+    let mut targets: Vec<(&Host, JobId)> = Vec::new();
+    for host in hosts {
+        let Ok(report) = client
+            .poll_scoped(host, &[], crate::launch::PollScope::Active)
+            .await
+        else {
+            continue;
+        };
+        for observation in &report.jobs {
+            if observation.reconcile(&report.boot_id).is_terminal() {
+                continue;
+            }
+            let matches = match selector {
+                // Every job under this state root is this operator's, because
+                // the state root is their own `$HOME` on each host. There is no
+                // filter to apply; another operator's jobs are not reachable
+                // from here at all.
+                CancelSelector::AllMine => true,
+                CancelSelector::Manifest(name) => observation.manifest.as_deref() == Some(name),
+                // A gang matches on its own id, falling back to the manifest
+                // name it launched under: a rank from before gangs recorded a
+                // gang id has only the second.
+                CancelSelector::Gang(name) => {
+                    observation.gang.as_deref() == Some(name)
+                        || observation.manifest.as_deref() == Some(name)
+                }
+                // Handled above, before any polling: a single id is located
+                // rather than scanned for.
+                CancelSelector::Job(_) => false,
+            };
+            if matches {
+                targets.push((host, observation.id.clone()));
+            }
+        }
+    }
+    // Sorted, so two runs against an unchanged fleet cancel in the same order
+    // and print the same list.
+    targets.sort_by(|a, b| (&a.0.name, &a.1).cmp(&(&b.0.name, &b.1)));
+    targets
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+
+    /// Exactly one selector, on every face. Two is as much a mistake as none:
+    /// a call naming both a manifest and a gang has no answer that is not a
+    /// guess about which the caller meant.
+    #[test]
+    fn a_cancel_names_exactly_one_thing() {
+        use super::{CancelError, CancelSelector};
+
+        assert_eq!(
+            CancelSelector::from_parts(None, None, None, false).unwrap_err(),
+            CancelError::Selector
+        );
+        assert_eq!(
+            CancelSelector::from_parts(None, Some("sweep"), Some("gang-1"), false).unwrap_err(),
+            CancelError::Selector
+        );
+        assert_eq!(
+            CancelSelector::from_parts(None, Some("sweep"), None, true).unwrap_err(),
+            CancelError::Selector
+        );
+
+        assert_eq!(
+            CancelSelector::from_parts(None, Some("sweep"), None, false).unwrap(),
+            CancelSelector::Manifest("sweep".to_owned())
+        );
+        assert_eq!(
+            CancelSelector::from_parts(None, None, Some("g"), false).unwrap(),
+            CancelSelector::Gang("g".to_owned())
+        );
+        assert_eq!(
+            CancelSelector::from_parts(None, None, None, true).unwrap(),
+            CancelSelector::AllMine
+        );
+
+        // A job id is parsed here, so a face refuses "sd-oops" before it polls
+        // a fleet for it.
+        assert!(matches!(
+            CancelSelector::from_parts(Some("not-an-id"), None, None, false).unwrap_err(),
+            CancelError::Job(_)
+        ));
+    }
+
+    /// Every face puts this into a sentence, so each form has to read as one.
+    #[test]
+    fn a_selector_describes_itself() {
+        use super::CancelSelector;
+
+        assert_eq!(
+            CancelSelector::Manifest("sweep".to_owned()).describe(),
+            "manifest sweep"
+        );
+        assert_eq!(
+            CancelSelector::Gang("g-1".to_owned()).describe(),
+            "gang g-1"
+        );
+        assert_eq!(CancelSelector::AllMine.describe(), "every job of yours");
+    }
     use super::*;
 
     /// A transport that answers every probe with a host that has no machine id.

@@ -305,6 +305,567 @@ impl DrainReport {
     }
 }
 
+/// Errors from preparing a manifest for submission.
+///
+/// Three stages, kept apart because a face prefixes them differently: the CLI
+/// says which file failed to parse, and the MCP face is holding the text
+/// rather than a path.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PrepareError {
+    /// The manifest text is not a manifest.
+    #[error("{0}")]
+    Parse(String),
+    /// The matrix could not be expanded — usually past `max_jobs_per_manifest`.
+    #[error("{0}")]
+    Expand(String),
+    /// A host-set expression, the manifest's or a job's own, did not resolve.
+    #[error("{0}")]
+    Hosts(String),
+}
+
+/// Everything a submit decides before anything reaches a host.
+///
+/// Produced by [`prepare_submit`] and consumed by [`submit_manifest`], with the
+/// face's own plan-or-confirm step in between: the CLI's `--plan`, the MCP
+/// face's gate, the cockpit's plan toggle. Each of those wants the same four
+/// facts — which jobs, which candidate hosts, under which expression, how many
+/// at a time — and each used to derive them from its own copy of these steps.
+#[derive(Debug, Clone)]
+pub struct Prepared {
+    /// The manifest as parsed, with any `on` override already applied.
+    pub manifest: Manifest,
+    /// Its expansion, in matrix order.
+    pub planned: Vec<PlannedJob>,
+    /// The candidate pool: the union of what every planned job can reach.
+    pub hosts: Vec<Host>,
+    /// Which hosts each per-job expression confines its job to.
+    pub host_sets: BTreeMap<String, std::collections::BTreeSet<String>>,
+    /// The host-set expression actually used, override included.
+    pub expression: String,
+    /// Jobs in flight at once, after the configured cap has been applied.
+    pub max_parallel: usize,
+    /// The manifest text, as stored for `resume`.
+    pub text: String,
+}
+
+/// Reads, overrides, expands and resolves a manifest, and decides nothing else.
+///
+/// The `on` override lands on the manifest *before* expansion, never beside it:
+/// `expand` copies `manifest.on` onto every planned job and placement then
+/// filters candidates by that copy, so an override applied only to the host
+/// lookup widens the candidate list and is filtered straight back out. That
+/// bug shipped once, in one face, and it sends work to the wrong machine —
+/// which is why the ordering lives here now rather than in three places that
+/// each have to remember it.
+///
+/// A `[job]` block's own `on` is deliberately left alone: `--on` overrides
+/// *the manifest's* host set, and a job that names its own machine is the
+/// narrower statement.
+///
+/// # Errors
+///
+/// [`PrepareError`], one variant per stage.
+pub fn prepare_submit(
+    text: &str,
+    on: Option<&str>,
+    max_parallel: Option<usize>,
+    limits: &crate::inventory::Limits,
+    hosts_for: &dyn Fn(&str) -> Result<Vec<Host>, String>,
+) -> Result<Prepared, PrepareError> {
+    let mut manifest = Manifest::from_toml(text).map_err(|e| PrepareError::Parse(e.to_string()))?;
+    if let Some(on) = on {
+        on.clone_into(&mut manifest.manifest.on);
+    }
+    let expression = manifest.manifest.on.clone();
+    let planned = manifest
+        .expand(limits.max_jobs_per_manifest)
+        .map_err(|e| PrepareError::Expand(e.to_string()))?;
+    let manifest_hosts = hosts_for(&expression).map_err(PrepareError::Hosts)?;
+    let (hosts, host_sets) =
+        resolve_job_host_sets(&planned, &manifest_hosts, &expression, hosts_for)
+            .map_err(PrepareError::Hosts)?;
+    Ok(Prepared {
+        max_parallel: bounded_parallelism(max_parallel, &manifest, limits),
+        manifest,
+        planned,
+        hosts,
+        host_sets,
+        expression,
+        text: text.to_owned(),
+    })
+}
+
+/// A manifest may lower the configured cap but never raise it.
+///
+/// A blast-radius limit that a submitted file can widen is not a limit.
+fn bounded_parallelism(
+    requested: Option<usize>,
+    manifest: &Manifest,
+    limits: &crate::inventory::Limits,
+) -> usize {
+    requested
+        .or(manifest.manifest.max_parallel)
+        .unwrap_or(limits.max_running_per_manifest)
+        .min(limits.max_running_per_manifest)
+        .max(1)
+}
+
+/// The parts of a submit or resume that are the deployment's policy rather than
+/// the manifest's.
+#[derive(Debug, Clone, Default)]
+pub struct SubmitOptions {
+    /// The idempotency token, when the caller offered one. An empty
+    /// string is treated as none.
+    pub token: Option<String>,
+    /// Place onto hosts that are missing an optional capability.
+    pub allow_degraded: bool,
+    /// Drain to completion rather than placing what fits now.
+    pub drain_to_completion: bool,
+    /// `defaults.job_retention_days`; zero disables the prune.
+    pub retention_days: u32,
+    /// `defaults.max_concurrent`, for the prune fan-out.
+    pub concurrency: usize,
+    /// `defaults.env_passthrough`.
+    pub env_passthrough: Vec<String>,
+    /// `limits.max_tenants`.
+    pub max_tenants: Option<usize>,
+    /// The face's sampler, so a `prefer` reads the ring the face appends to.
+    pub sampler: Option<std::sync::Arc<crate::telemetry::Sampler>>,
+}
+
+/// What a submit did.
+#[derive(Debug, Clone)]
+pub enum Submitted {
+    /// The idempotency token had already been claimed, and nothing was sent.
+    AlreadyDone {
+        /// The manifest that claimed it first.
+        owner: String,
+    },
+    /// The queue was placed or drained.
+    Placed(Box<SubmitReport>),
+}
+
+/// The outcome of a submit that reached the fleet.
+#[derive(Debug, Clone)]
+pub struct SubmitReport {
+    /// What the drain did.
+    pub report: DrainReport,
+    /// Hosts whose finished-job prune failed, with what went wrong, for the
+    /// closing summary.
+    ///
+    /// Best effort throughout — a submit must not fail because a tidy-up did —
+    /// but never silent: each job directory holds the mode-0600 `env` file
+    /// carrying that job's secrets, so the retention window is what bounds a
+    /// forwarded secret's life at rest, and a prune failing for a month on one
+    /// host means that bound does not exist there.
+    pub prune_failed: Vec<PruneFailure>,
+    /// The host the manifest text was stored on, or `None` when no host took
+    /// it — in which case `resume` will need the file.
+    pub stored_on: Option<String>,
+}
+
+/// A host whose finished-job prune failed, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PruneFailure {
+    /// The inventory name.
+    pub host: String,
+    /// What the host or the transport said.
+    pub error: String,
+}
+
+/// Errors from a submit that has passed preparation.
+#[derive(Debug, thiserror::Error)]
+pub enum SubmitError {
+    /// The transport or the job engine failed.
+    #[error(transparent)]
+    Client(#[from] JobClientError),
+    /// Another client is between the two `mkdir`s of a token claim.
+    ///
+    /// Retrying is right and guessing is not, because the answer arrives
+    /// within a round trip.
+    #[error("token {token} is being claimed by another client right now; retry in a moment")]
+    TokenPending {
+        /// The token in question.
+        token: String,
+    },
+}
+
+/// What claiming, storing and pruning found, before anything is placed.
+#[derive(Debug, Clone, Default)]
+pub struct Claimed {
+    /// The manifest that already holds this idempotency token, if one does —
+    /// in which case nothing was sent and nothing should be.
+    pub already_done: Option<String>,
+    /// Hosts whose finished-job prune failed, with what went wrong.
+    pub prune_failed: Vec<PruneFailure>,
+    /// The host the manifest text was stored on, or `None` when no host took
+    /// it — in which case `resume` will need the file.
+    pub stored_on: Option<String>,
+}
+
+/// Everything a submit does before the first job is placed.
+///
+/// Claim, store, prune, in that order, and none of them optional to skip by
+/// accident: every face performed these steps in its own order and with its
+/// own omissions — one never pruned, one stored the manifest on `hosts[0]`
+/// when the token home could not be computed, and only one treated a failed
+/// prune as something to report.
+///
+/// Separate from [`drain_prepared`] because the CLI runs the manifest's
+/// `sync_before` hooks between the two, and it has to: the point of
+/// `sync_before = ["push-code"]` is that the jobs run against what was just
+/// pushed, so the push belongs after the token is won and before the first
+/// placement.
+///
+/// # Errors
+///
+/// [`SubmitError::TokenPending`] for a contended idempotency token, and
+/// [`SubmitError::Client`] for a transport failure while claiming.
+pub async fn claim_store_and_prune(
+    client: &JobClient<'_>,
+    prepared: &Prepared,
+    options: &SubmitOptions,
+) -> Result<Claimed, SubmitError> {
+    let name = prepared.manifest.manifest.name.clone();
+    // An empty token is no token, as a `submit` without `--token` is — not a
+    // token every submission shares. Claiming `""` would make the second
+    // submit of the evening answer "already used" whatever manifest it named.
+    if let Some(token) = options.token.as_ref().filter(|t| !t.is_empty()) {
+        match client
+            .claim_token_fleetwide(&prepared.hosts, token, &name)
+            .await?
+        {
+            crate::token::TokenClaim::Won => {}
+            crate::token::TokenClaim::Lost { owner } => {
+                return Ok(Claimed {
+                    already_done: Some(owner),
+                    ..Claimed::default()
+                })
+            }
+            crate::token::TokenClaim::Pending => {
+                return Err(SubmitError::TokenPending {
+                    token: token.clone(),
+                })
+            }
+        }
+    }
+
+    // Best effort on purpose: a submit that works must not fail because the
+    // host holding the record is down, and the only thing lost is resuming
+    // from a machine that has never seen the file.
+    let stored_on = match crate::token::home(&name, &prepared.hosts) {
+        Some(home) => client
+            .store_manifest(home, &name, &prepared.text)
+            .await
+            .ok()
+            .map(|()| home.name.clone()),
+        None => None,
+    };
+
+    let prune_failed = prune_finished_jobs(
+        client,
+        &prepared.hosts,
+        options.retention_days,
+        options.concurrency,
+    )
+    .await;
+
+    Ok(Claimed {
+        already_done: None,
+        prune_failed,
+        stored_on,
+    })
+}
+
+/// Drains a prepared manifest under a deployment's policy.
+///
+/// # Errors
+///
+/// [`JobClientError`] for a drain that could not start.
+pub async fn drain_prepared(
+    client: &JobClient<'_>,
+    prepared: &Prepared,
+    options: &SubmitOptions,
+    observer: &dyn DrainObserver,
+) -> Result<DrainReport, JobClientError> {
+    drain(
+        client,
+        &prepared.hosts,
+        &prepared.manifest,
+        &prepared.planned,
+        &drain_options(prepared, options),
+        observer,
+    )
+    .await
+}
+
+/// Claims, stores, prunes and drains — the whole of a submit past the plan.
+///
+/// [`claim_store_and_prune`] then [`drain_prepared`], for the faces with
+/// nothing to do in between. I/O stays with the caller: the printing and the
+/// audit entry are the face's, because those are the parts that differ for a
+/// reason.
+///
+/// # Errors
+///
+/// As [`claim_store_and_prune`], plus a drain that could not start.
+pub async fn submit_manifest(
+    client: &JobClient<'_>,
+    prepared: &Prepared,
+    options: &SubmitOptions,
+    observer: &dyn DrainObserver,
+) -> Result<Submitted, SubmitError> {
+    let claimed = claim_store_and_prune(client, prepared, options).await?;
+    if let Some(owner) = claimed.already_done {
+        return Ok(Submitted::AlreadyDone { owner });
+    }
+    let report = drain_prepared(client, prepared, options, observer).await?;
+    Ok(Submitted::Placed(Box::new(SubmitReport {
+        report,
+        prune_failed: claimed.prune_failed,
+        stored_on: claimed.stored_on,
+    })))
+}
+
+/// The drain options a prepared manifest and a deployment's policy imply.
+fn drain_options(prepared: &Prepared, options: &SubmitOptions) -> DrainOptions {
+    DrainOptions {
+        max_parallel: prepared.max_parallel,
+        allow_degraded: options.allow_degraded,
+        log_cap_bytes: prepared
+            .manifest
+            .manifest
+            .log_cap_bytes
+            .unwrap_or(crate::launch::DEFAULT_LOG_CAP_BYTES),
+        poll_interval: ACTIVE_POLL_INTERVAL,
+        max_placements: if options.drain_to_completion {
+            None
+        } else {
+            Some(prepared.max_parallel)
+        },
+        wait_for_completion: options.drain_to_completion,
+        env_passthrough: options.env_passthrough.clone(),
+        max_tenants: options.max_tenants,
+        sampler: options.sampler.clone(),
+        host_sets: prepared.host_sets.clone(),
+    }
+}
+
+/// Drops finished job directories older than the retention window.
+///
+/// The architecture says they are "garbage-collected on next contact", and a submit is the
+/// most natural contact there is: it is the moment this client is about to add
+/// to what the host is holding. Doing it here also means the cost is paid by
+/// the operation that creates the growth rather than by a poll that only
+/// wanted to read.
+///
+/// Returns the hosts whose prune failed. Never fails: a host that cannot be
+/// reached keeps its directories until it can be.
+async fn prune_finished_jobs(
+    client: &JobClient<'_>,
+    hosts: &[Host],
+    days: u32,
+    concurrency: usize,
+) -> Vec<PruneFailure> {
+    if days == 0 {
+        return Vec::new();
+    }
+    let mut probes = Vec::with_capacity(hosts.len());
+    for host in hosts {
+        probes.push(async move { client.prune(host, days).await });
+    }
+    let outcomes = crate::fanout::buffered(probes, concurrency.max(1)).await;
+    hosts
+        .iter()
+        .zip(outcomes)
+        .filter_map(|(host, outcome)| {
+            outcome.err().map(|error| PruneFailure {
+                host: host.name.clone(),
+                error: error.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// A stored manifest, the jobs already on the fleet, and what is left to place.
+#[derive(Debug, Clone)]
+pub struct Resumption {
+    /// The host the manifest text was found on.
+    pub found_on: String,
+    /// The manifest, as it was stored.
+    pub manifest: Manifest,
+    /// Its full expansion.
+    pub planned: Vec<PlannedJob>,
+    /// The jobs of this manifest already on the fleet, in any state.
+    pub existing: Vec<(String, crate::job::JobMeta, JobStatus)>,
+    /// The matrix points not yet launched.
+    pub remaining: Vec<PlannedJob>,
+    /// The candidate pool for what remains.
+    pub hosts: Vec<Host>,
+    /// Per-job confinement, as at submit.
+    pub host_sets: BTreeMap<String, std::collections::BTreeSet<String>>,
+    /// Jobs in flight at once, capped as at submit.
+    pub max_parallel: usize,
+}
+
+/// Errors from finding a manifest to resume.
+#[derive(Debug, thiserror::Error)]
+pub enum ResumeError {
+    /// No host matching the expression holds this manifest.
+    #[error("no stored manifest {name:?} on any host")]
+    NotStored {
+        /// The manifest id that was looked for.
+        name: String,
+    },
+    /// The stored text no longer parses, or no longer expands.
+    #[error("the manifest stored on {host} no longer works: {detail}")]
+    Stored {
+        /// The host holding it.
+        host: String,
+        /// What went wrong.
+        detail: String,
+    },
+    /// A host-set expression did not resolve.
+    #[error("{0}")]
+    Hosts(String),
+    /// The transport or the job engine failed.
+    #[error(transparent)]
+    Client(#[from] JobClientError),
+}
+
+/// Finds a stored manifest and works out what a resume would still place.
+///
+/// The counterpart of [`prepare_submit`]: everything up to the point where a
+/// face wants to say what it is about to do. The host resolution is the real
+/// resolver rather than a name match against the hosts already in hand —
+/// `@queues` and `%gpu` are expressions, and matching them by name would
+/// quietly resolve to nothing.
+///
+/// # Errors
+///
+/// [`ResumeError`], one variant per stage.
+pub async fn find_resumption(
+    client: &JobClient<'_>,
+    hosts: &[Host],
+    manifest_id: &str,
+    max_parallel: Option<usize>,
+    limits: &crate::inventory::Limits,
+    // `Sync` because this reference is held across an await: the future has to
+    // be `Send` for a server face to spawn it.
+    hosts_for: &(dyn Fn(&str) -> Result<Vec<Host>, String> + Sync),
+) -> Result<Resumption, ResumeError> {
+    let Some((found_on, text)) = client.find_manifest(hosts, manifest_id).await? else {
+        return Err(ResumeError::NotStored {
+            name: manifest_id.to_owned(),
+        });
+    };
+    let stored = |detail: String| ResumeError::Stored {
+        host: found_on.clone(),
+        detail,
+    };
+    let manifest = Manifest::from_toml(&text).map_err(|e| stored(e.to_string()))?;
+    let planned = manifest
+        .expand(limits.max_jobs_per_manifest)
+        .map_err(|e| stored(e.to_string()))?;
+    let existing = client.jobs_of_manifest(hosts, manifest_id).await?;
+    let remaining = remaining_after(&planned, &existing);
+
+    let expression = manifest.manifest.on.clone();
+    let manifest_hosts = hosts_for(&expression).map_err(ResumeError::Hosts)?;
+    let (candidates, host_sets) =
+        resolve_job_host_sets(&remaining, &manifest_hosts, &expression, hosts_for)
+            .map_err(ResumeError::Hosts)?;
+    Ok(Resumption {
+        found_on,
+        max_parallel: bounded_parallelism(max_parallel, &manifest, limits),
+        manifest,
+        planned,
+        existing,
+        remaining,
+        hosts: candidates,
+        host_sets,
+    })
+}
+
+/// Places what a resume found left to do.
+///
+/// No prune and no token: a resume is picking up a queue somebody else's submit
+/// already tidied and already claimed.
+///
+/// # Errors
+///
+/// [`JobClientError`] for a drain that could not start.
+pub async fn resume_manifest(
+    client: &JobClient<'_>,
+    resumption: &Resumption,
+    options: &SubmitOptions,
+    observer: &dyn DrainObserver,
+) -> Result<DrainReport, JobClientError> {
+    let prepared = Prepared {
+        manifest: resumption.manifest.clone(),
+        planned: resumption.remaining.clone(),
+        hosts: resumption.hosts.clone(),
+        host_sets: resumption.host_sets.clone(),
+        expression: resumption.manifest.manifest.on.clone(),
+        max_parallel: resumption.max_parallel,
+        text: String::new(),
+    };
+    drain(
+        client,
+        &resumption.hosts,
+        &resumption.manifest,
+        &resumption.remaining,
+        &drain_options(&prepared, options),
+        observer,
+    )
+    .await
+}
+
+/// The planned jobs a resume still has to place.
+///
+/// A matrix point is identified by its axis values: the cartesian product makes
+/// each combination unique, so two jobs with the same axes are the same point.
+/// Anything already launched — running, finished, *or lost* — is not re-queued.
+/// `lost` is the interesting one: it means the host stopped being able to say
+/// what happened, not that nothing happened, and a job that wrote half a
+/// checkpoint before its machine rebooted must not be silently started again
+/// beside itself. Re-running a lost point is a decision, and `submit` is where
+/// a person makes it.
+#[must_use]
+pub fn remaining_after(
+    planned: &[PlannedJob],
+    existing: &[(String, crate::job::JobMeta, JobStatus)],
+) -> Vec<PlannedJob> {
+    let done: std::collections::HashSet<String> = existing
+        .iter()
+        .map(|(_, meta, _)| axes_key(&meta.axes))
+        .collect();
+    planned
+        .iter()
+        .filter(|job| !done.contains(&axes_key(&job.axes)))
+        .cloned()
+        .collect()
+}
+
+/// A matrix point's identity, as a string that cannot be forged.
+///
+/// Length-prefixed rather than delimiter-joined. An axis value is whatever a
+/// manifest author typed, so any separator can also appear *inside* a value:
+/// joining on one lets two different points produce the same key, and a
+/// collision here does not raise an error — it silently drops a job from what
+/// [`remaining_after`] decides is left to run. Counting bytes first removes the
+/// question. The `BTreeMap` gives the ordering.
+#[must_use]
+pub fn axes_key(axes: &BTreeMap<String, String>) -> String {
+    use std::fmt::Write as _;
+
+    let mut key = String::new();
+    for (k, v) in axes {
+        let _ = write!(key, "{}:{k}={}:{v};", k.len(), v.len());
+    }
+    key
+}
+
 /// Something that wants to hear about a drain as it happens.
 ///
 /// A trait rather than a channel because the two consumers want different
@@ -318,6 +879,138 @@ pub trait DrainObserver: Send + Sync {
     fn finished(&self, _outcome: &JobOutcome) {}
     /// A matrix point could not be placed on this round.
     fn waiting(&self, _index: usize, _reason: &str) {}
+}
+
+/// The observer every face needs underneath its own: the ledger line and the
+/// `job_done` hook.
+///
+/// Both are the *watching client's* job rather than the scheduler's — the
+/// target's job directory is pruned, so this is the moment and the machine
+/// that knows a job ended — and both were re-implemented per face,
+/// which is why the cockpit's submit wrote no ledger line at all: work placed
+/// from the cockpit reached the same fleet as work placed from a shell and was
+/// invisible to `spacedeck usage`.
+///
+/// Wraps the face's own observer rather than replacing it, so a face that also
+/// prints keeps printing.
+pub struct Recorder<'a> {
+    manifest: Option<String>,
+    ledger: Option<crate::ledger::Ledger>,
+    job_done: Vec<String>,
+    /// Whether a failed hook has already been reported. Once, not once per
+    /// job: a misspelled program name on a fifty-job sweep would otherwise
+    /// produce fifty identical lines interleaved with the results they bury.
+    hook_reported: std::sync::atomic::AtomicBool,
+    inner: Option<&'a dyn DrainObserver>,
+    warn: Option<&'a (dyn Fn(&str) + Send + Sync)>,
+}
+
+impl<'a> Recorder<'a> {
+    /// A recorder for one manifest, writing to the discovered ledger.
+    #[must_use]
+    pub fn for_manifest(manifest: &str) -> Self {
+        Self {
+            manifest: Some(manifest.to_owned()),
+            ledger: crate::ledger::Ledger::discover(),
+            job_done: Vec::new(),
+            hook_reported: std::sync::atomic::AtomicBool::new(false),
+            inner: None,
+            warn: None,
+        }
+    }
+
+    /// The ledger to write to, in place of the discovered one.
+    #[must_use]
+    pub fn with_ledger(mut self, ledger: crate::ledger::Ledger) -> Self {
+        self.ledger = Some(ledger);
+        self
+    }
+
+    /// The argv to run locally when a job reaches a terminal state, from
+    /// `[hooks] job_done`.
+    #[must_use]
+    pub fn with_job_done(mut self, argv: Vec<String>) -> Self {
+        self.job_done = argv;
+        self
+    }
+
+    /// The face's own observer, called first so its output leads.
+    #[must_use]
+    pub fn with_inner(mut self, inner: &'a dyn DrainObserver) -> Self {
+        self.inner = Some(inner);
+        self
+    }
+
+    /// Where to report a ledger write or a hook that failed.
+    ///
+    /// Absent, both are silent: a cockpit has no stderr to print to, and
+    /// neither failure is worth ending a drain over.
+    #[must_use]
+    pub fn reporting_to(mut self, warn: &'a (dyn Fn(&str) + Send + Sync)) -> Self {
+        self.warn = Some(warn);
+        self
+    }
+
+    fn report(&self, message: &str) {
+        if let Some(warn) = self.warn {
+            warn(message);
+        }
+    }
+}
+
+impl std::fmt::Debug for Recorder<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Recorder")
+            .field("manifest", &self.manifest)
+            .field("job_done", &self.job_done)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DrainObserver for Recorder<'_> {
+    fn placed(&self, outcome: &JobOutcome) {
+        if let Some(inner) = self.inner {
+            inner.placed(outcome);
+        }
+    }
+
+    fn waiting(&self, index: usize, reason: &str) {
+        if let Some(inner) = self.inner {
+            inner.waiting(index, reason);
+        }
+    }
+
+    fn finished(&self, outcome: &JobOutcome) {
+        if let Some(inner) = self.inner {
+            inner.finished(outcome);
+        }
+        if let Some(ledger) = &self.ledger {
+            let entry = crate::ledger::LedgerEntry::of(
+                outcome,
+                self.manifest.as_deref(),
+                crate::ring::now_unix_ms(),
+            );
+            if let Err(error) = ledger.append(&entry) {
+                self.report(&format!("could not write the ledger line: {error}"));
+            }
+        }
+        if let Some(problem) = crate::inventory::fire_hook(
+            &self.job_done,
+            &[
+                ("job_id", outcome.id.as_str()),
+                ("host", &outcome.host),
+                ("tag", outcome.tag.as_deref().unwrap_or("")),
+                ("status", &outcome.status.to_string()),
+            ],
+        ) {
+            if !self
+                .hook_reported
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                self.report(&problem);
+            }
+        }
+    }
 }
 
 /// An observer that does nothing.
@@ -1179,5 +1872,152 @@ mod tests {
         };
         assert_eq!(report.succeeded(), 1);
         assert_eq!(report.failed(), 3);
+    }
+
+    /// A three-point manifest over two hosts, as a submit reads it.
+    const MANIFEST: &str = r#"
+[manifest]
+name = "sweep"
+on = "edge"
+
+[job]
+command = ["true"]
+
+[matrix]
+seed = ["1", "2", "3"]
+"#;
+
+    fn two_hosts() -> Vec<Host> {
+        vec![host("edge", &[], 4), host("relay01", &[], 4)]
+    }
+
+    /// The bug this pins sends work to the wrong machine: an `--on` override
+    /// applied beside the manifest rather than to it widens the candidate list
+    /// and is then filtered straight back out by the job's own copy of `on`,
+    /// so the plan names one host and the job runs on another.
+    #[test]
+    fn an_override_reaches_the_manifest_before_expansion() {
+        let prepared = prepare_submit(
+            MANIFEST,
+            Some("relay01"),
+            None,
+            &crate::inventory::Limits::default(),
+            &|expression| {
+                assert_eq!(expression, "relay01", "nothing should resolve the old set");
+                Ok(vec![host("relay01", &[], 4)])
+            },
+        )
+        .unwrap();
+        assert_eq!(prepared.expression, "relay01");
+        assert_eq!(prepared.manifest.manifest.on, "relay01");
+        assert!(
+            prepared.planned.iter().all(|job| job.on == "relay01"),
+            "every planned job carries the override, so the scheduler agrees with the plan"
+        );
+        assert_eq!(prepared.planned.len(), 3);
+    }
+
+    /// A manifest may lower the configured cap and never raise it: a
+    /// blast-radius limit a submitted file can widen is not a limit.
+    #[test]
+    fn a_manifest_cannot_raise_the_configured_parallelism_cap() {
+        let limits = crate::inventory::Limits {
+            max_running_per_manifest: 2,
+            ..crate::inventory::Limits::default()
+        };
+        let text = MANIFEST.replace("[job]", "max_parallel = 64\n\n[job]");
+        let prepared = prepare_submit(&text, None, None, &limits, &|_| Ok(two_hosts())).unwrap();
+        assert_eq!(prepared.max_parallel, 2);
+
+        // And the caller's own request is capped the same way.
+        let prepared =
+            prepare_submit(MANIFEST, None, Some(99), &limits, &|_| Ok(two_hosts())).unwrap();
+        assert_eq!(prepared.max_parallel, 2);
+
+        // Lowering works, which is the half that has to keep working.
+        let text = MANIFEST.replace("[job]", "max_parallel = 1\n\n[job]");
+        let prepared = prepare_submit(&text, None, None, &limits, &|_| Ok(two_hosts())).unwrap();
+        assert_eq!(prepared.max_parallel, 1);
+    }
+
+    /// Each stage is its own variant, because the CLI names the file for two
+    /// of them and would send the reader to the wrong place for the third.
+    #[test]
+    fn a_preparation_failure_says_which_stage_failed() {
+        let error = prepare_submit(
+            "not a manifest",
+            None,
+            None,
+            &crate::inventory::Limits::default(),
+            &|_| Ok(two_hosts()),
+        )
+        .unwrap_err();
+        assert!(matches!(error, PrepareError::Parse(_)), "{error}");
+
+        let error = prepare_submit(
+            MANIFEST,
+            None,
+            None,
+            &crate::inventory::Limits::default(),
+            &|_| Err("the host set matched no hosts".to_owned()),
+        )
+        .unwrap_err();
+        assert!(matches!(error, PrepareError::Hosts(_)), "{error}");
+
+        let limits = crate::inventory::Limits {
+            max_jobs_per_manifest: 2,
+            ..crate::inventory::Limits::default()
+        };
+        let error =
+            prepare_submit(MANIFEST, None, None, &limits, &|_| Ok(two_hosts())).unwrap_err();
+        assert!(matches!(error, PrepareError::Expand(_)), "{error}");
+    }
+
+    /// The cockpit's submit wrote no ledger line at all before this: work
+    /// placed from a keystroke reached the same fleet as work placed from a
+    /// shell and was invisible to `spacedeck usage`.
+    #[test]
+    fn the_recorder_writes_the_ledger_line_and_still_calls_the_face() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Counting(AtomicUsize);
+        impl DrainObserver for Counting {
+            fn finished(&self, _outcome: &JobOutcome) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "spacedeck-recorder-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ledger.jsonl");
+        let face = Counting(AtomicUsize::new(0));
+        let recorder = Recorder::for_manifest("sweep")
+            .with_ledger(crate::ledger::Ledger::at(&path))
+            .with_inner(&face);
+
+        let outcome = JobOutcome {
+            index: 0,
+            id: JobId::mint(),
+            host: "edge".to_owned(),
+            tag: Some("seed=1".to_owned()),
+            status: JobStatus::Exited(0),
+            slots: 1,
+            placed_at_unix_ms: 1,
+        };
+        recorder.finished(&outcome);
+
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("edge"), "{written}");
+        assert!(written.contains("sweep"), "{written}");
+        assert_eq!(
+            face.0.load(Ordering::Relaxed),
+            1,
+            "the face's own observer still runs; the recorder wraps it rather than replacing it"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

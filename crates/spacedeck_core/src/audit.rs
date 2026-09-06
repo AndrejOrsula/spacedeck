@@ -133,6 +133,31 @@ pub struct AuditEntry {
     pub replay_of: Option<String>,
 }
 
+/// Everything a `run` has to record for `history --replay` to be lossless.
+///
+/// Borrowed rather than owned because every face is holding these as slices of
+/// its own arguments at the moment it records them.
+#[derive(Debug, Clone, Copy)]
+pub struct RunRecord<'a> {
+    /// Which face ran it.
+    pub face: Face,
+    /// The host-set expression as written.
+    pub on: &'a str,
+    /// The hosts it resolved to.
+    pub hosts: &'a [String],
+    /// The command, as it would be typed again.
+    pub argv: &'a [String],
+    /// The directory the command entered on the target, if any.
+    pub cwd: Option<&'a str>,
+    /// The names of the environment variables forwarded — never their values,
+    /// which are secrets and never enter this file.
+    pub env: &'a [String],
+    /// The local path of the script that was sent, when one was.
+    pub script: Option<&'a str>,
+    /// The record this one re-ran, when it was itself a replay.
+    pub replay_of: Option<&'a str>,
+}
+
 impl AuditEntry {
     /// Builds a record stamped with the current time and user.
     #[must_use]
@@ -163,6 +188,27 @@ impl AuditEntry {
             digest: None,
             replay_of: None,
         }
+    }
+
+    /// Builds the record a `run` leaves, with every field a replay needs.
+    ///
+    /// A struct rather than five builder calls because the builders are what
+    /// drifted: the command line recorded `cwd`, the environment names it
+    /// forwarded and the script it read, and the other two faces recorded none
+    /// of them — so `history --replay` of a run typed into the cockpit or
+    /// asked for by an agent silently re-ran it in the wrong directory,
+    /// without its credentials, and without its payload. Naming every field
+    /// here means a face has to say `None` on purpose.
+    #[must_use]
+    pub fn for_run(record: RunRecord<'_>) -> Self {
+        Self::new(record.face, "run")
+            .on(record.on)
+            .hosts(record.hosts.iter().map(String::as_str))
+            .argv(record.argv.iter().map(String::as_str))
+            .cwd(record.cwd.map(str::to_owned))
+            .env(record.env.iter().map(String::as_str))
+            .script(record.script.map(str::to_owned))
+            .replay_of(record.replay_of.map(str::to_owned))
     }
 
     /// Records the directory the command entered on the target.

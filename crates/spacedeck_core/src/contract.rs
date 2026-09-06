@@ -172,6 +172,134 @@ impl Summary {
     }
 }
 
+/// A machine-readable classification of a refusal.
+///
+/// The exit code classifies the fan-out and nothing else, so an agent deciding
+/// what to do about a refusal had only the English sentence to go on — and a
+/// sentence is not an interface: "host \"sprak1\" is not in the inventory (did
+/// you mean \"queue1\"?)" and "the host set matched no hosts" call for
+/// different actions and differ only in prose. The MCP face sends one in an
+/// error's `data`, and the HTTP face as `code` in the failure envelope; the
+/// command line's `--json` failures still carry the sentence alone, because
+/// most of them are written for a person and inventing a classification for
+/// each would be guessing.
+///
+/// The wire form is the variant name in `snake_case`, which a test pins.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    /// A host named by the expression is not in the inventory.
+    UnknownHost,
+    /// A group named by the expression is not defined.
+    UnknownGroup,
+    /// The expression parsed but named nothing.
+    MatchedNothing,
+    /// The expression named more hosts than `limits.max_hosts_per_op`.
+    TooManyHosts,
+    /// A host in the set is tagged `no-exec` and the verb runs something.
+    NoExec,
+    /// The host-set expression does not parse.
+    InvalidHostSet,
+    /// The manifest does not parse, or does not expand.
+    InvalidManifest,
+    /// The arguments are wrong: missing, contradictory, or unparseable.
+    InvalidArguments,
+    /// The call needs a plan token it did not carry.
+    PlanRequired,
+    /// The plan token was unknown, spent, expired, or minted for another call.
+    PlanRefused,
+    /// What was asked for is not there: a job, a manifest, a profile.
+    NotFound,
+    /// A host could not be reached, or the command could not be run on it.
+    Unreachable,
+    /// Something went wrong that is not the caller's fault.
+    Internal,
+}
+
+impl ErrorCode {
+    /// The wire form: the variant name in `snake_case`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UnknownHost => "unknown_host",
+            Self::UnknownGroup => "unknown_group",
+            Self::MatchedNothing => "matched_nothing",
+            Self::TooManyHosts => "too_many_hosts",
+            Self::NoExec => "no_exec",
+            Self::InvalidHostSet => "invalid_host_set",
+            Self::InvalidManifest => "invalid_manifest",
+            Self::InvalidArguments => "invalid_arguments",
+            Self::PlanRequired => "plan_required",
+            Self::PlanRefused => "plan_refused",
+            Self::NotFound => "not_found",
+            Self::Unreachable => "unreachable",
+            Self::Internal => "internal",
+        }
+    }
+}
+
+impl std::fmt::Display for ErrorCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl From<&crate::hostset::HostSetError> for ErrorCode {
+    fn from(error: &crate::hostset::HostSetError) -> Self {
+        use crate::hostset::HostSetError as E;
+
+        match error {
+            E::UnknownHost { .. } => Self::UnknownHost,
+            E::UnknownGroup { .. } => Self::UnknownGroup,
+            E::MatchedNothing { .. } => Self::MatchedNothing,
+            E::TooManyHosts { .. } => Self::TooManyHosts,
+            E::NoExec { .. } => Self::NoExec,
+            E::Empty | E::UnclosedBracket { .. } | E::InvalidRange { .. } | E::TooLarge { .. } => {
+                Self::InvalidHostSet
+            }
+        }
+    }
+}
+
+impl From<&crate::plan::GateError> for ErrorCode {
+    fn from(_: &crate::plan::GateError) -> Self {
+        Self::PlanRefused
+    }
+}
+
+impl From<&crate::jobs::CancelError> for ErrorCode {
+    fn from(_: &crate::jobs::CancelError) -> Self {
+        Self::InvalidArguments
+    }
+}
+
+impl From<&crate::schedule::PrepareError> for ErrorCode {
+    fn from(error: &crate::schedule::PrepareError) -> Self {
+        use crate::schedule::PrepareError as E;
+
+        match error {
+            E::Parse(_) | E::Expand(_) => Self::InvalidManifest,
+            // A host-set failure from a manifest is about the inventory, not
+            // about the file, and the code should send a reader to the same
+            // place the message does.
+            E::Hosts(_) => Self::InvalidHostSet,
+        }
+    }
+}
+
+impl From<&crate::jobs::JobClientError> for ErrorCode {
+    fn from(error: &crate::jobs::JobClientError) -> Self {
+        use crate::jobs::JobClientError as E;
+
+        match error {
+            E::Transport(_) | E::Session(_) => Self::Unreachable,
+            E::NoSuchJob { .. } => Self::NotFound,
+            _ => Self::Internal,
+        }
+    }
+}
+
 /// spacedeck's stable process exit codes.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -732,5 +860,85 @@ mod tests {
         let text = serde_json::to_string(&envelope).unwrap();
         let back: Envelope = serde_json::from_str(&text).unwrap();
         assert_eq!(back, envelope);
+    }
+
+    /// The wire form and the accessor are the same string, for every code.
+    ///
+    /// The generated page computes `snake_case(ident)`, serde renames by the
+    /// same rule, and `as_str` is written out by hand; this is what stops the
+    /// three from drifting apart, which would leave the documented code and
+    /// the sent code different words for the same refusal.
+    #[test]
+    fn every_refusal_code_serialises_as_the_string_it_reports() {
+        use ErrorCode::{
+            Internal, InvalidArguments, InvalidHostSet, InvalidManifest, MatchedNothing, NoExec,
+            NotFound, PlanRefused, PlanRequired, TooManyHosts, UnknownGroup, UnknownHost,
+            Unreachable,
+        };
+
+        // Every variant, listed so that adding one without a thought here does
+        // not compile.
+        let all = [
+            UnknownHost,
+            UnknownGroup,
+            MatchedNothing,
+            TooManyHosts,
+            NoExec,
+            InvalidHostSet,
+            InvalidManifest,
+            InvalidArguments,
+            PlanRequired,
+            PlanRefused,
+            NotFound,
+            Unreachable,
+            Internal,
+        ];
+        for code in all {
+            let wire = serde_json::to_string(&code).unwrap();
+            assert_eq!(
+                wire,
+                format!("\"{}\"", code.as_str()),
+                "{code:?} serialises as {wire} but reports {}",
+                code.as_str()
+            );
+            assert_eq!(code.to_string(), code.as_str());
+        }
+    }
+
+    /// The mapping that matters most: four different things to do about a host
+    /// set, and they used to differ only in prose.
+    #[test]
+    fn a_host_set_refusal_carries_which_kind_it_was() {
+        use crate::hostset::HostSetError as E;
+
+        let cases = [
+            (
+                E::UnknownHost {
+                    host: "sprak1".to_owned(),
+                    hint: String::new(),
+                },
+                ErrorCode::UnknownHost,
+            ),
+            (
+                E::MatchedNothing {
+                    expression: "%gpu".to_owned(),
+                },
+                ErrorCode::MatchedNothing,
+            ),
+            (
+                E::TooManyHosts { count: 9, cap: 4 },
+                ErrorCode::TooManyHosts,
+            ),
+            (
+                E::NoExec {
+                    refusal: "login is tagged no-exec".to_owned(),
+                },
+                ErrorCode::NoExec,
+            ),
+            (E::Empty, ErrorCode::InvalidHostSet),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(ErrorCode::from(&error), expected, "{error}");
+        }
     }
 }

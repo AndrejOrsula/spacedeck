@@ -10,11 +10,12 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 use spacedeck::audit::{AuditEntry, AuditLog, ClientRecord, Face};
+use spacedeck::contract::ErrorCode;
 use spacedeck::hostset::Allowlist;
 use spacedeck::plan::{self, PlanStore};
 use spacedeck::ssh::SshTransport;
 use spacedeck::usage::UsageCounter;
-use spacedeck::{Config, Host, HostSet, Inventory};
+use spacedeck::{Config, Host, Inventory};
 
 tokio::task_local! {
     /// The MCP client behind the request being served, set by the MCP face
@@ -23,15 +24,94 @@ tokio::task_local! {
     pub static CLIENT: Option<ClientRecord>;
 }
 
-/// The error type the faces translate into their own.
+/// What a face says when it will not do something.
+///
+/// Carries a machine-readable [`ErrorCode`] beside the sentence: an agent
+/// deciding what to do about a refusal had only English to branch on, and
+/// "host \"qeuue1\" is not in the inventory" and "the host set matched no
+/// hosts" call for different actions while differing only in prose.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum FaceError {
+#[error("{message}")]
+pub struct FaceError {
+    /// Whose fault it was, which decides the HTTP status and the JSON-RPC code.
+    pub kind: FaceErrorKind,
+    /// The classification an agent branches on.
+    pub code: ErrorCode,
+    /// The sentence a person reads.
+    pub message: String,
+}
+
+/// Whether a refusal was the caller's doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FaceErrorKind {
     /// The caller asked for something the configuration refuses.
-    #[error("{0}")]
-    Refused(String),
+    Refused,
     /// Something went wrong that is not the caller's fault.
-    #[error("{0}")]
-    Internal(String),
+    Internal,
+}
+
+impl FaceError {
+    /// A refusal with an explicit code.
+    #[must_use]
+    pub fn coded(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            kind: FaceErrorKind::Refused,
+            code,
+            message: message.into(),
+        }
+    }
+
+    /// A refusal whose only classification is "the arguments are wrong".
+    ///
+    /// The fallback, for the refusals that are about this call's own
+    /// arguments rather than about the fleet.
+    #[must_use]
+    pub fn refused(message: impl Into<String>) -> Self {
+        Self::coded(ErrorCode::InvalidArguments, message)
+    }
+
+    /// Something that is not the caller's fault.
+    #[must_use]
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self {
+            kind: FaceErrorKind::Internal,
+            code: ErrorCode::Internal,
+            message: message.into(),
+        }
+    }
+}
+
+impl From<spacedeck::hostset::HostSetError> for FaceError {
+    fn from(error: spacedeck::hostset::HostSetError) -> Self {
+        Self::coded(ErrorCode::from(&error), error.to_string())
+    }
+}
+
+impl From<spacedeck::jobs::CancelError> for FaceError {
+    fn from(error: spacedeck::jobs::CancelError) -> Self {
+        Self::coded(ErrorCode::from(&error), error.to_string())
+    }
+}
+
+impl From<spacedeck::schedule::PrepareError> for FaceError {
+    fn from(error: spacedeck::schedule::PrepareError) -> Self {
+        Self::coded(ErrorCode::from(&error), error.to_string())
+    }
+}
+
+impl From<spacedeck::jobs::JobClientError> for FaceError {
+    fn from(error: spacedeck::jobs::JobClientError) -> Self {
+        let code = ErrorCode::from(&error);
+        Self {
+            kind: if code == ErrorCode::Internal {
+                FaceErrorKind::Internal
+            } else {
+                FaceErrorKind::Refused
+            },
+            code,
+            message: error.to_string(),
+        }
+    }
 }
 
 /// Everything the tools share.
@@ -104,48 +184,28 @@ pub fn run_payload(
     match (script, command.is_empty()) {
         (Some(body), true) => {
             if let Some(why) = spacedeck::render::body_refusal(body) {
-                return Err(FaceError::Refused(why));
+                return Err(FaceError::refused(why));
             }
             Ok((
                 spacedeck::Script::from_body(body.to_owned()),
                 vec!["--script".to_owned(), "inline".to_owned()],
             ))
         }
-        (Some(_), false) => Err(FaceError::Refused(
+        (Some(_), false) => Err(FaceError::refused(
             "a script and a command are two things to run; pass `command` or `script`, not both"
                 .to_owned(),
         )),
-        (None, true) => Err(FaceError::Refused("command is empty".to_owned())),
+        (None, true) => Err(FaceError::refused("command is empty".to_owned())),
         (None, false) => Ok((spacedeck::Script::new(command.to_vec()), command.to_vec())),
     }
 }
 
-/// One call's way through the plan-then-confirm gate.
+/// One mutating call, as the gate reads it.
 ///
-/// A struct rather than eight positional parameters, because two of them are
-/// the fields whose absence made a plan record unreadable (`on` and `argv`) and
-/// a third is the face, which was hardcoded to [`Face::Mcp`] — so every plan a
-/// browser or the cockpit produced over HTTP was filed under the wrong face.
-/// Naming them at each call site is what stops the next one being wrong.
-pub struct Gate<'a> {
-    /// Which face is asking.
-    pub face: Face,
-    /// The verb, as it appears in the audit trail and in the token's scope.
-    pub action: &'a str,
-    /// A token from a previous plan, if this is the confirming call.
-    pub token: Option<&'a String>,
-    /// One line a person reads before approving.
-    pub summary: &'a str,
-    /// The host-set expression, as written.
-    pub on: &'a str,
-    /// The verb's arguments, in the same shape the completed record uses.
-    pub argv: Vec<String>,
-    /// The resolved host names.
-    pub hosts: &'a [String],
-    /// The payload the token is bound to, so a token cannot authorise a
-    /// different call.
-    pub payload: Value,
-}
+/// Core's: the rail is a function every face calls rather than a
+/// method on this server, so the command line and the cockpit apply the same
+/// rules to the same tokens.
+pub use spacedeck::plan::Gate;
 
 impl Spacedeck {
     /// Builds a server over an inventory, a transport, and an audit log.
@@ -330,57 +390,51 @@ impl Spacedeck {
     ///
     /// Always `Allowlist::Enforced`: no face has an equivalent of the CLI's
     /// `--unsafe-any-host`, by design, and no argument that reaches this
-    /// function can change that.
+    /// function can change that. The rules it applies — matched nothing, and
+    /// the blast-radius cap, which is the configuration's — live in core, so
+    /// the three faces cannot answer the same expression differently.
+    ///
+    /// Read-only: a host tagged `no-exec` resolves like any other, because
+    /// `fleet_status` and the sync tools have every reason to see it.
+    /// [`Self::exec_hosts`] is the one for tools that run something.
     ///
     /// # Errors
     ///
-    /// [`FaceError::Refused`] when the expression does not parse, matches
+    /// [`FaceError::refused`] when the expression does not parse, matches
     /// nothing, or resolves to more hosts than `limits.max_hosts_per_op`.
     pub fn hosts(&self, expression: &str) -> Result<Vec<Host>, FaceError> {
-        let set = HostSet::resolve(expression, &self.inner.inventory, Allowlist::Enforced)
-            .map_err(|e| FaceError::Refused(e.to_string()))?;
-        if set.is_empty() {
-            return Err(FaceError::Refused(format!(
-                "{expression} matched no hosts in the inventory"
-            )));
-        }
-        // The cap is the configuration's, and no argument reaching this
-        // function can raise it.
-        let cap = self.inner.config.limits.max_hosts_per_op;
-        if set.len() > cap {
-            return Err(FaceError::Refused(
-                spacedeck::exec::ExecError::TooManyHosts {
-                    count: set.len(),
-                    cap,
-                }
-                .to_string(),
-            ));
-        }
-        set.hosts()
-            .iter()
-            .map(|name| {
-                self.inner.inventory.get(name).cloned().ok_or_else(|| {
-                    FaceError::Refused(format!(
-                        "{name} resolved from {expression} but is not in the inventory"
-                    ))
-                })
-            })
-            .collect()
+        self.resolve(expression, spacedeck::hostset::Usage::ReadOnly)
+    }
+
+    fn resolve(
+        &self,
+        expression: &str,
+        usage: spacedeck::hostset::Usage,
+    ) -> Result<Vec<Host>, FaceError> {
+        spacedeck::hostset::resolve_hosts(
+            expression,
+            &self.inner.inventory,
+            Allowlist::Enforced,
+            &self.inner.config.limits,
+            usage,
+        )
+        // Coded, not just worded: `unknown_host`, `matched_nothing`,
+        // `too_many_hosts` and `no_exec` are four different things to do about
+        // it and used to differ only in prose.
+        .map_err(FaceError::from)
     }
 
     /// Turns a cancel selector into the jobs it names.
     ///
-    /// Shared with nothing — the CLI has its own, over its own argument type —
-    /// but the rule is the same one, and it is here rather than in the tool so
-    /// the tool reads as a decision about *what to stop* rather than a loop.
-    ///
-    /// Terminal jobs are dropped: a manifest that finished forty of its fifty
-    /// points should report ten cancelled, not fifty results most of which say
-    /// `already_gone`.
+    /// The rule is [`spacedeck::jobs::resolve_cancel`], which every face
+    /// now shares: exactly one selector, terminal jobs dropped for everything
+    /// but a single job id, a gang matched by its id or by the manifest name
+    /// it launched under, and a stable order so two calls against an unchanged
+    /// fleet name the same jobs in the same sequence.
     ///
     /// # Errors
     ///
-    /// [`FaceError::Refused`] when no selector was given, more than one was, or
+    /// [`FaceError::refused`] when no selector was given, more than one was, or
     /// a job id does not parse.
     pub async fn resolve_cancel(
         &self,
@@ -388,69 +442,29 @@ impl Spacedeck {
         hosts: &[Host],
         args: &crate::mcp::JobCancelArgs,
     ) -> Result<(Vec<(Host, spacedeck::job::JobId)>, String), FaceError> {
-        let given = [
+        // This face has no `--all-mine`: an agent must not be able to stop
+        // every job on the fleet with one argument it chose itself.
+        let selector = spacedeck::jobs::CancelSelector::from_parts(
             args.job_id.as_deref(),
             args.manifest_id.as_deref(),
             args.gang_id.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        .count();
-        if given != 1 {
-            return Err(FaceError::Refused(
-                "give exactly one of job_id, manifest_id or gang_id".to_owned(),
-            ));
-        }
-
-        if let Some(raw) = &args.job_id {
-            let id =
-                spacedeck::job::JobId::parse(raw).map_err(|e| FaceError::Refused(e.to_string()))?;
-            for host in hosts {
-                if let Ok(report) = client.poll(host, std::slice::from_ref(&id)).await {
-                    if report.jobs.iter().any(|j| j.id == id) {
-                        return Ok((vec![(host.clone(), id)], format!("job {raw}")));
-                    }
-                }
-            }
-            return Ok((Vec::new(), format!("job {raw}")));
-        }
-
-        let gang = args.gang_id.is_some();
-        let wanted = args.manifest_id.as_deref().or(args.gang_id.as_deref());
-        let what = if gang {
-            format!("gang {}", wanted.unwrap_or_default())
-        } else {
-            format!("manifest {}", wanted.unwrap_or_default())
-        };
-
-        let mut targets = Vec::new();
-        for host in hosts {
-            let Ok(report) = client
-                .poll_scoped(host, &[], spacedeck::launch::PollScope::Active)
-                .await
-            else {
-                continue;
-            };
-            for observation in &report.jobs {
-                if observation.reconcile(&report.boot_id).is_terminal() {
-                    continue;
-                }
-                // A gang matches on its own id, falling back to the manifest
-                // name it launched under: a rank from before gangs recorded a
-                // gang id has only the second.
-                let matches = if gang {
-                    observation.gang.as_deref() == wanted
-                        || observation.manifest.as_deref() == wanted
-                } else {
-                    observation.manifest.as_deref() == wanted
-                };
-                if matches {
-                    targets.push((host.clone(), observation.id.clone()));
-                }
-            }
-        }
-        targets.sort_by(|a, b| (&a.0.name, &a.1).cmp(&(&b.0.name, &b.1)));
-        Ok((targets, what))
+            false,
+        )
+        .map_err(|e| match e {
+            // This face has no `--all-mine`, so its sentence names three
+            // selectors rather than four.
+            spacedeck::jobs::CancelError::Selector => FaceError::coded(
+                ErrorCode::InvalidArguments,
+                "give exactly one of job_id, manifest_id or gang_id",
+            ),
+            other @ spacedeck::jobs::CancelError::Job(_) => FaceError::from(other),
+        })?;
+        let targets = spacedeck::jobs::resolve_cancel(client, hosts, &selector)
+            .await
+            .into_iter()
+            .map(|(host, id)| (host.clone(), id))
+            .collect();
+        Ok((targets, selector.describe()))
     }
 
     /// Resolves a host set for a verb that will run something on every host.
@@ -462,12 +476,32 @@ impl Spacedeck {
     ///
     /// # Errors
     ///
-    /// As [`Self::hosts`], plus [`FaceError::Refused`] naming the tagged hosts.
+    /// As [`Self::hosts`], plus [`FaceError::refused`] naming the tagged hosts.
     pub fn exec_hosts(&self, expression: &str) -> Result<Vec<Host>, FaceError> {
-        let hosts = self.hosts(expression)?;
-        match spacedeck::inventory::no_exec_refusal(&hosts) {
-            Some(refusal) => Err(FaceError::Refused(refusal)),
-            None => Ok(hosts),
+        self.resolve(expression, spacedeck::hostset::Usage::Exec)
+    }
+
+    /// The deployment's half of a submit's options.
+    ///
+    /// The same fields the command line fills in, from the same configuration:
+    /// a face that quietly dropped the environment passthrough or the tenant
+    /// cap would be a different tool wearing the same file.
+    #[must_use]
+    pub fn submit_options(
+        &self,
+        token: Option<String>,
+        drain_to_completion: bool,
+    ) -> spacedeck::schedule::SubmitOptions {
+        let config = &self.inner.config;
+        spacedeck::schedule::SubmitOptions {
+            token,
+            allow_degraded: false,
+            drain_to_completion,
+            retention_days: config.defaults.job_retention_days,
+            concurrency: config.defaults.max_concurrent,
+            env_passthrough: config.defaults.env_passthrough.clone(),
+            max_tenants: Some(config.limits.max_tenants),
+            sampler: Some(self.sampler()),
         }
     }
 
@@ -502,90 +536,45 @@ impl Spacedeck {
     ///
     /// # Errors
     ///
-    /// [`FaceError::Refused`] for a token that is unknown, spent, expired or
-    /// minted for another verb, and [`FaceError::Internal`] when the plan store
+    /// [`FaceError::refused`] for a token that is unknown, spent, expired or
+    /// minted for another verb, and [`FaceError::internal`] when the plan store
     /// cannot be written.
-    pub fn gate(&self, request: Gate<'_>) -> Result<Option<Value>, FaceError> {
-        let Gate {
-            face,
-            action,
-            token,
-            summary,
-            on,
-            argv,
-            hosts,
-            payload,
-        } = request;
-        let now = plan::now_secs();
-        if let Some(token) = token {
-            let plan = self
-                .inner
-                .plans
-                .consume(token, action, now)
-                .map_err(|e| FaceError::Refused(e.to_string()))?;
-
-            // The token authorises *this plan*, not the verb in general. Only
-            // the action and the one-shot rule were checked, so a token minted
-            // for `run ["echo","hi"]` on forty hosts executed
-            // `run ["rm","-rf","/data"]` on forty hosts — the rail exists so a
-            // person reads what will happen, and a token that authorises
-            // anything makes the reading pointless.
-            //
-            // The token is spent either way. A token offered for the wrong call
-            // should not stay usable: keeping it would let a caller try
-            // variations until one is accepted, which is the opposite of what
-            // one-shot is for.
-            if plan.hosts != hosts || plan.payload != payload {
-                return Err(FaceError::Refused(format!(
-                    "plan token {token:?} was minted for a different {action}: it approved \
-                     {} host(s) and these arguments, and this call has {} host(s) and other \
-                     arguments. The token is now spent; call {action} again without one to \
-                     get a plan for what you actually want to do",
-                    plan.hosts.len(),
-                    hosts.len()
-                )));
+    pub fn gate(&self, request: &Gate<'_>) -> Result<Option<Value>, FaceError> {
+        let decided = plan::check(
+            &self.inner.plans,
+            request,
+            self.inner.config.limits.autoconfirm_max_hosts,
+            plan::now_secs(),
+        )
+        .map_err(|e| match e {
+            plan::GateError::Token(plan::PlanError::Io { .. }) => {
+                FaceError::internal(e.to_string())
             }
-
-            self.record(
-                &AuditEntry::new(face, action)
-                    .on(on)
-                    .hosts(plan.hosts.clone())
-                    .argv(argv.clone()),
-            );
-            return Ok(None);
+            other => FaceError::coded(ErrorCode::from(&other), other.to_string()),
+        })?;
+        match decided {
+            plan::Gated::Proceed { entry } => {
+                if let Some(entry) = entry {
+                    self.record(&entry);
+                }
+                Ok(None)
+            }
+            plan::Gated::Confirm { entry, plan } => {
+                self.record(&entry);
+                Ok(Some(json!({
+                    "confirmation_required": true,
+                    "plan_token": plan.token,
+                    "expires_at": plan.expires_at,
+                    "action": request.action,
+                    "summary": request.summary,
+                    "hosts": request.hosts,
+                    "next_step": format!(
+                        "read the summary, then call {} again with plan_token to execute",
+                        request.action
+                    ),
+                })))
+            }
         }
-        // Host count alone, never command content: "this looks read-only" is
-        // not machine-classifiable, and `curl … | sh` reads like a fetch.
-        if plan::may_autoconfirm(hosts.len(), self.inner.config.limits.autoconfirm_max_hosts) {
-            return Ok(None);
-        }
-        let minted = self
-            .inner
-            .plans
-            .mint(action, summary, hosts, payload, plan::DEFAULT_TTL_SECS, now)
-            .map_err(|e| FaceError::Internal(e.to_string()))?;
-        // The same identifying fields a completed record carries. A plan-only
-        // record used to hold `hosts` and `plan_only` and nothing else — no
-        // `on`, no `argv` — so the trail could say that somebody looked but not
-        // what they looked at, while the CLI's plan records carried both.
-        self.record(
-            &AuditEntry::new(face, action)
-                .on(on)
-                .hosts(hosts.to_vec())
-                .argv(argv)
-                .plan_only(),
-        );
-        Ok(Some(json!({
-            "confirmation_required": true,
-            "plan_token": minted.token,
-            "expires_at": minted.expires_at,
-            "action": action,
-            "summary": summary,
-            "hosts": hosts,
-            "next_step": format!(
-                "read the summary, then call {action} again with plan_token to execute"
-            ),
-        })))
     }
 }
 
@@ -645,7 +634,7 @@ tags = ["gpu"]
         action: &'a str,
         hosts: &'a [String],
         payload: &'a Value,
-        token: Option<&'a String>,
+        token: Option<&'a str>,
     ) -> Gate<'a> {
         Gate {
             face: Face::Mcp,
@@ -697,13 +686,13 @@ tags = ["gpu"]
         let payload = serde_json::json!({"command": ["echo", "hi"]});
         let two = vec!["queue1".to_owned(), "queue2".to_owned()];
         assert!(deck
-            .gate(gate_for("run", &two, &payload, None))
+            .gate(&gate_for("run", &two, &payload, None))
             .unwrap()
             .is_none());
 
         let three = vec!["queue1".to_owned(), "queue2".to_owned(), "edge".to_owned()];
         let plan = deck
-            .gate(gate_for("run", &three, &payload, None))
+            .gate(&gate_for("run", &three, &payload, None))
             .unwrap()
             .expect("three hosts is over autoconfirm_max_hosts");
         assert!(plan.get("plan_token").is_some(), "{plan}");
@@ -715,7 +704,7 @@ tags = ["gpu"]
         let payload = serde_json::json!({"command": ["echo", "hi"]});
         let three = vec!["queue1".to_owned(), "queue2".to_owned(), "edge".to_owned()];
         let plan = deck
-            .gate(gate_for("run", &three, &payload, None))
+            .gate(&gate_for("run", &three, &payload, None))
             .unwrap()
             .unwrap();
         let token = plan
@@ -729,14 +718,14 @@ tags = ["gpu"]
         // was accepted, which is the opposite of what one-shot is for.
         let other = serde_json::json!({"command": ["rm", "-rf", "/data"]});
         let error = deck
-            .gate(gate_for("run", &three, &other, Some(&token)))
+            .gate(&gate_for("run", &three, &other, Some(&token)))
             .unwrap_err();
         assert!(
             format!("{error:?}").contains("minted for a different run"),
             "{error:?}"
         );
         let spent = deck
-            .gate(gate_for("run", &three, &payload, Some(&token)))
+            .gate(&gate_for("run", &three, &payload, Some(&token)))
             .unwrap_err();
         assert!(format!("{spent:?}").contains("token"), "{spent:?}");
     }
@@ -747,7 +736,7 @@ tags = ["gpu"]
         let payload = serde_json::json!({"command": ["echo", "hi"]});
         let three = vec!["queue1".to_owned(), "queue2".to_owned(), "edge".to_owned()];
         let token = deck
-            .gate(gate_for("run", &three, &payload, None))
+            .gate(&gate_for("run", &three, &payload, None))
             .unwrap()
             .unwrap()
             .get("plan_token")
@@ -755,7 +744,7 @@ tags = ["gpu"]
             .unwrap()
             .to_owned();
         let error = deck
-            .gate(gate_for("sync", &three, &payload, Some(&token)))
+            .gate(&gate_for("sync", &three, &payload, Some(&token)))
             .unwrap_err();
         assert!(format!("{error:?}").contains("token"), "{error:?}");
     }
@@ -767,10 +756,64 @@ tags = ["gpu"]
         let hosts = vec!["queue1".to_owned()];
         let token = "not-a-token".to_owned();
         let error = deck
-            .gate(gate_for("run", &hosts, &payload, Some(&token)))
+            .gate(&gate_for("run", &hosts, &payload, Some(&token)))
             .unwrap_err();
         // Not autoconfirmed on the strength of being small: a token that was
         // offered and is not valid is an answer about intent.
         assert!(format!("{error:?}").contains("token"), "{error:?}");
+    }
+
+    /// One case per code an agent can provoke through this face.
+    ///
+    /// The point of the codes is that these five refusals call for five
+    /// different actions — fix the name, widen the set, narrow it, drop the
+    /// login node, mint a fresh plan — and used to differ only in English.
+    #[test]
+    fn every_refusal_this_face_can_give_carries_its_code() {
+        use spacedeck::contract::ErrorCode;
+
+        let deck = deck("codes");
+
+        let unknown = deck.hosts("qeuue1").unwrap_err();
+        assert_eq!(unknown.code, ErrorCode::UnknownHost);
+        assert!(unknown.message.contains("queue1"), "{}", unknown.message);
+
+        assert_eq!(
+            deck.hosts("%nothing-carries-this").unwrap_err().code,
+            ErrorCode::MatchedNothing
+        );
+        // Five hosts, a cap of three.
+        assert_eq!(
+            deck.hosts("queue1,queue2,queue3,edge,login")
+                .unwrap_err()
+                .code,
+            ErrorCode::TooManyHosts
+        );
+        assert_eq!(
+            deck.exec_hosts("edge,login").unwrap_err().code,
+            ErrorCode::NoExec
+        );
+        assert_eq!(
+            deck.hosts("@nope").unwrap_err().code,
+            ErrorCode::UnknownGroup
+        );
+        assert_eq!(
+            deck.hosts("queue[1-").unwrap_err().code,
+            ErrorCode::InvalidHostSet
+        );
+
+        // A token that never existed: the gate's own refusal.
+        let hosts = vec![
+            "queue1".to_owned(),
+            "queue2".to_owned(),
+            "queue3".to_owned(),
+        ];
+        let payload = serde_json::json!({"command": ["true"]});
+        let token = "not-a-token".to_owned();
+        let refused = deck
+            .gate(&gate_for("run", &hosts, &payload, Some(&token)))
+            .unwrap_err();
+        assert_eq!(refused.code, ErrorCode::PlanRefused);
+        assert_eq!(refused.kind, FaceErrorKind::Refused);
     }
 }

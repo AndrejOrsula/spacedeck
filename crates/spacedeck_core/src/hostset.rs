@@ -25,6 +25,8 @@
 
 use std::collections::HashSet;
 
+use crate::inventory::{Host, Inventory, Limits};
+
 /// The inventory facts a host-set expression needs to resolve.
 ///
 /// This is a trait rather than a concrete type so the algebra stays independent
@@ -135,6 +137,39 @@ pub enum HostSetError {
         host: String,
         /// ` (did you mean "fieldnode"?)`, or empty when nothing is close enough.
         hint: String,
+    },
+    /// The expression parsed but named nothing.
+    ///
+    /// A group with no members, a tag nothing carries, or a difference that
+    /// removed everything it unioned. Nothing was executed.
+    #[error("{expression} matched no hosts in the inventory")]
+    MatchedNothing {
+        /// The expression as written, trimmed.
+        expression: String,
+    },
+    /// The expression resolved to more hosts than `limits.max_hosts_per_op`.
+    ///
+    /// The message is [`crate::exec::ExecError::TooManyHosts`]'s word for
+    /// word, so the blast-radius refusal reads the same whichever layer
+    /// produced it. It is written out rather than formatted from that variant
+    /// because the errors page is generated from these literals; a test
+    /// compares the two strings, so the copy cannot drift silently.
+    #[error(
+        "{count} hosts exceeds the configured limit of {cap}; lower the host set or raise \
+         limits.max_hosts_per_op"
+    )]
+    TooManyHosts {
+        /// How many hosts the expression named.
+        count: usize,
+        /// The configured cap.
+        cap: usize,
+    },
+    /// A host in the set is tagged `no-exec` and the verb runs something.
+    #[error("{refusal}")]
+    NoExec {
+        /// The refusal from [`crate::inventory::no_exec_refusal`], which names
+        /// the tagged hosts and says how to proceed.
+        refusal: String,
     },
 }
 
@@ -424,6 +459,101 @@ impl HostSet {
     pub fn into_hosts(self) -> Vec<String> {
         self.hosts
     }
+}
+
+/// Whether the hosts an expression resolves to are about to be run on.
+///
+/// The `no-exec` tag means "do not run things here", not "hide this machine",
+/// so it refuses an [`Usage::Exec`] resolution and is invisible to a
+/// [`Usage::ReadOnly`] one. A tagged login node still appears in `status`,
+/// still receives a sync, and still answers `config hosts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Usage {
+    /// Something will be executed on every resolved host.
+    #[default]
+    Exec,
+    /// The hosts are only being described, queried or synced to.
+    ReadOnly,
+}
+
+/// The host a name outside the inventory stands for under
+/// [`Allowlist::Bypassed`].
+///
+/// Reachable only from the CLI's `--unsafe-any-host`. The name is used as the
+/// address because there is nowhere else to learn one from, and every other
+/// field takes the value an inventory entry with nothing but a name would get.
+fn fabricated(name: &str) -> Host {
+    Host {
+        name: name.to_owned(),
+        addr: name.to_owned(),
+        peer_addr: None,
+        tags: Vec::new(),
+        gpus: 0,
+        slots: 1,
+        strict_gpu: false,
+        path: None,
+        state_root: None,
+        mac: None,
+    }
+}
+
+/// Resolves an expression all the way to the hosts a verb will act on.
+///
+/// [`HostSet::resolve`] answers "which names", and every face then had to
+/// remember the three rules that turn names into hosts: an expression that
+/// matches nothing is a refusal rather than a no-op, the blast-radius cap is
+/// the configuration's and no argument may raise it, and a host tagged
+/// `no-exec` refuses a verb that runs something. Three copies of those rules
+/// existed and they had already drifted — one of them dropped an unresolvable
+/// name silently, and one applied no cap at all. This is the only place they
+/// live now.
+///
+/// # Errors
+///
+/// Any error from [`HostSet::resolve`], plus [`HostSetError::MatchedNothing`],
+/// [`HostSetError::TooManyHosts`] and, for [`Usage::Exec`],
+/// [`HostSetError::NoExec`].
+pub fn resolve_hosts(
+    expression: &str,
+    inventory: &Inventory,
+    allowlist: Allowlist,
+    limits: &Limits,
+    usage: Usage,
+) -> Result<Vec<Host>, HostSetError> {
+    let set = HostSet::resolve(expression, inventory, allowlist)?;
+    if set.is_empty() {
+        return Err(HostSetError::MatchedNothing {
+            expression: expression.trim().to_owned(),
+        });
+    }
+    if set.len() > limits.max_hosts_per_op {
+        return Err(HostSetError::TooManyHosts {
+            count: set.len(),
+            cap: limits.max_hosts_per_op,
+        });
+    }
+    let mut hosts = Vec::with_capacity(set.len());
+    for name in set.hosts() {
+        match inventory.get(name) {
+            Some(host) => hosts.push(host.clone()),
+            // Under `Allowlist::Enforced` this is unreachable, because the
+            // resolution above already refused every unknown name; under
+            // `Bypassed` it is the whole point.
+            None if allowlist == Allowlist::Bypassed => hosts.push(fabricated(name)),
+            None => {
+                return Err(HostSetError::UnknownHost {
+                    host: name.clone(),
+                    hint: String::new(),
+                });
+            }
+        }
+    }
+    if usage == Usage::Exec {
+        if let Some(refusal) = crate::inventory::no_exec_refusal(&hosts) {
+            return Err(HostSetError::NoExec { refusal });
+        }
+    }
+    Ok(hosts)
 }
 
 impl IntoIterator for HostSet {
@@ -1021,5 +1151,176 @@ mod tests {
         );
         assert_eq!(ask("nas"), None);
         assert_eq!(did_you_mean("edge", []), None);
+    }
+
+    /// A three-host inventory with one login node tagged `no-exec`, which is
+    /// the shape every rule below needs.
+    fn fleet() -> Inventory {
+        Inventory::from_toml(
+            r#"
+[hosts.edge]
+addr = "edge"
+
+[hosts.relay01]
+addr = "relay01"
+
+[hosts.login]
+addr = "login"
+tags = ["no-exec"]
+
+[groups]
+work = ["edge", "relay01"]
+"#,
+        )
+        .unwrap()
+        .1
+    }
+
+    fn limits(cap: usize) -> Limits {
+        Limits {
+            max_hosts_per_op: cap,
+            ..Limits::default()
+        }
+    }
+
+    #[test]
+    fn the_resolver_answers_hosts_rather_than_names() {
+        let hosts = resolve_hosts(
+            "@work",
+            &fleet(),
+            Allowlist::Enforced,
+            &limits(8),
+            Usage::Exec,
+        )
+        .unwrap();
+        let names: Vec<&str> = hosts.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(names, ["edge", "relay01"]);
+        // The inventory's fields come with them; a name-only answer would have
+        // left every caller to look each host up again.
+        assert_eq!(hosts[0].addr, "edge");
+    }
+
+    /// An expression naming nothing is a refusal, not an empty fan-out. A run
+    /// over zero hosts that reports success is the answer nobody can act on.
+    #[test]
+    fn an_expression_that_matches_nothing_is_refused() {
+        let error = resolve_hosts(
+            "%gpu",
+            &fleet(),
+            Allowlist::Enforced,
+            &limits(8),
+            Usage::ReadOnly,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            HostSetError::MatchedNothing {
+                expression: "%gpu".to_owned()
+            }
+        );
+        assert!(error.to_string().contains("matched no hosts"), "{error}");
+    }
+
+    /// The cap is the configuration's, and the refusal reads the same as the
+    /// one the executor raises, because it is formatted from that variant.
+    #[test]
+    fn the_blast_radius_cap_is_the_configurations() {
+        // `@all` is two hosts here, because the login node is tagged
+        // `no-exec`; naming all three is what exceeds a cap of two.
+        let error = resolve_hosts(
+            "edge,relay01,login",
+            &fleet(),
+            Allowlist::Enforced,
+            &limits(2),
+            Usage::ReadOnly,
+        )
+        .unwrap_err();
+        assert_eq!(error, HostSetError::TooManyHosts { count: 3, cap: 2 });
+        assert_eq!(
+            error.to_string(),
+            crate::exec::ExecError::TooManyHosts { count: 3, cap: 2 }.to_string()
+        );
+        // One under the cap is fine, so the comparison is not off by one.
+        assert!(resolve_hosts(
+            "@all",
+            &fleet(),
+            Allowlist::Enforced,
+            &limits(2),
+            Usage::ReadOnly
+        )
+        .is_ok());
+    }
+
+    /// `@all` skips a `no-exec` host, but naming it does not, and that is the
+    /// case the rule exists for.
+    #[test]
+    fn a_no_exec_host_refuses_a_verb_that_runs_something() {
+        let error = resolve_hosts(
+            "edge,login",
+            &fleet(),
+            Allowlist::Enforced,
+            &limits(8),
+            Usage::Exec,
+        )
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("login"), "{message}");
+        assert!(message.contains(crate::inventory::NO_EXEC_TAG), "{message}");
+
+        // The same set is readable: the tag says where not to run things, not
+        // which machines to hide.
+        let hosts = resolve_hosts(
+            "edge,login",
+            &fleet(),
+            Allowlist::Enforced,
+            &limits(8),
+            Usage::ReadOnly,
+        )
+        .unwrap();
+        assert_eq!(hosts.len(), 2);
+    }
+
+    /// The override is the CLI's `--unsafe-any-host` and nothing else reaches
+    /// it. The host it fabricates is defined here so the faces cannot each
+    /// invent a different one.
+    #[test]
+    fn a_host_outside_the_inventory_needs_the_override_and_is_then_fabricated() {
+        let error = resolve_hosts(
+            "stranger",
+            &fleet(),
+            Allowlist::Enforced,
+            &limits(8),
+            Usage::Exec,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, HostSetError::UnknownHost { ref host, .. } if host == "stranger"),
+            "{error}"
+        );
+
+        let hosts = resolve_hosts(
+            "stranger",
+            &fleet(),
+            Allowlist::Bypassed,
+            &limits(8),
+            Usage::Exec,
+        )
+        .unwrap();
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].name, "stranger");
+        assert_eq!(hosts[0].addr, "stranger");
+        assert_eq!(hosts[0].slots, 1);
+        assert_eq!(hosts[0].gpus, 0);
+        assert!(hosts[0].tags.is_empty());
+    }
+
+    /// An empty expression is still the parser's error, so the caller that
+    /// forgot `--on` reads about the expression rather than about the fleet.
+    #[test]
+    fn an_empty_expression_is_refused_before_the_inventory_is_consulted() {
+        assert_eq!(
+            resolve_hosts("", &fleet(), Allowlist::Enforced, &limits(8), Usage::Exec),
+            Err(HostSetError::Empty)
+        );
     }
 }

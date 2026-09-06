@@ -12,7 +12,7 @@ use spacedeck::contract::ExitCode;
 use spacedeck::job::{JobId, JobStatus, JOB_ID_PREFIX};
 use spacedeck::jobs::{CancelOutcome, JobClient};
 use spacedeck::manifest::{Command as ManifestCommand, Manifest};
-use spacedeck::schedule::{self, resolve_job_host_sets, DrainObserver, DrainOptions, JobOutcome};
+use spacedeck::schedule::{self, DrainObserver, JobOutcome};
 use spacedeck::Host;
 
 /// Arguments for `submit`.
@@ -443,28 +443,6 @@ fn drain_failure(cli: &crate::Cli, command: &str, observer: &Printer, message: &
 /// Prints a drain's progress as it happens.
 struct Printer {
     json: bool,
-    /// The manifest being drained, for the ledger line.
-    manifest: Option<String>,
-    /// Where the ledger line goes, when there is a state directory.
-    ///
-    /// Written here, on the client that saw the transition, for the reason
-    /// the hook fires here: the target's job directory is pruned, and this
-    /// is the moment and the machine that knows the job ended.
-    ledger: Option<spacedeck::ledger::Ledger>,
-    /// The argv to run locally when a job reaches a terminal state.
-    ///
-    /// Empty unless `[hooks] job_done` is configured, which is the ordinary
-    /// case. It lives on the observer rather than in the scheduler because the
-    /// scheduler is the part that must work identically for every face: a hook
-    /// is a thing the *watching client* does, and if nothing is watching,
-    /// nothing fires.
-    job_done: Vec<String>,
-    /// Whether a failed hook has already been reported.
-    ///
-    /// Once, not once per job. A misspelled program name on a fifty-job sweep
-    /// would otherwise produce fifty identical lines interleaved with the
-    /// results they are burying.
-    hook_reported: std::sync::atomic::AtomicBool,
     /// How many jobs this drain has placed on a host.
     ///
     /// The exit code depends on it. The CLI spec's table gives 2 to "nothing was
@@ -538,79 +516,26 @@ impl DrainObserver for Printer {
                 outcome.id, outcome.host, outcome.status
             );
         }
-        if let Some(ledger) = &self.ledger {
-            let entry = spacedeck::ledger::LedgerEntry::of(
-                outcome,
-                self.manifest.as_deref(),
-                spacedeck::ring::now_unix_ms(),
-            );
-            if let Err(e) = ledger.append(&entry) {
-                eprintln!("spacedeck: could not write the ledger line: {e}");
-            }
-        }
-        if let Some(problem) = spacedeck::inventory::fire_hook(
-            &self.job_done,
-            &[
-                ("job_id", outcome.id.as_str()),
-                ("host", &outcome.host),
-                ("tag", outcome.tag.as_deref().unwrap_or("")),
-                ("status", &outcome.status.to_string()),
-            ],
-        ) {
-            if !self
-                .hook_reported
-                .swap(true, std::sync::atomic::Ordering::Relaxed)
-            {
-                eprintln!("spacedeck: {problem}");
-            }
-        }
     }
 }
 
-/// Claims a submit's idempotency token, if it has one.
-///
-/// Returns `Some(code)` when the caller should stop — the token was already
-/// used, which is an idempotent success rather than a failure: what was asked
-/// for has happened.
-async fn claim(
-    cli: &crate::Cli,
-    client: &JobClient<'_>,
-    hosts: &[Host],
-    token: &str,
-    owner: &str,
-) -> Result<Option<ExitCode>, String> {
-    use spacedeck::token::TokenClaim;
+/// The observer a drain gets: the printer, wrapped by the core recorder that
+/// writes the ledger line and fires `job_done`.
+fn recorder<'a>(
+    printer: &'a Printer,
+    manifest: &str,
+    config: &spacedeck::Config,
+    warn: &'a (dyn Fn(&str) + Send + Sync),
+) -> spacedeck::schedule::Recorder<'a> {
+    spacedeck::schedule::Recorder::for_manifest(manifest)
+        .with_job_done(config.hooks.job_done.clone())
+        .with_inner(printer)
+        .reporting_to(warn)
+}
 
-    match client
-        .claim_token_fleetwide(hosts, token, owner)
-        .await
-        .map_err(|e| e.to_string())?
-    {
-        TokenClaim::Won => Ok(None),
-        TokenClaim::Lost { owner } => {
-            if cli.json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "schema": spacedeck::contract::SCHEMA,
-                        "ok": true,
-                        "command": "submit",
-                        "idempotent": true,
-                        "token": token,
-                        "owner": owner,
-                    })
-                );
-            } else {
-                println!("token {token} was already used by {owner}; nothing submitted");
-            }
-            Ok(Some(ExitCode::Success))
-        }
-        // Someone is between the two `mkdir`s. Retrying is right; guessing is
-        // not, because the answer arrives within a round trip.
-        TokenClaim::Pending => Err(format!(
-            "token {token} is being claimed by another client right now; retry in a moment"
-        )),
-    }
+/// Where the recorder's ledger and hook failures go.
+fn warn_to_stderr(message: &str) {
+    eprintln!("spacedeck: {message}");
 }
 
 /// `spacedeck submit`.
@@ -625,156 +550,74 @@ pub async fn submit(
     hosts_for: &dyn Fn(&str) -> Result<Vec<Host>, String>,
     config: &spacedeck::Config,
 ) -> Result<(ExitCode, Placement), String> {
-    let limits = &config.limits;
     let text = std::fs::read_to_string(&args.manifest)
         .map_err(|e| format!("could not read {}: {e}", args.manifest.display()))?;
-    let mut manifest =
+
+    // A gang is a different verb wearing the same file: it does not expand,
+    // does not drain, and does not go through the queue at all.
+    let manifest =
         Manifest::from_toml(&text).map_err(|e| format!("{}: {e}", args.manifest.display()))?;
-    let expression = args
-        .on
-        .clone()
-        .unwrap_or_else(|| manifest.manifest.on.clone());
-
-    // The override has to land on the manifest *before* `expand`, not beside
-    // it. `expand` copies `manifest.on` onto every planned job, placement then
-    // filters candidates by the job's own `on` (`schedule.rs`), and
-    // `resolve_job_host_sets` unions the file's hosts into the pool — so an
-    // override applied only to the host lookup widened the candidate list and
-    // was then filtered straight back out. The job ran where the file said
-    // while `--plan` listed the host the operator asked for. Measured, and it
-    // is the one bug in this file that sends work to the wrong machine.
-    //
-    // A `[job]` block's own `on` is deliberately left alone: `--on` documents
-    // itself as overriding *the manifest's* host set, and a job that names its
-    // own machine is a narrower statement than the flag makes. The candidate
-    // list stays honest either way, because it is the union of what every
-    // planned job can reach.
-    if args.on.is_some() {
-        manifest.manifest.on.clone_from(&expression);
-    }
-    let manifest = manifest;
-
     if manifest.manifest.kind == spacedeck::manifest::ManifestKind::Gang {
-        let hosts = hosts_for(&expression)?;
-        let placement = Placement::of(&expression, &hosts);
-        let code = submit_gang(cli, args, &manifest, &text, &hosts, hosts_for, config).await?;
-        return Ok((code, placement));
+        return submit_the_gang(cli, args, &manifest, &text, hosts_for, config).await;
     }
 
-    let planned = manifest
-        .expand(limits.max_jobs_per_manifest)
-        .map_err(|e| format!("{}: {e}", args.manifest.display()))?;
-    let (hosts, host_sets) =
-        resolve_job_host_sets(&planned, &hosts_for(&expression)?, &expression, hosts_for)?;
+    // Read, override, expand, resolve — all of it in core, including the
+    // rule that an `--on` override lands on the manifest before expansion.
+    let prepared = spacedeck::schedule::prepare_submit(
+        &text,
+        args.on.as_deref(),
+        args.max_parallel,
+        &config.limits,
+        hosts_for,
+    )
+    .map_err(|e| prepare_message(&args.manifest, &e))?;
 
-    let placement = Placement::of(&expression, &hosts);
-
+    let placement = Placement::of(&prepared.expression, &prepared.hosts);
     if args.plan {
-        plan(cli.json, &manifest, &planned, &hosts, &expression);
+        plan(
+            cli.json,
+            &prepared.manifest,
+            &prepared.planned,
+            &prepared.hosts,
+            &prepared.expression,
+        );
         return Ok((ExitCode::Success, placement));
     }
 
-    // A manifest may lower the configured cap but never raise it: a
-    // blast-radius limit that a submitted file can widen is not a limit.
-    let max_parallel = args
-        .max_parallel
-        .or(manifest.manifest.max_parallel)
-        .unwrap_or(limits.max_running_per_manifest)
-        .min(limits.max_running_per_manifest);
-
     let transport = crate::transport_for(cli)?;
     let client = JobClient::new(&transport);
-    let observer = Printer {
+    let printer = Printer {
         json: cli.json,
-        manifest: Some(manifest.manifest.name.clone()),
-        ledger: spacedeck::ledger::Ledger::discover(),
-        job_done: config.hooks.job_done.clone(),
-        hook_reported: std::sync::atomic::AtomicBool::new(false),
         placed: std::sync::atomic::AtomicUsize::new(0),
     };
-
-    if let Some(token) = &args.token {
-        if let Some(code) = claim(cli, &client, &hosts, token, &manifest.manifest.name).await? {
-            return Ok((code, placement));
-        }
-    }
-
-    let prune_failed =
-        before_the_first_placement(cli, config, hosts_for, &client, &hosts, &manifest, &text)
-            .await?;
-
-    if !args.drain {
-        let code = submit_without_drain(
-            cli,
-            config,
-            &client,
-            &hosts,
-            &manifest,
-            &planned,
-            &observer,
-            max_parallel,
-            args.allow_degraded,
-            host_sets.clone(),
-            &prune_failed,
-        )
-        .await?;
-        return Ok((code, placement));
-    }
-
-    let code = drain_submitted(
-        cli,
+    let observer = recorder(
+        &printer,
+        &prepared.manifest.manifest.name,
         config,
-        hosts_for,
-        &client,
-        &hosts,
-        &manifest,
-        &planned,
-        &observer,
-        DrainSettings {
-            max_parallel,
-            allow_degraded: args.allow_degraded,
-            host_sets,
-            prune_failed,
-        },
-    )
-    .await?;
-    Ok((code, placement))
-}
+        &warn_to_stderr,
+    );
+    let options = submit_options(config, args.token.clone(), args.allow_degraded, args.drain);
 
-/// The three things a submit decides before draining, kept together so the
-/// drain half can be its own function.
-struct DrainSettings {
-    max_parallel: usize,
-    allow_degraded: bool,
-    host_sets: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
-    /// Hosts whose finished-job prune failed before this drain started, for
-    /// the closing summary.
-    prune_failed: Vec<String>,
-}
-
-/// Everything `submit` does before anything reaches a host.
-///
-/// Its own function because the three steps share exactly one property, and it
-/// is the one the exit code depends on: nothing here has placed a job, so a
-/// failure is still a usage error. Returns the hosts whose prune failed,
-/// for the closing summary.
-async fn before_the_first_placement(
-    cli: &crate::Cli,
-    config: &spacedeck::Config,
-    hosts_for: &dyn Fn(&str) -> Result<Vec<Host>, String>,
-    client: &JobClient<'_>,
-    hosts: &[Host],
-    manifest: &Manifest,
-    text: &str,
-) -> Result<Vec<String>, String> {
-    store_manifest_best_effort(cli, client, hosts, &manifest.manifest.name, text).await;
-    let prune_failed = prune_old_jobs(
-        client,
-        hosts,
-        config.defaults.job_retention_days,
-        config.defaults.max_concurrent,
-    )
-    .await;
+    let claimed = spacedeck::schedule::claim_store_and_prune(&client, &prepared, &options)
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Some(owner) = claimed.already_done {
+        report_idempotent(cli, args.token.as_deref().unwrap_or_default(), &owner);
+        return Ok((ExitCode::Success, placement));
+    }
+    if claimed.stored_on.is_none() && !cli.json {
+        eprintln!(
+            "spacedeck: could not store the manifest on any host; `resume` will need the file"
+        );
+    }
+    for failure in &claimed.prune_failed {
+        // stderr, so a `--json` consumer's stdout keeps exactly the shape its
+        // schema promises.
+        eprintln!(
+            "warning: could not prune finished job directories on {}: {}",
+            failure.host, failure.error
+        );
+    }
 
     // Fatal if it fails, unlike `sync_after`: the whole point of
     // `sync_before = ["push-code"]` is that the jobs run against what was just
@@ -783,37 +626,157 @@ async fn before_the_first_placement(
         cli,
         config,
         hosts_for,
-        &manifest.manifest.sync_before,
+        &prepared.manifest.manifest.sync_before,
         "sync_before",
         true,
     )
     .await?;
-    Ok(prune_failed)
+
+    let drained = drain_until_interrupted(spacedeck::schedule::drain_prepared(
+        &client, &prepared, &options, &observer,
+    ))
+    .await;
+    let report = match drained {
+        Some(Ok(report)) => report,
+        Some(Err(error)) => {
+            return Ok((
+                drain_failure(cli, "submit", &printer, &error.to_string()),
+                placement,
+            ))
+        }
+        None => {
+            return Ok((
+                interrupted(cli, "submit", &printer, &prepared.manifest.manifest.name),
+                placement,
+            ))
+        }
+    };
+    summarise(
+        cli.json,
+        "submit",
+        &report,
+        prepared.planned.len(),
+        &prune_failed_names(&claimed.prune_failed),
+    );
+
+    after_the_drain(cli, config, hosts_for, &prepared, args.drain).await;
+    Ok((drain_exit_code(&report), placement))
 }
 
-/// Drains a submitted manifest to completion, then runs its `sync_after` hooks.
-#[allow(clippy::too_many_arguments)]
-async fn drain_submitted(
+/// The `sync_after` half of a submit, which only a `--drain` can reach.
+async fn after_the_drain(
     cli: &crate::Cli,
     config: &spacedeck::Config,
     hosts_for: &dyn Fn(&str) -> Result<Vec<Host>, String>,
-    client: &JobClient<'_>,
-    hosts: &[Host],
+    prepared: &spacedeck::schedule::Prepared,
+    drained: bool,
+) {
+    let hooks = &prepared.manifest.manifest.sync_after;
+    if drained {
+        // After the last job reaches a terminal state, which is exactly where a
+        // `--drain` returns. Reported, not fatal, and specifically never a
+        // usage error: by this point the jobs have run, and 2 is reserved for
+        // "nothing was executed". A `sync_after` that could not fetch
+        // results leaves the drain's own outcome as the exit code.
+        if let Err(error) = run_sync_hooks(cli, config, hosts_for, hooks, "sync_after", false).await
+        {
+            eprintln!("spacedeck: sync_after: {error}");
+        }
+    } else if !hooks.is_empty() && !cli.json {
+        // Said rather than left to be noticed. `sync_after` fires when the last
+        // job reaches a terminal state, and this path returns with the queue
+        // live, so it cannot fire here — but a manifest that declares one was
+        // written by somebody expecting their results to be fetched.
+        println!(
+            "  sync_after ({}) runs when the queue finishes: `submit --drain`, or `resume`",
+            hooks.join(", ")
+        );
+    }
+}
+
+/// `submit` of a gang manifest, which shares only the file format.
+async fn submit_the_gang(
+    cli: &crate::Cli,
+    args: &SubmitArgs,
     manifest: &Manifest,
-    planned: &[spacedeck::PlannedJob],
-    observer: &Printer,
-    settings: DrainSettings,
-) -> Result<ExitCode, String> {
-    let options = DrainOptions {
-        max_parallel: settings.max_parallel,
-        allow_degraded: settings.allow_degraded,
-        log_cap_bytes: manifest
-            .manifest
-            .log_cap_bytes
-            .unwrap_or(spacedeck::launch::DEFAULT_LOG_CAP_BYTES),
-        poll_interval: schedule::ACTIVE_POLL_INTERVAL,
-        max_placements: None,
-        wait_for_completion: true,
+    text: &str,
+    hosts_for: &dyn Fn(&str) -> Result<Vec<Host>, String>,
+    config: &spacedeck::Config,
+) -> Result<(ExitCode, Placement), String> {
+    let expression = args
+        .on
+        .clone()
+        .unwrap_or_else(|| manifest.manifest.on.clone());
+    let hosts = hosts_for(&expression)?;
+    let placement = Placement::of(&expression, &hosts);
+    let code = submit_gang(cli, args, manifest, text, &hosts, hosts_for, config).await?;
+    Ok((code, placement))
+}
+
+/// Runs a drain until it finishes or Ctrl-C, whichever comes first.
+///
+/// A drain is the longest-running thing this program does — a manifest with
+/// `--drain` holds the terminal until the last job ends — and Ctrl-C used to
+/// take the default disposition: the process died mid-line, printed no closing
+/// summary, and left the operator to work out from the fleet what had been
+/// placed. The jobs themselves are detached and survive either way, so
+/// what is interrupted is the *queue*, and `resume` picks it up.
+///
+/// `Ok(None)` means the operator interrupted it.
+async fn drain_until_interrupted(
+    drain: impl std::future::Future<
+        Output = Result<spacedeck::schedule::DrainReport, spacedeck::jobs::JobClientError>,
+    >,
+) -> Option<Result<spacedeck::schedule::DrainReport, spacedeck::jobs::JobClientError>> {
+    tokio::select! {
+        report = drain => Some(report),
+        _ = tokio::signal::ctrl_c() => None,
+    }
+}
+
+/// What an interrupted drain says on the way out.
+///
+/// The count is what reached a host, because that is the number that decides
+/// what `resume` has left to do — and, under the design, the exit code: something was
+/// executed, so this is 4 and never 2.
+fn interrupted(cli: &crate::Cli, verb: &str, printer: &Printer, manifest: &str) -> ExitCode {
+    let placed = printer.placed.load(std::sync::atomic::Ordering::Relaxed);
+    if cli.json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema": spacedeck::contract::SCHEMA,
+                "ok": false,
+                "command": verb,
+                "type": "summary",
+                "interrupted": true,
+                "placed": placed,
+                "manifest": manifest,
+            })
+        );
+    } else {
+        println!(
+            "interrupted: {placed} job(s) were placed and are still running; \
+             `spacedeck resume {manifest}` picks the queue up"
+        );
+    }
+    ExitCode::Cancelled
+}
+
+/// The deployment's half of a submit's options, which is the same for `submit`
+/// and `resume`.
+fn submit_options(
+    config: &spacedeck::Config,
+    token: Option<String>,
+    allow_degraded: bool,
+    drain_to_completion: bool,
+) -> spacedeck::schedule::SubmitOptions {
+    spacedeck::schedule::SubmitOptions {
+        token,
+        allow_degraded,
+        drain_to_completion,
+        retention_days: config.defaults.job_retention_days,
+        concurrency: config.defaults.max_concurrent,
         env_passthrough: config.defaults.env_passthrough.clone(),
         max_tenants: Some(config.limits.max_tenants),
         sampler: Some(std::sync::Arc::new(
@@ -821,41 +784,47 @@ async fn drain_submitted(
                 spacedeck::ring::Ring::discover(config.defaults.ring_samples),
             ),
         )),
-        host_sets: settings.host_sets,
-    };
-    let report = match schedule::drain(client, hosts, manifest, planned, &options, observer).await {
-        Ok(report) => report,
-        Err(error) => return Ok(drain_failure(cli, "submit", observer, &error.to_string())),
-    };
-    summarise(
-        cli.json,
-        "submit",
-        &report,
-        planned.len(),
-        &settings.prune_failed,
-    );
-
-    // After the last job reaches a terminal state, which is exactly where a
-    // `--drain` returns. Not fatal: the jobs have run and their results are on
-    // the fleet whether or not collecting them worked.
-    // Reported, not fatal, and specifically never a usage error: by this point
-    // the jobs have run, and 2 is reserved for "nothing was executed". A
-    // `sync_after` that could not fetch results leaves the drain's own outcome
-    // as the exit code.
-    if let Err(error) = run_sync_hooks(
-        cli,
-        config,
-        hosts_for,
-        &manifest.manifest.sync_after,
-        "sync_after",
-        false,
-    )
-    .await
-    {
-        eprintln!("spacedeck: sync_after: {error}");
     }
+}
 
-    Ok(drain_exit_code(&report))
+/// Names the file a manifest failure came from, where naming it helps.
+///
+/// A parse or expansion failure is about the file the operator just pointed at;
+/// a host-set failure is about the inventory, and prefixing it with a path
+/// would send the reader to the wrong place.
+fn prepare_message(path: &std::path::Path, error: &spacedeck::schedule::PrepareError) -> String {
+    use spacedeck::schedule::PrepareError;
+
+    match error {
+        PrepareError::Parse(message) | PrepareError::Expand(message) => {
+            format!("{}: {message}", path.display())
+        }
+        PrepareError::Hosts(message) => message.clone(),
+    }
+}
+
+/// The hosts a prune failed on, for the closing summary's `prune_failed` key.
+fn prune_failed_names(failures: &[spacedeck::schedule::PruneFailure]) -> Vec<String> {
+    failures.iter().map(|f| f.host.clone()).collect()
+}
+
+/// Says that an idempotency token had already been spent, and by whom.
+fn report_idempotent(cli: &crate::Cli, token: &str, owner: &str) {
+    if cli.json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema": spacedeck::contract::SCHEMA,
+                "ok": true,
+                "command": "submit",
+                "idempotent": true,
+                "token": token,
+                "owner": owner,
+            })
+        );
+    } else {
+        println!("token {token} was already used by {owner}; nothing submitted");
+    }
 }
 
 /// Prints the jobs a resume found already on the fleet.
@@ -952,88 +921,6 @@ pub(crate) use spacedeck::fanout::DEFAULT_PROBE_CONCURRENCY;
 /// Re-exported from the core so the CLI and the server share one fan-out. It
 /// used to live here, which is why the server never got it.
 pub(crate) use spacedeck::fanout::for_each_host;
-
-/// Stores a manifest where `resume` can find it, without ever failing over it.
-///
-/// Best effort on purpose: a submit that works must not fail because the host
-/// holding the record is down, and the only thing lost is resuming from a
-/// machine that has never seen the file.
-async fn store_manifest_best_effort(
-    cli: &crate::Cli,
-    client: &JobClient<'_>,
-    hosts: &[Host],
-    name: &str,
-    text: &str,
-) {
-    let Some(home) = spacedeck::token::home(name, hosts) else {
-        return;
-    };
-    if client.store_manifest(home, name, text).await.is_err() && !cli.json {
-        eprintln!(
-            "spacedeck: could not store the manifest on {}; `resume` will need the file",
-            home.name
-        );
-    }
-}
-
-/// `submit` without `--drain`: place what fits right now and return.
-///
-/// Its own function because `submit` grew past the line limit, and because the
-/// two paths genuinely differ in one respect worth naming: this one does not
-/// run `sync_after`. The jobs it placed are still running when it returns, so
-/// "after the last job reaches a terminal state" has not happened and
-/// collecting results would collect nothing.
-#[allow(clippy::too_many_arguments)]
-async fn submit_without_drain(
-    cli: &crate::Cli,
-    config: &spacedeck::Config,
-    client: &JobClient<'_>,
-    hosts: &[Host],
-    manifest: &Manifest,
-    planned: &[spacedeck::PlannedJob],
-    observer: &Printer,
-    max_parallel: usize,
-    allow_degraded: bool,
-    host_sets: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
-    prune_failed: &[String],
-) -> Result<ExitCode, String> {
-    let options = DrainOptions {
-        max_parallel,
-        allow_degraded,
-        log_cap_bytes: manifest
-            .manifest
-            .log_cap_bytes
-            .unwrap_or(spacedeck::launch::DEFAULT_LOG_CAP_BYTES),
-        poll_interval: schedule::ACTIVE_POLL_INTERVAL,
-        max_placements: Some(max_parallel),
-        wait_for_completion: false,
-        env_passthrough: config.defaults.env_passthrough.clone(),
-        max_tenants: Some(config.limits.max_tenants),
-        sampler: Some(std::sync::Arc::new(
-            spacedeck::telemetry::Sampler::new(config.defaults.sampler_ttl).with_ring(
-                spacedeck::ring::Ring::discover(config.defaults.ring_samples),
-            ),
-        )),
-        host_sets,
-    };
-    let report = match schedule::drain(client, hosts, manifest, planned, &options, observer).await {
-        Ok(report) => report,
-        Err(error) => return Ok(drain_failure(cli, "submit", observer, &error.to_string())),
-    };
-    summarise(cli.json, "submit", &report, planned.len(), prune_failed);
-
-    // Said rather than left to be noticed. `sync_after` fires when the last job
-    // reaches a terminal state, and this path returns with the queue live, so
-    // it cannot fire here — but a manifest that declares one was written by
-    // somebody expecting their results to be fetched.
-    if !manifest.manifest.sync_after.is_empty() && !cli.json {
-        println!(
-            "  sync_after ({}) runs when the queue finishes: `submit --drain`, or `resume`",
-            manifest.manifest.sync_after.join(", ")
-        );
-    }
-    Ok(drain_exit_code(&report))
-}
 
 fn plan(
     json: bool,
@@ -1935,37 +1822,29 @@ fn selector_description(args: &CancelArgs, resolved: Option<&JobId>) -> String {
 
 /// Turns whichever selector was given into the jobs it names.
 ///
-/// Terminal jobs are dropped here rather than sent a cancel that would answer
-/// `already_gone`: a manifest that finished forty of its fifty points should
-/// report ten cancelled, not fifty results most of which are noise.
-///
-/// Two things this does *not* do, both of which the first draft did. It does
-/// not read `meta.json` per job to find out what each belongs to — the poll
-/// line carries the manifest and gang ids, so a fifty-point sweep costs one
-/// round trip per host rather than fifty-one. And it does not walk the hosts in
-/// order: `--manifest` defaults to `@all`, the reference inventory is
-/// twenty-one hosts, and most of them are usually unreachable, so sequential
-/// polling meant paying every connect timeout end to end. Measured before:
-/// three jobs on one named host took 3.6 s, and the same cancel across `@all`
-/// had not returned after ten minutes.
+/// The rule itself is [`spacedeck::jobs::resolve_cancel`]; what stays here
+/// is the command line's own two additions: a prefix is resolved to a full id
+/// before anything is drawn, so the confirmation names the job that would
+/// actually stop, and `--all-mine` warns about a configured `state_root` that
+/// another account could share.
 async fn resolve_cancel_targets<'h>(
     cli: &crate::Cli,
     client: &JobClient<'_>,
     args: &CancelArgs,
     hosts: &'h [Host],
 ) -> Result<Vec<(&'h Host, JobId)>, String> {
-    if let Some(raw) = &args.id {
-        // Resolved before the plan is drawn, so the confirmation names the job
-        // that would actually be stopped rather than the prefix that was typed.
-        let id = resolve_job_id(cli, client, hosts, raw, &args.on).await?;
-        let Some((host, _status)) = locate(client, hosts, &id).await else {
-            return Err(format!("no job {id} on any host matching {}", args.on));
-        };
-        // A single id names one job, so it is passed through even when it has
-        // finished: the caller asked about *that* job and deserves its real
-        // answer rather than "nothing to cancel".
-        return Ok(vec![(host, id)]);
-    }
+    let selector = match &args.id {
+        Some(raw) => spacedeck::jobs::CancelSelector::Job(
+            resolve_job_id(cli, client, hosts, raw, &args.on).await?,
+        ),
+        None => spacedeck::jobs::CancelSelector::from_parts(
+            None,
+            args.manifest.as_deref(),
+            args.gang.as_deref(),
+            args.all_mine,
+        )
+        .map_err(|e| e.to_string())?,
+    };
 
     if args.all_mine {
         let shared: Vec<&str> = hosts
@@ -1983,48 +1862,7 @@ async fn resolve_cancel_targets<'h>(
         }
     }
 
-    let wanted = args.manifest.as_deref().or(args.gang.as_deref());
-    let per_host = hosts.iter().map(|host| async move {
-        let report = client
-            .poll_scoped(host, &[], spacedeck::launch::PollScope::Active)
-            .await
-            .ok()?;
-        let mut found = Vec::new();
-        for observation in &report.jobs {
-            if observation.reconcile(&report.boot_id).is_terminal() {
-                continue;
-            }
-            let matches = if args.all_mine {
-                // Every job under this state root is this operator's, because
-                // the state root is their own `$HOME` on each host. There is
-                // no filter to apply; another operator's jobs are not reachable
-                // from here at all.
-                true
-            } else if args.gang.is_some() {
-                // A gang is matched on its own id, falling back to the manifest
-                // name it was launched under: a rank launched before gangs
-                // recorded a gang id has only the second.
-                observation.gang.as_deref() == wanted || observation.manifest.as_deref() == wanted
-            } else {
-                observation.manifest.as_deref() == wanted
-            };
-            if matches {
-                found.push((host, observation.id.clone()));
-            }
-        }
-        Some(found)
-    });
-
-    let mut targets: Vec<(&Host, JobId)> = futures::future::join_all(per_host)
-        .await
-        .into_iter()
-        .flatten()
-        .flatten()
-        .collect();
-    // Sorted, so two runs against an unchanged fleet cancel in the same order
-    // and print the same list.
-    targets.sort_by(|a, b| (&a.0.name, &a.1).cmp(&(&b.0.name, &b.1)));
-    Ok(targets)
+    Ok(spacedeck::jobs::resolve_cancel(client, hosts, &selector).await)
 }
 
 fn describe(outcome: CancelOutcome) -> (&'static str, &'static str) {
@@ -2439,116 +2277,94 @@ pub async fn resume(
     args: &ResumeArgs,
     hosts: &[Host],
     config: &spacedeck::Config,
-    hosts_for: &dyn Fn(&str) -> Result<Vec<Host>, String>,
+    // `Sync` because core holds this across an await while it looks for the
+    // stored manifest.
+    hosts_for: &(dyn Fn(&str) -> Result<Vec<Host>, String> + Sync),
 ) -> Result<ExitCode, String> {
-    let limits = &config.limits;
     let transport = crate::transport_for(cli)?;
     let client = JobClient::new(&transport);
 
-    let Some((found_on, text)) = client
-        .find_manifest(hosts, &args.manifest_id)
-        .await
-        .map_err(|e| e.to_string())?
-    else {
-        return Err(format!(
-            "no stored manifest {:?} on any host matching {}; submit it once with \
+    // Find, parse, expand, subtract what is already on the fleet, resolve —
+    // all of it in core, so a resume from the cockpit decides the same
+    // things this one does.
+    let found = spacedeck::schedule::find_resumption(
+        &client,
+        hosts,
+        &args.manifest_id,
+        args.max_parallel,
+        &config.limits,
+        hosts_for,
+    )
+    .await
+    .map_err(|e| match e {
+        spacedeck::schedule::ResumeError::NotStored { name } => format!(
+            "no stored manifest {name:?} on any host matching {}; submit it once with \
              `spacedeck submit` and it will be resumable afterwards",
-            args.manifest_id, args.on
-        ));
-    };
-    let manifest = Manifest::from_toml(&text)
-        .map_err(|e| format!("the manifest stored on {found_on} no longer parses: {e}"))?;
-    let planned = manifest
-        .expand(limits.max_jobs_per_manifest)
-        .map_err(|e| e.to_string())?;
-
-    let existing = client
-        .jobs_of_manifest(hosts, &args.manifest_id)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let remaining = remaining_after(&planned, &existing);
+            args.on
+        ),
+        other => other.to_string(),
+    })?;
 
     report_resume_state(
         cli,
         args,
-        &found_on,
-        planned.len(),
-        &existing,
-        remaining.len(),
+        &found.found_on,
+        found.planned.len(),
+        &found.existing,
+        found.remaining.len(),
     );
 
-    // `resume` places the same manifest's jobs, so it resolves the same way: a
-    // job whose own `on` narrows placement narrows it here too. The real
-    // resolver, not a name match against the hosts already in hand — `@queues`
-    // and `%gpu` are expressions, and matching them by name would quietly
-    // resolve to nothing.
-    let (hosts, host_sets) =
-        resolve_job_host_sets(&remaining, hosts, &manifest.manifest.on, hosts_for)?;
-
-    if args.plan || remaining.is_empty() {
-        if remaining.is_empty() && !cli.json {
+    if args.plan || found.remaining.is_empty() {
+        if found.remaining.is_empty() && !cli.json {
             println!("nothing left to place");
         }
         return Ok(ExitCode::Success);
     }
 
-    let max_parallel = args
-        .max_parallel
-        .or(manifest.manifest.max_parallel)
-        .unwrap_or(limits.max_running_per_manifest)
-        .min(limits.max_running_per_manifest);
-    let options = DrainOptions {
-        max_parallel,
-        allow_degraded: args.allow_degraded,
-        log_cap_bytes: manifest
-            .manifest
-            .log_cap_bytes
-            .unwrap_or(spacedeck::launch::DEFAULT_LOG_CAP_BYTES),
-        poll_interval: schedule::ACTIVE_POLL_INTERVAL,
-        max_placements: None,
-        wait_for_completion: true,
-        env_passthrough: config.defaults.env_passthrough.clone(),
-        max_tenants: Some(config.limits.max_tenants),
-        sampler: Some(std::sync::Arc::new(
-            spacedeck::telemetry::Sampler::new(config.defaults.sampler_ttl).with_ring(
-                spacedeck::ring::Ring::discover(config.defaults.ring_samples),
-            ),
-        )),
-        host_sets: host_sets.clone(),
-    };
-    let observer = Printer {
+    let printer = Printer {
         json: cli.json,
-        manifest: Some(manifest.manifest.name.clone()),
-        ledger: spacedeck::ledger::Ledger::discover(),
-        job_done: config.hooks.job_done.clone(),
-        hook_reported: std::sync::atomic::AtomicBool::new(false),
         placed: std::sync::atomic::AtomicUsize::new(0),
     };
-    let report =
-        match schedule::drain(&client, &hosts, &manifest, &remaining, &options, &observer).await {
-            Ok(report) => report,
-            Err(error) => return Ok(drain_failure(cli, "resume", &observer, &error.to_string())),
-        };
+    let observer = recorder(
+        &printer,
+        &found.manifest.manifest.name,
+        config,
+        &warn_to_stderr,
+    );
+    // A resume drains to completion: it exists to finish a queue.
+    let options = submit_options(config, None, args.allow_degraded, true);
+    let drained = drain_until_interrupted(spacedeck::schedule::resume_manifest(
+        &client, &found, &options, &observer,
+    ))
+    .await;
+    let report = match drained {
+        Some(Ok(report)) => report,
+        Some(Err(error)) => return Ok(drain_failure(cli, "resume", &printer, &error.to_string())),
+        None => {
+            return Ok(interrupted(
+                cli,
+                "resume",
+                &printer,
+                &found.manifest.manifest.name,
+            ))
+        }
+    };
     // `resume` does not prune: it is picking up a queue somebody else's submit
     // already tidied for.
-    summarise(cli.json, "resume", &report, remaining.len(), &[]);
+    summarise(cli.json, "resume", &report, found.remaining.len(), &[]);
 
     // `resume` drains to completion, so this *is* where the last job reaches a
     // terminal state — and it ran nowhere else. A manifest submitted without
     // `--drain` and finished here therefore never collected its results: the
     // key was parsed, the jobs ran, and `sync_after = ["pull-logs"]` did
     // nothing at all. Non-fatal for the same reason it is under `--drain`: the
-    // work is done and on the fleet whether or not fetching it worked.
-    // Reported, not fatal, and specifically never a usage error: by this point
-    // the jobs have run, and 2 is reserved for "nothing was executed". A
-    // `sync_after` that could not fetch results leaves the drain's own outcome
-    // as the exit code.
+    // work is done and on the fleet whether or not fetching it worked, and 2 is
+    // reserved for "nothing was executed".
     if let Err(error) = run_sync_hooks(
         cli,
         config,
         hosts_for,
-        &manifest.manifest.sync_after,
+        &found.manifest.manifest.sync_after,
         "sync_after",
         false,
     )
@@ -2561,53 +2377,6 @@ pub async fn resume(
 }
 
 /// A stable key for one matrix point.
-/// The planned jobs a resume still has to place.
-///
-/// A matrix point is identified by its axis values: the cartesian product makes
-/// each combination unique, so two jobs with the same axes are the same point.
-/// Anything already launched — running, finished, *or lost* — is not re-queued.
-/// `lost` is the interesting one: it means the host stopped being able to say
-/// what happened, not that nothing happened, and a job that wrote half a
-/// checkpoint before its machine rebooted must not be silently started again
-/// beside itself. Re-running a lost point is a decision, and `submit` is where
-/// a person makes it.
-///
-/// Split out from [`resume`] because it is the whole of what resume decides —
-/// everything else in that function is transport — and because a rule this
-/// consequential should be checkable without a fleet.
-fn remaining_after(
-    planned: &[spacedeck::PlannedJob],
-    existing: &[(String, spacedeck::JobMeta, spacedeck::job::JobStatus)],
-) -> Vec<spacedeck::PlannedJob> {
-    let done: std::collections::HashSet<String> = existing
-        .iter()
-        .map(|(_, meta, _)| axes_key(&meta.axes))
-        .collect();
-    planned
-        .iter()
-        .filter(|job| !done.contains(&axes_key(&job.axes)))
-        .cloned()
-        .collect()
-}
-
-/// A matrix point's identity, as a string that cannot be forged.
-///
-/// Length-prefixed rather than delimiter-joined. An axis value is whatever a
-/// manifest author typed, so any separator can also appear *inside* a value:
-/// joining on one lets two different points produce the same key, and a
-/// collision here does not raise an error — it silently drops a job from what
-/// [`remaining_after`] decides is left to run. Counting bytes first removes the
-/// question. The `BTreeMap` gives the ordering.
-fn axes_key(axes: &std::collections::BTreeMap<String, String>) -> String {
-    use std::fmt::Write as _;
-
-    let mut key = String::new();
-    for (k, v) in axes {
-        let _ = write!(key, "{}:{k}={}:{v};", k.len(), v.len());
-    }
-    key
-}
-
 /// Prints the rank-to-host map and the peer addresses before anything launches.
 ///
 /// The peer map is printed *before* launch on purpose. A wrong peer address
@@ -3192,14 +2961,11 @@ pub async fn watch(cli: &crate::Cli, args: &WatchArgs, hosts: &[Host]) -> Result
 mod tests {
     use super::death_event;
     use spacedeck::gang::OnWorkerExit;
+    use spacedeck::schedule::resolve_job_host_sets;
 
     fn printer() -> super::Printer {
         super::Printer {
             json: false,
-            manifest: None,
-            ledger: None,
-            job_done: Vec::new(),
-            hook_reported: std::sync::atomic::AtomicBool::new(false),
             placed: std::sync::atomic::AtomicUsize::new(0),
         }
     }
@@ -3572,7 +3338,9 @@ command = ["true"]
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod resume_tests {
-    use super::*;
+    // Moved into core with the design; the tests that pin the rule stay here, where the
+    // fixtures they need already live.
+    use spacedeck::schedule::{axes_key, remaining_after};
 
     use std::collections::BTreeMap;
 

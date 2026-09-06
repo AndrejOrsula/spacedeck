@@ -204,6 +204,25 @@ pub struct RunRow {
     pub output: String,
 }
 
+/// What a `run` came back with.
+///
+/// A face may hold a wide run at its own plan gate rather than performing it,
+/// and the cockpit has to be able to tell that apart from an answer: over HTTP
+/// this used to arrive as an error saying "confirm from a shell", which made a
+/// run past `autoconfirm_max_hosts` impossible from a phone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunAnswer {
+    /// The run happened; these are the folded answers.
+    Rows(Vec<RunRow>),
+    /// The face's gate held it. Read the summary, then confirm with the token.
+    NeedsConfirmation {
+        /// The token that authorises exactly this call, once.
+        token: String,
+        /// The line a person reads before approving.
+        summary: String,
+    },
+}
+
 /// The future a [`FleetOps`] method returns.
 ///
 /// `Send` off the web, and not on it. A browser is single-threaded and its
@@ -296,7 +315,22 @@ pub trait FleetOps: Threadsafe {
         command: &'a [String],
         cwd: Option<&'a str>,
         env: &'a [String],
-    ) -> OpsFuture<'a, Result<Vec<RunRow>, String>>;
+    ) -> OpsFuture<'a, Result<RunAnswer, String>>;
+
+    /// Re-sends a run the face's gate held, with the token it minted.
+    ///
+    /// Defaulted to a plain run, because a backend that never holds one has
+    /// nothing to confirm: the local faces gate in the cockpit itself, before
+    /// a byte is sent.
+    fn confirm_run<'a>(
+        &'a self,
+        host_set: &'a str,
+        command: &'a [String],
+        plan_token: &'a str,
+    ) -> OpsFuture<'a, Result<RunAnswer, String>> {
+        let _ = plan_token;
+        self.run(host_set, command, None, &[])
+    }
 
     /// Start a run whose output arrives line by line, or say that this source
     /// cannot: `Ok(None)` means "use [`FleetOps::run`]", which every source
@@ -615,11 +649,11 @@ impl FleetOps for CannedOps {
         _command: &'a [String],
         _cwd: Option<&'a str>,
         _env: &'a [String],
-    ) -> OpsFuture<'a, Result<Vec<RunRow>, String>> {
+    ) -> OpsFuture<'a, Result<RunAnswer, String>> {
         Box::pin(async move {
             match &self.failure {
                 Some(message) => Err(message.clone()),
-                None => Ok(self.run.clone()),
+                None => Ok(RunAnswer::Rows(self.run.clone())),
             }
         })
     }
@@ -644,7 +678,7 @@ mod native {
 
     use super::{
         ConfigHostRow, FleetOps, HistoryRow, JobDetail, JobRow, Listing, LogChunk, OpsFuture,
-        PlanRow, RunRow, SessionRow, SetRow, SyncRow,
+        PlanRow, RunAnswer, RunRow, SessionRow, SetRow, SyncRow,
     };
 
     /// The direct-SSH data source.
@@ -653,7 +687,7 @@ mod native {
         inventory: Inventory,
         transport: Arc<SshTransport>,
         hosts: Vec<Host>,
-        sampler: Sampler,
+        sampler: std::sync::Arc<Sampler>,
         /// The telemetry ring the sampler appends to, read back for trends.
         ring: Option<spacedeck::ring::Ring>,
         /// Where plan tokens live, so the Config view can show and revoke them.
@@ -700,7 +734,9 @@ mod native {
                 return Err("the inventory has no hosts to show".to_owned());
             }
             let ring = spacedeck::ring::Ring::discover(config.defaults.ring_samples);
-            let sampler = Sampler::new(config.defaults.sampler_ttl).with_ring(ring.clone());
+            let sampler = std::sync::Arc::new(
+                Sampler::new(config.defaults.sampler_ttl).with_ring(ring.clone()),
+            );
             let usage = spacedeck::usage::UsageCounter::if_enabled(&config.usage);
             Ok(Self {
                 usage,
@@ -730,14 +766,11 @@ mod native {
 
         /// The hosts a set expression names, or an empty list if it does not
         /// resolve.
+        ///
+        /// Read-only: these are the hosts a view is about to *show*, so a host
+        /// tagged `no-exec` is one of them.
         fn resolve_hosts(&self, expression: &str) -> Vec<Host> {
-            HostSet::resolve(expression, &self.inventory, Allowlist::Enforced)
-                .map(|set| {
-                    set.hosts()
-                        .iter()
-                        .filter_map(|name| self.inventory.get(name).cloned())
-                        .collect()
-                })
+            self.resolve_with(expression, spacedeck::hostset::Usage::ReadOnly)
                 .unwrap_or_default()
         }
 
@@ -785,6 +818,25 @@ mod native {
             }
         }
 
+        /// The deployment's half of a submit's options, as the other faces
+        /// build it from the same configuration.
+        fn submit_options(
+            &self,
+            token: Option<String>,
+            drain_to_completion: bool,
+        ) -> spacedeck::schedule::SubmitOptions {
+            spacedeck::schedule::SubmitOptions {
+                token,
+                allow_degraded: false,
+                drain_to_completion,
+                retention_days: self.config.defaults.job_retention_days,
+                concurrency: self.config.defaults.max_concurrent,
+                env_passthrough: self.config.defaults.env_passthrough.clone(),
+                max_tenants: Some(self.config.limits.max_tenants),
+                sampler: Some(std::sync::Arc::clone(&self.sampler)),
+            }
+        }
+
         /// The hosts a verb may *run something on*: resolved, capped, and with
         /// the `no-exec` refusal the CLI and MCP faces apply.
         ///
@@ -793,28 +845,26 @@ mod native {
         /// have placed work on a host tagged not to run things, and past the
         /// per-operation cap, from a keystroke.
         fn exec_hosts(&self, expression: &str) -> Result<Vec<Host>, String> {
-            let set = HostSet::resolve(expression, &self.inventory, Allowlist::Enforced)
-                .map_err(|e| e.to_string())?;
-            let cap = self.config.limits.max_hosts_per_op;
-            if set.len() > cap {
-                return Err(spacedeck::exec::ExecError::TooManyHosts {
-                    count: set.len(),
-                    cap,
-                }
-                .to_string());
-            }
-            let hosts: Vec<Host> = set
-                .hosts()
-                .iter()
-                .filter_map(|name| self.inventory.get(name).cloned())
-                .collect();
-            if hosts.is_empty() {
-                return Err(format!("{expression} matched no hosts"));
-            }
-            if let Some(refusal) = spacedeck::inventory::no_exec_refusal(&hosts) {
-                return Err(refusal);
-            }
-            Ok(hosts)
+            self.resolve_with(expression, spacedeck::hostset::Usage::Exec)
+        }
+
+        /// The cockpit's one call into the core resolver.
+        ///
+        /// `Allowlist::Enforced`, always: the cockpit has no
+        /// `--unsafe-any-host` and is not going to grow one from a keystroke.
+        fn resolve_with(
+            &self,
+            expression: &str,
+            usage: spacedeck::hostset::Usage,
+        ) -> Result<Vec<Host>, String> {
+            spacedeck::hostset::resolve_hosts(
+                expression,
+                &self.inventory,
+                Allowlist::Enforced,
+                &self.config.limits,
+                usage,
+            )
+            .map_err(|e| e.to_string())
         }
 
         /// Appends one record to the audit log, if there is one.
@@ -1004,7 +1054,7 @@ mod native {
             command: &'a [String],
             cwd: Option<&'a str>,
             env: &'a [String],
-        ) -> OpsFuture<'a, Result<Vec<RunRow>, String>> {
+        ) -> OpsFuture<'a, Result<RunAnswer, String>> {
             Box::pin(async move {
                 let (hosts, script) = self.prepare_run(host_set, command, cwd, env)?;
                 let results = spacedeck::exec::run(
@@ -1016,20 +1066,32 @@ mod native {
                 )
                 .await
                 .map_err(|e| e.to_string())?;
-                self.record(
-                    &spacedeck::audit::AuditEntry::new(spacedeck::audit::Face::Tui, "run")
-                        .on(host_set)
-                        .hosts(hosts.iter().map(|h| h.name.clone()))
-                        .argv(command.to_vec()),
-                );
-                Ok(spacedeck::contract::fold_results(&results)
-                    .iter()
-                    .map(|fold| RunRow {
-                        hosts: fold.label(),
-                        exit: fold.exit,
-                        output: fold.output.clone(),
-                    })
-                    .collect())
+                // Every field a replay needs, which this face used to omit:
+                // a cockpit run replayed from `history` ran in the wrong
+                // directory and without its credentials.
+                let names: Vec<String> = hosts.iter().map(|h| h.name.clone()).collect();
+                self.record(&spacedeck::audit::AuditEntry::for_run(
+                    spacedeck::audit::RunRecord {
+                        face: spacedeck::audit::Face::Tui,
+                        on: host_set,
+                        hosts: &names,
+                        argv: command,
+                        cwd,
+                        env,
+                        script: None,
+                        replay_of: None,
+                    },
+                ));
+                Ok(RunAnswer::Rows(
+                    spacedeck::contract::fold_results(&results)
+                        .iter()
+                        .map(|fold| RunRow {
+                            hosts: fold.label(),
+                            exit: fold.exit,
+                            output: fold.output.clone(),
+                        })
+                        .collect(),
+                ))
             })
         }
 
@@ -1049,6 +1111,8 @@ mod native {
             let on = host_set.to_owned();
             let argv = command.to_vec();
             let names: Vec<String> = hosts.iter().map(|h| h.name.clone()).collect();
+            let cwd = cwd.map(str::to_owned);
+            let env = env.to_vec();
             // The run itself, on the runtime; the events cross to the event
             // loop's channel as they come, and the trail is written when the
             // run ends, as the one-shot path writes it.
@@ -1071,12 +1135,18 @@ mod native {
                 );
                 let ((), _finished) = tokio::join!(forward, run);
                 if let Some(log) = audit {
-                    let _ = log.append(
-                        &spacedeck::audit::AuditEntry::new(spacedeck::audit::Face::Tui, "run")
-                            .on(on)
-                            .hosts(names)
-                            .argv(argv),
-                    );
+                    let _ = log.append(&spacedeck::audit::AuditEntry::for_run(
+                        spacedeck::audit::RunRecord {
+                            face: spacedeck::audit::Face::Tui,
+                            on: &on,
+                            hosts: &names,
+                            argv: &argv,
+                            cwd: cwd.as_deref(),
+                            env: &env,
+                            script: None,
+                            replay_of: None,
+                        },
+                    ));
                 }
             });
             Ok(Some(rx))
@@ -1084,28 +1154,28 @@ mod native {
 
         fn cancel<'a>(&'a self, job: &'a str) -> OpsFuture<'a, Result<String, String>> {
             Box::pin(async move {
-                let id = spacedeck::job::JobId::parse(job).map_err(|e| e.to_string())?;
-                let client = JobClient::new(self.transport.as_ref());
-                for host in &self.hosts {
-                    let Ok(report) = client.poll(host, std::slice::from_ref(&id)).await else {
-                        continue;
-                    };
-                    if !report.jobs.iter().any(|j| j.id == id) {
-                        continue;
-                    }
-                    let outcome = client
-                        .cancel(host, &id, spacedeck::launch::DEFAULT_KILL_GRACE_SECS)
-                        .await
+                // The selector rule is core's, so the cockpit finds the
+                // same job the command line would.
+                let selector =
+                    spacedeck::jobs::CancelSelector::from_parts(Some(job), None, None, false)
                         .map_err(|e| e.to_string())?;
-                    self.record(
-                        &spacedeck::audit::AuditEntry::new(spacedeck::audit::Face::Tui, "cancel")
-                            .on(&host.name)
-                            .hosts([host.name.clone()])
-                            .argv([job.to_owned()]),
-                    );
-                    return Ok(format!("{job} on {}: {outcome:?}", host.name));
-                }
-                Err(format!("no job {job} on any host"))
+                let client = JobClient::new(self.transport.as_ref());
+                let targets =
+                    spacedeck::jobs::resolve_cancel(&client, &self.hosts, &selector).await;
+                let Some((host, id)) = targets.first() else {
+                    return Err(format!("no job {job} on any host"));
+                };
+                let outcome = client
+                    .cancel(host, id, spacedeck::launch::DEFAULT_KILL_GRACE_SECS)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                self.record(
+                    &spacedeck::audit::AuditEntry::new(spacedeck::audit::Face::Tui, "cancel")
+                        .on(&host.name)
+                        .hosts([host.name.clone()])
+                        .argv([job.to_owned()]),
+                );
+                Ok(format!("{job} on {}: {outcome:?}", host.name))
             })
         }
 
@@ -1592,32 +1662,22 @@ mod native {
             Box::pin(async move {
                 let text = std::fs::read_to_string(manifest)
                     .map_err(|e| format!("could not read {manifest}: {e}"))?;
-                let mut parsed =
-                    spacedeck::Manifest::from_toml(&text).map_err(|e| e.to_string())?;
-                if let Some(on) = on {
-                    // Before `expand`, never beside it: expansion copies the
-                    // manifest's `on` onto every planned job and placement
-                    // filters by that copy, so an override applied afterwards
-                    // widens the candidate list and is then filtered back out.
-                    on.clone_into(&mut parsed.manifest.on);
-                }
-                let expression = parsed.manifest.on.clone();
-                let planned = parsed
-                    .expand(self.config.limits.max_jobs_per_manifest)
-                    .map_err(|e| e.to_string())?;
-                // The exec rails and the per-job host sets, as every other
-                // face resolves them: a job naming its own machine is confined
+                // Read, override, expand, resolve — in core. The exec
+                // rails come with it: a job naming its own machine is confined
                 // to it, and a `no-exec` host is refused rather than placed on.
-                let (hosts, host_sets) = spacedeck::schedule::resolve_job_host_sets(
-                    &planned,
-                    &self.exec_hosts(&expression)?,
-                    &expression,
-                    &|on| self.exec_hosts(on),
-                )?;
+                let prepared = spacedeck::schedule::prepare_submit(
+                    &text,
+                    on,
+                    None,
+                    &self.config.limits,
+                    &|expression| self.exec_hosts(expression),
+                )
+                .map_err(|e| e.to_string())?;
+
                 let mut entry =
                     spacedeck::audit::AuditEntry::new(spacedeck::audit::Face::Tui, "submit")
-                        .on(&expression)
-                        .hosts(hosts.iter().map(|h| h.name.clone()))
+                        .on(&prepared.expression)
+                        .hosts(prepared.hosts.iter().map(|h| h.name.clone()))
                         .argv([manifest.to_owned()]);
                 if plan {
                     entry = entry.plan_only();
@@ -1626,10 +1686,11 @@ mod native {
                 if plan {
                     return Ok(format!(
                         "{} — {} job(s) on {} candidate host(s): {}",
-                        parsed.manifest.name,
-                        planned.len(),
-                        hosts.len(),
-                        hosts
+                        prepared.manifest.manifest.name,
+                        prepared.planned.len(),
+                        prepared.hosts.len(),
+                        prepared
+                            .hosts
                             .iter()
                             .map(|h| h.name.as_str())
                             .collect::<Vec<_>>()
@@ -1638,53 +1699,33 @@ mod native {
                 }
 
                 let client = JobClient::new(self.transport.as_ref());
-                if let Some(answer) = claim(&client, &hosts, token, &parsed.manifest.name).await? {
-                    return Ok(answer);
-                }
-                let _ = client
-                    .store_manifest(
-                        spacedeck::token::home(&parsed.manifest.name, &hosts).unwrap_or(&hosts[0]),
-                        &parsed.manifest.name,
-                        &text,
-                    )
-                    .await;
-
-                let max_parallel = parsed
-                    .manifest
-                    .max_parallel
-                    .unwrap_or(self.config.limits.max_running_per_manifest)
-                    .min(self.config.limits.max_running_per_manifest);
                 // Placed, not drained. A cockpit that blocked for the length of
                 // a sweep is a cockpit that has stopped being one; the Jobs
                 // view is where the rest of the story is told, and closing the
                 // cockpit mid-drain leaves the jobs running.
-                let options = spacedeck::schedule::DrainOptions {
-                    max_parallel,
-                    log_cap_bytes: parsed
-                        .manifest
-                        .log_cap_bytes
-                        .unwrap_or(spacedeck::launch::DEFAULT_LOG_CAP_BYTES),
-                    poll_interval: spacedeck::schedule::ACTIVE_POLL_INTERVAL,
-                    max_placements: Some(max_parallel),
-                    wait_for_completion: false,
-                    env_passthrough: self.config.defaults.env_passthrough.clone(),
-                    max_tenants: Some(self.config.limits.max_tenants),
-                    host_sets,
-                    ..spacedeck::schedule::DrainOptions::default()
-                };
-                let report = spacedeck::schedule::drain(
+                let submitted = spacedeck::schedule::submit_manifest(
                     &client,
-                    &hosts,
-                    &parsed,
-                    &planned,
-                    &options,
-                    &spacedeck::schedule::SilentObserver,
+                    &prepared,
+                    &self.submit_options(Some(token.to_owned()), false),
+                    // The ledger and the `job_done` hook, by construction: a
+                    // submit from the cockpit reaches the same fleet as one
+                    // from a shell, and used to leave no ledger line at all.
+                    &spacedeck::schedule::Recorder::for_manifest(&prepared.manifest.manifest.name)
+                        .with_job_done(self.config.hooks.job_done.clone()),
                 )
                 .await
                 .map_err(|e| e.to_string())?;
+                let report = match submitted {
+                    spacedeck::schedule::Submitted::AlreadyDone { owner } => {
+                        return Ok(format!(
+                            "token {token} was already used by {owner}; nothing submitted"
+                        ))
+                    }
+                    spacedeck::schedule::Submitted::Placed(placed) => placed.report,
+                };
                 Ok(format!(
                     "{}: {} placed, {} unplaced — watch them on the Jobs tab",
-                    parsed.manifest.name,
+                    prepared.manifest.manifest.name,
                     report.running.len() + report.finished.len(),
                     report.unplaced.len()
                 ))
@@ -1694,80 +1735,41 @@ mod native {
         fn resume<'a>(&'a self, manifest: &'a str) -> OpsFuture<'a, Result<String, String>> {
             Box::pin(async move {
                 let client = JobClient::new(self.transport.as_ref());
-                let Some((found_on, text)) = client
-                    .find_manifest(&self.hosts, manifest)
-                    .await
-                    .map_err(|e| e.to_string())?
-                else {
-                    return Err(format!("no stored manifest {manifest:?} on any host"));
-                };
-                let parsed = spacedeck::Manifest::from_toml(&text).map_err(|e| e.to_string())?;
-                let planned = parsed
-                    .expand(self.config.limits.max_jobs_per_manifest)
-                    .map_err(|e| e.to_string())?;
-                let existing = client
-                    .jobs_of_manifest(&self.hosts, manifest)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let placed: std::collections::BTreeSet<usize> = existing
-                    .iter()
-                    .filter_map(|(_, meta, _)| meta.axes.get("index").and_then(|i| i.parse().ok()))
-                    .collect();
-                let remaining: Vec<_> = planned
-                    .iter()
-                    .filter(|job| !placed.contains(&job.index))
-                    .cloned()
-                    .collect();
-                if remaining.is_empty() {
+                let found = spacedeck::schedule::find_resumption(
+                    &client,
+                    &self.hosts,
+                    manifest,
+                    None,
+                    &self.config.limits,
+                    &|expression| self.exec_hosts(expression),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                if found.remaining.is_empty() {
                     return Ok(format!(
-                        "{manifest} (stored on {found_on}): nothing left to place"
+                        "{manifest} (stored on {}): nothing left to place",
+                        found.found_on
                     ));
                 }
-                let (hosts, host_sets) = spacedeck::schedule::resolve_job_host_sets(
-                    &remaining,
-                    &self.exec_hosts(&parsed.manifest.on)?,
-                    &parsed.manifest.on,
-                    &|on| self.exec_hosts(on),
-                )?;
-                let max_parallel = parsed
-                    .manifest
-                    .max_parallel
-                    .unwrap_or(self.config.limits.max_running_per_manifest)
-                    .min(self.config.limits.max_running_per_manifest);
-                let options = spacedeck::schedule::DrainOptions {
-                    max_parallel,
-                    log_cap_bytes: parsed
-                        .manifest
-                        .log_cap_bytes
-                        .unwrap_or(spacedeck::launch::DEFAULT_LOG_CAP_BYTES),
-                    poll_interval: spacedeck::schedule::ACTIVE_POLL_INTERVAL,
-                    max_placements: Some(max_parallel),
-                    wait_for_completion: false,
-                    env_passthrough: self.config.defaults.env_passthrough.clone(),
-                    max_tenants: Some(self.config.limits.max_tenants),
-                    host_sets,
-                    ..spacedeck::schedule::DrainOptions::default()
-                };
-                let report = spacedeck::schedule::drain(
+                let report = spacedeck::schedule::resume_manifest(
                     &client,
-                    &hosts,
-                    &parsed,
-                    &remaining,
-                    &options,
-                    &spacedeck::schedule::SilentObserver,
+                    &found,
+                    &self.submit_options(None, false),
+                    &spacedeck::schedule::Recorder::for_manifest(&found.manifest.manifest.name)
+                        .with_job_done(self.config.hooks.job_done.clone()),
                 )
                 .await
                 .map_err(|e| e.to_string())?;
                 self.record(
                     &spacedeck::audit::AuditEntry::new(spacedeck::audit::Face::Tui, "resume")
-                        .on(&parsed.manifest.on)
-                        .hosts(hosts.iter().map(|h| h.name.clone()))
+                        .on(&found.manifest.manifest.on)
+                        .hosts(found.hosts.iter().map(|h| h.name.clone()))
                         .argv([manifest.to_owned()]),
                 );
                 Ok(format!(
                     "{manifest}: {} of {} remaining job(s) placed",
                     report.running.len() + report.finished.len(),
-                    remaining.len()
+                    found.remaining.len()
                 ))
             })
         }
@@ -1859,34 +1861,6 @@ mod native {
 
         fn refresh_interval(&self) -> std::time::Duration {
             self.config.tui.refresh
-        }
-    }
-
-    /// Claims an idempotency token across `hosts`, and says what to answer if
-    /// the claim means nothing should be submitted.
-    ///
-    /// An empty token is no token, as `submit` without `--token` is — not a
-    /// token every submission shares. Claiming `""` would have made the second
-    /// `:submit` of the evening answer "already used" whatever manifest it
-    /// named.
-    async fn claim(
-        client: &JobClient<'_>,
-        hosts: &[Host],
-        token: &str,
-        manifest: &str,
-    ) -> Result<Option<String>, String> {
-        if token.is_empty() {
-            return Ok(None);
-        }
-        match client.claim_token_fleetwide(hosts, token, manifest).await {
-            Ok(spacedeck::token::TokenClaim::Won) => Ok(None),
-            Ok(spacedeck::token::TokenClaim::Lost { owner }) => Ok(Some(format!(
-                "token {token} was already used by {owner}; nothing submitted"
-            ))),
-            Ok(spacedeck::token::TokenClaim::Pending) => {
-                Err("another client is claiming that token right now".to_owned())
-            }
-            Err(error) => Err(error.to_string()),
         }
     }
 

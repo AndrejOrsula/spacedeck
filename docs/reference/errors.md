@@ -36,6 +36,26 @@ The exit code classifies the *fan-out*, never a remote command's own status: a r
 | `3` | `TotalFailure` | All targets failed or were unreachable. |
 | `4` | `Cancelled` | Cancelled by the user or a signal. |
 
+## Refusal codes
+
+A machine-readable classification of a refusal.<br><br>The exit code classifies the fan-out and nothing else, so an agent deciding what to do about a refusal had only the English sentence to go on — and a sentence is not an interface: "host \"sprak1\" is not in the inventory (did you mean \"queue1\"?)" and "the host set matched no hosts" call for different actions and differ only in prose. The MCP face sends one in an error's `data`, and the HTTP face as `code` in the failure envelope; the command line's `--json` failures still carry the sentence alone, because most of them are written for a person and inventing a classification for each would be guessing.<br><br>The wire form is the variant name in `snake_case`, which a test pins.
+
+| Code | Meaning |
+|------|---------|
+| `unknown_host` | A host named by the expression is not in the inventory. |
+| `unknown_group` | A group named by the expression is not defined. |
+| `matched_nothing` | The expression parsed but named nothing. |
+| `too_many_hosts` | The expression named more hosts than `limits.max_hosts_per_op`. |
+| `no_exec` | A host in the set is tagged `no-exec` and the verb runs something. |
+| `invalid_host_set` | The host-set expression does not parse. |
+| `invalid_manifest` | The manifest does not parse, or does not expand. |
+| `invalid_arguments` | The arguments are wrong: missing, contradictory, or unparseable. |
+| `plan_required` | The call needs a plan token it did not carry. |
+| `plan_refused` | The plan token was unknown, spent, expired, or minted for another call. |
+| `not_found` | What was asked for is not there: a job, a manifest, a profile. |
+| `unreachable` | A host could not be reached, or the command could not be run on it. |
+| `internal` | Something went wrong that is not the caller's fault. |
+
 ## `InventoryError`
 
 Errors produced while building an inventory.
@@ -67,6 +87,9 @@ Declared in `spacedeck_core::hostset` (`crates/spacedeck_core/src/hostset.rs`).
 | `TooLarge { pattern, cap }` | `host-set pattern {pattern:?} expands to more than {cap} hosts` | The expression expands to more hosts than the cap allows.<br><br>Almost always a typo such as `node[1-100000]`. Nothing was executed. |
 | `UnknownGroup { name, hint, known }` | `unknown group {name:?}{hint}{known}` | A group referenced by the expression is not defined in the inventory.<br><br>The known names come with it, and the closest of them when one is close. A mistyped `@group` is the same mistake as a mistyped sync profile, and that one has always answered with the list — leaving the reader to go and find `config sets` themselves was the inconsistency. |
 | `UnknownHost { host, hint }` | `host {host:?} is not in the inventory{hint}; pass --unsafe-any-host to override` | A host resolved by the expression is not in the inventory allowlist.<br><br>Two different mistakes end here and the message serves both: a typo, which the hint answers, and a host that is deliberately outside the inventory, which the override answers. |
+| `MatchedNothing { expression }` | `{expression} matched no hosts in the inventory` | The expression parsed but named nothing.<br><br>A group with no members, a tag nothing carries, or a difference that removed everything it unioned. Nothing was executed. |
+| `TooManyHosts { count, cap }` | `{count} hosts exceeds the configured limit of {cap}; lower the host set or raise limits.max_hosts_per_op` | The expression resolved to more hosts than `limits.max_hosts_per_op`.<br><br>The message is `crate::exec::ExecError::TooManyHosts`'s word for word, so the blast-radius refusal reads the same whichever layer produced it. It is written out rather than formatted from that variant because the errors page is generated from these literals; a test compares the two strings, so the copy cannot drift silently. |
+| `NoExec { refusal }` | `{refusal}` | A host in the set is tagged `no-exec` and the verb runs something. |
 
 ## `ManifestError`
 
@@ -155,6 +178,17 @@ Declared in `spacedeck_core::plan` (`crates/spacedeck_core/src/plan.rs`).
 | `WrongAction { token, minted_for, offered_for }` | `plan token {token:?} was minted for {minted_for:?}, not {offered_for:?}` | The token was minted for a different verb. |
 | `Io { path, message }` | `cannot use the plan store at {path}: {message}` | The store could not be read or written. |
 
+## `GateError`
+
+Errors the gate itself raises.
+
+Declared in `spacedeck_core::plan` (`crates/spacedeck_core/src/plan.rs`).
+
+| Variant | Message | When it fires |
+|---------|---------|---------------|
+| `Token(…)` | *(the wrapped error's own message)* | The token is unknown, spent, expired, or minted for another verb. |
+| `WrongCall { token, action, approved, asked }` | `plan token {token:?} was minted for a different {action}: it approved {approved} host(s) and other arguments, and this call has {asked} host(s). The token is now spent; call {action} again without one to get a plan for what you actually want to do` | The token was valid but was minted for a different call.<br><br>Spent either way: a token offered for the wrong call must not stay usable, or a caller can try variations until one is accepted, which is the opposite of what one-shot is for. |
+
 ## `SyncError`
 
 Errors from the sync layer.
@@ -232,6 +266,55 @@ Declared in `spacedeck_core::jobs` (`crates/spacedeck_core/src/jobs.rs`).
 | `RemoteFailed { operation, host, exit, stderr }` | `{operation} on {host} failed with exit {exit}: {stderr}` | A remote command exited non-zero. |
 | `NoSuchJob { id, host, message }` | `cannot read job {id} on {host}: {message}` | A job's metadata could not be read back. |
 
+## `CancelError`
+
+Why a cancel could not be resolved.
+
+Declared in `spacedeck_core::jobs` (`crates/spacedeck_core/src/jobs.rs`).
+
+| Variant | Message | When it fires |
+|---------|---------|---------------|
+| `Selector` | `give exactly one of job_id, manifest_id, gang_id or --all-mine` | Not exactly one of job, manifest, gang or `--all-mine` was given. |
+| `Job(…)` | *(the wrapped error's own message)* | A job id did not parse. |
+
+## `PrepareError`
+
+Errors from preparing a manifest for submission.
+
+Three stages, kept apart because a face prefixes them differently: the CLI says which file failed to parse, and the MCP face is holding the text rather than a path.
+
+Declared in `spacedeck_core::schedule` (`crates/spacedeck_core/src/schedule.rs`).
+
+| Variant | Message | When it fires |
+|---------|---------|---------------|
+| `Parse(…)` | `{0}` | The manifest text is not a manifest. |
+| `Expand(…)` | `{0}` | The matrix could not be expanded — usually past `max_jobs_per_manifest`. |
+| `Hosts(…)` | `{0}` | A host-set expression, the manifest's or a job's own, did not resolve. |
+
+## `SubmitError`
+
+Errors from a submit that has passed preparation.
+
+Declared in `spacedeck_core::schedule` (`crates/spacedeck_core/src/schedule.rs`).
+
+| Variant | Message | When it fires |
+|---------|---------|---------------|
+| `Client(…)` | *(the wrapped error's own message)* | The transport or the job engine failed. |
+| `TokenPending { token }` | `token {token} is being claimed by another client right now; retry in a moment` | Another client is between the two `mkdir`s of a token claim.<br><br>Retrying is right and guessing is not, because the answer arrives within a round trip. |
+
+## `ResumeError`
+
+Errors from finding a manifest to resume.
+
+Declared in `spacedeck_core::schedule` (`crates/spacedeck_core/src/schedule.rs`).
+
+| Variant | Message | When it fires |
+|---------|---------|---------------|
+| `NotStored { name }` | `no stored manifest {name:?} on any host` | No host matching the expression holds this manifest. |
+| `Stored { host, detail }` | `the manifest stored on {host} no longer works: {detail}` | The stored text no longer parses, or no longer expands. |
+| `Hosts(…)` | `{0}` | A host-set expression did not resolve. |
+| `Client(…)` | *(the wrapped error's own message)* | The transport or the job engine failed. |
+
 ## `SessionError`
 
 Errors from the session layer.
@@ -244,17 +327,6 @@ Declared in `spacedeck_core::session` (`crates/spacedeck_core/src/session.rs`).
 | `MalformedName { name }` | `session name {name:?} contains a control character, which no multiplexer produces` | A session name could not be used.<br><br>Names reach this layer from agents and HTTP requests, and they become arguments to a command on a target. They are quoted rather than interpolated, so this refuses only what a multiplexer could not have produced in the first place. |
 | `NoSuchSession { name, host }` | `no session {name:?} on {host}; `spacedeck sessions --on {host}` lists what is there` | The named session is not on that host. |
 | `MalformedPeek { host, reason }` | `cannot read the pane dump from {host}: {reason}` | The peek produced something that was not the expected shape. |
-
-## `FaceError`
-
-The error type the faces translate into their own.
-
-Declared in `spacedeck_server::state` (`crates/spacedeck_server/src/state.rs`).
-
-| Variant | Message | When it fires |
-|---------|---------|---------------|
-| `Refused(…)` | `{0}` | The caller asked for something the configuration refuses. |
-| `Internal(…)` | `{0}` | Something went wrong that is not the caller's fault. |
 
 ## `ServeError`
 

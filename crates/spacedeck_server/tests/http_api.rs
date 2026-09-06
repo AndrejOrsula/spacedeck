@@ -16,7 +16,7 @@ use spacedeck::plan::PlanStore;
 use spacedeck::ssh::SshTransport;
 use spacedeck::Inventory;
 use spacedeck_server::http::router;
-use spacedeck_server::state::{FaceError, Gate};
+use spacedeck_server::state::Gate;
 use spacedeck_server::Spacedeck;
 use tower::ServiceExt as _;
 
@@ -95,7 +95,7 @@ async fn every_other_endpoint_refuses_without_a_token() {
 
 fn gate_of<'a>(
     action: &'a str,
-    token: Option<&'a String>,
+    token: Option<&'a str>,
     summary: &'a str,
     hosts: &'a [String],
     payload: serde_json::Value,
@@ -129,7 +129,7 @@ async fn a_plan_token_authorises_the_plan_and_not_the_verb() {
     let approved = serde_json::json!({"command": ["echo", "hi"]});
 
     let plan = deck
-        .gate(gate_of(
+        .gate(&gate_of(
             "run",
             None,
             "run echo hi",
@@ -142,17 +142,18 @@ async fn a_plan_token_authorises_the_plan_and_not_the_verb() {
 
     // The same token, a different command.
     let substituted = serde_json::json!({"command": ["echo", "SUBSTITUTED"]});
-    let refused = deck.gate(gate_of("run", Some(&token), "run", &hosts, substituted));
-    assert!(
-        matches!(refused, Err(FaceError::Refused(_))),
-        "a token minted for one call executed another"
-    );
+    let refused = deck.gate(&gate_of("run", Some(&token), "run", &hosts, substituted));
+    let refused = refused.expect_err("a token minted for one call executed another");
+    assert_eq!(refused.kind, spacedeck_server::FaceErrorKind::Refused);
+    // Coded, so an agent can tell "your token was wrong" from "the fleet is
+    // wrong" without reading the sentence.
+    assert_eq!(refused.code, spacedeck::contract::ErrorCode::PlanRefused);
 
     // And it is spent: offering it for the *right* call afterwards fails too.
     // Keeping it would let a caller try variations until one is accepted,
     // which is the opposite of what one-shot is for.
     assert!(deck
-        .gate(gate_of("run", Some(&token), "run", &hosts, approved))
+        .gate(&gate_of("run", Some(&token), "run", &hosts, approved))
         .is_err());
 }
 
@@ -165,14 +166,20 @@ async fn a_plan_token_confirms_the_call_it_was_minted_for() {
     let payload = serde_json::json!({"command": ["echo", "hi"]});
 
     let plan = deck
-        .gate(gate_of("run", None, "run echo hi", &hosts, payload.clone()))
+        .gate(&gate_of(
+            "run",
+            None,
+            "run echo hi",
+            &hosts,
+            payload.clone(),
+        ))
         .unwrap()
         .expect("mints a plan");
     let token = plan["plan_token"].as_str().unwrap().to_owned();
 
     // `None` means "proceed": the plan matched, so the call executes.
     assert_eq!(
-        deck.gate(gate_of("run", Some(&token), "run", &hosts, payload))
+        deck.gate(&gate_of("run", Some(&token), "run", &hosts, payload))
             .unwrap(),
         None
     );
@@ -398,12 +405,18 @@ async fn a_plan_record_and_a_completed_record_identify_the_same_call() {
     let payload = serde_json::json!({"command": ["echo", "hi"]});
 
     let plan = deck
-        .gate(gate_of("run", None, "run echo hi", &hosts, payload.clone()))
+        .gate(&gate_of(
+            "run",
+            None,
+            "run echo hi",
+            &hosts,
+            payload.clone(),
+        ))
         .unwrap()
         .expect("three hosts is past the autoconfirm limit");
     let token = plan["plan_token"].as_str().unwrap().to_owned();
     assert_eq!(
-        deck.gate(gate_of("run", Some(&token), "run", &hosts, payload))
+        deck.gate(&gate_of("run", Some(&token), "run", &hosts, payload))
             .unwrap(),
         None,
         "the token confirms the call it was minted for"

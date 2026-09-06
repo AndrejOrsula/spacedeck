@@ -353,13 +353,7 @@ fn perform(app: Rc<RefCell<App>>, ops: Rc<dyn spacedeck_tui::FleetOps>, effect: 
                 app.borrow_mut().busy = true;
                 let answer = ops.run(&host_set, &command, cwd.as_deref(), &env).await;
                 let mut app = app.borrow_mut();
-                match answer {
-                    Ok(results) => {
-                        app.status = format!("{} answer(s)", results.len());
-                        app.run_results = results;
-                    }
-                    Err(error) => app.fail(error),
-                }
+                absorb_run(&mut app, answer, host_set, command);
                 app.busy = false;
             }
             Effect::Cancel { job } => {
@@ -372,6 +366,20 @@ fn perform(app: Rc<RefCell<App>>, ops: Rc<dyn spacedeck_tui::FleetOps>, effect: 
             // A confirmation is answered by a keystroke, not performed: this
             // arm exists so a plan that reached here is put back on screen
             // rather than silently dropped.
+            // The confirming half of the plan gate. The browser is the
+            // one face with no shell to go and confirm in, so the token comes
+            // back here and the second call carries it.
+            Effect::ConfirmRun {
+                host_set,
+                command,
+                plan_token,
+            } => {
+                app.borrow_mut().busy = true;
+                let answer = ops.confirm_run(&host_set, &command, &plan_token).await;
+                let mut app = app.borrow_mut();
+                absorb_run(&mut app, answer, host_set, command);
+                app.busy = false;
+            }
             Effect::Confirm { plan, then } => {
                 app.borrow_mut().overlay = spacedeck_tui::app::Overlay::Confirm { plan, then };
             }
@@ -458,4 +466,34 @@ fn console_error_panic_hook() {
             web_sys::console::error_1(&wasm_bindgen::JsValue::from_str(&info.to_string()));
         }));
     });
+}
+
+/// Absorbs what a run came back with, gate included.
+///
+/// Shared by the first call and the confirming one, because they answer with
+/// the same two shapes and a browser that handled only one of them would drop
+/// either the results or the plan.
+fn absorb_run(
+    app: &mut App,
+    answer: Result<spacedeck_tui::ops::RunAnswer, String>,
+    host_set: String,
+    command: Vec<String>,
+) {
+    match answer {
+        Ok(spacedeck_tui::ops::RunAnswer::Rows(results)) => {
+            app.status = format!("{} answer(s)", results.len());
+            app.run_results = results;
+        }
+        Ok(spacedeck_tui::ops::RunAnswer::NeedsConfirmation { token, summary }) => {
+            app.overlay = spacedeck_tui::app::Overlay::Confirm {
+                plan: format!("{summary}\n\nplan token {token}"),
+                then: Box::new(Effect::ConfirmRun {
+                    host_set,
+                    command,
+                    plan_token: token,
+                }),
+            };
+        }
+        Err(error) => app.fail(error),
+    }
 }

@@ -299,6 +299,164 @@ impl PlanStore {
     }
 }
 
+#[must_use]
+/// One mutating call, as the gate reads it.
+///
+/// The fields are what a person needs to approve the call and what a token has
+/// to be bound to, which are the same list.
+#[derive(Debug, Clone)]
+pub struct Gate<'a> {
+    /// Which face is asking.
+    pub face: crate::audit::Face,
+    /// The verb, as it appears in the audit trail and in the token's scope.
+    pub action: &'a str,
+    /// A token from a previous plan, if this is the confirming call.
+    pub token: Option<&'a str>,
+    /// One line a person reads before approving.
+    pub summary: &'a str,
+    /// The host-set expression, as written.
+    pub on: &'a str,
+    /// The verb's arguments, in the same shape the completed record uses.
+    pub argv: Vec<String>,
+    /// The resolved host names.
+    pub hosts: &'a [String],
+    /// The payload the token is bound to, so a token cannot authorise a
+    /// different call.
+    pub payload: serde_json::Value,
+}
+
+/// What the gate decided, with the record the caller should append.
+///
+/// The record comes back rather than being written here because a face may
+/// have more to say about who is calling — the server names the MCP client on
+/// every entry — and because a core function that writes to the audit log as a
+/// side effect is one a test cannot run without a state directory.
+#[derive(Debug, Clone)]
+pub enum Gated {
+    /// The caller may proceed: it presented a valid token, or the blast radius
+    /// is inside `autoconfirm_max_hosts`.
+    Proceed {
+        /// The record to append, or `None` when the call autoconfirmed and the
+        /// face writes its own completed record afterwards.
+        ///
+        /// Boxed like the other variant's: an `AuditEntry` is large, and a
+        /// caller matching on this enum should not carry that size on the
+        /// common path.
+        entry: Option<Box<crate::audit::AuditEntry>>,
+    },
+    /// The caller must read the plan and call again with the token.
+    Confirm {
+        /// The plan-only record to append.
+        entry: Box<crate::audit::AuditEntry>,
+        /// The minted plan.
+        plan: Box<Plan>,
+    },
+}
+
+/// Errors the gate itself raises.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum GateError {
+    /// The token is unknown, spent, expired, or minted for another verb.
+    #[error(transparent)]
+    Token(#[from] PlanError),
+    /// The token was valid but was minted for a different call.
+    ///
+    /// Spent either way: a token offered for the wrong call must not stay
+    /// usable, or a caller can try variations until one is accepted, which is
+    /// the opposite of what one-shot is for.
+    #[error(
+        "plan token {token:?} was minted for a different {action}: it approved {approved} \
+         host(s) and other arguments, and this call has {asked} host(s). The token is now \
+         spent; call {action} again without one to get a plan for what you actually want to do"
+    )]
+    WrongCall {
+        /// The token that was offered.
+        token: String,
+        /// The verb.
+        action: String,
+        /// How many hosts the plan approved.
+        approved: usize,
+        /// How many hosts this call names.
+        asked: usize,
+    },
+}
+
+/// The plan-then-confirm rail, for every face.
+///
+/// One function rather than one per face, because the parts that are easy to
+/// leave out are the parts that matter: that a token authorises *this plan*
+/// rather than the verb in general, that it is spent even when it is refused,
+/// and that the plan-only record carries the same identifying fields a
+/// completed one does.
+///
+/// # Errors
+///
+/// [`GateError::Token`] for a token that is unknown, spent, expired or minted
+/// for another verb, [`GateError::WrongCall`] for one minted for a different
+/// call, and [`GateError::Token`] wrapping [`PlanError::Io`] when the store
+/// cannot be written.
+pub fn check(
+    store: &PlanStore,
+    request: &Gate<'_>,
+    autoconfirm_max_hosts: usize,
+    now: u64,
+) -> Result<Gated, GateError> {
+    if let Some(token) = request.token {
+        let plan = store.consume(token, request.action, now)?;
+
+        // The token authorises *this plan*, not the verb in general. Only the
+        // action and the one-shot rule were checked once, so a token minted for
+        // `run ["echo","hi"]` on forty hosts executed `run ["rm","-rf","/data"]`
+        // on forty hosts — the rail exists so a person reads what will happen,
+        // and a token that authorises anything makes the reading pointless.
+        if plan.hosts != request.hosts || plan.payload != request.payload {
+            return Err(GateError::WrongCall {
+                token: token.to_owned(),
+                action: request.action.to_owned(),
+                approved: plan.hosts.len(),
+                asked: request.hosts.len(),
+            });
+        }
+
+        return Ok(Gated::Proceed {
+            entry: Some(Box::new(
+                crate::audit::AuditEntry::new(request.face, request.action)
+                    .on(request.on)
+                    .hosts(plan.hosts.clone())
+                    .argv(request.argv.clone()),
+            )),
+        });
+    }
+
+    // Host count alone, never command content: "this looks read-only" is not
+    // machine-classifiable, and `curl … | sh` reads like a fetch.
+    if may_autoconfirm(request.hosts.len(), autoconfirm_max_hosts) {
+        return Ok(Gated::Proceed { entry: None });
+    }
+
+    let plan = store.mint(
+        request.action,
+        request.summary,
+        request.hosts,
+        request.payload.clone(),
+        DEFAULT_TTL_SECS,
+        now,
+    )?;
+    // The same identifying fields a completed record carries. A plan-only
+    // record used to hold `hosts` and `plan_only` and nothing else — no `on`,
+    // no `argv` — so the trail could say that somebody looked but not what
+    // they looked at.
+    let entry = crate::audit::AuditEntry::new(request.face, request.action)
+        .on(request.on)
+        .hosts(request.hosts.to_vec())
+        .argv(request.argv.clone())
+        .plan_only();
+    Ok(Gated::Confirm {
+        entry: Box::new(entry),
+        plan: Box::new(plan),
+    })
+}
+
 /// Whether a call may skip the confirmation round trip.
 ///
 /// Scoped by **host count alone**, deliberately. "This command is read-only" is
@@ -492,5 +650,98 @@ mod tests {
             std::env::temp_dir().join(format!("spacedeck-plans-absent-{}", std::process::id())),
         );
         assert!(store.pending(1).unwrap().is_empty());
+    }
+
+    fn gate_for<'a>(
+        hosts: &'a [String],
+        token: Option<&'a str>,
+        payload: serde_json::Value,
+    ) -> Gate<'a> {
+        Gate {
+            face: crate::audit::Face::Cli,
+            action: "run",
+            token,
+            summary: "run uname on three hosts",
+            on: "@work",
+            argv: vec!["uname".to_owned(), "-m".to_owned()],
+            hosts,
+            payload,
+        }
+    }
+
+    /// The rail, end to end: a wide call is held, the token it mints spends
+    /// once, and the second attempt is refused.
+    #[test]
+    fn a_wide_call_is_held_and_its_token_spends_exactly_once() {
+        let store = store("gate-once");
+        let hosts = vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
+        let payload = serde_json::json!({"hosts": "@work", "command": ["uname"]});
+        let now = 1_000;
+
+        let held = check(&store, &gate_for(&hosts, None, payload.clone()), 2, now).unwrap();
+        let Gated::Confirm { entry, plan } = held else {
+            panic!("a three-host call under a cap of two must be held");
+        };
+        assert!(entry.plan_only, "the trail says it was only a plan");
+        assert_eq!(entry.on.as_deref(), Some("@work"));
+        assert_eq!(entry.argv, ["uname", "-m"], "and what was looked at");
+
+        let token = plan.token.clone();
+        let proceed = check(
+            &store,
+            &gate_for(&hosts, Some(&token), payload.clone()),
+            2,
+            now,
+        )
+        .unwrap();
+        assert!(matches!(proceed, Gated::Proceed { entry: Some(_) }));
+
+        let again = check(&store, &gate_for(&hosts, Some(&token), payload), 2, now).unwrap_err();
+        assert!(
+            matches!(again, GateError::Token(_)),
+            "a spent token is not a second authorisation: {again}"
+        );
+    }
+
+    /// A token authorises *that plan*, not the verb in general — and is spent
+    /// even when it is refused, so a caller cannot try variations until one is
+    /// accepted.
+    #[test]
+    fn a_token_is_bound_to_the_hosts_and_the_payload_it_approved() {
+        let store = store("gate-bound");
+        let hosts = vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
+        let approved = serde_json::json!({"command": ["echo", "hi"]});
+        let now = 1_000;
+
+        let Gated::Confirm { plan, .. } =
+            check(&store, &gate_for(&hosts, None, approved.clone()), 2, now).unwrap()
+        else {
+            panic!("held");
+        };
+        let token = plan.token.clone();
+
+        let other = serde_json::json!({"command": ["rm", "-rf", "/data"]});
+        let refused = check(&store, &gate_for(&hosts, Some(&token), other), 2, now).unwrap_err();
+        assert!(matches!(refused, GateError::WrongCall { .. }), "{refused}");
+
+        // Spent, even though it was refused.
+        let after = check(&store, &gate_for(&hosts, Some(&token), approved), 2, now).unwrap_err();
+        assert!(matches!(after, GateError::Token(_)), "{after}");
+    }
+
+    /// Inside the limit, no round trip and no record: the face writes its own
+    /// completed entry when the call is done.
+    #[test]
+    fn a_narrow_call_autoconfirms() {
+        let store = store("gate-narrow");
+        let hosts = vec!["a".to_owned(), "b".to_owned()];
+        let decided = check(
+            &store,
+            &gate_for(&hosts, None, serde_json::json!({})),
+            2,
+            1_000,
+        )
+        .unwrap();
+        assert!(matches!(decided, Gated::Proceed { entry: None }));
     }
 }

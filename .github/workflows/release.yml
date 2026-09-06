@@ -32,7 +32,7 @@ jobs:
   # advisory scan and the wasm assertions. A weaker gate at the one moment
   # nothing downstream re-checks is the wrong way round.
   gate:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
@@ -93,7 +93,7 @@ jobs:
   # Advisories, licences, bans and sources — the same check `rust.yml` runs on
   # every push, run again against the tree the tag actually points at.
   deny:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
@@ -106,7 +106,7 @@ jobs:
 
   build:
     needs: [gate, deny]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -165,7 +165,7 @@ jobs:
 
   publish:
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     # Only a tag publishes. A `workflow_dispatch` run builds and uploads
     # artifacts so the pipeline can be rehearsed, and stops here.

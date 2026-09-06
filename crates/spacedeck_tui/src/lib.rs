@@ -34,7 +34,7 @@ use crossterm::terminal::{
 };
 
 pub use app::{App, Effect, ExecTarget, Key, Placement, View};
-pub use ops::{FleetOps, JobRow, Listing, LogChunk, RunRow, SyncRow};
+pub use ops::{FleetOps, JobRow, Listing, LogChunk, RunAnswer, RunRow, SyncRow};
 
 #[cfg(feature = "native")]
 pub use ops::NativeOps;
@@ -255,7 +255,15 @@ enum Answer {
         refresh: bool,
         result: Result<String, String>,
     },
-    Run(Result<Vec<RunRow>, String>),
+    Run {
+        /// What came back: the answers, or the face's gate holding the call.
+        result: Result<crate::ops::RunAnswer, String>,
+        /// The expression the call named, echoed so a confirmation can re-send
+        /// exactly the same call.
+        host_set: String,
+        /// The command, echoed for the same reason.
+        command: Vec<String>,
+    },
     Cancel {
         message: String,
         jobs: Option<Listing<JobRow>>,
@@ -451,7 +459,27 @@ fn start<'a>(app: &mut App, ops: &'a dyn FleetOps, effect: Effect) -> Option<Ans
                 }
             }
             Box::pin(async move {
-                Answer::Run(ops.run(&host_set, &command, cwd.as_deref(), &env).await)
+                let result = ops.run(&host_set, &command, cwd.as_deref(), &env).await;
+                Answer::Run {
+                    result,
+                    host_set,
+                    command,
+                }
+            })
+        }
+        Effect::ConfirmRun {
+            host_set,
+            command,
+            plan_token,
+        } => {
+            app.status = format!("confirming on {host_set}");
+            Box::pin(async move {
+                let result = ops.confirm_run(&host_set, &command, &plan_token).await;
+                Answer::Run {
+                    result,
+                    host_set,
+                    command,
+                }
             })
         }
         Effect::Cancel { job } => Box::pin(async move {
@@ -623,11 +651,31 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
                 Err(error) => app.fail(error),
             }
         }
-        Answer::Run(Ok(results)) => {
+        Answer::Run {
+            result: Ok(crate::ops::RunAnswer::Rows(results)),
+            ..
+        } => {
             app.status = format!("{} distinct answer(s)", results.len());
             app.run_results = results;
             app.diff_marks.clear();
             app.result_cursor = 0;
+        }
+        // The remote face's gate held it. The summary is what the rail exists
+        // for, so it is read here and confirmed here — the reply used to be a
+        // refusal telling a phone to go and find a shell.
+        Answer::Run {
+            result: Ok(crate::ops::RunAnswer::NeedsConfirmation { token, summary }),
+            host_set,
+            command,
+        } => {
+            app.overlay = crate::app::Overlay::Confirm {
+                plan: format!("{summary}\n\nplan token {token}"),
+                then: Box::new(crate::app::Effect::ConfirmRun {
+                    host_set,
+                    command,
+                    plan_token: token,
+                }),
+            };
         }
         Answer::Cancel { message, jobs } => {
             app.status = message;
@@ -703,7 +751,9 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
                 app.config_plans = plans;
             }
         }
-        Answer::Run(Err(error))
+        Answer::Run {
+            result: Err(error), ..
+        }
         | Answer::FreeSlots(Err(error))
         | Answer::JobDetail(Err(error))
         | Answer::History(Err(error)) => app.fail(error),

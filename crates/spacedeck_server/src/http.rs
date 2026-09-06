@@ -127,16 +127,19 @@ struct Api {
 
 impl IntoResponse for FaceError {
     fn into_response(self) -> Response {
-        let (code, message) = match self {
-            Self::Refused(message) => (StatusCode::BAD_REQUEST, message),
-            Self::Internal(message) => (StatusCode::INTERNAL_SERVER_ERROR, message),
+        let status = match self.kind {
+            crate::state::FaceErrorKind::Refused => StatusCode::BAD_REQUEST,
+            crate::state::FaceErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         };
         (
-            code,
+            status,
             Json(json!({
                 "schema": spacedeck::contract::SCHEMA,
                 "ok": false,
-                "error": message,
+                // The classification an agent branches on, beside the sentence
+                // a person reads.
+                "code": self.code,
+                "error": self.message,
             })),
         )
             .into_response()
@@ -373,7 +376,7 @@ async fn schema(State(api): State<Api>, headers: HeaderMap) -> Response {
     match api.deck.schema() {
         Some(schema) => Json(schema.as_ref().clone()).into_response(),
         None => {
-            FaceError::Internal("the schema document was not attached to this server".to_owned())
+            FaceError::internal("the schema document was not attached to this server".to_owned())
                 .into_response()
         }
     }
@@ -568,7 +571,7 @@ async fn logs(
         return *response;
     }
     let Ok(job) = JobId::parse(&id) else {
-        return FaceError::Refused(format!("{id:?} is not a job id")).into_response();
+        return FaceError::refused(format!("{id:?} is not a job id")).into_response();
     };
     let hosts = match api.deck.hosts(query.hosts.as_deref().unwrap_or("@all")) {
         Ok(hosts) => hosts,
@@ -615,10 +618,14 @@ async fn logs(
                 "generation": slice.generation,
             }))
             .into_response(),
-            Err(error) => FaceError::Internal(error.to_string()).into_response(),
+            Err(error) => FaceError::internal(error.to_string()).into_response(),
         };
     }
-    FaceError::Refused(format!("no job {job} on any host in that set")).into_response()
+    FaceError::coded(
+        spacedeck::contract::ErrorCode::NotFound,
+        format!("no job {job} on any host in that set"),
+    )
+    .into_response()
 }
 
 /// Fan-out exec over HTTP, behind the plan gate.
@@ -649,13 +656,13 @@ async fn run(State(api): State<Api>, headers: HeaderMap, Json(body): Json<RunBod
     );
     // The same gate the MCP face passes through, from the same store: a plan
     // minted over HTTP can be confirmed from the CLI and the other way round.
-    match api.deck.gate(crate::state::Gate {
+    match api.deck.gate(&crate::state::Gate {
         // `Face::Server`, not `Face::Mcp`. The gate hardcoded the MCP face, so
         // every plan the cockpit or a browser produced over HTTP was filed
         // under a face that had not been used.
         face: Face::Server,
         action: "run",
-        token: body.plan_token.as_ref(),
+        token: body.plan_token.as_deref(),
         summary: &summary,
         on: &body.hosts,
         argv: recorded.clone(),
@@ -682,7 +689,7 @@ async fn run(State(api): State<Api>, headers: HeaderMap, Json(body): Json<RunBod
     .await
     {
         Ok(results) => results,
-        Err(error) => return FaceError::Internal(error.to_string()).into_response(),
+        Err(error) => return FaceError::internal(error.to_string()).into_response(),
     };
     api.deck.record(
         &AuditEntry::new(Face::Server, "run")

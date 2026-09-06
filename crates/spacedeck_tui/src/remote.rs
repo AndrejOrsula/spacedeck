@@ -15,7 +15,7 @@ use crate::ops::OpsFuture;
 use spacedeck::job::JobStatus;
 use spacedeck::telemetry::HostSample;
 
-use crate::ops::{FleetOps, JobRow, Listing, LogChunk, RunRow, SyncRow, Trends};
+use crate::ops::{FleetOps, JobRow, Listing, LogChunk, RunAnswer, RunRow, SyncRow, Trends};
 
 /// A cockpit data source backed by the REST API.
 pub struct HttpOps {
@@ -79,6 +79,42 @@ fn describe(error: &reqwest::Error) -> String {
 }
 
 impl HttpOps {
+    /// Reads a `/api/v1/run` response, plan gate included.
+    ///
+    /// A 202 is the server's gate holding the call: it carries the summary and
+    /// the token that authorises exactly this call, once. Answering with them
+    /// rather than with a refusal is what makes a wide run possible from a
+    /// browser at all — the message used to end at "confirm from a shell", on
+    /// the one face that has no shell.
+    async fn answer(response: reqwest::Response) -> Result<RunAnswer, String> {
+        let status = response.status();
+        let body: serde_json::Value = response.json().await.unwrap_or(serde_json::Value::Null);
+        if status == reqwest::StatusCode::ACCEPTED {
+            return Ok(RunAnswer::NeedsConfirmation {
+                token: body["plan_token"].as_str().unwrap_or_default().to_owned(),
+                summary: body["summary"]
+                    .as_str()
+                    .unwrap_or("(no summary)")
+                    .to_owned(),
+            });
+        }
+        // Every other status through the same reader the read paths use, so a
+        // refusal — a spent token, a host set that names nothing — arrives as
+        // the server's sentence rather than as an empty result table.
+        let body = interpret(status, body)?;
+        let results = body["results"].as_array().cloned().unwrap_or_default();
+        Ok(RunAnswer::Rows(
+            results
+                .iter()
+                .map(|row| RunRow {
+                    hosts: row["host"].as_str().unwrap_or_default().to_owned(),
+                    exit: row["exit"].as_i64().and_then(|e| i32::try_from(e).ok()),
+                    output: row["stdout"].as_str().unwrap_or_default().to_owned(),
+                })
+                .collect(),
+        ))
+    }
+
     /// Bounds how long one request may take, connection included.
     ///
     /// The default is generous because a `run` over a fleet legitimately
@@ -293,7 +329,7 @@ impl FleetOps for HttpOps {
         command: &'a [String],
         cwd: Option<&'a str>,
         env: &'a [String],
-    ) -> OpsFuture<'a, Result<Vec<RunRow>, String>> {
+    ) -> OpsFuture<'a, Result<RunAnswer, String>> {
         Box::pin(async move {
             // Neither travels over HTTP. A directory could, but an environment
             // name cannot mean anything: the value would be read from the
@@ -315,32 +351,30 @@ impl FleetOps for HttpOps {
                 .send()
                 .await
                 .map_err(|e| describe(&e))?;
-            let accepted = response.status() == reqwest::StatusCode::ACCEPTED;
-            let body: serde_json::Value = response.json().await.map_err(|e| describe(&e))?;
-            if accepted {
-                // The plan gate. Surfacing the summary rather than swallowing
-                // it is the whole point of the round trip — and the token with
-                // it, because this cockpit has nowhere to type a second call
-                // and the message used to end at "confirmation required",
-                // leaving a reader with a refusal and no next step. The token
-                // is on disk beside the audit log, so it can be confirmed from
-                // a shell, or revoked there.
-                let token = body["plan_token"].as_str().unwrap_or("(no token)");
-                return Err(format!(
-                    "confirmation required: {}\n  plan_token {token} — confirm from a shell or \
-                     an MCP client, or `spacedeck plans revoke {token}`",
-                    body["summary"].as_str().unwrap_or("(no summary)")
-                ));
-            }
-            let results = body["results"].as_array().cloned().unwrap_or_default();
-            Ok(results
-                .iter()
-                .map(|row| RunRow {
-                    hosts: row["host"].as_str().unwrap_or_default().to_owned(),
-                    exit: row["exit"].as_i64().and_then(|e| i32::try_from(e).ok()),
-                    output: row["stdout"].as_str().unwrap_or_default().to_owned(),
-                })
-                .collect())
+            Self::answer(response).await
+        })
+    }
+
+    fn confirm_run<'a>(
+        &'a self,
+        host_set: &'a str,
+        command: &'a [String],
+        plan_token: &'a str,
+    ) -> OpsFuture<'a, Result<RunAnswer, String>> {
+        Box::pin(async move {
+            let response = self
+                .client
+                .post(self.url("/api/v1/run"))
+                .bearer_auth(&self.token)
+                .json(&serde_json::json!({
+                    "hosts": host_set,
+                    "command": command,
+                    "plan_token": plan_token,
+                }))
+                .send()
+                .await
+                .map_err(|e| describe(&e))?;
+            Self::answer(response).await
         })
     }
 

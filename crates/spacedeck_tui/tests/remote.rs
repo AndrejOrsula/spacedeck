@@ -13,7 +13,7 @@ use ratatui::Terminal;
 use spacedeck::plan::PlanStore;
 use spacedeck::ssh::{HostKeyPolicy, SshTransport};
 use spacedeck::Inventory;
-use spacedeck_tui::{App, FleetOps, HttpOps, View};
+use spacedeck_tui::{App, FleetOps, HttpOps, RunAnswer, View};
 
 fn screen(app: &App) -> String {
     let backend = TestBackend::new(110, 20);
@@ -187,23 +187,44 @@ async fn a_wrong_token_is_a_sentence_and_not_a_parse_error() {
 
 #[tokio::test]
 async fn a_run_over_the_autoconfirm_count_comes_back_as_a_plan() {
-    // Today the cockpit renders this as "confirm from a shell", because
-    // `HttpOps::run` has no way to spend the token it was given — the gate
-    // lives in the server and the CLI is the only face that can satisfy it.
-    // The assertion is deliberately about the *plan*, not about the sentence:
-    //  §14.3 moves the gate into core and gives this face a
-    // `plan_token`, and when it does this test should keep passing.
+    // The gate is core's now, and this face answers with the plan
+    // rather than with a refusal telling a browser to go and find a shell: the
+    // summary and the token come back so the cockpit can confirm in place.
     let (base, server) = served().await;
     let ops = HttpOps::new(&base, "test-token").unwrap();
     // Three hosts, because `autoconfirm_max_hosts` is two by default and a
     // two-host run is executed without a plan by design.
-    let answer = ops.run("h1,h2,h3", &["true".to_owned()], None, &[]).await;
-    match answer {
-        Ok(rows) => assert!(rows.is_empty(), "a two-host run executed: {rows:?}"),
-        Err(message) => assert!(
-            message.contains("confirm") || message.contains("plan"),
-            "{message}"
-        ),
-    }
+    let answer = ops
+        .run("h1,h2,h3", &["true".to_owned()], None, &[])
+        .await
+        .expect("the gate is an answer, not an error");
+    let RunAnswer::NeedsConfirmation { token, summary } = answer else {
+        panic!("a three-host run executed without a plan: {answer:?}");
+    };
+    assert!(!token.is_empty(), "the token is what makes it confirmable");
+    assert!(summary.contains("run"), "{summary}");
+
+    // And the token is spendable from here, which is the whole of the same
+    // call again, carrying the approval. These hosts are unreachable, so the
+    // run itself fails per host — what matters is that the gate let it through
+    // rather than minting a second plan.
+    let confirmed = ops
+        .confirm_run("h1,h2,h3", &["true".to_owned()], &token)
+        .await
+        .expect("a confirmed run is an answer");
+    assert!(
+        matches!(confirmed, RunAnswer::Rows(_)),
+        "the token was not spent: {confirmed:?}"
+    );
+
+    // One shot: offering it again is refused, so a token cannot authorise a
+    // second fan-out.
+    let again = ops
+        .confirm_run("h1,h2,h3", &["true".to_owned()], &token)
+        .await;
+    assert!(
+        again.is_err() || matches!(again, Ok(RunAnswer::NeedsConfirmation { .. })),
+        "a spent token was accepted a second time: {again:?}"
+    );
     server.abort();
 }

@@ -53,16 +53,18 @@ use serde_json::{json, Value};
 use spacedeck::audit::{AuditEntry, Face};
 use spacedeck::contract::Summary;
 use spacedeck::job::JobId;
-use spacedeck::schedule::{self, DrainObserver, DrainOptions, JobOutcome};
-use spacedeck::Manifest;
+use spacedeck::schedule::{self};
 
 use crate::state::{FaceError, Spacedeck};
 
 impl From<FaceError> for ErrorData {
     fn from(error: FaceError) -> Self {
-        match error {
-            FaceError::Refused(message) => Self::invalid_params(message, None),
-            FaceError::Internal(message) => Self::internal_error(message, None),
+        // The code travels in the error's `data`, which is the only field of a
+        // JSON-RPC error an agent can read structurally.
+        let data = Some(serde_json::json!({"code": error.code}));
+        match error.kind {
+            crate::state::FaceErrorKind::Refused => Self::invalid_params(error.message, data),
+            crate::state::FaceErrorKind::Internal => Self::internal_error(error.message, data),
         }
     }
 }
@@ -749,10 +751,10 @@ impl Spacedeck {
             names.len(),
             names.join(", ")
         );
-        if let Some(plan) = self.gate(crate::state::Gate {
+        if let Some(plan) = self.gate(&crate::state::Gate {
             face: Face::Mcp,
             action: "run",
-            token: args.plan_token.as_ref(),
+            token: args.plan_token.as_deref(),
             summary: &summary,
             on: &args.hosts,
             argv: recorded.clone(),
@@ -789,11 +791,20 @@ impl Spacedeck {
 
         let summary_counts = Summary::of(&results);
         self.record(
-            &AuditEntry::new(Face::Mcp, "run")
-                .on(&args.hosts)
-                .hosts(names)
-                .argv(recorded)
-                .summary(summary_counts),
+            // This face has no working directory and forwards no environment:
+            // a script arrives as a body rather than a path, so there is
+            // nothing local to name. Said here rather than left out.
+            &AuditEntry::for_run(spacedeck::audit::RunRecord {
+                face: Face::Mcp,
+                on: &args.hosts,
+                hosts: &names,
+                argv: &recorded,
+                cwd: None,
+                env: &[],
+                script: None,
+                replay_of: None,
+            })
+            .summary(summary_counts),
         );
         // Folded, so ten identical Queue answers cost one string rather than
         // ten copies of it.
@@ -820,29 +831,20 @@ impl Spacedeck {
         &self,
         Parameters(args): Parameters<SubmitArgs>,
     ) -> Result<Json<Value>, ErrorData> {
-        let manifest = Manifest::from_toml(&args.manifest)
-            .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
-        let planned = manifest
-            .expand(self.config().limits.max_jobs_per_manifest)
-            .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
-        let expression = args
-            .hosts
-            .clone()
-            .unwrap_or_else(|| manifest.manifest.on.clone());
+        // Read, override, expand, resolve — in core, so this face cannot
+        // drift from the command line about where a manifest's jobs may land.
         // The candidate pool is the union of what every planned job can reach,
-        // and `host_sets` is what confines each job to its own `on`. Without
-        // it the drain placed a job that named its own host anywhere the
-        // manifest's set reached — the CLI resolved this from the start and
-        // this face did not, which is two faces disagreeing about where work
-        // is allowed to land.
-        let (hosts, host_sets) = schedule::resolve_job_host_sets(
-            &planned,
-            &self.exec_hosts(&expression)?,
-            &expression,
+        // and `host_sets` is what confines each job to its own `on`.
+        let prepared = schedule::prepare_submit(
+            &args.manifest,
+            args.hosts.as_deref(),
+            None,
+            &self.config().limits,
             &|on| self.exec_hosts(on).map_err(|e| e.to_string()),
         )
-        .map_err(|e| ErrorData::invalid_params(e, None))?;
-        let names: Vec<String> = hosts.iter().map(|h| h.name.clone()).collect();
+        .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
+        let names: Vec<String> = prepared.hosts.iter().map(|h| h.name.clone()).collect();
+        let expression = prepared.expression.clone();
 
         // The plan names the job set, not the placement: placement is
         // recomputed at drain time by design, and implying host-level approval
@@ -851,15 +853,15 @@ impl Spacedeck {
             "submit manifest {:?}: {} job(s), placed among {} candidate host(s) ({}). \
              Placement is chosen at drain time, so this approves the job set rather \
              than a host assignment.",
-            manifest.manifest.name,
-            planned.len(),
+            prepared.manifest.manifest.name,
+            prepared.planned.len(),
             names.len(),
             names.join(", ")
         );
-        if let Some(plan) = self.gate(crate::state::Gate {
+        if let Some(plan) = self.gate(&crate::state::Gate {
             face: Face::Mcp,
             action: "submit",
-            token: args.plan_token.as_ref(),
+            token: args.plan_token.as_deref(),
             summary: &summary,
             on: &expression,
             argv: vec![args.manifest.clone()],
@@ -869,78 +871,36 @@ impl Spacedeck {
             return Ok(Json(plan));
         }
 
+        let drain_all = args.drain.unwrap_or(false);
         let client = self.job_client();
-        match client
-            .claim_token_fleetwide(&hosts, &args.idempotency_token, &manifest.manifest.name)
-            .await
-        {
-            Ok(spacedeck::token::TokenClaim::Won) => {}
-            Ok(spacedeck::token::TokenClaim::Lost { owner }) => {
+        let submitted = schedule::submit_manifest(
+            &client,
+            &prepared,
+            &self.submit_options(Some(args.idempotency_token.clone()), drain_all),
+            &schedule::Recorder::for_manifest(&prepared.manifest.manifest.name)
+                .with_job_done(self.config().hooks.job_done.clone()),
+        )
+        .await
+        .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+
+        let report = match submitted {
+            schedule::Submitted::AlreadyDone { owner } => {
                 return Ok(Json(json!({
                     "schema": spacedeck::contract::SCHEMA,
                     "ok": true,
                     "idempotent": true,
                     "manifest_id": owner,
                     "note": "this idempotency token was already used; nothing was submitted",
-                })));
+                })))
             }
-            Ok(spacedeck::token::TokenClaim::Pending) => {
-                return Err(ErrorData::internal_error(
-                    "another client is claiming this idempotency token right now; retry shortly",
-                    None,
-                ));
-            }
-            Err(error) => return Err(ErrorData::internal_error(error.to_string(), None)),
-        }
-
-        let _ = client
-            .store_manifest(
-                spacedeck::token::home(&manifest.manifest.name, &hosts).unwrap_or(&hosts[0]),
-                &manifest.manifest.name,
-                &args.manifest,
-            )
-            .await;
-
-        let drain_all = args.drain.unwrap_or(false);
-        let max_parallel = manifest
-            .manifest
-            .max_parallel
-            .unwrap_or(self.config().limits.max_running_per_manifest)
-            .min(self.config().limits.max_running_per_manifest);
-        let options = DrainOptions {
-            max_parallel,
-            log_cap_bytes: manifest
-                .manifest
-                .log_cap_bytes
-                .unwrap_or(spacedeck::launch::DEFAULT_LOG_CAP_BYTES),
-            poll_interval: schedule::ACTIVE_POLL_INTERVAL,
-            max_placements: if drain_all { None } else { Some(max_parallel) },
-            wait_for_completion: drain_all,
-            // The same caps and the same forwarding the CLI applies. A face
-            // that quietly drops either would be a different tool wearing the
-            // same configuration.
-            env_passthrough: self.config().defaults.env_passthrough.clone(),
-            max_tenants: Some(self.config().limits.max_tenants),
-            sampler: Some(self.sampler()),
-            host_sets,
-            ..DrainOptions::default()
+            schedule::Submitted::Placed(placed) => placed.report,
         };
-        let report = schedule::drain(
-            &client,
-            &hosts,
-            &manifest,
-            &planned,
-            &options,
-            &LedgerObserver::for_manifest(&manifest.manifest.name),
-        )
-        .await
-        .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
 
         self.record(
             &AuditEntry::new(Face::Mcp, "submit")
                 .on(&expression)
                 .hosts(names)
-                .argv([manifest.manifest.name.clone()]),
+                .argv([prepared.manifest.manifest.name.clone()]),
         );
         Ok(Json(json!({
             "schema": spacedeck::contract::SCHEMA,
@@ -951,8 +911,8 @@ impl Spacedeck {
             // allowed to say different things; they are not allowed to
             // disagree about whether the work succeeded.
             "ok": report.failed() == 0 && report.unplaced.is_empty(),
-            "manifest_id": manifest.manifest.name,
-            "total": planned.len(),
+            "manifest_id": prepared.manifest.manifest.name,
+            "total": prepared.planned.len(),
             "finished": report.finished.iter().map(|j| json!({
                 "job_id": j.id, "host": j.host, "tag": j.tag, "status": j.status.to_string(),
             })).collect::<Vec<_>>(),
@@ -1105,69 +1065,47 @@ impl Spacedeck {
         Parameters(args): Parameters<ResumeArgs>,
     ) -> Result<Json<Value>, ErrorData> {
         let expression = args.hosts.clone().unwrap_or_else(|| "@all".to_owned());
-        let hosts = self.exec_hosts(&expression)?;
+        let search = self.exec_hosts(&expression)?;
         let client = self.job_client();
 
-        let Some((found_on, text)) = client
-            .find_manifest(&hosts, &args.manifest_id)
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?
-        else {
-            return Err(ErrorData::invalid_params(
+        // Find, parse, expand, subtract what already ran, resolve — in core.
+        // `search` is where the stored manifest is looked for; the
+        // candidates come from the manifest's own expression, narrowed by each
+        // job's `on`, exactly as at submit.
+        let found = schedule::find_resumption(
+            &client,
+            &search,
+            &args.manifest_id,
+            None,
+            &self.config().limits,
+            &|on| self.exec_hosts(on).map_err(|e| e.to_string()),
+        )
+        .await
+        .map_err(|e| match e {
+            schedule::ResumeError::NotStored { name } => ErrorData::invalid_params(
                 format!(
-                    "no stored manifest {:?} on any host matching {expression}; submit it once \
-                     and it becomes resumable",
-                    args.manifest_id
+                    "no stored manifest {name:?} on any host matching {expression}; submit it \
+                     once and it becomes resumable"
                 ),
                 None,
-            ));
-        };
-        let manifest = Manifest::from_toml(&text).map_err(|e| {
-            ErrorData::internal_error(
-                format!("the manifest stored on {found_on} no longer parses: {e}"),
-                None,
-            )
+            ),
+            other => ErrorData::internal_error(other.to_string(), None),
         })?;
-        let planned = manifest
-            .expand(self.config().limits.max_jobs_per_manifest)
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-        let existing = client
-            .jobs_of_manifest(&hosts, &args.manifest_id)
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-        let placed: std::collections::BTreeSet<usize> = existing
-            .iter()
-            .filter_map(|(_, meta, _)| meta.axes.get("index").and_then(|i| i.parse().ok()))
-            .collect();
-        let remaining: Vec<_> = planned
-            .iter()
-            .filter(|job| !placed.contains(&job.index))
-            .cloned()
-            .collect();
 
-        if args.plan.unwrap_or(false) || remaining.is_empty() {
+        if args.plan.unwrap_or(false) || found.remaining.is_empty() {
             return Ok(Json(json!({
                 "schema": spacedeck::contract::SCHEMA,
                 "ok": true,
                 "manifest_id": args.manifest_id,
-                "found_on": found_on,
-                "total": planned.len(),
-                "already_placed": existing.len(),
-                "remaining": remaining.len(),
+                "found_on": found.found_on,
+                "total": found.planned.len(),
+                "already_placed": found.existing.len(),
+                "remaining": found.remaining.len(),
                 "placed_now": 0,
             })));
         }
 
-        // The same resolution `submit` does: a job whose own `on` narrows
-        // placement narrows it here too, and `hosts` — the search set — is what
-        // the manifest's own expression means, so an agent's `hosts` argument
-        // narrows where the rest of the queue lands.
-        let (hosts, host_sets) =
-            schedule::resolve_job_host_sets(&remaining, &hosts, &manifest.manifest.on, &|on| {
-                self.exec_hosts(on).map_err(|e| e.to_string())
-            })
-            .map_err(|e| ErrorData::invalid_params(e, None))?;
-        let names: Vec<String> = hosts.iter().map(|h| h.name.clone()).collect();
+        let names: Vec<String> = found.hosts.iter().map(|h| h.name.clone()).collect();
 
         // Gated like `submit`, because it is a submit: this places work on
         // machines, and an agent that had a gated `submit` refused must not
@@ -1177,15 +1115,15 @@ impl Spacedeck {
              Placement is chosen at drain time, so this approves the job set rather \
              than a host assignment.",
             args.manifest_id,
-            remaining.len(),
-            planned.len(),
+            found.remaining.len(),
+            found.planned.len(),
             names.len(),
             names.join(", ")
         );
-        if let Some(plan) = self.gate(crate::state::Gate {
+        if let Some(plan) = self.gate(&crate::state::Gate {
             face: Face::Mcp,
             action: "resume",
-            token: args.plan_token.as_ref(),
+            token: args.plan_token.as_deref(),
             summary: &summary,
             on: &expression,
             argv: vec![args.manifest_id.clone()],
@@ -1195,33 +1133,14 @@ impl Spacedeck {
             return Ok(Json(plan));
         }
 
-        let max_parallel = manifest
-            .manifest
-            .max_parallel
-            .unwrap_or(self.config().limits.max_running_per_manifest)
-            .min(self.config().limits.max_running_per_manifest);
-        let options = DrainOptions {
-            max_parallel,
-            log_cap_bytes: manifest
-                .manifest
-                .log_cap_bytes
-                .unwrap_or(spacedeck::launch::DEFAULT_LOG_CAP_BYTES),
-            poll_interval: schedule::ACTIVE_POLL_INTERVAL,
-            max_placements: Some(max_parallel),
-            wait_for_completion: false,
-            env_passthrough: self.config().defaults.env_passthrough.clone(),
-            max_tenants: Some(self.config().limits.max_tenants),
-            sampler: Some(self.sampler()),
-            host_sets,
-            ..DrainOptions::default()
-        };
-        let report = schedule::drain(
+        // Placed, not drained: an agent's call returns, and the queue is
+        // picked up by the next `resume`.
+        let report = schedule::resume_manifest(
             &client,
-            &hosts,
-            &manifest,
-            &remaining,
-            &options,
-            &LedgerObserver::for_manifest(&manifest.manifest.name),
+            &found,
+            &self.submit_options(None, false),
+            &schedule::Recorder::for_manifest(&found.manifest.manifest.name)
+                .with_job_done(self.config().hooks.job_done.clone()),
         )
         .await
         .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
@@ -1236,10 +1155,10 @@ impl Spacedeck {
             "schema": spacedeck::contract::SCHEMA,
             "ok": report.unplaced.is_empty(),
             "manifest_id": args.manifest_id,
-            "found_on": found_on,
-            "total": planned.len(),
-            "already_placed": existing.len(),
-            "remaining": remaining.len(),
+            "found_on": found.found_on,
+            "total": found.planned.len(),
+            "already_placed": found.existing.len(),
+            "remaining": found.remaining.len(),
             "running": report.running.iter().map(|j| json!({
                 "job_id": j.id, "host": j.host, "tag": j.tag,
             })).collect::<Vec<_>>(),
@@ -1282,10 +1201,10 @@ impl Spacedeck {
             targets.len(),
             names.join(", ")
         );
-        if let Some(plan) = self.gate(crate::state::Gate {
+        if let Some(plan) = self.gate(&crate::state::Gate {
             face: Face::Mcp,
             action: "job_cancel",
-            token: args.plan_token.as_ref(),
+            token: args.plan_token.as_deref(),
             summary: &summary,
             on: args.hosts.as_deref().unwrap_or("@all"),
             argv: vec![what.clone()],
@@ -1353,10 +1272,10 @@ impl Spacedeck {
             names.len(),
             names.join(", ")
         );
-        if let Some(plan) = self.gate(crate::state::Gate {
+        if let Some(plan) = self.gate(&crate::state::Gate {
             face: Face::Mcp,
             action: "sync",
-            token: args.plan_token.as_ref(),
+            token: args.plan_token.as_deref(),
             summary: &summary,
             on: &args.profile,
             argv: vec![args.profile.clone()],
@@ -1417,35 +1336,6 @@ impl Spacedeck {
                 "failed": failed,
             },
         })))
-    }
-}
-
-/// The drain observer for this face: silent on the wire, and the ledger's
-/// writer, because this is the client that saw each job end.
-struct LedgerObserver {
-    manifest: String,
-    ledger: Option<spacedeck::ledger::Ledger>,
-}
-
-impl LedgerObserver {
-    fn for_manifest(manifest: &str) -> Self {
-        Self {
-            manifest: manifest.to_owned(),
-            ledger: spacedeck::ledger::Ledger::discover(),
-        }
-    }
-}
-
-impl DrainObserver for LedgerObserver {
-    fn finished(&self, outcome: &JobOutcome) {
-        if let Some(ledger) = &self.ledger {
-            let entry = spacedeck::ledger::LedgerEntry::of(
-                outcome,
-                Some(&self.manifest),
-                spacedeck::ring::now_unix_ms(),
-            );
-            let _ = ledger.append(&entry);
-        }
     }
 }
 

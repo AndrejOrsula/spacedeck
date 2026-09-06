@@ -28,7 +28,7 @@ env:
 
 jobs:
   gate:
-    runs-on: ${{ vars.SPACEDECK_RUNNER || 'ubuntu-latest' }}
+    runs-on: ubuntu-24.04
     # A bound, because the default is GitHub's six hours: a hung job holds a
     # runner and reports nothing until then. Generous against the observed cost,
     # so it fires on a hang rather than on a slow runner.
@@ -93,7 +93,7 @@ jobs:
         run: cargo dev generate-all --mode check
 
   deny:
-    runs-on: ${{ vars.SPACEDECK_RUNNER || 'ubuntu-latest' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
 
     steps:
@@ -111,7 +111,7 @@ jobs:
           command: check
 
   wasm:
-    runs-on: ${{ vars.SPACEDECK_RUNNER || 'ubuntu-latest' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
 
     steps:
@@ -196,7 +196,7 @@ jobs:
         run: cargo test -p spacedeck_core --all-features --locked
 
   termux:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     # Seven of the ten minutes a push to `dev` used to bill, most of it
     # installing `cross` and `wasm-bindgen-cli` and pulling a container —
