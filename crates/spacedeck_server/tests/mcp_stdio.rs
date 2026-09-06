@@ -33,9 +33,47 @@ tags = ["gpu"]
 work = ["h[1-6]"]
 "#;
 
+/// The same six hosts with a `mac` each, for `wake`.
+///
+/// Written out rather than patterned, because a `mac` on a pattern is refused
+/// by the inventory: six hosts cannot share one address, and expanding a
+/// pattern would give them one.
+const WAKEABLE: &str = r#"
+[hosts.w1]
+addr = "w1.example"
+mac = "02:aa:bb:00:00:01"
+[hosts.w2]
+addr = "w2.example"
+mac = "02:aa:bb:00:00:02"
+[hosts.w3]
+addr = "w3.example"
+mac = "02:aa:bb:00:00:03"
+[hosts.w4]
+addr = "w4.example"
+mac = "02:aa:bb:00:00:04"
+[hosts.w5]
+addr = "w5.example"
+mac = "02:aa:bb:00:00:05"
+[hosts.w6]
+addr = "w6.example"
+mac = "02:aa:bb:00:00:06"
+# No mac, so a set naming this one is refused whole.
+[hosts.w7]
+addr = "w7.example"
+
+[groups]
+wakeable = ["w1", "w2", "w3", "w4", "w5", "w6"]
+partly = ["w1", "w7"]
+"#;
+
 /// A server with its own audit log and plan store, never the operator's.
 fn deck(name: &str) -> (Spacedeck, std::path::PathBuf) {
-    let (config, inventory) = Inventory::from_toml(INVENTORY).unwrap();
+    deck_over(name, INVENTORY)
+}
+
+/// A server over an inventory of the caller's choosing.
+fn deck_over(name: &str, toml: &str) -> (Spacedeck, std::path::PathBuf) {
+    let (config, inventory) = Inventory::from_toml(toml).unwrap();
     let dir = std::env::temp_dir().join(format!("spacedeck-mcp-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let audit = dir.join("audit.jsonl");
@@ -57,13 +95,6 @@ async fn connect(
     protocol: ProtocolVersion,
     extensions: &[&str],
 ) -> rmcp::service::RunningService<rmcp::RoleClient, ClientInfo> {
-    let (client_side, server_side) = tokio::io::duplex(1 << 16);
-    let (server_read, server_write) = tokio::io::split(server_side);
-    tokio::spawn(async move {
-        let running = deck.serve((server_read, server_write)).await.unwrap();
-        let _ = running.waiting().await;
-    });
-
     let mut capabilities = ClientCapabilities::default();
     if !extensions.is_empty() {
         capabilities.extensions = Some(
@@ -73,6 +104,22 @@ async fn connect(
                 .collect::<BTreeMap<_, _>>(),
         );
     }
+    connect_declaring(deck, protocol, capabilities).await
+}
+
+/// A client that declares `capabilities`, connected to `deck` over a pipe.
+async fn connect_declaring(
+    deck: Spacedeck,
+    protocol: ProtocolVersion,
+    capabilities: ClientCapabilities,
+) -> rmcp::service::RunningService<rmcp::RoleClient, ClientInfo> {
+    let (client_side, server_side) = tokio::io::duplex(1 << 16);
+    let (server_read, server_write) = tokio::io::split(server_side);
+    tokio::spawn(async move {
+        let running = deck.serve((server_read, server_write)).await.unwrap();
+        let _ = running.waiting().await;
+    });
+
     let mut info = ClientInfo::new(capabilities, Implementation::new("test-client", "0.0.1"));
     info.protocol_version = protocol;
     let (client_read, client_write) = tokio::io::split(client_side);
@@ -133,6 +180,42 @@ async fn a_client_that_declares_nothing_is_recorded_declaring_none() {
     // Absent, not an empty list: the key says "declared none" by not being
     // there, which is what an older reader of the file expects.
     assert!(record["client"].get("extensions").is_none(), "{record}");
+    assert!(record["client"].get("capabilities").is_none(), "{record}");
+    client.cancel().await.unwrap();
+}
+
+/// What a client can be *asked* to do, which is not the same question as
+/// which extensions it declared: elicitation is a capability, and it is the
+/// one the plan gate needs to have seen before it can become a dialog.
+#[tokio::test]
+async fn a_client_that_declares_elicitation_is_recorded_declaring_it() {
+    let (deck, audit) = deck("declares-capabilities");
+    let mut capabilities = ClientCapabilities::default();
+    capabilities.elicitation = Some(
+        rmcp::model::ElicitationCapability::new()
+            .with_form(rmcp::model::FormElicitationCapability::default()),
+    );
+    capabilities.roots = Some(rmcp::model::RootsCapabilities::default());
+    let client = connect_declaring(deck, ProtocolVersion::V_2026_07_28, capabilities).await;
+    client.call_tool(planned_run()).await.unwrap();
+
+    let records = records(&audit);
+    assert_eq!(records.len(), 1, "{records:?}");
+    let record = &records[0];
+    // Sorted and dotted, the same shape and the same reader as `extensions`.
+    assert_eq!(
+        record["client"]["capabilities"],
+        serde_json::json!(["elicitation", "elicitation.form", "roots"]),
+        "{record}"
+    );
+    // The URL form was not declared, so it is not there.
+    assert!(
+        !record["client"]["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("elicitation.url")),
+        "{record}"
+    );
     client.cancel().await.unwrap();
 }
 
@@ -254,32 +337,52 @@ async fn call(
     }
 }
 
+/// As [`call`], but for the answers that are structured content.
+async fn call_json(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientInfo>,
+    tool: &str,
+    arguments: serde_json::Value,
+) -> serde_json::Value {
+    let mut params = CallToolRequestParams::new(tool.to_owned());
+    if let serde_json::Value::Object(map) = arguments {
+        params = params.with_arguments(map);
+    }
+    let answer = client.call_tool(params).await.unwrap();
+    serde_json::to_value(&answer.structured_content).unwrap()
+}
+
 /// Every tool the face publishes, and what an argument-free call to it means.
 const TOOLS: &[&str] = &[
     "config_check",
+    "doctor",
     "fleet_status",
     "free_slots",
+    "gpus_idle",
     "history",
     "job_cancel",
     "job_logs",
     "job_status",
+    "ledger",
     "list_sessions",
     "peek_session",
     "plans_list",
     "plans_revoke",
+    "replay",
     "resume",
     "run",
     "submit",
     "sync",
     "sync_plan",
+    "wake",
 ];
 
 #[tokio::test]
 async fn every_tool_is_published_with_a_schema_and_a_description() {
     // The catalog is what an agent reads before it does anything, and it is
-    // the one part of this face that every client sees. Sixteen tools, each
+    // the one part of this face that every client sees. Twenty-one tools, each
     // with an input schema and a sentence — the MCP spec lists them, and this is what
-    // makes the list checkable rather than aspirational.
+    // makes the list checkable rather than aspirational. The five most recent
+    // are the: the verbs an operator had and an agent did not.
     let (deck, _) = deck("catalog");
     let client = connect(deck, ProtocolVersion::LATEST, &[]).await;
     let listed = client.list_tools(None).await.unwrap();
@@ -345,6 +448,14 @@ async fn every_mutating_tool_answers_a_wide_call_with_a_plan_and_touches_nothing
             serde_json::json!({"hosts": "@work", "manifest_id": "m"}),
             "manifest",
         ),
+        // Not the gate: this fixture's hosts have no `mac`, and `wake`
+        // refuses a set it could only half do before it plans anything.
+        ("wake", serde_json::json!({"hosts": "@work"}), "no mac for"),
+        (
+            "replay",
+            serde_json::json!({"record_id": "nosuchrecord"}),
+            "no record with id",
+        ),
     ];
 
     for (tool, arguments, expected) in calls {
@@ -361,6 +472,111 @@ async fn every_mutating_tool_answers_a_wide_call_with_a_plan_and_touches_nothing
     for record in &records {
         assert_eq!(record["face"], "mcp", "{record}");
     }
+    client.cancel().await.unwrap();
+}
+
+/// The §12 verbs the agent could not reach, each refusing what the command
+/// line refuses and in the same words.
+#[tokio::test]
+async fn the_verbs_that_came_late_refuse_what_the_command_line_refuses() {
+    let (deck, _) = deck("f1-refusals");
+    let client = connect(deck, ProtocolVersion::LATEST, &[]).await;
+
+    // A window is a duration, and one that is not is named rather than
+    // silently defaulted.
+    let text = call(
+        &client,
+        "gpus_idle",
+        serde_json::json!({"hosts": "@work", "window": "yesterday"}),
+    )
+    .await;
+    assert!(text.contains("yesterday"), "{text}");
+
+    // The three totals the ledger knows, and nothing else.
+    let text = call(
+        &client,
+        "ledger",
+        serde_json::json!({"by": "phase-of-moon"}),
+    )
+    .await;
+    assert!(text.contains("phase-of-moon"), "{text}");
+
+    // A replay names a record; a prefix that names none says so.
+    let text = call(
+        &client,
+        "replay",
+        serde_json::json!({"record_id": "0000nosuch"}),
+    )
+    .await;
+    assert!(text.contains("0000nosuch"), "{text}");
+
+    client.cancel().await.unwrap();
+}
+
+/// `wake` on a set the inventory can wake: the gate, and nothing sent.
+#[tokio::test]
+async fn a_wide_wake_is_a_plan_and_a_set_missing_a_mac_is_refused_whole() {
+    let (deck, audit) = deck_over("f1-wake", WAKEABLE);
+    let client = connect(deck, ProtocolVersion::LATEST, &[]).await;
+
+    let body = call_json(&client, "wake", serde_json::json!({"hosts": "@wakeable"})).await;
+    assert_eq!(body["confirmation_required"], true, "{body}");
+    assert!(body["plan_token"].as_str().is_some_and(|t| !t.is_empty()));
+
+    // One host of the two has no `mac`, so neither is woken: half a fleet
+    // woken is a surprise rather than a result.
+    let text = call(&client, "wake", serde_json::json!({"hosts": "@partly"})).await;
+    assert!(text.contains("no mac for w7"), "{text}");
+
+    let records = records(&audit);
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["action"], "wake");
+    assert_eq!(records[0]["plan_only"], true, "nothing was sent");
+    client.cancel().await.unwrap();
+}
+
+/// `doctor` without the probe: this machine's own answer, no connection.
+#[tokio::test]
+async fn doctor_answers_about_this_machine_without_touching_the_fleet() {
+    let (deck, _) = deck("f1-doctor");
+    let client = connect(deck, ProtocolVersion::LATEST, &[]).await;
+    let body = call_json(&client, "doctor", serde_json::json!({"probe": false})).await;
+    let checks = body["checks"].as_array().unwrap();
+    let names: Vec<&str> = checks
+        .iter()
+        .map(|c| c["name"].as_str().unwrap_or_default())
+        .collect();
+    // The same lines the command line prints, minus the one each face has to
+    // answer for itself: a server was handed its configuration and cannot name
+    // a path it was read from.
+    for expected in ["config", "state", "ssh-agent", "serve", "hosts"] {
+        assert!(names.contains(&expected), "{names:?}");
+    }
+    for check in checks {
+        assert!(
+            ["ok", "warn", "fail"].contains(&check["verdict"].as_str().unwrap_or_default()),
+            "{check}"
+        );
+    }
+    client.cancel().await.unwrap();
+}
+
+/// The agent's read of the fleet is the operator's read of the fleet.
+#[tokio::test]
+async fn fleet_status_carries_the_trends_the_http_route_carries() {
+    let (deck, _) = deck("f1-trends");
+    let client = connect(deck, ProtocolVersion::LATEST, &[]).await;
+    let body = call_json(
+        &client,
+        "fleet_status",
+        serde_json::json!({"hosts": "@work"}),
+    )
+    .await;
+    // Present and an object, keyed by host, exactly as `GET /api/v1/fleet`
+    // answers it — both read `Spacedeck::trends`, so what is pinned here is
+    // that this face asks for it at all. It did not, and an agent's
+    // `fleet_status` was a different description of the same fleet.
+    assert!(body["trends"].is_object(), "{body}");
     client.cancel().await.unwrap();
 }
 

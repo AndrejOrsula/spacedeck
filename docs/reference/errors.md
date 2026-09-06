@@ -151,6 +151,20 @@ Declared in `spacedeck_core::gang` (`crates/spacedeck_core/src/gang.rs`).
 | `BadRankKey { name, key }` | `gang {name:?} has a rank block keyed {key:?}, which is not a rank, `N..`, or `N..M`` | A `[rank.*]` key is not a rank or a rank range. |
 | `BadValue { name, key, value, accepted }` | `gang {name:?}: {key} = {value:?} is not one of {accepted}` | An enumerated value was not one of the accepted spellings. |
 
+## `WakeError`
+
+What a wake refused to do, before anything was sent.
+
+Declared in `spacedeck_core::wake` (`crates/spacedeck_core/src/wake.rs`).
+
+| Variant | Message | When it fires |
+|---------|---------|---------------|
+| `NoMac { hosts }` | `no mac for {hosts}: `wake` needs `mac = ".."` on the host in the inventory` | A host in the set has no `mac` in the inventory. |
+| `BadMac { host, detail }` | `{host}: {detail}` | A host has a `mac` that is not one. |
+| `Unreachable { host, detail }` | `{host}: {detail}` | A relay could not be reached to ask what it can run. |
+| `NoSender { host }` | `{host} has no python3, which is the sender a relay needs; wake through another peer or install it there` | A relay has no sender for the packet. |
+| `Relay(…)` | `{0}` | The relayed run itself failed. |
+
 ## `AdmissionFailure`
 
 Why admission could not place a gang.

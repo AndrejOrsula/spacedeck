@@ -49,22 +49,12 @@ pub fn default_ssh_config() -> PathBuf {
 }
 
 /// Parses a duration written as `15s`, `250ms`, `2m`, `1h` or `0`.
+///
+/// The core's parser, so that the command line and the configuration file
+/// cannot come to disagree about what `2m` is.
 #[must_use]
 pub fn parse_duration(raw: &str) -> Option<Duration> {
-    let raw = raw.trim();
-    if raw == "0" {
-        return Some(Duration::ZERO);
-    }
-    let split = raw.find(|c: char| !c.is_ascii_digit())?;
-    let (digits, unit) = raw.split_at(split);
-    let value: u64 = digits.parse().ok()?;
-    match unit {
-        "ms" => Some(Duration::from_millis(value)),
-        "s" => Some(Duration::from_secs(value)),
-        "m" => Some(Duration::from_secs(value * 60)),
-        "h" => Some(Duration::from_secs(value * 3600)),
-        _ => None,
-    }
+    spacedeck::inventory::parse_duration(raw)
 }
 
 #[cfg(test)]

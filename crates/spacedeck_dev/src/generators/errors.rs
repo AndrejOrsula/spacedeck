@@ -67,6 +67,11 @@ const ERROR_ENUMS: &[(&str, &str, &str)] = &[
         "spacedeck_core::gang",
     ),
     (
+        "crates/spacedeck_core/src/wake.rs",
+        "WakeError",
+        "spacedeck_core::wake",
+    ),
+    (
         "crates/spacedeck_core/src/gang.rs",
         "AdmissionFailure",
         "spacedeck_core::gang",

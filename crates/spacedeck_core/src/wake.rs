@@ -96,6 +96,147 @@ pub fn send_broadcast(packet: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// What a wake refused to do, before anything was sent.
+#[derive(Debug, thiserror::Error)]
+pub enum WakeError {
+    /// A host in the set has no `mac` in the inventory.
+    #[error("no mac for {hosts}: `wake` needs `mac = \"..\"` on the host in the inventory")]
+    NoMac {
+        /// The hosts without one, comma-separated.
+        hosts: String,
+    },
+    /// A host has a `mac` that is not one.
+    #[error("{host}: {detail}")]
+    BadMac {
+        /// The host it was read from.
+        host: String,
+        /// What `parse_mac` said.
+        detail: String,
+    },
+    /// A relay could not be reached to ask what it can run.
+    #[error("{host}: {detail}")]
+    Unreachable {
+        /// The relay.
+        host: String,
+        /// What the probe said.
+        detail: String,
+    },
+    /// A relay has no sender for the packet.
+    #[error(
+        "{host} has no python3, which is the sender a relay needs; wake through another peer or \
+         install it there"
+    )]
+    NoSender {
+        /// The relay.
+        host: String,
+    },
+    /// The relayed run itself failed.
+    #[error("{0}")]
+    Relay(String),
+}
+
+/// One host's magic packet.
+pub type Packet = (String, Vec<u8>);
+
+/// The packet for every host in `hosts`.
+///
+/// Every host is checked before any packet is built: half a fleet woken is a
+/// surprise rather than a result, so a set containing one host without a `mac`
+/// is refused whole and names the ones it could not do.
+///
+/// # Errors
+///
+/// A host without a `mac`, or with one that is not a MAC address.
+pub fn packets_for(hosts: &[crate::Host]) -> Result<Vec<Packet>, WakeError> {
+    let missing: Vec<&str> = hosts
+        .iter()
+        .filter(|h| h.mac.is_none())
+        .map(|h| h.name.as_str())
+        .collect();
+    if !missing.is_empty() {
+        return Err(WakeError::NoMac {
+            hosts: missing.join(", "),
+        });
+    }
+    let mut packets = Vec::with_capacity(hosts.len());
+    for host in hosts {
+        let mac = parse_mac(host.mac.as_deref().unwrap_or_default()).map_err(|detail| {
+            WakeError::BadMac {
+                host: host.name.clone(),
+                detail,
+            }
+        })?;
+        packets.push((host.name.clone(), magic_packet(mac)));
+    }
+    Ok(packets)
+}
+
+/// Sends every packet from this machine, and says what each attempt did.
+///
+/// Never an error: the packet is harmless where it cannot reach, and a driver
+/// off the target's LAN is the ordinary case a relay exists for. What went
+/// wrong is carried per host instead, so a report can show both halves.
+#[cfg(feature = "system")]
+#[must_use]
+pub fn send_locally(packets: &[Packet]) -> Vec<(String, Option<String>)> {
+    packets
+        .iter()
+        .map(|(name, packet)| {
+            (
+                name.clone(),
+                send_broadcast(packet).err().map(|e| e.to_string()),
+            )
+        })
+        .collect()
+}
+
+/// Sends every packet through every relay in `peers`.
+///
+/// Each peer is asked what it can run before anything is sent, because a peer
+/// without `python3` cannot deliver the packet and saying so by name is worth
+/// more than a run that reports a failure per host.
+///
+/// # Errors
+///
+/// A peer that could not be probed, a peer without a sender, or a failure of
+/// the run itself.
+#[cfg(feature = "system")]
+pub async fn through_relays(
+    transport: &dyn crate::transport::Transport,
+    peers: &[crate::Host],
+    packets: &[Packet],
+    options: &crate::exec::RunOptions,
+) -> Result<Vec<crate::contract::HostResult>, WakeError> {
+    for peer in peers {
+        let capabilities = crate::capability::probe(transport, peer)
+            .await
+            .map_err(|e| WakeError::Unreachable {
+                host: peer.name.clone(),
+                detail: e.to_string(),
+            })?;
+        if capabilities.lacks("python3") {
+            return Err(WakeError::NoSender {
+                host: peer.name.clone(),
+            });
+        }
+    }
+    let mut relayed = Vec::new();
+    for (_, packet) in packets {
+        let script = relay_script(packet);
+        let results = crate::exec::run(
+            transport,
+            peers,
+            &script,
+            &crate::render::WireCommand::default(),
+            options,
+        )
+        .await
+        .map_err(|e| WakeError::Relay(e.to_string()))?;
+        relayed.extend(results);
+    }
+    Ok(relayed)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {

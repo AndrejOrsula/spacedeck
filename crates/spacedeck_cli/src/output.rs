@@ -149,18 +149,13 @@ pub fn diff(json: bool, results: &[HostResult]) {
     );
 }
 
-/// One host's idle verdict, for `gpus --idle`.
-pub struct IdleRow {
-    /// The host.
-    pub host: String,
-    /// Reachable samples in the window.
-    pub samples: usize,
-    /// The cards that stayed idle.
-    pub idle: Vec<spacedeck::ring::IdleGpu>,
-}
-
 /// `gpus --idle`.
-pub fn idle(json: bool, rows: &[IdleRow], window: std::time::Duration, threshold: u32) {
+pub fn idle(
+    json: bool,
+    rows: &[spacedeck::ring::IdleHost],
+    window: std::time::Duration,
+    threshold: u32,
+) {
     if json {
         envelope(&serde_json::json!({
             "schema": spacedeck::contract::SCHEMA,

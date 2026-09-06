@@ -289,11 +289,21 @@ fn draw_fleet(frame: &mut Frame, area: Rect, app: &App) {
                 memory(sample),
                 gpus(sample),
                 // The ring's last points as a row of bars, a space where the
-                // host was down: a gap, not a zero it never reported.
-                app.trends
-                    .get(&sample.host)
-                    .map(|series| spacedeck::ring::sparkline(series))
-                    .unwrap_or_default(),
+                // host was down: a gap, not a zero it never reported. A host
+                // whose cards the ring saw idle for the whole window is marked
+                // beside it — one character's width to answer "is there
+                // anything free here", on `gpus --idle`'s rule.
+                {
+                    let trend = app
+                        .trends
+                        .get(&sample.host)
+                        .map(|series| spacedeck::ring::sparkline(series))
+                        .unwrap_or_default();
+                    match app.idle_gpus.get(&sample.host) {
+                        Some(idle) => format!("{trend} idle:{idle}"),
+                        None => trend,
+                    }
+                },
             ];
             if app.show_free {
                 // Slots are a lease fact rather than a telemetry one, so this
@@ -319,7 +329,8 @@ fn draw_fleet(frame: &mut Frame, area: Rect, app: &App) {
         Constraint::Length(7),
         Constraint::Length(14),
         Constraint::Min(10),
-        Constraint::Length(u16::try_from(spacedeck::ring::TREND_POINTS).unwrap_or(12)),
+        // The trend, plus room for the idle mark beside it.
+        Constraint::Length(u16::try_from(spacedeck::ring::TREND_POINTS).unwrap_or(12) + 8),
     ];
     let mut header_cells = vec!["host", "state", "load", "memory", "gpu", "trend"];
     if app.show_free {
@@ -331,7 +342,7 @@ fn draw_fleet(frame: &mut Frame, area: Rect, app: &App) {
         .block(Block::default().borders(Borders::ALL).title(title_for(
             "Fleet",
             app,
-            "enter: detail  s: ssh  ?: keys",
+            "enter: detail  s: ssh  W: wake  i: idle  ?: keys",
         )));
     frame.render_widget(table, area);
 }
@@ -376,6 +387,20 @@ fn gpus(sample: &spacedeck::telemetry::HostSample) -> String {
 }
 
 fn draw_jobs(frame: &mut Frame, area: Rect, app: &App) {
+    // The ledger, when `L` has asked for it: what the fleet's work has cost,
+    // beside what it is doing. Split rather than modal, because the question
+    // it answers — "who is using this fleet" — is one you read while watching
+    // the table above it.
+    let area = if app.ledger.is_empty() {
+        area
+    } else {
+        let split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(5), Constraint::Length(8)])
+            .split(area);
+        draw_ledger(frame, split[1], app);
+        split[0]
+    };
     let palette = Palette::of(app);
     let visible = app.visible_jobs();
     if visible.is_empty() {
@@ -443,6 +468,36 @@ fn draw_jobs(frame: &mut Frame, area: Rect, app: &App) {
         app,
         "enter: logs  d: detail  c: cancel  ?: keys",
     )));
+    frame.render_widget(table, area);
+}
+
+/// The ledger's totals: slot-hours by manifest over the window.
+fn draw_ledger(frame: &mut Frame, area: Rect, app: &App) {
+    let rows: Vec<Row> = app
+        .ledger
+        .iter()
+        .map(|row| {
+            Row::new(vec![
+                row.key.clone(),
+                row.jobs.to_string(),
+                format!("{:.1}", row.slot_hours),
+            ])
+        })
+        .collect();
+    let table = Table::new(
+        rows,
+        vec![
+            Constraint::Min(20),
+            Constraint::Length(8),
+            Constraint::Length(12),
+        ],
+    )
+    .header(Row::new(vec!["manifest", "jobs", "slot-hours"]).style(header()))
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title("Ledger — L closes it"),
+    );
     frame.render_widget(table, area);
 }
 
@@ -595,6 +650,19 @@ fn config_pane(
 }
 
 fn draw_config(frame: &mut Frame, area: Rect, app: &App) {
+    // `doctor`'s report under the tables: the Config view answers "what did I
+    // say about this fleet", and "does this machine actually work" is the
+    // question that follows it.
+    let area = if app.checks.is_empty() {
+        area
+    } else {
+        let split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(5), Constraint::Length(9)])
+            .split(area);
+        draw_checks(frame, split[1], app);
+        split[0]
+    };
     let (title, rows, widths, header_cells) = config_pane(app);
 
     if rows.is_empty() {
@@ -620,8 +688,48 @@ fn draw_config(frame: &mut Frame, area: Rect, app: &App) {
     let table = Table::new(rows, widths)
         .header(Row::new(header_cells).style(header()))
         .block(Block::default().borders(Borders::ALL).title(format!(
-            "Config/{title} — h: hosts  s: sets  p: plans  n: new host  e: edit"
+            "Config/{title} — h: hosts  s: sets  p: plans  n: new host  d: doctor  e: edit"
         )));
+    frame.render_widget(table, area);
+}
+
+/// `doctor`'s verdicts, under the Config view's tables.
+fn draw_checks(frame: &mut Frame, area: Rect, app: &App) {
+    let palette = Palette::of(app);
+    let rows: Vec<Row> = app
+        .checks
+        .iter()
+        .map(|check| {
+            // A verdict has to look different as well as read differently: a
+            // report where a failure is the same shade as a pass is a report
+            // nobody reads twice.
+            let style = match check.verdict.as_str() {
+                "fail" => Style::default().fg(palette.bad),
+                "warn" => Style::default().fg(palette.warn),
+                _ => Style::default().fg(palette.good),
+            };
+            Row::new(vec![
+                check.name.clone(),
+                check.verdict.clone(),
+                check.detail.clone(),
+            ])
+            .style(style)
+        })
+        .collect();
+    let table = Table::new(
+        rows,
+        vec![
+            Constraint::Length(14),
+            Constraint::Length(6),
+            Constraint::Min(20),
+        ],
+    )
+    .header(Row::new(vec!["check", "verdict", "detail"]).style(header()))
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title("Doctor — this machine, not the fleet"),
+    );
     frame.render_widget(table, area);
 }
 
@@ -1390,6 +1498,88 @@ mod tests {
         let screen = screen(&app);
         assert!(screen.contains("trimmed or the job relaunched"), "{screen}");
         assert!(screen.contains("after"), "{screen}");
+    }
+
+    /// The idle mark, beside the trend it qualifies.
+    #[test]
+    fn a_host_whose_cards_stayed_idle_is_marked_beside_its_trend() {
+        let mut app = App::new(Vec::new());
+        app.hosts = vec![sample("edge", true), sample("queue1", true)];
+        app.idle_gpus.insert("queue1".to_owned(), 2);
+        let screen = screen_sized(&app, 120, 20);
+        // The mark is on the row it belongs to and on no other: a fleet where
+        // every row says "idle" says nothing.
+        let queue = screen
+            .lines()
+            .find(|line| line.contains("queue1"))
+            .unwrap_or_default()
+            .to_owned();
+        assert!(queue.contains("idle:2"), "{screen}");
+        let edge = screen
+            .lines()
+            .find(|line| line.contains("edge"))
+            .unwrap_or_default()
+            .to_owned();
+        assert!(!edge.contains("idle:"), "{screen}");
+    }
+
+    /// The ledger, under the job table rather than over it.
+    #[test]
+    fn the_ledger_opens_under_the_jobs_it_totals() {
+        let mut app = App::new(Vec::new());
+        app.view = View::Jobs;
+        app.jobs = vec![crate::ops::JobRow {
+            id: "01JQZ0000000000000000000".to_owned(),
+            host: "edge".to_owned(),
+            status: spacedeck::job::JobStatus::Running,
+            tag: None,
+            manifest: Some("sweep".to_owned()),
+        }];
+        app.ledger = vec![crate::ops::LedgerRow {
+            key: "sweep".to_owned(),
+            jobs: 12,
+            slot_hours: 34.5,
+        }];
+        let screen = screen(&app);
+        // Both, at once: the point of a panel rather than a modal is that the
+        // table it explains is still on the screen.
+        assert!(screen.contains("Ledger"), "{screen}");
+        assert!(screen.contains("34.5"), "{screen}");
+        assert!(screen.contains("01JQZ"), "{screen}");
+    }
+
+    /// `doctor`'s verdicts under the Config view's tables.
+    #[test]
+    fn the_config_view_shows_what_this_machine_says_about_itself() {
+        let mut app = App::new(Vec::new());
+        app.view = View::Config;
+        app.config_hosts = vec![crate::ops::ConfigHostRow {
+            name: "edge".to_owned(),
+            addr: "edge.example".to_owned(),
+            tags: Vec::new(),
+            gpus: 0,
+            slots: 1,
+            no_exec: false,
+            probe: None,
+        }];
+        app.checks = vec![
+            crate::ops::CheckRow {
+                name: "state".to_owned(),
+                verdict: "ok".to_owned(),
+                detail: "/home/x/.local/state/spacedeck".to_owned(),
+            },
+            crate::ops::CheckRow {
+                name: "ssh-agent".to_owned(),
+                verdict: "warn".to_owned(),
+                detail: "SSH_AUTH_SOCK is not set".to_owned(),
+            },
+        ];
+        let screen = screen(&app);
+        assert!(screen.contains("Doctor"), "{screen}");
+        assert!(screen.contains("ssh-agent"), "{screen}");
+        assert!(screen.contains("warn"), "{screen}");
+        // And the table it sits under is still there.
+        assert!(screen.contains("edge"), "{screen}");
     }
 
     /// The sessions view distinguishes a live session from one that has ended.

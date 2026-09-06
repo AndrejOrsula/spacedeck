@@ -111,6 +111,34 @@ pub struct PlanRow {
     pub expires_in: i64,
 }
 
+/// How far back the idle mark looks.
+///
+/// An hour: long enough that a card between two jobs does not read as idle,
+/// short enough that a card freed twenty minutes ago is visible as free.
+pub const IDLE_WINDOW_MS: u64 = 60 * 60 * 1000;
+
+/// One line of the ledger's totals.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LedgerRow {
+    /// What the total is for: a manifest, an actor or a host.
+    pub key: String,
+    /// How many jobs were seen ending.
+    pub jobs: u64,
+    /// Slot-hours they occupied.
+    pub slot_hours: f64,
+}
+
+/// One line of `doctor`'s report.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CheckRow {
+    /// What was checked.
+    pub name: String,
+    /// `ok`, `warn` or `fail`.
+    pub verdict: String,
+    /// What was found.
+    pub detail: String,
+}
+
 /// One record from the audit log, as history.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HistoryRow {
@@ -487,6 +515,33 @@ pub trait FleetOps: Threadsafe {
         Vec::new()
     }
 
+    /// Wake one host that is off.
+    ///
+    /// Mutating, and confirmed first whatever the count: a key pressed
+    /// on the wrong row must not put a packet on the wire.
+    fn wake<'a>(&'a self, host: &'a str) -> OpsFuture<'a, Result<String, String>> {
+        let _ = host;
+        Box::pin(async move { Err(unsupported("wake")) })
+    }
+
+    /// How many of each host's cards the ring saw idle through the window.
+    ///
+    /// A mark beside the trend column, on `gpus --idle`'s rule: a card counts
+    /// only when every sample in the window is at or under the threshold.
+    fn idle_gpus(&self) -> OpsFuture<'_, Result<BTreeMap<String, usize>, String>> {
+        Box::pin(async move { Err(unsupported("idle GPUs")) })
+    }
+
+    /// Slot-hours over the window, by whatever the ledger totals by.
+    fn ledger(&self) -> OpsFuture<'_, Result<Vec<LedgerRow>, String>> {
+        Box::pin(async move { Err(unsupported("the ledger")) })
+    }
+
+    /// What this machine says about itself, as `doctor` reports it.
+    fn checks(&self) -> OpsFuture<'_, Result<Vec<CheckRow>, String>> {
+        Box::pin(async move { Err(unsupported("the self-check")) })
+    }
+
     /// The plan tokens waiting to be confirmed.
     fn plans(&self) -> OpsFuture<'_, Result<Vec<PlanRow>, String>> {
         Box::pin(async move { Err(unsupported("plans")) })
@@ -677,8 +732,9 @@ mod native {
     use spacedeck::{Config, Host, HostSet, Inventory};
 
     use super::{
-        ConfigHostRow, FleetOps, HistoryRow, JobDetail, JobRow, Listing, LogChunk, OpsFuture,
-        PlanRow, RunAnswer, RunRow, SessionRow, SetRow, SyncRow,
+        CheckRow, ConfigHostRow, FleetOps, HistoryRow, JobDetail, JobRow, LedgerRow, Listing,
+        LogChunk, OpsFuture, PlanRow, RunAnswer, RunRow, SessionRow, SetRow, SyncRow,
+        IDLE_WINDOW_MS,
     };
 
     /// The direct-SSH data source.
@@ -1593,6 +1649,90 @@ mod native {
                 });
             }
             out
+        }
+
+        fn wake<'a>(&'a self, host: &'a str) -> OpsFuture<'a, Result<String, String>> {
+            Box::pin(async move {
+                let Some(entry) = self.inventory.get(host) else {
+                    return Err(format!("{host} is not in the inventory"));
+                };
+                let packets = spacedeck::wake::packets_for(std::slice::from_ref(entry))
+                    .map_err(|e| e.to_string())?;
+                let sent = spacedeck::wake::send_locally(&packets);
+                match sent.first() {
+                    Some((_, None)) => Ok(format!(
+                        "{host}: magic packet sent; the fleet view says when it answers"
+                    )),
+                    Some((_, Some(error))) => Err(format!("{host}: {error}")),
+                    None => Err(format!("{host}: nothing to send")),
+                }
+            })
+        }
+
+        fn idle_gpus(&self) -> OpsFuture<'_, Result<BTreeMap<String, usize>, String>> {
+            Box::pin(async move {
+                let Some(ring) = spacedeck::ring::Ring::discover(self.config.defaults.ring_samples)
+                else {
+                    // Not an error: a fleet with the ring off has no idleness
+                    // to report, and a column that is simply blank says that
+                    // better than a message nobody asked for.
+                    return Ok(BTreeMap::new());
+                };
+                let names: Vec<String> = self.hosts.iter().map(|h| h.name.clone()).collect();
+                let report = spacedeck::ring::idle_over(
+                    &ring,
+                    &names,
+                    IDLE_WINDOW_MS,
+                    spacedeck::ring::DEFAULT_IDLE_THRESHOLD,
+                    spacedeck::ring::now_unix_ms(),
+                );
+                Ok(report
+                    .hosts
+                    .into_iter()
+                    .filter(|host| !host.idle.is_empty())
+                    .map(|host| (host.host, host.idle.len()))
+                    .collect())
+            })
+        }
+
+        fn ledger(&self) -> OpsFuture<'_, Result<Vec<LedgerRow>, String>> {
+            Box::pin(async move {
+                let Some(ledger) = spacedeck::ledger::Ledger::discover() else {
+                    return Ok(Vec::new());
+                };
+                let read = ledger
+                    .read_counted(
+                        spacedeck::ring::now_unix_ms(),
+                        spacedeck::ledger::DEFAULT_DAYS,
+                    )
+                    .map_err(|e| e.to_string())?;
+                Ok(
+                    spacedeck::ledger::tally(&read.entries, spacedeck::ledger::By::Manifest)
+                        .into_iter()
+                        .map(|row| LedgerRow {
+                            key: row.key,
+                            jobs: row.jobs as u64,
+                            slot_hours: row.slot_hours,
+                        })
+                        .collect(),
+                )
+            })
+        }
+
+        fn checks(&self) -> OpsFuture<'_, Result<Vec<CheckRow>, String>> {
+            Box::pin(async move {
+                // This machine only: probing the fleet is a connection per
+                // host, and the Config view is a description of what was
+                // configured rather than a sweep.
+                Ok(spacedeck::doctor::local_checks(Some(&self.config))
+                    .into_iter()
+                    .map(|check| CheckRow {
+                        name: check.name,
+                        verdict: check.verdict.to_string(),
+                        detail: check.detail,
+                    })
+                    .collect())
+            })
         }
 
         fn plans(&self) -> OpsFuture<'_, Result<Vec<PlanRow>, String>> {

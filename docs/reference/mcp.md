@@ -37,8 +37,20 @@ from the other faces. That is how "does the user's client support
 `io.modelcontextprotocol/tasks`" is answered from `spacedeck history --json`
 rather than from a vendor's announcement, and it is the measurement the
 long-running-task shapes wait on. A client that
-declares no extension has no `extensions` key. Reading the schema resource is
-not an action and leaves no record.
+declares no extension has no `extensions` key.
+
+The record also carries what the client declared it can be *asked* to do, as a
+sorted `capabilities` list beside `extensions`: `elicitation`,
+`elicitation.form`, `elicitation.url`, `roots` and `sampling`, dotted where the
+capability has a shape beneath it, and absent when the client declared none. A
+capability is negotiated at `initialize` rather than listed as an extension,
+but a reader of the trail asks the same question of both, and
+`elicitation.form` is the one that decides whether the plan gate can become a
+dialog rather than a second call. Over streamable HTTP the peer is rebuilt from
+each request's `_meta`, which carries the protocol version and the capabilities
+but not the client's identity, so a record from `/mcp` names the SDK rather
+than the client. Reading the schema resource is not an action and leaves no
+record.
 
 **Resources, and what a subscription buys.** The fleet, the active jobs and a
 job's log are resources as well as tools: `resources/read` of
@@ -65,21 +77,26 @@ from a shell inside a session is what attaches it.
 | Tool | Reads or writes | What it does |
 |------|-----------------|--------------|
 | [`config_check`](#config_check) | read-only | Whether each host can carry detached jobs, and what it is missing. |
+| [`doctor`](#doctor) | read-only | Why this machine cannot do what it is being asked to do. |
 | [`fleet_status`](#fleet_status) | read-only | Per-host reachability, load, memory, disk and GPU snapshot. |
 | [`free_slots`](#free_slots) | read-only | Placement candidates: hosts and how many capacity slots each has free. |
+| [`gpus_idle`](#gpus_idle) | read-only | The GPUs the telemetry ring saw idle for a whole window. |
 | [`history`](#history) | read-only | What was run against this fleet, newest first. |
 | [`job_cancel`](#job_cancel) | mutating — plan then confirm | Stop a job, killing its whole process group. |
 | [`job_logs`](#job_logs) | read-only | A slice of one job's log, with the offset to ask for next. |
 | [`job_status`](#job_status) | read-only | Lifecycle state, placement, timing and `result_line` for jobs. |
+| [`ledger`](#ledger) | read-only | Who ran what, where, and for how long, over the last few days. |
 | [`list_sessions`](#list_sessions) | read-only | Terminal sessions per host: who is working where, and on what. |
 | [`peek_session`](#peek_session) | read-only | The text a session is currently showing, without attaching to it. |
 | [`plans_list`](#plans_list) | read-only | The plan tokens this fleet has minted and not yet consumed. |
 | [`plans_revoke`](#plans_revoke) | mutating — plan then confirm | Withdraw a plan token before it is used or expires. |
+| [`replay`](#replay) | mutating — plan then confirm | Run an earlier record again, exactly as it ran. |
 | [`resume`](#resume) | mutating — plan then confirm | Re-adopt a half-drained manifest and place what is left. |
 | [`run`](#run) | mutating — plan then confirm | Run one command across a host set and fold identical answers together. |
 | [`submit`](#submit) | mutating — plan then confirm | Queue a manifest's jobs onto the fleet. |
 | [`sync`](#sync) | mutating — plan then confirm | Execute a named sync profile. |
 | [`sync_plan`](#sync_plan) | read-only | What a sync profile would transfer, without transferring it. |
+| [`wake`](#wake) | mutating — plan then confirm | Wake hosts that are off, by wake-on-LAN. |
 
 ### `config_check`
 
@@ -92,6 +109,20 @@ transfer rather than during one.
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
 | `hosts` | `string` | no | Host-set expression. Defaults to `@all`. |
+
+### `doctor`
+
+Why this machine cannot do what it is being asked to do.
+The same report `spacedeck doctor` prints, from the same checks: the
+state directory and whether `$HOME` is shared, the SSH agent, the
+audit trail, the counter, the ring, the ledger, the plan store, and —
+unless `probe` is false — every host as the first-contact probe
+measures it. An agent that is refused by a host should be able to ask
+why without a human reading a terminal.
+
+| Argument | Type | Required | What it does |
+|----------|------|----------|--------------|
+| `probe` | `boolean` | no | Probe every host as well, which costs one connection each. Defaults to true; false reports this machine only. |
 
 ### `fleet_status`
 
@@ -113,6 +144,21 @@ second operator's jobs are visible.
 | `hosts` | `string` | no | Host-set expression. Defaults to `@all`. |
 | `min_free_mem_mb` | `integer` | no | Mebibytes of memory a candidate must have available.  A slot says how many jobs a host will take, not how much memory each one needs. A host with a free slot and 400 MiB left will accept a job and then have it OOM-killed, which spacedeck reports faithfully as a job that died — true, and not the answer that helps. |
 | `require` | `array of string` | no | Tags every candidate must carry, as bare names. |
+
+### `gpus_idle`
+
+The GPUs the telemetry ring saw idle for a whole window.
+What `gpus --idle` answers, from the same ring and the same rule: a
+card counts as idle only when every sample in the window is at or under
+the threshold, so one busy minute disqualifies it. A host the sweep
+could not reach contributes no samples and therefore no verdict — the
+`samples` count is what says whether a row rests on anything.
+
+| Argument | Type | Required | What it does |
+|----------|------|----------|--------------|
+| `hosts` | `string` | no | Host-set expression. Defaults to `@all`. |
+| `threshold` | `integer` | no | The utilisation, in percent, a card must have stayed at or under for every sample in the window. Defaults to 5. |
+| `window` | `string` | no | How far back to look, as a duration such as `30m`, `2h` or `1d`. Defaults to `1h`. |
 
 ### `history`
 
@@ -170,6 +216,18 @@ Lifecycle state, placement, timing and `result_line` for jobs.
 | `job_id` | `string` | no | One job. Omit to list what is active. |
 | `manifest_id` | `string` | no | Every job from one manifest. |
 
+### `ledger`
+
+Who ran what, where, and for how long, over the last few days.
+The totals `spacedeck ledger` prints, from the same file: the ledger is
+written by whichever client watched a job to its end, so it is
+a record of observed work rather than of every job ever placed.
+
+| Argument | Type | Required | What it does |
+|----------|------|----------|--------------|
+| `by` | `string` | no | What to total by: `manifest`, `actor` or `host`. Defaults to `manifest`. |
+| `days` | `integer` | no | How many days back to total. Defaults to 30. |
+
 ### `list_sessions`
 
 Terminal sessions per host: who is working where, and on what.
@@ -221,6 +279,22 @@ of its own.
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
 | `plan_token` | `string` | yes | The token to revoke. |
+
+### `replay`
+
+Run an earlier record again, exactly as it ran.
+The record is the plan: its host set, its command or script path, its
+working directory and its environment. Only `run` and `submit` records
+replay, and a `run` whose script arrived as a body over a face that
+does not keep bodies is refused by name rather than replayed as
+something else.
+
+| Argument | Type | Required | What it does |
+|----------|------|----------|--------------|
+| `hosts` | `string` | no | Host-set expression to run it on instead of the one the record names. |
+| `idempotency_token` | `string` | no | Required when the record is a `submit`: submitting twice with the same token submits once, and the token is the caller's to choose. |
+| `plan_token` | `string` | no | A token from a previous call's plan. |
+| `record_id` | `string` | yes | The record's id, or enough of its start to name one record. |
 
 ### `resume`
 
@@ -286,6 +360,21 @@ What a sync profile would transfer, without transferring it.
 |----------|------|----------|--------------|
 | `plan_token` | `string` | no | A token from a previous call's plan. |
 | `profile` | `string` | yes | Profile name, as declared under `[sync.<name>]`. |
+
+### `wake`
+
+Wake hosts that are off, by wake-on-LAN.
+Every target needs a `mac` in the inventory, and a set containing one
+without is refused whole rather than half done. The packet is UDP to
+the broadcast address and is harmless where it cannot reach, so the
+local send is always attempted; `via` names peers to send it from as
+well, for a fleet this machine has no broadcast route to.
+
+| Argument | Type | Required | What it does |
+|----------|------|----------|--------------|
+| `hosts` | `string` | yes | Host-set expression naming what to wake. Every host in it needs a `mac` in the inventory. |
+| `plan_token` | `string` | no | A token from a previous call's plan. |
+| `via` | `string` | no | A host set to send the packet from as well, for targets this machine has no broadcast route to — a tailnet carries none. Each relay needs `python3`. |
 
 ## The resources
 

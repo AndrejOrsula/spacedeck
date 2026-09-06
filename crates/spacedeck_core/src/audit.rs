@@ -53,6 +53,16 @@ pub struct ClientRecord {
     /// The extension identifiers it declared, sorted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extensions: Vec<String>,
+    /// The capabilities it declared, sorted, dotted for the ones with a
+    /// shape beneath them: `elicitation`, `elicitation.form`,
+    /// `elicitation.url`, `roots`, `sampling`.
+    ///
+    /// A capability is not an extension — it is negotiated at `initialize`
+    /// rather than named in a list — but a reader of the trail wants the same
+    /// question answered of both: what could this client have been asked to
+    /// do? Absent when the client declared none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
 }
 
 /// One audit record.
@@ -464,6 +474,140 @@ fn civil_from_days(days_since_epoch: u64) -> (u64, u64, u64) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+/// What a record asks to be re-run as.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Replay {
+    /// A `run`, with everything the record carried.
+    Run {
+        /// The host-set expression the record named.
+        on: String,
+        /// The command, empty when the record carried a script path.
+        argv: Vec<String>,
+        /// The working directory it ran in, when it named one.
+        cwd: Option<String>,
+        /// The environment it was given, as `KEY=value`.
+        env: Vec<String>,
+        /// The script it ran, by path.
+        script: Option<std::path::PathBuf>,
+    },
+    /// A `submit` of the manifest at this path, whose digest must still match.
+    Submit {
+        /// The host-set override the record carried, when it carried one.
+        on: Option<String>,
+        /// The manifest's path, as the record named it.
+        manifest: std::path::PathBuf,
+        /// The digest it had then: a file that has changed is a different
+        /// submission, not a replay of this one.
+        digest: String,
+    },
+}
+
+/// Reads a record back into the call that produced it, or says why it cannot.
+///
+/// Pure, so the refusals can be tested without a log: a record with no id, a
+/// script that came in as a body, a `submit` from before the digest was kept,
+/// and every verb that is not `run` or `submit`.
+///
+/// # Errors
+///
+/// A record that cannot be replayed, saying which of those it is.
+pub fn replay_of(entry: &AuditEntry) -> Result<Replay, String> {
+    if entry.id.is_empty() {
+        return Err("this record predates record ids and cannot be replayed by name".to_owned());
+    }
+    match entry.action.as_str() {
+        "run" => {
+            if entry.argv.len() == 2 && entry.argv[0] == "--script" && entry.argv[1] == "inline" {
+                return Err(format!(
+                    "record {} ran a script that arrived as a body over the {} face; the body was \
+                     never recorded, so there is nothing to replay",
+                    entry.id,
+                    match entry.face {
+                        Face::Mcp => "MCP",
+                        Face::Server => "HTTP",
+                        Face::Cli => "CLI",
+                        Face::Tui => "cockpit",
+                    }
+                ));
+            }
+            let on = entry
+                .on
+                .clone()
+                .ok_or_else(|| format!("record {} names no host set", entry.id))?;
+            let script = entry.script.clone().map(std::path::PathBuf::from);
+            let argv = if script.is_some() {
+                Vec::new()
+            } else {
+                entry.argv.clone()
+            };
+            if script.is_none() && argv.is_empty() {
+                return Err(format!("record {} carries no command", entry.id));
+            }
+            Ok(Replay::Run {
+                on,
+                argv,
+                cwd: entry.cwd.clone(),
+                env: entry.env.clone(),
+                script,
+            })
+        }
+        "submit" => {
+            let Some(path) = entry.argv.first() else {
+                return Err(format!("record {} names no manifest", entry.id));
+            };
+            let Some(digest) = entry.digest.clone() else {
+                return Err(format!(
+                    "record {} predates the manifest digest, so a replay could not tell whether \
+                     {path} is still the file it submitted",
+                    entry.id
+                ));
+            };
+            Ok(Replay::Submit {
+                on: entry.on.clone(),
+                manifest: std::path::PathBuf::from(path),
+                digest,
+            })
+        }
+        other => Err(format!(
+            "record {} is a `{other}`; only `run` and `submit` records replay",
+            entry.id
+        )),
+    }
+}
+
+/// Finding a record by the start of its id, for a replay.
+///
+/// # Errors
+///
+/// No record with that id, or a prefix that names more than one — which says
+/// how many and shows the first few, because the answer is to give more of the
+/// id rather than to guess.
+#[cfg(feature = "system")]
+pub fn find_record(log: &AuditLog, id: &str, actor: &str) -> Result<AuditEntry, String> {
+    let matches = log
+        .read(usize::MAX, &|entry| {
+            (actor.is_empty() || entry.actor == actor)
+                && !entry.id.is_empty()
+                && entry.id.starts_with(id)
+        })
+        .map_err(|e| format!("could not read {}: {e}", log.path().display()))?;
+    match matches.as_slice() {
+        [one] => Ok(one.clone()),
+        [] => Err(format!(
+            "no record with id {id} in {}",
+            log.path().display()
+        )),
+        many => {
+            let ids: Vec<&str> = many.iter().map(|e| e.id.as_str()).take(5).collect();
+            Err(format!(
+                "{id} names {} records; give more of the id: {}",
+                many.len(),
+                ids.join(", ")
+            ))
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod from_tests {
@@ -500,6 +644,113 @@ mod from_tests {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+
+    // Replaying a record, moved here with `replay_of` from the command
+    // line, where it lived while the CLI was the only face that could replay.
+
+    #[test]
+    fn a_run_record_replays_with_everything_it_carried() {
+        let entry = AuditEntry::new(Face::Cli, "run")
+            .on("@work")
+            .argv(["uname", "-m"])
+            .cwd(Some("/tmp".to_owned()))
+            .env(["TOKEN"]);
+        assert_eq!(
+            replay_of(&entry).unwrap(),
+            Replay::Run {
+                on: "@work".to_owned(),
+                argv: vec!["uname".to_owned(), "-m".to_owned()],
+                cwd: Some("/tmp".to_owned()),
+                env: vec!["TOKEN".to_owned()],
+                script: None,
+            }
+        );
+    }
+
+    /// The cockpit's `run` recorded only the expression, the hosts and the
+    /// argv, so replaying one from `history` re-ran it in the wrong directory
+    /// and without the credentials it was given. `AuditEntry::for_run` names
+    /// every field a replay needs, so a face has to say `None` on purpose.
+    #[test]
+    fn a_cockpit_run_replays_with_its_directory_and_its_environment() {
+        let hosts = vec!["edge".to_owned()];
+        let argv = vec!["python".to_owned(), "train.py".to_owned()];
+        let env = vec!["WANDB_API_KEY".to_owned()];
+        let entry = AuditEntry::for_run(RunRecord {
+            face: Face::Tui,
+            on: "@work",
+            hosts: &hosts,
+            argv: &argv,
+            cwd: Some("/srv/work"),
+            env: &env,
+            script: None,
+            replay_of: None,
+        });
+        assert_eq!(
+            replay_of(&entry).unwrap(),
+            Replay::Run {
+                on: "@work".to_owned(),
+                argv,
+                cwd: Some("/srv/work".to_owned()),
+                env,
+                script: None,
+            }
+        );
+        // The names are recorded and the values are not: a secret never enters
+        // this file.
+        assert!(!serde_json::to_string(&entry).unwrap().contains("secret"));
+    }
+
+    #[test]
+    fn a_script_from_a_file_replays_by_path_and_a_body_is_refused_by_name() {
+        let from_file = AuditEntry::new(Face::Cli, "run")
+            .on("edge")
+            .argv(["--script", "deploy.sh"])
+            .script(Some("deploy.sh".to_owned()));
+        match replay_of(&from_file).unwrap() {
+            Replay::Run { argv, script, .. } => {
+                assert!(argv.is_empty());
+                assert_eq!(script, Some(std::path::PathBuf::from("deploy.sh")));
+            }
+            other @ Replay::Submit { .. } => panic!("{other:?}"),
+        }
+        let inline = AuditEntry::new(Face::Mcp, "run")
+            .on("edge")
+            .argv(["--script", "inline"]);
+        let why = replay_of(&inline).unwrap_err();
+        assert!(
+            why.contains("MCP face") && why.contains("never recorded"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn a_submit_needs_its_digest_and_other_verbs_do_not_replay() {
+        let old = AuditEntry::new(Face::Cli, "submit")
+            .on("@queues")
+            .argv(["sweep.toml"]);
+        assert!(replay_of(&old)
+            .unwrap_err()
+            .contains("predates the manifest digest"));
+        let with = old.clone().digest(Some("abc".to_owned()));
+        assert_eq!(
+            replay_of(&with).unwrap(),
+            Replay::Submit {
+                on: Some("@queues".to_owned()),
+                manifest: std::path::PathBuf::from("sweep.toml"),
+                digest: "abc".to_owned(),
+            }
+        );
+        let cancel = AuditEntry::new(Face::Cli, "cancel").argv(["sd-1"]);
+        assert!(replay_of(&cancel)
+            .unwrap_err()
+            .contains("only `run` and `submit`"));
+        let mut unnamed = AuditEntry::new(Face::Cli, "run").on("edge").argv(["true"]);
+        unnamed.id.clear();
+        assert!(replay_of(&unnamed)
+            .unwrap_err()
+            .contains("predates record ids"));
+    }
     use super::*;
 
     fn temp_log() -> AuditLog {

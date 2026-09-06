@@ -270,6 +270,10 @@ enum Answer {
     },
     Ping(String),
     FreeSlots(Result<std::collections::BTreeMap<String, u32>, String>),
+    IdleGpus(Result<std::collections::BTreeMap<String, usize>, String>),
+    Wake(String),
+    Ledger(Result<Vec<ops::LedgerRow>, String>),
+    Checks(Result<Vec<ops::CheckRow>, String>),
     HostDetail {
         host: String,
         result: Result<Vec<(String, String)>, String>,
@@ -495,6 +499,14 @@ fn start<'a>(app: &mut App, ops: &'a dyn FleetOps, effect: Effect) -> Option<Ans
             })
         }),
         Effect::FreeSlots => Box::pin(async move { Answer::FreeSlots(ops.free_slots().await) }),
+        Effect::IdleGpus => Box::pin(async move { Answer::IdleGpus(ops.idle_gpus().await) }),
+        Effect::Wake { host } => Box::pin(async move {
+            Answer::Wake(match ops.wake(&host).await {
+                Ok(message) | Err(message) => message,
+            })
+        }),
+        Effect::Ledger => Box::pin(async move { Answer::Ledger(ops.ledger().await) }),
+        Effect::Checks => Box::pin(async move { Answer::Checks(ops.checks().await) }),
         Effect::HostDetail { host } => Box::pin(async move {
             let result = ops.host_detail(&host).await;
             Answer::HostDetail { host, result }
@@ -683,7 +695,9 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
                 app.absorb_jobs(listing.rows);
             }
         }
-        Answer::Ping(message) | Answer::Resume(message) => app.status = message,
+        Answer::Ping(message) | Answer::Resume(message) | Answer::Wake(message) => {
+            app.status = message;
+        }
         Answer::Submit(message) => {
             app.status = message;
             app.overlay = crate::app::Overlay::None;
@@ -692,6 +706,28 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
             app.status = message;
             app.candidates = ops.candidate_hosts();
             app.config_hosts = ops.config_hosts();
+        }
+        Answer::IdleGpus(Ok(idle)) => {
+            let cards: usize = idle.values().sum();
+            app.status = if idle.is_empty() {
+                "no card was idle for the whole window".to_owned()
+            } else {
+                format!("{cards} idle card(s) on {} host(s)", idle.len())
+            };
+            app.idle_gpus = idle;
+        }
+        Answer::Ledger(Ok(rows)) => {
+            app.status = format!("{} manifest(s) in the ledger", rows.len());
+            app.ledger = rows;
+        }
+        Answer::Checks(Ok(rows)) => {
+            let bad = rows.iter().filter(|c| c.verdict != "ok").count();
+            app.status = if bad == 0 {
+                "every check passed".to_owned()
+            } else {
+                format!("{bad} check(s) want attention")
+            };
+            app.checks = rows;
         }
         Answer::FreeSlots(Ok(slots)) => {
             let free: u32 = slots.values().sum();
@@ -755,6 +791,9 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
             result: Err(error), ..
         }
         | Answer::FreeSlots(Err(error))
+        | Answer::IdleGpus(Err(error))
+        | Answer::Ledger(Err(error))
+        | Answer::Checks(Err(error))
         | Answer::JobDetail(Err(error))
         | Answer::History(Err(error)) => app.fail(error),
         Answer::ProposeHost { alias, result } => match result {

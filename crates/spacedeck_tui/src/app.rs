@@ -188,6 +188,17 @@ pub enum Effect {
     },
     /// Read free capacity per host.
     FreeSlots,
+    /// Read which cards the ring saw idle.
+    IdleGpus,
+    /// Wake one host that is off.
+    Wake {
+        /// Which host.
+        host: String,
+    },
+    /// Read the ledger's totals.
+    Ledger,
+    /// Read this machine's own self-check.
+    Checks,
     /// Read one host's capability probe.
     HostDetail {
         /// Which host.
@@ -412,6 +423,12 @@ pub struct App {
     pub free_slots: BTreeMap<String, u32>,
     /// Whether the fleet table shows the free-slots column.
     pub show_free: bool,
+    /// How many of each host's cards the ring saw idle, once it has answered.
+    ///
+    /// A mark beside the trend rather than a column of its own: what an
+    /// operator wants at a glance is "is there anything free here", and the
+    /// count answers it in one character's width.
+    pub idle_gpus: BTreeMap<String, usize>,
     /// Whether the fleet table shows only hosts with GPUs.
     pub gpus_only: bool,
     /// Which column the fleet table sorts by.
@@ -466,6 +483,10 @@ pub struct App {
     pub config_sets: Vec<SetRow>,
     /// Pending plan tokens.
     pub config_plans: Vec<PlanRow>,
+    /// What this machine says about itself, under the Config view's tables.
+    pub checks: Vec<crate::ops::CheckRow>,
+    /// The ledger's totals, once `L` has asked for them.
+    pub ledger: Vec<crate::ops::LedgerRow>,
     /// `~/.ssh/config` aliases not yet in the inventory.
     pub candidates: Vec<String>,
     /// Which pane of the Config view is showing.
@@ -865,6 +886,16 @@ impl App {
                 self.sort_by = (self.sort_by + 1) % 4;
                 Effect::None
             }
+            // Confirmed whatever the count, as `c` is: a key pressed
+            // on the wrong row must not put a packet on the wire.
+            Key::Char('W') => match self.selected_host().map(|h| h.host.clone()) {
+                Some(host) => Effect::Confirm {
+                    plan: format!("wake {host}: send a magic packet to it"),
+                    then: Box::new(Effect::Wake { host }),
+                },
+                None => Effect::None,
+            },
+            Key::Char('i') => Effect::IdleGpus,
             _ => Effect::None,
         }
     }
@@ -890,6 +921,16 @@ impl App {
                 },
                 None => Effect::None,
             },
+            // The ledger, as a panel under the table. A toggle for the same
+            // reason the self-check is one.
+            Key::Char('L') => {
+                if self.ledger.is_empty() {
+                    Effect::Ledger
+                } else {
+                    self.ledger.clear();
+                    Effect::None
+                }
+            }
             Key::Char('R') => {
                 let Some(manifest) = self.selected_job().and_then(|j| j.manifest.clone()) else {
                     "this job names no manifest, so there is nothing to resume"
@@ -1071,6 +1112,17 @@ impl App {
                 what: ExecTarget::EditConfig,
                 how: Placement::InPlace,
             },
+            // `doctor`'s report, under whichever table is showing. A toggle,
+            // because it is a panel and not a pane: the answer is read once
+            // and then wants its rows back.
+            Key::Char('d') => {
+                if self.checks.is_empty() {
+                    Effect::Checks
+                } else {
+                    self.checks.clear();
+                    Effect::None
+                }
+            }
             Key::Char('x') if self.config_pane == 2 => {
                 match self.config_plans.get(self.config_cursor) {
                     Some(plan) => Effect::RevokePlan {
@@ -1762,6 +1814,8 @@ impl App {
                 ("p", "ping this host"),
                 ("g", "GPU hosts only"),
                 ("f", "free-slots column"),
+                ("i", "mark the hosts whose cards stayed idle"),
+                ("W", "wake this host, after confirming"),
                 ("o", "sort by the next column"),
             ],
             View::Jobs => vec![
@@ -1771,6 +1825,7 @@ impl App {
                 ("R", "resume this job's manifest"),
                 ("a", "include finished jobs"),
                 ("m", "group by manifest"),
+                ("L", "the ledger: what this fleet's work cost"),
                 ("n", "submit a manifest"),
             ],
             View::Logs => vec![
@@ -1802,6 +1857,7 @@ impl App {
                 ("enter", "preview the block for this alias"),
                 ("x", "revoke the selected plan token"),
                 ("e", "open config.toml in $EDITOR"),
+                ("d", "this machine's own self-check"),
             ],
         });
         out
@@ -2052,6 +2108,63 @@ mod tests {
         let mut app = App::new(Vec::new());
         app.jobs = vec![job("sd-a"), job("sd-b"), job("sd-c")];
         app
+    }
+
+    /// `W` asks before it sends, whatever the host count.
+    #[test]
+    fn waking_a_host_is_confirmed_first_and_the_key_alone_sends_nothing() {
+        let mut app = App::new(Vec::new());
+        app.hosts = vec![host("edge", true)];
+        app.view = View::Fleet;
+        // The key raises no effect of its own: it puts the plan on the screen
+        // and waits, exactly as `c` does on a job.
+        assert_eq!(app.on_key(Key::Char('W')), Effect::None);
+        let Overlay::Confirm { plan, then } = app.overlay.clone() else {
+            panic!("a wake went out without asking: {:?}", app.overlay);
+        };
+        assert!(plan.contains("edge"), "{plan}");
+        assert_eq!(
+            *then,
+            Effect::Wake {
+                host: "edge".to_owned()
+            }
+        );
+        // Declining sends nothing.
+        assert_eq!(app.on_key(Key::Char('n')), Effect::None);
+        assert!(matches!(app.overlay, Overlay::None));
+        // Accepting is what raises it.
+        app.on_key(Key::Char('W'));
+        assert_eq!(
+            app.on_key(Key::Char('y')),
+            Effect::Wake {
+                host: "edge".to_owned()
+            }
+        );
+    }
+
+    /// The two panels are toggles: a second press puts the table back.
+    #[test]
+    fn the_ledger_and_the_self_check_close_the_way_they_opened() {
+        let mut app = App::new(Vec::new());
+        app.view = View::Jobs;
+        assert_eq!(app.on_key(Key::Char('L')), Effect::Ledger);
+        app.ledger = vec![crate::ops::LedgerRow {
+            key: "sweep".to_owned(),
+            jobs: 1,
+            slot_hours: 0.5,
+        }];
+        assert_eq!(app.on_key(Key::Char('L')), Effect::None);
+        assert!(app.ledger.is_empty());
+
+        app.view = View::Config;
+        assert_eq!(app.on_key(Key::Char('d')), Effect::Checks);
+        app.checks = vec![crate::ops::CheckRow {
+            name: "state".to_owned(),
+            verdict: "ok".to_owned(),
+            detail: "somewhere".to_owned(),
+        }];
+        assert_eq!(app.on_key(Key::Char('d')), Effect::None);
+        assert!(app.checks.is_empty());
     }
 
     #[test]

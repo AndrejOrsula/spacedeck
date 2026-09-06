@@ -863,19 +863,32 @@ mod duration_str {
     }
 
     pub(super) fn parse(raw: &str) -> Option<Duration> {
-        let raw = raw.trim();
-        if raw == "0" {
-            return Some(Duration::ZERO);
-        }
-        let (digits, unit) = raw.split_at(raw.find(|c: char| !c.is_ascii_digit())?);
-        let value: u64 = digits.parse().ok()?;
-        match unit {
-            "ms" => Some(Duration::from_millis(value)),
-            "s" => Some(Duration::from_secs(value)),
-            "m" => Some(Duration::from_secs(value * 60)),
-            "h" => Some(Duration::from_secs(value * 3600)),
-            _ => None,
-        }
+        super::parse_duration(raw)
+    }
+}
+
+/// Reads a duration written as `15s`, `250ms`, `2m`, `1h` or `0`.
+///
+/// The one parser: the configuration's own durations, the command line's
+/// `--wait` and `--window`, and the MCP face's arguments all mean the same
+/// thing by `2h`, and three copies of a small parser is how they stop meaning
+/// it.
+#[must_use]
+pub fn parse_duration(raw: &str) -> Option<std::time::Duration> {
+    use std::time::Duration;
+
+    let raw = raw.trim();
+    if raw == "0" {
+        return Some(Duration::ZERO);
+    }
+    let (digits, unit) = raw.split_at(raw.find(|c: char| !c.is_ascii_digit())?);
+    let value: u64 = digits.parse().ok()?;
+    match unit {
+        "ms" => Some(Duration::from_millis(value)),
+        "s" => Some(Duration::from_secs(value)),
+        "m" => Some(Duration::from_secs(value * 60)),
+        "h" => Some(Duration::from_secs(value * 3600)),
+        _ => None,
     }
 }
 

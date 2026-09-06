@@ -69,6 +69,163 @@ fn get(path: &str, token: Option<&str>) -> Request<Body> {
     builder.body(Body::empty()).unwrap()
 }
 
+/// A JSON POST carrying the token.
+fn post(path: &str, body: &serde_json::Value) -> Request<Body> {
+    Request::builder()
+        .uri(path)
+        .method("POST")
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .header("Content-Type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+/// Every route the design added, each asked the question it exists to answer.
+///
+/// One test rather than fourteen: what is being checked is that each route is
+/// mounted, takes the shape it advertises, and answers through the same rails
+/// the MCP face answers through — and none of them reaches a host, because
+/// each is refused or planned before anything is dialled.
+#[tokio::test]
+async fn every_route_the_cockpit_asks_for_answers_through_the_same_rails() {
+    // Read-only, and refused for the same reason the MCP tools refuse: an
+    // expression that names nothing is not an empty fleet.
+    for path in [
+        "/api/v1/free?hosts=%25nosuchtag",
+        "/api/v1/ping/nosuchhost",
+        "/api/v1/hosts/nosuchhost",
+        "/api/v1/sessions?hosts=%25nosuchtag",
+    ] {
+        let (status, body) = call(deck("f2-read"), get(path, Some(TOKEN))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+        assert!(
+            body["error"].as_str().is_some_and(|e| e.contains("nosuch")),
+            "{path}: {body}"
+        );
+        // The classification survives the trip through the tool.
+        assert!(body["code"].as_str().is_some(), "{path}: {body}");
+    }
+
+    // Read-only, and answering from this machine rather than from the fleet.
+    for (path, key) in [
+        ("/api/v1/history", "records"),
+        ("/api/v1/plans", "plans"),
+        ("/api/v1/ledger?days=1", "totals"),
+        ("/api/v1/doctor?probe=false", "checks"),
+    ] {
+        let (status, body) = call(deck("f2-local"), get(path, Some(TOKEN))).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        assert!(!body[key].is_null(), "{path}: {body}");
+    }
+
+    // Mutating, and each answering with a plan rather than acting: six hosts
+    // against an autoconfirm limit of two.
+    for (path, body) in [(
+        "/api/v1/submit",
+        serde_json::json!({
+            "hosts": "@work",
+            "idempotency_token": "t1",
+            "manifest": "[manifest]\nname = \"m\"\non = \"@work\"\n\n[job]\ncommand = [\"true\"]\n",
+        }),
+    )] {
+        let (status, answer) = call(deck("f2-gate"), post(path, &body)).await;
+        // A plan is 202, as `POST /api/v1/run` already answered it.
+        assert_eq!(status, StatusCode::ACCEPTED, "{path}: {answer}");
+        assert_eq!(answer["confirmation_required"], true, "{path}: {answer}");
+        assert!(answer["plan_token"].as_str().is_some_and(|t| !t.is_empty()));
+    }
+
+    // A wake needs a `mac` on every host in the set, and this fixture has
+    // none — so the refusal comes before the gate, by name, and no packet is
+    // built for the hosts that do have one.
+    let (status, body) = call(
+        deck("f2-wake-refusal"),
+        post("/api/v1/wake", &serde_json::json!({"hosts": "@work"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body["error"]
+        .as_str()
+        .is_some_and(|e| e.contains("no mac for")));
+
+    // A cancel names a job before it can say which hosts a plan would name, so
+    // on a fleet that answers nothing it refuses for want of a job rather than
+    // minting a token for an empty set — the same answer the MCP face gives.
+    let (status, body) = call(
+        deck("f2-cancel"),
+        post(
+            "/api/v1/jobs/01JQZ0000000000000000000/cancel",
+            &serde_json::json!({"hosts": "@work"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    // A resume of a manifest nobody submitted says so.
+    let (status, body) = call(
+        deck("f2-resume"),
+        post(
+            "/api/v1/resume",
+            &serde_json::json!({"manifest_id": "nosuch", "hosts": "@work"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    // Revoking a token that was never minted is not an error: the caller has
+    // the outcome it wanted.
+    let (status, body) = call(
+        deck("f2-revoke"),
+        post("/api/v1/plans/nosuchtoken/revoke", &serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // A sync plan names the profile it cannot find rather than moving files.
+    let (status, body) = call(
+        deck("f2-sync"),
+        post(
+            "/api/v1/sync",
+            &serde_json::json!({"profile": "nosuch", "plan": true}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body["error"].as_str().is_some_and(|e| e.contains("nosuch")));
+}
+
+/// The trail says which door was used.
+#[tokio::test]
+async fn a_route_records_itself_under_the_server_face() {
+    // The routes call the MCP face's tools, and a tool that named its own face
+    // would file every cockpit action under `mcp`: the trail would say an
+    // agent did what a person on a phone did. The face is scoped by whichever
+    // one entered, so this is what pins it.
+    let deck = deck("f2-face");
+    let dir = deck.audit_log().unwrap().path().to_path_buf();
+    let (status, _) = call(
+        deck,
+        post(
+            "/api/v1/submit",
+            &serde_json::json!({
+                "hosts": "@work",
+                "idempotency_token": "t1",
+                "manifest": "[manifest]\nname = \"m\"\non = \"@work\"\n\n[job]\ncommand = [\"true\"]\n",
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let records: Vec<serde_json::Value> = std::fs::read_to_string(&dir)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["face"], "server", "{}", records[0]);
+    assert_eq!(records[0]["plan_only"], true, "{}", records[0]);
+}
+
 #[tokio::test]
 async fn health_is_the_one_endpoint_that_needs_no_token() {
     // It reveals nothing but the fact that something is listening, which
@@ -86,6 +243,16 @@ async fn every_other_endpoint_refuses_without_a_token() {
         "/api/v1/jobs",
         "/api/v1/jobs/sd-01JTESTTESTTESTTESTTESTTES/logs",
         "/api/v1/sync",
+        // Routes that read fleet data and this machine's state alike.
+        "/api/v1/free",
+        "/api/v1/ping/h1",
+        "/api/v1/hosts/h1",
+        "/api/v1/sessions",
+        "/api/v1/sessions/h1/main",
+        "/api/v1/history",
+        "/api/v1/ledger",
+        "/api/v1/doctor",
+        "/api/v1/plans",
     ] {
         let (status, body) = call(deck("noauth"), get(path, None)).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");

@@ -106,15 +106,19 @@ struct RouteCollector {
 impl Visit<'_> for RouteCollector {
     fn visit_expr_method_call(&mut self, call: &syn::ExprMethodCall) {
         if call.method == "route" && call.args.len() == 2 {
-            if let (Some(path), Some((method, handler))) = (
-                literal(&call.args[0]),
-                call.args.get(1).and_then(method_and_handler),
-            ) {
-                self.routes.push(Route {
-                    path,
-                    method,
-                    handler,
-                });
+            if let Some(path) = literal(&call.args[0]) {
+                for (method, handler) in call
+                    .args
+                    .get(1)
+                    .map(methods_and_handlers)
+                    .unwrap_or_default()
+                {
+                    self.routes.push(Route {
+                        path: path.clone(),
+                        method,
+                        handler,
+                    });
+                }
             }
         }
         syn::visit::visit_expr_method_call(self, call);
@@ -129,6 +133,28 @@ fn literal(expr: &syn::Expr) -> Option<String> {
             ..
         }) => Some(text.value()),
         _ => None,
+    }
+}
+
+/// Every method handler a route argument names.
+///
+/// One for `get(fleet)`, two for `get(sync_profiles).post(run_sync)` — the
+/// chained form, which axum requires when one path answers two methods. A
+/// scan that only understood the first form dropped *both* rows for such a
+/// path rather than one, which is the failure this generator exists to
+/// prevent: the route that vanished from the page was still in the router.
+fn methods_and_handlers(expr: &syn::Expr) -> Vec<(String, String)> {
+    match expr {
+        syn::Expr::MethodCall(chained) => {
+            let mut found = methods_and_handlers(&chained.receiver);
+            if let Some(syn::Expr::Path(handler)) = chained.args.first() {
+                if let Some(name) = handler.path.segments.last() {
+                    found.push((chained.method.to_string(), name.ident.to_string()));
+                }
+            }
+            found
+        }
+        _ => method_and_handler(expr).into_iter().collect(),
     }
 }
 

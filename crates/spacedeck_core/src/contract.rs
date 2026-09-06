@@ -239,6 +239,37 @@ impl ErrorCode {
     }
 }
 
+impl std::str::FromStr for ErrorCode {
+    type Err = ();
+
+    /// Reads a code back from its wire form.
+    ///
+    /// The inverse of [`ErrorCode::as_str`], for a face that receives a
+    /// refusal as text — the HTTP face wraps the MCP face's tools, so a code
+    /// that crossed that boundary as a string has to survive the crossing
+    /// rather than flatten to "something went wrong".
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        [
+            Self::UnknownHost,
+            Self::UnknownGroup,
+            Self::MatchedNothing,
+            Self::TooManyHosts,
+            Self::NoExec,
+            Self::InvalidHostSet,
+            Self::InvalidManifest,
+            Self::InvalidArguments,
+            Self::PlanRequired,
+            Self::PlanRefused,
+            Self::NotFound,
+            Self::Unreachable,
+            Self::Internal,
+        ]
+        .into_iter()
+        .find(|code| code.as_str() == text)
+        .ok_or(())
+    }
+}
+
 impl std::fmt::Display for ErrorCode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())

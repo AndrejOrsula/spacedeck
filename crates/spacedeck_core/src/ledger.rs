@@ -23,6 +23,9 @@ use serde::{Deserialize, Serialize};
 use crate::job::JobStatus;
 use crate::schedule::JobOutcome;
 
+/// How many days back a ledger reading covers when nobody says.
+pub const DEFAULT_DAYS: u32 = 30;
+
 /// One line of the ledger.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LedgerEntry {

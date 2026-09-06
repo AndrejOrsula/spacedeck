@@ -22,6 +22,16 @@ tokio::task_local! {
     /// around every tool call so that [`Spacedeck::record`] can name it
     /// without every tool threading it through by hand.
     pub static CLIENT: Option<ClientRecord>;
+
+    /// Which face is being served, set by whichever one entered.
+    ///
+    /// The HTTP routes call the MCP face's tools rather than reimplementing
+    /// them, so the tool bodies cannot name their own face any more: a
+    /// `run` from the cockpit that recorded itself as `mcp` would put the
+    /// wrong word in the trail and in the usage counter. The default is
+    /// [`Face::Mcp`], because that face is the one that reaches a tool without
+    /// going through anything else.
+    pub static FACE: Face;
 }
 
 /// What a face says when it will not do something.
@@ -77,6 +87,40 @@ impl FaceError {
             kind: FaceErrorKind::Internal,
             code: ErrorCode::Internal,
             message: message.into(),
+        }
+    }
+}
+
+#[cfg(all(feature = "mcp", feature = "http"))]
+impl From<rmcp::ErrorData> for FaceError {
+    /// A refusal that came back from a tool, read as this face's own.
+    ///
+    /// The HTTP routes call the MCP face's tools rather than reimplementing
+    /// them, so a refusal crosses one boundary on its way out. What has
+    /// to survive that crossing is the classification: the JSON-RPC code says
+    /// whose fault it was, and the `code` this server puts in `data` says
+    /// what kind of refusal it was. Losing either would make the HTTP face's
+    /// answers vaguer than the MCP face's for the same call.
+    fn from(error: rmcp::ErrorData) -> Self {
+        let coded = error
+            .data
+            .as_ref()
+            .and_then(|data| data.get("code"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(|text| text.parse::<ErrorCode>().ok());
+        let caller = error.code == rmcp::model::ErrorCode::INVALID_PARAMS;
+        Self {
+            kind: if caller {
+                FaceErrorKind::Refused
+            } else {
+                FaceErrorKind::Internal
+            },
+            code: coded.unwrap_or(if caller {
+                ErrorCode::InvalidArguments
+            } else {
+                ErrorCode::Internal
+            }),
+            message: error.message.into_owned(),
         }
     }
 }
@@ -351,6 +395,15 @@ impl Spacedeck {
     #[must_use]
     pub fn plans(&self) -> &PlanStore {
         &self.inner.plans
+    }
+
+    /// Which face is being served.
+    ///
+    /// [`Face::Mcp`] unless something set it, which is what the stdio face
+    /// does by not needing to.
+    #[must_use]
+    pub fn face(&self) -> Face {
+        FACE.try_with(|face| *face).unwrap_or(Face::Mcp)
     }
 
     /// The audit log, for the faces that read it back as history.

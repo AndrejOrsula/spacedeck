@@ -46,6 +46,8 @@ pub mod capability;
 pub mod telemetry;
 
 #[cfg(feature = "system")]
+pub mod doctor;
+#[cfg(feature = "system")]
 pub mod exec;
 #[cfg(feature = "system")]
 pub mod fanout;

@@ -77,6 +77,37 @@ pub struct HostsArgs {
     pub hosts: Option<String>,
 }
 
+/// Arguments for `gpus_idle`.
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct GpusIdleArgs {
+    /// Host-set expression. Defaults to `@all`.
+    pub hosts: Option<String>,
+    /// How far back to look, as a duration such as `30m`, `2h` or `1d`.
+    /// Defaults to `1h`.
+    pub window: Option<String>,
+    /// The utilisation, in percent, a card must have stayed at or under for
+    /// every sample in the window. Defaults to 5.
+    pub threshold: Option<u32>,
+}
+
+/// Arguments for `doctor`.
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct DoctorArgs {
+    /// Probe every host as well, which costs one connection each. Defaults to
+    /// true; false reports this machine only.
+    pub probe: Option<bool>,
+}
+
+/// Arguments for `ledger`.
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct LedgerArgs {
+    /// How many days back to total. Defaults to 30.
+    pub days: Option<u32>,
+    /// What to total by: `manifest`, `actor` or `host`. Defaults to
+    /// `manifest`.
+    pub by: Option<String>,
+}
+
 /// Arguments for `free_slots`.
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct FreeSlotsArgs {
@@ -186,6 +217,34 @@ pub struct SubmitArgs {
     pub plan_token: Option<String>,
 }
 
+/// Arguments for `wake`.
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct WakeArgs {
+    /// Host-set expression naming what to wake. Every host in it needs a
+    /// `mac` in the inventory.
+    pub hosts: String,
+    /// A host set to send the packet from as well, for targets this machine
+    /// has no broadcast route to — a tailnet carries none. Each relay needs
+    /// `python3`.
+    pub via: Option<String>,
+    /// A token from a previous call's plan.
+    pub plan_token: Option<String>,
+}
+
+/// Arguments for `replay`.
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct ReplayArgs {
+    /// The record's id, or enough of its start to name one record.
+    pub record_id: String,
+    /// Host-set expression to run it on instead of the one the record names.
+    pub hosts: Option<String>,
+    /// Required when the record is a `submit`: submitting twice with the same
+    /// token submits once, and the token is the caller's to choose.
+    pub idempotency_token: Option<String>,
+    /// A token from a previous call's plan.
+    pub plan_token: Option<String>,
+}
+
 /// Arguments for `job_cancel`.
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct JobCancelArgs {
@@ -272,9 +331,167 @@ impl Spacedeck {
                 self.config().defaults.max_concurrent,
             )
             .await;
+        // The trend series beside the sample, as `GET /api/v1/fleet` already
+        // answers it: the operator's cockpit shows a host's last few points
+        // and the agent's `fleet_status` did not, so the two faces described
+        // the same fleet differently.
         Ok(Json(json!({
             "schema": spacedeck::contract::SCHEMA,
             "hosts": samples,
+            "trends": self.trends(&hosts),
+        })))
+    }
+
+    /// The GPUs the telemetry ring saw idle for a whole window.
+    ///
+    /// What `gpus --idle` answers, from the same ring and the same rule: a
+    /// card counts as idle only when every sample in the window is at or under
+    /// the threshold, so one busy minute disqualifies it. A host the sweep
+    /// could not reach contributes no samples and therefore no verdict — the
+    /// `samples` count is what says whether a row rests on anything.
+    #[rmcp::tool(annotations(read_only_hint = true))]
+    pub(crate) async fn gpus_idle(
+        &self,
+        Parameters(args): Parameters<GpusIdleArgs>,
+    ) -> Result<Json<Value>, ErrorData> {
+        let hosts = self.hosts(args.hosts.as_deref().unwrap_or("@all"))?;
+        let raw = args.window.as_deref().unwrap_or("1h");
+        let window = spacedeck::inventory::parse_duration(raw).ok_or_else(|| {
+            ErrorData::invalid_params(
+                format!("could not read {raw:?} as a duration; try \"30m\", \"2h\" or \"90s\""),
+                None,
+            )
+        })?;
+        let threshold = args
+            .threshold
+            .unwrap_or(spacedeck::ring::DEFAULT_IDLE_THRESHOLD);
+        let ring = spacedeck::ring::Ring::discover(self.config().defaults.ring_samples)
+            .ok_or_else(|| {
+                ErrorData::invalid_params(
+                    "the telemetry ring is off (`defaults.ring_samples = 0`) or there is no \
+                     state directory, so there is nothing to judge idleness from",
+                    None,
+                )
+            })?;
+        let names: Vec<String> = hosts.iter().map(|h| h.name.clone()).collect();
+        let report = spacedeck::ring::idle_over(
+            &ring,
+            &names,
+            u64::try_from(window.as_millis()).unwrap_or(u64::MAX),
+            threshold,
+            spacedeck::ring::now_unix_ms(),
+        );
+        Ok(Json(json!({
+            "schema": spacedeck::contract::SCHEMA,
+            "window_s": window.as_secs(),
+            "idle_threshold_pct": threshold,
+            "results": report.hosts,
+            // A damaged ring file makes every verdict above rest on less than
+            // it says. The CLI says so on stderr; a tool has no stderr, so it
+            // is a field.
+            "skipped_lines": report.skipped,
+        })))
+    }
+
+    /// Why this machine cannot do what it is being asked to do.
+    ///
+    /// The same report `spacedeck doctor` prints, from the same checks: the
+    /// state directory and whether `$HOME` is shared, the SSH agent, the
+    /// audit trail, the counter, the ring, the ledger, the plan store, and —
+    /// unless `probe` is false — every host as the first-contact probe
+    /// measures it. An agent that is refused by a host should be able to ask
+    /// why without a human reading a terminal.
+    #[rmcp::tool(annotations(read_only_hint = true))]
+    pub(crate) async fn doctor(
+        &self,
+        Parameters(args): Parameters<DoctorArgs>,
+    ) -> Result<Json<Value>, ErrorData> {
+        // This face's own first line: a server was handed its configuration,
+        // so "where it came from" is not a path it can name.
+        let mut checks = vec![spacedeck::doctor::Check::ok(
+            "config",
+            format!(
+                "as given to this server: {} host(s), {} group(s), {} sync profile(s)",
+                self.inventory().hosts().len(),
+                self.config().groups.len(),
+                self.config().sync.len()
+            ),
+        )];
+        checks.extend(spacedeck::doctor::local_checks(Some(self.config())));
+        if args.probe.unwrap_or(true) {
+            let hosts = self.hosts("@all")?;
+            checks.extend(
+                spacedeck::doctor::host_checks(
+                    self.transport(),
+                    &hosts,
+                    self.config().defaults.max_concurrent,
+                )
+                .await,
+            );
+        } else {
+            checks.push(spacedeck::doctor::Check::ok(
+                "hosts",
+                "not probed (`probe: false`); `config_check` or `doctor` without it measures them",
+            ));
+        }
+        let worst = spacedeck::doctor::worst(&checks);
+        Ok(Json(json!({
+            "schema": spacedeck::contract::SCHEMA,
+            "ok": worst == spacedeck::doctor::Verdict::Ok,
+            "worst": worst,
+            "checks": checks,
+            "summary": {
+                "ok": checks.iter().filter(|c| c.verdict == spacedeck::doctor::Verdict::Ok).count(),
+                "warn": checks.iter().filter(|c| c.verdict == spacedeck::doctor::Verdict::Warn).count(),
+                "fail": checks.iter().filter(|c| c.verdict == spacedeck::doctor::Verdict::Fail).count(),
+            },
+        })))
+    }
+
+    /// Who ran what, where, and for how long, over the last few days.
+    ///
+    /// The totals `spacedeck ledger` prints, from the same file: the ledger is
+    /// written by whichever client watched a job to its end, so it is
+    /// a record of observed work rather than of every job ever placed.
+    #[rmcp::tool(annotations(read_only_hint = true))]
+    pub(crate) async fn ledger(
+        &self,
+        Parameters(args): Parameters<LedgerArgs>,
+    ) -> Result<Json<Value>, ErrorData> {
+        let by = match args.by.as_deref().unwrap_or("manifest") {
+            "manifest" => spacedeck::ledger::By::Manifest,
+            "actor" => spacedeck::ledger::By::Actor,
+            "host" => spacedeck::ledger::By::Host,
+            other => {
+                return Err(ErrorData::invalid_params(
+                    format!("{other:?} is not one of `manifest`, `actor` or `host`"),
+                    None,
+                ))
+            }
+        };
+        let days = args.days.unwrap_or(spacedeck::ledger::DEFAULT_DAYS);
+        let ledger = spacedeck::ledger::Ledger::discover().ok_or_else(|| {
+            ErrorData::invalid_params(
+                "no state directory: $HOME and $XDG_STATE_HOME are both unset, so there is no \
+                 ledger to read",
+                None,
+            )
+        })?;
+        let read = ledger
+            .read_counted(spacedeck::ring::now_unix_ms(), days)
+            .map_err(|e| {
+                ErrorData::internal_error(
+                    format!("could not read {}: {e}", ledger.path().display()),
+                    None,
+                )
+            })?;
+        Ok(Json(json!({
+            "schema": spacedeck::contract::SCHEMA,
+            "days": days,
+            "by": args.by.as_deref().unwrap_or("manifest"),
+            "totals": spacedeck::ledger::tally(&read.entries, by),
+            "jobs": read.entries.len(),
+            "skipped_lines": read.skipped,
         })))
     }
 
@@ -284,7 +501,7 @@ impl Spacedeck {
     /// Occupancy is read from the hosts, not remembered here, so a
     /// second operator's jobs are visible.
     #[rmcp::tool(annotations(read_only_hint = true))]
-    async fn free_slots(
+    pub(crate) async fn free_slots(
         &self,
         Parameters(args): Parameters<FreeSlotsArgs>,
     ) -> Result<Json<Value>, ErrorData> {
@@ -377,7 +594,7 @@ impl Spacedeck {
     /// is how an agent answers "is somebody already on that machine" before
     /// asking for its GPUs.
     #[rmcp::tool(annotations(read_only_hint = true))]
-    async fn list_sessions(
+    pub(crate) async fn list_sessions(
         &self,
         Parameters(args): Parameters<ListSessionsArgs>,
     ) -> Result<Json<Value>, ErrorData> {
@@ -450,7 +667,7 @@ impl Spacedeck {
     /// pane, and getting there by sending focus commands would stop this being
     /// read-only.
     #[rmcp::tool(annotations(read_only_hint = true))]
-    async fn peek_session(
+    pub(crate) async fn peek_session(
         &self,
         Parameters(args): Parameters<PeekSessionArgs>,
     ) -> Result<Json<Value>, ErrorData> {
@@ -696,7 +913,7 @@ impl Spacedeck {
 
     /// What a sync profile would transfer, without transferring it.
     #[rmcp::tool(annotations(read_only_hint = true))]
-    async fn sync_plan(
+    pub(crate) async fn sync_plan(
         &self,
         Parameters(args): Parameters<SyncArgs>,
     ) -> Result<Json<Value>, ErrorData> {
@@ -752,7 +969,7 @@ impl Spacedeck {
             names.join(", ")
         );
         if let Some(plan) = self.gate(&crate::state::Gate {
-            face: Face::Mcp,
+            face: self.face(),
             action: "run",
             token: args.plan_token.as_deref(),
             summary: &summary,
@@ -795,7 +1012,7 @@ impl Spacedeck {
             // a script arrives as a body rather than a path, so there is
             // nothing local to name. Said here rather than left out.
             &AuditEntry::for_run(spacedeck::audit::RunRecord {
-                face: Face::Mcp,
+                face: self.face(),
                 on: &args.hosts,
                 hosts: &names,
                 argv: &recorded,
@@ -821,13 +1038,293 @@ impl Spacedeck {
         })))
     }
 
+    /// Wake hosts that are off, by wake-on-LAN.
+    ///
+    /// Every target needs a `mac` in the inventory, and a set containing one
+    /// without is refused whole rather than half done. The packet is UDP to
+    /// the broadcast address and is harmless where it cannot reach, so the
+    /// local send is always attempted; `via` names peers to send it from as
+    /// well, for a fleet this machine has no broadcast route to.
+    #[rmcp::tool(annotations(read_only_hint = false, destructive_hint = false))]
+    pub(crate) async fn wake(
+        &self,
+        Parameters(args): Parameters<WakeArgs>,
+    ) -> Result<Json<Value>, ErrorData> {
+        let hosts = self.hosts(&args.hosts)?;
+        let packets = spacedeck::wake::packets_for(&hosts)
+            .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
+        let names: Vec<String> = hosts.iter().map(|h| h.name.clone()).collect();
+
+        let summary = format!(
+            "wake {} host(s): {}{}",
+            names.len(),
+            names.join(", "),
+            args.via
+                .as_deref()
+                .map_or(String::new(), |via| format!(" (through {via})"))
+        );
+        if let Some(plan) = self.gate(&crate::state::Gate {
+            face: self.face(),
+            action: "wake",
+            token: args.plan_token.as_deref(),
+            summary: &summary,
+            on: &args.hosts,
+            argv: args
+                .via
+                .iter()
+                .flat_map(|v| ["--via".to_owned(), v.clone()])
+                .collect(),
+            hosts: &names,
+            payload: json!({"hosts": args.hosts, "via": args.via}),
+        })? {
+            return Ok(Json(plan));
+        }
+
+        let local = spacedeck::wake::send_locally(&packets);
+        let relayed = match &args.via {
+            Some(via) => {
+                let peers = self.exec_hosts(via)?;
+                let options = spacedeck::exec::RunOptions {
+                    max_concurrent: self.config().defaults.max_concurrent,
+                    timeout: self.config().defaults.connect_timeout,
+                    ..spacedeck::exec::RunOptions::default()
+                };
+                spacedeck::wake::through_relays(self.transport(), &peers, &packets, &options)
+                    .await
+                    .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?
+            }
+            None => Vec::new(),
+        };
+
+        self.record(
+            &AuditEntry::new(self.face(), "wake")
+                .on(&args.hosts)
+                .hosts(names.clone())
+                .argv(
+                    args.via
+                        .iter()
+                        .flat_map(|v| ["--via".to_owned(), v.clone()]),
+                ),
+        );
+        let relayed_summary = Summary::of(&relayed);
+        Ok(Json(json!({
+            "schema": spacedeck::contract::SCHEMA,
+            // A packet sent is not a host awake: the answer says what was
+            // sent and from where, and `fleet_status` says who came back.
+            "ok": args.via.is_none() || relayed.is_empty() || relayed_summary.ok > 0,
+            "sent": local.iter().map(|(host, error)| json!({
+                "host": host,
+                "sent": error.is_none(),
+                "error": error,
+            })).collect::<Vec<_>>(),
+            "relayed": relayed,
+            "summary": relayed_summary,
+        })))
+    }
+
+    /// Run an earlier record again, exactly as it ran.
+    ///
+    /// The record is the plan: its host set, its command or script path, its
+    /// working directory and its environment. Only `run` and `submit` records
+    /// replay, and a `run` whose script arrived as a body over a face that
+    /// does not keep bodies is refused by name rather than replayed as
+    /// something else.
+    #[rmcp::tool(annotations(read_only_hint = false, destructive_hint = true))]
+    pub(crate) async fn replay(
+        &self,
+        Parameters(args): Parameters<ReplayArgs>,
+    ) -> Result<Json<Value>, ErrorData> {
+        let log = self.audit_log().ok_or_else(|| {
+            ErrorData::invalid_params(
+                "this server keeps no audit log, so there is no record to replay",
+                None,
+            )
+        })?;
+        // Every actor's records: a server is driven by agents that do not
+        // share the operator's user name, and a record made through this face
+        // must be replayable through it.
+        let entry = spacedeck::audit::find_record(log, &args.record_id, "")
+            .map_err(|e| ErrorData::invalid_params(e, None))?;
+        let replay =
+            spacedeck::audit::replay_of(&entry).map_err(|e| ErrorData::invalid_params(e, None))?;
+
+        match replay {
+            spacedeck::audit::Replay::Run {
+                on,
+                argv,
+                cwd,
+                env,
+                script,
+            } => {
+                let expression = args.hosts.clone().unwrap_or(on);
+                self.replay_run(&args, &entry, &expression, &argv, cwd, &env, script)
+                    .await
+            }
+            spacedeck::audit::Replay::Submit {
+                on,
+                manifest,
+                digest,
+            } => {
+                let token = args.idempotency_token.clone().ok_or_else(|| {
+                    ErrorData::invalid_params(
+                        format!(
+                            "record {} is a submit, and replaying it needs an \
+                             `idempotency_token`: without one a retry after a timeout places the \
+                             work twice",
+                            entry.id
+                        ),
+                        None,
+                    )
+                })?;
+                let text = std::fs::read_to_string(&manifest).map_err(|e| {
+                    ErrorData::invalid_params(
+                        format!("could not read {}: {e}", manifest.display()),
+                        None,
+                    )
+                })?;
+                if spacedeck::token::digest(&text) != digest {
+                    return Err(ErrorData::invalid_params(
+                        format!(
+                            "{} has changed since record {} submitted it; submit it afresh \
+                             rather than replaying a record of a different file",
+                            manifest.display(),
+                            entry.id
+                        ),
+                        None,
+                    ));
+                }
+                self.submit(Parameters(SubmitArgs {
+                    manifest: text,
+                    drain: Some(false),
+                    idempotency_token: token,
+                    hosts: args.hosts.clone().or(on),
+                    plan_token: args.plan_token.clone(),
+                }))
+                .await
+            }
+        }
+    }
+
+    /// The `run` half of a replay: the gate, the run, and a record that says
+    /// which record it came from.
+    ///
+    /// Not `run`'s own body, because a replay carries a working directory and
+    /// an environment that a `run` call over this face cannot: they came from
+    /// wherever the original ran, and dropping them would replay something
+    /// else.
+    #[allow(clippy::too_many_arguments)]
+    async fn replay_run(
+        &self,
+        args: &ReplayArgs,
+        entry: &AuditEntry,
+        expression: &str,
+        command: &[String],
+        cwd: Option<String>,
+        env: &[String],
+        script: Option<std::path::PathBuf>,
+    ) -> Result<Json<Value>, ErrorData> {
+        let hosts = self.exec_hosts(expression)?;
+        let names: Vec<String> = hosts.iter().map(|h| h.name.clone()).collect();
+        let script_argv;
+        let mut rendered = if let Some(path) = &script {
+            let body = std::fs::read_to_string(path).map_err(|e| {
+                ErrorData::invalid_params(format!("could not read {}: {e}", path.display()), None)
+            })?;
+            script_argv = vec!["--script".to_owned(), path.display().to_string()];
+            spacedeck::render::Script::from_body(body)
+        } else {
+            script_argv = command.to_vec();
+            spacedeck::render::Script::new(command.to_vec())
+        };
+        if let Some(cwd) = &cwd {
+            rendered = rendered.with_cwd(cwd);
+        }
+        // The record names the variables it carried, not their values: a
+        // secret travels on stdin and is never written to the trail.
+        // So a replay lifts them from *this* process's environment, and a name
+        // that is not set here is refused rather than sent empty — the failure
+        // a silently absent credential produces is minutes away from its cause.
+        let missing = spacedeck::env::missing(env);
+        if !missing.is_empty() {
+            return Err(ErrorData::invalid_params(
+                format!(
+                    "record {} carried {}, which {} not set for this server, so a replay would \
+                     run without {}",
+                    entry.id,
+                    missing.join(", "),
+                    if missing.len() == 1 { "is" } else { "are" },
+                    if missing.len() == 1 { "it" } else { "them" }
+                ),
+                None,
+            ));
+        }
+        for (name, value) in spacedeck::env::lift(env) {
+            rendered = rendered.with_secret_env(name, value);
+        }
+        let summary = format!(
+            "replay {} on {} host(s): {}",
+            entry.id,
+            names.len(),
+            names.join(", ")
+        );
+        if let Some(plan) = self.gate(&crate::state::Gate {
+            face: self.face(),
+            action: "replay",
+            token: args.plan_token.as_deref(),
+            summary: &summary,
+            on: expression,
+            argv: script_argv.clone(),
+            hosts: &names,
+            payload: json!({"record_id": entry.id, "hosts": expression}),
+        })? {
+            return Ok(Json(plan));
+        }
+
+        let wire = spacedeck::WireCommand::default();
+        let options = spacedeck::exec::RunOptions {
+            max_concurrent: self.config().defaults.max_concurrent,
+            timeout: self.config().defaults.command_timeout,
+            ..spacedeck::exec::RunOptions::default()
+        };
+        let results = spacedeck::exec::run(self.transport(), &hosts, &rendered, &wire, &options)
+            .await
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+
+        let summary_counts = Summary::of(&results);
+        self.record(
+            &AuditEntry::for_run(spacedeck::audit::RunRecord {
+                face: self.face(),
+                on: expression,
+                hosts: &names,
+                argv: &script_argv,
+                cwd: cwd.as_deref(),
+                env,
+                script: script.as_ref().map(|p| p.display().to_string()).as_deref(),
+                replay_of: Some(&entry.id),
+            })
+            .summary(summary_counts),
+        );
+        let folds = spacedeck::contract::fold_results(&results);
+        Ok(Json(json!({
+            "schema": spacedeck::contract::SCHEMA,
+            "ok": summary_counts.failed == 0 && summary_counts.unreachable == 0,
+            "replay_of": entry.id,
+            "folded": folds.iter().map(|fold| json!({
+                "hosts": fold.label(),
+                "exit": fold.exit,
+                "stdout": fold.output,
+            })).collect::<Vec<_>>(),
+            "summary": summary_counts,
+        })))
+    }
+
     /// Queue a manifest's jobs onto the fleet.
     ///
     /// `idempotency_token` is required rather than optional: an agent that
     /// retries after a timeout is the ordinary case, and without a token the
     /// retry launches a second copy of work that is already running.
     #[rmcp::tool(annotations(read_only_hint = false, destructive_hint = true))]
-    async fn submit(
+    pub(crate) async fn submit(
         &self,
         Parameters(args): Parameters<SubmitArgs>,
     ) -> Result<Json<Value>, ErrorData> {
@@ -859,7 +1356,7 @@ impl Spacedeck {
             names.join(", ")
         );
         if let Some(plan) = self.gate(&crate::state::Gate {
-            face: Face::Mcp,
+            face: self.face(),
             action: "submit",
             token: args.plan_token.as_deref(),
             summary: &summary,
@@ -897,7 +1394,7 @@ impl Spacedeck {
         };
 
         self.record(
-            &AuditEntry::new(Face::Mcp, "submit")
+            &AuditEntry::new(self.face(), "submit")
                 .on(&expression)
                 .hosts(names)
                 .argv([prepared.manifest.manifest.name.clone()]),
@@ -938,7 +1435,7 @@ impl Spacedeck {
     /// push to one that has no `rsync`. Read-only, and it answers before a
     /// transfer rather than during one.
     #[rmcp::tool(annotations(read_only_hint = true))]
-    async fn config_check(
+    pub(crate) async fn config_check(
         &self,
         Parameters(args): Parameters<ConfigCheckArgs>,
     ) -> Result<Json<Value>, ErrorData> {
@@ -963,7 +1460,10 @@ impl Spacedeck {
     /// The question it answers is "what did I run on that host yesterday",
     /// which an agent otherwise has no way to ask at all.
     #[rmcp::tool(annotations(read_only_hint = true))]
-    fn history(&self, Parameters(args): Parameters<HistoryArgs>) -> Result<Json<Value>, ErrorData> {
+    pub(crate) fn history(
+        &self,
+        Parameters(args): Parameters<HistoryArgs>,
+    ) -> Result<Json<Value>, ErrorData> {
         let Some(log) = self.audit_log() else {
             return Ok(Json(json!({
                 "schema": spacedeck::contract::SCHEMA,
@@ -1011,7 +1511,7 @@ impl Spacedeck {
     /// let alone withdraw it — so the token sat until it expired, still able to
     /// authorise the call.
     #[rmcp::tool(annotations(read_only_hint = true))]
-    fn plans_list(&self) -> Result<Json<Value>, ErrorData> {
+    pub(crate) fn plans_list(&self) -> Result<Json<Value>, ErrorData> {
         let pending = self
             .plans()
             .pending(spacedeck::plan::now_secs())
@@ -1029,13 +1529,16 @@ impl Spacedeck {
     /// not happen. That is the safe direction, and it is why this needs no gate
     /// of its own.
     #[rmcp::tool(annotations(read_only_hint = false, destructive_hint = false))]
-    fn plans_revoke(&self, Parameters(args): Parameters<PlansRevokeArgs>) -> Json<Value> {
+    pub(crate) fn plans_revoke(
+        &self,
+        Parameters(args): Parameters<PlansRevokeArgs>,
+    ) -> Json<Value> {
         // A missing token is not an error: an agent revoking something that
         // has already been used, revoked or expired has got the outcome it
         // wanted, and reporting a failure would invite a retry loop over a
         // token that will never exist again.
         let revoked = self.plans().revoke(&args.plan_token).is_ok();
-        self.record(&AuditEntry::new(Face::Mcp, "plans revoke").argv([args.plan_token.clone()]));
+        self.record(&AuditEntry::new(self.face(), "plans revoke").argv([args.plan_token.clone()]));
         Json(json!({
             "schema": spacedeck::contract::SCHEMA,
             "ok": true,
@@ -1060,7 +1563,7 @@ impl Spacedeck {
     /// tool call that blocked for the length of a sweep is not a tool an agent
     /// can use; poll `job_status`, and call this again for the rest.
     #[rmcp::tool(annotations(read_only_hint = false, destructive_hint = true))]
-    async fn resume(
+    pub(crate) async fn resume(
         &self,
         Parameters(args): Parameters<ResumeArgs>,
     ) -> Result<Json<Value>, ErrorData> {
@@ -1121,7 +1624,7 @@ impl Spacedeck {
             names.join(", ")
         );
         if let Some(plan) = self.gate(&crate::state::Gate {
-            face: Face::Mcp,
+            face: self.face(),
             action: "resume",
             token: args.plan_token.as_deref(),
             summary: &summary,
@@ -1146,7 +1649,7 @@ impl Spacedeck {
         .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
 
         self.record(
-            &AuditEntry::new(Face::Mcp, "resume")
+            &AuditEntry::new(self.face(), "resume")
                 .on(&expression)
                 .hosts(names)
                 .argv([args.manifest_id.clone()]),
@@ -1171,7 +1674,7 @@ impl Spacedeck {
 
     /// Stop a job, killing its whole process group.
     #[rmcp::tool(annotations(read_only_hint = false, destructive_hint = true))]
-    async fn job_cancel(
+    pub(crate) async fn job_cancel(
         &self,
         Parameters(args): Parameters<JobCancelArgs>,
     ) -> Result<Json<Value>, ErrorData> {
@@ -1202,7 +1705,7 @@ impl Spacedeck {
             names.join(", ")
         );
         if let Some(plan) = self.gate(&crate::state::Gate {
-            face: Face::Mcp,
+            face: self.face(),
             action: "job_cancel",
             token: args.plan_token.as_deref(),
             summary: &summary,
@@ -1238,7 +1741,7 @@ impl Spacedeck {
             }));
         }
         self.record(
-            &AuditEntry::new(Face::Mcp, "job_cancel")
+            &AuditEntry::new(self.face(), "job_cancel")
                 .hosts(names.clone())
                 .argv([what.clone()]),
         );
@@ -1256,7 +1759,10 @@ impl Spacedeck {
 
     /// Execute a named sync profile.
     #[rmcp::tool(annotations(read_only_hint = false, destructive_hint = true))]
-    async fn sync(&self, Parameters(args): Parameters<SyncArgs>) -> Result<Json<Value>, ErrorData> {
+    pub(crate) async fn sync(
+        &self,
+        Parameters(args): Parameters<SyncArgs>,
+    ) -> Result<Json<Value>, ErrorData> {
         let profile = spacedeck::sync::lookup(&self.config().sync, &args.profile)
             .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
         let expression = profile
@@ -1273,7 +1779,7 @@ impl Spacedeck {
             names.join(", ")
         );
         if let Some(plan) = self.gate(&crate::state::Gate {
-            face: Face::Mcp,
+            face: self.face(),
             action: "sync",
             token: args.plan_token.as_deref(),
             summary: &summary,
@@ -1311,7 +1817,7 @@ impl Spacedeck {
             }));
         }
         self.record(
-            &AuditEntry::new(Face::Mcp, "sync")
+            &AuditEntry::new(self.face(), "sync")
                 .on(&expression)
                 .hosts(names)
                 .argv([args.profile.clone()]),
@@ -1598,7 +2104,37 @@ fn client_record(info: &rmcp::model::InitializeRequestParams) -> spacedeck::audi
         version: info.client_info.version.clone(),
         protocol: protocol.to_string(),
         extensions,
+        capabilities: declared_capabilities(&info.capabilities),
     }
+}
+
+/// What a client said it can be asked to do, as a sorted list of names.
+///
+/// Only the capabilities a server can act on are listed, and each is named as
+/// the wire names it, dotted where the capability has a shape beneath it:
+/// `elicitation.form` is the one the plan gate needs to have seen before it
+/// can become a dialog rather than a convention. `experimental` is not
+/// listed — it carries whatever a client wants and has no agreed meaning — and
+/// neither are the extensions, which have a field of their own.
+fn declared_capabilities(capabilities: &rmcp::model::ClientCapabilities) -> Vec<String> {
+    let mut declared = Vec::new();
+    if let Some(elicitation) = &capabilities.elicitation {
+        declared.push("elicitation".to_owned());
+        if elicitation.form.is_some() {
+            declared.push("elicitation.form".to_owned());
+        }
+        if elicitation.url.is_some() {
+            declared.push("elicitation.url".to_owned());
+        }
+    }
+    if capabilities.roots.is_some() {
+        declared.push("roots".to_owned());
+    }
+    if capabilities.sampling.is_some() {
+        declared.push("sampling".to_owned());
+    }
+    declared.sort();
+    declared
 }
 
 /// Serves over stdio until the client disconnects.

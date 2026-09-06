@@ -609,7 +609,7 @@ struct StatusArgs {
     idle: Option<String>,
 
     /// Utilisation at or under this percentage counts as idle.
-    #[arg(long, value_name = "PCT", default_value_t = 5)]
+    #[arg(long, value_name = "PCT", default_value_t = spacedeck::ring::DEFAULT_IDLE_THRESHOLD)]
     idle_threshold: u32,
 
     /// Print the last sweep's one-line summary from the ring, without asking
@@ -658,7 +658,7 @@ struct WakeArgs {
 #[derive(Debug, Args)]
 struct LedgerArgs {
     /// How many days back to total, today included.
-    #[arg(long, default_value_t = 30, value_name = "N")]
+    #[arg(long, default_value_t = spacedeck::ledger::DEFAULT_DAYS, value_name = "N")]
     days: u32,
 
     /// What to total by.
@@ -1717,28 +1717,18 @@ fn gpus_idle(
                 .to_owned(),
         );
     };
-    let now = spacedeck::ring::now_unix_ms();
-    let window_ms = u64::try_from(window.as_millis()).unwrap_or(u64::MAX);
-    let mut damaged = 0_usize;
-    let rows: Vec<output::IdleRow> = hosts
-        .iter()
-        .map(|host| {
-            let (all, skipped) = ring.read_counted(&host.name);
-            damaged += skipped;
-            let floor = now.saturating_sub(window_ms);
-            let points: Vec<spacedeck::ring::Point> =
-                all.into_iter().filter(|p| p.at >= floor).collect();
-            output::IdleRow {
-                host: host.name.clone(),
-                samples: points.iter().filter(|p| p.reachable).count(),
-                idle: spacedeck::ring::idle_gpus(&points, args.idle_threshold),
-            }
-        })
-        .collect();
+    let names: Vec<String> = hosts.iter().map(|h| h.name.clone()).collect();
+    let report = spacedeck::ring::idle_over(
+        &ring,
+        &names,
+        u64::try_from(window.as_millis()).unwrap_or(u64::MAX),
+        args.idle_threshold,
+        spacedeck::ring::now_unix_ms(),
+    );
     // Idleness is a claim about what the ring saw. A host whose file has lost
     // lines saw less than it says, and the reader is told which file.
-    note_skipped_lines(damaged, ring.dir());
-    output::idle(cli.json, &rows, window, args.idle_threshold);
+    note_skipped_lines(report.skipped, ring.dir());
+    output::idle(cli.json, &report.hosts, window, args.idle_threshold);
     Ok(ExitCode::Success)
 }
 
@@ -2019,40 +2009,27 @@ async fn cmd_tail(cli: &Cli, args: &job_cmds::LogArgs) -> Result<ExitCode, Strin
 async fn cmd_wake(cli: &Cli, args: &WakeArgs) -> Result<ExitCode, String> {
     let (config, _) = load(cli)?;
     let hosts = hosts_matching(cli, &args.set)?;
-    // Every target needs a `mac`, and the refusal names the ones without
-    // before anything is sent: half a fleet woken is a surprise, not a result.
-    let missing: Vec<&str> = hosts
-        .iter()
-        .filter(|h| h.mac.is_none())
-        .map(|h| h.name.as_str())
-        .collect();
-    if !missing.is_empty() {
-        return Err(format!(
-            "no mac for {}: `wake` needs `mac = \"..\"` on the host in the inventory",
-            missing.join(", ")
-        ));
-    }
-    let mut packets = Vec::with_capacity(hosts.len());
-    for host in &hosts {
-        let mac = spacedeck::wake::parse_mac(host.mac.as_deref().unwrap_or_default())
-            .map_err(|e| format!("{}: {e}", host.name))?;
-        packets.push((host.name.clone(), spacedeck::wake::magic_packet(mac)));
-    }
+    // Every target is checked before anything is sent: half a fleet woken is a
+    // surprise, not a result, so the refusal names the hosts it could not do.
+    let packets = spacedeck::wake::packets_for(&hosts).map_err(|e| e.to_string())?;
 
     // From here, always: the packet is harmless where it cannot reach.
-    let mut local: Vec<(String, Option<String>)> = Vec::new();
-    for (name, packet) in &packets {
-        local.push((
-            name.clone(),
-            spacedeck::wake::send_broadcast(packet)
-                .err()
-                .map(|e| e.to_string()),
-        ));
-    }
+    let local = spacedeck::wake::send_locally(&packets);
 
     // And through the relays, when named.
     let relayed = match &args.via {
-        Some(via) => relay_wake(cli, &config, via, &packets).await?,
+        Some(via) => {
+            let peers = exec_hosts_matching(cli, via)?;
+            let transport = transport(&config, false);
+            let options = RunOptions {
+                max_concurrent: config.defaults.max_concurrent,
+                timeout: config.defaults.connect_timeout,
+                ..RunOptions::default()
+            };
+            spacedeck::wake::through_relays(&transport, &peers, &packets, &options)
+                .await
+                .map_err(|e| e.to_string())?
+        }
         None => Vec::new(),
     };
 
@@ -2081,49 +2058,6 @@ async fn cmd_wake(cli: &Cli, args: &WakeArgs) -> Result<ExitCode, String> {
         code == ExitCode::Success,
     );
     Ok(code)
-}
-
-/// Sends every packet through every relay, refusing a relay without a sender.
-async fn relay_wake(
-    cli: &Cli,
-    config: &spacedeck::Config,
-    via: &str,
-    packets: &[(String, Vec<u8>)],
-) -> Result<Vec<HostResult>, String> {
-    let peers = exec_hosts_matching(cli, via)?;
-    let transport = transport(config, false);
-    for peer in &peers {
-        let caps = capability::probe(&transport, peer)
-            .await
-            .map_err(|e| format!("{}: {e}", peer.name))?;
-        if caps.lacks("python3") {
-            return Err(format!(
-                "{} has no python3, which is the sender a relay needs; wake through another \
-                 peer or install it there",
-                peer.name
-            ));
-        }
-    }
-    let options = RunOptions {
-        max_concurrent: config.defaults.max_concurrent,
-        timeout: config.defaults.connect_timeout,
-        ..RunOptions::default()
-    };
-    let mut relayed = Vec::new();
-    for (_, packet) in packets {
-        let script = spacedeck::wake::relay_script(packet);
-        let results = exec::run(
-            &transport,
-            &peers,
-            &script,
-            &WireCommand::default(),
-            &options,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-        relayed.extend(results);
-    }
-    Ok(relayed)
 }
 
 /// `spacedeck plans`.
@@ -2409,94 +2343,6 @@ fn cancel_selector(args: &job_cmds::CancelArgs) -> String {
 ///
 /// An audit log that exists and cannot be read. A log that does not exist is an
 /// empty history, not a failure: a fleet nobody has mutated yet has none.
-/// What a record asks to be re-run as.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Replay {
-    /// A `run`, with everything the record carried.
-    Run {
-        on: String,
-        argv: Vec<String>,
-        cwd: Option<String>,
-        env: Vec<String>,
-        script: Option<std::path::PathBuf>,
-    },
-    /// A `submit` of the manifest at this path, whose digest must still match.
-    Submit {
-        on: Option<String>,
-        manifest: std::path::PathBuf,
-        digest: String,
-    },
-}
-
-/// Reads a record back into the call that produced it, or says why it cannot.
-///
-/// Pure, so the refusals can be tested without a log: a record with no id, a
-/// script that came in as a body, a `submit` from before the digest was kept,
-/// and every verb that is not `run` or `submit`.
-fn replay_of(entry: &AuditEntry) -> Result<Replay, String> {
-    if entry.id.is_empty() {
-        return Err("this record predates record ids and cannot be replayed by name".to_owned());
-    }
-    match entry.action.as_str() {
-        "run" => {
-            if entry.argv.len() == 2 && entry.argv[0] == "--script" && entry.argv[1] == "inline" {
-                return Err(format!(
-                    "record {} ran a script that arrived as a body over the {} face; the body was \
-                     never recorded, so there is nothing to replay",
-                    entry.id,
-                    match entry.face {
-                        Face::Mcp => "MCP",
-                        Face::Server => "HTTP",
-                        Face::Cli => "CLI",
-                        Face::Tui => "cockpit",
-                    }
-                ));
-            }
-            let on = entry
-                .on
-                .clone()
-                .ok_or_else(|| format!("record {} names no host set", entry.id))?;
-            let script = entry.script.clone().map(std::path::PathBuf::from);
-            let argv = if script.is_some() {
-                Vec::new()
-            } else {
-                entry.argv.clone()
-            };
-            if script.is_none() && argv.is_empty() {
-                return Err(format!("record {} carries no command", entry.id));
-            }
-            Ok(Replay::Run {
-                on,
-                argv,
-                cwd: entry.cwd.clone(),
-                env: entry.env.clone(),
-                script,
-            })
-        }
-        "submit" => {
-            let Some(path) = entry.argv.first() else {
-                return Err(format!("record {} names no manifest", entry.id));
-            };
-            let Some(digest) = entry.digest.clone() else {
-                return Err(format!(
-                    "record {} predates the manifest digest, so a replay could not tell whether \
-                     {path} is still the file it submitted",
-                    entry.id
-                ));
-            };
-            Ok(Replay::Submit {
-                on: entry.on.clone(),
-                manifest: std::path::PathBuf::from(path),
-                digest,
-            })
-        }
-        other => Err(format!(
-            "record {} is a `{other}`; only `run` and `submit` records replay",
-            entry.id
-        )),
-    }
-}
-
 /// `history`, or `history --replay`.
 async fn cmd_history_or_replay(cli: &Cli, args: &HistoryArgs) -> Result<ExitCode, String> {
     match &args.replay {
@@ -2510,33 +2356,14 @@ async fn cmd_replay(cli: &Cli, args: &HistoryArgs, id: &str) -> Result<ExitCode,
     let Some(log) = AuditLog::discover() else {
         return Err("no home directory, so there is no audit log to read".to_owned());
     };
-    let actor = std::env::var("USER").unwrap_or_default();
-    let matches = log
-        .read(usize::MAX, &|entry| {
-            (args.all_actors || actor.is_empty() || entry.actor == actor)
-                && !entry.id.is_empty()
-                && entry.id.starts_with(id)
-        })
-        .map_err(|e| format!("could not read {}: {e}", log.path().display()))?;
-    let entry = match matches.as_slice() {
-        [one] => one,
-        [] => {
-            return Err(format!(
-                "no record with id {id} in {}",
-                log.path().display()
-            ))
-        }
-        many => {
-            let ids: Vec<&str> = many.iter().map(|e| e.id.as_str()).take(5).collect();
-            return Err(format!(
-                "{id} names {} records; give more of the id: {}",
-                many.len(),
-                ids.join(", ")
-            ));
-        }
+    let actor = if args.all_actors {
+        String::new()
+    } else {
+        std::env::var("USER").unwrap_or_default()
     };
-    match replay_of(entry)? {
-        Replay::Run {
+    let entry = &spacedeck::audit::find_record(&log, id, &actor)?;
+    match spacedeck::audit::replay_of(entry)? {
+        spacedeck::audit::Replay::Run {
             on,
             argv,
             cwd,
@@ -2564,7 +2391,7 @@ async fn cmd_replay(cli: &Cli, args: &HistoryArgs, id: &str) -> Result<ExitCode,
             };
             cmd_run(cli, &run).await
         }
-        Replay::Submit {
+        spacedeck::audit::Replay::Submit {
             on,
             manifest,
             digest,
@@ -2774,115 +2601,5 @@ fn report(cli: &Cli, command: &str, results: Vec<HostResult>, no_fold: bool) {
         }
     } else {
         output::human(&results, no_fold);
-    }
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod replay_tests {
-    use super::*;
-
-    #[test]
-    fn a_run_record_replays_with_everything_it_carried() {
-        let entry = AuditEntry::new(Face::Cli, "run")
-            .on("@work")
-            .argv(["uname", "-m"])
-            .cwd(Some("/tmp".to_owned()))
-            .env(["TOKEN"]);
-        assert_eq!(
-            replay_of(&entry).unwrap(),
-            Replay::Run {
-                on: "@work".to_owned(),
-                argv: vec!["uname".to_owned(), "-m".to_owned()],
-                cwd: Some("/tmp".to_owned()),
-                env: vec!["TOKEN".to_owned()],
-                script: None,
-            }
-        );
-    }
-
-    /// The cockpit's `run` recorded only the expression, the hosts and the
-    /// argv, so replaying one from `history` re-ran it in the wrong directory
-    /// and without the credentials it was given. `AuditEntry::for_run` names
-    /// every field a replay needs, so a face has to say `None` on purpose.
-    #[test]
-    fn a_cockpit_run_replays_with_its_directory_and_its_environment() {
-        let hosts = vec!["edge".to_owned()];
-        let argv = vec!["python".to_owned(), "train.py".to_owned()];
-        let env = vec!["WANDB_API_KEY".to_owned()];
-        let entry = AuditEntry::for_run(spacedeck::audit::RunRecord {
-            face: Face::Tui,
-            on: "@work",
-            hosts: &hosts,
-            argv: &argv,
-            cwd: Some("/srv/work"),
-            env: &env,
-            script: None,
-            replay_of: None,
-        });
-        assert_eq!(
-            replay_of(&entry).unwrap(),
-            Replay::Run {
-                on: "@work".to_owned(),
-                argv,
-                cwd: Some("/srv/work".to_owned()),
-                env,
-                script: None,
-            }
-        );
-        // The names are recorded and the values are not: a secret never enters
-        // this file.
-        assert!(!serde_json::to_string(&entry).unwrap().contains("secret"));
-    }
-
-    #[test]
-    fn a_script_from_a_file_replays_by_path_and_a_body_is_refused_by_name() {
-        let from_file = AuditEntry::new(Face::Cli, "run")
-            .on("edge")
-            .argv(["--script", "deploy.sh"])
-            .script(Some("deploy.sh".to_owned()));
-        match replay_of(&from_file).unwrap() {
-            Replay::Run { argv, script, .. } => {
-                assert!(argv.is_empty());
-                assert_eq!(script, Some(std::path::PathBuf::from("deploy.sh")));
-            }
-            other @ Replay::Submit { .. } => panic!("{other:?}"),
-        }
-        let inline = AuditEntry::new(Face::Mcp, "run")
-            .on("edge")
-            .argv(["--script", "inline"]);
-        let why = replay_of(&inline).unwrap_err();
-        assert!(
-            why.contains("MCP face") && why.contains("never recorded"),
-            "{why}"
-        );
-    }
-
-    #[test]
-    fn a_submit_needs_its_digest_and_other_verbs_do_not_replay() {
-        let old = AuditEntry::new(Face::Cli, "submit")
-            .on("@queues")
-            .argv(["sweep.toml"]);
-        assert!(replay_of(&old)
-            .unwrap_err()
-            .contains("predates the manifest digest"));
-        let with = old.clone().digest(Some("abc".to_owned()));
-        assert_eq!(
-            replay_of(&with).unwrap(),
-            Replay::Submit {
-                on: Some("@queues".to_owned()),
-                manifest: std::path::PathBuf::from("sweep.toml"),
-                digest: "abc".to_owned(),
-            }
-        );
-        let cancel = AuditEntry::new(Face::Cli, "cancel").argv(["sd-1"]);
-        assert!(replay_of(&cancel)
-            .unwrap_err()
-            .contains("only `run` and `submit`"));
-        let mut unnamed = AuditEntry::new(Face::Cli, "run").on("edge").argv(["true"]);
-        unnamed.id.clear();
-        assert!(replay_of(&unnamed)
-            .unwrap_err()
-            .contains("predates record ids"));
     }
 }

@@ -357,11 +357,13 @@ mod tests {
         let page = McpReference.render().unwrap();
         let rows = page.lines().filter(|line| line.starts_with("| [`")).count();
         // A count rather than a list, so adding a tool is one number and
-        // forgetting to add one is a failure. The catalog is the MCP spec's, and the five
+        // forgetting to add one is a failure. The catalog is the MCP spec's, and the
         // most recent entries closed the parity gap that page named: an agent
         // could not ask whether a host can run jobs, could not get back to a
-        // drain it lost, and could not see or withdraw a plan it had issued.
-        assert_eq!(rows, 16, "one row per tool, each on its own line:\n{page}");
+        // drain it lost, could not see or withdraw a plan it had issued, and
+        // then could not read the ledger, ask which cards had been idle,
+        // wake a host that was off, or run a record again.
+        assert_eq!(rows, 21, "one row per tool, each on its own line:\n{page}");
         assert_eq!(
             first_sentence("Placement candidates.\nNamed for capacity. Because."),
             "Placement candidates."

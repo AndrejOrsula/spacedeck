@@ -102,6 +102,13 @@ impl Point {
 /// How many points a trend column shows.
 pub const TREND_POINTS: usize = 12;
 
+/// The utilisation a card must have stayed at or under to count as idle.
+///
+/// Five percent rather than zero: a card with a display attached, or one
+/// running the driver's own housekeeping, reads a percent or two while nobody
+/// is using it.
+pub const DEFAULT_IDLE_THRESHOLD: u32 = 5;
+
 /// A GPU that stayed idle through a window.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdleGpu {
@@ -249,6 +256,56 @@ pub fn now_unix_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// One host's idleness over a window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdleHost {
+    /// The host the ring was read for.
+    pub host: String,
+    /// How many of the window's samples reached it, which is what the verdict
+    /// rests on: a host the sweep could not reach contributes no evidence.
+    pub samples: usize,
+    /// The cards that stayed under the threshold for every one of them.
+    pub idle: Vec<IdleGpu>,
+}
+
+/// What the ring says about a set of hosts over a window.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdleReport {
+    /// One row per host asked about, in the order they were given.
+    pub hosts: Vec<IdleHost>,
+    /// Lines nothing could parse, across every file read.
+    ///
+    /// Idleness is a claim about what the ring saw, and a file that has lost
+    /// lines saw less than it says. Carried rather than swallowed so a face
+    /// can say which file.
+    pub skipped: usize,
+}
+
+/// Which cards stayed idle through the last `window_ms` for each of `hosts`.
+#[cfg(feature = "system")]
+#[must_use]
+pub fn idle_over(
+    ring: &Ring,
+    hosts: &[String],
+    window_ms: u64,
+    threshold: u32,
+    now_unix_ms: u64,
+) -> IdleReport {
+    let floor = now_unix_ms.saturating_sub(window_ms);
+    let mut report = IdleReport::default();
+    for host in hosts {
+        let (all, skipped) = ring.read_counted(host);
+        report.skipped += skipped;
+        let points: Vec<Point> = all.into_iter().filter(|p| p.at >= floor).collect();
+        report.hosts.push(IdleHost {
+            host: host.clone(),
+            samples: points.iter().filter(|p| p.reachable).count(),
+            idle: idle_gpus(&points, threshold),
+        });
+    }
+    report
 }
 
 /// The ring on disk: one NDJSON file per host, capped at `keep` points.

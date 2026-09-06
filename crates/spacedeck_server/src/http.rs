@@ -36,6 +36,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use rmcp::handler::server::wrapper::Parameters;
 use serde::Deserialize;
 use serde_json::json;
 use spacedeck::audit::{AuditEntry, Face};
@@ -206,6 +207,98 @@ struct RunBody {
     plan_token: Option<String>,
 }
 
+/// Query parameters for the session list.
+#[derive(Debug, Deserialize)]
+struct SessionsQuery {
+    hosts: Option<String>,
+    include_exited: Option<bool>,
+}
+
+/// Query parameters for a session peek.
+#[derive(Debug, Deserialize)]
+struct PeekQuery {
+    backend: Option<String>,
+    lines: Option<u32>,
+}
+
+/// Query parameters for the history read.
+#[derive(Debug, Deserialize)]
+struct HistoryQuery {
+    limit: Option<usize>,
+    host: Option<String>,
+    action: Option<String>,
+    plans: Option<bool>,
+    all_actors: Option<bool>,
+}
+
+/// Query parameters for the ledger totals.
+#[derive(Debug, Deserialize)]
+struct LedgerQuery {
+    days: Option<u32>,
+    by: Option<String>,
+}
+
+/// Query parameters for the idle read.
+#[derive(Debug, Deserialize)]
+struct GpusIdleQuery {
+    hosts: Option<String>,
+    window: Option<String>,
+    threshold: Option<u32>,
+}
+
+/// Query parameters for the self-check.
+#[derive(Debug, Deserialize)]
+struct DoctorQuery {
+    probe: Option<bool>,
+}
+
+/// The body of a cancel. The job is in the path.
+#[derive(Debug, Deserialize)]
+struct CancelBody {
+    hosts: Option<String>,
+    grace_secs: Option<u32>,
+    plan_token: Option<String>,
+}
+
+/// The body of a submit.
+#[derive(Debug, Deserialize)]
+struct SubmitBody {
+    /// The manifest, as inline TOML.
+    manifest: String,
+    drain: Option<bool>,
+    /// Required, as on the MCP face: a retry after a timeout is the ordinary
+    /// case, and without a token the retry places the work twice.
+    idempotency_token: String,
+    hosts: Option<String>,
+    plan_token: Option<String>,
+}
+
+/// The body of a resume.
+#[derive(Debug, Deserialize)]
+struct ResumeBody {
+    manifest_id: String,
+    hosts: Option<String>,
+    plan: Option<bool>,
+    plan_token: Option<String>,
+}
+
+/// The body of a sync.
+#[derive(Debug, Deserialize)]
+struct SyncBody {
+    profile: String,
+    /// Report what would transfer and move nothing.
+    plan: Option<bool>,
+    plan_token: Option<String>,
+}
+
+/// The body of a wake.
+#[derive(Debug, Deserialize)]
+struct WakeBody {
+    hosts: String,
+    via: Option<String>,
+    plan_token: Option<String>,
+}
+
 /// The cockpit shell, compiled in.
 ///
 /// Embedded rather than read from disk so that `spacedeck serve` is still one
@@ -296,10 +389,30 @@ pub fn router_with_cockpit(
         .route("/api/v1/fleet", get(fleet))
         .route("/api/v1/jobs", get(jobs))
         .route("/api/v1/jobs/{id}/logs", get(logs))
-        .route("/api/v1/sync", get(sync_profiles))
+        .route("/api/v1/sync", get(sync_profiles).post(run_sync))
         .route("/api/v1/schema", get(schema))
         .route("/api/v1/run", post(run))
         .route("/api/v1/events", get(events))
+        // The routes the cockpit's `FleetOps` asks for. Each is an
+        // adapter over the tool of the same name — one implementation, two
+        // doors — and each notes its use under `Face::Server`, so a month of
+        // phone use is a month the counter can read.
+        .route("/api/v1/free", get(free))
+        .route("/api/v1/ping/{host}", get(ping))
+        .route("/api/v1/hosts/{host}", get(host_detail))
+        .route("/api/v1/jobs/{id}", get(job_detail))
+        .route("/api/v1/sessions", get(sessions))
+        .route("/api/v1/sessions/{host}/{session}", get(peek))
+        .route("/api/v1/history", get(history))
+        .route("/api/v1/ledger", get(ledger))
+        .route("/api/v1/doctor", get(doctor))
+        .route("/api/v1/gpus/idle", get(gpus_idle))
+        .route("/api/v1/plans", get(plans))
+        .route("/api/v1/plans/{token}/revoke", post(revoke_plan))
+        .route("/api/v1/jobs/{id}/cancel", post(cancel_job))
+        .route("/api/v1/submit", post(submit))
+        .route("/api/v1/resume", post(resume))
+        .route("/api/v1/wake", post(wake))
         .with_state(api.clone());
 
     mount_mcp(router, api)
@@ -701,6 +814,330 @@ async fn run(State(api): State<Api>, headers: HeaderMap, Json(body): Json<RunBod
     Json(spacedeck::contract::Envelope::new("run", results)).into_response()
 }
 
+/// Runs one of the MCP face's tools as an HTTP route.
+///
+/// The whole of the parity: a route is the tool of the same name, entered
+/// under `Face::Server` so the trail and the counter say which door was used,
+/// with the tool's refusal read back as this face's own. What each handler
+/// below adds is the shape of the request — a path segment, a query, a body —
+/// which is the only thing that genuinely differs between the two.
+async fn served<F>(api: &Api, verb: &str, call: F) -> Response
+where
+    F: std::future::Future<
+        Output = Result<rmcp::handler::server::wrapper::Json<serde_json::Value>, rmcp::ErrorData>,
+    >,
+{
+    api.deck.note_usage(Face::Server, verb);
+    match crate::state::FACE.scope(Face::Server, call).await {
+        Ok(rmcp::handler::server::wrapper::Json(body)) => {
+            // A plan is not a result: the gate answers 202 over this face, as
+            // `POST /api/v1/run` already did, so a client can branch on the
+            // status before it parses anything.
+            if body.get("confirmation_required") == Some(&json!(true)) {
+                (StatusCode::ACCEPTED, Json(body)).into_response()
+            } else {
+                Json(body).into_response()
+            }
+        }
+        Err(error) => FaceError::from(error).into_response(),
+    }
+}
+
+/// Free capacity per host: a lease fact, not a telemetry one.
+async fn free(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Query(query): Query<HostsQuery>,
+) -> Response {
+    if let Err(response) = authorised(&headers, &api.token) {
+        return *response;
+    }
+    let args = crate::mcp::FreeSlotsArgs {
+        hosts: query.hosts,
+        require: None,
+        min_free_mem_mb: None,
+    };
+    served(&api, "free", api.deck.free_slots(Parameters(args))).await
+}
+
+/// One host's reachability, as the fleet sweep sees it.
+async fn ping(State(api): State<Api>, headers: HeaderMap, Path(host): Path<String>) -> Response {
+    if let Err(response) = authorised(&headers, &api.token) {
+        return *response;
+    }
+    let args = crate::mcp::HostsArgs { hosts: Some(host) };
+    served(&api, "ping", api.deck.fleet_status(Parameters(args))).await
+}
+
+/// What the capability probe says about one host.
+async fn host_detail(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path(host): Path<String>,
+) -> Response {
+    if let Err(response) = authorised(&headers, &api.token) {
+        return *response;
+    }
+    let args = crate::mcp::ConfigCheckArgs { hosts: Some(host) };
+    served(&api, "host", api.deck.config_check(Parameters(args))).await
+}
+
+/// One job's record, wherever on the fleet it is.
+async fn job_detail(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<HostsQuery>,
+) -> Response {
+    if let Err(response) = authorised(&headers, &api.token) {
+        return *response;
+    }
+    let args = crate::mcp::JobStatusArgs {
+        job_id: Some(id),
+        manifest_id: None,
+        gang_id: None,
+        hosts: query.hosts,
+    };
+    served(&api, "job", api.deck.job_status(Parameters(args))).await
+}
+
+/// The terminal sessions on every host in the set.
+async fn sessions(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Query(query): Query<SessionsQuery>,
+) -> Response {
+    if let Err(response) = authorised(&headers, &api.token) {
+        return *response;
+    }
+    let args = crate::mcp::ListSessionsArgs {
+        hosts: query.hosts,
+        include_exited: query.include_exited,
+    };
+    served(&api, "sessions", api.deck.list_sessions(Parameters(args))).await
+}
+
+/// One session's visible pane, without attaching to it.
+async fn peek(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path((host, session)): Path<(String, String)>,
+    Query(query): Query<PeekQuery>,
+) -> Response {
+    if let Err(response) = authorised(&headers, &api.token) {
+        return *response;
+    }
+    let args = crate::mcp::PeekSessionArgs {
+        host,
+        session,
+        backend: query.backend,
+        lines: query.lines,
+    };
+    served(&api, "peek", api.deck.peek_session(Parameters(args))).await
+}
+
+/// What was run against this fleet, newest first.
+async fn history(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Query(query): Query<HistoryQuery>,
+) -> Response {
+    if let Err(response) = authorised(&headers, &api.token) {
+        return *response;
+    }
+    let args = crate::mcp::HistoryArgs {
+        limit: query.limit,
+        host: query.host,
+        action: query.action,
+        plans: query.plans,
+        all_actors: query.all_actors,
+    };
+    api.deck.note_usage(Face::Server, "history");
+    match crate::state::FACE
+        .scope(Face::Server, async { api.deck.history(Parameters(args)) })
+        .await
+    {
+        Ok(rmcp::handler::server::wrapper::Json(body)) => Json(body).into_response(),
+        Err(error) => FaceError::from(error).into_response(),
+    }
+}
+
+/// Slot-hours by manifest, actor or host.
+async fn ledger(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Query(query): Query<LedgerQuery>,
+) -> Response {
+    if let Err(response) = authorised(&headers, &api.token) {
+        return *response;
+    }
+    let args = crate::mcp::LedgerArgs {
+        days: query.days,
+        by: query.by,
+    };
+    served(&api, "ledger", api.deck.ledger(Parameters(args))).await
+}
+
+/// Why this machine cannot do what it is being asked to do.
+async fn doctor(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Query(query): Query<DoctorQuery>,
+) -> Response {
+    if let Err(response) = authorised(&headers, &api.token) {
+        return *response;
+    }
+    let args = crate::mcp::DoctorArgs { probe: query.probe };
+    served(&api, "doctor", api.deck.doctor(Parameters(args))).await
+}
+
+/// The cards the telemetry ring saw idle for a whole window.
+async fn gpus_idle(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Query(query): Query<GpusIdleQuery>,
+) -> Response {
+    if let Err(response) = authorised(&headers, &api.token) {
+        return *response;
+    }
+    let args = crate::mcp::GpusIdleArgs {
+        hosts: query.hosts,
+        window: query.window,
+        threshold: query.threshold,
+    };
+    served(&api, "gpus_idle", api.deck.gpus_idle(Parameters(args))).await
+}
+
+/// The plan tokens this fleet has minted and not yet consumed.
+async fn plans(State(api): State<Api>, headers: HeaderMap) -> Response {
+    if let Err(response) = authorised(&headers, &api.token) {
+        return *response;
+    }
+    api.deck.note_usage(Face::Server, "plans");
+    match crate::state::FACE
+        .scope(Face::Server, async { api.deck.plans_list() })
+        .await
+    {
+        Ok(rmcp::handler::server::wrapper::Json(body)) => Json(body).into_response(),
+        Err(error) => FaceError::from(error).into_response(),
+    }
+}
+
+/// Withdraw a plan token before it is used or expires.
+async fn revoke_plan(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path(token): Path<String>,
+) -> Response {
+    if let Err(response) = authorised(&headers, &api.token) {
+        return *response;
+    }
+    api.deck.note_usage(Face::Server, "plans revoke");
+    let args = crate::mcp::PlansRevokeArgs { plan_token: token };
+    // No gate of its own: revoking removes an authorisation, so the failure
+    // mode is that something does not happen.
+    let rmcp::handler::server::wrapper::Json(body) = crate::state::FACE
+        .scope(Face::Server, async {
+            api.deck.plans_revoke(Parameters(args))
+        })
+        .await;
+    Json(body).into_response()
+}
+
+/// Stop a job, killing its whole process group.
+async fn cancel_job(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<CancelBody>,
+) -> Response {
+    if let Err(response) = authorised(&headers, &api.token) {
+        return *response;
+    }
+    let args = crate::mcp::JobCancelArgs {
+        job_id: Some(id),
+        manifest_id: None,
+        gang_id: None,
+        hosts: body.hosts,
+        grace_secs: body.grace_secs,
+        plan_token: body.plan_token,
+    };
+    served(&api, "job_cancel", api.deck.job_cancel(Parameters(args))).await
+}
+
+/// Queue a manifest's jobs onto the fleet.
+async fn submit(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Json(body): Json<SubmitBody>,
+) -> Response {
+    if let Err(response) = authorised(&headers, &api.token) {
+        return *response;
+    }
+    let args = crate::mcp::SubmitArgs {
+        manifest: body.manifest,
+        drain: body.drain,
+        idempotency_token: body.idempotency_token,
+        hosts: body.hosts,
+        plan_token: body.plan_token,
+    };
+    served(&api, "submit", api.deck.submit(Parameters(args))).await
+}
+
+/// Re-adopt a half-drained manifest and place what fits.
+async fn resume(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Json(body): Json<ResumeBody>,
+) -> Response {
+    if let Err(response) = authorised(&headers, &api.token) {
+        return *response;
+    }
+    let args = crate::mcp::ResumeArgs {
+        manifest_id: body.manifest_id,
+        hosts: body.hosts,
+        plan: body.plan,
+        plan_token: body.plan_token,
+    };
+    served(&api, "resume", api.deck.resume(Parameters(args))).await
+}
+
+/// Execute a named sync profile, or plan it.
+async fn run_sync(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Json(body): Json<SyncBody>,
+) -> Response {
+    if let Err(response) = authorised(&headers, &api.token) {
+        return *response;
+    }
+    if body.plan.unwrap_or(false) {
+        let args = crate::mcp::SyncArgs {
+            profile: body.profile,
+            plan_token: None,
+        };
+        return served(&api, "sync_plan", api.deck.sync_plan(Parameters(args))).await;
+    }
+    let args = crate::mcp::SyncArgs {
+        profile: body.profile,
+        plan_token: body.plan_token,
+    };
+    served(&api, "sync", api.deck.sync(Parameters(args))).await
+}
+
+/// Wake hosts that are off.
+async fn wake(State(api): State<Api>, headers: HeaderMap, Json(body): Json<WakeBody>) -> Response {
+    if let Err(response) = authorised(&headers, &api.token) {
+        return *response;
+    }
+    let args = crate::mcp::WakeArgs {
+        hosts: body.hosts,
+        via: body.via,
+        plan_token: body.plan_token,
+    };
+    served(&api, "wake", api.deck.wake(Parameters(args))).await
+}
+
 /// The event stream the cockpit subscribes to.
 ///
 /// NDJSON objects over a WebSocket, one per message, matching the core's
@@ -708,20 +1145,53 @@ async fn run(State(api): State<Api>, headers: HeaderMap, Json(body): Json<RunBod
 /// events exist only while it runs, which is why the intended deployment is an
 /// always-on host rather than a laptop.
 async fn events(State(api): State<Api>, headers: HeaderMap, upgrade: WebSocketUpgrade) -> Response {
-    if let Err(response) = authorised(&headers, &api.token) {
-        return *response;
-    }
-    upgrade.on_upgrade(move |socket| stream_events(api, socket))
+    // A browser cannot put a header on an upgrade — `WebSocket` takes a URL
+    // and nothing else — so the cockpit this route was written for could not
+    // authenticate to it at all, and the route had no consumer. The header is
+    // still honoured, for the clients that can send one; anything else sends
+    // the token as its first frame and gets nothing until it does.
+    let pre_authorised = authorised(&headers, &api.token).is_ok();
+    upgrade.on_upgrade(move |socket| stream_events(api, socket, pre_authorised))
 }
 
-async fn stream_events(api: Api, mut socket: axum::extract::ws::WebSocket) {
+/// How long a client has to send its token before the socket is closed.
+///
+/// Short: the frame is the first thing a client sends, and a socket waiting on
+/// one is a socket an unauthenticated party is holding open.
+const TOKEN_FRAME_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+async fn stream_events(api: Api, socket: axum::extract::ws::WebSocket, pre_authorised: bool) {
     use axum::extract::ws::Message;
+    use futures::{SinkExt as _, StreamExt as _};
+
+    // Split, so the socket can be read while it is being written. The first
+    // draft only wrote: a client that went away was noticed a sweep late, a
+    // close frame was never answered, and the token frame below had nowhere
+    // to arrive.
+    let (mut sink, mut stream) = socket.split();
+
+    if !pre_authorised {
+        let first = tokio::time::timeout(TOKEN_FRAME_DEADLINE, stream.next()).await;
+        // No frame, the wrong kind of frame, or nothing within the deadline:
+        // closed without a word about which it was.
+        let Ok(Some(Ok(Message::Text(offered)))) = first else {
+            let _ = sink.close().await;
+            return;
+        };
+        if !secrets_match(offered.trim(), &api.token) {
+            let _ = sink.close().await;
+            return;
+        }
+    }
 
     let telemetry = api.deck.sampler();
     let Ok(hosts) = api.deck.hosts("@all") else {
         return;
     };
     loop {
+        // The sampler is the process's own, so a second subscriber inside the
+        // cache's window is answered from it rather than costing the fleet a
+        // second sweep.
         let samples = telemetry
             .sample(
                 api.deck.transport(),
@@ -736,11 +1206,20 @@ async fn stream_events(api: Api, mut socket: axum::extract::ws::WebSocket) {
             };
             // A send failure is the client going away, which is the ordinary
             // end of a subscription rather than an error to report.
-            if socket.send(Message::Text(line.into())).await.is_err() {
+            if sink.send(Message::Text(line.into())).await.is_err() {
                 return;
             }
         }
-        tokio::time::sleep(spacedeck::schedule::IDLE_POLL_INTERVAL).await;
+        // Read as well as write, so a close arrives when it is sent rather
+        // than a sweep later. Anything else the client says is ignored: this
+        // socket carries telemetry outward and takes no commands.
+        tokio::select! {
+            frame = stream.next() => match frame {
+                None | Some(Err(_) | Ok(Message::Close(_))) => return,
+                Some(Ok(_)) => {}
+            },
+            () = tokio::time::sleep(spacedeck::schedule::IDLE_POLL_INTERVAL) => {}
+        }
     }
 }
 

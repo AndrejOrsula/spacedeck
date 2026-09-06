@@ -120,7 +120,7 @@ async fn the_streamable_http_face_serves_the_same_catalog() {
     assert_eq!(info.protocol_version, ProtocolVersion::V_2026_07_28);
 
     let tools = client.list_all_tools().await.unwrap();
-    assert_eq!(tools.len(), 16, "the same sixteen tools as over stdio");
+    assert_eq!(tools.len(), 21, "the same twenty-one tools as over stdio");
     assert!(tools.iter().any(|t| t.name == "run"));
 
     // Asked twice, answered in the same order: a client is allowed to cache

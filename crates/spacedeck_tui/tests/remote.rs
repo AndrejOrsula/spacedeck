@@ -175,6 +175,77 @@ async fn the_http_data_source_reads_the_api_this_server_serves() {
     server.abort();
 }
 
+/// Every view the cockpit draws, answered over HTTP.
+///
+/// The backend used to refuse thirteen of its own trait's methods with "not
+/// available from this backend", so a phone could look at the Fleet and Jobs
+/// views and act on nothing. What is checked here is that each one now reaches
+/// a route and comes back with something the view layer can render — against a
+/// fleet of three hosts nobody can reach, which is enough: what a wrong field
+/// name breaks is the decode, not the fleet.
+#[tokio::test]
+async fn every_view_the_cockpit_draws_is_answered_over_http() {
+    let (base, server) = served().await;
+    let ops = HttpOps::new(&base, "test-token").unwrap();
+
+    // Capacity: three hosts, none reachable, so none is a candidate — an
+    // empty map rather than three hosts reported free on the strength of not
+    // knowing.
+    let free = ops.free_slots().await.unwrap();
+    assert!(free.is_empty(), "{free:?}");
+
+    // Sessions: nobody is on any of them, and the count of hosts that could
+    // not be asked travels with the answer.
+    let sessions = ops.sessions().await.unwrap();
+    assert!(sessions.rows.is_empty(), "{sessions:?}");
+    assert_eq!(sessions.unreachable, 3, "{sessions:?}");
+
+    // This machine's own state, which needs no fleet at all.
+    let history = ops.history().await.unwrap();
+    assert!(history.is_empty(), "{history:?}");
+    let plans = ops.plans().await.unwrap();
+    assert!(plans.is_empty(), "{plans:?}");
+
+    // A ping and a host detail name the host they are about.
+    let why = ops.ping("h1").await.unwrap_err();
+    assert!(why.contains("h1"), "{why}");
+    let facts = ops.host_detail("h1").await.unwrap();
+    assert!(!facts.is_empty(), "{facts:?}");
+
+    // The refusals that remain are the server's own sentences, not silence.
+    let why = ops
+        .job_detail("01JQZ0000000000000000000")
+        .await
+        .unwrap_err();
+    assert!(!why.is_empty(), "{why}");
+    let why = ops.peek("h1", "main").await.unwrap_err();
+    assert!(why.contains("h1"), "{why}");
+    let why = ops.resume("nosuch").await.unwrap_err();
+    assert!(!why.is_empty(), "{why}");
+    let why = ops.sync("nosuch", None, true).await.unwrap_err();
+    assert!(why.contains("nosuch"), "{why}");
+
+    // Revoking a token nobody minted is not an error: the caller has the
+    // outcome it wanted.
+    let note = ops.revoke_plan("nosuchtoken").await.unwrap();
+    assert!(!note.is_empty(), "{note}");
+
+    // And a submit wide enough to need confirming comes back as the plan
+    // rather than as a placement.
+    let answer = ops
+        .submit(
+            "[manifest]\nname = \"m\"\non = \"@all\"\n\n[job]\ncommand = [\"true\"]\n",
+            "t1",
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(!answer.is_empty(), "{answer}");
+
+    server.abort();
+}
+
 #[tokio::test]
 async fn a_wrong_token_is_a_sentence_and_not_a_parse_error() {
     let (base, server) = served().await;

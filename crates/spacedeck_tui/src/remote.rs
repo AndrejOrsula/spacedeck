@@ -15,7 +15,10 @@ use crate::ops::OpsFuture;
 use spacedeck::job::JobStatus;
 use spacedeck::telemetry::HostSample;
 
-use crate::ops::{FleetOps, JobRow, Listing, LogChunk, RunAnswer, RunRow, SyncRow, Trends};
+use crate::ops::{
+    CheckRow, FleetOps, HistoryRow, JobDetail, JobRow, LedgerRow, Listing, LogChunk, PlanRow,
+    RunAnswer, RunRow, SessionRow, SyncRow, Trends,
+};
 
 /// A cockpit data source backed by the REST API.
 pub struct HttpOps {
@@ -189,6 +192,27 @@ impl HttpOps {
 
     fn url(&self, path: &str) -> String {
         format!("{}{path}", self.base)
+    }
+
+    /// A JSON POST, read the same way a GET is.
+    async fn post(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let response = self
+            .client
+            .post(self.url(path))
+            .bearer_auth(&self.token)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| describe(&e))?;
+        let status = response.status();
+        let body: serde_json::Value = response.json().await.unwrap_or(serde_json::Value::Null);
+        // A plan is 202, which `interpret` reads as a success — which it is:
+        // the answer to a mutating call that needs confirming is the plan.
+        interpret(status, body)
     }
 
     async fn get(&self, path: &str) -> Result<serde_json::Value, String> {
@@ -383,12 +407,376 @@ impl FleetOps for HttpOps {
 
     fn cancel<'a>(&'a self, job: &'a str) -> OpsFuture<'a, Result<String, String>> {
         Box::pin(async move {
-            // Cancelling over HTTP needs an endpoint that does not exist yet,
-            // and a button that silently does nothing is worse than one that
-            // says why.
-            Err(format!(
-                "cancelling {job} is not available over HTTP yet; use the CLI or the MCP face"
+            let body = self
+                .post(
+                    &format!("/api/v1/jobs/{job}/cancel"),
+                    &serde_json::json!({}),
+                )
+                .await?;
+            // The gate answers here too: a cancel wide enough to need
+            // confirming comes back as a plan, and the cockpit says so rather
+            // than reporting a stop that did not happen.
+            if body["confirmation_required"] == serde_json::json!(true) {
+                return Ok(format!(
+                    "{job}: {}",
+                    body["summary"]
+                        .as_str()
+                        .unwrap_or("needs confirming from a face that can confirm it")
+                ));
+            }
+            let stopped = body["cancelled"].as_array().map_or(0, Vec::len);
+            Ok(format!("{job}: {stopped} job(s) signalled"))
+        })
+    }
+
+    fn free_slots(&self) -> OpsFuture<'_, Result<BTreeMap<String, u32>, String>> {
+        Box::pin(async move {
+            let body = self.get("/api/v1/free").await?;
+            let mut out = BTreeMap::new();
+            for candidate in body["candidates"].as_array().unwrap_or(&Vec::new()) {
+                // A host that could not be asked has no free count: reporting
+                // one as free on the strength of not knowing is how a job gets
+                // placed onto a busy card.
+                let (Some(host), Some(free)) = (
+                    candidate["host"].as_str(),
+                    candidate["free"]
+                        .as_u64()
+                        .and_then(|n| u32::try_from(n).ok()),
+                ) else {
+                    continue;
+                };
+                out.insert(host.to_owned(), free);
+            }
+            Ok(out)
+        })
+    }
+
+    fn ping<'a>(&'a self, host: &'a str) -> OpsFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            let body = self.get(&format!("/api/v1/ping/{host}")).await?;
+            let sample = body["hosts"]
+                .as_array()
+                .and_then(|hosts| hosts.first().cloned())
+                .ok_or_else(|| format!("{host}: the server sampled nothing"))?;
+            if sample["reachable"] == serde_json::json!(true) {
+                Ok(format!("{host}: answered the server's sweep"))
+            } else {
+                Err(format!(
+                    "{host}: {}",
+                    sample["error"].as_str().unwrap_or("unreachable")
+                ))
+            }
+        })
+    }
+
+    fn host_detail<'a>(
+        &'a self,
+        host: &'a str,
+    ) -> OpsFuture<'a, Result<Vec<(String, String)>, String>> {
+        Box::pin(async move {
+            let body = self.get(&format!("/api/v1/hosts/{host}")).await?;
+            let report = body["hosts"]
+                .as_array()
+                .and_then(|hosts| hosts.first().cloned())
+                .ok_or_else(|| format!("{host}: the server probed nothing"))?;
+            let mut facts = Vec::new();
+            if let Some(object) = report.as_object() {
+                for (key, value) in object {
+                    facts.push((
+                        key.clone(),
+                        value
+                            .as_str()
+                            .map_or_else(|| value.to_string(), ToOwned::to_owned),
+                    ));
+                }
+            }
+            Ok(facts)
+        })
+    }
+
+    fn job_detail<'a>(&'a self, job: &'a str) -> OpsFuture<'a, Result<JobDetail, String>> {
+        Box::pin(async move {
+            let body = self.get(&format!("/api/v1/jobs/{job}")).await?;
+            let meta = &body["meta"];
+            let mut extra = Vec::new();
+            for (key, value) in [
+                ("owner", &meta["owner"]),
+                ("submitted", &meta["submitted_at"]),
+                ("started", &body["started_at"]),
+                ("ended", &body["ended_at"]),
+            ] {
+                if let Some(text) = value.as_str() {
+                    extra.push((key.to_owned(), text.to_owned()));
+                }
+            }
+            let status = body["status"].as_str().unwrap_or("unknown").to_owned();
+            Ok(JobDetail {
+                id: job.to_owned(),
+                host: body["host"].as_str().unwrap_or_default().to_owned(),
+                // `exited(3)` is how a status carrying a code reads, and the
+                // number in it is the only place this face can learn one: the
+                // route answers the status as text.
+                exit: status
+                    .strip_prefix("exited(")
+                    .and_then(|rest| rest.strip_suffix(')'))
+                    .and_then(|code| code.parse().ok()),
+                status,
+                tag: meta["tag"].as_str().map(ToOwned::to_owned),
+                manifest: meta["manifest_id"].as_str().map(ToOwned::to_owned),
+                gang: meta["gang_id"].as_str().map(ToOwned::to_owned),
+                result_line: body["result_line"].as_str().map(ToOwned::to_owned),
+                // Not on the wire and not reconstructable: the payload is
+                // delivered base64-encoded and the record keeps identity
+                // rather than the script.
+                argv: Vec::new(),
+                extra,
+            })
+        })
+    }
+
+    fn sessions(&self) -> OpsFuture<'_, Result<Listing<SessionRow>, String>> {
+        Box::pin(async move {
+            let body = self.get("/api/v1/sessions").await?;
+            let mut rows = Vec::new();
+            for session in body["sessions"].as_array().unwrap_or(&Vec::new()) {
+                rows.push(SessionRow {
+                    host: session["host"].as_str().unwrap_or_default().to_owned(),
+                    name: session["name"].as_str().unwrap_or_default().to_owned(),
+                    backend: session["backend"].as_str().unwrap_or_default().to_owned(),
+                    exited: session["exited"] == serde_json::json!(true),
+                });
+            }
+            let unreachable = body["summary"]["unreachable"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(0);
+            Ok(Listing { rows, unreachable })
+        })
+    }
+
+    fn peek<'a>(
+        &'a self,
+        host: &'a str,
+        session: &'a str,
+    ) -> OpsFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            let body = self
+                .get(&format!("/api/v1/sessions/{host}/{session}"))
+                .await?;
+            Ok(body["text"].as_str().unwrap_or_default().to_owned())
+        })
+    }
+
+    fn history(&self) -> OpsFuture<'_, Result<Vec<HistoryRow>, String>> {
+        Box::pin(async move {
+            let body = self.get("/api/v1/history").await?;
+            let mut rows = Vec::new();
+            for record in body["records"].as_array().unwrap_or(&Vec::new()) {
+                rows.push(HistoryRow {
+                    at: record["at"].as_str().unwrap_or_default().to_owned(),
+                    action: record["action"].as_str().unwrap_or_default().to_owned(),
+                    on: record["on"].as_str().unwrap_or_default().to_owned(),
+                    argv: record["argv"]
+                        .as_array()
+                        .map(|argv| {
+                            argv.iter()
+                                .filter_map(|a| a.as_str().map(ToOwned::to_owned))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    plan_only: record["plan_only"] == serde_json::json!(true),
+                });
+            }
+            Ok(rows)
+        })
+    }
+
+    fn wake<'a>(&'a self, host: &'a str) -> OpsFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            let body = self
+                .post("/api/v1/wake", &serde_json::json!({"hosts": host}))
+                .await?;
+            if body["confirmation_required"] == serde_json::json!(true) {
+                return Ok(body["summary"]
+                    .as_str()
+                    .unwrap_or("a plan is waiting to be confirmed")
+                    .to_owned());
+            }
+            // The packet goes from the *server*, which is the machine on the
+            // fleet's network — that is the whole reason this is worth having
+            // over HTTP, since a phone's broadcast reaches nothing.
+            match body["sent"].as_array().and_then(|sent| sent.first()) {
+                Some(sent) if sent["sent"] == serde_json::json!(true) => Ok(format!(
+                    "{host}: magic packet sent from the server; the fleet view says when it \
+                     answers"
+                )),
+                Some(sent) => Err(format!(
+                    "{host}: {}",
+                    sent["error"].as_str().unwrap_or("the packet was not sent")
+                )),
+                None => Err(format!("{host}: nothing was sent")),
+            }
+        })
+    }
+
+    fn idle_gpus(&self) -> OpsFuture<'_, Result<BTreeMap<String, usize>, String>> {
+        Box::pin(async move {
+            let body = self.get("/api/v1/gpus/idle").await?;
+            let mut out = BTreeMap::new();
+            for row in body["results"].as_array().unwrap_or(&Vec::new()) {
+                let Some(host) = row["host"].as_str() else {
+                    continue;
+                };
+                let idle = row["idle"].as_array().map_or(0, Vec::len);
+                if idle > 0 {
+                    out.insert(host.to_owned(), idle);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    fn ledger(&self) -> OpsFuture<'_, Result<Vec<LedgerRow>, String>> {
+        Box::pin(async move {
+            let body = self.get("/api/v1/ledger").await?;
+            let mut rows = Vec::new();
+            for row in body["totals"].as_array().unwrap_or(&Vec::new()) {
+                rows.push(LedgerRow {
+                    key: row["key"].as_str().unwrap_or_default().to_owned(),
+                    jobs: row["jobs"].as_u64().unwrap_or(0),
+                    slot_hours: row["slot_hours"].as_f64().unwrap_or(0.0),
+                });
+            }
+            Ok(rows)
+        })
+    }
+
+    fn checks(&self) -> OpsFuture<'_, Result<Vec<CheckRow>, String>> {
+        Box::pin(async move {
+            // The server's own machine, not the fleet: probing every host is a
+            // connection each, and the Config view describes what was
+            // configured.
+            let body = self.get("/api/v1/doctor?probe=false").await?;
+            let mut rows = Vec::new();
+            for check in body["checks"].as_array().unwrap_or(&Vec::new()) {
+                rows.push(CheckRow {
+                    name: check["name"].as_str().unwrap_or_default().to_owned(),
+                    verdict: check["verdict"].as_str().unwrap_or_default().to_owned(),
+                    detail: check["detail"].as_str().unwrap_or_default().to_owned(),
+                });
+            }
+            Ok(rows)
+        })
+    }
+
+    fn plans(&self) -> OpsFuture<'_, Result<Vec<PlanRow>, String>> {
+        Box::pin(async move {
+            let body = self.get("/api/v1/plans").await?;
+            serde_json::from_value(body["plans"].clone()).map_err(|e| e.to_string())
+        })
+    }
+
+    fn revoke_plan<'a>(&'a self, token: &'a str) -> OpsFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            let body = self
+                .post(
+                    &format!("/api/v1/plans/{token}/revoke"),
+                    &serde_json::json!({}),
+                )
+                .await?;
+            Ok(body["note"].as_str().unwrap_or("revoked").to_owned())
+        })
+    }
+
+    fn submit<'a>(
+        &'a self,
+        manifest: &'a str,
+        token: &'a str,
+        on: Option<&'a str>,
+        plan: bool,
+    ) -> OpsFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            // The manifest travels as text, as it does over MCP: the server
+            // has no access to a file on the phone that typed it.
+            let body = self
+                .post(
+                    "/api/v1/submit",
+                    &serde_json::json!({
+                        "manifest": manifest,
+                        "idempotency_token": token,
+                        "hosts": on,
+                        "drain": false,
+                    }),
+                )
+                .await?;
+            if plan || body["confirmation_required"] == serde_json::json!(true) {
+                return Ok(body["summary"]
+                    .as_str()
+                    .unwrap_or("a plan is waiting to be confirmed")
+                    .to_owned());
+            }
+            Ok(format!(
+                "{}: {} job(s) placed",
+                body["manifest_id"].as_str().unwrap_or("manifest"),
+                body["placed"].as_array().map_or(0, Vec::len)
             ))
+        })
+    }
+
+    fn resume<'a>(&'a self, manifest: &'a str) -> OpsFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            let body = self
+                .post(
+                    "/api/v1/resume",
+                    &serde_json::json!({"manifest_id": manifest}),
+                )
+                .await?;
+            if body["confirmation_required"] == serde_json::json!(true) {
+                return Ok(body["summary"]
+                    .as_str()
+                    .unwrap_or("a plan is waiting to be confirmed")
+                    .to_owned());
+            }
+            Ok(format!(
+                "{manifest}: {} left, {} already placed",
+                body["remaining"].as_u64().unwrap_or(0),
+                body["already_placed"].as_u64().unwrap_or(0)
+            ))
+        })
+    }
+
+    fn sync<'a>(
+        &'a self,
+        profile: &'a str,
+        on: Option<&'a str>,
+        plan: bool,
+    ) -> OpsFuture<'a, Result<Vec<String>, String>> {
+        Box::pin(async move {
+            // A host-set override is not carried: a sync profile names its own
+            // endpoints, and the server's configuration is the authoritative
+            // one for the fleet being driven.
+            let _ = on;
+            let body = self
+                .post(
+                    "/api/v1/sync",
+                    &serde_json::json!({"profile": profile, "plan": plan}),
+                )
+                .await?;
+            if body["confirmation_required"] == serde_json::json!(true) {
+                return Ok(vec![body["summary"]
+                    .as_str()
+                    .unwrap_or("a plan is waiting to be confirmed")
+                    .to_owned()]);
+            }
+            let key = if plan { "transfers" } else { "results" };
+            let mut lines = Vec::new();
+            for row in body[key].as_array().unwrap_or(&Vec::new()) {
+                lines.push(match row["host"].as_str() {
+                    Some(host) => format!("{host}: {row}"),
+                    None => row.to_string(),
+                });
+            }
+            Ok(lines)
         })
     }
 }

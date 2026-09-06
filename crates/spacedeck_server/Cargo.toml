@@ -16,7 +16,7 @@ default = ["mcp", "http", "mcp-http"]
 # The stdio MCP face.
 mcp = ["dep:rmcp", "dep:schemars"]
 # The REST/WebSocket API and the cockpit bundle.
-http = ["dep:axum", "dep:tower", "dep:tower-http"]
+http = ["dep:axum", "dep:futures", "dep:tower", "dep:tower-http"]
 # MCP over streamable HTTP at `/mcp`, so a remote agent gets the same tool
 # catalog a local one gets over stdio.
 mcp-http = ["mcp", "http", "rmcp/transport-streamable-http-server"]
@@ -24,6 +24,10 @@ mcp-http = ["mcp", "http", "rmcp/transport-streamable-http-server"]
 [dependencies]
 spacedeck = { workspace = true, features = ["system"] }
 axum = { workspace = true, optional = true }
+# The event stream's socket is split so it can be read and written at once: a
+# subscription that never reads is a subscription that cannot be closed, and
+# cannot take the token a browser has no other way to send.
+futures = { workspace = true, optional = true }
 rmcp = { workspace = true, optional = true, features = ["server", "transport-io", "macros"] }
 schemars = { workspace = true, optional = true }
 serde.workspace = true
@@ -49,6 +53,10 @@ rmcp = { workspace = true, features = [
     "macros",
 ] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }
+# The event stream is a WebSocket, and its token check is the one thing on that
+# route that must not be taken on trust: a client is needed to test it.
+tokio-tungstenite = "0.30"
+futures = { workspace = true }
 
 [lints]
 workspace = true
