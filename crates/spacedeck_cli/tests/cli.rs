@@ -1094,3 +1094,148 @@ fn wake_needs_a_mac_and_broadcasts_from_here_when_it_has_one() {
     assert_eq!(body["woken"][0]["broadcast"], true);
     assert_eq!(body["via"], serde_json::json!([]));
 }
+
+/// Without a terminal, the bare invocation prints help rather than opening a
+/// cockpit: a cockpit whose keys arrive from a pipe reads nothing and never
+/// quits, and `echo | spacedeck` is a script asking for help.
+#[test]
+fn the_bare_invocation_without_a_terminal_prints_help() {
+    let out = spacedeck(&[]);
+    assert_eq!(out.status.code(), Some(0));
+    let text = stdout(&out);
+    assert!(text.contains("Usage:"), "{text}");
+    // And not a byte of escape sequence.
+    assert!(
+        !text.contains('\u{1b}'),
+        "the cockpit was drawn into a pipe"
+    );
+}
+
+/// The cockpit refuses a pipe by name rather than writing escape sequences
+/// into it.
+#[test]
+fn the_cockpit_asked_for_explicitly_still_needs_a_terminal() {
+    let out = spacedeck(&["tui"]);
+    assert_eq!(out.status.code(), Some(2));
+    let error = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(error.contains("needs a terminal"), "{error}");
+}
+
+/// `--retries` is accepted and the fan-out still ends in a total failure
+/// against hosts that do not exist, rather than in a retry loop with no bound.
+#[test]
+fn run_with_retries_still_ends_and_reports_every_host() {
+    let out = spacedeck(&[
+        "--json",
+        "run",
+        "--on",
+        "@work!edge",
+        "--retries",
+        "1",
+        "--timeout",
+        "1s",
+        "--",
+        "true",
+    ]);
+    assert_eq!(out.status.code(), Some(3), "every host is unreachable");
+    let body: serde_json::Value = serde_json::from_str(stdout(&out).trim()).unwrap();
+    let results = body["results"].as_array().expect("an envelope of results");
+    assert_eq!(results.len(), 2, "both ghosts are reported");
+}
+
+/// A duration that is not one is refused before anything is contacted, and the
+/// exit code says "nothing was executed".
+#[test]
+fn a_malformed_wait_is_a_usage_error_and_contacts_nobody() {
+    let out = spacedeck(&["ping", "--on", "edge", "--wait", "soon"]);
+    assert_eq!(out.status.code(), Some(2));
+    let error = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(error.contains("soon"), "{error}");
+}
+
+/// A reader that stops reading is not a crash. `spacedeck … | head -1` closes
+/// the pipe under the writer, and the default disposition of SIGPIPE would end
+/// the process with a signal rather than an exit code — which an agent reads as
+/// a fault in the fleet rather than in its own pipeline.
+#[test]
+fn a_closed_pipe_is_not_a_panic() {
+    let program = format!(
+        "{} --json config hosts --on @all | head -1",
+        env!("CARGO_BIN_EXE_spacedeck")
+    );
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg(&program)
+        .env("SPACEDECK_CONFIG", config_path())
+        .env("XDG_STATE_HOME", state_dir())
+        .output()
+        .expect("failed to run the pipeline");
+    let error = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(!error.contains("panicked"), "{error}");
+    assert!(!stdout(&out).is_empty(), "the first line still arrived");
+}
+
+/// A watch ends one way, and the CLI spec's table calls that exit 4.
+///
+/// The loop has exactly one exit — Ctrl-C — so this is the only way to observe
+/// what a watch does when it is stopped: that it stops, that it says what the
+/// last tick found, and that the code is `Cancelled` rather than a success
+/// nobody asked for.
+///
+/// Driven by the first line rather than by a sleep: the whole suite runs its
+/// binaries at once, and a fixed wait that is long enough on an idle machine
+/// is not long enough on a busy one.
+#[test]
+fn a_watch_ends_on_an_interrupt_with_exit_four() {
+    use std::io::{BufRead as _, Read as _};
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_spacedeck"))
+        .env("SPACEDECK_CONFIG", config_path())
+        .env("XDG_STATE_HOME", state_dir())
+        .args([
+            "--json",
+            "status",
+            "--on",
+            "edge",
+            "--watch",
+            "--interval",
+            "1s",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("failed to start the watch");
+    let pid = child.id();
+
+    // A watch that never emits anything would otherwise hang the suite.
+    let watchdog = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(30));
+        let _ = Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status();
+    });
+
+    let mut out = std::io::BufReader::new(child.stdout.take().expect("stdout was piped"));
+    let mut first = String::new();
+    out.read_line(&mut first)
+        .expect("the watch emitted nothing");
+    assert!(
+        first.contains("\"type\""),
+        "the first tick streams: {first}"
+    );
+
+    let interrupted = Command::new("kill")
+        .args(["-INT", &pid.to_string()])
+        .status()
+        .expect("failed to signal the watch");
+    assert!(interrupted.success(), "the signal was not delivered");
+
+    let mut rest = String::new();
+    let _ = out.read_to_string(&mut rest);
+    let status = child.wait().expect("the watch did not exit");
+    assert_eq!(status.code(), Some(4), "a stopped watch is `Cancelled`");
+    assert!(
+        rest.contains("\"type\":\"summary\"") || rest.contains("\"type\": \"summary\""),
+        "the closing summary is what says what the last tick found: {rest}"
+    );
+    drop(watchdog);
+}

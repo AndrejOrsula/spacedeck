@@ -175,3 +175,108 @@ pub fn propose_host(ssh_config: &str, alias: &str) -> Option<Proposal> {
         skipped,
     })
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    const CONFIG: &str = "\
+Host edge
+    HostName 10.254.0.4
+    User alice
+
+Host *.internal
+    User alice
+
+Host gh
+    HostName github.com
+
+Host access-cluster
+    HostName access-cluster.example.edu
+
+Host queue1
+    HostName queue1
+";
+
+    /// A wildcard in an allowlist is not an allowlist: it is proposed commented
+    /// out, with the reason attached.
+    #[test]
+    fn a_wildcard_is_never_a_live_entry() {
+        let proposal = propose_inventory(CONFIG);
+        assert!(
+            proposal
+                .rendered
+                .contains("# skipped: \"*.internal\" is a wildcard"),
+            "{}",
+            proposal.rendered
+        );
+        assert!(
+            !proposal.rendered.contains("[hosts.\"*.internal\"]\naddr"),
+            "the wildcard must not be live"
+        );
+    }
+
+    /// The inventory doubles as the allowlist, so an uncurated import would put
+    /// a forge inside `@all` — and `run --on @all` would then reach github.com.
+    /// Matched on the resolved `HostName`, because the alias is usually short.
+    #[test]
+    fn a_forge_is_recognised_by_where_it_points() {
+        let proposal = propose_inventory(CONFIG);
+        assert!(
+            proposal
+                .rendered
+                .contains("looks like a code forge rather than a machine"),
+            "{}",
+            proposal.rendered
+        );
+        assert_eq!(proposal.skipped, 2, "the wildcard and the forge");
+    }
+
+    /// A login node is *tagged*, not skipped: it is still a sync destination
+    /// and still worth a `status`. What it must not be is inside `@all`.
+    #[test]
+    fn a_shared_login_node_is_tagged_rather_than_skipped() {
+        let proposal = propose_inventory(CONFIG);
+        let block = proposal
+            .rendered
+            .split("[hosts.\"access-cluster\"]")
+            .nth(1)
+            .expect("the login node is a live entry");
+        assert!(block.contains("tags = [\"no-exec\"]"), "{block}");
+        assert!(block.contains("shared login node"), "{block}");
+    }
+
+    /// The alias, never the resolved `HostName`: connecting to the
+    /// `HostName` matches no `Host` block, so that block's `User`, `Port`,
+    /// `ProxyJump` and `IdentityFile` are silently dropped — an import that
+    /// looks right and then logs in as the wrong user.
+    #[test]
+    fn the_address_is_the_alias_and_the_resolution_is_only_a_comment() {
+        let proposal = propose_inventory(CONFIG);
+        let block = proposal
+            .rendered
+            .split("[hosts.\"edge\"]")
+            .nth(1)
+            .expect("edge is a live entry");
+        assert!(block.contains("addr = \"edge\""), "{block}");
+        assert!(
+            block.contains("# ~/.ssh/config resolves this to 10.254.0.4"),
+            "{block}"
+        );
+        assert_eq!(proposal.accepted, 3, "edge, the login node, queue1");
+    }
+
+    /// The cockpit's preview and `config init --write` are the same renderer,
+    /// so "the add-host diff equals what the CLI would have produced" is true
+    /// by construction rather than by two implementations agreeing.
+    #[test]
+    fn one_alias_renders_exactly_as_the_whole_file_renders_it() {
+        let whole = propose_inventory(CONFIG).rendered;
+        let one = propose_host(CONFIG, "edge").expect("edge is in the configuration");
+        assert!(whole.contains(&one.rendered), "{}", one.rendered);
+        assert_eq!(one.accepted, 1);
+        assert_eq!(one.skipped, 0);
+        assert!(propose_host(CONFIG, "not-in-the-file").is_none());
+    }
+}

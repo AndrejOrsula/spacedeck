@@ -106,6 +106,32 @@ pub fn is_known(uri: &str) -> bool {
     matches!(uri, SCHEMA_URI | FLEET_URI | JOBS_URI) || parse_log_uri(uri).is_some()
 }
 
+/// How long a read of `uri` may be treated as fresh (SEP-2549).
+///
+/// The answer is the cadence at which the fact behind the URI can change,
+/// not a guess: the fleet is served from the sampler, so its answer is
+/// exactly as old as `defaults.sampler_ttl` allows; the jobs and a job's log
+/// change no faster than a watcher looks; and the schema describes the binary
+/// that is running, which cannot change while it runs — an hour is a
+/// courtesy to a client that reconnects, not a promise about the next
+/// release.
+#[must_use]
+pub fn freshness(uri: &str, sampler_ttl: Duration) -> u64 {
+    let millis = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+    match uri {
+        SCHEMA_URI => millis(Duration::from_secs(3600)),
+        FLEET_URI => millis(sampler_ttl),
+        _ => millis(WATCH_INTERVAL),
+    }
+}
+
+/// Who may cache a read of this face.
+///
+/// Always the client alone. Every answer here names hosts, their load and
+/// their jobs — an inventory is an allowlist, and it is not shared with
+/// whoever else a proxy is serving.
+pub const CACHE_SCOPE: rmcp::model::CacheScope = rmcp::model::CacheScope::Private;
+
 /// The jobs that reached a terminal state between two readings of the
 /// active index.
 ///

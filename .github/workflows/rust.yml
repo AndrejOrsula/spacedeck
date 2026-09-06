@@ -156,6 +156,59 @@ jobs:
       - name: the cockpit's HTTP data source builds for the web target
         run: cargo check -p spacedeck_tui --target wasm32-unknown-unknown --no-default-features --features http
 
+      - name: the browser test runner, at the version the lockfile pins
+        run: |
+          set -euo pipefail
+          version="$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock \
+            | sed -n 's/^version = "\(.*\)"/\1/p' | head -1)"
+          echo "wasm-bindgen $version"
+          if wasm-bindgen-test-runner --version 2>/dev/null | grep -qx "wasm-bindgen-test-runner $version"; then
+            echo "already installed"
+          else
+            cargo install wasm-bindgen-cli --version "$version" --locked
+          fi
+
+      - name: a browser to run them in
+        env:
+          FIREFOX_VERSION: "155.0.1"
+          GECKODRIVER_VERSION: v0.37.1
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/browser"
+          mkdir -p "$dir"
+          if [ ! -x "$dir/firefox/firefox" ]; then
+            curl -sSfL "https://ftp.mozilla.org/pub/firefox/releases/$FIREFOX_VERSION/linux-x86_64/en-US/firefox-$FIREFOX_VERSION.tar.xz" \
+              | tar -xJ -C "$dir"
+          fi
+          if [ ! -x "$dir/geckodriver" ]; then
+            curl -sSfL "https://github.com/mozilla/geckodriver/releases/download/$GECKODRIVER_VERSION/geckodriver-$GECKODRIVER_VERSION-linux64.tar.gz" \
+              | tar -xz -C "$dir"
+          fi
+          # Started here, so a browser that cannot run says which library it is
+          # missing rather than arriving as a WebDriver 500 inside the harness.
+          "$dir/firefox/firefox" --version
+          "$dir/geckodriver" --version | head -1
+          # `wasm-bindgen-test-runner` merges this file into `alwaysMatch` and
+          # adds `-headless` to the arguments itself, so the binary is all this
+          # has to say. Without it geckodriver launches whatever `firefox` on
+          # PATH is, which is the snap this step exists to avoid.
+          printf '{"moz:firefoxOptions":{"binary":"%s"}}\n' "$dir/firefox/firefox" \
+            > "$dir/webdriver.json"
+          {
+            echo "GECKODRIVER=$dir/geckodriver"
+            echo "WASM_BINDGEN_TEST_WEBDRIVER_JSON=$dir/webdriver.json"
+          } >> "$GITHUB_ENV"
+
+      # The gate job's clippy never sees this target, and the lints that differ
+      # are real: off unix `File` has no `Drop` and a permission closure is a
+      # constant, so code that is correct where it runs looked wrong here and
+      # nobody could see it.
+      - name: clippy for the web target
+        run: cargo clippy -p spacedeck_cockpit --target wasm32-unknown-unknown --all-targets -- -D warnings
+
+      - name: the cockpit's tests run in a headless browser
+        run: cargo test -p spacedeck_cockpit --target wasm32-unknown-unknown
+
   macos:
     runs-on: macos-latest
     timeout-minutes: 25

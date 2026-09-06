@@ -1,3 +1,8 @@
 /target
 Cargo.lock.orig
 *.rs.bk
+
+# Tells geckodriver which browser binary to launch for the cockpit's tests.
+# CI writes its own under RUNNER_TEMP; this is for the local copy, whose path
+# is the machine's and nobody else's.
+webdriver.json

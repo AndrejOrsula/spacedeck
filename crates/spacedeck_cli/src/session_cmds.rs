@@ -557,3 +557,23 @@ fn exec_replacing(argv: &[String]) -> std::io::Error {
         Err(error) => error,
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::backend_hint;
+    use spacedeck::session::Backend;
+
+    /// The hint is optional, and a name that is not a backend is refused rather
+    /// than ignored: a typo that silently meant "look everywhere" would peek at
+    /// the wrong multiplexer and report the session missing.
+    #[test]
+    fn a_backend_hint_is_optional_and_a_typo_is_refused() {
+        assert_eq!(backend_hint(None).unwrap(), None);
+        assert_eq!(backend_hint(Some("tmux")).unwrap(), Some(Backend::Tmux));
+        assert_eq!(backend_hint(Some("zellij")).unwrap(), Some(Backend::Zellij));
+        let error = backend_hint(Some("screeen")).unwrap_err();
+        assert!(error.contains("screeen"), "{error}");
+        assert!(error.contains("not a known session backend"), "{error}");
+    }
+}

@@ -33,6 +33,13 @@ wasm-bindgen-futures.workspace = true
 # repaint throttle and for the wall clock the job table's age column needs.
 web-sys = { workspace = true, features = ["Storage", "Window", "Location", "History", "console", "Performance"] }
 
+[dev-dependencies]
+# The cockpit's tests run in a real browser: `localStorage`, `location` and
+# `history` are the things being tested, and none of them exist under node.
+# `wasm-pack test --firefox --headless -p spacedeck_cockpit`, or the runner
+# directly with `CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner`.
+wasm-bindgen-test.workspace = true
+
 [package.metadata.cargo-machete]
 # See the note beside the dependency: this one is needed by the linker and by
 # nothing in this crate's source.

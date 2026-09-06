@@ -110,7 +110,7 @@ pub fn start() -> Result<(), wasm_bindgen::JsValue> {
         }
     }
 
-    let mut last_paint = 0.0;
+    let mut throttle = EinkThrottle::default();
     terminal.draw_web(move |frame| {
         // `draw_web` runs on `requestAnimationFrame`, which is exactly wrong for
         // electrophoretic ink: every repaint is a visible flash and leaves
@@ -127,10 +127,9 @@ pub fn start() -> Result<(), wasm_bindgen::JsValue> {
             let now = web_sys::window()
                 .and_then(|w| w.performance())
                 .map_or(0.0, |p| p.now());
-            if now - last_paint < EINK_REPAINT_MS {
+            if !throttle.admits(now) {
                 return;
             }
-            last_paint = now;
         }
         // The browser's clock, so the job table dates its rows exactly as the
         // terminal cockpit does. `performance.now()` is monotonic since page
@@ -165,6 +164,41 @@ fn wall_clock_ms() -> Option<u64> {
 /// thing is broken.
 const EINK_REPAINT_MS: f64 = 2_000.0;
 
+/// The value a query string gives for `key`, if it gives one.
+///
+/// Small enough to be obvious and separate enough to be tested: a browser test
+/// cannot set the page's query string, so the parsing lives here and the two
+/// callers below only supply `location.search`.
+fn query_value<'a>(search: &'a str, key: &str) -> Option<&'a str> {
+    search
+        .trim_start_matches('?')
+        .split('&')
+        .find_map(|pair| pair.strip_prefix(key)?.strip_prefix('='))
+}
+
+/// The e-ink repaint clock: how the throttle decides to let a frame through.
+///
+/// `draw_web` runs on `requestAnimationFrame`, so the decision is made sixty
+/// times a second and has to be cheap; it is also the whole of the low-refresh
+/// mode's behaviour, which is why it is a value with a method rather than two
+/// captured locals inside the draw closure.
+#[derive(Debug, Default)]
+struct EinkThrottle {
+    /// When the last frame was let through, on `performance.now()`'s clock.
+    last_paint: f64,
+}
+
+impl EinkThrottle {
+    /// Whether a frame at `now` may be painted, remembering it if so.
+    fn admits(&mut self, now: f64) -> bool {
+        if now - self.last_paint < EINK_REPAINT_MS {
+            return false;
+        }
+        self.last_paint = now;
+        true
+    }
+}
+
 /// Whether the page was asked for the e-ink mode.
 ///
 /// `?theme=eink`, remembered in `localStorage` afterwards — an e-reader is a
@@ -176,13 +210,8 @@ fn eink_requested() -> bool {
         return false;
     };
     let storage = window.local_storage().ok().flatten();
-    let asked = window
-        .location()
-        .search()
-        .unwrap_or_default()
-        .trim_start_matches('?')
-        .split('&')
-        .find_map(|pair| pair.strip_prefix("theme=").map(ToOwned::to_owned));
+    let asked = query_value(&window.location().search().unwrap_or_default(), "theme")
+        .map(ToOwned::to_owned);
 
     match asked {
         Some(theme) => {
@@ -227,10 +256,7 @@ fn origin_and_token() -> (String, String) {
         .unwrap_or_default();
 
     let search = window.location().search().unwrap_or_default();
-    let from_url = search
-        .trim_start_matches('?')
-        .split('&')
-        .find_map(|pair| pair.strip_prefix("token="))
+    let from_url = query_value(&search, "token")
         .map(|value| value.replace("%20", " "))
         .unwrap_or_default();
 
@@ -495,5 +521,180 @@ fn absorb_run(
             };
         }
         Err(error) => app.fail(error),
+    }
+}
+
+// The cockpit's own tests, in a browser, because what is being tested is the
+// browser: `localStorage` survives between tests on one page, `location` and
+// `history` are what the token convenience manipulates, and `performance` is
+// the clock the e-ink throttle and the job table read. Under node none of
+// those exist, so a headless Firefox or Chrome is the runner.
+//
+//     wasm-pack test --headless --firefox -p spacedeck_cockpit
+//
+// The keypad and the touch mapping the frontend spec describes are not covered, because they
+// are not built: this crate maps key events and nothing else, and a test of an
+// unwritten surface would be a test of nothing.
+#[cfg(all(test, target_arch = "wasm32"))]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::{
+        eink_requested, origin_and_token, query_value, translate, EinkThrottle, EINK_REPAINT_MS,
+        THEME_KEY, TOKEN_KEY,
+    };
+    use ratzilla::event::{KeyCode, KeyEvent};
+    use spacedeck_tui::Key;
+    use wasm_bindgen_test::{wasm_bindgen_test, wasm_bindgen_test_configure};
+
+    wasm_bindgen_test_configure!(run_in_browser);
+
+    /// The page's storage, cleared: every test below starts from a page that
+    /// has never been visited.
+    fn fresh_storage() -> web_sys::Storage {
+        let storage = web_sys::window()
+            .expect("a window")
+            .local_storage()
+            .expect("storage is reachable")
+            .expect("storage is enabled");
+        storage.clear().expect("a storage that can be cleared");
+        storage
+    }
+
+    /// Puts a query string on the page without navigating away from it.
+    fn set_query(query: &str) {
+        let window = web_sys::window().expect("a window");
+        let path = window.location().pathname().unwrap_or_else(|_| "/".into());
+        window
+            .history()
+            .expect("history")
+            .replace_state_with_url(
+                &wasm_bindgen::JsValue::NULL,
+                "",
+                Some(&format!("{path}{query}")),
+            )
+            .expect("a same-origin URL");
+    }
+
+    #[wasm_bindgen_test]
+    fn a_query_string_is_read_by_key_and_not_by_prefix() {
+        assert_eq!(query_value("?token=abc", "token"), Some("abc"));
+        assert_eq!(query_value("token=abc", "token"), Some("abc"));
+        assert_eq!(query_value("?theme=eink&token=abc", "token"), Some("abc"));
+        assert_eq!(query_value("?theme=eink&token=abc", "theme"), Some("eink"));
+        assert_eq!(query_value("?theme=", "theme"), Some(""));
+        // A key that is a prefix of the one asked for is not it, and neither is
+        // one that only appears inside a value.
+        assert_eq!(query_value("?tokenish=abc", "token"), None);
+        assert_eq!(query_value("?next=/?token=abc", "token"), None);
+        assert_eq!(query_value("", "token"), None);
+    }
+
+    #[wasm_bindgen_test]
+    fn a_token_in_the_url_is_kept_once_and_taken_out_of_the_address_bar() {
+        let storage = fresh_storage();
+        set_query("?token=correct-horse");
+
+        let (base, token) = origin_and_token();
+        assert!(!base.is_empty(), "the page has an origin");
+        assert_eq!(token, "correct-horse");
+        assert_eq!(
+            storage.get_item(TOKEN_KEY).unwrap().as_deref(),
+            Some("correct-horse"),
+            "the token is kept for the next visit"
+        );
+        let search = web_sys::window()
+            .expect("a window")
+            .location()
+            .search()
+            .unwrap_or_default();
+        assert!(
+            search.is_empty(),
+            "a bearer token must not be left in the address bar, where it \
+             reaches history, screenshots and the next referrer: {search}"
+        );
+
+        // The second visit, with nothing in the URL, is served from storage.
+        let (_, again) = origin_and_token();
+        assert_eq!(again, "correct-horse");
+    }
+
+    #[wasm_bindgen_test]
+    fn a_token_with_an_encoded_space_arrives_with_the_space() {
+        let _ = fresh_storage();
+        set_query("?token=two%20words");
+        assert_eq!(origin_and_token().1, "two words");
+        set_query("");
+    }
+
+    #[wasm_bindgen_test]
+    fn the_eink_theme_is_asked_for_once_and_remembered_until_it_is_cleared() {
+        let storage = fresh_storage();
+        set_query("");
+        assert!(!eink_requested(), "a page nobody asked is not e-ink");
+
+        set_query("?theme=eink");
+        assert!(eink_requested());
+        assert_eq!(
+            storage.get_item(THEME_KEY).unwrap().as_deref(),
+            Some("eink")
+        );
+
+        // Remembered without the parameter, which is the point of storing it.
+        set_query("");
+        assert!(eink_requested());
+
+        // And reversible from the same place it was set.
+        set_query("?theme=default");
+        assert!(!eink_requested());
+        assert_eq!(storage.get_item(THEME_KEY).unwrap(), None);
+        set_query("");
+        assert!(!eink_requested());
+    }
+
+    #[wasm_bindgen_test]
+    fn the_eink_throttle_lets_a_frame_through_every_two_seconds() {
+        let mut throttle = EinkThrottle::default();
+        // The first frame after the page loads: `performance.now()` is small
+        // and the throttle has never painted, so it must not be held back by
+        // its own zero.
+        assert!(throttle.admits(EINK_REPAINT_MS));
+        assert!(!throttle.admits(EINK_REPAINT_MS + 1.0));
+        assert!(!throttle.admits(EINK_REPAINT_MS * 2.0 - 1.0));
+        assert!(throttle.admits(EINK_REPAINT_MS * 2.0));
+        // Sixty frames a second for a second: none of them paint.
+        let start = EINK_REPAINT_MS * 2.0;
+        for frame in 1..=60 {
+            assert!(!throttle.admits(start + f64::from(frame) * 1000.0 / 60.0));
+        }
+    }
+
+    #[wasm_bindgen_test]
+    fn the_keys_the_cockpit_understands_are_the_terminal_build_s() {
+        let key = |code| {
+            translate(&KeyEvent {
+                code,
+                ctrl: false,
+                alt: false,
+                shift: false,
+            })
+        };
+        assert_eq!(key(KeyCode::Char('q')), Some(Key::Char('q')));
+        assert_eq!(key(KeyCode::Enter), Some(Key::Enter));
+        assert_eq!(key(KeyCode::Esc), Some(Key::Esc));
+        assert_eq!(key(KeyCode::Tab), Some(Key::Tab));
+        assert_eq!(key(KeyCode::Backspace), Some(Key::Backspace));
+        assert_eq!(key(KeyCode::Up), Some(Key::Up));
+        assert_eq!(key(KeyCode::Down), Some(Key::Down));
+        // Anything else is not passed on rather than passed on as something
+        // else: the state machine must not receive a key nobody pressed.
+        assert_eq!(key(KeyCode::Delete), None);
+    }
+
+    #[wasm_bindgen_test]
+    fn the_wall_clock_is_a_time_and_not_a_page_uptime() {
+        let now = super::wall_clock_ms().expect("a browser has a performance clock");
+        // 2026-01-01, comfortably after any release of this and comfortably
+        // more than the milliseconds a page has been open.
+        assert!(now > 1_767_225_600_000, "{now}");
     }
 }

@@ -91,6 +91,15 @@ pub fn open_private(path: &std::path::Path, append: bool) -> std::io::Result<std
 /// # Errors
 ///
 /// Whatever the create, write, sync or rename returned.
+// Off unix — the browser build is the one that matters here — the permission
+// closure is a constant and `File` has no `Drop`, so two lints fire on code
+// that is correct on the target it was written for. Neither call is removable:
+// the closure carries the unix branch, and the explicit `drop` is what puts the
+// close before the rename.
+#[cfg_attr(
+    not(unix),
+    allow(clippy::unnecessary_lazy_evaluations, clippy::drop_non_drop)
+)]
 pub fn replace_atomically(
     path: &std::path::Path,
     contents: &[u8],

@@ -37,7 +37,6 @@ clap_complete.workspace = true
 # clap tree; the derives live in the core behind its `schema` feature.
 schemars.workspace = true
 qrcode.workspace = true
-futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sigpipe.workspace = true

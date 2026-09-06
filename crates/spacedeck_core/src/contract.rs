@@ -268,12 +268,18 @@ impl From<&crate::plan::GateError> for ErrorCode {
     }
 }
 
+// The four below name types that only exist with `system`: a cancel, a
+// manifest and a job client are all things a browser build has no way to
+// perform. The codes themselves are not gated — a face that receives one of
+// these over HTTP still reads it by name.
+#[cfg(feature = "system")]
 impl From<&crate::jobs::CancelError> for ErrorCode {
     fn from(_: &crate::jobs::CancelError) -> Self {
         Self::InvalidArguments
     }
 }
 
+#[cfg(feature = "system")]
 impl From<&crate::schedule::PrepareError> for ErrorCode {
     fn from(error: &crate::schedule::PrepareError) -> Self {
         use crate::schedule::PrepareError as E;
@@ -288,6 +294,7 @@ impl From<&crate::schedule::PrepareError> for ErrorCode {
     }
 }
 
+#[cfg(feature = "system")]
 impl From<&crate::jobs::JobClientError> for ErrorCode {
     fn from(error: &crate::jobs::JobClientError) -> Self {
         use crate::jobs::JobClientError as E;

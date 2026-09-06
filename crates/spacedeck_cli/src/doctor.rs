@@ -406,3 +406,104 @@ fn home_filesystem() -> Option<(String, String)> {
     }
     best.map(|(_, fstype, device)| (fstype, device))
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::{host_check, Verdict};
+    use spacedeck::capability::{Capabilities, HostCapabilities, JobSupport};
+
+    fn probed(
+        jobs: Option<JobSupport>,
+        tools: &[(&str, bool)],
+        warnings: &[&str],
+    ) -> HostCapabilities {
+        let mut capabilities = Capabilities {
+            uname: "Linux aarch64".to_owned(),
+            ..Capabilities::default()
+        };
+        for (tool, present) in tools {
+            capabilities.tools.insert((*tool).to_owned(), *present);
+        }
+        HostCapabilities {
+            host: "queue1".to_owned(),
+            capabilities: Some(capabilities),
+            jobs,
+            warnings: warnings.iter().map(|w| (*w).to_owned()).collect(),
+            error: None,
+        }
+    }
+
+    /// A host that answered, can carry jobs and warned about nothing is the
+    /// only shape that reads as `ok`.
+    #[test]
+    fn a_healthy_host_is_the_only_one_that_passes() {
+        let check = host_check(&probed(Some(JobSupport::Supported), &[], &[]));
+        assert_eq!(check.verdict, Verdict::Ok);
+        assert!(check.detail.contains("Linux aarch64"), "{}", check.detail);
+        assert!(check.detail.contains("jobs: ok"), "{}", check.detail);
+    }
+
+    /// Degraded job support is a warning rather than a pass: it means the
+    /// supervisor cannot be told when the payload started, which is a trade an
+    /// operator has to accept knowingly (`--allow-degraded`).
+    #[test]
+    fn degraded_job_support_is_a_warning_and_says_so() {
+        let check = host_check(&probed(Some(JobSupport::Degraded), &[], &[]));
+        assert_eq!(check.verdict, Verdict::Warn);
+        assert!(check.detail.contains("jobs: degraded"), "{}", check.detail);
+    }
+
+    /// What is missing is named, because that is the part an operator can act
+    /// on — and `python3` gets its own line, because without it this host
+    /// cannot send a wake-on-LAN packet for any other.
+    ///
+    /// The verdict stays `ok`: a host that can carry jobs and warned about
+    /// nothing is healthy for what `doctor` is asked about, and a missing
+    /// `chezmoi` is a fact about that host rather than a fault in this one.
+    /// The detail is where an operator reads it.
+    #[test]
+    fn missing_tools_are_named_and_python3_is_named_twice() {
+        let check = host_check(&probed(
+            Some(JobSupport::Supported),
+            &[("rsync", false), ("python3", false), ("git", true)],
+            &[],
+        ));
+        assert_eq!(check.verdict, Verdict::Ok);
+        assert!(
+            check.detail.contains("lacks rsync, python3"),
+            "{}",
+            check.detail
+        );
+        assert!(check.detail.contains("no wake sender"), "{}", check.detail);
+        assert!(
+            !check.detail.contains("git"),
+            "a tool that is there is not news"
+        );
+
+        // A probe warning is what turns the same host into a `warn`.
+        let warned = host_check(&probed(
+            Some(JobSupport::Supported),
+            &[("rsync", false)],
+            &["$HOME is on NFS"],
+        ));
+        assert_eq!(warned.verdict, Verdict::Warn);
+    }
+
+    /// A host that did not answer carries the reason it did not, rather than a
+    /// blank line that reads like a healthy machine with nothing to say.
+    #[test]
+    fn an_unreachable_host_carries_the_reason() {
+        let unreachable = HostCapabilities {
+            host: "nova".to_owned(),
+            capabilities: None,
+            jobs: None,
+            warnings: Vec::new(),
+            error: Some("connection refused".to_owned()),
+        };
+        let check = host_check(&unreachable);
+        assert_eq!(check.verdict, Verdict::Warn);
+        assert_eq!(check.detail, "connection refused");
+        assert_eq!(check.name, "host nova");
+    }
+}

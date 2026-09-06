@@ -53,7 +53,10 @@ fn build_client(request_timeout: std::time::Duration) -> Result<reqwest::Client,
         .map_err(|e| format!("could not build an HTTP client: {e}"))
 }
 
+// The `Result` is the shape of the other build's signature, which is the only
+// reason this one has it: a browser's client cannot fail to be constructed.
 #[cfg(target_arch = "wasm32")]
+#[allow(clippy::unnecessary_wraps)]
 fn build_client(_request_timeout: std::time::Duration) -> Result<reqwest::Client, String> {
     Ok(reqwest::Client::new())
 }

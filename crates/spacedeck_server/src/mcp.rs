@@ -1398,7 +1398,15 @@ impl ServerHandler for Spacedeck {
         _request: Option<PaginatedRequestParams>,
         _context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<ListResourcesResult, ErrorData> {
-        Ok(ListResourcesResult::with_all_items(resource_manifest()))
+        // The catalogue changes only when the binary does (SEP-2549), and it
+        // names the fleet's resources, so it is the client's to cache and
+        // nobody else's.
+        Ok(ListResourcesResult::with_all_items(resource_manifest())
+            .with_ttl_ms(crate::resources::freshness(
+                crate::resources::SCHEMA_URI,
+                self.config().defaults.sampler_ttl,
+            ))
+            .with_cache_scope(crate::resources::CACHE_SCOPE))
     }
 
     async fn list_resource_templates(
@@ -1406,9 +1414,14 @@ impl ServerHandler for Spacedeck {
         _request: Option<PaginatedRequestParams>,
         _context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<ListResourceTemplatesResult, ErrorData> {
-        Ok(ListResourceTemplatesResult::with_all_items(
-            template_manifest(),
-        ))
+        Ok(
+            ListResourceTemplatesResult::with_all_items(template_manifest())
+                .with_ttl_ms(crate::resources::freshness(
+                    crate::resources::SCHEMA_URI,
+                    self.config().defaults.sampler_ttl,
+                ))
+                .with_cache_scope(crate::resources::CACHE_SCOPE),
+        )
     }
 
     async fn read_resource(
@@ -1418,6 +1431,11 @@ impl ServerHandler for Spacedeck {
     ) -> Result<ReadResourceResponse, ErrorData> {
         self.note_usage(Face::Mcp, "resource");
         let (text, mime) = self.read_resource_text(&request.uri).await?;
+        // How long this answer may be treated as fresh, and by whom
+        // (SEP-2549): the sampler's own window for the fleet, the watcher's
+        // cadence for the jobs and a log, and the client alone in every case,
+        // because each of these names hosts.
+        let ttl_ms = crate::resources::freshness(&request.uri, self.config().defaults.sampler_ttl);
         Ok(
             ReadResourceResult::new(vec![ResourceContents::TextResourceContents {
                 uri: request.uri,
@@ -1425,6 +1443,8 @@ impl ServerHandler for Spacedeck {
                 text,
                 meta: None,
             }])
+            .with_ttl_ms(ttl_ms)
+            .with_cache_scope(crate::resources::CACHE_SCOPE)
             .into(),
         )
     }

@@ -12,3 +12,13 @@
 # grows a second binary, and `--` separates cargo's arguments from the tool's.
 [alias]
 dev = "run --package spacedeck_dev --bin spacedeck_dev --"
+
+# The cockpit's tests are compiled to wasm and run in a browser: what they
+# test — `localStorage`, the address bar, `performance` — exists nowhere else.
+# With this runner selected, `cargo test -p spacedeck_cockpit --target
+# wasm32-unknown-unknown` is the whole command, locally and in CI alike. It
+# needs `wasm-bindgen-cli` at the version the lockfile pins and a browser with
+# its driver on `PATH`: `geckodriver` with Firefox, or `chromedriver` with
+# Chrome.
+[target.wasm32-unknown-unknown]
+runner = "wasm-bindgen-test-runner"

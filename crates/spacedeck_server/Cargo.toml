@@ -37,8 +37,18 @@ tower-http = { workspace = true, optional = true }
 http-body-util = "0.1"
 tower = { version = "0.5", features = ["util"] }
 # The stdio test speaks to the server as a client over an in-memory pipe, so
-# what a client declared at `initialize` can be seen in the audit record.
-rmcp = { workspace = true, features = ["client", "server", "transport-io", "macros"] }
+# what a client declared at `initialize` can be seen in the audit record. The
+# streamable-HTTP test drives `/mcp` the way an agent on another machine
+# does, which needs the client half of that transport as well.
+rmcp = { workspace = true, features = [
+    "client",
+    "server",
+    "transport-io",
+    "transport-streamable-http-client",
+    "transport-streamable-http-client-reqwest",
+    "macros",
+] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }
 
 [lints]
 workspace = true

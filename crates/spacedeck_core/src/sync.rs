@@ -1054,17 +1054,166 @@ rsync error: unexplained error (code 255) at io.c(232) [sender=3.2.7]\n";
         assert!(!lost.source_absent());
     }
 
-    #[test]
-    fn a_destination_that_was_already_there_is_not_ours_to_remove() {
-        // The rule that keeps the cleanup safe: only a directory this transfer
-        // created is a directory this transfer may take away again. An
-        // operator's own empty folder survives a failed pull.
-        let existing =
-            std::env::temp_dir().join(format!("spacedeck-sync-destination-{}", std::process::id()));
-        std::fs::create_dir_all(&existing).unwrap();
-        let created = !existing.exists();
-        assert!(!created, "an existing destination must not be claimed");
-        std::fs::remove_dir_all(&existing).unwrap();
+    /// A stand-in for `rsync`: `sh -c` with a body that exits with `code` and,
+    /// when asked, writes a file into the directory it was pointed at.
+    ///
+    /// The transfer itself is a process this crate spawns, so the only way to
+    /// test what happens around it — the destination it creates, the cleanup
+    /// after a failure, the verify hook — is to hand it a different process.
+    ///
+    /// `sh -c` rather than a script written to disk: a file this process has
+    /// just written is briefly `ETXTBSY` for anyone trying to exec it, because
+    /// another thread's `fork` between the `open` and the `exec` inherits the
+    /// writable descriptor. That is a race in the test, not in the code under
+    /// test, and `sh` is never busy.
+    #[cfg(feature = "system")]
+    fn stub_rsync(code: i32, writes: bool) -> Vec<String> {
+        let body = if writes {
+            format!("printf 'ok\\n' > \"$1/fetched\"\nexit {code}\n")
+        } else {
+            format!("exit {code}\n")
+        };
+        vec![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            body,
+            "stub".to_owned(),
+        ]
+    }
+
+    #[cfg(feature = "system")]
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "spacedeck-sync-{}-{}-{name}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A pull creates the directory it lands in, and runs the verify hook there.
+    ///
+    /// rsync creates the last component of a destination but not its parents,
+    /// so a pull into `~/fleet/logs/{host}` failed with a bare "No such file or
+    /// directory" the first time each host was seen — which is every host, on
+    /// the first run.
+    #[cfg(feature = "system")]
+    #[tokio::test]
+    async fn a_pull_creates_its_destination_and_verifies_what_landed() {
+        let dir = scratch("pull");
+        let destination = dir.join("logs").join("edge");
+        let mut argv = stub_rsync(0, true);
+        argv.push(destination.display().to_string());
+
+        let transfer = Transfer {
+            host: "edge".to_owned(),
+            argv,
+            destination: destination.display().to_string(),
+            destination_is_remote: false,
+        };
+        let outcome = execute(&transfer, &stub_rsync(0, false)).await.unwrap();
+        assert_eq!(outcome.exit, 0);
+        assert_eq!(outcome.verify_exit, Some(0));
+        assert!(outcome.ok());
+        assert!(destination.join("fetched").exists(), "the transfer ran");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A host that never answered must not leave an empty directory behind: an
+    /// empty `~/screencap/nova/` reads as "this machine has no recordings"
+    /// rather than "this machine was not reachable".
+    #[cfg(feature = "system")]
+    #[tokio::test]
+    async fn a_failed_pull_takes_back_the_directory_it_created() {
+        let dir = scratch("failed");
+        let destination = dir.join("logs").join("nova");
+        let mut argv = stub_rsync(30, false);
+        argv.push(destination.display().to_string());
+
+        let transfer = Transfer {
+            host: "nova".to_owned(),
+            argv,
+            destination: destination.display().to_string(),
+            destination_is_remote: false,
+        };
+        let outcome = execute(&transfer, &[]).await.unwrap();
+        assert_eq!(outcome.exit, 30);
+        assert!(!outcome.ok());
+        assert!(
+            !destination.exists(),
+            "an empty directory left behind reads as an empty result"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Only a directory this transfer created is a directory it may take away
+    /// again: an operator's own folder survives a failed pull, whatever is in
+    /// it.
+    #[cfg(feature = "system")]
+    #[tokio::test]
+    async fn a_destination_that_was_already_there_is_not_ours_to_remove() {
+        let dir = scratch("existing");
+        let destination = dir.join("mine");
+        std::fs::create_dir_all(&destination).unwrap();
+        let mut argv = stub_rsync(23, false);
+        argv.push(destination.display().to_string());
+
+        let transfer = Transfer {
+            host: "nova".to_owned(),
+            argv,
+            destination: destination.display().to_string(),
+            destination_is_remote: false,
+        };
+        let outcome = execute(&transfer, &[]).await.unwrap();
+        assert!(!outcome.ok());
+        assert!(
+            destination.exists(),
+            "the operator's own directory survives"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A verify hook on a failed transfer would check a knowingly incomplete
+    /// tree and report a second failure for the same cause.
+    #[cfg(feature = "system")]
+    #[tokio::test]
+    async fn a_failed_transfer_is_not_verified() {
+        let dir = scratch("noverify");
+        let destination = dir.join("out");
+        let mut argv = stub_rsync(23, false);
+        argv.push(destination.display().to_string());
+        // A verify hook that would show up in the outcome if it ran at all.
+        let verify = stub_rsync(7, false);
+
+        let transfer = Transfer {
+            host: "nova".to_owned(),
+            argv,
+            destination: destination.display().to_string(),
+            destination_is_remote: false,
+        };
+        let outcome = execute(&transfer, &verify).await.unwrap();
+        assert_eq!(outcome.verify_exit, None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `rsync` missing is named as such: the alternative is a fleet-wide sync
+    /// that reports every host as failed for a reason on this machine.
+    #[cfg(feature = "system")]
+    #[tokio::test]
+    async fn a_missing_rsync_is_not_a_fleet_of_failures() {
+        let dir = scratch("missing");
+        let transfer = Transfer {
+            host: "edge".to_owned(),
+            argv: vec![dir.join("no-such-rsync").display().to_string()],
+            destination: String::new(),
+            destination_is_remote: true,
+        };
+        let error = execute(&transfer, &[]).await.unwrap_err();
+        assert!(matches!(error, SyncError::NotRunnable { .. }), "{error}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

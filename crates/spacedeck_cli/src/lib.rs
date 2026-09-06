@@ -1852,7 +1852,20 @@ async fn watch_status(
     // watch, which is why there is no "how did the last tick score" to return:
     // the answer is always "you stopped it", and the tick's own numbers go in
     // the closing summary where a reader can see them.
-    let mut counts;
+    //
+    // Zeroed rather than uninitialised because the interrupt may arrive during
+    // the very first sweep, and a watch stopped then still closes with a
+    // summary rather than dying by signal.
+    let mut counts = spacedeck::contract::Summary::default();
+
+    // One handler for the whole watch, not one per branch. `tokio::signal::ctrl_c`
+    // registers a fresh stream each time it is called, and a signal delivered
+    // while no stream is being polled is dropped — so two calls per iteration
+    // left a gap between the sweep and the sleep in which Ctrl-C did nothing
+    // at all. Measured: a watch interrupted in that window ran on until it was
+    // killed.
+    let interrupted = tokio::signal::ctrl_c();
+    tokio::pin!(interrupted);
 
     loop {
         let tick_began = tokio::time::Instant::now();
@@ -1862,23 +1875,39 @@ async fn watch_status(
         // answers, which on a fleet with a machine down is half a second
         // sooner than the tick ends.
         let streaming = !args.free;
-        let mut taken = sampler
-            .sample_each(transport, hosts, config.defaults.max_concurrent, |sample| {
-                if streaming && !(gpus_only && sample.reachable && sample.gpus.is_empty()) {
+        // Ctrl-C is listened for *during* the sweep as well as between ticks.
+        // It used to be handled only in the sleep, so an interrupt while the
+        // fleet was being polled — which is most of a tick on a fleet with a
+        // machine down, because a sweep takes as long as `connect_timeout` —
+        // took the signal's default disposition: the process died without the
+        // closing summary and without exit 4, and a script could not tell that
+        // from a crash.
+        let tick = async {
+            let mut taken = sampler
+                .sample_each(transport, hosts, config.defaults.max_concurrent, |sample| {
+                    if streaming && !(gpus_only && sample.reachable && sample.gpus.is_empty()) {
+                        output::stream_event(&spacedeck::contract::StreamEvent::sample(
+                            sample.clone(),
+                        ));
+                    }
+                })
+                .await;
+            let swept = output::Sweep::of(&taken);
+            if gpus_only {
+                taken.retain(|s| !s.reachable || !s.gpus.is_empty());
+            }
+            if args.free {
+                retain_placement_candidates(transport, hosts, &mut taken).await;
+                for sample in &taken {
                     output::stream_event(&spacedeck::contract::StreamEvent::sample(sample.clone()));
                 }
-            })
-            .await;
-        let swept = output::Sweep::of(&taken);
-        if gpus_only {
-            taken.retain(|s| !s.reachable || !s.gpus.is_empty());
-        }
-        if args.free {
-            retain_placement_candidates(transport, hosts, &mut taken).await;
-            for sample in &taken {
-                output::stream_event(&spacedeck::contract::StreamEvent::sample(sample.clone()));
             }
-        }
+            swept
+        };
+        let swept = tokio::select! {
+            swept = tick => swept,
+            _ = &mut interrupted => break,
+        };
 
         // The closing summary reports the last tick, not the host count. It
         // used to say `total: hosts.len(), ok: hosts.len()` — every host
@@ -1906,7 +1935,7 @@ async fn watch_status(
         let remaining = interval.saturating_sub(tick_began.elapsed());
         tokio::select! {
             () = tokio::time::sleep(remaining) => {}
-            _ = tokio::signal::ctrl_c() => break,
+            _ = &mut interrupted => break,
         }
     }
 
