@@ -193,10 +193,14 @@ impl Ledger {
         if let Some(parent) = self.path.parent() {
             crate::statedir::create_private_dir(parent)?;
         }
-        let line = serde_json::to_string(entry).map_err(std::io::Error::other)?;
+        let mut line = serde_json::to_string(entry).map_err(std::io::Error::other)?;
+        line.push('\n');
+        // One `write_all` of one line, as the audit log's append does: with
+        // `O_APPEND` a single write is one atomic append, while the two-write
+        // form let a second client's record land between this record and its
+        // newline and produced a line that parses as neither.
         let mut file = crate::statedir::open_private(&self.path, true)?;
-        file.write_all(line.as_bytes())?;
-        file.write_all(b"\n")
+        file.write_all(line.as_bytes())
     }
 
     /// Every line no older than `days` before `now`, oldest first. A missing
@@ -206,18 +210,56 @@ impl Ledger {
     ///
     /// A file that exists and cannot be read.
     pub fn read(&self, now_unix_ms: u64, days: u32) -> std::io::Result<Vec<LedgerEntry>> {
+        self.read_counted(now_unix_ms, days)
+            .map(|read| read.entries)
+    }
+
+    /// As [`Ledger::read`], and says how many lines it could not parse.
+    ///
+    /// A skipped line is not nothing: the ledger is what `usage` and the
+    /// re-rank in §6.2 are computed from, so silently dropping records makes
+    /// every number derived from them quietly smaller. Counting them is what
+    /// lets a verb say so.
+    ///
+    /// # Errors
+    ///
+    /// A file that exists and cannot be read.
+    pub fn read_counted(&self, now_unix_ms: u64, days: u32) -> std::io::Result<LedgerRead> {
         let text = match std::fs::read_to_string(&self.path) {
             Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(LedgerRead::default()),
             Err(e) => return Err(e),
         };
         let floor = now_unix_ms.saturating_sub(u64::from(days) * 86_400_000);
-        Ok(text
-            .lines()
-            .filter_map(|line| serde_json::from_str::<LedgerEntry>(line).ok())
-            .filter(|entry| entry.at_unix_ms >= floor)
-            .collect())
+        let mut read = LedgerRead::default();
+        for line in text.lines() {
+            // A blank line is not a malformed record: a file that ends in a
+            // newline has one, and every file this writes does.
+            if line.trim().is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<LedgerEntry>(line) {
+                Ok(entry) => {
+                    if entry.at_unix_ms >= floor {
+                        read.entries.push(entry);
+                    }
+                }
+                Err(_) => read.skipped += 1,
+            }
+        }
+        Ok(read)
     }
+}
+
+/// What one read of the ledger found.
+#[derive(Debug, Default, Clone)]
+pub struct LedgerRead {
+    /// The records inside the window, oldest first.
+    pub entries: Vec<LedgerEntry>,
+    /// Lines that did not parse, whatever their date. A non-zero count is
+    /// worth printing: it means the file has been truncated, interleaved or
+    /// hand-edited, and every total drawn from it is short by that much.
+    pub skipped: usize,
 }
 
 #[cfg(test)]
@@ -305,6 +347,78 @@ mod tests {
         assert_eq!(recent.len(), 1);
         assert_eq!(recent[0].host, "a");
         assert_eq!(ledger.read(now, 365).unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn eight_threads_appending_at_once_leave_eight_whole_records() {
+        // The two-write append this replaces put the record and its newline on
+        // the file separately, so a second writer's record could land between
+        // them and produce one line that parses as neither. Eight threads is
+        // enough to hit it reliably on a shared runner; the assertion is that
+        // nothing was skipped, not merely that the file is the right length.
+        let dir = std::env::temp_dir().join(format!(
+            "spacedeck-ledger-concurrent-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ledger = Ledger::at(dir.join("ledger.jsonl"));
+        let now = 100 * 86_400_000;
+        std::thread::scope(|scope| {
+            for thread in 0..8_u32 {
+                let ledger = ledger.clone();
+                scope.spawn(move || {
+                    for run in 0..16_u32 {
+                        ledger
+                            .append(&LedgerEntry::of(
+                                &outcome(
+                                    &format!("h{thread}"),
+                                    1,
+                                    JobStatus::Exited(0),
+                                    now - u64::from(run),
+                                ),
+                                Some("m"),
+                                now,
+                            ))
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        let read = ledger.read_counted(now, 365).unwrap();
+        assert_eq!(read.skipped, 0, "interleaved appends corrupted a line");
+        assert_eq!(read.entries.len(), 8 * 16);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_line_that_does_not_parse_is_counted_rather_than_only_dropped() {
+        use std::io::Write as _;
+
+        let dir =
+            std::env::temp_dir().join(format!("spacedeck-ledger-torn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ledger.jsonl");
+        let ledger = Ledger::at(&path);
+        let now = 100 * 86_400_000;
+        ledger
+            .append(&LedgerEntry::of(
+                &outcome("a", 1, JobStatus::Exited(0), now - 1000),
+                Some("m"),
+                now,
+            ))
+            .unwrap();
+        // What a torn write from the old append path left behind.
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"{\"host\":\"b\",\n").unwrap();
+        drop(file);
+        let read = ledger.read_counted(now, 365).unwrap();
+        assert_eq!(read.entries.len(), 1);
+        assert_eq!(read.skipped, 1, "a damaged line was dropped silently");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

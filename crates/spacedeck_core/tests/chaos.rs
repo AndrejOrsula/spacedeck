@@ -851,3 +851,106 @@ async fn a_killed_job_on_a_degraded_host_is_not_mistaken_for_a_clean_exit() {
     );
     assert_eq!(client.occupancy(&fixture.host).await.unwrap().free(), 1);
 }
+
+/// A transport that fails exactly the gang's hostfile write.
+///
+/// The hostfile is the one exec whose stdin is a list of `addr slots=N` lines,
+/// which is what this matches on: matching the command would mean decoding the
+/// base64 the script travels as, and the point here is the failure, not
+/// the encoding.
+struct HostfileFails {
+    inner: LocalTransport,
+}
+
+impl Transport for HostfileFails {
+    fn exec<'a>(
+        &'a self,
+        host: &'a Host,
+        command: &'a str,
+        stdin: Option<&'a [u8]>,
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        let is_hostfile = stdin
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .is_some_and(|text| {
+                !text.trim().is_empty()
+                    && text.lines().all(|line| {
+                        let mut parts = line.split_whitespace();
+                        parts.next().is_some_and(|addr| !addr.is_empty())
+                            && parts
+                                .next()
+                                .is_some_and(|slots| slots.starts_with("slots="))
+                            && parts.next().is_none()
+                    })
+            });
+        if is_hostfile {
+            return Box::pin(async move {
+                Ok(ExecOutcome {
+                    exit: Some(1),
+                    stdout: String::new(),
+                    stderr: "cat: write error: No space left on device".to_owned(),
+                })
+            });
+        }
+        self.inner.exec(host, command, stdin)
+    }
+}
+
+/// A gang whose hostfile cannot be written must not be left running.
+///
+/// Rank 0's environment already carries `SPACEDECK_HOSTFILE`, so by the time
+/// this write happens the client has promised a file to a process that is
+/// running. The old code discarded the error: `mpirun --hostfile` then died on
+/// a missing path, on the target, and every other rank sat in a rendezvous
+/// that would never complete — with the client reporting a launched gang.
+#[tokio::test]
+async fn a_gang_whose_hostfile_cannot_be_written_is_unwound_rather_than_launched_blind() {
+    let mut fixture = Fixture::new("gang-hostfile", 2);
+    // A gang needs an address its own peers can dial.
+    fixture.host.peer_addr = Some("127.0.0.1".to_owned());
+    let transport = HostfileFails {
+        inner: LocalTransport::new(),
+    };
+    let client = JobClient::new(&transport);
+
+    let text = r#"
+[manifest]
+name = "pair"
+kind = "gang"
+on = "@all"
+workers = 2
+placement = "pack"
+
+[job]
+command = ["sh", "-c", "sleep 30"]
+slots_per_job = 1
+"#;
+    let plan =
+        spacedeck_core::gang::GangPlan::from_manifest(&Manifest::from_toml(text).unwrap()).unwrap();
+    let admission = plan
+        .admit(&[(fixture.host.clone(), 2)], &|_, _| true)
+        .unwrap();
+
+    let error = client
+        .launch_gang(
+            std::slice::from_ref(&fixture.host),
+            &plan,
+            &admission,
+            "gang-hostfile-test",
+            &spacedeck_core::jobs::GangLaunchOptions::default(),
+        )
+        .await
+        .expect_err("a gang launched with no hostfile its rank 0 was told to read");
+    assert!(
+        format!("{error}").contains("hostfile"),
+        "the failure did not say what could not be written: {error}"
+    );
+
+    // And the ranks that had started are gone rather than orphaned: nothing on
+    // the host is still holding a slot.
+    let occupancy = client.occupancy(&fixture.host).await.unwrap();
+    assert_eq!(
+        occupancy.free(),
+        2,
+        "the unwind left a rank holding a slot: {occupancy:?}"
+    );
+}

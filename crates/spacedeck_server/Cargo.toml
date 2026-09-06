@@ -32,7 +32,6 @@ thiserror.workspace = true
 tokio.workspace = true
 tower = { workspace = true, optional = true }
 tower-http = { workspace = true, optional = true }
-tracing.workspace = true
 
 [dev-dependencies]
 http-body-util = "0.1"

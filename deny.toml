@@ -9,6 +9,11 @@
 # universe would flag advisories in crates no spacedeck build ever links.
 targets = [
     "x86_64-unknown-linux-gnu",
+    # What the release workflow actually ships for x86_64: a `-gnu` binary
+    # built on `ubuntu-latest` records the glibc it linked against and refused
+    # to start on Ubuntu 22.04. It was missing here, so the advisories for the
+    # exact artifact users download were never checked.
+    "x86_64-unknown-linux-musl",
     "aarch64-unknown-linux-gnu",
     "aarch64-unknown-linux-musl",
     "aarch64-apple-darwin",
@@ -42,6 +47,27 @@ ignore = [
     # Recorded 2026-08-21. Re-judge when the `rsa` crate ships a constant-time
     # implementation, or when the fleet is known to be ed25519-only.
     { id = "RUSTSEC-2023-0071", reason = "no patched version exists; mitigated by using ed25519 keys — see the note above" },
+
+    # RUSTSEC-2026-0253 — `LruCache::pop()` in `lru` 0.16.4 is not panic-safe
+    # and can leave a dangling reference behind. Reached only through ratzilla,
+    # which is the browser cockpit's renderer, so it is present in exactly one
+    # of the targets checked above (`wasm32-unknown-unknown`) and in no binary
+    # that touches a fleet.
+    #
+    # Two further narrowings, both checked rather than assumed: the cockpit
+    # never calls `pop` itself, and a wasm build has no unwinding to be unsafe
+    # under — a panic there aborts. No release of ratzilla has moved to a fixed
+    # `lru` yet, so the alternative to this entry is pinning a transitive
+    # dependency of a dependency, which is a worse thing to carry.
+    #
+    # `cargo deny` currently prints `advisory-not-detected` for this id, because
+    # its own copy of the database does not carry it yet while `cargo audit`'s
+    # does. The entry stays: it is the judgement, written down before the gate
+    # needs it, and it will start applying the day the databases agree.
+    #
+    # Recorded 2026-09-06. Re-judge when ratzilla releases against `lru` 0.17
+    # or later; the fix is then a lock-file line and this entry goes.
+    { id = "RUSTSEC-2026-0253", reason = "unsound `pop` on the wasm-only ratzilla path; the cockpit does not call it and wasm does not unwind — see the note above" },
 ]
 
 [licenses]

@@ -1066,20 +1066,6 @@ fn absorb_fleet(app: &mut App, result: Result<Vec<spacedeck::telemetry::HostSamp
     }
 }
 
-/// Carries out one effect to completion, in place.
-///
-/// The event loop does not use this: it starts an effect and keeps drawing
-/// while the answer is on its way. This is the whole thing in one call, for a
-/// caller that has nothing to draw meanwhile.
-#[cfg(feature = "native")]
-#[allow(dead_code)]
-async fn perform(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, effect: Effect) {
-    if let Some(work) = start(app, ops, effect) {
-        let answer = work.await;
-        absorb(app, fresh, ops, answer);
-    }
-}
-
 /// Puts a string on the system clipboard with OSC 52.
 ///
 /// Chosen because it is the one mechanism that works through ssh and inside

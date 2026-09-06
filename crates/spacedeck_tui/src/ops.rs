@@ -664,6 +664,17 @@ mod native {
         config_path: Option<std::path::PathBuf>,
         /// The read-path counter, when `[usage] enabled = true`.
         usage: Option<spacedeck::usage::UsageCounter>,
+        /// What this session has already counted.
+        ///
+        /// The counter answers "which verbs does anyone use", and the
+        /// cockpit's own answer is a keystroke: `j`, `k`, tab, tab, tab. One
+        /// line per view switch made `usage.tsv` grow without bound on a
+        /// cockpit left open, and made every reading of the file say that the
+        /// TUI's views are the most-used part of the tool because they are the
+        /// cheapest thing to press. Counted once per session per verb: a
+        /// session that opened the Jobs view is the fact worth having, and the
+        /// four hundred times it flipped back is not.
+        counted: std::sync::Mutex<std::collections::BTreeSet<String>>,
     }
 
     impl NativeOps {
@@ -702,6 +713,7 @@ mod native {
                 plans: spacedeck::plan::PlanStore::discover(),
                 audit: spacedeck::audit::AuditLog::discover(),
                 config_path: None,
+                counted: std::sync::Mutex::new(std::collections::BTreeSet::new()),
             })
         }
 
@@ -952,9 +964,16 @@ mod native {
         }
 
         fn note(&self, verb: &str) {
-            if let Some(counter) = &self.usage {
-                let _ = counter.note(spacedeck::audit::Face::Tui, verb);
+            let Some(counter) = &self.usage else {
+                return;
+            };
+            // First time this session, or not at all. See `counted`.
+            if let Ok(mut seen) = self.counted.lock() {
+                if !seen.insert(verb.to_owned()) {
+                    return;
+                }
             }
+            let _ = counter.note(spacedeck::audit::Face::Tui, verb);
         }
 
         fn ssh_target(&self, host: &str) -> Option<String> {
@@ -1814,7 +1833,13 @@ mod native {
                 current.push('\n');
                 current.push_str(proposal.rendered.trim_end());
                 current.push('\n');
-                std::fs::write(&path, current)
+                // Through a temporary and a rename, keeping the file's own
+                // permissions. This is a read-modify-write of the operator's
+                // configuration — which *is* the allowlist — and the direct
+                // `write` it replaces truncated first: an interrupted cockpit
+                // left an empty `config.toml`, which reads as a fleet with no
+                // hosts and an allowlist that permits nothing.
+                spacedeck::statedir::replace_atomically(&path, current.as_bytes(), None)
                     .map_err(|e| format!("could not write {}: {e}", path.display()))?;
                 // A grant of access is the one thing the trail must never miss.
                 self.record(

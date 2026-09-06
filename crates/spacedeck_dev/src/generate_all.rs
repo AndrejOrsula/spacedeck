@@ -4,7 +4,7 @@ use crate::error::Result;
 use crate::generated_doc::{run_one, GeneratedDoc, Mode, Outcome};
 use crate::generators::{
     cli::CliReference, configuration::ConfigurationReference, environment::EnvironmentReference,
-    errors::ErrorCatalog, mcp::McpReference,
+    errors::ErrorCatalog, http::HttpReference, mcp::McpReference,
 };
 
 /// Every generated page, in the order they appear under `docs/reference/`.
@@ -18,6 +18,7 @@ pub fn generators() -> Vec<Box<dyn GeneratedDoc>> {
         Box::new(ConfigurationReference),
         Box::new(EnvironmentReference),
         Box::new(ErrorCatalog),
+        Box::new(HttpReference),
         Box::new(McpReference),
     ]
 }

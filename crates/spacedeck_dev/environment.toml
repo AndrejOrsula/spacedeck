@@ -77,6 +77,38 @@ parses the command string before `sh` ever sees it. Set on the remote process, \
 never read from spacedeck's own environment. Secret values never travel here — \
 argv is world-readable through `/proc/<pid>/cmdline`, so they go on stdin."""
 
+[vars.PATH]
+scope = "developer"
+origin = "read"
+summary = """
+Read by the job-lifecycle test, which puts a directory of stub binaries in \
+front of the real ones so the launch recipe can be exercised without the \
+programs it drives. spacedeck itself never reads it: the target-side recipe \
+resolves its own tools and the probe reports what it found."""
+
+[vars.SPACEDECK_LIVE_GANG]
+scope = "developer"
+origin = "read"
+summary = """
+A host-set expression to launch the live gang test against, in the shape \
+`--on` takes. Unset, that test skips — a gang needs several real hosts that can \
+reach each other, which is the one thing a loopback cannot stand in for."""
+
+[vars.SPACEDECK_HOSTFILE]
+scope = "user"
+origin = "set"
+declared_by = "crates/spacedeck_core/src/gang.rs"
+summary = """
+Set on rank 0 of a gang and on no other rank: the path of the mpirun hostfile \
+inside that rank's own job directory. Only rank 0 gets it, because handing \
+every worker a path that one of them has invites a confusing failure, and it \
+lives inside the job directory so two gangs launched together cannot overwrite \
+each other's. The rendezvous set beside it — `SPACEDECK_RANK`, \
+`SPACEDECK_WORLD_SIZE`, `SPACEDECK_COORD_ADDR`, `SPACEDECK_COORD_PORT`, \
+`SPACEDECK_ROLE`, `SPACEDECK_PEERS` and the rest — is generated from the \
+admission rather than named in the code, so it is documented with the gang \
+schema in the design documents rather than here."""
+
 [vars.SPACEDECK_LIVE_HOST]
 scope = "developer"
 origin = "read"

@@ -94,7 +94,7 @@ watched; hours are slot-hours, which are GPU-hours where a slot is a GPU.
 | 1 | partial failure — some hosts or jobs failed |
 | 2 | usage or configuration error; nothing ran |
 | 3 | total failure — every target failed or was unreachable |
-| 4 | cancelled |
+| 4 | cancelled — and the remote process was signalled, not merely abandoned |
 
 The distinction matters more for you than for a human. **A query that succeeded
 exits 0 whatever it found**: `jobs`, `job`, `tail` and `logs` tell you a job
@@ -103,6 +103,20 @@ failed in a *field*, not in their own exit code. Otherwise you could not tell
 would collide with spacedeck's usage code.
 
 Per-host remote exit codes are always fields in the results.
+
+**4 is also a promise about the fleet.** A Ctrl-C or a `--timeout` on `run`
+kills the remote process group over a second connection rather than only
+closing the channel — closing a channel signals nothing, and this reported
+`cancelled` over commands that ran to completion for a long time. The message
+says on how many hosts the kill was confirmed; where a target has no `setsid`
+the payload's process is signalled but a child it spawned may survive.
+
+**2 is a promise about the fleet, not only about the command.** It means
+nothing was executed, which is exactly what you need before deciding a retry
+is free. A `submit` or `resume` that fails after it has placed jobs therefore
+exits 3, never 2, and says so; `spacedeck jobs` then tells you what is on the
+fleet. A failure of a manifest's `sync_after` hooks is reported without
+changing the drain's own code, because by then the jobs have run.
 
 ## Job ids: give the whole one
 

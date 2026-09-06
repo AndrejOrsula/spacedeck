@@ -406,6 +406,40 @@ fn ambiguous(prefix: &str, matches: &[(String, JobId, JobStatus)]) -> String {
     message
 }
 
+/// Reports a drain that could not continue, with the exit code its stage
+/// deserves.
+///
+/// CLI reference's exit table and `docs/automation.md` both give 2 the meaning "nothing
+/// was executed", which is what an agent reads before deciding whether a retry
+/// is free. A transport failure that arrives after three jobs are on hosts has
+/// executed something, so it exits 3 — and the message still goes out on the
+/// channel the verb was speaking on.
+fn drain_failure(cli: &crate::Cli, command: &str, observer: &Printer, message: &str) -> ExitCode {
+    let code = observer.failure_code();
+    if cli.json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema": spacedeck::contract::SCHEMA,
+                "type": "summary",
+                "ok": false,
+                "command": command,
+                "error": message,
+                "placed_before_failure": observer.anything_placed(),
+            })
+        );
+    } else {
+        eprintln!("spacedeck: {message}");
+        if observer.anything_placed() {
+            eprintln!(
+                "  jobs were already placed before this failure; \
+                 `spacedeck jobs` says what is on the fleet"
+            );
+        }
+    }
+    code
+}
+
 /// Prints a drain's progress as it happens.
 struct Printer {
     json: bool,
@@ -431,10 +465,39 @@ struct Printer {
     /// would otherwise produce fifty identical lines interleaved with the
     /// results they are burying.
     hook_reported: std::sync::atomic::AtomicBool,
+    /// How many jobs this drain has placed on a host.
+    ///
+    /// The exit code depends on it. The CLI spec's table gives 2 to "nothing was
+    /// executed", which is the promise `docs/automation.md` makes to callers
+    /// deciding whether a retry is safe; a drain that dies after placing three
+    /// jobs has executed something, so its failure is 3 and never 2.
+    placed: std::sync::atomic::AtomicUsize,
+}
+
+impl Printer {
+    /// Whether anything reached a host during this drain.
+    fn anything_placed(&self) -> bool {
+        self.placed.load(std::sync::atomic::Ordering::Relaxed) > 0
+    }
+
+    /// The exit code for a drain that failed outright.
+    ///
+    /// Never [`ExitCode::Usage`]: a failure the caller could have avoided by
+    /// spelling the command differently is what 2 means, and by this point the
+    /// command was accepted and acted on.
+    fn failure_code(&self) -> ExitCode {
+        if self.anything_placed() {
+            ExitCode::TotalFailure
+        } else {
+            ExitCode::Usage
+        }
+    }
 }
 
 impl DrainObserver for Printer {
     fn placed(&self, outcome: &JobOutcome) {
+        self.placed
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if self.json {
             println!(
                 "{}",
@@ -627,6 +690,7 @@ pub async fn submit(
         ledger: spacedeck::ledger::Ledger::discover(),
         job_done: config.hooks.job_done.clone(),
         hook_reported: std::sync::atomic::AtomicBool::new(false),
+        placed: std::sync::atomic::AtomicUsize::new(0),
     };
 
     if let Some(token) = &args.token {
@@ -635,27 +699,9 @@ pub async fn submit(
         }
     }
 
-    store_manifest_best_effort(cli, &client, &hosts, &manifest.manifest.name, &text).await;
-    prune_old_jobs(
-        &client,
-        &hosts,
-        config.defaults.job_retention_days,
-        config.defaults.max_concurrent,
-    )
-    .await;
-
-    // Before the first placement, and fatal if it fails: the whole point of
-    // `sync_before = ["push-code"]` is that the jobs run against what was just
-    // pushed.
-    run_sync_hooks(
-        cli,
-        config,
-        hosts_for,
-        &manifest.manifest.sync_before,
-        "sync_before",
-        true,
-    )
-    .await?;
+    let prune_failed =
+        before_the_first_placement(cli, config, hosts_for, &client, &hosts, &manifest, &text)
+            .await?;
 
     if !args.drain {
         let code = submit_without_drain(
@@ -669,6 +715,7 @@ pub async fn submit(
             max_parallel,
             args.allow_degraded,
             host_sets.clone(),
+            &prune_failed,
         )
         .await?;
         return Ok((code, placement));
@@ -687,6 +734,7 @@ pub async fn submit(
             max_parallel,
             allow_degraded: args.allow_degraded,
             host_sets,
+            prune_failed,
         },
     )
     .await?;
@@ -699,6 +747,48 @@ struct DrainSettings {
     max_parallel: usize,
     allow_degraded: bool,
     host_sets: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    /// Hosts whose finished-job prune failed before this drain started, for
+    /// the closing summary.
+    prune_failed: Vec<String>,
+}
+
+/// Everything `submit` does before anything reaches a host.
+///
+/// Its own function because the three steps share exactly one property, and it
+/// is the one the exit code depends on: nothing here has placed a job, so a
+/// failure is still a usage error. Returns the hosts whose prune failed,
+/// for the closing summary.
+async fn before_the_first_placement(
+    cli: &crate::Cli,
+    config: &spacedeck::Config,
+    hosts_for: &dyn Fn(&str) -> Result<Vec<Host>, String>,
+    client: &JobClient<'_>,
+    hosts: &[Host],
+    manifest: &Manifest,
+    text: &str,
+) -> Result<Vec<String>, String> {
+    store_manifest_best_effort(cli, client, hosts, &manifest.manifest.name, text).await;
+    let prune_failed = prune_old_jobs(
+        client,
+        hosts,
+        config.defaults.job_retention_days,
+        config.defaults.max_concurrent,
+    )
+    .await;
+
+    // Fatal if it fails, unlike `sync_after`: the whole point of
+    // `sync_before = ["push-code"]` is that the jobs run against what was just
+    // pushed, so a manifest whose push failed must not be placed.
+    run_sync_hooks(
+        cli,
+        config,
+        hosts_for,
+        &manifest.manifest.sync_before,
+        "sync_before",
+        true,
+    )
+    .await?;
+    Ok(prune_failed)
 }
 
 /// Drains a submitted manifest to completion, then runs its `sync_after` hooks.
@@ -733,15 +823,26 @@ async fn drain_submitted(
         )),
         host_sets: settings.host_sets,
     };
-    let report = schedule::drain(client, hosts, manifest, planned, &options, observer)
-        .await
-        .map_err(|e| e.to_string())?;
-    summarise(cli.json, "submit", &report, planned.len());
+    let report = match schedule::drain(client, hosts, manifest, planned, &options, observer).await {
+        Ok(report) => report,
+        Err(error) => return Ok(drain_failure(cli, "submit", observer, &error.to_string())),
+    };
+    summarise(
+        cli.json,
+        "submit",
+        &report,
+        planned.len(),
+        &settings.prune_failed,
+    );
 
     // After the last job reaches a terminal state, which is exactly where a
     // `--drain` returns. Not fatal: the jobs have run and their results are on
     // the fleet whether or not collecting them worked.
-    run_sync_hooks(
+    // Reported, not fatal, and specifically never a usage error: by this point
+    // the jobs have run, and 2 is reserved for "nothing was executed". A
+    // `sync_after` that could not fetch results leaves the drain's own outcome
+    // as the exit code.
+    if let Err(error) = run_sync_hooks(
         cli,
         config,
         hosts_for,
@@ -749,7 +850,10 @@ async fn drain_submitted(
         "sync_after",
         false,
     )
-    .await?;
+    .await
+    {
+        eprintln!("spacedeck: sync_after: {error}");
+    }
 
     Ok(drain_exit_code(&report))
 }
@@ -801,16 +905,41 @@ impl Placement {
 /// the operation that creates the growth, rather than by a poll that only
 /// wanted to read.
 ///
-/// Best effort throughout. A host that cannot be reached keeps its directories
-/// until it can be, and a submit must not fail because a tidy-up did.
-async fn prune_old_jobs(client: &JobClient<'_>, hosts: &[Host], days: u32, concurrency: usize) {
+/// Best effort throughout — a host that cannot be reached keeps its
+/// directories until it can be, and a submit must not fail because a tidy-up
+/// did — but never silent. Each job directory holds the mode-0600 `env` file
+/// that carries the job's secrets, so the retention window is what bounds a
+/// forwarded secret's life at rest; a prune that has been failing on one host
+/// for a month means that bound does not exist there, and nothing said so.
+///
+/// Returns the hosts whose prune failed, so the caller can put them in its
+/// envelope as well as on stderr.
+async fn prune_old_jobs(
+    client: &JobClient<'_>,
+    hosts: &[Host],
+    days: u32,
+    concurrency: usize,
+) -> Vec<String> {
     if days == 0 {
-        return;
+        return Vec::new();
     }
-    for_each_host(hosts, concurrency, move |host| async move {
-        let _ = client.prune(host, days).await;
+    let outcomes = for_each_host(hosts, concurrency, move |host| async move {
+        client.prune(host, days).await
     })
     .await;
+    let mut failed = Vec::new();
+    for (host, outcome) in hosts.iter().zip(outcomes) {
+        if let Err(error) = outcome {
+            // stderr, so a `--json` consumer's stdout keeps exactly the shape
+            // its schema promises.
+            eprintln!(
+                "warning: could not prune finished job directories on {}: {error}",
+                host.name
+            );
+            failed.push(host.name.clone());
+        }
+    }
+    failed
 }
 
 /// How many hosts a probe keeps in flight.
@@ -866,6 +995,7 @@ async fn submit_without_drain(
     max_parallel: usize,
     allow_degraded: bool,
     host_sets: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    prune_failed: &[String],
 ) -> Result<ExitCode, String> {
     let options = DrainOptions {
         max_parallel,
@@ -886,10 +1016,11 @@ async fn submit_without_drain(
         )),
         host_sets,
     };
-    let report = schedule::drain(client, hosts, manifest, planned, &options, observer)
-        .await
-        .map_err(|e| e.to_string())?;
-    summarise(cli.json, "submit", &report, planned.len());
+    let report = match schedule::drain(client, hosts, manifest, planned, &options, observer).await {
+        Ok(report) => report,
+        Err(error) => return Ok(drain_failure(cli, "submit", observer, &error.to_string())),
+    };
+    summarise(cli.json, "submit", &report, planned.len(), prune_failed);
 
     // Said rather than left to be noticed. `sync_after` fires when the last job
     // reaches a terminal state, and this path returns with the queue live, so
@@ -1109,8 +1240,13 @@ fn drain_exit_code(report: &schedule::DrainReport) -> ExitCode {
     }
 }
 
-fn summary_body(command: &str, report: &schedule::DrainReport, total: usize) -> serde_json::Value {
-    serde_json::json!({
+fn summary_body(
+    command: &str,
+    report: &schedule::DrainReport,
+    total: usize,
+    prune_failed: &[String],
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
         "schema": spacedeck::contract::SCHEMA,
         "type": "summary",
         "ok": report.failed() == 0 && report.unplaced.is_empty(),
@@ -1134,12 +1270,28 @@ fn summary_body(command: &str, report: &schedule::DrainReport, total: usize) -> 
         "unplaced": report.unplaced.iter().map(|(index, reason)| {
             serde_json::json!({ "index": index, "reason": reason })
         }).collect::<Vec<_>>(),
-    })
+    });
+    // Additive, and only when there is something to say: a key that is absent
+    // on every ordinary run cannot break a reader that does not know it, and a
+    // reader that does know it learns that this fleet's retention window is
+    // not being enforced everywhere it claims to be.
+    if !prune_failed.is_empty() {
+        if let Some(map) = body.as_object_mut() {
+            map.insert("prune_failed".to_owned(), serde_json::json!(prune_failed));
+        }
+    }
+    body
 }
 
-fn summarise(json: bool, command: &str, report: &schedule::DrainReport, total: usize) {
+fn summarise(
+    json: bool,
+    command: &str,
+    report: &schedule::DrainReport,
+    total: usize,
+    prune_failed: &[String],
+) {
     if json {
-        println!("{}", summary_body(command, report, total));
+        println!("{}", summary_body(command, report, total, prune_failed));
         return;
     }
     let placed = report.finished.len() + report.running.len();
@@ -1276,7 +1428,7 @@ async fn list_once(
     // Here rather than in the drain's poll loop, which runs every few seconds:
     // this is the listing a person types, and one extra round trip on it is
     // affordable where one per poll is not.
-    prune_old_jobs(&client, hosts, retention_days, concurrency).await;
+    let _ = prune_old_jobs(&client, hosts, retention_days, concurrency).await;
 
     let scope = if args.all {
         spacedeck::launch::PollScope::All
@@ -2371,11 +2523,16 @@ pub async fn resume(
         ledger: spacedeck::ledger::Ledger::discover(),
         job_done: config.hooks.job_done.clone(),
         hook_reported: std::sync::atomic::AtomicBool::new(false),
+        placed: std::sync::atomic::AtomicUsize::new(0),
     };
-    let report = schedule::drain(&client, &hosts, &manifest, &remaining, &options, &observer)
-        .await
-        .map_err(|e| e.to_string())?;
-    summarise(cli.json, "resume", &report, remaining.len());
+    let report =
+        match schedule::drain(&client, &hosts, &manifest, &remaining, &options, &observer).await {
+            Ok(report) => report,
+            Err(error) => return Ok(drain_failure(cli, "resume", &observer, &error.to_string())),
+        };
+    // `resume` does not prune: it is picking up a queue somebody else's submit
+    // already tidied for.
+    summarise(cli.json, "resume", &report, remaining.len(), &[]);
 
     // `resume` drains to completion, so this *is* where the last job reaches a
     // terminal state — and it ran nowhere else. A manifest submitted without
@@ -2383,7 +2540,11 @@ pub async fn resume(
     // key was parsed, the jobs ran, and `sync_after = ["pull-logs"]` did
     // nothing at all. Non-fatal for the same reason it is under `--drain`: the
     // work is done and on the fleet whether or not fetching it worked.
-    run_sync_hooks(
+    // Reported, not fatal, and specifically never a usage error: by this point
+    // the jobs have run, and 2 is reserved for "nothing was executed". A
+    // `sync_after` that could not fetch results leaves the drain's own outcome
+    // as the exit code.
+    if let Err(error) = run_sync_hooks(
         cli,
         config,
         hosts_for,
@@ -2391,7 +2552,10 @@ pub async fn resume(
         "sync_after",
         false,
     )
-    .await?;
+    .await
+    {
+        eprintln!("spacedeck: sync_after: {error}");
+    }
 
     Ok(drain_exit_code(&report))
 }
@@ -2732,7 +2896,11 @@ async fn supervise_gang(
     // The last rank has reached a terminal state, which is where `sync_after`
     // is documented to fire. Not fatal: the ranks have run and their results
     // are on the fleet whether or not collecting them worked.
-    run_sync_hooks(
+    // Reported, not fatal, and specifically never a usage error: by this point
+    // the jobs have run, and 2 is reserved for "nothing was executed". A
+    // `sync_after` that could not fetch results leaves the drain's own outcome
+    // as the exit code.
+    if let Err(error) = run_sync_hooks(
         cli,
         config,
         hosts_for,
@@ -2740,7 +2908,10 @@ async fn supervise_gang(
         "sync_after",
         false,
     )
-    .await?;
+    .await
+    {
+        eprintln!("spacedeck: sync_after: {error}");
+    }
 
     Ok(code)
 }
@@ -3021,6 +3192,46 @@ pub async fn watch(cli: &crate::Cli, args: &WatchArgs, hosts: &[Host]) -> Result
 mod tests {
     use super::death_event;
     use spacedeck::gang::OnWorkerExit;
+
+    fn printer() -> super::Printer {
+        super::Printer {
+            json: false,
+            manifest: None,
+            ledger: None,
+            job_done: Vec::new(),
+            hook_reported: std::sync::atomic::AtomicBool::new(false),
+            placed: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    #[test]
+    fn a_drain_that_fails_before_any_placement_is_a_usage_error() {
+        // 2 means "nothing was executed", which is what an agent reads before
+        // deciding a retry is free. Nothing has reached a host yet, so it is
+        // true here and this is the one stage where 2 is right.
+        let observer = printer();
+        assert_eq!(i32::from(observer.failure_code()), 2);
+    }
+
+    #[test]
+    fn a_drain_that_fails_after_a_placement_is_a_total_failure_and_never_a_usage_error() {
+        use spacedeck::job::{JobId, JobStatus};
+        use spacedeck::schedule::DrainObserver as _;
+
+        let observer = printer();
+        observer.placed(&spacedeck::schedule::JobOutcome {
+            index: 0,
+            id: JobId::mint(),
+            host: "queue1".to_owned(),
+            tag: None,
+            status: JobStatus::Running,
+            slots: 1,
+            placed_at_unix_ms: 0,
+        });
+        // Something ran. Whatever went wrong next, the caller must not be told
+        // that a retry costs nothing.
+        assert_eq!(i32::from(observer.failure_code()), 3);
+    }
 
     #[test]
     fn a_prefix_is_taken_however_it_was_typed() {
@@ -3336,11 +3547,11 @@ command = ["true"]
         // The closer hardcoded "submit" whatever had called it, so `resume`
         // finished by filing its own result under a different command.
         assert_eq!(
-            summary_body("resume", &empty_report(), 0)["command"],
+            summary_body("resume", &empty_report(), 0, &[])["command"],
             "resume"
         );
         assert_eq!(
-            summary_body("submit", &empty_report(), 0)["command"],
+            summary_body("submit", &empty_report(), 0, &[])["command"],
             "submit"
         );
     }
@@ -3352,7 +3563,7 @@ command = ["true"]
         // line did not, so the one line a reader waits for was the one that did
         // not answer to the rule.
         assert_eq!(
-            summary_body("submit", &empty_report(), 0)["type"],
+            summary_body("submit", &empty_report(), 0, &[])["type"],
             "summary"
         );
     }

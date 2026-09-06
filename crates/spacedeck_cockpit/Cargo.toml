@@ -19,6 +19,11 @@ crate-type = ["cdylib", "rlib"]
 # No `native`: this is the types-only core plus the HTTP data source, which is
 # the whole point of the feature split.
 spacedeck_tui = { workspace = true, features = ["http"] }
+# Linked, not called: `critical-section` is a link-time dependency of the
+# embedded-style crates under Ratzilla, and without an implementation selected
+# here the wasm build fails at the link step with three undefined symbols and
+# no hint about where they came from. `cargo machete` reads source, so it sees
+# a crate nothing imports — hence the ignore below.
 critical-section.workspace = true
 ratzilla.workspace = true
 wasm-bindgen.workspace = true
@@ -27,6 +32,11 @@ wasm-bindgen-futures.workspace = true
 # feature selection: this crate calls `performance()` itself, for the e-ink
 # repaint throttle and for the wall clock the job table's age column needs.
 web-sys = { workspace = true, features = ["Storage", "Window", "Location", "History", "console", "Performance"] }
+
+[package.metadata.cargo-machete]
+# See the note beside the dependency: this one is needed by the linker and by
+# nothing in this crate's source.
+ignored = ["critical-section"]
 
 [lints]
 workspace = true

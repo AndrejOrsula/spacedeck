@@ -67,7 +67,10 @@ what fan-out expands to.
 
 `--accept-new` is needed only on first contact, and only records keys that are
 *absent*. A key that **changed** is refused whatever you pass, because a
-reinstall and a machine-in-the-middle are indistinguishable from this side.
+reinstall and a machine-in-the-middle are indistinguishable from this side. A
+key it cannot *write* is refused too, naming the file: recording it once is the
+whole of what the flag promises, and a key that could not be recorded would be
+re-accepted unchecked on every later connection.
 
 ## What this looks like for you
 
@@ -88,8 +91,7 @@ tested first.
 
 ## Status
 
-What works today, verified against a
-real sshd rather than only compiled:
+What works today, verified against a real sshd rather than only compiled:
 
 - **Exec** — `run`, `ping`, `status`, `gpus`, `config` over a russh transport
   with per-host connection pooling and one pooled bastion hop; host-set algebra
@@ -110,7 +112,8 @@ real sshd rather than only compiled:
 - **Sync** — named rsync profiles with `--plan` and `--watch`.
 - **Faces** — `mcp --stdio` for local agents, `serve` for the REST/WebSocket API
   and MCP over HTTP, `tui` for the terminal cockpit, and the same cockpit
-  compiled to WASM for a browser and for a phone.
+  compiled to WASM for a browser and for a phone — as a viewer plus `run`,
+  until the browser face reaches parity with the others.
 - **The cockpit** — seven views over one fleet, a help overlay on `?`, a filter
   on `/`, a command line on `:`, a confirmation before anything wide, and
   OSC 52 yank. Inside zellij it opens shells and editors in panes beside itself
@@ -129,6 +132,7 @@ been reachable; macOS and Windows/WSL are neither built nor run.
 - [`docs/reference/environment.md`](docs/reference/environment.md) — every environment variable read or set
 - [`docs/reference/configuration.md`](docs/reference/configuration.md) — every `config.toml` key, and what an absent one defaults to
 - [`docs/reference/mcp.md`](docs/reference/mcp.md) — every MCP tool and argument, from the router that serves them
+- [`docs/reference/http.md`](docs/reference/http.md) — every route `serve` answers, from the axum router itself
 
 These are written by `cargo dev generate-all` and checked in CI with
 `--mode check`, so a page that disagrees with the code fails the build rather

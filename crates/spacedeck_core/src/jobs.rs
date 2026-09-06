@@ -70,6 +70,30 @@ pub enum JobClientError {
         /// The probe finding that decided it.
         reason: String,
     },
+    /// The host has no stable machine id, so its state root cannot be scoped
+    /// to it.
+    ///
+    /// Keys the job state root on the machine id precisely because the
+    /// reference inventory contains hosts with a shared `$HOME`: without it,
+    /// five machines collapse into one slot tree and every remote job is
+    /// declared `lost`. Falling back to a constant — which is what
+    /// `unwrap_or("unknown")` did — recreates that collision for exactly the
+    /// hosts that cannot supply an id, silently, under a name that reads like
+    /// a placeholder rather than like a shared root.
+    ///
+    /// The probe tries `/etc/machine-id`, then D-Bus's copy, then `uname -n`,
+    /// so reaching this means all three failed. Read-only verbs are
+    /// unaffected: this refusal is only for the ones that keep state.
+    #[error(
+        "host {host} reports no stable machine id (/etc/machine-id, the D-Bus copy and \
+         `uname -n` all came back empty), so its job state root cannot be scoped to it. \
+         Two hosts sharing a $HOME would then share one slot tree. Run, ping, status \
+         and sync still work here"
+    )]
+    NoMachineId {
+        /// Inventory name of the host.
+        host: String,
+    },
     /// The host cannot carry detached jobs at all.
     ///
     /// Not something to try harder at, and not something a flag opens: without
@@ -294,17 +318,57 @@ fn hostfile_path(state_root: &str, rank_zero: &JobId) -> String {
 /// A client-side handle to the fleet's job engine.
 pub struct JobClient<'a> {
     transport: &'a dyn Transport,
-    contexts: Mutex<HashMap<String, Arc<HostContext>>>,
+    contexts: ContextCache,
 }
 
+/// A per-host capability cache that outlives any one [`JobClient`].
+///
+/// A `JobClient` borrows its transport, so a long-lived process cannot simply
+/// keep one: `serve` builds a client per request, and for a long time that
+/// meant re-probing every host on every call — the capability cache and the
+/// telemetry TTL never helped the one face built to have many viewers. The
+/// cache is therefore its own value, shared by clone, and a client made with
+/// [`JobClient::with_contexts`] inherits what earlier ones learned.
+pub type ContextCache = Arc<Mutex<HashMap<String, Arc<HostContext>>>>;
+
 impl<'a> JobClient<'a> {
-    /// Creates a client over a transport.
+    /// Creates a client over a transport, with a cache of its own.
     #[must_use]
     pub fn new(transport: &'a dyn Transport) -> Self {
         Self {
             transport,
-            contexts: Mutex::new(HashMap::new()),
+            contexts: ContextCache::default(),
         }
+    }
+
+    /// Creates a client sharing an existing capability cache.
+    ///
+    /// For a process that answers many requests over one transport. The cache
+    /// is keyed by inventory name and invalidated when a host's `boot_id`
+    /// changes, so a rebooted machine is re-probed rather than remembered
+    /// wrongly.
+    #[must_use]
+    pub fn with_contexts(transport: &'a dyn Transport, contexts: ContextCache) -> Self {
+        Self {
+            transport,
+            contexts,
+        }
+    }
+
+    /// This client's capability cache, to hand to the next client.
+    #[must_use]
+    pub fn contexts(&self) -> ContextCache {
+        Arc::clone(&self.contexts)
+    }
+
+    /// Forgets what was probed about `host`.
+    ///
+    /// Called when a host's `boot_id` no longer matches what the cached
+    /// context was probed against: everything in it — the state root, the
+    /// wire encoding, what the host can do — was true of a machine that has
+    /// since restarted.
+    pub async fn forget(&self, host: &str) {
+        self.contexts.lock().await.remove(host);
     }
 
     /// The transport this client reaches hosts through, for a sampler that
@@ -324,15 +388,17 @@ impl<'a> JobClient<'a> {
             return Ok(Arc::clone(cached));
         }
         let capabilities = capability::probe(self.transport, host).await?;
+        // Refused rather than pooled under a constant: see `NoMachineId`.
+        let machine_id = capabilities
+            .machine_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| JobClientError::NoMachineId {
+                host: host.name.clone(),
+            })?;
         let state_root = match &host.state_root {
-            Some(base) => StateRoot::under(
-                base,
-                capabilities.machine_id.as_deref().unwrap_or("unknown"),
-            ),
-            None => StateRoot::new(
-                &capabilities.home,
-                capabilities.machine_id.as_deref().unwrap_or("unknown"),
-            ),
+            Some(base) => StateRoot::under(base, machine_id),
+            None => StateRoot::new(&capabilities.home, machine_id),
         };
         let context = Arc::new(HostContext {
             wire: capabilities.wire_command(),
@@ -643,7 +709,23 @@ impl<'a> JobClient<'a> {
                 None,
             )
             .await?;
-        Ok(PollReport::parse(&out)?)
+        let report = PollReport::parse(&out)?;
+        // A poll is the one call that returns the target's current boot id, so
+        // it is where a cache shared across requests learns that the machine it
+        // remembers has restarted. Everything in the context — the state root,
+        // the wire encoding, what the host can do — was probed on the machine
+        // before the reboot, and a `serve` that keeps one cache for its whole
+        // life would otherwise hold that answer forever.
+        if !report.boot_id.is_empty()
+            && context
+                .capabilities
+                .boot_id
+                .as_deref()
+                .is_some_and(|known| known != report.boot_id)
+        {
+            self.forget(&host.name).await;
+        }
+        Ok(report)
     }
 
     /// Cancels one job.
@@ -1215,9 +1297,19 @@ impl<'a> JobClient<'a> {
 
         // The hostfile lands after the launch rather than before, because it
         // names the hosts that actually took ranks.
+        //
+        // A failure here unwinds the gang exactly as a failed rank does. Rank
+        // 0's environment already carries `SPACEDECK_HOSTFILE`, so the file is
+        // a promise this client has made to a process that is already running:
+        // discarding the error left `mpirun --hostfile` to die on a missing
+        // path, on the target, with nothing in the gang's output saying why,
+        // while the other ranks sat in a rendezvous that would never complete.
         if let Some((_, host_name, id)) = launched.iter().find(|(rank, _, _)| *rank == 0) {
             if let Some(host) = hosts.iter().find(|h| &h.name == host_name) {
-                let _ = self.write_hostfile(host, id, &admission.hostfile()).await;
+                if let Err(error) = self.write_hostfile(host, id, &admission.hostfile()).await {
+                    self.unwind_gang(hosts, &launched, plan).await;
+                    return Err(error);
+                }
             }
         }
         Ok(launched)
@@ -1271,9 +1363,26 @@ impl<'a> JobClient<'a> {
             .wire
             .render_script(&script)
             .map_err(|e| JobClientError::Launch(crate::launch::LaunchError::from(e)))?;
-        self.transport
+        let outcome = self
+            .transport
             .exec(host, &command, Some(contents.as_bytes()))
             .await?;
+        // A transport that delivered the command is not a command that worked:
+        // a full disk, a read-only state root or a `mkdir` that lost a race all
+        // come back as a clean exec with a non-zero status.
+        if outcome.exit != Some(0) {
+            return Err(JobClientError::NoSuchJob {
+                id: rank_zero.to_string(),
+                host: host.name.clone(),
+                message: format!(
+                    "the gang's hostfile could not be written to {path}: {} (exit {})",
+                    outcome.stderr.trim(),
+                    outcome
+                        .exit
+                        .map_or_else(|| "none".to_owned(), |code| code.to_string())
+                ),
+            });
+        }
         Ok(())
     }
 
@@ -1424,6 +1533,175 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    /// A transport that answers every probe with a host that has no machine id.
+    struct NoIdentity;
+
+    impl Transport for NoIdentity {
+        fn exec<'a>(
+            &'a self,
+            _host: &'a Host,
+            _command: &'a str,
+            _stdin: Option<&'a [u8]>,
+        ) -> crate::transport::BoxFuture<'a, Result<crate::transport::ExecOutcome, TransportError>>
+        {
+            Box::pin(async move {
+                Ok(crate::transport::ExecOutcome {
+                    exit: Some(0),
+                    stdout: "\
+uname=Linux x86_64
+host=nameless
+sh=yes
+setsid=yes
+setsid_wait=yes
+base64=-d
+sha256=sha256sum
+proc=yes
+machine_id=
+boot_id=
+home_fstype=nfs
+home_dev=server:/exports/home
+linger=no
+kill_user_processes=false
+kill_user_conf=
+gpu=none
+nproc=8
+path=/usr/bin:/bin
+home=/home/user
+"
+                    .to_owned(),
+                    stderr: String::new(),
+                })
+            })
+        }
+    }
+
+    /// A transport that answers a probe and counts how often it was asked.
+    struct CountingProbe {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Transport for CountingProbe {
+        fn exec<'a>(
+            &'a self,
+            _host: &'a Host,
+            _command: &'a str,
+            _stdin: Option<&'a [u8]>,
+        ) -> crate::transport::BoxFuture<'a, Result<crate::transport::ExecOutcome, TransportError>>
+        {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Box::pin(async move {
+                Ok(crate::transport::ExecOutcome {
+                    exit: Some(0),
+                    stdout: "\
+uname=Linux x86_64
+host=edge
+sh=yes
+setsid=yes
+setsid_wait=yes
+base64=-d
+sha256=sha256sum
+proc=yes
+machine_id=0ba87995b8474f18aa3247f3398085f8
+boot_id=de87c45a-bc60-4ddd-88aa-2cd2a8a15365
+home_fstype=ext2/ext3
+home_dev=/dev/nvme0n1p2
+linger=no
+kill_user_processes=false
+kill_user_conf=
+gpu=none
+nproc=32
+path=/usr/bin:/bin
+home=/home/user
+"
+                    .to_owned(),
+                    stderr: String::new(),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_client_over_a_shared_cache_probes_nothing() {
+        // What `serve` needs and did not have: a `JobClient` borrows its
+        // transport, so a long-lived process builds one per request — and with
+        // a cache per client, every request re-probed every host. The cache is
+        // the thing that outlives the client.
+        let transport = CountingProbe {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let host = Host {
+            name: "edge".to_owned(),
+            addr: "edge".to_owned(),
+            peer_addr: None,
+            tags: Vec::new(),
+            gpus: 0,
+            slots: 1,
+            strict_gpu: false,
+            path: None,
+            state_root: None,
+            mac: None,
+        };
+
+        let first = JobClient::new(&transport);
+        first.context(&host).await.unwrap();
+        let after_first = transport.calls.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(after_first, 1, "the first request has to probe");
+
+        let second = JobClient::with_contexts(&transport, first.contexts());
+        second.context(&host).await.unwrap();
+        assert_eq!(
+            transport.calls.load(std::sync::atomic::Ordering::Relaxed),
+            after_first,
+            "the second request re-probed a host the first had already probed"
+        );
+
+        // And a host the cache has been told to forget is probed again, which
+        // is what a changed `boot_id` triggers.
+        second.forget("edge").await;
+        second.context(&host).await.unwrap();
+        assert_eq!(
+            transport.calls.load(std::sync::atomic::Ordering::Relaxed),
+            after_first + 1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_host_with_no_machine_id_is_refused_rather_than_given_the_unknown_root() {
+        // The case the design introduced the host-scoped root to prevent: this host
+        // has a network `$HOME`, so a constant fallback would have put it and
+        // every other id-less host on the same shared filesystem into one slot
+        // tree — and each would then declare the others' jobs `lost`.
+        let transport = NoIdentity;
+        let client = JobClient::new(&transport);
+        let host = Host {
+            name: "nameless".to_owned(),
+            addr: "nameless".to_owned(),
+            peer_addr: None,
+            tags: Vec::new(),
+            gpus: 0,
+            slots: 1,
+            strict_gpu: false,
+            path: None,
+            state_root: None,
+            mac: None,
+        };
+        let error = client
+            .context(&host)
+            .await
+            .expect_err("a host with no machine id was given a state root anyway");
+        assert!(
+            matches!(&error, JobClientError::NoMachineId { host } if host == "nameless"),
+            "{error:?}"
+        );
+        // And the message says what still works, because most of the tool does.
+        let text = error.to_string();
+        assert!(
+            text.contains("Run, ping, status and sync still work"),
+            "{text}"
+        );
+    }
 
     #[test]
     fn a_cancel_result_parses() {

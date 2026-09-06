@@ -194,6 +194,20 @@ pub struct Script {
     /// argument, and Linux caps one at 128 KiB — which the caller enforces,
     /// because the caller is the one who can say what to do instead.
     pub body: Option<String>,
+    /// A token that makes the payload killable from a second connection.
+    ///
+    /// `None` renders exactly as before: the payload replaces the shell with
+    /// `exec`, and the only way to stop it is to close the channel — which
+    /// stops nothing, because a process whose SSH channel goes away keeps
+    /// running. That is what made `run --timeout` report `cancelled` over a
+    /// job that ran to completion.
+    ///
+    /// `Some(token)` runs the payload in its own session where the target has
+    /// `setsid`, writes the leader's pid to a file derived from the token, and
+    /// waits — so the exit status is still the payload's, and a second
+    /// connection can find the group and kill it. The token is the client's;
+    /// it is checked for a safe alphabet by [`supervision_path`].
+    pub supervise: Option<String>,
 }
 
 /// The line that ends the stdin environment block.
@@ -213,6 +227,7 @@ impl Script {
             secret_env: Vec::new(),
             argv: argv.into_iter().map(Into::into).collect(),
             body: None,
+            supervise: None,
         }
     }
 
@@ -236,6 +251,16 @@ impl Script {
     #[must_use]
     pub fn with_env<K: Into<String>, V: Into<String>>(mut self, key: K, value: V) -> Self {
         self.env.push((key.into(), value.into()));
+        self
+    }
+
+    /// Makes the payload killable from a second connection.
+    ///
+    /// The token names a file on the target holding the payload's process
+    /// group; [`kill_script`] takes the same token and kills what it names.
+    #[must_use]
+    pub fn supervised<S: Into<String>>(mut self, token: S) -> Self {
+        self.supervise = Some(token.into());
         self
     }
 
@@ -327,22 +352,113 @@ impl Script {
             }
             let _ = writeln!(out, "export {}={}", key, sh_quote(value));
         }
-        match &self.body {
+        let payload = match &self.body {
             // The body runs in this shell rather than being `exec`ed: it is
             // a script, and `set -e` above is what makes its first failure
             // its exit status.
-            Some(body) => {
-                out.push_str(body);
-                if !body.ends_with('\n') {
+            Some(body) => body.clone(),
+            None => format!("exec {}", render_argv(&self.argv)),
+        };
+        match &self.supervise {
+            None => {
+                out.push_str(&payload);
+                if !payload.ends_with('\n') {
                     out.push('\n');
                 }
             }
-            None => {
-                let _ = writeln!(out, "exec {}", render_argv(&self.argv));
+            Some(token) => {
+                let path = supervision_path(token).ok_or_else(|| RenderError::InvalidEnvName {
+                    name: token.clone(),
+                })?;
+                out.push_str(&supervision_wrapper(&path, &payload));
             }
         }
         Ok(out)
     }
+}
+
+/// Where a supervised payload records its process group, given the client's
+/// token.
+///
+/// `${TMPDIR:-/tmp}` rather than a literal `/tmp`, because Termux — the
+/// tier 1 — has no `/tmp` and sets `TMPDIR`. The expansion happens on the
+/// target, so the same rendered script is right on both.
+///
+/// `None` for a token that is not `[A-Za-z0-9_-]+`: the token becomes part of
+/// a path inside the script, and a token nobody checked is a token that can
+/// end a quote.
+#[must_use]
+pub fn supervision_path(token: &str) -> Option<String> {
+    if token.is_empty()
+        || !token
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return None;
+    }
+    Some(format!("${{TMPDIR:-/tmp}}/spacedeck-run-{token}.pg"))
+}
+
+/// The tail of a supervised script: run the payload in its own group, record
+/// the group, wait for it, and exit with its status.
+///
+/// Why `setsid` and not job control. `set -m` would also give the payload its
+/// own process group, and dash and bash both implement it — but bash then
+/// reports job state on stderr, which is the payload's stderr, and the fleet
+/// runs whatever `$SHELL` each host has. `setsid` changes nothing about the
+/// output; where it is absent the payload still runs and the recorded pid is
+/// the payload's own, so a cancel kills the process rather than the group and
+/// says so.
+///
+/// `wait` has its own stderr redirected, and only its own: a shell reports
+/// "Terminated" for a job that died on a signal, which on a cancel would be
+/// the one line of stderr the payload never wrote. The payload's own stderr is
+/// its inherited fd 2 and is untouched by this.
+///
+/// `$!` *is* the new session leader: `setsid` only forks when it is already a
+/// process group leader, and a shell's background child is not one. This is
+/// the same property relies on for jobs.
+fn supervision_wrapper(path: &str, payload: &str) -> String {
+    let quoted_payload = sh_quote(payload);
+    format!(
+        "__sd_pg=\"{path}\"\n\
+         if command -v setsid >/dev/null 2>&1; then\n\
+         \x20 setsid sh -c {quoted_payload} &\n\
+         else\n\
+         \x20 sh -c {quoted_payload} &\n\
+         fi\n\
+         __sd_child=$!\n\
+         echo \"$__sd_child\" >\"$__sd_pg\" 2>/dev/null || :\n\
+         __sd_status=0\n\
+         wait \"$__sd_child\" 2>/dev/null || __sd_status=$?\n\
+         rm -f \"$__sd_pg\" 2>/dev/null || :\n\
+         exit \"$__sd_status\"\n"
+    )
+}
+
+/// The script that stops a supervised payload, given the same token.
+///
+/// The group first and the process second, because the group is what a
+/// payload's own children are in and killing only the leader leaves them. TERM
+/// before KILL, with a grace, so a payload that installed a handler gets to
+/// use it — and KILL unconditionally afterwards, because the entire point is
+/// that the caller has stopped waiting.
+///
+/// Prints `killed=yes` or `killed=no`, so the client can say which happened
+/// rather than assuming.
+#[must_use]
+pub fn kill_script(token: &str, grace_secs: u32) -> Option<String> {
+    let path = supervision_path(token)?;
+    Some(format!(
+        "__sd_pg=\"{path}\"\n\
+         __sd_p=$(cat \"$__sd_pg\" 2>/dev/null || echo)\n\
+         rm -f \"$__sd_pg\" 2>/dev/null || :\n\
+         if [ -z \"$__sd_p\" ]; then echo killed=no; exit 0; fi\n\
+         kill -TERM -\"$__sd_p\" 2>/dev/null || kill -TERM \"$__sd_p\" 2>/dev/null || :\n\
+         sleep {grace_secs}\n\
+         kill -KILL -\"$__sd_p\" 2>/dev/null || kill -KILL \"$__sd_p\" 2>/dev/null || :\n\
+         echo killed=yes\n"
+    ))
 }
 
 /// Returns whether `name` is a portable environment variable name.
@@ -442,6 +558,75 @@ mod tests {
     /// a shared host every other user can read it. These values travel as
     /// channel data instead. The assertion that matters is the second one:
     /// the value is nowhere in the wire command.
+    #[test]
+    fn a_supervised_payload_keeps_its_own_exit_status_and_its_own_output() {
+        // The wrapper must be invisible: same stdout, same stderr, same code.
+        // A supervision layer that changed any of the three would have to be
+        // opt-in per command, and then the primary verb would still lie by
+        // default.
+        let token = format!("test{}", std::process::id());
+        let script = Script::new(["sh", "-c", "printf out; printf err >&2; exit 7"])
+            .supervised(token.clone());
+        let source = script.render().unwrap();
+        let out = Command::new("sh").arg("-c").arg(&source).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "out", "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "err", "{out:?}");
+        assert_eq!(out.status.code(), Some(7));
+
+        // And the file it recorded the group in is gone afterwards: it lives in
+        // a shared temporary directory, one per run, and a fleet that leaves
+        // them behind fills `/tmp` a byte at a time.
+        let path = supervision_path(&token).unwrap();
+        let resolved = path.replace("${TMPDIR:-/tmp}", &std::env::temp_dir().to_string_lossy());
+        assert!(!std::path::Path::new(&resolved).exists(), "{resolved}");
+    }
+
+    #[test]
+    fn the_kill_script_stops_a_supervised_payload_and_says_so() {
+        // The whole of in one test: start something that would outlive
+        // the client, then kill it the way a cancel does — through the token,
+        // over a second connection, with nothing but the file to go on.
+        let token = format!("kill{}", std::process::id());
+        let script = Script::new(["sh", "-c", "sleep 30"]).supervised(token.clone());
+        let source = script.render().unwrap();
+        let mut child = Command::new("sh").arg("-c").arg(&source).spawn().unwrap();
+
+        // Wait for the payload to record its group. It is a file write inside
+        // a shell start-up, so it is quick, but not instant.
+        let path = supervision_path(&token).unwrap();
+        let resolved = path.replace("${TMPDIR:-/tmp}", &std::env::temp_dir().to_string_lossy());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !std::path::Path::new(&resolved).exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the supervised payload never recorded its process group"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        let kill = kill_script(&token, 1).unwrap();
+        let killed = Command::new("sh").arg("-c").arg(&kill).output().unwrap();
+        assert!(
+            String::from_utf8_lossy(&killed.stdout).contains("killed=yes"),
+            "{killed:?}"
+        );
+
+        // The payload is gone, and the wrapper returned rather than hanging:
+        // this is the assertion the old behaviour could not make, because the
+        // process outlived every client that thought it had cancelled it.
+        let status = child.wait().unwrap();
+        assert!(!status.success(), "{status:?}");
+        assert!(!std::path::Path::new(&resolved).exists(), "{resolved}");
+    }
+
+    #[test]
+    fn a_token_that_could_end_a_quote_is_refused() {
+        assert!(supervision_path("../../etc/passwd").is_none());
+        assert!(supervision_path("a\"; rm -rf /; #").is_none());
+        assert!(supervision_path("").is_none());
+        assert!(supervision_path("abc-123_XYZ").is_some());
+    }
+
     #[test]
     fn a_stdin_environment_value_arrives_and_is_in_no_command_line() {
         use std::io::Write as _;

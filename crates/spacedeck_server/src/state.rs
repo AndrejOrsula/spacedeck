@@ -56,6 +56,20 @@ struct Inner {
     /// entry here.
     watchers:
         std::sync::Mutex<std::collections::HashMap<(usize, String), tokio::task::JoinHandle<()>>>,
+    /// One capability cache for the whole process.
+    ///
+    /// A `JobClient` borrows the transport, so the server cannot hold one; it
+    /// holds what a client learns instead, and every request builds a cheap
+    /// client over it. Before this, ten call sites each constructed a client
+    /// with an empty cache, so `serve` re-probed every host on every call —
+    /// §12's "N viewers cost one probe stream" was true of the CLI and false
+    /// of the face built to have viewers.
+    contexts: spacedeck::jobs::ContextCache,
+    /// One sampler for the whole process, so its TTL means something.
+    ///
+    /// Constructed per request, a five-second cache never had a second request
+    /// to serve.
+    sampler: Arc<spacedeck::telemetry::Sampler>,
 }
 
 /// The shared server state.
@@ -162,6 +176,11 @@ impl Spacedeck {
         audit: Option<AuditLog>,
         usage: Option<UsageCounter>,
     ) -> Self {
+        let sampler = Arc::new(
+            spacedeck::telemetry::Sampler::new(config.defaults.sampler_ttl).with_ring(
+                spacedeck::ring::Ring::discover(config.defaults.ring_samples),
+            ),
+        );
         Self {
             inner: Arc::new(Inner {
                 config,
@@ -172,6 +191,8 @@ impl Spacedeck {
                 usage,
                 schema: std::sync::OnceLock::new(),
                 watchers: std::sync::Mutex::new(std::collections::HashMap::new()),
+                contexts: spacedeck::jobs::ContextCache::default(),
+                sampler,
             }),
         }
     }
@@ -211,11 +232,23 @@ impl Spacedeck {
         self.inner.schema.get().cloned()
     }
 
-    /// A sampler that keeps what it probes in the telemetry ring.
+    /// The process's sampler, which keeps what it probes in the telemetry ring.
+    ///
+    /// Shared rather than built per call: the TTL is what stops N viewers
+    /// costing N probe streams, and a sampler that lives for one request has
+    /// nothing to keep.
     #[must_use]
-    pub fn sampler(&self) -> spacedeck::telemetry::Sampler {
-        spacedeck::telemetry::Sampler::new(self.inner.config.defaults.sampler_ttl).with_ring(
-            spacedeck::ring::Ring::discover(self.inner.config.defaults.ring_samples),
+    pub fn sampler(&self) -> Arc<spacedeck::telemetry::Sampler> {
+        Arc::clone(&self.inner.sampler)
+    }
+
+    /// A job client over this server's transport, sharing the process's
+    /// capability cache.
+    #[must_use]
+    pub fn job_client(&self) -> spacedeck::jobs::JobClient<'_> {
+        spacedeck::jobs::JobClient::with_contexts(
+            self.transport(),
+            Arc::clone(&self.inner.contexts),
         )
     }
 
@@ -553,5 +586,191 @@ impl Spacedeck {
                 "read the summary, then call {action} again with plan_token to execute"
             ),
         })))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    /// A server over a small inventory, with its plan store in a scratch
+    /// directory and no audit log.
+    ///
+    /// No audit log on purpose: `AuditLog::discover` resolves `$HOME`, and a
+    /// test that found it would append to the operator's own security trail —
+    /// which is exactly what happened for a fortnight (see `Spacedeck::new`).
+    fn deck(name: &str) -> Spacedeck {
+        let text = r#"
+[limits]
+max_hosts_per_op = 3
+autoconfirm_max_hosts = 2
+
+[hosts.queue1]
+addr = "10.254.0.2"
+tags = ["gpu"]
+
+[hosts.queue2]
+addr = "10.254.0.3"
+tags = ["gpu"]
+
+[hosts.login]
+addr = "10.254.0.6"
+tags = ["no-exec"]
+
+[hosts.edge]
+addr = "10.254.0.4"
+
+[hosts.queue3]
+addr = "10.254.0.5"
+tags = ["gpu"]
+"#;
+        let (config, inventory) = Inventory::from_toml(text).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "spacedeck-state-tests-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        Spacedeck::new(
+            config,
+            inventory,
+            SshTransport::from_user_config("nobody".to_owned()),
+            PlanStore::at(dir),
+            None,
+            None,
+        )
+    }
+
+    fn gate_for<'a>(
+        action: &'a str,
+        hosts: &'a [String],
+        payload: &'a Value,
+        token: Option<&'a String>,
+    ) -> Gate<'a> {
+        Gate {
+            face: Face::Mcp,
+            action,
+            token,
+            summary: "a summary a person reads",
+            on: "@all",
+            argv: vec!["echo".to_owned(), "hi".to_owned()],
+            hosts,
+            payload: payload.clone(),
+        }
+    }
+
+    #[test]
+    fn a_host_set_over_the_cap_is_refused_by_the_configuration_and_not_by_the_caller() {
+        let deck = deck("cap");
+        // Four hosts, a cap of three: no argument reaching this function can
+        // raise it, which is the whole point of the cap living in the config.
+        let error = deck.hosts("@all").unwrap_err();
+        assert!(format!("{error:?}").contains("exceeds"), "{error:?}");
+        // And a set inside the cap resolves, so the refusal is about the count
+        // and not about the expression.
+        assert_eq!(deck.hosts("queue1,queue2").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn an_expression_matching_nothing_is_refused_rather_than_answered_emptily() {
+        let deck = deck("empty");
+        let error = deck.hosts("%nosuchtag").unwrap_err();
+        assert!(
+            format!("{error:?}").contains("matched no hosts"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_no_exec_host_is_readable_but_not_runnable() {
+        let deck = deck("noexec");
+        // The tag means "do not run things here", not "hide this machine": the
+        // read-only resolver keeps it and the exec one refuses it by name.
+        assert_eq!(deck.hosts("login").unwrap().len(), 1);
+        let error = deck.exec_hosts("login").unwrap_err();
+        assert!(format!("{error:?}").contains("login"), "{error:?}");
+    }
+
+    #[test]
+    fn a_small_blast_radius_needs_no_plan_and_a_large_one_does() {
+        let deck = deck("autoconfirm");
+        let payload = serde_json::json!({"command": ["echo", "hi"]});
+        let two = vec!["queue1".to_owned(), "queue2".to_owned()];
+        assert!(deck
+            .gate(gate_for("run", &two, &payload, None))
+            .unwrap()
+            .is_none());
+
+        let three = vec!["queue1".to_owned(), "queue2".to_owned(), "edge".to_owned()];
+        let plan = deck
+            .gate(gate_for("run", &three, &payload, None))
+            .unwrap()
+            .expect("three hosts is over autoconfirm_max_hosts");
+        assert!(plan.get("plan_token").is_some(), "{plan}");
+    }
+
+    #[test]
+    fn a_token_authorises_the_plan_it_was_minted_for_and_nothing_else() {
+        let deck = deck("binding");
+        let payload = serde_json::json!({"command": ["echo", "hi"]});
+        let three = vec!["queue1".to_owned(), "queue2".to_owned(), "edge".to_owned()];
+        let plan = deck
+            .gate(gate_for("run", &three, &payload, None))
+            .unwrap()
+            .unwrap();
+        let token = plan
+            .get("plan_token")
+            .and_then(Value::as_str)
+            .unwrap()
+            .to_owned();
+
+        // A different payload on the same hosts: refused, and the token is
+        // spent either way — otherwise a caller could try variations until one
+        // was accepted, which is the opposite of what one-shot is for.
+        let other = serde_json::json!({"command": ["rm", "-rf", "/data"]});
+        let error = deck
+            .gate(gate_for("run", &three, &other, Some(&token)))
+            .unwrap_err();
+        assert!(
+            format!("{error:?}").contains("minted for a different run"),
+            "{error:?}"
+        );
+        let spent = deck
+            .gate(gate_for("run", &three, &payload, Some(&token)))
+            .unwrap_err();
+        assert!(format!("{spent:?}").contains("token"), "{spent:?}");
+    }
+
+    #[test]
+    fn a_token_minted_for_one_verb_does_not_open_another() {
+        let deck = deck("scope");
+        let payload = serde_json::json!({"command": ["echo", "hi"]});
+        let three = vec!["queue1".to_owned(), "queue2".to_owned(), "edge".to_owned()];
+        let token = deck
+            .gate(gate_for("run", &three, &payload, None))
+            .unwrap()
+            .unwrap()
+            .get("plan_token")
+            .and_then(Value::as_str)
+            .unwrap()
+            .to_owned();
+        let error = deck
+            .gate(gate_for("sync", &three, &payload, Some(&token)))
+            .unwrap_err();
+        assert!(format!("{error:?}").contains("token"), "{error:?}");
+    }
+
+    #[test]
+    fn an_unknown_token_is_refused_rather_than_ignored() {
+        let deck = deck("unknown");
+        let payload = serde_json::json!({});
+        let hosts = vec!["queue1".to_owned()];
+        let token = "not-a-token".to_owned();
+        let error = deck
+            .gate(gate_for("run", &hosts, &payload, Some(&token)))
+            .unwrap_err();
+        // Not autoconfirmed on the strength of being small: a token that was
+        // offered and is not valid is an answer about intent.
+        assert!(format!("{error:?}").contains("token"), "{error:?}");
     }
 }

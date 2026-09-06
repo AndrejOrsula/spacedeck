@@ -82,6 +82,16 @@ pub struct Cli {
     /// terminal must not surprise a script.
     #[command(subcommand)]
     command: Option<Command>,
+
+    /// Whether the cockpit was opened by a bare `spacedeck` rather than named.
+    ///
+    /// Not a flag: nothing sets it from the command line. It exists because
+    /// the bare invocation *becomes* `Command::Tui` before dispatch, and the
+    /// read-path counter was therefore recording every "spacedeck" typed at a
+    /// terminal as a deliberate use of the cockpit — which is precisely the
+    /// number §6.2's re-rank reads to decide what the cockpit is worth.
+    #[arg(skip)]
+    implicit_tui: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -758,6 +768,7 @@ pub fn run() -> ProcessExitCode {
             && std::io::IsTerminal::is_terminal(&std::io::stdin())
         {
             cli.command = Some(Command::Tui(TuiArgs::default()));
+            cli.implicit_tui = true;
         } else {
             // The pre-cockpit behaviour, kept for everything that is not a
             // person at a terminal.
@@ -803,18 +814,34 @@ async fn dispatch(cli: Cli) -> ExitCode {
     }
 }
 
+/// What the read-path counter should record for this invocation, if anything.
+///
+/// Two rules, both of them about not counting something as a choice nobody
+/// made. `status --last` is what a shell prompt runs on every Enter, so
+/// counting it would rank `status` by how often a terminal was used.
+/// And a bare `spacedeck` on a terminal *becomes*
+/// `Command::Tui` before dispatch, so counting it by the command's name made
+/// every such invocation read as a deliberate use of the cockpit — the exact
+/// number the re-rank consults to decide what the cockpit is worth.
+fn counted_verb<'a>(cli: &'a Cli, command: &'a Command) -> Option<&'a str> {
+    if matches!(command, Command::Status(args) if args.last) {
+        return None;
+    }
+    Some(if cli.implicit_tui {
+        "tui-implicit"
+    } else {
+        command.name()
+    })
+}
+
 async fn run_command(cli: &Cli) -> Result<ExitCode, String> {
     // `run()` fills this in before dispatch, so `None` here means the caller
     // built a `Cli` by hand and left it out.
     let Some(command) = &cli.command else {
         return Err("no command".to_owned());
     };
-    // `status --last` is what a prompt runs on every keystroke's Enter; a
-    // counter that saw it would rank `status` by how often a shell was used,
-    // not by how often the fleet was asked.
-    let prompt_read = matches!(command, Command::Status(args) if args.last);
-    if !prompt_read {
-        note_usage(cli, command.name());
+    if let Some(verb) = counted_verb(cli, command) {
+        note_usage(cli, verb);
     }
     match command {
         Command::Status(args) => cmd_status(cli, args, false).await,
@@ -1388,6 +1415,13 @@ async fn cmd_run(cli: &Cli, args: &RunArgs) -> Result<ExitCode, String> {
         // Awaiting it before writing anything else keeps the closing line last.
         let _ = printer.await;
 
+        // Ctrl-C now stops the fleet as well as the stream. Closing the channel
+        // signals nothing to the far side, so for a long time this printed a
+        // `cancelled` summary over commands that ran on to completion.
+        if streamed.is_none() {
+            cancel_remote_payloads(&transport, &hosts, &options).await;
+        }
+
         let (summary, code) = if let Some(result) = streamed {
             let results = result.map_err(|e| e.to_string())?;
             let summary = Summary::of(&results);
@@ -1407,9 +1441,24 @@ async fn cmd_run(cli: &Cli, args: &RunArgs) -> Result<ExitCode, String> {
         record(&run_entry(args, expression, &hosts, &recorded).summary(summary));
         return Ok(code);
     } else {
-        exec::run(&transport, &hosts, &script, &wire, &options)
-            .await
-            .map_err(|e| e.to_string())?
+        // The same rail as `--stream`, which had it and this did not: without a
+        // handler the signal's default disposition killed the client where the CLI spec's
+        // table says 4, and left the fleet running whatever it had started.
+        let finished = tokio::select! {
+            result = exec::run(&transport, &hosts, &script, &wire, &options) => Some(result),
+            _ = tokio::signal::ctrl_c() => None,
+        };
+        let Some(result) = finished else {
+            cancel_remote_payloads(&transport, &hosts, &options).await;
+            let summary = Summary {
+                total: hosts.len(),
+                cancelled: hosts.len(),
+                ..Summary::default()
+            };
+            record(&run_entry(args, expression, &hosts, &recorded).summary(summary));
+            return Ok(ExitCode::Cancelled);
+        };
+        result.map_err(|e| e.to_string())?
     };
 
     let summary = Summary::of(&results);
@@ -1421,6 +1470,37 @@ async fn cmd_run(cli: &Cli, args: &RunArgs) -> Result<ExitCode, String> {
         report(cli, "run", results, args.no_fold);
     }
     Ok(code)
+}
+
+/// Stops what a cancelled fan-out started, and says what happened.
+///
+/// Exit 4 has always meant `cancelled`; until that change it meant only that *this
+/// process* had stopped listening. The sentence is on stderr because stdout
+/// belongs to the results, and it names the count rather than the hosts: on a
+/// fleet-wide cancel the list is the fleet.
+fn cmd_run_cancel_note(killed: usize, total: usize) {
+    if killed == total {
+        eprintln!("cancelled: the remote process was stopped on {killed} host(s)");
+    } else {
+        eprintln!(
+            "cancelled: the remote process was stopped on {killed} of {total} host(s); \
+             on the rest it could not be confirmed — `spacedeck run <set> \
+             'pgrep -a <program>'` says what is still there"
+        );
+    }
+}
+
+/// The cancel half of [`cmd_run_cancel_note`]: kill, then say.
+async fn cancel_remote_payloads(
+    transport: &dyn spacedeck::transport::Transport,
+    hosts: &[spacedeck::Host],
+    options: &RunOptions,
+) {
+    let Some(token) = &options.supervision else {
+        return;
+    };
+    let killed = exec::cancel_supervised(transport, hosts, token, exec::DEFAULT_KILL_GRACE).await;
+    cmd_run_cancel_note(killed.len(), hosts.len());
 }
 
 async fn cmd_status(cli: &Cli, args: &StatusArgs, gpus_only: bool) -> Result<ExitCode, String> {
@@ -1541,10 +1621,15 @@ fn gpus_idle(
     };
     let now = spacedeck::ring::now_unix_ms();
     let window_ms = u64::try_from(window.as_millis()).unwrap_or(u64::MAX);
+    let mut damaged = 0_usize;
     let rows: Vec<output::IdleRow> = hosts
         .iter()
         .map(|host| {
-            let points = ring.since(&host.name, now, window_ms);
+            let (all, skipped) = ring.read_counted(&host.name);
+            damaged += skipped;
+            let floor = now.saturating_sub(window_ms);
+            let points: Vec<spacedeck::ring::Point> =
+                all.into_iter().filter(|p| p.at >= floor).collect();
             output::IdleRow {
                 host: host.name.clone(),
                 samples: points.iter().filter(|p| p.reachable).count(),
@@ -1552,8 +1637,28 @@ fn gpus_idle(
             }
         })
         .collect();
+    // Idleness is a claim about what the ring saw. A host whose file has lost
+    // lines saw less than it says, and the reader is told which file.
+    note_skipped_lines(damaged, ring.dir());
     output::idle(cli.json, &rows, window, args.idle_threshold);
     Ok(ExitCode::Success)
+}
+
+/// Says on stderr that a state file has lines nothing could parse.
+///
+/// Not an error: the verb's answer is still the best one available from what
+/// is readable, and a `--json` consumer's envelope must not change shape
+/// because a file was damaged. But it is never silent — the whole purpose of
+/// these files is to be the trail, and a trail that shortens without saying so
+/// is worse than one that is missing.
+fn note_skipped_lines(skipped: usize, path: &std::path::Path) {
+    if skipped > 0 {
+        eprintln!(
+            "note: {skipped} unreadable line(s) in {} were skipped; \
+             the totals below are short by that much",
+            path.display()
+        );
+    }
 }
 
 /// `spacedeck ledger`.
@@ -1561,9 +1666,14 @@ fn cmd_ledger(cli: &Cli, args: &LedgerArgs) -> Result<ExitCode, String> {
     let ledger = spacedeck::ledger::Ledger::discover()
         .ok_or_else(|| "no state directory: $HOME and $XDG_STATE_HOME are both unset".to_owned())?;
     let now = spacedeck::ring::now_unix_ms();
-    let entries = ledger
-        .read(now, args.days)
+    let read = ledger
+        .read_counted(now, args.days)
         .map_err(|e| format!("could not read {}: {e}", ledger.path().display()))?;
+    // A dropped line makes every total below quietly smaller, so it is said
+    // out loud rather than absorbed. On stderr, so the `--json` envelope keeps
+    // its shape and a pipeline is unaffected.
+    note_skipped_lines(read.skipped, ledger.path());
+    let entries = read.entries;
     let by = match args.by {
         LedgerBy::Manifest => spacedeck::ledger::By::Manifest,
         LedgerBy::Actor => spacedeck::ledger::By::Actor,

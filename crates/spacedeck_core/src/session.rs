@@ -511,6 +511,12 @@ pub fn attach_command(
         argv.push("-l".to_owned());
         argv.push(user.to_owned());
     }
+    // `--` before the address: everything after it is a host and a command,
+    // never an option. The inventory refuses an `addr` that begins with a dash
+    // (`InventoryError::OptionLikeAddress`), and this is the second half of the
+    // same rule — the line is printed to be pasted, so it has to be safe in a
+    // shell that never consulted the inventory.
+    argv.push("--".to_owned());
     argv.extend([
         addr.to_owned(),
         backend.as_str().to_owned(),
@@ -740,13 +746,13 @@ mod tests {
     fn the_attach_line_is_the_one_a_person_would_have_typed() {
         assert_eq!(
             attach_command(Backend::Zellij, "edge", "work", None),
-            vec!["ssh", "-t", "edge", "zellij", "attach", "work"]
+            vec!["ssh", "-t", "--", "edge", "zellij", "attach", "work"]
         );
         // tmux spells its target with a flag; getting this wrong prints a line
         // that looks right and does not work.
         assert_eq!(
             attach_command(Backend::Tmux, "queue1", "run", None),
-            vec!["ssh", "-t", "queue1", "tmux", "attach", "-t", "run"]
+            vec!["ssh", "-t", "--", "queue1", "tmux", "attach", "-t", "run"]
         );
     }
 
@@ -758,7 +764,7 @@ mod tests {
         // listed live in the first one's $HOME.
         assert_eq!(
             attach_command(Backend::Tmux, "queue1", "run", Some("alice")),
-            vec!["ssh", "-t", "-l", "alice", "queue1", "tmux", "attach", "-t", "run"]
+            vec!["ssh", "-t", "-l", "alice", "--", "queue1", "tmux", "attach", "-t", "run"]
         );
     }
 

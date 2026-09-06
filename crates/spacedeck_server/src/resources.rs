@@ -25,7 +25,6 @@ use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{Resource, ResourceTemplate};
 use rmcp::ErrorData;
 use spacedeck::job::JobStatus;
-use spacedeck::jobs::JobClient;
 
 use crate::mcp::{HostsArgs, JobLogsArgs, JobStatusArgs};
 use crate::state::Spacedeck;
@@ -183,7 +182,7 @@ impl Watch {
             return changed;
         };
         if self.watches_jobs() {
-            let client = JobClient::new(deck.transport());
+            let client = deck.job_client();
             let mut now: BTreeMap<String, JobStatus> = BTreeMap::new();
             let mut homes: BTreeMap<String, &spacedeck::Host> = BTreeMap::new();
             for host in &hosts {

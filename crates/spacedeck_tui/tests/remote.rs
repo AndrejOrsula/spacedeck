@@ -44,7 +44,10 @@ async fn the_cockpit_renders_the_same_fleet_over_http_as_over_ssh() {
     let user = std::env::var("USER").unwrap_or_else(|_| "root".to_owned());
     let transport =
         SshTransport::from_user_config(user).with_host_key_policy(HostKeyPolicy::Strict);
-    let plans = PlanStore::at(std::env::temp_dir().join("spacedeck-remote-test-plans"));
+    let plans = PlanStore::at(std::env::temp_dir().join(format!(
+        "spacedeck-remote-test-plans-{}",
+        std::process::id()
+    )));
     let deck = spacedeck_server::Spacedeck::new(config, inventory, transport, plans, None, None);
 
     // A port the operating system chooses, so two runs of this suite cannot
@@ -79,5 +82,128 @@ async fn the_cockpit_renders_the_same_fleet_over_http_as_over_ssh() {
     let error = bad.fleet().await.unwrap_err();
     assert!(error.contains("token"), "{error}");
 
+    server.abort();
+}
+
+/// A server over hosts that will never answer, on a port the OS chooses.
+///
+/// No sshd and no fleet: what is being tested is the *seam* — the shapes the
+/// API sends and the cockpit's reading of them — and a host that does not
+/// answer exercises it as well as one that does, while running in a suite that
+/// has no machines. The live test above is the other half and stays
+/// `#[ignore]`d, because only a real host can show that the two data sources
+/// agree about one.
+async fn served() -> (String, tokio::task::JoinHandle<()>) {
+    let text = r#"
+[hosts.h1]
+addr = "127.0.0.99"
+tags = ["gpu"]
+
+[hosts.h2]
+addr = "127.0.0.98"
+
+[hosts.h3]
+addr = "127.0.0.97"
+
+[sync.push-code]
+direction = "push"
+sources = ["~/code"]
+into = "~/code"
+"#;
+    let (config, inventory) = Inventory::from_toml(text).unwrap();
+    let transport = SshTransport::from_user_config("nobody".to_owned())
+        .with_host_key_policy(HostKeyPolicy::Strict);
+    let plans = PlanStore::at(std::env::temp_dir().join(format!(
+        "spacedeck-remote-offline-plans-{}",
+        std::process::id()
+    )));
+    let deck = spacedeck_server::Spacedeck::new(config, inventory, transport, plans, None, None);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bound = listener.local_addr().unwrap();
+    let router = spacedeck_server::http::router(deck, "test-token".to_owned());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (format!("http://{bound}"), server)
+}
+
+#[tokio::test]
+async fn the_http_data_source_reads_the_api_this_server_serves() {
+    // The cockpit's remote backend against the router in this process. It
+    // catches what a fixture cannot — a field the API spells differently from
+    // the struct that reads it — and it needs no fleet to do it.
+    let (base, server) = served().await;
+    let ops = HttpOps::new(&base, "test-token").unwrap();
+
+    // Every inventory host is a row, whether or not it answered. A backend
+    // that dropped the unreachable ones would show a shrinking fleet as
+    // machines went down, which is the opposite of what the grid is for.
+    let hosts = ops.fleet().await.unwrap();
+    assert_eq!(hosts.len(), 3, "{hosts:?}");
+    assert!(hosts.iter().all(|h| !h.reachable), "{hosts:?}");
+    assert_eq!(hosts[0].host, "h1");
+
+    // And they render: the view layer does not know which backend it is on,
+    // which is the acceptance criterion.
+    let mut app = App::new(Vec::new());
+    app.absorb_fleet(hosts);
+    let rendered = screen(&app);
+    assert!(
+        rendered.contains("h1") && rendered.contains("h2"),
+        "{rendered}"
+    );
+
+    // The sync profiles come from the *server's* configuration, which is the
+    // authoritative one for the fleet being driven — a laptop's own profiles
+    // would be the wrong answer, and the browser has none at all. They are
+    // fetched once and then answered synchronously, because every other
+    // backend has the list in hand and the view layer must not learn which
+    // kind it is talking to.
+    let fetched = ops.fetch_sync_profiles().await.unwrap();
+    assert!(fetched.iter().any(|p| p.name == "push-code"), "{fetched:?}");
+    let ops = ops.with_profiles(fetched);
+    let profiles = ops.sync_profiles();
+    assert!(
+        profiles.iter().any(|p| p.name == "push-code"),
+        "{profiles:?}"
+    );
+
+    // An empty job table is an answer, not an error.
+    let jobs = ops.jobs(false).await.unwrap();
+    assert!(jobs.rows.is_empty(), "{jobs:?}");
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_wrong_token_is_a_sentence_and_not_a_parse_error() {
+    let (base, server) = served().await;
+    let bad = HttpOps::new(&base, "wrong").unwrap();
+    let error = bad.fleet().await.unwrap_err();
+    // The person holding the phone has to be able to act on this.
+    assert!(error.to_lowercase().contains("token"), "{error}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_run_over_the_autoconfirm_count_comes_back_as_a_plan() {
+    // Today the cockpit renders this as "confirm from a shell", because
+    // `HttpOps::run` has no way to spend the token it was given — the gate
+    // lives in the server and the CLI is the only face that can satisfy it.
+    // The assertion is deliberately about the *plan*, not about the sentence:
+    //  §14.3 moves the gate into core and gives this face a
+    // `plan_token`, and when it does this test should keep passing.
+    let (base, server) = served().await;
+    let ops = HttpOps::new(&base, "test-token").unwrap();
+    // Three hosts, because `autoconfirm_max_hosts` is two by default and a
+    // two-host run is executed without a plan by design.
+    let answer = ops.run("h1,h2,h3", &["true".to_owned()], None, &[]).await;
+    match answer {
+        Ok(rows) => assert!(rows.is_empty(), "a two-host run executed: {rows:?}"),
+        Err(message) => assert!(
+            message.contains("confirm") || message.contains("plan"),
+            "{message}"
+        ),
+    }
     server.abort();
 }

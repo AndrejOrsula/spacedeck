@@ -607,9 +607,25 @@ async fn observe_round(
     let ids: Vec<JobId> = state.in_flight.keys().cloned().collect();
     let mut finished = 0usize;
     let mut polled = 0usize;
+    // One exec per host, carrying every job on it — O(hosts), not O(jobs) —
+    // and the hosts in parallel with a bound. Serially, a round cost the sum of
+    // every host's latency and a fleet with one machine down paid a full
+    // `connect_timeout` per round, per host after it; the HTTP `jobs` handler
+    // had already fixed this for itself, which is the definition of a fix in
+    // the wrong place.
+    // `buffered` rather than `for_each_host`, because this closure borrows the
+    // id list and the client from the enclosing frame and cannot satisfy the
+    // higher-ranked bound the by-host helper needs. Same bound, same order.
+    // The futures are built in a loop rather than by `map`, because a closure
+    // that borrows the id list would have to satisfy a higher-ranked bound it
+    // cannot; each future here borrows one `host` for one concrete lifetime.
+    let mut polls = Vec::with_capacity(hosts.len());
     for host in hosts {
-        // One exec per host, carrying every job on it — O(hosts), not O(jobs).
-        let Ok(poll) = client.poll(host, &ids).await else {
+        polls.push(async { client.poll(host, &ids).await });
+    }
+    let polls = crate::fanout::buffered(polls, crate::fanout::DEFAULT_PROBE_CONCURRENCY).await;
+    for (host, poll) in hosts.iter().zip(polls) {
+        let Ok(poll) = poll else {
             continue;
         };
         polled += 1;
@@ -667,28 +683,42 @@ async fn sample_room(
 /// error would abort a fleet-wide drain because one machine rebooted, which is
 /// the opposite of what a fleet tool is for.
 async fn read_capacity<'a>(client: &JobClient<'_>, hosts: &'a [Host]) -> Vec<Candidate<'a>> {
-    let mut out = Vec::with_capacity(hosts.len());
+    // In parallel with a bound, for the reason `observe_round` is: this is the
+    // read that decides where the next job goes, and paying for it one host at
+    // a time made placement the slowest step of a drain on a fleet of any size.
+    // The order of the results is the order of `hosts`, which placement depends
+    // on — `buffered` preserves it.
+    let mut reads = Vec::with_capacity(hosts.len());
     for host in hosts {
-        let Ok(occupancy) = client.occupancy(host).await else {
-            continue;
-        };
-        let mut free = occupancy.free();
-        // `strict_gpu = true` is Q-CLI reference's settled answer: on this host, a GPU
-        // that somebody else is already using is not capacity, whatever the
-        // lease tree says. The lease is per UNIX user, so it cannot see a
-        // colleague's work at all — which is exactly the gap this closes, and
-        // the key had been read by nothing.
-        //
-        // Only for hosts that asked. The default stays soft, and a host that
-        // did not opt in is scheduled on its leases as before, so this costs
-        // one extra round trip per opted-in host per round and none elsewhere.
-        if host.strict_gpu && free > 0 {
-            if let Ok(foreign) = client.foreign_gpu_groups(host).await {
-                if foreign > 0 {
-                    free = 0;
+        reads.push(async move {
+            let occupancy = client.occupancy(host).await.ok()?;
+            let mut free = occupancy.free();
+            // `strict_gpu = true` is Q-CLI reference's settled answer: on this host, a GPU
+            // that somebody else is already using is not capacity, whatever the
+            // lease tree says. The lease is per UNIX user, so it cannot see a
+            // colleague's work at all — which is exactly the gap this closes,
+            // and the key had been read by nothing.
+            //
+            // Only for hosts that asked. The default stays soft, and a host
+            // that did not opt in is scheduled on its leases as before, so this
+            // costs one extra round trip per opted-in host per round and none
+            // elsewhere.
+            if host.strict_gpu && free > 0 {
+                if let Ok(foreign) = client.foreign_gpu_groups(host).await {
+                    if foreign > 0 {
+                        free = 0;
+                    }
                 }
             }
-        }
+            Some(free)
+        });
+    }
+    let reads = crate::fanout::buffered(reads, crate::fanout::DEFAULT_PROBE_CONCURRENCY).await;
+    let mut out = Vec::with_capacity(hosts.len());
+    for (host, free) in hosts.iter().zip(reads) {
+        let Some(free) = free else {
+            continue;
+        };
         out.push(Candidate::new(host, free));
     }
     out
@@ -940,6 +970,59 @@ mod tests {
             .cloned()
             .collect();
         assert!(choose(&job, &none, &mut cursor, None).is_none());
+    }
+
+    /// A transport where every exec takes the same, deliberately long time.
+    ///
+    /// It answers nothing useful — the point is the clock, not the content.
+    struct Slow {
+        delay: std::time::Duration,
+    }
+
+    impl crate::transport::Transport for Slow {
+        fn exec<'a>(
+            &'a self,
+            host: &'a Host,
+            _command: &'a str,
+            _stdin: Option<&'a [u8]>,
+        ) -> crate::transport::BoxFuture<
+            'a,
+            Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
+        > {
+            let delay = self.delay;
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                Err(crate::transport::TransportError::Unreachable {
+                    host: host.name.clone(),
+                    message: "slow and then silent".to_owned(),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_capacity_read_costs_one_slow_host_and_not_all_of_them() {
+        // The drain's own reads used to be serial, so a round cost the sum of
+        // every host's latency — and on a fleet with a machine down, that is a
+        // full `connect_timeout` per host per round. Eight hosts at 200 ms is
+        // 1.6 s serially and one 200 ms wait with a bound of eight.
+        let transport = Slow {
+            delay: std::time::Duration::from_millis(200),
+        };
+        let client = JobClient::new(&transport);
+        let hosts: Vec<Host> = (0..8).map(|n| host(&format!("h{n}"), &[], 1)).collect();
+
+        let started = std::time::Instant::now();
+        let candidates = read_capacity(&client, &hosts).await;
+        let elapsed = started.elapsed();
+
+        // Nothing answered, so nothing is a candidate — an unreachable host is
+        // not an error here, it is simply not somewhere to place work.
+        assert!(candidates.is_empty());
+        assert!(
+            elapsed < std::time::Duration::from_millis(900),
+            "the reads were serial: {elapsed:?} for eight hosts at 200 ms"
+        );
     }
 
     fn host(name: &str, tags: &[&str], slots: u32) -> Host {

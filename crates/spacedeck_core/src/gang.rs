@@ -356,6 +356,14 @@ impl Admission {
         vars
     }
 
+    /// The variable naming rank 0's mpirun hostfile.
+    ///
+    /// A `const` rather than a literal at the one place it is used, because the
+    /// generated environment reference is built from the `const`s that name the
+    /// variables spacedeck *sets* — a name that exists only inside a `format!`
+    /// or an `insert` cannot be documented by a generator that reads the code.
+    pub const HOSTFILE_ENV: &'static str = "SPACEDECK_HOSTFILE";
+
     /// The `SPACEDECK_*` environment for one rank.
     #[must_use]
     pub fn environment(
@@ -374,7 +382,7 @@ impl Admission {
         // has is an invitation to a confusing failure.
         if rank == 0 {
             if let Some(path) = hostfile_path {
-                env.insert("SPACEDECK_HOSTFILE".to_owned(), path.to_owned());
+                env.insert(Self::HOSTFILE_ENV.to_owned(), path.to_owned());
             }
         }
         env

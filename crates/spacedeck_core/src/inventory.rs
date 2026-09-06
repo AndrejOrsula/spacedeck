@@ -588,6 +588,26 @@ pub enum InventoryError {
         /// How many hosts it names.
         count: usize,
     },
+    /// An `addr` or `peer_addr` that an SSH client would read as an option.
+    ///
+    /// `addr = "-oProxyCommand=…"` is a host that runs a command on the
+    /// *operator's* machine the first time anything reaches for it. The
+    /// inventory is the allowlist and adding a host to it is already a grant of
+    /// access, but a grant of access to a remote machine is not a grant to
+    /// execute locally, and the two must not be spelled the same way.
+    #[error(
+        "[hosts.{pattern:?}] {field} {value:?} begins with '-', which an SSH client reads as an \
+         option rather than as a host; an address that starts with a dash cannot be distinguished \
+         from `-oProxyCommand=…` and is refused"
+    )]
+    OptionLikeAddress {
+        /// The `[hosts.*]` key.
+        pattern: String,
+        /// Which field — `addr` or `peer_addr`.
+        field: &'static str,
+        /// The refused value.
+        value: String,
+    },
     /// A `mac` that is not a MAC address.
     #[error("[hosts.{pattern:?}] mac: {reason}")]
     BadMac {
@@ -641,6 +661,22 @@ impl Inventory {
                     .collect(),
                 None => vec![None; names.len()],
             };
+            // At load, so that `config check` says it and every face inherits
+            // the refusal — the addresses reach `ssh` and `rsync` argv, where a
+            // leading dash is an option and not a host.
+            for (field, value) in addrs
+                .iter()
+                .map(|a| ("addr", a))
+                .chain(peers.iter().flatten().map(|p| ("peer_addr", p)))
+            {
+                if value.starts_with('-') {
+                    return Err(InventoryError::OptionLikeAddress {
+                        pattern: pattern.clone(),
+                        field,
+                        value: value.clone(),
+                    });
+                }
+            }
 
             for ((name, addr), peer) in names.into_iter().zip(addrs).zip(peers) {
                 if let Some(first) = origin.get(&name) {
@@ -1007,6 +1043,37 @@ work = ["edge"]
     fn a_host_without_an_address_addresses_itself_by_name() {
         let inv = sample();
         assert_eq!(inv.get("hpc1-cluster").unwrap().addr, "hpc1-cluster");
+    }
+
+    #[test]
+    fn an_address_that_reads_as_an_ssh_option_is_refused_at_load() {
+        let text = r#"
+[hosts.evil]
+addr = "-oProxyCommand=touch /tmp/pwned"
+"#;
+        // Refused where `config check` will see it, not at fan-out time: this
+        // is the value that would have become argv on the operator's own
+        // machine.
+        assert!(matches!(
+            Inventory::from_toml(text),
+            Err(InventoryError::OptionLikeAddress { field: "addr", .. })
+        ));
+
+        let peer = r#"
+[hosts.evil]
+addr = "10.254.0.2"
+peer_addr = "--rsh=sh"
+"#;
+        assert!(matches!(
+            Inventory::from_toml(peer),
+            Err(InventoryError::OptionLikeAddress {
+                field: "peer_addr",
+                ..
+            })
+        ));
+
+        // And an ordinary address still loads.
+        assert!(Inventory::from_toml("[hosts.ok]\naddr = \"10.254.0.3\"\n").is_ok());
     }
 
     #[test]

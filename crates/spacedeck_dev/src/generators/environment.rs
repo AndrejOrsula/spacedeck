@@ -166,7 +166,13 @@ fn discover_read_sites() -> Result<BTreeMap<String, BTreeSet<String>>> {
 /// documented interface, so it should be visible where the code is.
 const DYNAMIC_MARKER: &str = "env-catalog: names come from configuration";
 
-/// Every `.rs` file under a workspace member's `src/`.
+/// Every `.rs` file under a workspace member's `src/` **and `tests/`**.
+///
+/// `tests/` is here because a variable a test reads is part of the interface a
+/// contributor has to know — `SPACEDECK_LIVE_HOST` is how the live suite is
+/// turned on, and the page that documents it was assembled from a walk that
+/// could not see the file reading it. A review found the page
+/// therefore true by coincidence.
 ///
 /// This crate's own sources are excluded: `spacedeck_dev` is not shipped, and
 /// the string literals in *this* file would otherwise be discovered as variables
@@ -181,9 +187,11 @@ fn rust_sources(root: &Path) -> Result<Vec<PathBuf>> {
         if name == "spacedeck_dev" {
             continue;
         }
-        let src = entry.path().join("src");
-        if src.is_dir() {
-            collect_rust(&src, &mut out)?;
+        for dir in ["src", "tests"] {
+            let dir = entry.path().join(dir);
+            if dir.is_dir() {
+                collect_rust(&dir, &mut out)?;
+            }
         }
     }
     out.sort();
@@ -305,6 +313,15 @@ fn reconcile(catalog: &Catalog, sites: &BTreeMap<String, BTreeSet<String>>) -> R
     Ok(())
 }
 
+/// Whether an expression is exactly this variable's name as a string literal.
+fn names_variable(expr: &syn::Expr, name: &str) -> bool {
+    matches!(
+        expr,
+        syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(literal), .. })
+            if literal.value() == name
+    )
+}
+
 /// Fails unless the file the catalog points at declares `name` as a `const`.
 ///
 /// Without this a `set` entry would be pure prose: nothing in the code would
@@ -322,12 +339,16 @@ fn verify_declaration(name: &str, entry: &Entry) -> Result<()> {
         Error::unclassifiable(GENERATOR, format!("{source} does not parse: {error}"))
     })?;
 
+    // Associated consts count, not only free ones: a variable that belongs to
+    // one type — the gang's hostfile belongs to `Admission` — reads better as
+    // `Admission::HOSTFILE_ENV`, and a generator that could not see it would
+    // push the declaration somewhere worse for the sake of being found.
     let declared = parsed.items.iter().any(|item| match item {
-        syn::Item::Const(declaration) => matches!(
-            &*declaration.expr,
-            syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(literal), .. })
-                if literal.value() == name
-        ),
+        syn::Item::Const(declaration) => names_variable(&declaration.expr, name),
+        syn::Item::Impl(block) => block.items.iter().any(|item| match item {
+            syn::ImplItem::Const(declaration) => names_variable(&declaration.expr, name),
+            _ => false,
+        }),
         _ => false,
     });
 

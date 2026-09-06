@@ -844,6 +844,26 @@ impl SshTransport {
     }
 }
 
+/// The `known_hosts` file russh would have written, for an error message.
+///
+/// russh resolves this itself and does not expose the path it chose, so this
+/// reconstructs the same default rather than guessing: a reader who is told
+/// only that "the key could not be recorded" has to find out where by
+/// experiment. `$HOME` is read here and not cached, because the error path is
+/// rare and a stale answer would be worse than a slow one.
+fn known_hosts_path_hint() -> String {
+    std::env::var_os("HOME").map_or_else(
+        || "the user's known_hosts file ($HOME is not set)".to_owned(),
+        |home| {
+            std::path::Path::new(&home)
+                .join(".ssh")
+                .join("known_hosts")
+                .display()
+                .to_string()
+        },
+    )
+}
+
 /// Turns a connection failure into something a reader can act on.
 ///
 /// russh's own message is kept on the end whatever happens, because it is the
@@ -872,6 +892,17 @@ fn describe_failure(
              identical — confirm the new fingerprint out of band before removing the old entry \
              with `ssh-keygen -R {hostname}`. `--accept-new` will not override this. ({error})"
         ),
+        // Refused, and the reason is local: the key was acceptable to
+        // `--accept-new` and could not be recorded, so accepting it would have
+        // been a promise the next connection cannot keep.
+        KeyVerdict::CouldNotLearn => format!(
+            "the host key for {hostname} was new and could not be written to {}. \
+             `--accept-new` records a key once and checks it forever after; a key it cannot \
+             record would be re-accepted unchecked on every later connection, so the connection \
+             was refused instead. Make the file writable, or run `ssh {label}` and answer the \
+             prompt. ({error})",
+            known_hosts_path_hint()
+        ),
     }
 }
 
@@ -893,6 +924,15 @@ enum KeyVerdict {
     Unknown,
     /// A key is on file and the host presented a different one.
     Changed,
+    /// The key was new and `--accept-new` was in force, and it could not be
+    /// written to `known_hosts` — so it was refused rather than accepted.
+    ///
+    /// This is the difference between trust-on-*first*-use and trust on every
+    /// use. `learn_known_hosts` failing means the next connection will find
+    /// nothing on file and ask the same question again, so accepting anyway
+    /// converts the flag's one-time trust into a permanent absence of
+    /// checking, silently, for the life of the fleet.
+    CouldNotLearn,
 }
 
 impl KeyVerdict {
@@ -900,6 +940,7 @@ impl KeyVerdict {
         match raw {
             1 => Self::Unknown,
             2 => Self::Changed,
+            3 => Self::CouldNotLearn,
             _ => Self::Silent,
         }
     }
@@ -909,6 +950,7 @@ impl KeyVerdict {
             Self::Silent => 0,
             Self::Unknown => 1,
             Self::Changed => 2,
+            Self::CouldNotLearn => 3,
         }
     }
 }
@@ -950,7 +992,18 @@ impl Handler for KeyVerifier {
             // Unknown host: trust on first use only when asked to.
             Ok(false) => {
                 if self.policy == HostKeyPolicy::AcceptNew {
-                    let _ = russh::keys::known_hosts::learn_known_hosts(&self.host, self.port, key);
+                    // The write is the whole of what `--accept-new` promises.
+                    // Discarding its error accepted the key anyway, which turns
+                    // trust-on-first-use into trust-on-every-use the moment
+                    // `$HOME/.ssh` is read-only, full, or on a filesystem that
+                    // has gone away — and says nothing.
+                    if russh::keys::known_hosts::learn_known_hosts(&self.host, self.port, key)
+                        .is_err()
+                    {
+                        self.verdict
+                            .store(KeyVerdict::CouldNotLearn.as_u8(), Ordering::Relaxed);
+                        return Ok(false);
+                    }
                     Ok(true)
                 } else {
                     self.verdict
@@ -1236,6 +1289,34 @@ mod tests {
             "{message}"
         );
         assert!(!message.contains("--on saturn.example"), "{message}");
+    }
+
+    #[test]
+    fn a_key_that_could_not_be_recorded_is_refused_and_names_the_file() {
+        let message = failure(KeyVerdict::CouldNotLearn);
+        // The reader has to be able to tell this from the two refusals that
+        // are about the *host*: this one is about the local filesystem, and
+        // the fix is there.
+        assert!(message.contains("could not be written to"), "{message}");
+        assert!(message.contains("known_hosts"), "{message}");
+        // And it must not read as a security event, which `Changed` is.
+        assert!(!message.contains("CHANGED"), "{message}");
+    }
+
+    #[test]
+    fn the_verdict_survives_the_round_trip_through_the_shared_byte() {
+        // The verifier is consumed by russh, so the verdict reaches the
+        // connect site as a `u8` and nothing else. A variant added without its
+        // `from_u8` arm silently becomes `Silent`, which is the one value that
+        // means "say nothing extra".
+        for verdict in [
+            KeyVerdict::Silent,
+            KeyVerdict::Unknown,
+            KeyVerdict::Changed,
+            KeyVerdict::CouldNotLearn,
+        ] {
+            assert_eq!(KeyVerdict::from_u8(verdict.as_u8()), verdict);
+        }
     }
 
     #[test]
@@ -1665,6 +1746,67 @@ Host *
             assert_eq!(r.unwrap().stdout, "x");
         }
         assert_eq!(transport.connections_opened(), 1);
+        transport.close().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a real sshd; set SPACEDECK_LIVE_HOST"]
+    async fn a_timed_out_command_leaves_no_process_behind_on_a_real_sshd() {
+        // Against a real server rather than a local `sh`. The local test
+        // proves the wrapper and the kill; this proves that the pieces still
+        // fit when the shell in between is whatever the host logs in with, and
+        // it is the only test that can — a channel closing is exactly what does
+        // *not* stop a remote process, and no fake transport reproduces that.
+        let Some(host) = live_host() else {
+            eprintln!("skipping: SPACEDECK_LIVE_HOST is not set");
+            return;
+        };
+        let user = std::env::var("USER").unwrap_or_else(|_| "root".to_owned());
+        let transport = SshTransport::from_user_config(user);
+        let marker = format!("spacedeck-live-timeout-{}", std::process::id());
+
+        let options = crate::exec::RunOptions {
+            timeout: std::time::Duration::from_millis(500),
+            ..crate::exec::RunOptions::default()
+        };
+        let results = crate::exec::run(
+            &transport,
+            std::slice::from_ref(&host),
+            &crate::render::Script::new([
+                "sh",
+                "-c",
+                &format!("sleep 20; : > \"${{TMPDIR:-/tmp}}/{marker}\""),
+            ]),
+            &crate::render::WireCommand::default(),
+            &options,
+        )
+        .await
+        .unwrap();
+        assert!(results[0]
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("killed"));
+
+        // Past the payload's own sleep: the marker exists only if the process
+        // outlived the timeout that claimed to have stopped it.
+        tokio::time::sleep(std::time::Duration::from_secs(25)).await;
+        let check = crate::render::Script::new([
+            "sh",
+            "-c",
+            &format!("if [ -e \"${{TMPDIR:-/tmp}}/{marker}\" ]; then echo present; rm -f \"${{TMPDIR:-/tmp}}/{marker}\"; else echo absent; fi"),
+        ]);
+        let out = transport
+            .exec(
+                &host,
+                &crate::render::WireCommand::default()
+                    .render_script(&check)
+                    .unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.stdout.trim(), "absent", "{out:?}");
         transport.close().await;
     }
 

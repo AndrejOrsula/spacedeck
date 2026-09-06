@@ -40,7 +40,6 @@ use serde::Deserialize;
 use serde_json::json;
 use spacedeck::audit::{AuditEntry, Face};
 use spacedeck::job::JobId;
-use spacedeck::jobs::JobClient;
 
 use crate::state::{FaceError, Spacedeck};
 
@@ -361,17 +360,7 @@ async fn health() -> impl IntoResponse {
     }))
 }
 
-/// The configured sync profiles, as the cockpit's Sync view shows them.
-///
-/// Read-only, and it moves nothing: a profile is a declaration, and listing the
-/// declarations is not running them.
-///
-/// This exists because the *server's* configuration is the authoritative one
-/// for the fleet being driven. Before it, `tui --remote` filled its Sync tab
-/// from the local config — so a laptop showed its own profiles while acting on
-/// somebody else's fleet — and the browser cockpit, which has no local config
-/// at all, showed an empty tab. Same views, two targets, different answers.
-/// `GET /api/v1/schema`: the `spacedeck schema` document.
+/// The `spacedeck schema` document: every verb, argument and exit code.
 ///
 /// Behind the token like every other API request: the document names every
 /// verb and flag, which is a map of the surface, and a map is for the holder
@@ -390,6 +379,17 @@ async fn schema(State(api): State<Api>, headers: HeaderMap) -> Response {
     }
 }
 
+/// The sync profiles this server's own configuration declares.
+///
+/// Read-only, and it moves nothing: a profile is a declaration, and listing the
+/// declarations is not running them.
+///
+/// Served from the server rather than read by the client, because the
+/// *server's* configuration is the authoritative one for the fleet being
+/// driven. Before it, `tui --remote` filled its Sync tab from the local config
+/// — so a laptop showed its own profiles while acting on somebody else's fleet
+/// — and the browser cockpit, which has no local config at all, showed an empty
+/// tab. Same views, two targets, different answers.
 async fn sync_profiles(State(api): State<Api>, headers: HeaderMap) -> Response {
     if let Err(response) = authorised(&headers, &api.token) {
         return *response;
@@ -420,6 +420,11 @@ async fn sync_profiles(State(api): State<Api>, headers: HeaderMap) -> Response {
     .into_response()
 }
 
+/// A telemetry sweep of a host set: reachability, load, memory, disk and GPUs.
+///
+/// The same sample `status` and `gpus` print, in the envelope. It is a live
+/// sweep and costs a connection per host, which is why the cockpit polls it on
+/// a timer rather than per keystroke.
 async fn fleet(
     State(api): State<Api>,
     headers: HeaderMap,
@@ -466,6 +471,10 @@ async fn fleet(
     .into_response()
 }
 
+/// Every job the host set is carrying, with its state, placement and age.
+///
+/// Fans out with a bound rather than asking hosts one at a time, so a fleet
+/// with one machine down costs one timeout instead of N.
 async fn jobs(
     State(api): State<Api>,
     headers: HeaderMap,
@@ -478,7 +487,7 @@ async fn jobs(
         Ok(hosts) => hosts,
         Err(error) => return error.into_response(),
     };
-    let client = JobClient::new(api.deck.transport());
+    let client = api.deck.job_client();
     // Fanned out, like the CLI's `jobs`. Polled one at a time this endpoint
     // paid every unreachable host's `connect_timeout` in series: against a
     // fleet with sixteen hosts down it took 16.98s, where `spacedeck jobs`
@@ -544,6 +553,11 @@ async fn jobs(
     .into_response()
 }
 
+/// A slice of one job's log, by byte offset.
+///
+/// Answers `next_offset` and `generation` beside the text: a follower pays only
+/// for new bytes, and a changed generation is how it learns the file was
+/// rotated or truncated under it rather than silently re-reading old output.
 async fn logs(
     State(api): State<Api>,
     headers: HeaderMap,
@@ -560,7 +574,7 @@ async fn logs(
         Ok(hosts) => hosts,
         Err(error) => return error.into_response(),
     };
-    let client = JobClient::new(api.deck.transport());
+    let client = api.deck.job_client();
     let offset = query.offset.unwrap_or(0);
     // Capped here as well as in the core: a caller that asks for a gigabyte
     // should get a bounded answer rather than a bounded wait.
@@ -607,6 +621,12 @@ async fn logs(
     FaceError::Refused(format!("no job {job} on any host in that set")).into_response()
 }
 
+/// Fan-out exec over HTTP, behind the plan gate.
+///
+/// The one mutating REST endpoint, and the reason the gate exists on this face:
+/// a request that would reach more hosts than `autoconfirm_max_hosts` is
+/// answered with a plan and a token rather than executed, and the same token is
+/// spendable from any face because the plan store is shared.
 async fn run(State(api): State<Api>, headers: HeaderMap, Json(body): Json<RunBody>) -> Response {
     if let Err(response) = authorised(&headers, &api.token) {
         return *response;
@@ -827,7 +847,9 @@ mod tests {
             spacedeck::Config::default(),
             spacedeck::Inventory::default(),
             spacedeck::ssh::SshTransport::from_user_config("nobody".to_owned()),
-            spacedeck::plan::PlanStore::at(std::env::temp_dir().join("spacedeck-serve-test")),
+            spacedeck::plan::PlanStore::at(
+                std::env::temp_dir().join(format!("spacedeck-serve-test-{}", std::process::id())),
+            ),
             None,
             None,
         );

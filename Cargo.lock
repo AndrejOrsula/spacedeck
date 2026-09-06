@@ -3144,7 +3144,6 @@ dependencies = [
  "tokio",
  "tower",
  "tower-http 0.7.0",
- "tracing",
 ]
 
 [[package]]
@@ -3161,7 +3160,6 @@ dependencies = [
  "serde_json",
  "spacedeck",
  "spacedeck_server",
- "thiserror",
  "tokio",
 ]
 

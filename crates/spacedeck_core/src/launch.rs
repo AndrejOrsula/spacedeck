@@ -1548,10 +1548,17 @@ pub fn log_script(
     );
     let _ = writeln!(s, "printf 'data='");
     // `tail -c +N` counts from byte N, one-based, so an offset of zero is `+1`.
+    //
+    // Saturating, because the offset is a number a caller supplies — every
+    // face takes it from a query string, a flag or a tool argument — and
+    // `u64::MAX + 1` wraps to zero in a release build, which turns "give me
+    // what is past the end" into "give me the whole log from the beginning".
+    // A saturated offset asks `tail` for a byte beyond any file, which is the
+    // empty answer the caller should get.
     let _ = writeln!(
         s,
         "tail -c +{} \"$SD_F\" 2>/dev/null | head -c {max_bytes} | base64 | tr -d '\\n'",
-        offset + 1
+        offset.saturating_add(1)
     );
     let _ = writeln!(s, "printf '\\n'");
     s
@@ -1590,6 +1597,21 @@ mod tests {
 
     fn job_id() -> JobId {
         JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap()
+    }
+
+    #[test]
+    fn a_log_read_at_the_top_of_the_offset_range_asks_for_the_end_and_not_the_start() {
+        // `tail -c +N` is one-based, so the script adds one to the offset. In a
+        // release build `u64::MAX + 1` is zero, and `tail -c +0` is the whole
+        // file — the request for "anything after the end" would have returned
+        // the log from the beginning, on every face that takes an offset.
+        let root = StateRoot::new("/home/a", "machine");
+        let script = log_script(&root, &job_id(), false, u64::MAX, 4096);
+        assert!(
+            script.contains(&format!("tail -c +{}", u64::MAX)),
+            "{script}"
+        );
+        assert!(!script.contains("tail -c +0"), "{script}");
     }
 
     fn meta() -> JobMeta {

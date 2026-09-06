@@ -28,6 +28,29 @@ pub struct RunOptions {
     pub retries: u32,
     /// How long to wait before the first retry; doubled each attempt.
     pub retry_backoff: Duration,
+    /// The token that makes this fan-out's payloads killable.
+    ///
+    /// `Some` — which is what [`Default`] gives — renders every payload under
+    /// [`Script::supervised`], so a `--timeout` or a Ctrl-C can stop the remote
+    /// process instead of merely stopping the client from listening to it.
+    /// Dropping an SSH channel does not signal anything, and for a long time
+    /// this fan-out reported `cancelled` over commands that ran to completion.
+    ///
+    /// `None` renders exactly as before. It is for a caller that has a reason
+    /// to leave the payload as the shell's own process — the wrapper costs one
+    /// extra `sh` per host, and a caller measuring that is entitled to it.
+    pub supervision: Option<String>,
+}
+
+/// A fresh supervision token.
+///
+/// A ULID rather than a counter: two clients on one shared host must not pick
+/// the same path in the same temporary directory, and the token is the whole
+/// of what keeps them apart. Its alphabet is Crockford base32, which is inside
+/// what [`crate::render::supervision_path`] accepts.
+#[must_use]
+pub fn mint_supervision_token() -> String {
+    ulid::Ulid::generate().to_string()
 }
 
 impl Default for RunOptions {
@@ -37,6 +60,7 @@ impl Default for RunOptions {
             timeout: Duration::ZERO,
             retries: 0,
             retry_backoff: Duration::from_millis(250),
+            supervision: Some(mint_supervision_token()),
         }
     }
 }
@@ -65,6 +89,72 @@ pub enum ExecError {
     },
 }
 
+/// How long a signalled payload has to exit before it is killed outright.
+///
+/// The same grace the job engine gives a cancel, for the same reason: a
+/// payload that installed a handler should get to use it, and a caller who has
+/// already stopped waiting should not wait much longer.
+pub const DEFAULT_KILL_GRACE: Duration = Duration::from_secs(3);
+
+/// The script as it will actually be sent: wrapped so it can be stopped, when
+/// the caller asked for that.
+///
+/// A copy rather than a mutation, because the caller's `Script` is theirs and
+/// is often reused across fan-outs.
+fn supervised(script: &Script, options: &RunOptions) -> Script {
+    match &options.supervision {
+        Some(token) => script.clone().supervised(token.clone()),
+        None => script.clone(),
+    }
+}
+
+/// Stops whatever this fan-out started on these hosts.
+///
+/// The counterpart to [`RunOptions::supervision`]: the token names a file on
+/// each target holding the payload's process group, and this kills the group
+/// and removes the file. Best effort per host and never an error — a host that
+/// has gone away has also stopped running the payload, and a cancel that fails
+/// loudly on the way out is a cancel that hides the reason for cancelling.
+///
+/// Returns the hosts where something was actually killed, which is what lets
+/// the caller say "signalled" instead of guessing.
+///
+/// The kill runs on its own short deadline. The reason the caller is here at
+/// all is that something is not answering in time, and a cancel that waits for
+/// the same silent host is a cancel nobody sees.
+pub async fn cancel_supervised(
+    transport: &dyn Transport,
+    hosts: &[Host],
+    token: &str,
+    grace: Duration,
+) -> Vec<String> {
+    /// Long enough for a reachable host to kill a process group and answer;
+    /// short enough that a fleet of dead hosts does not hold the terminal.
+    const KILL_TIMEOUT: Duration = Duration::from_secs(10);
+
+    let Some(script) = crate::render::kill_script(
+        token,
+        u32::try_from(grace.as_secs()).unwrap_or(u32::MAX).max(1),
+    ) else {
+        return Vec::new();
+    };
+    let Ok(command) = WireCommand::default().render_script(&Script::from_body(script)) else {
+        return Vec::new();
+    };
+    let killed = futures::future::join_all(hosts.iter().map(|host| {
+        let command = command.clone();
+        async move {
+            let attempt = transport.exec(host, &command, None);
+            match tokio::time::timeout(KILL_TIMEOUT + grace, attempt).await {
+                Ok(Ok(out)) if out.stdout.contains("killed=yes") => Some(host.name.clone()),
+                _ => None,
+            }
+        }
+    }))
+    .await;
+    killed.into_iter().flatten().collect()
+}
+
 /// Runs a command on every host, returning results in host order.
 ///
 /// Results come back in the order the hosts were given rather than the order
@@ -85,7 +175,7 @@ pub async fn run(
     if hosts.is_empty() {
         return Err(ExecError::NoHosts);
     }
-    let command = wire.render_script(script)?;
+    let command = wire.render_script(&supervised(script, options))?;
     // The channel-data half of values the script must not carry in its
     // own text, because the text becomes the target's `/proc/<pid>/cmdline`.
     let stdin = script.stdin_payload()?;
@@ -124,7 +214,7 @@ pub async fn run_streamed(
     if hosts.is_empty() {
         return Err(ExecError::NoHosts);
     }
-    let command = wire.render_script(script)?;
+    let command = wire.render_script(&supervised(script, options))?;
     let stdin = script.stdin_payload()?;
     let permits = Arc::new(Semaphore::new(options.max_concurrent.max(1)));
 
@@ -255,8 +345,35 @@ async fn run_one(
                     backoff = backoff.saturating_mul(2);
                     continue;
                 }
-                let mut result =
-                    HostResult::unreachable(&host.name, err.to_string(), elapsed_ms(started));
+                // A timeout used to end here and nowhere else: the future was
+                // dropped, the channel closed, and the remote process carried
+                // on to completion while this said the host had timed out.
+                // Dropping a channel signals nothing.
+                let mut note = None;
+                if matches!(err, TransportError::TimedOut { .. }) {
+                    if let Some(token) = &options.supervision {
+                        let killed = cancel_supervised(
+                            transport,
+                            std::slice::from_ref(host),
+                            token,
+                            DEFAULT_KILL_GRACE,
+                        )
+                        .await;
+                        note = Some(if killed.is_empty() {
+                            // Said, rather than assumed either way. The payload
+                            // may have finished in the meantime, or the host may
+                            // be too far gone to answer a second connection.
+                            "; the remote process could not be confirmed killed"
+                        } else {
+                            "; the remote process group was killed"
+                        });
+                    }
+                }
+                let mut result = HostResult::unreachable(
+                    &host.name,
+                    format!("{err}{}", note.unwrap_or_default()),
+                    elapsed_ms(started),
+                );
                 if matches!(err, TransportError::ExecFailed { .. }) {
                     // The host answered; the command is what failed to start.
                     result.status = HostStatus::Failed;
@@ -501,6 +618,66 @@ mod tests {
             results.iter().map(|r| r.host.as_str()).collect::<Vec<_>>(),
             ["a", "b", "c"]
         );
+    }
+
+    #[tokio::test]
+    async fn a_timeout_kills_the_remote_process_instead_of_only_giving_up_on_it() {
+        // The defect this closes, in one test. `--timeout` dropped the client's
+        // future, which closes the SSH channel and signals nothing: the payload
+        // ran to completion while the fan-out reported a timeout. Here the
+        // payload writes a file *after* the timeout has passed, and the
+        // assertion is that the file never appears.
+        let marker =
+            std::env::temp_dir().join(format!("spacedeck-timeout-marker-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+
+        let t = LocalTransport::new();
+        let hs = hosts(&["a"]);
+        let options = RunOptions {
+            timeout: Duration::from_millis(300),
+            ..RunOptions::default()
+        };
+        let results = run(
+            &t,
+            &hs,
+            &Script::new(["sh", "-c", &format!("sleep 4; : > {}", marker.display())]),
+            &WireCommand::default(),
+            &options,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(results[0].status, HostStatus::Unreachable);
+        let error = results[0].error.clone().unwrap_or_default();
+        assert!(error.contains("killed"), "{error}");
+
+        // Past the payload's own sleep: if the kill had not landed, the marker
+        // would be here by now.
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert!(
+            !marker.exists(),
+            "the payload outlived the timeout that claimed to have stopped it"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unsupervised_run_renders_exactly_what_it_used_to() {
+        // The wrapper is opt-out, and opting out has to leave the wire alone:
+        // this is what a caller measuring the extra `sh` per host relies on.
+        let script = Script::new(["echo", "hello"]);
+        let bare = RunOptions {
+            supervision: None,
+            ..RunOptions::default()
+        };
+        assert_eq!(
+            supervised(&script, &bare).render().unwrap(),
+            script.render().unwrap()
+        );
+        let watched = RunOptions::default();
+        assert!(supervised(&script, &watched)
+            .render()
+            .unwrap()
+            .contains("setsid"));
     }
 
     #[tokio::test]

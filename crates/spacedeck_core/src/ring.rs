@@ -340,20 +340,37 @@ impl Ring {
         crate::statedir::create_private_dir(&self.dir)?;
         let path = self.file(&sample.host);
         let point = Point::of(sample, at);
-        let line = serde_json::to_string(&point).map_err(std::io::Error::other)?;
+        let mut line = serde_json::to_string(&point).map_err(std::io::Error::other)?;
+        line.push('\n');
         {
+            // One `write_all` of one line into an `O_APPEND` file, as the audit
+            // log and the usage counter already do: two syscalls let a second
+            // writer land its record between the point and its newline, and
+            // `serve`, the cockpit and `status --watch` sample the same hosts
+            // from three processes.
             let mut file = crate::statedir::open_private(&path, true)?;
             file.write_all(line.as_bytes())?;
-            file.write_all(b"\n")?;
         }
-        // Compaction, once per `keep` appends on average.
+        // Compaction, once per `keep` appends on average. It stays here in the
+        // append rather than moving into `read`, so that a read-only verb —
+        // `status`, `gpus --idle`, every `serve` handler — stays a reader.
         let text = std::fs::read_to_string(&path)?;
         let lines = text.lines().count();
         if lines > 2 * self.keep {
-            let kept: Vec<&str> = text.lines().skip(lines - self.keep).collect();
-            let mut file = crate::statedir::open_private(&path, false)?;
-            file.write_all(kept.join("\n").as_bytes())?;
-            file.write_all(b"\n")?;
+            let mut kept: String =
+                text.lines()
+                    .skip(lines - self.keep)
+                    .fold(String::new(), |mut acc, l| {
+                        acc.push_str(l);
+                        acc.push('\n');
+                        acc
+                    });
+            kept.shrink_to_fit();
+            // Through a temporary and a rename. The truncate-then-write form
+            // this replaces had a window in which the file was empty: a crash
+            // inside it lost every point for that host, and a concurrent reader
+            // saw a host with no history at all.
+            crate::statedir::replace_private(&path, kept.as_bytes())?;
         }
         Ok(())
     }
@@ -362,16 +379,33 @@ impl Ring {
     /// points; a malformed line is skipped, as the audit log's are.
     #[must_use]
     pub fn read(&self, host: &str) -> Vec<Point> {
+        self.read_counted(host).0
+    }
+
+    /// As [`Ring::read`], and says how many lines did not parse.
+    ///
+    /// The count is what turns "this host has a short history" into "this
+    /// host's history is damaged", which are the same picture on a sparkline
+    /// and different facts.
+    #[must_use]
+    pub fn read_counted(&self, host: &str) -> (Vec<Point>, usize) {
         let Ok(text) = std::fs::read_to_string(self.file(host)) else {
-            return Vec::new();
+            return (Vec::new(), 0);
         };
-        let mut points: Vec<Point> = text
-            .lines()
-            .filter_map(|line| serde_json::from_str(line).ok())
-            .collect();
+        let mut points: Vec<Point> = Vec::new();
+        let mut skipped = 0_usize;
+        for line in text.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            match serde_json::from_str(line) {
+                Ok(point) => points.push(point),
+                Err(_) => skipped += 1,
+            }
+        }
         let start = points.len().saturating_sub(self.keep);
         points.drain(..start);
-        points
+        (points, skipped)
     }
 
     /// The points for `host` no older than `window_ms` before `now`.
@@ -390,13 +424,13 @@ impl Ring {
     ///
     /// The file could not be written.
     pub fn write_summary(&self, summary: &SweepSummary) -> std::io::Result<()> {
-        use std::io::Write as _;
-
         crate::statedir::create_private_dir(&self.dir)?;
-        let text = serde_json::to_string(summary).map_err(std::io::Error::other)?;
-        let mut file = crate::statedir::open_private(&self.dir.join("summary.json"), false)?;
-        file.write_all(text.as_bytes())?;
-        file.write_all(b"\n")
+        let mut text = serde_json::to_string(summary).map_err(std::io::Error::other)?;
+        text.push('\n');
+        // Replaced whole, atomically: a summary half-written by an interrupted
+        // sweep is a parse error for every later reader, and the reader's own
+        // fallback is "no sweep has ever run".
+        crate::statedir::replace_private(&self.dir.join("summary.json"), text.as_bytes())
     }
 
     /// The last sweep summary, if one was written.
@@ -530,6 +564,58 @@ mod tests {
 
         ring.write_summary(&SweepSummary::of(&[], 7)).unwrap();
         assert_eq!(ring.read_summary().unwrap().at, 7);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn compaction_leaves_the_old_file_or_the_new_one_and_never_an_empty_one() {
+        // The truncate-then-write form this replaces had a window in which the
+        // file existed and held nothing. It cannot be crashed inside from a
+        // test, so what is asserted is the property that makes the window
+        // impossible: the compacting write goes to a temporary and arrives by
+        // rename, so at every moment the host's file parses, and afterwards no
+        // temporary is left behind for a reader to trip over.
+        let dir =
+            std::env::temp_dir().join(format!("spacedeck-ring-compact-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ring = Ring::at(&dir, 4);
+        for n in 0..40_u64 {
+            ring.record_at(&sample("queue1", true, n as f64, Vec::new()), n)
+                .unwrap();
+            // After every append, including the ones that compacted, the file
+            // is whole: as many points as lines, and nothing unparsable.
+            let (points, skipped) = ring.read_counted("queue1");
+            assert_eq!(skipped, 0, "compaction left a partial line at {n}");
+            assert!(!points.is_empty(), "the file was empty after {n}");
+        }
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["queue1.jsonl".to_owned()], "{names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn a_damaged_point_is_counted_rather_than_only_dropped() {
+        use std::io::Write as _;
+
+        let dir = std::env::temp_dir().join(format!("spacedeck-ring-torn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ring = Ring::at(&dir, 8);
+        ring.record_at(&sample("queue1", true, 1.0, Vec::new()), 1)
+            .unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join("queue1.jsonl"))
+            .unwrap();
+        file.write_all(b"{\"at\":\n").unwrap();
+        drop(file);
+        let (points, skipped) = ring.read_counted("queue1");
+        assert_eq!(points.len(), 1);
+        assert_eq!(skipped, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -672,7 +672,12 @@ impl LogSlice {
         let whole = complete_utf8_prefix(&data);
         data.truncate(whole);
         Ok(Self {
-            next_offset: offset + whole as u64,
+            // Saturating, and never past what the host said the file holds: a
+            // follower asks again from `next_offset`, so an offset that wrapped
+            // would restart the tail from byte zero and replay the whole log,
+            // and one past the end would never converge. The offset is a
+            // caller-supplied number on every face.
+            next_offset: offset.saturating_add(whole as u64).min(size.max(offset)),
             data,
             size,
             generation,
@@ -806,6 +811,29 @@ impl PollReport {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_offset_at_the_top_of_the_range_does_not_wrap_the_next_one() {
+        use base64::Engine as _;
+
+        // The offset is a caller-supplied number on every face — a query
+        // string on HTTP, a tool argument on MCP, a flag on the CLI. In a
+        // release build `offset + whole` wraps, and a wrapped `next_offset`
+        // sends the follower back to byte zero to replay the whole log.
+        let data = base64::engine::general_purpose::STANDARD.encode("abc");
+        let stdout = format!("generation=1\nsize=3\ndata={data}\n");
+        let slice = LogSlice::parse(&stdout, u64::MAX).unwrap();
+        assert!(
+            slice.next_offset >= u64::MAX - 3,
+            "the offset wrapped: {}",
+            slice.next_offset
+        );
+
+        // And the ordinary case still advances by exactly what arrived, and
+        // never past what the host said the file holds.
+        let slice = LogSlice::parse(&stdout, 0).unwrap();
+        assert_eq!(slice.next_offset, 3);
+    }
 
     #[test]
     fn an_id_carries_the_moment_it_was_minted() {

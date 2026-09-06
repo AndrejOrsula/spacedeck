@@ -53,7 +53,6 @@ use serde_json::{json, Value};
 use spacedeck::audit::{AuditEntry, Face};
 use spacedeck::contract::Summary;
 use spacedeck::job::JobId;
-use spacedeck::jobs::JobClient;
 use spacedeck::schedule::{self, DrainObserver, DrainOptions, JobOutcome};
 use spacedeck::Manifest;
 
@@ -289,7 +288,7 @@ impl Spacedeck {
     ) -> Result<Json<Value>, ErrorData> {
         let hosts = self.hosts(args.hosts.as_deref().unwrap_or("@all"))?;
         let require = args.require.unwrap_or_default();
-        let client = JobClient::new(self.transport());
+        let client = self.job_client();
 
         // Memory is only sampled when it was asked about. It is a second round
         // trip per host, and most callers want capacity rather than a full
@@ -381,7 +380,7 @@ impl Spacedeck {
         Parameters(args): Parameters<ListSessionsArgs>,
     ) -> Result<Json<Value>, ErrorData> {
         let hosts = self.hosts(args.hosts.as_deref().unwrap_or("@all"))?;
-        let client = JobClient::new(self.transport());
+        let client = self.job_client();
 
         // Fanned out. Asked one at a time, an unreachable host put its whole
         // `connect_timeout` in series with the rest — the same arithmetic the
@@ -464,7 +463,7 @@ impl Spacedeck {
             })?),
         };
 
-        let client = JobClient::new(self.transport());
+        let client = self.job_client();
         // Resolved by listing rather than by making the caller name a
         // multiplexer: an agent knows the session name it was told about.
         let sessions = client
@@ -511,7 +510,7 @@ impl Spacedeck {
         Parameters(args): Parameters<JobStatusArgs>,
     ) -> Result<Json<Value>, ErrorData> {
         let hosts = self.hosts(args.hosts.as_deref().unwrap_or("@all"))?;
-        let client = JobClient::new(self.transport());
+        let client = self.job_client();
 
         if let Some(gang_id) = &args.gang_id {
             // The MCP spec asks for this and for "the supervision state" beside it. Ranks
@@ -651,7 +650,7 @@ impl Spacedeck {
         let hosts = self.hosts(args.hosts.as_deref().unwrap_or("@all"))?;
         let id = JobId::parse(&args.job_id)
             .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
-        let client = JobClient::new(self.transport());
+        let client = self.job_client();
         let offset = args.offset.unwrap_or(0);
         let max_bytes = args.max_bytes.unwrap_or(64 * 1024).min(1024 * 1024);
 
@@ -870,7 +869,7 @@ impl Spacedeck {
             return Ok(Json(plan));
         }
 
-        let client = JobClient::new(self.transport());
+        let client = self.job_client();
         match client
             .claim_token_fleetwide(&hosts, &args.idempotency_token, &manifest.manifest.name)
             .await
@@ -922,7 +921,7 @@ impl Spacedeck {
             // same configuration.
             env_passthrough: self.config().defaults.env_passthrough.clone(),
             max_tenants: Some(self.config().limits.max_tenants),
-            sampler: Some(std::sync::Arc::new(self.sampler())),
+            sampler: Some(self.sampler()),
             host_sets,
             ..DrainOptions::default()
         };
@@ -1107,7 +1106,7 @@ impl Spacedeck {
     ) -> Result<Json<Value>, ErrorData> {
         let expression = args.hosts.clone().unwrap_or_else(|| "@all".to_owned());
         let hosts = self.exec_hosts(&expression)?;
-        let client = JobClient::new(self.transport());
+        let client = self.job_client();
 
         let Some((found_on, text)) = client
             .find_manifest(&hosts, &args.manifest_id)
@@ -1212,7 +1211,7 @@ impl Spacedeck {
             wait_for_completion: false,
             env_passthrough: self.config().defaults.env_passthrough.clone(),
             max_tenants: Some(self.config().limits.max_tenants),
-            sampler: Some(std::sync::Arc::new(self.sampler())),
+            sampler: Some(self.sampler()),
             host_sets,
             ..DrainOptions::default()
         };
@@ -1258,7 +1257,7 @@ impl Spacedeck {
         Parameters(args): Parameters<JobCancelArgs>,
     ) -> Result<Json<Value>, ErrorData> {
         let hosts = self.hosts(args.hosts.as_deref().unwrap_or("@all"))?;
-        let client = JobClient::new(self.transport());
+        let client = self.job_client();
 
         // The MCP spec specifies `job_id | manifest_id | gang_id`, and this face had only
         // the first — so an agent that submitted a fifty-point sweep could stop

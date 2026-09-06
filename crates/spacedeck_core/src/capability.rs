@@ -344,8 +344,9 @@ impl Capabilities {
         }
         if self.machine_id.is_none() {
             out.push(
-                "no stable machine id: the host-scoped state root falls back to the hostname, \
-                 which is weaker if hostnames are reused"
+                "no stable machine id: /etc/machine-id, the D-Bus copy and `uname -n` all came \
+                 back empty, so this host's job state cannot be scoped. Jobs are refused \
+                 here. Run, ping, status and sync still work"
                     .to_owned(),
             );
         }

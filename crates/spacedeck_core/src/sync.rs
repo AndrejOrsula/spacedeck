@@ -399,6 +399,12 @@ impl SyncProfile {
             argv.push("--exclude=*".to_owned());
         }
         argv.extend(self.rsync_args.iter().cloned());
+        // Everything after this is a path or a `host:path`, never an option.
+        // The inventory already refuses an address that begins with a dash
+        // (`InventoryError::OptionLikeAddress`), and a source path is the
+        // operator's own text; `--` is what makes both true at the argv rather
+        // than only at the file that supplied them.
+        argv.push("--".to_owned());
 
         let (destination, destination_is_remote) = match self.direction {
             Direction::Push => {
@@ -1053,7 +1059,8 @@ rsync error: unexplained error (code 255) at io.c(232) [sender=3.2.7]\n";
         // The rule that keeps the cleanup safe: only a directory this transfer
         // created is a directory this transfer may take away again. An
         // operator's own empty folder survives a failed pull.
-        let existing = std::env::temp_dir().join("spacedeck-sync-destination-test");
+        let existing =
+            std::env::temp_dir().join(format!("spacedeck-sync-destination-{}", std::process::id()));
         std::fs::create_dir_all(&existing).unwrap();
         let created = !existing.exists();
         assert!(!created, "an existing destination must not be claimed");

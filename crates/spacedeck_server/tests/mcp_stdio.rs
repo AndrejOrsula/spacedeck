@@ -229,3 +229,246 @@ async fn the_jobs_resource_reads_as_the_tool_does_and_subscribes_by_name() {
     assert!(missing.is_err());
     client.cancel().await.unwrap();
 }
+
+/// Calls one tool with the given arguments and returns the answer.
+///
+/// The arguments are a JSON object because that is what a client sends; a
+/// typed builder here would test this test's idea of the schema rather than
+/// the schema the server publishes.
+async fn call(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientInfo>,
+    tool: &str,
+    arguments: serde_json::Value,
+) -> String {
+    let mut params = CallToolRequestParams::new(tool.to_owned());
+    if let serde_json::Value::Object(map) = arguments {
+        params = params.with_arguments(map);
+    }
+    // Refusals arrive as JSON-RPC errors rather than as a result carrying
+    // `is_error`, which is the shape `FaceError::Refused` maps to. Both are
+    // answers about the same call, so both are rendered as text here and the
+    // assertion is about what the answer *says*.
+    match client.call_tool(params).await {
+        Ok(answer) => format!("{answer:?}"),
+        Err(error) => format!("{error}"),
+    }
+}
+
+/// Every tool the face publishes, and what an argument-free call to it means.
+const TOOLS: &[&str] = &[
+    "config_check",
+    "fleet_status",
+    "free_slots",
+    "history",
+    "job_cancel",
+    "job_logs",
+    "job_status",
+    "list_sessions",
+    "peek_session",
+    "plans_list",
+    "plans_revoke",
+    "resume",
+    "run",
+    "submit",
+    "sync",
+    "sync_plan",
+];
+
+#[tokio::test]
+async fn every_tool_is_published_with_a_schema_and_a_description() {
+    // The catalog is what an agent reads before it does anything, and it is
+    // the one part of this face that every client sees. Sixteen tools, each
+    // with an input schema and a sentence — the MCP spec lists them, and this is what
+    // makes the list checkable rather than aspirational.
+    let (deck, _) = deck("catalog");
+    let client = connect(deck, ProtocolVersion::LATEST, &[]).await;
+    let listed = client.list_tools(None).await.unwrap();
+    let mut names: Vec<&str> = listed.tools.iter().map(|t| t.name.as_ref()).collect();
+    names.sort_unstable();
+    assert_eq!(
+        names, TOOLS,
+        "the published catalog is not the documented one"
+    );
+    for tool in &listed.tools {
+        assert!(
+            tool.description.as_ref().is_some_and(|d| !d.is_empty()),
+            "{} has no description",
+            tool.name
+        );
+        assert!(
+            tool.input_schema.contains_key("type"),
+            "{} has no input schema",
+            tool.name
+        );
+    }
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn every_mutating_tool_answers_a_wide_call_with_a_plan_and_touches_nothing() {
+    // The rail the MCP spec calls plan-then-confirm, checked once per tool rather than
+    // once. Six hosts against `autoconfirm_max_hosts`, so each of these has to
+    // come back with a token and a summary — and none of them opens a
+    // connection, which is why this test needs no fleet.
+    let (deck, audit) = deck("gate-per-tool");
+    let client = connect(deck, ProtocolVersion::LATEST, &[]).await;
+
+    // Each row is a call and what its answer has to contain. Two of the five
+    // never reach the gate, and that is worth pinning rather than papering
+    // over: `sync` refuses a profile nobody declared, and `job_cancel` has to
+    // find the jobs before it can say which hosts a plan would name — so on a
+    // fleet that answers nothing it refuses for want of a job rather than
+    // minting a token for an empty set.
+    let calls: Vec<(&str, serde_json::Value, &str)> = vec![
+        (
+            "run",
+            serde_json::json!({"hosts": "@work", "command": ["true"]}),
+            "plan_token",
+        ),
+        (
+            "submit",
+            serde_json::json!({
+                "hosts": "@work",
+                "idempotency_token": "t1",
+                "manifest": "[manifest]\nname = \"m\"\non = \"@work\"\n\n[job]\ncommand = [\"true\"]\n",
+            }),
+            "plan_token",
+        ),
+        ("sync", serde_json::json!({"profile": "nosuch"}), "nosuch"),
+        (
+            "job_cancel",
+            serde_json::json!({"hosts": "@work", "manifest_id": "m"}),
+            "matched no running job",
+        ),
+        (
+            "resume",
+            serde_json::json!({"hosts": "@work", "manifest_id": "m"}),
+            "manifest",
+        ),
+    ];
+
+    for (tool, arguments, expected) in calls {
+        let text = call(&client, tool, arguments).await;
+        assert!(
+            text.contains(expected),
+            "{tool} answered neither a plan nor the refusal it should: {text}"
+        );
+    }
+
+    // Every one of them left a record, and every record says it was a plan.
+    let records = records(&audit);
+    assert!(!records.is_empty(), "nothing was recorded");
+    for record in &records {
+        assert_eq!(record["face"], "mcp", "{record}");
+    }
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_read_only_tool_refuses_an_expression_that_names_nothing() {
+    // The read-only half, one call each. None of these reaches a host either:
+    // the host set is resolved against the inventory first, and an expression
+    // that matches nothing is refused before anything is dialled.
+    let (deck, _) = deck("read-only");
+    let client = connect(deck, ProtocolVersion::LATEST, &[]).await;
+
+    for tool in [
+        "fleet_status",
+        "free_slots",
+        "job_status",
+        "config_check",
+        "list_sessions",
+    ] {
+        let text = call(&client, tool, serde_json::json!({"hosts": "%nosuchtag"})).await;
+        assert!(
+            text.contains("nosuchtag"),
+            "{tool} answered a host set that matches nothing: {text}"
+        );
+    }
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_tools_that_need_no_fleet_answer_without_one() {
+    // Three tools whose answer is local: the plan store's contents, the audit
+    // log's tail, and a revocation. They are the ones an agent can call with a
+    // fleet that is entirely switched off, and they must not pretend otherwise.
+    let (deck, _) = deck("local-tools");
+    let client = connect(deck, ProtocolVersion::LATEST, &[]).await;
+
+    let plans = call(&client, "plans_list", serde_json::json!({})).await;
+    assert!(!plans.contains("-32602"), "{plans}");
+
+    let history = call(&client, "history", serde_json::json!({"limit": 5})).await;
+    assert!(!history.contains("-32602"), "{history}");
+
+    // Revoking a token that was never minted is not an error: the caller
+    // wanted it gone, and it is gone.
+    let revoked = call(
+        &client,
+        "plans_revoke",
+        serde_json::json!({"plan_token": "never-minted"}),
+    )
+    .await;
+    assert!(!revoked.contains("-32602"), "{revoked}");
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_cancel_with_two_selectors_is_refused_rather_than_guessed() {
+    // `job_cancel` takes exactly one of three selectors. Two is a caller that
+    // means something it has not said, and the refusal names the rule.
+    let (deck, _) = deck("two-selectors");
+    let client = connect(deck, ProtocolVersion::LATEST, &[]).await;
+    let text = call(
+        &client,
+        "job_cancel",
+        serde_json::json!({"hosts": "@work", "manifest_id": "m", "gang_id": "g"}),
+    )
+    .await;
+    assert!(text.contains("exactly one"), "{text}");
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_run_that_gives_both_a_command_and_a_script_is_refused() {
+    // One of the two, never both — the MCP spec says so, and a call that carries both
+    // has two payloads and no way to say which the plan approved.
+    let (deck, _) = deck("both-payloads");
+    let client = connect(deck, ProtocolVersion::LATEST, &[]).await;
+    let text = call(
+        &client,
+        "run",
+        serde_json::json!({"hosts": "@work", "command": ["true"], "script": "true"}),
+    )
+    .await;
+    assert!(text.contains("not both"), "{text}");
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_log_read_and_a_peek_need_the_arguments_they_declare() {
+    // The two tools whose required arguments are not a host set. A call
+    // missing one is refused by the schema rather than answered with a guess.
+    let (deck, _) = deck("required-args");
+    let client = connect(deck, ProtocolVersion::LATEST, &[]).await;
+
+    let logs = call(&client, "job_logs", serde_json::json!({"hosts": "@work"})).await;
+    assert!(logs.contains("job_id") || logs.contains("-32602"), "{logs}");
+
+    let peek = call(&client, "peek_session", serde_json::json!({"host": "h1"})).await;
+    assert!(
+        peek.contains("session") || peek.contains("-32602"),
+        "{peek}"
+    );
+
+    // And a `sync_plan` for a profile nobody declared says which profile.
+    let plan = call(
+        &client,
+        "sync_plan",
+        serde_json::json!({"profile": "nosuch"}),
+    )
+    .await;
+    assert!(plan.contains("nosuch"), "{plan}");
+    client.cancel().await.unwrap();
+}

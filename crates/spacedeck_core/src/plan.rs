@@ -488,7 +488,9 @@ mod tests {
 
     #[test]
     fn a_store_that_was_never_written_lists_nothing_rather_than_failing() {
-        let store = PlanStore::at(std::env::temp_dir().join("spacedeck-plans-absent-xyz"));
+        let store = PlanStore::at(
+            std::env::temp_dir().join(format!("spacedeck-plans-absent-{}", std::process::id())),
+        );
         assert!(store.pending(1).unwrap().is_empty());
     }
 }
