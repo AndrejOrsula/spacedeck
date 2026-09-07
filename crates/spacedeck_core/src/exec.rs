@@ -329,6 +329,21 @@ async fn run_one(
                     elapsed_ms(started),
                 );
                 result.stderr = out.stderr;
+                if out.truncated {
+                    use std::fmt::Write as _;
+
+                    // Said in the stream a person reads, not only in a flag a
+                    // caller may not look at. Output that stops at a round
+                    // number with nothing said reads as a command that stopped.
+                    if !result.stderr.is_empty() && !result.stderr.ends_with('\n') {
+                        result.stderr.push('\n');
+                    }
+                    let _ = writeln!(
+                        result.stderr,
+                        "spacedeck: output passed {} bytes and was truncated",
+                        crate::transport::OUTPUT_CEILING_BYTES
+                    );
+                }
                 if out.exit.is_none() {
                     // No status usually means the process was signalled. Say so
                     // rather than inventing a code.
@@ -466,6 +481,7 @@ mod tests {
                     exit: Some(0),
                     stdout: "first\nsecond\n".to_owned(),
                     stderr: String::new(),
+                    truncated: false,
                 })
             })
         }
@@ -498,6 +514,7 @@ mod tests {
                     exit: Some(0),
                     stdout: "first\nsecond\n".to_owned(),
                     stderr: String::new(),
+                    truncated: false,
                 })
             })
         }
@@ -839,5 +856,51 @@ mod tests {
         assert!(events
             .iter()
             .any(|e| matches!(e, StreamEvent::Line { text, .. } if text == "hello")));
+    }
+
+    /// A transport that reports output it had to cut short.
+    struct Overflowing;
+
+    impl Transport for Overflowing {
+        fn exec<'a>(
+            &'a self,
+            _host: &'a Host,
+            _command: &'a str,
+            _stdin: Option<&'a [u8]>,
+        ) -> crate::transport::BoxFuture<'a, Result<crate::transport::ExecOutcome, TransportError>>
+        {
+            Box::pin(async {
+                Ok(crate::transport::ExecOutcome {
+                    exit: Some(0),
+                    stdout: "x".repeat(16),
+                    stderr: String::new(),
+                    truncated: true,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn truncated_output_says_so_where_a_person_reads() {
+        // Output that stops at a ceiling with nothing said is indistinguishable
+        // from a command that stopped there, which is the reason the flag is
+        // not enough on its own.
+        let results = run(
+            &Overflowing,
+            &hosts(&["one"]),
+            &Script::new(["echo"]),
+            &WireCommand::default(),
+            &RunOptions::default(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(results.len(), 1);
+        assert!(
+            results[0].stderr.contains("was truncated"),
+            "{}",
+            results[0].stderr
+        );
+        assert_eq!(results[0].exit, Some(0));
     }
 }

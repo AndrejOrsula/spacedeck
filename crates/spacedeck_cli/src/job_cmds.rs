@@ -1697,6 +1697,19 @@ pub async fn show(cli: &crate::Cli, args: &JobArgs, hosts: &[Host]) -> Result<Ex
 ///
 /// # Errors
 ///
+/// Whether a following reader needs to ask the target how the job is doing.
+///
+/// `--follow` used to issue two execs a tick: one for the log and one for the
+/// status, twice a second, per follower. A job that is producing output is a
+/// job that is running — the bytes are the evidence — so the status is worth a
+/// round trip only once the log has gone quiet, which is also the moment it
+/// decides whether to stop. The architecture is a single
+/// long-lived channel and that is still the right end state (`.md` §15,
+/// T3); this halves the cost of the loop that exists, in the place the loop is.
+fn status_worth_reading(progressed: bool) -> bool {
+    !progressed
+}
+
 /// When the job cannot be found, or a read fails.
 pub async fn logs(cli: &crate::Cli, args: &LogArgs, hosts: &[Host]) -> Result<ExitCode, String> {
     let transport = crate::transport_for(cli)?;
@@ -1793,10 +1806,12 @@ pub async fn logs(cli: &crate::Cli, args: &LogArgs, hosts: &[Host]) -> Result<Ex
                 return Ok(ExitCode::Cancelled);
             }
         }
-        status = client
-            .status(host, &id)
-            .await
-            .unwrap_or_else(|_| status.clone());
+        if status_worth_reading(progressed) {
+            status = client
+                .status(host, &id)
+                .await
+                .unwrap_or_else(|_| status.clone());
+        }
     }
     Ok(ExitCode::Success)
 }
@@ -3226,7 +3241,18 @@ pub async fn watch(cli: &crate::Cli, args: &WatchArgs, hosts: &[Host]) -> Result
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use super::death_event;
+    use super::{death_event, status_worth_reading};
+
+    #[test]
+    fn a_log_that_is_still_arriving_is_its_own_proof_the_job_is_running() {
+        // `--follow` issued two execs a tick — the log and the status — twice a
+        // second, per follower. Bytes arriving are evidence the job is alive;
+        // the status is worth asking for once they stop, which is also when the
+        // loop has to decide whether to stop.
+        assert!(!status_worth_reading(true));
+        assert!(status_worth_reading(false));
+    }
+
     use spacedeck::gang::OnWorkerExit;
     use spacedeck::schedule::resolve_job_host_sets;
 

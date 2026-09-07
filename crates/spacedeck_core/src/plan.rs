@@ -164,6 +164,7 @@ impl PlanStore {
     /// # Errors
     ///
     /// [`PlanError::Io`] when the store cannot be written.
+    #[cfg(feature = "system")]
     pub fn mint(
         &self,
         action: &str,
@@ -175,7 +176,7 @@ impl PlanStore {
     ) -> Result<Plan, PlanError> {
         let plan = Plan {
             schema: crate::contract::SCHEMA.to_owned(),
-            token: mint_token(action, now, &payload),
+            token: mint_token(),
             action: action.to_owned(),
             summary: summary.to_owned(),
             hosts: hosts.to_vec(),
@@ -468,17 +469,31 @@ pub fn may_autoconfirm(host_count: usize, autoconfirm_max_hosts: usize) -> bool 
     host_count <= autoconfirm_max_hosts
 }
 
-/// Derives a token from what it authorises plus when it was minted.
+/// A fresh plan token.
 ///
-/// Not a secret: the token names a file in the operator's own state directory,
-/// and anything that can read that directory can already run the CLI. What it
-/// has to be is *unguessable enough not to collide* and tied to its contents,
-/// so two plans minted in the same second are distinct.
-fn mint_token(action: &str, now: u64, payload: &serde_json::Value) -> String {
-    let material = format!("{action}\u{1f}{now}\u{1f}{payload}");
-    let a = crate::token::hash(&material);
-    let b = crate::token::hash(&format!("{material}\u{1f}{a}"));
-    format!("plan-{a:016x}{b:016x}")
+/// A ULID, minted rather than derived. The previous version hashed the action,
+/// the current second and the payload, which made two plans minted in the same
+/// second for the same action and payload share a token — and therefore share
+/// a file, since the token names it. `mint` writes that file unconditionally,
+/// so the first plan was silently overwritten and the surviving token then
+/// authorised the *other* plan's hosts: the host set is a field of the record,
+/// not of the material the hash was taken over. The `sync` gate's payload omits
+/// hosts entirely, so this was reachable rather than theoretical.
+///
+/// Not a secret even now: the token names a file in the operator's own state
+/// directory, and anything that can read that directory can already run the
+/// CLI. What it has to be is unique, which is what a ULID is for — and it is
+/// the same primitive a job id and a supervision token already use, so there is
+/// no new dependency and no second answer to "how does this project mint an
+/// identifier".
+///
+/// Behind `system` because minting needs randomness: `ulid` reaches `getrandom`,
+/// which refuses to build for `wasm32-unknown-unknown` without a chosen backend.
+/// A browser reads and confirms plans it was handed; it never mints one.
+#[cfg(feature = "system")]
+#[must_use]
+fn mint_token() -> String {
+    format!("plan-{}", ulid::Ulid::generate())
 }
 
 /// The current time in Unix seconds.
@@ -489,7 +504,11 @@ pub fn now_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-#[cfg(test)]
+// Every test here mints, and minting is behind `system` because it needs
+// randomness. The wasm build takes neither the feature nor the tests; CI and
+// the pre-commit hooks run `--all-features`, so nothing is skipped where it
+// would be missed.
+#[cfg(all(test, feature = "system"))]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
@@ -744,5 +763,63 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(decided, Gated::Proceed { entry: None }));
+    }
+
+    #[test]
+    fn a_thousand_plans_minted_in_one_second_are_a_thousand_tokens() {
+        // The token used to be a hash of the action, the second and the
+        // payload, so this loop produced one token a thousand times and the
+        // store held one file.
+        let store = store("same-second");
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..1000 {
+            let plan = mint(&store, "run", 1_000);
+            assert!(
+                seen.insert(plan.token.clone()),
+                "{} minted twice",
+                plan.token
+            );
+        }
+        assert_eq!(seen.len(), 1000);
+    }
+
+    #[test]
+    fn two_plans_minted_in_one_second_for_different_hosts_both_survive() {
+        // The defect this pins is not that a token was guessable. It is that
+        // the host set is a field of the record and was not part of what the
+        // token was derived from, so the second mint overwrote the first file
+        // and the surviving token authorised the other plan's machines.
+        let store = store("different-hosts");
+        let payload = serde_json::json!({"profile": "pull-logs"});
+        let first = store
+            .mint(
+                "sync",
+                "pull-logs from nova",
+                &["nova".to_owned()],
+                payload.clone(),
+                DEFAULT_TTL_SECS,
+                1_000,
+            )
+            .unwrap();
+        let second = store
+            .mint(
+                "sync",
+                "pull-logs from @all",
+                &["nova".to_owned(), "relay01".to_owned()],
+                payload,
+                DEFAULT_TTL_SECS,
+                1_000,
+            )
+            .unwrap();
+
+        assert_ne!(first.token, second.token);
+        assert_eq!(
+            store.peek(&first.token, 1_001).unwrap().hosts,
+            vec!["nova".to_owned()]
+        );
+        assert_eq!(
+            store.peek(&second.token, 1_001).unwrap().hosts,
+            vec!["nova".to_owned(), "relay01".to_owned()]
+        );
     }
 }

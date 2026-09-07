@@ -124,6 +124,7 @@ Declared in `spacedeck_core::render` (`crates/spacedeck_core/src/render.rs`).
 |---------|---------|---------------|
 | `EmptyArgv` | `cannot render a script with an empty argv array` | The argv array was empty, so there is no command to run.<br><br>The caller passed no command. Nothing was sent to any host. |
 | `InvalidEnvName { name }` | `environment variable name {name:?} is not a portable POSIX name` | An environment variable name is not a portable POSIX name.<br><br>Fix the manifest or the `--env` flag; the name cannot be escaped into something `export` accepts. |
+| `ScriptTooLarge { bytes, ceiling }` | `the rendered script encodes to {bytes} bytes and the most one command-line argument          carries is {ceiling} — the wire carries the whole script inside one. Move it with a          `sync` profile and `run` it from where it lands` | The rendered script does not fit in one command-line argument.<br><br>`body_refusal` measures the body, which is what a caller writes; this measures what is actually sent, which is the body plus the prologue, the working directory, the environment and the argv. A body just under the ceiling with a large `--env` beside it used to pass that check and then fail on the target as an opaque `E2BIG` from the operating system. |
 
 ## `LaunchError`
 
@@ -134,6 +135,7 @@ Declared in `spacedeck_core::launch` (`crates/spacedeck_core/src/launch.rs`).
 | Variant | Message | When it fires |
 |---------|---------|---------------|
 | `EmptyCommand` | `cannot launch an empty command` | The command was empty. |
+| `ScriptTooLarge { bytes, ceiling }` | `the rendered launch script encodes to {bytes} bytes and the most one command-line          argument carries is {ceiling}; move the payload with a `sync` profile and run it from          where it lands` | The rendered script does not fit in one command-line argument. |
 | `InvalidEnvName { name }` | `environment variable name {name:?} is not a portable POSIX name` | An environment variable name cannot be exported. |
 | `Metadata { message }` | `cannot serialise job metadata: {message}` | The job's own metadata could not be serialised. |
 | `TerminatorCollision { terminator }` | `the command contains the generated here-document terminator {terminator:?}` | A generated script would have contained its own here-document terminator.<br><br>Only reachable from the shell command form, where the user supplies raw text. Refused rather than escaped: a here-document has no escaping, so the alternative is a script that silently ends early. |
@@ -219,7 +221,8 @@ Declared in `spacedeck_core::sync` (`crates/spacedeck_core/src/sync.rs`).
 | `VerifyOnPush { name }` | `sync profile {name:?} is a push and sets verify, which runs as a local process in the destination — and a push's destination is on another machine; run the check as a separate `submit`, or drop the key` | A push profile set `verify`, which only a pull can run.<br><br>The hook runs as a local process in the destination directory, and a push's destination is on another machine. Running it here would check the *source*; running it there would mean executing a command on the target, which is a different verb with a different blast radius and a different answer for a host tagged `no-exec`.<br><br>Refused rather than skipped. Silently ignoring the key gives an operator a profile that reports every transfer verified and verifies nothing, which is worse than the check being unavailable. |
 | `DeleteIntoSharedPath { name, into }` | `sync profile {name:?} pulls into {into:?} with delete = true, and that path is the same for every host — each host would delete the files the previous one just fetched. Put {{host}} in `into`, or drop `delete`` | A pull sets `delete` into a directory every host shares.<br><br>`{host}` is what keeps a fleet-wide pull from having ten hosts overwrite each other. With `delete` on and without it, they do worse than overwrite: each host in turn removes everything the previous ones brought, and the profile ends having collected one host's files and destroyed the rest. Refused, because there is no reading of that configuration under which it is what someone meant. |
 | `FetchIntoSharedPath { into, hosts }` | `fetching from {hosts} hosts into {into:?} would put them all in one directory, and files with the same name would overwrite each other; put {{host}} in the destination` | A one-off `fetch` would land several hosts in one directory.<br><br>A written profile may pull many hosts into one path: an operator who typed that block chose it, and there are trees where the files are disjoint and accumulating them is the point. A `fetch` is typed once, at a prompt, about a directory whose contents nobody has looked at yet — and the shape it is used for is `~/runs` from every host, where the file names are identical on every one of them. The last host would win and nothing would say so.<br><br>Refused rather than serialised, because "which host did this come from" is not a question the result can answer afterwards. |
-| `NotRunnable { message }` | `could not run rsync: {message}` | `rsync` could not be started. |
+| `UnsafeRemotePath { name, path, character }` | `sync profile {name:?}: the remote path {path:?} contains {character:?}, which the remote shell would read as syntax rather than as part of a path` | A remote path contains a character the remote shell would read as syntax.<br><br>`rsync` hands the remote path to a shell on the far side — that is how `~` expands — so a path containing `;`, `$(…)` or a backtick is a command on a machine the operator reached with an SSH key. |
+| `NotRunnable { message }` | `could not run rsync: {message}` | `rsync` itself could not be started. |
 
 ## `JobError`
 
@@ -259,6 +262,7 @@ Declared in `spacedeck_core::transport` (`crates/spacedeck_core/src/transport.rs
 |---------|---------|---------------|
 | `Unreachable { host, message }` | `could not reach {host}: {message}` | The host did not answer within the connect timeout.<br><br>Retryable. The host is classified `unreachable`, and the rest of the fan-out continues. |
 | `AuthFailed { host, message }` | `authentication failed for {host}: {message}` | The host answered but refused the credentials.<br><br>Not retryable: retrying an authentication failure just locks accounts. |
+| `ChannelOpenFailed { host, message }` | `could not open a channel on {host}: {message}` | The session was established but no channel could be opened on it.<br><br>Distinct from `Self::ExecFailed` because of *when* it happens: no exec request has been written, so the remote command demonstrably has not started and one retry on a fresh session cannot run anything twice. `ExecFailed` used to cover this case too, and the retry that keyed on it could therefore re-send a job launch, a `kill` or an rsync whose request had already reached the wire. |
 | `ExecFailed { host, message }` | `could not execute on {host}: {message}` | The session was established but the command could not be started. |
 | `TimedOut { host, timeout_ms }` | `command on {host} exceeded its {timeout_ms} ms timeout` | The command exceeded its timeout and was abandoned. |
 
@@ -281,6 +285,7 @@ Declared in `spacedeck_core::jobs` (`crates/spacedeck_core/src/jobs.rs`).
 | `NoCapacity { host, wanted }` | `host {host} has no free slot for a job needing {wanted}` | The host had no free slot for this job. |
 | `RemoteFailed { operation, host, exit, stderr }` | `{operation} on {host} failed with exit {exit}: {stderr}` | A remote command exited non-zero. |
 | `NoSuchJob { id, host, message }` | `cannot read job {id} on {host}: {message}` | A job's metadata could not be read back. |
+| `SchemaMismatch { id, host, found, expected }` | `job {id} on {host} was written under contract {found}, and this client speaks          {expected}; upgrade the client that reads it, or leave the job to the one that          launched it` | A job was written by a client speaking a different contract version.<br><br>Refused rather than interpreted: `JobMeta` carries a `schema` field for exactly this, and reading a newer layout with an older reader is how a field that changed meaning becomes a wrong answer instead of an error. |
 
 ## `CancelError`
 

@@ -19,7 +19,10 @@ default = ["mcp", "http", "mcp-http"]
 # it is needed wherever this crate is.
 mcp = ["dep:rmcp"]
 # The REST/WebSocket API and the cockpit bundle.
-http = ["dep:axum", "dep:futures", "dep:tower", "dep:tower-http"]
+# `tower` is not named here: nothing in `src/` uses it. The one apparent hit is
+# a module path *inside* rmcp, and the test that drives the router as a service
+# declares `tower` for itself under `[dev-dependencies]`.
+http = ["dep:axum", "dep:futures", "dep:tower-http"]
 # MCP over streamable HTTP at `/mcp`, so a remote agent gets the same tool
 # catalog a local one gets over stdio.
 mcp-http = ["mcp", "http", "rmcp/transport-streamable-http-server"]
@@ -37,7 +40,6 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-tower = { workspace = true, optional = true }
 tower-http = { workspace = true, optional = true }
 
 [dev-dependencies]

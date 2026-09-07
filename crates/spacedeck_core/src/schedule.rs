@@ -399,20 +399,27 @@ pub fn prepare_submit_with(
     if let Some(on) = on {
         on.clone_into(&mut manifest.manifest.on);
     }
-    let mut text = text.to_owned();
-    if !axes.is_empty() {
-        for (axis, values) in axes {
-            manifest
-                .set_axis(axis, values.clone())
-                .map_err(|e| PrepareError::Parse(e.to_string()))?;
-        }
-        // Re-serialised rather than patched: the document the targets store is
-        // the one that was planned, and there is one place that turns a
-        // manifest into TOML.
-        text = toml::to_string(&manifest).map_err(|e| {
-            PrepareError::Parse(format!("could not write the narrowed manifest: {e}"))
-        })?;
+    for (axis, values) in axes {
+        manifest
+            .set_axis(axis, values.clone())
+            .map_err(|e| PrepareError::Parse(e.to_string()))?;
     }
+    // Re-serialised rather than patched whenever the command line narrowed
+    // something: the document the targets store is the one that was planned,
+    // and there is one place that turns a manifest into TOML.
+    //
+    // `on` is included for the reason `--set` is. `resume` reads the stored
+    // text and takes its `on` from it, so a submit narrowed to one host that
+    // stored the manifest's original expression would be resumed across every
+    // host that expression matches — a narrowing that survives only until the
+    // next verb is not a narrowing.
+    let text = if on.is_some() || !axes.is_empty() {
+        toml::to_string(&manifest).map_err(|e| {
+            PrepareError::Parse(format!("could not write the narrowed manifest: {e}"))
+        })?
+    } else {
+        text.to_owned()
+    };
     let expression = manifest.manifest.on.clone();
     let planned = manifest
         .expand(limits.max_jobs_per_manifest)
@@ -1107,9 +1114,20 @@ pub async fn drain(
     let mut silent_rounds = 0u32;
     let mut barren_rounds = 0u32;
 
+    // The first round always asks: nothing has happened yet, so nothing can
+    // have made the question pointless.
+    let mut worth_asking = true;
     while !state.queue.is_empty() || !state.in_flight.is_empty() {
-        let (placed, placement_contacts) =
-            place_round(client, hosts, manifest, options, observer, &mut state).await;
+        let (placed, placement_contacts) = place_round(
+            client,
+            hosts,
+            manifest,
+            options,
+            observer,
+            &mut state,
+            worth_asking,
+        )
+        .await;
 
         if state.in_flight.is_empty() && state.queue.is_empty() {
             break;
@@ -1120,6 +1138,12 @@ pub async fn drain(
 
         let (finished, poll_contacts) =
             observe_round(client, hosts, options, observer, &mut state).await;
+
+        // Ask again next round only if something changed: a placement means the
+        // fleet had room and may have more, and a finish is the event that
+        // frees a slot. Otherwise the capacity read is skipped and this round
+        // costs one exec per host rather than two.
+        worth_asking = capacity_worth_reading(placed, finished, state.in_flight.is_empty());
 
         // Only a round that actually reached out can testify to reachability.
         // An earlier draft had the skipped branches report `hosts.len()`, which
@@ -1194,10 +1218,26 @@ async fn place_round(
     options: &DrainOptions,
     observer: &dyn DrainObserver,
     state: &mut DrainState<'_>,
+    worth_asking: bool,
 ) -> (usize, Option<usize>) {
     if state.queue.is_empty() || state.in_flight.len() >= options.max_parallel {
         // No attempt was made, so this round has nothing to say about whether
         // the fleet is there. `None` is that answer; a number would be a claim.
+        return (0, None);
+    }
+    if !worth_asking {
+        // The previous round placed nothing and nothing finished, so no slot
+        // can have been freed by anything this drain did. Asking every host how
+        // much room it has would get the same answer it got a second ago — and
+        // a twelve-job manifest against a busy fleet asks for hours. A job
+        // finishing is what makes the question worth asking again, and the
+        // caller passes that in.
+        //
+        // Deliberately not a claim about reachability either way: this round
+        // contacted nobody, so it reports `None` exactly as the branch above
+        // does. Another operator freeing a slot is picked up on the next round
+        // that has something to say, and `observe_round` still runs, so a drain
+        // never stops watching what it launched.
         return (0, None);
     }
     let mut room = read_capacity(client, hosts).await;
@@ -1319,6 +1359,24 @@ async fn place_round(
         }
     }
     (placed, seen)
+}
+
+/// Whether the next round should ask the fleet how much room it has.
+///
+/// The capacity read is one exec per host and it ran on every round where the
+/// queue was non-empty — so a manifest larger than the fleet asked every host
+/// how much room it had, once a second, for the length of the longest job, and
+/// got the same answer every time. Only two things can change that answer from
+/// inside this drain: a placement (the fleet had room, so it may have more) and
+/// a finish (the event that frees a slot).
+///
+/// `in_flight_empty` is the safety rail rather than an optimisation. With
+/// nothing running, no finish is coming — only another operator can free a slot
+/// — and [`observe_round`] returns without sleeping when there is nothing to
+/// observe, so a round that skipped both reads would spin at the speed of the
+/// CPU rather than of the fleet.
+fn capacity_worth_reading(placed: usize, finished: usize, in_flight_empty: bool) -> bool {
+    placed > 0 || finished > 0 || in_flight_empty
 }
 
 /// Polls every host once and harvests whatever reached a terminal state.
@@ -1546,6 +1604,21 @@ mod tests {
             free,
             sample: Some(sample),
         }
+    }
+
+    #[test]
+    fn the_capacity_read_stops_asking_a_full_fleet_the_same_question() {
+        // While jobs run and nothing moves, the answer cannot have changed by
+        // anything this drain did.
+        assert!(!capacity_worth_reading(0, 0, false));
+        // A placement means there was room, so there may be more.
+        assert!(capacity_worth_reading(1, 0, false));
+        // A finish is the event that frees a slot.
+        assert!(capacity_worth_reading(0, 1, false));
+        // Nothing in flight: nothing will finish, only another operator can
+        // change the answer — and skipping here would spin the loop, because
+        // the round that sleeps is the one that has something to observe.
+        assert!(capacity_worth_reading(0, 0, true));
     }
 
     #[test]
@@ -1953,6 +2026,24 @@ seed = ["1", "2", "3"]
             "every planned job carries the override, so the scheduler agrees with the plan"
         );
         assert_eq!(prepared.planned.len(), 3);
+        // And the stored copy carries it too. `resume` takes its host set from
+        // the text a target holds, so a submit narrowed to one machine that
+        // stored the manifest's original expression would be resumed across
+        // every machine that expression matches.
+        let stored = Manifest::from_toml(&prepared.text).unwrap();
+        assert_eq!(stored.manifest.on, "relay01");
+
+        // Nothing overridden, nothing rewritten: the bytes that were read are
+        // the bytes that are stored, comments included.
+        let untouched = prepare_submit(
+            MANIFEST,
+            None,
+            None,
+            &crate::inventory::Limits::default(),
+            &|_| Ok(two_hosts()),
+        )
+        .unwrap();
+        assert_eq!(untouched.text, MANIFEST);
     }
 
     /// A manifest may lower the configured cap and never raise it: a

@@ -261,8 +261,9 @@ that minted the token — including from a shell, against a token an agent holds
   than the configuration allows, never more.
 - **Put a secret in a command line.** Job environments travel as channel data
   into a mode-0600 file on the target, because a command string becomes a
-  world-readable `/proc/<pid>/cmdline`. Reference secrets by name through
-  `env_passthrough`; never inline them.
+  world-readable `/proc/<pid>/cmdline` — and because the audit log records the
+  command as it was written, so an inlined secret is in the trail as well.
+  Reference secrets by name through `env_passthrough`; never inline them.
 
 ## Reading a failure
 
@@ -296,8 +297,11 @@ Three of those are worth knowing about before you need them:
   to completion — a tool call that blocked for the length of a sweep is not one
   you can use — so call it again for the rest, and poll `job_status` meanwhile.
 - **`history`** is the audit log read back: what was run, on which hosts, when.
-  There is no second store, and no secret is in it — values that must not be
-  readable travel as channel data and never enter argv.
+  There is no second store. Environment *values* are not in it — those travel as
+  channel data and never enter argv — but the command itself is recorded
+  verbatim, because a trail that edited what ran would not be a trail. A secret
+  typed as an argument (`mytool --password=…`) is therefore in the log and in
+  every backup of it. That is what `env_passthrough` is for.
 
 One tool named in the design is deliberately **absent**: `watch`, which would
 attach supervision to a gang. Supervision is a property of a live client, and

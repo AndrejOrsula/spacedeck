@@ -246,12 +246,23 @@ struct Inner {
 #[derive(Clone)]
 pub struct Spacedeck {
     inner: Arc<Inner>,
+    /// Whether this handle is the one an HTTP listener mounted `/mcp` over.
+    ///
+    /// The read-only rail in `call_tool` reads the grant the listener put in
+    /// the request's extensions, and a grant it cannot find has to mean
+    /// *refuse* rather than *allow* — a rail that silently stops applying
+    /// because a transport stopped carrying something is the failure this
+    /// check exists to prevent, and it has already happened once. Over stdio
+    /// there is no listener and no token, so this stays `false` and every tool
+    /// is open, which is what a process the operator started themselves has.
+    over_http: bool,
 }
 
 impl std::fmt::Debug for Spacedeck {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Spacedeck")
             .field("hosts", &self.inner.inventory.hosts().len())
+            .field("over_http", &self.over_http)
             .finish()
     }
 }
@@ -332,6 +343,7 @@ impl Spacedeck {
             ),
         );
         Self {
+            over_http: false,
             inner: Arc::new(Inner {
                 config,
                 inventory,
@@ -344,6 +356,30 @@ impl Spacedeck {
                 contexts: spacedeck::jobs::ContextCache::default(),
                 sampler,
             }),
+        }
+    }
+
+    /// The same server, marked as reached through an HTTP listener.
+    ///
+    /// Only [`crate::http`]'s `/mcp` mount calls this. It makes the read-only
+    /// rail fail closed: a tool call that arrives without a grant over a
+    /// listener that decides one is a call whose authorisation was lost, and a
+    /// lost authorisation is not a full one.
+    #[must_use]
+    pub fn served_over_http(mut self) -> Self {
+        self.over_http = true;
+        self
+    }
+
+    /// Whether a mutating tool may run for the grant this call arrived with.
+    ///
+    /// `None` over stdio is every tool; `None` over a listener is nothing that
+    /// changes anything, because the grant should have been there.
+    #[must_use]
+    pub fn may_mutate_with(&self, grant: Option<Grant>) -> bool {
+        match grant {
+            Some(grant) => grant.may_mutate(),
+            None => !self.over_http,
         }
     }
 
@@ -690,6 +726,26 @@ impl Spacedeck {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    /// A tool call over a listener that arrives with no grant is refused, not
+    /// run.
+    ///
+    /// The read-only rail reads a decision the listener made and put in the
+    /// request. Once, it read a task-local the transport did not carry and
+    /// silently stopped applying; this asserts what the absent case means, so
+    /// the same loss cannot become permission again.
+    #[test]
+    fn a_listener_call_with_no_grant_may_not_mutate() {
+        let over_stdio = deck("no-grant-stdio");
+        assert!(over_stdio.may_mutate_with(None));
+        assert!(over_stdio.may_mutate_with(Some(Grant::Full)));
+        assert!(!over_stdio.may_mutate_with(Some(Grant::ReadOnly)));
+
+        let over_http = deck("no-grant-http").served_over_http();
+        assert!(!over_http.may_mutate_with(None));
+        assert!(over_http.may_mutate_with(Some(Grant::Full)));
+        assert!(!over_http.may_mutate_with(Some(Grant::ReadOnly)));
+    }
 
     /// A server over a small inventory, with its plan store in a scratch
     /// directory and no audit log.

@@ -40,6 +40,14 @@ pub const SCRIPT_ENV_VAR: &str = "SPACEDECK_SCRIPT_B64";
 /// the prologue and the encoding's own third.
 pub const SCRIPT_CEILING: usize = 64 * 1024;
 
+/// How long the encoded script may be, as one command-line argument.
+///
+/// Linux's `MAX_ARG_STRLEN` is 128 KiB for a single argument, and the encoded
+/// script is one argument of the remote command line. The margin below it is
+/// for the rest of that line — `env`, the variable's name, `sh -c` and the
+/// decode fragment — none of which is long, and all of which counts.
+pub const WIRE_ARG_CEILING: usize = 112 * 1024;
+
 /// Why a script body cannot be sent, or `None` when it can.
 ///
 /// One answer for every face, so `run --script`, the MCP tool and the HTTP
@@ -338,8 +346,8 @@ impl Script {
             let decoder = decoder.join(" ");
             let _ = writeln!(
                 out,
-                "while IFS=' ' read -r __sd_name __sd_value; do\n                   [ \"$__sd_name\" = {} ] && break\n                   case \"$__sd_name\" in [!A-Za-z_]*|*[!A-Za-z0-9_]*) \
-                 echo \"spacedeck: refusing environment name $__sd_name\" >&2; exit 1 ;; esac\n                   export \"$__sd_name=$(printf %s \"$__sd_value\" | {decoder})\"\n                 done\nunset __sd_name __sd_value",
+                "__sd_env_end=\nwhile IFS=' ' read -r __sd_name __sd_value; do\n                   [ \"$__sd_name\" = {} ] && {{ __sd_env_end=yes; break; }}\n                   case \"$__sd_name\" in [!A-Za-z_]*|*[!A-Za-z0-9_]*) \
+                 echo \"spacedeck: refusing environment name $__sd_name\" >&2; exit 1 ;; esac\n                   export \"$__sd_name=$(printf %s \"$__sd_value\" | {decoder})\"\n                 done\n[ \"$__sd_env_end\" = yes ] || {{ echo \"spacedeck: the environment block ended before its terminator\" >&2; exit 1; }}\nunset __sd_name __sd_value __sd_env_end",
                 sh_quote(STDIN_ENV_END)
             );
         }
@@ -492,6 +500,22 @@ pub enum RenderError {
         /// The offending name.
         name: String,
     },
+    /// The rendered script does not fit in one command-line argument.
+    ///
+    /// [`body_refusal`] measures the body, which is what a caller writes; this
+    /// measures what is actually sent, which is the body plus the prologue, the
+    /// working directory, the environment and the argv. A body just under the
+    /// ceiling with a large `--env` beside it used to pass that check and then
+    /// fail on the target as an opaque `E2BIG` from the operating system.
+    #[error(
+        "the rendered script encodes to {bytes} bytes and the most one command-line argument          carries is {ceiling} — the wire carries the whole script inside one. Move it with a          `sync` profile and `run` it from where it lands"
+    )]
+    ScriptTooLarge {
+        /// How long the base64 encoding of the rendered script is.
+        bytes: usize,
+        /// The ceiling it passed.
+        ceiling: usize,
+    },
 }
 
 /// How a rendered script is packaged for the SSH `exec` request.
@@ -528,7 +552,21 @@ impl WireCommand {
     #[must_use]
     pub fn render(&self, script: &str) -> String {
         let encoded = base64::engine::general_purpose::STANDARD.encode(script.as_bytes());
-        let decoder = self.decoder.join(" ");
+        // Checked before it is spliced, because the result is wrapped in single
+        // quotes and a decoder containing one would close them — the exact
+        // failure this module exists to make impossible, in the one place where
+        // this module still assembles a command line itself. The decoder comes
+        // from the capability probe (`base64 -d`, or `-D` on an older BSD
+        // userland), so a value that is not a bare word means the probe's
+        // answer was corrupted in transit; falling back to the portable
+        // spelling then fails on the target with a plain message from `base64`
+        // rather than running something nobody wrote.
+        let usable = !self.decoder.is_empty() && self.decoder.iter().all(|word| is_bare_word(word));
+        let decoder = if usable {
+            self.decoder.join(" ")
+        } else {
+            Self::default().decoder.join(" ")
+        };
         let run = DECODE_AND_RUN.replace("base64 -d", &decoder);
         format!("env {SCRIPT_ENV_VAR}={encoded} sh -c '{run}'")
     }
@@ -539,7 +577,19 @@ impl WireCommand {
     ///
     /// Propagates any [`RenderError`] from [`Script::render`].
     pub fn render_script(&self, script: &Script) -> Result<String, RenderError> {
-        Ok(self.render(&script.render_with(&self.decoder)?))
+        let source = script.render_with(&self.decoder)?;
+        // Measured after rendering, because the ceiling is a property of what
+        // the wire carries and not of what the caller wrote. Encoded length is
+        // exact rather than estimated: base64 is four characters per three
+        // bytes, padded up.
+        let encoded_len = source.len().div_ceil(3) * 4;
+        if encoded_len > WIRE_ARG_CEILING {
+            return Err(RenderError::ScriptTooLarge {
+                bytes: encoded_len,
+                ceiling: WIRE_ARG_CEILING,
+            });
+        }
+        Ok(self.render(&source))
     }
 }
 
@@ -549,6 +599,48 @@ mod tests {
     use std::process::Command;
 
     use super::*;
+
+    #[test]
+    fn a_script_that_would_not_fit_in_one_argument_is_refused_by_name() {
+        // `body_refusal` measures the body, which is what a caller writes. What
+        // the wire carries is the body plus the prologue, the working directory
+        // and every environment assignment — so a body just under the body's
+        // ceiling with a large `--env` beside it passed that check and then
+        // failed on the target as an opaque `E2BIG`.
+        let big = "x".repeat(90 * 1024);
+        let script = Script::from_body("true").with_env("BIG", &big);
+        let refusal = WireCommand::default().render_script(&script);
+        assert!(
+            matches!(refusal, Err(RenderError::ScriptTooLarge { .. })),
+            "{refusal:?}"
+        );
+
+        // A body the caller could have written still renders.
+        let ordinary = Script::from_body("true").with_env("SMALL", "x");
+        assert!(WireCommand::default().render_script(&ordinary).is_ok());
+    }
+
+    #[test]
+    fn a_decoder_that_could_close_the_quote_is_not_spliced() {
+        // The decoder is the probe's answer, and the probe's answer arrives
+        // over the wire. Everything else in this module is quoted or encoded;
+        // this was the one string still concatenated into a command line.
+        let hostile = WireCommand {
+            decoder: vec!["base64".to_owned(), "-d'; id #".to_owned()],
+        };
+        let command = hostile.render("true");
+        assert!(!command.contains("id #"), "{command}");
+        // Falls back to the portable spelling rather than to nothing: the
+        // target then fails to decode and says so, which is a message about the
+        // real problem.
+        assert!(command.contains("base64 -d"), "{command}");
+
+        // The spelling an older BSD userland needs is a bare word and survives.
+        let bsd = WireCommand {
+            decoder: vec!["base64".to_owned(), "-D".to_owned()],
+        };
+        assert!(bsd.render("true").contains("base64 -D"));
+    }
 
     /// A `secret_env` value reaches the process and appears in no command line.
     ///
@@ -641,16 +733,18 @@ mod tests {
             !command.contains("hunter2"),
             "the value must not be in the exec command string: {command}"
         );
+        // Split on the variable's own name rather than on the first `=`: base64
+        // padding is `=`, so the naive split cut the encoding in half as soon
+        // as the script's length made it pad.
+        let encoded = command
+            .split_once(&format!("{SCRIPT_ENV_VAR}="))
+            .expect("the command carries the encoded script")
+            .1
+            .split(' ')
+            .next()
+            .unwrap();
         let decoded = base64::engine::general_purpose::STANDARD
-            .decode(
-                command
-                    .split('=')
-                    .nth(1)
-                    .unwrap()
-                    .split(' ')
-                    .next()
-                    .unwrap(),
-            )
+            .decode(encoded)
             .unwrap();
         let source = String::from_utf8(decoded).unwrap();
         assert!(
@@ -674,6 +768,49 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         assert_eq!(String::from_utf8_lossy(&out.stdout), SECRET);
+    }
+
+    /// A truncated environment block stops the payload instead of running it.
+    #[test]
+    fn a_payload_whose_environment_block_ends_early_does_not_run() {
+        // The write that carries this block used to have its error discarded
+        // client-side, so a partial send reached the target as a clean EOF: the
+        // read loop ended, the payload ran with some or none of its secrets,
+        // and the exit status said everything was fine. Failing closed here is
+        // the other half of that repair — the target refuses whatever the wire
+        // did.
+        use std::io::Write as _;
+
+        let script = Script::new(["sh", "-c", "printf ran"]).with_secret_env("TOKEN", "hunter2");
+        let source = Script::render(&script).unwrap();
+
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(&source)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // The first line of the block and then EOF: no terminator.
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"TOKEN aHVudGVyMg==\n")
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+
+        assert!(!out.status.success(), "the payload ran without its secrets");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("ended before its terminator"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !String::from_utf8_lossy(&out.stdout).contains("ran"),
+            "the payload ran anyway"
+        );
     }
 
     /// An ordinary script still leaves stdin alone.

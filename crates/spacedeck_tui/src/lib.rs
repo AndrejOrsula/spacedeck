@@ -182,6 +182,7 @@ pub async fn run(
     app.placement = placement;
     app.theme = theme;
     app.autoconfirm_max_hosts = ops.autoconfirm_max_hosts();
+    app.inventory_is_readable = ops.reads_inventory();
     app.manifests = ops.manifests();
     // One nonce per cockpit, so a retry after a dropped connection within this
     // session is the same submission and a new cockpit is a new one.

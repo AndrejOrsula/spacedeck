@@ -2830,3 +2830,29 @@ fn report(cli: &Cli, command: &str, results: Vec<HostResult>, no_fold: bool) {
         output::human(&results, no_fold);
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::{transport, HostKeyPolicy};
+
+    #[test]
+    fn accept_new_is_the_only_thing_that_relaxes_the_host_key_policy() {
+        // The flag's whole meaning is this mapping, and nothing tested it: the
+        // six host-key tests in the core are about the wording of the refusal,
+        // and the live one is `#[ignore]`d. A `--accept-new` that silently did
+        // nothing would look exactly like a fleet whose keys are already on
+        // file, which is the ordinary case on the machine that develops this.
+        let (config, _) = spacedeck::Inventory::from_toml("[hosts.h1]\naddr = \"h1\"\n").unwrap();
+
+        assert_eq!(
+            transport(&config, false).host_key_policy(),
+            HostKeyPolicy::Strict,
+            "the default must refuse a host nobody has connected to"
+        );
+        assert_eq!(
+            transport(&config, true).host_key_policy(),
+            HostKeyPolicy::AcceptNew
+        );
+    }
+}

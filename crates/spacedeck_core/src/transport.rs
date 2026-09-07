@@ -18,6 +18,22 @@ use crate::inventory::Host;
 /// a `dyn Transport` without knowing which implementation it has.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// How much of one command's output is kept in memory before it is dropped.
+///
+/// The outgoing script has a ceiling (`crate::render::SCRIPT_CEILING`), a log
+/// read has one (the `max_bytes` every caller passes), and a job's on-target
+/// log has one. The output coming *back* from an interactive command had none:
+/// it was collected into a `Vec<u8>` that grew for as long as the command
+/// wrote, so `run @all -- cat /dev/urandom` — or an ordinary mistyped command —
+/// was a memory-exhaustion bug in whatever process issued it, which for
+/// `serve` is a long-lived server holding sixteen of them at once.
+///
+/// Eight mebibytes: far above any output a person reads or an agent parses,
+/// far below what a fan-out can afford to hold per host. A command that
+/// exceeds it keeps its first eight mebibytes and says so, rather than being
+/// silently shortened.
+pub const OUTPUT_CEILING_BYTES: usize = 8 << 20;
+
 /// What a remote command left behind.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExecOutcome {
@@ -30,6 +46,11 @@ pub struct ExecOutcome {
     pub stdout: String,
     /// Everything the command wrote to standard error.
     pub stderr: String,
+    /// Whether either stream hit [`OUTPUT_CEILING_BYTES`] and was cut short.
+    ///
+    /// Reported rather than implied: output that stops at a round number with
+    /// nothing said is indistinguishable from a command that stopped there.
+    pub truncated: bool,
 }
 
 /// Why a host could not be operated on.
@@ -60,6 +81,21 @@ pub enum TransportError {
         /// What the underlying client said.
         message: String,
     },
+    /// The session was established but no channel could be opened on it.
+    ///
+    /// Distinct from [`Self::ExecFailed`] because of *when* it happens: no exec
+    /// request has been written, so the remote command demonstrably has not
+    /// started and one retry on a fresh session cannot run anything twice.
+    /// `ExecFailed` used to cover this case too, and the retry that keyed on it
+    /// could therefore re-send a job launch, a `kill` or an rsync whose request
+    /// had already reached the wire.
+    #[error("could not open a channel on {host}: {message}")]
+    ChannelOpenFailed {
+        /// The host whose channel could not be opened.
+        host: String,
+        /// What the underlying client said.
+        message: String,
+    },
     /// The session was established but the command could not be started.
     #[error("could not execute on {host}: {message}")]
     ExecFailed {
@@ -85,6 +121,7 @@ impl TransportError {
         match self {
             Self::Unreachable { host, .. }
             | Self::AuthFailed { host, .. }
+            | Self::ChannelOpenFailed { host, .. }
             | Self::ExecFailed { host, .. }
             | Self::TimedOut { host, .. } => host,
         }
@@ -275,6 +312,7 @@ impl Transport for LocalTransport {
                 exit: output.status.code(),
                 stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
                 stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+                truncated: false,
             })
         })
     }
@@ -312,6 +350,24 @@ mod retry_tests {
             message: "denied".to_owned(),
         }
         .is_retryable());
+
+        // A channel that could not be opened means no exec request was written,
+        // so the transport's own one-retry on a fresh session is safe. It is
+        // still not *fan-out* retryable: the transport has already tried twice
+        // by the time this reaches the executor.
+        assert!(!TransportError::ChannelOpenFailed {
+            host: "nova".to_owned(),
+            message: "channel open failed".to_owned(),
+        }
+        .is_retryable());
+        assert_eq!(
+            TransportError::ChannelOpenFailed {
+                host: "nova".to_owned(),
+                message: "channel open failed".to_owned(),
+            }
+            .host(),
+            "nova"
+        );
 
         // The command was rejected before it started, but this variant is also
         // what a chained-ProxyJump refusal uses — retrying either is pointless.

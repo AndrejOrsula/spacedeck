@@ -48,6 +48,19 @@ impl Fixture {
     }
 }
 
+impl Fixture {
+    /// The job directory the recipe wrote, found by walking past the machine-id
+    /// component the client derived.
+    fn job_dir(&self, id: &spacedeck_core::job::JobId) -> PathBuf {
+        std::fs::read_dir(&self.root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path().join("jobs").join(id.to_string()))
+            .find(|p| p.is_dir())
+            .expect("no job directory")
+    }
+}
+
 impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.root);
@@ -114,6 +127,27 @@ async fn submit_claims_a_slot_and_the_supervisor_gives_it_back() {
     let meta = client.meta(&fixture.host, &id).await.unwrap();
     assert_eq!(meta.job_id, id);
     assert_eq!(meta.host, "sandbox");
+    assert_eq!(meta.schema, spacedeck_core::contract::SCHEMA);
+
+    // The field exists so an older client can refuse a newer layout, and
+    // nothing read it until now: a record from a contract this client does not
+    // speak is refused rather than interpreted with today's meanings.
+    let meta_path = fixture.job_dir(&id).join("meta.json");
+    let text = std::fs::read_to_string(&meta_path).unwrap();
+    std::fs::write(
+        &meta_path,
+        text.replace(spacedeck_core::contract::SCHEMA, "spacedeck/v99"),
+    )
+    .unwrap();
+    let refused = client.meta(&fixture.host, &id).await;
+    assert!(
+        matches!(
+            refused,
+            Err(spacedeck_core::jobs::JobClientError::SchemaMismatch { .. })
+        ),
+        "{refused:?}"
+    );
+    std::fs::write(&meta_path, text).unwrap();
     assert_eq!(meta.slots.len(), 1);
     assert!(
         meta.submitted_at.starts_with("20") && meta.submitted_at.ends_with('Z'),

@@ -150,22 +150,34 @@ impl GpuProcess {
     /// The user is appended by the probe rather than reported by the driver,
     /// so it is the one field that may be an empty cell — and a missing one is
     /// `None`, not `""`.
+    ///
+    /// The user is read from the *last* cell and the command from everything
+    /// between, because the probe appends the user after a row whose last
+    /// driver field is a process path: a path with a comma in it would
+    /// otherwise shift every field after it and report the user as part of the
+    /// command.
     fn parse(row: &str) -> Option<(Option<String>, Self)> {
         let cells: Vec<&str> = row.split(',').map(str::trim).collect();
         if cells.len() < 4 {
             return None;
         }
         let uuid = (!cells[0].is_empty()).then(|| cells[0].to_owned());
+        let (command, user) = if cells.len() > 4 {
+            let last = cells.len() - 1;
+            (
+                cells[3..last].join(", "),
+                (!cells[last].is_empty()).then(|| cells[last].to_owned()),
+            )
+        } else {
+            (cells[3].to_owned(), None)
+        };
         Some((
             uuid,
             Self {
                 gpu: None,
                 pid: cells[1].parse().ok()?,
-                user: cells
-                    .get(4)
-                    .filter(|user| !user.is_empty())
-                    .map(|user| (*user).to_owned()),
-                command: cells[3].to_owned(),
+                user,
+                command,
                 memory_mb: cells[2].parse().ok(),
             },
         ))
@@ -605,6 +617,21 @@ gpu_proc=GPU-aaaa, 4021, 2400, /opt/conda/bin/python, kwame
         assert_eq!(first.memory_mb, Some(2400));
         assert_eq!(s.processes[1].user.as_deref(), Some("ada"));
         assert_eq!(s.gpus[1].uuid.as_deref(), Some("GPU-bbbb"));
+    }
+
+    #[test]
+    fn a_process_path_with_a_comma_in_it_keeps_its_owner() {
+        // The probe appends the user after the driver's last field, so a comma
+        // inside a process path shifts every cell after it. The user is read
+        // from the end for that reason.
+        let s = HostSample::parse(
+            &host("lab01", 1, 1),
+            "gpu=0, A100, 40536, 30000, 88, 60, GPU-cccc\ngpu_procs=1\n\
+             gpu_proc=GPU-cccc, 991, 30000, /opt/weird, dir/python, ada\n",
+        );
+        assert_eq!(s.processes.len(), 1);
+        assert_eq!(s.processes[0].command, "/opt/weird, dir/python");
+        assert_eq!(s.processes[0].user.as_deref(), Some("ada"));
     }
 
     #[test]

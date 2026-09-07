@@ -477,6 +477,11 @@ pub struct App {
     pub sessions: Vec<SessionRow>,
     /// Selected session.
     pub session_cursor: usize,
+    /// Whether the data source can read the inventory.
+    ///
+    /// False over HTTP, where the inventory belongs to the machine holding the
+    /// keys. The Config view says so rather than drawing an empty table.
+    pub inventory_is_readable: bool,
     /// The inventory as configured.
     pub config_hosts: Vec<ConfigHostRow>,
     /// Groups and tags.
@@ -615,6 +620,9 @@ impl App {
             run_hosts: "@all".to_owned(),
             follow: true,
             autoconfirm_max_hosts: 2,
+            // True until a data source says otherwise, which only the HTTP one
+            // does: the cockpit's ordinary case is the machine holding the keys.
+            inventory_is_readable: true,
             status: "loading".to_owned(),
             ..Self::default()
         }

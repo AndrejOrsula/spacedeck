@@ -101,3 +101,42 @@ async fn the_event_stream_says_nothing_until_the_token_arrives() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn the_queue_of_sockets_waiting_to_authenticate_has_a_ceiling() {
+    // The upgrade cannot be authenticated — a browser's `WebSocket` sends no
+    // headers — so an accepted socket that has not yet proved anything is the
+    // ordinary case. Unbounded, it is also a task and a connection per caller
+    // for the length of the deadline, for anyone who can reach the port.
+    let (uri, server) = served().await;
+
+    // Hold the ceiling's worth open without ever sending a token.
+    let mut held = Vec::new();
+    for _ in 0..16 {
+        let (socket, _) = tokio_tungstenite::connect_async(&uri).await.unwrap();
+        held.push(socket);
+    }
+
+    // The next one is refused at the upgrade, with a status rather than a
+    // socket that is closed a moment later.
+    let refused = tokio_tungstenite::connect_async(&uri).await;
+    assert!(
+        refused.is_err(),
+        "a seventeenth waiting socket was accepted"
+    );
+
+    // Letting one go gives its place back: the ceiling is a queue, not a quota
+    // for the process's lifetime.
+    drop(held.pop());
+    // The deadline is what releases a socket that says nothing, so wait for it.
+    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+    let (mut socket, _) = tokio_tungstenite::connect_async(&uri)
+        .await
+        .expect("a place was freed");
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(TOKEN.into()))
+        .await
+        .unwrap();
+
+    server.abort();
+}

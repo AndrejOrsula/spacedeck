@@ -155,6 +155,24 @@ pub enum JobClientError {
         /// What went wrong.
         message: String,
     },
+    /// A job was written by a client speaking a different contract version.
+    ///
+    /// Refused rather than interpreted: `JobMeta` carries a `schema` field for
+    /// exactly this, and reading a newer layout with an older reader is how a
+    /// field that changed meaning becomes a wrong answer instead of an error.
+    #[error(
+        "job {id} on {host} was written under contract {found}, and this client speaks          {expected}; upgrade the client that reads it, or leave the job to the one that          launched it"
+    )]
+    SchemaMismatch {
+        /// The job asked about.
+        id: String,
+        /// Inventory name of the host.
+        host: String,
+        /// What the record says.
+        found: String,
+        /// What this client speaks.
+        expected: &'static str,
+    },
 }
 
 /// The knobs a gang launch shares across every rank.
@@ -427,13 +445,6 @@ impl<'a> JobClient<'a> {
             .await?;
         match outcome.exit {
             Some(0) => Ok(outcome.stdout),
-            // No exit status means the channel ended without one — the peer
-            // dropped, or the command was signalled. Whatever arrived is a
-            // *prefix*, and every parser below this point reads a prefix as a
-            // complete answer: a truncated poll is a job that has vanished from
-            // the listing, a truncated cancel is `no_such_job`. `exec.rs` has
-            // always called this a failure for `run`; the job path treated it
-            // as success, which is the same evidence read two ways.
             // No exit status means the channel ended without one — the peer
             // dropped, or the command was signalled. Whatever arrived is a
             // *prefix*, and every parser below this point reads a prefix as a
@@ -756,7 +767,9 @@ impl<'a> JobClient<'a> {
     ///
     /// # Errors
     ///
-    /// [`JobClientError::NoSuchJob`] when the file is absent or unreadable.
+    /// [`JobClientError::NoSuchJob`] when the file is absent or unreadable, and
+    /// [`JobClientError::SchemaMismatch`] when the record names a contract this
+    /// client does not speak.
     pub async fn meta(&self, host: &Host, id: &JobId) -> Result<JobMeta, JobClientError> {
         let context = self.context(host).await?;
         let script = Script::new([
@@ -775,11 +788,27 @@ impl<'a> JobClient<'a> {
                 None,
             )
             .await?;
-        serde_json::from_str(&out.stdout).map_err(|e| JobClientError::NoSuchJob {
-            id: id.to_string(),
-            host: host.name.clone(),
-            message: e.to_string(),
-        })
+        let meta: JobMeta =
+            serde_json::from_str(&out.stdout).map_err(|e| JobClientError::NoSuchJob {
+                id: id.to_string(),
+                host: host.name.clone(),
+                message: e.to_string(),
+            })?;
+        // The field exists "so an older client can refuse a newer layout"
+        // (`JobMeta::schema`), and until now nothing read it — a promise of
+        // forward compatibility that would have been discovered as a
+        // misinterpretation instead of a refusal. Compared rather than parsed:
+        // the contract is one string, and a client that does not recognise it
+        // has nothing to fall back on.
+        if meta.schema != crate::contract::SCHEMA {
+            return Err(JobClientError::SchemaMismatch {
+                id: id.to_string(),
+                host: host.name.clone(),
+                found: meta.schema,
+                expected: crate::contract::SCHEMA,
+            });
+        }
+        Ok(meta)
     }
 
     /// Reads one job's recorded status directly, without the index.
@@ -1773,6 +1802,7 @@ home=/home/user
 "
                     .to_owned(),
                     stderr: String::new(),
+                    truncated: false,
                 })
             })
         }
@@ -1819,6 +1849,7 @@ home=/home/user
 "
                     .to_owned(),
                     stderr: String::new(),
+                    truncated: false,
                 })
             })
         }

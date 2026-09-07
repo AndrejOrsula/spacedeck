@@ -532,9 +532,14 @@ fn absorb_run(
 //
 //     wasm-pack test --headless --firefox -p spacedeck_cockpit
 //
-// The keypad and the touch mapping the frontend spec describes are not covered, because they
-// are not built: this crate maps key events and nothing else, and a test of an
-// unwritten surface would be a test of nothing.
+// The keypad and the touch mapping the frontend spec describes are not covered *here*, and
+// this comment used to say they were not built. They are: the keypad and the
+// off-screen focus input live in the page this bundle is loaded by, which is
+// `crates/spacedeck_server/assets/index.html`, and they work by dispatching the
+// same `keydown` events a keyboard would — which is why this crate needs to map
+// key events and nothing else. Nothing anywhere covers that page; a test that
+// the served shell still contains those elements belongs to the server's HTTP
+// suite, and is `.md` §15's V4.
 #[cfg(all(test, target_arch = "wasm32"))]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod tests {

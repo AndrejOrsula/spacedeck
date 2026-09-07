@@ -112,8 +112,12 @@ What works today, verified against a real sshd rather than only compiled:
 - **Sync** — named rsync profiles with `--plan` and `--watch`.
 - **Faces** — `mcp --stdio` for local agents, `serve` for the REST/WebSocket API
   and MCP over HTTP, `tui` for the terminal cockpit, and the same cockpit
-  compiled to WASM for a browser and for a phone — as a viewer plus `run`,
-  until the browser face reaches parity with the others.
+  compiled to WASM for a browser and for a phone. The browser face is no longer
+  a viewer: it submits, resumes, syncs, cancels, peeks at sessions, reads the
+  history and the ledger, wakes a host and revokes a plan — twenty-two
+  operations over the HTTP API. What it does *not* do is read or write the
+  inventory, and it says so where the panes would otherwise be empty: the
+  inventory belongs to the machine holding the keys.
 - **The cockpit** — seven views over one fleet, a help overlay on `?`, a filter
   on `/`, a command line on `:`, a confirmation before anything wide, and
   OSC 52 yank. Inside zellij it opens shells and editors in panes beside itself

@@ -562,6 +562,13 @@ fn draw_sessions(frame: &mut Frame, area: Rect, app: &App) {
 /// One pane of the Config view, as a table.
 ///
 /// Split from the drawing so the four panes are readable side by side rather
+/// What the inventory panes say when the inventory is somewhere else.
+///
+/// The same fact `write_host`'s refusal states, in the place a reader is
+/// looking when they wonder where their hosts went.
+const INVENTORY_IS_ELSEWHERE: &str =
+    "the inventory belongs to the machine holding the keys, and this cockpit is reading over HTTP";
+
 /// than as one long `match` with rendering interleaved.
 fn config_pane(
     app: &App,
@@ -571,6 +578,22 @@ fn config_pane(
     Vec<Constraint>,
     Vec<&'static str>,
 ) {
+    // Over HTTP the inventory is not this machine's to read, and the three
+    // panes that show it would otherwise be empty tables — which say "there are
+    // no hosts", not "this is not where the hosts live".
+    if !app.inventory_is_readable && app.config_pane != 2 {
+        let (title, columns) = match app.config_pane {
+            1 => ("sets", "set"),
+            3 => ("new host", "~/.ssh/config alias, not yet in the inventory"),
+            _ => ("hosts", "host"),
+        };
+        return (
+            title,
+            vec![Row::new(vec![INVENTORY_IS_ELSEWHERE.to_owned()])],
+            vec![Constraint::Min(10)],
+            vec![columns],
+        );
+    }
     match app.config_pane {
         1 => (
             "sets",
@@ -1524,6 +1547,42 @@ mod tests {
     }
 
     /// The ledger, under the job table rather than over it.
+    #[test]
+    fn the_config_panes_say_where_the_inventory_is_when_it_is_not_here() {
+        // Over HTTP these three panes were empty tables. An empty table says
+        // there are no hosts; what is true is that the hosts are somewhere
+        // else, which is the same sentence `write_host` already refuses with.
+        let mut app = App::new(Vec::new());
+        app.view = View::Config;
+        app.inventory_is_readable = false;
+        for pane in [0, 1, 3] {
+            app.config_pane = pane;
+            let screen = screen(&app);
+            assert!(
+                screen.contains("belongs to the machine holding the keys"),
+                "pane {pane}: {screen}"
+            );
+        }
+
+        // The plans pane is not an inventory read, and still shows what it has.
+        app.config_pane = 2;
+        assert!(!screen(&app).contains("belongs to the machine holding the keys"));
+
+        // And where the inventory *is* readable, nothing changed.
+        app.inventory_is_readable = true;
+        app.config_pane = 0;
+        app.config_hosts = vec![crate::ops::ConfigHostRow {
+            name: "nova".to_owned(),
+            addr: "nova.example".to_owned(),
+            tags: Vec::new(),
+            gpus: 0,
+            slots: 1,
+            probe: None,
+            no_exec: false,
+        }];
+        assert!(screen(&app).contains("nova"));
+    }
+
     #[test]
     fn the_ledger_opens_under_the_jobs_it_totals() {
         let mut app = App::new(Vec::new());

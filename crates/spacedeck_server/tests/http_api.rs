@@ -283,6 +283,28 @@ async fn every_other_endpoint_refuses_without_a_token() {
     }
 }
 
+#[tokio::test]
+async fn a_router_built_with_no_token_answers_nothing() {
+    // `serve` refuses to start without a token, but `router` is public and
+    // takes one by value: a consumer that passed `String::new()` got an API
+    // where an empty `Bearer` header — or, after the header was stripped to
+    // `""`, no header at all — carried a full grant over every mutating route.
+    for (path, request) in [
+        ("/api/v1/fleet", get("/api/v1/fleet", None)),
+        (
+            "/api/v1/fleet with an empty bearer",
+            get("/api/v1/fleet", Some("")),
+        ),
+        ("/api/v1/plans", get("/api/v1/plans", Some(""))),
+    ] {
+        let response = router(deck("empty-token"), String::new())
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+    }
+}
+
 fn gate_of<'a>(
     action: &'a str,
     token: Option<&'a str>,
@@ -930,6 +952,107 @@ async fn the_schema_endpoint_serves_what_the_cli_attached_and_needs_the_token() 
         body["error"].as_str().unwrap().contains("not attached"),
         "{body}"
     );
+}
+
+#[tokio::test]
+async fn the_served_page_still_carries_the_touch_input_a_phone_needs() {
+    // The keypad and the off-screen focus input are the whole of what makes the
+    // browser cockpit usable on a phone, and they live in this page rather than
+    // in the wasm bundle — which is why the crate that holds the bundle's tests
+    // spent months saying they did not exist. Nothing covered them: the only
+    // thing that would have caught their deletion is a person holding a phone.
+    // This is the cheapest test that fails instead.
+    let response = spacedeck_server::http::router(deck("shell-page"), TOKEN.to_owned())
+        .oneshot(get("/", None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let page = String::from_utf8_lossy(&body);
+
+    // The page itself is public — a login screen that needs a token to render
+    // is a login screen nobody can use — and carries no fleet data.
+    assert!(
+        page.contains("id=\"softkey\""),
+        "the soft-keyboard input is gone"
+    );
+    assert!(page.contains("id=\"keypad\""), "the touch keypad is gone");
+    // The keys it dispatches are the cockpit's own vocabulary; losing the view
+    // digits would leave a phone able to scroll one view forever.
+    for key in ["'1'", "'Enter'", "'Escape'", "'/'"] {
+        assert!(page.contains(key), "the keypad no longer sends {key}");
+    }
+    // `pointerdown` rather than `click`, or every key waits out the browser's
+    // double-tap delay and feels broken.
+    assert!(
+        page.contains("pointerdown"),
+        "the keypad went back to click"
+    );
+}
+
+#[tokio::test]
+async fn the_authorization_scheme_is_matched_without_regard_to_case() {
+    // RFC 7235 makes the scheme case-insensitive. `strip_prefix("Bearer ")` did
+    // not, so a conformant client sending `bearer …` was refused with a 401
+    // that said nothing about why.
+    let request = Request::builder()
+        .uri("/api/v1/fleet")
+        .header("Authorization", format!("bearer {TOKEN}"))
+        .body(Body::empty())
+        .unwrap();
+    let (status, body) = call(deck("bearer-case"), request).await;
+    assert_ne!(status, StatusCode::UNAUTHORIZED, "{body}");
+
+    // A scheme that is not bearer at all is still refused.
+    let request = Request::builder()
+        .uri("/api/v1/fleet")
+        .header("Authorization", format!("Basic {TOKEN}"))
+        .body(Body::empty())
+        .unwrap();
+    let (status, _) = call(deck("bearer-case-other"), request).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn a_read_only_reader_sees_a_pending_plan_without_its_token() {
+    // A pending plan is an authorisation waiting to be spent. Spending it needs
+    // the full grant, so the token is not a key this reader can turn — but it
+    // is the name of one, and the read-only token is the one that goes to a
+    // phone from a QR code. What stays is what the same reader can already get
+    // from `history`: the verb, the hosts and the words.
+    let deck = deck("plans-redaction");
+
+    // Six hosts is past the autoconfirm limit, so this mints a plan instead of
+    // running.
+    let request = Request::builder()
+        .uri("/api/v1/run")
+        .method("POST")
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            serde_json::json!({"hosts": "@work", "command": ["true"]}).to_string(),
+        ))
+        .unwrap();
+    let (status, body) = call_two_token(deck.clone(), request).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let minted = body["plan_token"].as_str().expect("a token was minted");
+
+    let (status, body) = call_two_token(deck.clone(), get("/api/v1/plans", Some(READONLY))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let listed = &body["plans"][0];
+    assert_ne!(listed["token"], serde_json::json!(minted));
+    assert!(
+        listed["token"].as_str().unwrap().contains("redacted"),
+        "{body}"
+    );
+    // Everything a reader is entitled to is still there.
+    assert_eq!(listed["action"], "run");
+    assert!(!listed["hosts"].as_array().unwrap().is_empty(), "{body}");
+
+    // The holder of the full token gets the token it will have to present.
+    let (status, body) = call_two_token(deck, get("/api/v1/plans", Some(TOKEN))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["plans"][0]["token"], serde_json::json!(minted));
 }
 
 #[tokio::test]

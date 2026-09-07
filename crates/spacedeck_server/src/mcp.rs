@@ -2197,8 +2197,10 @@ impl ServerHandler for Spacedeck {
         // tool bodies: a tool added later is covered by the annotation it
         // already has to carry, and a tool with no annotation is treated as
         // mutating — an unclassified tool called read-only is the wrong way to
-        // be wrong.
-        if grant.is_some_and(|grant| !grant.may_mutate()) && !tool_is_read_only(&request.name) {
+        // be wrong. A call that arrives over a listener with no grant at all
+        // is refused for the same reason: the decision was made and did not
+        // reach here, and a lost authorisation is not a full one.
+        if !self.may_mutate_with(grant) && !tool_is_read_only(&request.name) {
             return Err(ErrorData::invalid_params(
                 format!(
                     "{} changes something on the fleet, and this is the read-only token; it \

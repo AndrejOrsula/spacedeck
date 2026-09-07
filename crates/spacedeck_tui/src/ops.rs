@@ -508,6 +508,18 @@ pub trait FleetOps: Threadsafe {
         Box::pin(async move { Err(unsupported("sync")) })
     }
 
+    /// Whether this backend can read the inventory at all.
+    ///
+    /// The three inventory reads below return a `Vec` rather than a `Result`,
+    /// and the default is empty — which over HTTP rendered the Config view's
+    /// Hosts, Sets and New-host panes as *empty tables*, indistinguishable from
+    /// an inventory with nothing in it. `write_host` had the refusal sentence
+    /// this side needed and the reads had nowhere to put one; this is where the
+    /// view learns to print it.
+    fn reads_inventory(&self) -> bool {
+        false
+    }
+
     /// The inventory as configured, which is a different question from what
     /// the fleet is doing.
     fn config_hosts(&self) -> Vec<ConfigHostRow> {
@@ -1642,6 +1654,10 @@ mod native {
                     })
                     .collect())
             })
+        }
+
+        fn reads_inventory(&self) -> bool {
+            true
         }
 
         fn config_hosts(&self) -> Vec<ConfigHostRow> {

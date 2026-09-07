@@ -124,6 +124,15 @@ pub fn is_private(addr: &SocketAddr) -> bool {
 /// Compares two secrets without leaking their common prefix through timing.
 #[must_use]
 pub fn secrets_match(offered: &str, expected: &str) -> bool {
+    // An empty expectation is not a secret and cannot be matched. `serve`
+    // refuses to start without a token, but `router` is public so a test — or
+    // any other consumer of this crate — can build the API without one, and
+    // then every route on it, mutating included, answered an empty `Bearer`
+    // header. The refusal belongs here rather than at one call site, because
+    // this is the function that decides what "matches" means.
+    if expected.is_empty() {
+        return false;
+    }
     if offered.len() != expected.len() {
         return false;
     }
@@ -142,6 +151,14 @@ struct Api {
     deck: Spacedeck,
     token: Arc<String>,
     readonly_token: Arc<Option<String>>,
+    /// How many upgraded sockets are still waiting to prove who they are.
+    ///
+    /// The upgrade itself cannot be authenticated: a browser's `WebSocket`
+    /// takes a URL and nothing else, so the token arrives as the first frame
+    /// and the socket exists before it does. Unbounded, that is an accepted
+    /// connection and a task per caller for the length of the deadline, for
+    /// anyone who can reach the port. Bounded, it is a queue with a ceiling.
+    unauthenticated_sockets: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl IntoResponse for FaceError {
@@ -210,6 +227,16 @@ fn authorised_to_mutate(headers: &HeaderMap, api: &Api) -> Result<(), Box<Respon
     ))
 }
 
+/// The token out of an `Authorization` header, whatever case the scheme is in.
+///
+/// RFC 7235 makes the scheme case-insensitive, and `strip_prefix("Bearer ")`
+/// does not: a conformant client sending `bearer <token>` was refused with a
+/// 401 that told it nothing about why.
+fn bearer_token(value: &str) -> Option<&str> {
+    let (scheme, token) = value.split_once(' ')?;
+    scheme.eq_ignore_ascii_case("bearer").then_some(token)
+}
+
 /// Which of the listener's tokens the request presented.
 ///
 /// Both comparisons run whichever matches, so the answer does not depend on
@@ -219,7 +246,7 @@ fn grant_of(headers: &HeaderMap, api: &Api) -> Option<Grant> {
     let offered = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
+        .and_then(bearer_token)
         .unwrap_or("");
     if secrets_match(offered, &api.token) {
         return Some(Grant::Full);
@@ -231,6 +258,9 @@ fn grant_of(headers: &HeaderMap, api: &Api) -> Option<Grant> {
         _ => None,
     }
 }
+
+/// What a plan's token is replaced by for a reader that could not spend it.
+const REDACTED_TOKEN: &str = "(redacted: this token needs the full grant)";
 
 /// Query parameters shared by the read endpoints.
 #[derive(Debug, Deserialize)]
@@ -452,6 +482,7 @@ fn build_router(
         deck,
         token: Arc::new(token),
         readonly_token: Arc::new(readonly_token),
+        unauthenticated_sockets: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     };
     let mut router = Router::new();
     for (path, content_type, body) in SHELL {
@@ -554,7 +585,10 @@ fn mount_mcp(router: Router, api: Api) -> Router {
     use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
     use rmcp::transport::StreamableHttpService;
 
-    let deck = api.deck.clone();
+    // Marked as served over a listener, so a tool call that reaches the
+    // handler without the grant this mount inserts is refused rather than run
+    //
+    let deck = api.deck.clone().served_over_http();
     let service = StreamableHttpService::new(
         move || Ok(deck.clone()),
         std::sync::Arc::new(LocalSessionManager::default()),
@@ -1153,12 +1187,28 @@ async fn plans(State(api): State<Api>, headers: HeaderMap) -> Response {
     if let Err(response) = authorised(&headers, &api) {
         return *response;
     }
+    let may_mutate = grant_of(&headers, &api).is_some_and(Grant::may_mutate);
     api.deck.note_usage(Face::Server, "plans");
     match crate::state::FACE
         .scope(Face::Server, async { api.deck.plans_list() })
         .await
     {
-        Ok(rmcp::handler::server::wrapper::Json(body)) => Json(body).into_response(),
+        Ok(rmcp::handler::server::wrapper::Json(mut body)) => {
+            if !may_mutate {
+                // The read-only token is the one handed to a phone from a QR
+                // code, and a pending plan is an authorisation waiting to be
+                // spent. Confirming still needs the mutating token, so the
+                // token here is not a key the reader can turn — but it is the
+                // name of one, and a credential a holder cannot use is a
+                // credential they should not be handed. What is left is what
+                // the same holder can already read through `history`: which
+                // verb is waiting, on which hosts, and in what words.
+                for plan in &mut body.plans {
+                    REDACTED_TOKEN.clone_into(&mut plan.token);
+                }
+            }
+            Json(body).into_response()
+        }
         Err(error) => FaceError::from(error).into_response(),
     }
 }
@@ -1329,6 +1379,31 @@ async fn events(State(api): State<Api>, headers: HeaderMap, upgrade: WebSocketUp
     // still honoured, for the clients that can send one; anything else sends
     // the token as its first frame and gets nothing until it does.
     let pre_authorised = authorised(&headers, &api).is_ok();
+    if !pre_authorised {
+        // Claimed before the upgrade, released by `stream_events` once the
+        // token frame has been read — or once the deadline has passed without
+        // one. Refusing here costs the caller a 503 and costs this process
+        // nothing; accepting past the ceiling costs a task and a socket.
+        let waiting = api
+            .unauthenticated_sockets
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if waiting >= MAX_UNAUTHENTICATED_SOCKETS {
+            api.unauthenticated_sockets
+                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "schema": spacedeck::contract::SCHEMA,
+                    "ok": false,
+                    "code": "refused",
+                    "error": format!(
+                        "too many connections are waiting to authenticate; the limit is {MAX_UNAUTHENTICATED_SOCKETS}"
+                    ),
+                })),
+            )
+                .into_response();
+        }
+    }
     upgrade.on_upgrade(move |socket| stream_events(api, socket, pre_authorised))
 }
 
@@ -1337,6 +1412,22 @@ async fn events(State(api): State<Api>, headers: HeaderMap, upgrade: WebSocketUp
 /// Short: the frame is the first thing a client sends, and a socket waiting on
 /// one is a socket an unauthenticated party is holding open.
 const TOKEN_FRAME_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How many sockets may be waiting for their token frame at once.
+///
+/// One cockpit reconnecting is one socket; a phone, a laptop and a tab are
+/// three. Sixteen is far above what an operator's own fleet produces and far
+/// below what an unauthenticated caller needs to make the ceiling interesting.
+const MAX_UNAUTHENTICATED_SOCKETS: usize = 16;
+
+/// Gives a waiting socket's place back, whichever way the wait ended.
+struct ReleaseOnDrop(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
 
 async fn stream_events(api: Api, socket: axum::extract::ws::WebSocket, pre_authorised: bool) {
     use axum::extract::ws::Message;
@@ -1349,6 +1440,9 @@ async fn stream_events(api: Api, socket: axum::extract::ws::WebSocket, pre_autho
     let (mut sink, mut stream) = socket.split();
 
     if !pre_authorised {
+        // Released however this block ends, so a refused or silent caller frees
+        // its place in the queue rather than holding it for the process's life.
+        let _release = ReleaseOnDrop(Arc::clone(&api.unauthenticated_sockets));
         let first = tokio::time::timeout(TOKEN_FRAME_DEADLINE, stream.next()).await;
         // No frame, the wrong kind of frame, or nothing within the deadline:
         // closed without a word about which it was.
@@ -1469,7 +1563,11 @@ mod tests {
         assert!(!secrets_match("hunter", "hunter2"));
         assert!(!secrets_match("", "hunter2"));
         assert!(!secrets_match("hunter2", ""));
-        assert!(secrets_match("", ""));
+        // Not a match, and this is the whole of `router` takes a token by
+        // value and cannot refuse an empty one on a caller's behalf, so an
+        // empty expectation used to let an empty header through with a full
+        // grant.
+        assert!(!secrets_match("", ""));
     }
 
     #[test]

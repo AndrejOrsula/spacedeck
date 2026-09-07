@@ -228,7 +228,23 @@ pub fn replace_atomically(
         // place and the bytes missing.
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&temp, path)
+        std::fs::rename(&temp, path)?;
+        // And the directory after it. `sync_all` above makes the *bytes*
+        // durable; the rename that gives them their name is a directory
+        // modification, and until the directory entry is flushed a crash can
+        // leave neither the old name nor the new one. The comment on this
+        // function has always promised a reader sees the old contents or the
+        // new ones — true for a concurrent reader without this, and true after
+        // a power loss only with it.
+        //
+        // Best-effort on purpose: some filesystems refuse `fsync` on a
+        // directory, and there the write has already succeeded by every measure
+        // this process can take. Failing the call would turn a durability
+        // nicety into a lost audit record.
+        if let Ok(handle) = std::fs::File::open(dir) {
+            let _ = handle.sync_all();
+        }
+        Ok(())
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&temp);

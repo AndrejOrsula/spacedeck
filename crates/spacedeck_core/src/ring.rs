@@ -311,6 +311,16 @@ pub fn idle_over(
     report
 }
 
+/// The shortest a serialised [`Point`] line can be, in bytes.
+///
+/// A point is `{"at":…,"reachable":…}` at its very smallest — the host is the
+/// file's name and every other field is optional — which is 26 bytes with a
+/// zero stamp, plus the newline. Real stamps are thirteen digits, so real lines
+/// are around forty; this is the floor, not the average, because it is used as a
+/// lower bound to decide whether a file *could* hold more lines than the cap.
+/// How many it does hold is still counted by reading, when it might matter.
+const MIN_POINT_LINE_BYTES: usize = 24;
+
 /// The ring on disk: one NDJSON file per host, capped at `keep` points.
 ///
 /// Appends are cheap; when a file grows past twice the cap it is rewritten
@@ -414,6 +424,18 @@ impl Ring {
         // Compaction, once per `keep` appends on average. It stays here in the
         // append rather than moving into `read`, so that a read-only verb —
         // `status`, `gpus --idle`, every `serve` handler — stays a reader.
+        //
+        // The size check is what makes "once per `keep` appends" true of the
+        // *cost* and not only of the rewrite. The comment above has always said
+        // the file is never scanned more than once per `keep` appends; the code
+        // read the whole file on every single append to count its lines, on a
+        // blocking call inside the async sampler, growing with `keep` forever.
+        // A line cannot be shorter than `MIN_POINT_LINE_BYTES`, so a file below
+        // `2 * keep` times that cannot hold more than `2 * keep` lines and
+        // needs no reading at all.
+        if std::fs::metadata(&path)?.len() < (2 * self.keep * MIN_POINT_LINE_BYTES) as u64 {
+            return Ok(());
+        }
         let text = std::fs::read_to_string(&path)?;
         let lines = text.lines().count();
         if lines > 2 * self.keep {
@@ -524,6 +546,25 @@ mod tests {
             temperature_c: 40,
             uuid: None,
         }
+    }
+
+    #[test]
+    fn the_shortest_possible_point_is_longer_than_the_bound_that_skips_reading() {
+        // The append path skips counting lines when the file is too small to
+        // hold more than the cap, and that shortcut is only sound while this
+        // holds. The smallest point there is: one-character host, unreachable,
+        // no load, no GPUs.
+        let smallest = HostSample {
+            host: "h".to_owned(),
+            reachable: false,
+            ..HostSample::default()
+        };
+        let line = serde_json::to_string(&Point::of(&smallest, 0)).unwrap();
+        assert!(
+            line.len() + 1 >= MIN_POINT_LINE_BYTES,
+            "a point serialises to {} bytes, under the {MIN_POINT_LINE_BYTES}-byte bound: {line}",
+            line.len() + 1
+        );
     }
 
     fn sample(host: &str, reachable: bool, load: f64, gpus: Vec<GpuSample>) -> HostSample {

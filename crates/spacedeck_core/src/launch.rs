@@ -138,6 +138,16 @@ pub enum LaunchError {
     /// The command was empty.
     #[error("cannot launch an empty command")]
     EmptyCommand,
+    /// The rendered script does not fit in one command-line argument.
+    #[error(
+        "the rendered launch script encodes to {bytes} bytes and the most one command-line          argument carries is {ceiling}; move the payload with a `sync` profile and run it from          where it lands"
+    )]
+    ScriptTooLarge {
+        /// How long the base64 encoding of the rendered script is.
+        bytes: usize,
+        /// The ceiling it passed.
+        ceiling: usize,
+    },
     /// An environment variable name cannot be exported.
     #[error("environment variable name {name:?} is not a portable POSIX name")]
     InvalidEnvName {
@@ -168,6 +178,9 @@ impl From<RenderError> for LaunchError {
         match error {
             RenderError::EmptyArgv => Self::EmptyCommand,
             RenderError::InvalidEnvName { name } => Self::InvalidEnvName { name },
+            RenderError::ScriptTooLarge { bytes, ceiling } => {
+                Self::ScriptTooLarge { bytes, ceiling }
+            }
         }
     }
 }
@@ -264,9 +277,14 @@ pub fn launch(spec: &LaunchSpec) -> Result<Launch, LaunchError> {
     let _ = writeln!(s, "chmod 600 \"$SD_DIR/env\" 2>/dev/null || true");
     write_heredoc(&mut s, "$SD_DIR/payload.sh", &terminator, &payload);
     write_heredoc(&mut s, "$SD_DIR/supervisor.sh", &terminator, &supervisor);
+    // Through a temporary and a rename, like every other file in this directory
+    // whose absence or truncation means something: a reader that catches
+    // `meta.json` half-written gets a parse error, and `JobClient::meta` reports
+    // a parse error as `NoSuchJob` — so a partial write made a live job vanish
+    // and said the wrong thing about why.
     let _ = writeln!(
         s,
-        "printf '%s\\n' {} >\"$SD_DIR/meta.json\"",
+        "printf '%s\\n' {} >\"$SD_DIR/meta.json.tmp\" && mv \"$SD_DIR/meta.json.tmp\" \"$SD_DIR/meta.json\"",
         sh_quote(&meta)
     );
     let _ = writeln!(s, "printf '%s\\n' {} >\"$SD_DIR/cmd\"", sh_quote(&cmd_json));
@@ -661,21 +679,15 @@ fn write_log_watcher(s: &mut String, cap_bytes: u64) {
     );
     let _ = writeln!(s, "      SD_SZ=$(wc -c <\"$SD_F\" 2>/dev/null || echo 0)");
     let _ = writeln!(s, "      [ \"$SD_SZ\" -gt \"$SD_CAP\" ] || continue");
-    // Truncation is in place, with `cat >`, and never a rename: the payload
-    // holds an append descriptor on this inode, and moving the file aside would
-    // leave it writing to an unlinked one — the log would appear to stop dead
-    // while the disk kept filling.
-    let _ = writeln!(
-        s,
-        "      tail -c \"$((SD_CAP / 2))\" \"$SD_F\" >\"$SD_F.trim\" 2>/dev/null \\"
-    );
-    let _ = writeln!(
-        s,
-        "        && cat \"$SD_F.trim\" >\"$SD_F\" && rm -f \"$SD_F.trim\""
-    );
-    // Bumping the generation is what a `tail --follow` client reads to learn
-    // its byte offset is stale, instead of reading garbage from the middle of a
-    // line.
+    // The generation is bumped *before* the truncation, not after. A follower
+    // reads it to learn that its byte offset is stale instead of reading
+    // garbage from the middle of a line — and while the bump came last,
+    // there was a window in which the file had already been rewritten and the
+    // generation still said what it said before: a reader landing there got new
+    // bytes at an old offset with nothing to tell it so, which is the exact
+    // failure the log generation exists to prevent. Bumping first turns that window into the
+    // harmless one: a generation that has moved ahead of a file that has not
+    // costs the follower one re-read.
     let _ = writeln!(
         s,
         "      SD_G=$(cat \"$SD_DIR/log_generation\" 2>/dev/null || echo 0)"
@@ -687,6 +699,21 @@ fn write_log_watcher(s: &mut String, cap_bytes: u64) {
     let _ = writeln!(
         s,
         "        && mv \"$SD_DIR/log_generation.tmp\" \"$SD_DIR/log_generation\""
+    );
+    // Truncation is in place, with `cat >`, and never a rename: the payload
+    // holds an append descriptor on this inode, and moving the file aside would
+    // leave it writing to an unlinked one — the log would appear to stop dead
+    // while the disk kept filling. What that costs is bounded and worth stating:
+    // whatever the payload writes between `tail -c` and `cat >` is lost, which
+    // is at most one trim's worth of a log already past its cap. Reordering the
+    // generation does not fix that half and is not meant to.
+    let _ = writeln!(
+        s,
+        "      tail -c \"$((SD_CAP / 2))\" \"$SD_F\" >\"$SD_F.trim\" 2>/dev/null \\"
+    );
+    let _ = writeln!(
+        s,
+        "        && cat \"$SD_F.trim\" >\"$SD_F\" && rm -f \"$SD_F.trim\""
     );
     let _ = writeln!(s, "    done");
     let _ = writeln!(s, "    sleep {LOG_CHECK_INTERVAL_SECS}");
@@ -2151,5 +2178,27 @@ mod tests {
             launch(&spec),
             Err(LaunchError::InvalidEnvName { .. })
         ));
+    }
+
+    #[test]
+    fn the_log_watcher_moves_the_generation_before_it_moves_the_bytes() {
+        // A follower reads `log_generation` to learn its offset is stale. While
+        // the bump came after the truncation there was a window where the file
+        // had been rewritten and the generation had not moved: a reader landing
+        // there took new bytes at an old offset and had nothing to tell it so,
+        // which is precisely what the log generation exists to prevent. The other
+        // ordering is harmless — a generation ahead of the file costs one
+        // re-read — so the order is the fix and this test is what pins it.
+        let script = supervisor_script(&spec());
+        let bump = script
+            .find("log_generation.tmp")
+            .expect("the watcher bumps the generation");
+        let trim = script
+            .find("tail -c \"$((SD_CAP / 2))\"")
+            .expect("the watcher trims the log");
+        assert!(
+            bump < trim,
+            "the generation is bumped after the truncation:\n{script}"
+        );
     }
 }

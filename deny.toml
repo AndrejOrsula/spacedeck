@@ -44,9 +44,24 @@ ignore = [
     # breaks authentication for anyone whose key is RSA, which is a decision
     # about *this deployment* rather than a build detail.
     #
+    # What the mitigation actually is, corrected 2026-09-07 after an audit read
+    # the code rather than this note: ed25519 is *tried first*, not required.
+    # `default_identity_files` offers `id_ed25519`, then `id_ecdsa`, then
+    # `id_rsa` (`crates/spacedeck_core/src/ssh.rs`), so a host that refuses the
+    # first falls through to the third without saying so. The entry stands —
+    # the threat is a server measuring the client's own signature, and this is
+    # a fleet the operator owns — but it is a preference, not a guarantee, and
+    # a note that claimed otherwise would be the kind of inherited decision the
+    # paragraph at the top of this list exists to prevent.
+    #
+    # Also unchecked and worth checking before this is re-judged: the lockfile
+    # carries `rsa 0.10.0-rc.18`, a release candidate rather than the 0.9 line
+    # the advisory was filed against. If the advisory's range does not cover it,
+    # this entry is silencing nothing and should be deleted rather than kept.
+    #
     # Recorded 2026-08-21. Re-judge when the `rsa` crate ships a constant-time
     # implementation, or when the fleet is known to be ed25519-only.
-    { id = "RUSTSEC-2023-0071", reason = "no patched version exists; mitigated by using ed25519 keys — see the note above" },
+    { id = "RUSTSEC-2023-0071", reason = "no patched version exists; ed25519 is tried first but not required — see the note above" },
 
     # RUSTSEC-2026-0253 — `LruCache::pop()` in `lru` 0.16.4 is not panic-safe
     # and can leave a dangling reference behind. Reached only through ratzilla,

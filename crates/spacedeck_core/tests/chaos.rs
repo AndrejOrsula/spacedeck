@@ -888,6 +888,7 @@ impl Transport for HostfileFails {
                     exit: Some(1),
                     stdout: String::new(),
                     stderr: "cat: write error: No space left on device".to_owned(),
+                    truncated: false,
                 })
             });
         }

@@ -474,6 +474,16 @@ impl SshTransport {
         self
     }
 
+    /// The host-key policy this transport will apply.
+    ///
+    /// Readable so a face can assert what its own flag produced: `--accept-new`
+    /// is the difference between trust-on-first-use and refusing an unknown
+    /// host, and it was a mapping no test covered.
+    #[must_use]
+    pub fn host_key_policy(&self) -> HostKeyPolicy {
+        self.policy
+    }
+
     /// Sets how long the TCP dial may take.
     ///
     /// This is the bound OpenSSH's `ConnectTimeout` describes, and now the only
@@ -653,7 +663,7 @@ impl SshTransport {
                     message: format!(
                         "through bastion {}: {}",
                         jump.host,
-                        describe_failure(&e, &verdict, label, &target.hostname)
+                        describe_failure(&e, &verdict, label, &target.hostname, Some(&jump.host))
                     ),
                 }
                 .into())
@@ -794,7 +804,7 @@ impl SshTransport {
             Ok(Err(e)) => {
                 return Err(TransportError::Unreachable {
                     host: label.to_owned(),
-                    message: describe_failure(&e, &verdict, label, &target.hostname),
+                    message: describe_failure(&e, &verdict, label, &target.hostname, None),
                 }
                 .into())
             }
@@ -874,7 +884,21 @@ fn describe_failure(
     verdict: &AtomicU8,
     label: &str,
     hostname: &str,
+    through: Option<&str>,
 ) -> String {
+    // Behind a bastion, `hostname` is the address as the *bastion* resolves it,
+    // and that is what the entry is keyed by — which is also what OpenSSH does,
+    // and which means two machines behind two bastions that share a private
+    // address share one entry. Nothing here can fix that without writing
+    // entries into a file OpenSSH also reads and would not understand, so the
+    // message says which address it means instead of leaving the reader to
+    // guess why `ssh-keygen -R 192.0.2.1` is the advice for a host they know by
+    // another name.
+    let scope = through.map_or_else(String::new, |jump| {
+        format!(
+            " The entry is keyed by {hostname}, which is the address as bastion {jump} resolves it."
+        )
+    });
     match KeyVerdict::from_u8(verdict.load(Ordering::Relaxed)) {
         KeyVerdict::Silent => error.to_string(),
         // `--on` takes the inventory name and `known_hosts` is keyed by the
@@ -884,13 +908,13 @@ fn describe_failure(
         KeyVerdict::Unknown => format!(
             "no host key on file for {hostname}. \
              Record it with `spacedeck ping --on {label} --accept-new`, \
-             or `ssh {label}` and answer the prompt. ({error})"
+             or `ssh {label}` and answer the prompt. ({error}){scope}"
         ),
         KeyVerdict::Changed => format!(
             "the host key for {hostname} CHANGED and spacedeck refused it. \
              This is a reinstalled machine or a machine-in-the-middle, and from here the two look \
              identical — confirm the new fingerprint out of band before removing the old entry \
-             with `ssh-keygen -R {hostname}`. `--accept-new` will not override this. ({error})"
+             with `ssh-keygen -R {hostname}`. `--accept-new` will not override this. ({error}){scope}"
         ),
         // Refused, and the reason is local: the key was acceptable to
         // `--accept-new` and could not be recorded, so accepting it would have
@@ -900,7 +924,7 @@ fn describe_failure(
              `--accept-new` records a key once and checks it forever after; a key it cannot \
              record would be re-accepted unchecked on every later connection, so the connection \
              was refused instead. Make the file writable, or run `ssh {label}` and answer the \
-             prompt. ({error})",
+             prompt. ({error}){scope}",
             known_hosts_path_hint()
         ),
     }
@@ -986,38 +1010,70 @@ impl Handler for KeyVerifier {
             // not something this client can evaluate.
             return Ok(false);
         };
-        match check_known_hosts(&self.host, self.port, key) {
-            // Known and matching.
-            Ok(true) => Ok(true),
-            // Unknown host: trust on first use only when asked to.
-            Ok(false) => {
-                if self.policy == HostKeyPolicy::AcceptNew {
-                    // The write is the whole of what `--accept-new` promises.
-                    // Discarding its error accepted the key anyway, which turns
-                    // trust-on-first-use into trust-on-every-use the moment
-                    // `$HOME/.ssh` is read-only, full, or on a filesystem that
-                    // has gone away — and says nothing.
-                    if russh::keys::known_hosts::learn_known_hosts(&self.host, self.port, key)
-                        .is_err()
-                    {
-                        self.verdict
-                            .store(KeyVerdict::CouldNotLearn.as_u8(), Ordering::Relaxed);
-                        return Ok(false);
-                    }
-                    Ok(true)
+        let answer = match check_known_hosts(&self.host, self.port, key) {
+            Ok(true) => KnownHostsAnswer::Match,
+            Ok(false) => KnownHostsAnswer::Unknown,
+            // A key that changed is the only thing this call reports as an
+            // error, and it is the one answer no policy may override.
+            Err(_) => KnownHostsAnswer::Changed,
+        };
+        let (accept, verdict) = decide_host_key(answer, self.policy, || {
+            russh::keys::known_hosts::learn_known_hosts(&self.host, self.port, key).is_ok()
+        });
+        if let Some(verdict) = verdict {
+            self.verdict.store(verdict.as_u8(), Ordering::Relaxed);
+        }
+        Ok(accept)
+    }
+}
+
+/// What `known_hosts` says about the key a server presented.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KnownHostsAnswer {
+    /// On file, and the same key.
+    Match,
+    /// No entry for this host.
+    Unknown,
+    /// An entry, and a different key.
+    Changed,
+}
+
+/// The host-key decision, separated from where `known_hosts` lives.
+///
+/// `check_known_hosts` and `learn_known_hosts` both resolve `$HOME` themselves,
+/// so the policy they implement could only be tested by moving a process's home
+/// directory out from under it — which is why, before this split, the branch
+/// that decides whether a fleet is reachable had no direct test at all and the
+/// six that existed all asserted the wording of the message afterwards.
+///
+/// `learn` is called only where `--accept-new` would write, and its `false`
+/// means the key could not be recorded.
+fn decide_host_key(
+    answer: KnownHostsAnswer,
+    policy: HostKeyPolicy,
+    learn: impl FnOnce() -> bool,
+) -> (bool, Option<KeyVerdict>) {
+    match answer {
+        KnownHostsAnswer::Match => (true, None),
+        KnownHostsAnswer::Unknown => {
+            if policy == HostKeyPolicy::AcceptNew {
+                // The write is the whole of what `--accept-new` promises.
+                // Discarding its error accepted the key anyway, which turns
+                // trust-on-first-use into trust-on-every-use the moment
+                // `$HOME/.ssh` is read-only, full, or on a filesystem that has
+                // gone away — and says nothing.
+                if learn() {
+                    (true, None)
                 } else {
-                    self.verdict
-                        .store(KeyVerdict::Unknown.as_u8(), Ordering::Relaxed);
-                    Ok(false)
+                    (false, Some(KeyVerdict::CouldNotLearn))
                 }
-            }
-            // A key that changed is refused whatever the policy says.
-            Err(_) => {
-                self.verdict
-                    .store(KeyVerdict::Changed.as_u8(), Ordering::Relaxed);
-                Ok(false)
+            } else {
+                (false, Some(KeyVerdict::Unknown))
             }
         }
+        // A key that changed is refused whatever the policy says: a reinstall
+        // and a machine-in-the-middle are indistinguishable from this side.
+        KnownHostsAnswer::Changed => (false, Some(KeyVerdict::Changed)),
     }
 }
 
@@ -1033,8 +1089,14 @@ impl Transport for SshTransport {
             // rebooted, a NAT dropped the flow, sshd was restarted. One retry
             // on a fresh connection distinguishes "stale handle" from "host is
             // gone" without making the caller think about it.
+            //
+            // Keyed on `ChannelOpenFailed`, not on `ExecFailed`. The two used
+            // to be one variant, and the exec *request* is written before the
+            // second of them is raised — so a failure there could be a command
+            // the target had already accepted, and retrying it ran a job
+            // launch, a `kill` or an rsync twice.
             match self.exec_once(host, command, stdin, None).await {
-                Err(TransportError::ExecFailed { .. }) => {
+                Err(TransportError::ChannelOpenFailed { .. }) => {
                     self.forget(&host.name).await;
                     self.exec_once(host, command, stdin, None).await
                 }
@@ -1052,11 +1114,11 @@ impl Transport for SshTransport {
     ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         Box::pin(async move {
             // The same one-retry rule as `exec`, and it stays safe for the same
-            // reason: `ExecFailed` is raised before the remote command starts,
-            // so nothing has been handed to `chunks` yet and a retry cannot
-            // replay output somebody has already read.
+            // reason: `ChannelOpenFailed` is raised before the exec request is
+            // written, so nothing has been handed to `chunks` yet and a retry
+            // cannot replay output somebody has already read.
             match self.exec_once(host, command, stdin, Some(&chunks)).await {
-                Err(TransportError::ExecFailed { .. }) => {
+                Err(TransportError::ChannelOpenFailed { .. }) => {
                     self.forget(&host.name).await;
                     self.exec_once(host, command, stdin, Some(&chunks)).await
                 }
@@ -1082,14 +1144,12 @@ impl SshTransport {
     ) -> Result<ExecOutcome, TransportError> {
         let session = self.session(host).await?;
 
-        let mut channel =
-            session
-                .channel_open_session()
-                .await
-                .map_err(|e| TransportError::ExecFailed {
-                    host: host.name.clone(),
-                    message: e.to_string(),
-                })?;
+        let mut channel = session.channel_open_session().await.map_err(|e| {
+            TransportError::ChannelOpenFailed {
+                host: host.name.clone(),
+                message: e.to_string(),
+            }
+        })?;
         channel
             .exec(true, command)
             .await
@@ -1100,25 +1160,46 @@ impl SshTransport {
 
         if let Some(bytes) = stdin {
             // The environment payload, including any secrets, travels here and
-            // nowhere else.
-            let _ = channel.data(bytes).await;
+            // nowhere else. The error was discarded once: a failed or
+            // partial write left the target's read loop at EOF before its
+            // terminator, so the payload ran with some or none of its secrets
+            // and exited 0. Silence about a missing credential is the one
+            // outcome this path must not have.
+            channel
+                .data(bytes)
+                .await
+                .map_err(|e| TransportError::ExecFailed {
+                    host: host.name.clone(),
+                    message: format!("could not send the environment payload: {e}"),
+                })?;
         }
-        let _ = channel.eof().await;
+        channel
+            .eof()
+            .await
+            .map_err(|e| TransportError::ExecFailed {
+                host: host.name.clone(),
+                message: format!("could not close the input stream: {e}"),
+            })?;
 
+        // Capped, and capped whether or not anyone is streaming. A streaming
+        // reader sees every byte as it arrives; this copy is what the result
+        // envelope carries, and it is the one an unbounded command grows until
+        // the process dies (`OUTPUT_CEILING_BYTES`).
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
+        let mut truncated = false;
         let mut exit = None;
         while let Some(msg) = channel.wait().await {
             match msg {
                 ChannelMsg::Data { ref data } => {
-                    stdout.extend_from_slice(data);
+                    truncated |= keep_bounded(&mut stdout, data);
                     forward(chunks, crate::contract::Stream::Stdout, data).await;
                 }
                 ChannelMsg::ExtendedData { ref data, ext } => {
                     // ext 1 is stderr; anything else is not something this
                     // client asked for.
                     if ext == 1 {
-                        stderr.extend_from_slice(data);
+                        truncated |= keep_bounded(&mut stderr, data);
                         forward(chunks, crate::contract::Stream::Stderr, data).await;
                     }
                 }
@@ -1133,8 +1214,22 @@ impl SshTransport {
             exit,
             stdout: String::from_utf8_lossy(&stdout).into_owned(),
             stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            truncated,
         })
     }
+}
+
+/// Appends what fits under the ceiling, and reports whether anything did not.
+///
+/// The whole chunk is dropped once the buffer is full rather than sliced to the
+/// byte, because a slice would cut a UTF-8 character and the caller decodes the
+/// buffer whole. The overshoot is bounded by one channel window.
+fn keep_bounded(buffer: &mut Vec<u8>, data: &[u8]) -> bool {
+    if buffer.len() >= crate::transport::OUTPUT_CEILING_BYTES {
+        return true;
+    }
+    buffer.extend_from_slice(data);
+    false
 }
 
 /// Hands one channel chunk to a listener, if there is one.
@@ -1276,7 +1371,70 @@ mod tests {
             &AtomicU8::new(verdict.as_u8()),
             "saturn",
             "saturn.example",
+            None,
         )
+    }
+
+    #[test]
+    fn every_branch_of_the_host_key_decision_is_the_documented_one() {
+        use KnownHostsAnswer::{Changed, Match, Unknown};
+
+        let refuse_to_learn = || false;
+        let learns = || true;
+
+        // On file and matching: accepted under either policy, nothing recorded.
+        for policy in [HostKeyPolicy::Strict, HostKeyPolicy::AcceptNew] {
+            assert_eq!(decide_host_key(Match, policy, learns), (true, None));
+        }
+
+        // Unknown under Strict: refused, and the reason is "nobody has
+        // connected to this host yet", which is a different sentence from the
+        // one below.
+        assert_eq!(
+            decide_host_key(Unknown, HostKeyPolicy::Strict, learns),
+            (false, Some(KeyVerdict::Unknown))
+        );
+
+        // Unknown under AcceptNew: accepted, once, and only if it was written.
+        assert_eq!(
+            decide_host_key(Unknown, HostKeyPolicy::AcceptNew, learns),
+            (true, None)
+        );
+        assert_eq!(
+            decide_host_key(Unknown, HostKeyPolicy::AcceptNew, refuse_to_learn),
+            (false, Some(KeyVerdict::CouldNotLearn)),
+            "a key that could not be recorded would be re-accepted unchecked forever"
+        );
+
+        // Changed: refused under both, and `--accept-new` does not override it.
+        // A reinstall and a machine-in-the-middle look identical from here.
+        for policy in [HostKeyPolicy::Strict, HostKeyPolicy::AcceptNew] {
+            assert_eq!(
+                decide_host_key(Changed, policy, learns),
+                (false, Some(KeyVerdict::Changed))
+            );
+        }
+    }
+
+    #[test]
+    fn a_key_refused_behind_a_bastion_says_which_address_the_entry_is_keyed_by() {
+        // The entry is the address the bastion resolves, not the name the
+        // operator typed — so two machines behind two bastions that share
+        // `192.0.2.1` share one entry, and `ssh-keygen -R 192.0.2.1` is advice
+        // nobody can follow without being told what it refers to.
+        let message = describe_failure(
+            &russh::Error::UnknownKey,
+            &AtomicU8::new(KeyVerdict::Changed.as_u8()),
+            "queue1",
+            "192.0.2.1",
+            Some("lab-gw"),
+        );
+        assert!(message.contains("keyed by 192.0.2.1"), "{message}");
+        assert!(message.contains("lab-gw"), "{message}");
+
+        // Nothing is added on the direct path, where the address is the one the
+        // operator's own configuration resolved.
+        assert!(!failure(KeyVerdict::Changed).contains("keyed by"));
     }
 
     #[test]
@@ -2127,5 +2285,34 @@ Host *
         // Encoded as a property of the policy type rather than a live check:
         // AcceptNew is documented to cover unknown hosts only.
         assert_eq!(HostKeyPolicy::default(), HostKeyPolicy::Strict);
+    }
+
+    #[test]
+    fn output_stops_at_the_ceiling_and_says_so() {
+        // The bug this pins had no cap at all: `run @all -- cat /dev/urandom`
+        // grew one `Vec` per host until the process died, and the streaming
+        // path grew it too, in the mode whose whole purpose is not to buffer.
+        let mut buffer = Vec::new();
+        let chunk = vec![b'x'; 64 * 1024];
+        let mut truncated = false;
+        // Bounded by how many chunks it takes to cross the ceiling, not by the
+        // buffer's own growth: once the ceiling is reached the buffer stops
+        // growing, which is the whole point of it.
+        let rounds = crate::transport::OUTPUT_CEILING_BYTES / chunk.len() + 2;
+        for _ in 0..rounds {
+            truncated |= keep_bounded(&mut buffer, &chunk);
+        }
+        assert!(truncated, "the ceiling was passed and nothing said so");
+        // Bounded by the ceiling plus at most the chunk that crossed it: whole
+        // chunks are kept or dropped so the buffer never splits a character.
+        assert!(buffer.len() <= crate::transport::OUTPUT_CEILING_BYTES + chunk.len());
+    }
+
+    #[test]
+    fn output_under_the_ceiling_is_kept_whole() {
+        let mut buffer = Vec::new();
+        assert!(!keep_bounded(&mut buffer, b"hello"));
+        assert!(!keep_bounded(&mut buffer, b" world"));
+        assert_eq!(buffer, b"hello world");
     }
 }
