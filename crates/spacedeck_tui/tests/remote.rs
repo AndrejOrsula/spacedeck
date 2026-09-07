@@ -80,7 +80,7 @@ async fn the_cockpit_renders_the_same_fleet_over_http_as_over_ssh() {
     // And a wrong token is a message a person can act on, not a parse error.
     let bad = HttpOps::new(&format!("http://{bound}"), "wrong").unwrap();
     let error = bad.fleet().await.unwrap_err();
-    assert!(error.contains("token"), "{error}");
+    assert!(error.message.contains("token"), "{error}");
 
     server.abort();
 }
@@ -208,7 +208,7 @@ async fn every_view_the_cockpit_draws_is_answered_over_http() {
 
     // A ping and a host detail name the host they are about.
     let why = ops.ping("h1").await.unwrap_err();
-    assert!(why.contains("h1"), "{why}");
+    assert!(why.message.contains("h1"), "{why}");
     let facts = ops.host_detail("h1").await.unwrap();
     assert!(!facts.is_empty(), "{facts:?}");
 
@@ -217,13 +217,13 @@ async fn every_view_the_cockpit_draws_is_answered_over_http() {
         .job_detail("01JQZ0000000000000000000")
         .await
         .unwrap_err();
-    assert!(!why.is_empty(), "{why}");
+    assert!(!why.message.is_empty(), "{why}");
     let why = ops.peek("h1", "main").await.unwrap_err();
-    assert!(why.contains("h1"), "{why}");
+    assert!(why.message.contains("h1"), "{why}");
     let why = ops.resume("nosuch").await.unwrap_err();
-    assert!(!why.is_empty(), "{why}");
+    assert!(!why.message.is_empty(), "{why}");
     let why = ops.sync("nosuch", None, true).await.unwrap_err();
-    assert!(why.contains("nosuch"), "{why}");
+    assert!(why.message.contains("nosuch"), "{why}");
 
     // Revoking a token nobody minted is not an error: the caller has the
     // outcome it wanted.
@@ -252,7 +252,7 @@ async fn a_wrong_token_is_a_sentence_and_not_a_parse_error() {
     let bad = HttpOps::new(&base, "wrong").unwrap();
     let error = bad.fleet().await.unwrap_err();
     // The person holding the phone has to be able to act on this.
-    assert!(error.to_lowercase().contains("token"), "{error}");
+    assert!(error.message.to_lowercase().contains("token"), "{error}");
     server.abort();
 }
 

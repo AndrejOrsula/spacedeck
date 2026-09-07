@@ -59,6 +59,27 @@ pub fn missing(names: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// The values for every name asked for, or the names that are not set here.
+///
+/// The two halves belong together: a face that lifts without checking sends a
+/// command out with a credential silently absent, and the failure that
+/// produces is minutes away from its cause. Returning the missing names rather
+/// than a message lets each face word its own refusal — `--env` on the command
+/// line, a field in the cockpit, a tool argument for an agent — while the rule
+/// stays here.
+///
+/// # Errors
+///
+/// The names that are not set in this process's environment.
+pub fn carried(names: &[String]) -> Result<BTreeMap<String, String>, Vec<String>> {
+    let missing = missing(names);
+    if missing.is_empty() {
+        Ok(lift(names))
+    } else {
+        Err(missing)
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {

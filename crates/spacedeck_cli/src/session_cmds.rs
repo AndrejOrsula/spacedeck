@@ -177,39 +177,23 @@ pub async fn list(
     let transport = crate::transport_for(cli)?;
     let client = JobClient::new(&transport);
 
-    // One host at a time made this linear in the fleet, and a host that is
-    // switched off put its whole `connect_timeout` in series with the rest:
-    // `sessions` over six machines with one down took 3.8s. The order of the
-    // results is unchanged, because the fan-out keeps the hosts' order.
-    let client = &client;
-    let found = crate::job_cmds::for_each_host(
-        hosts,
-        crate::job_cmds::DEFAULT_PROBE_CONCURRENCY,
-        move |host| async move { client.sessions(host).await },
-    )
-    .await;
-
-    let mut rows: Vec<(String, Session)> = Vec::new();
-    let mut unreachable = 0usize;
+    // The sweep is the core's, and it fans out there: one host at a time made
+    // this linear in the fleet, and a host that is switched off put its whole
+    // `connect_timeout` in series with the rest — `sessions` over six machines
+    // with one down took 3.8s. The order of the results is unchanged, because
+    // the fan-out keeps the hosts' order.
+    let sweep =
+        spacedeck::ops::sessions(&client, hosts, crate::job_cmds::DEFAULT_PROBE_CONCURRENCY).await;
+    let rows: Vec<(String, Session)> = sweep
+        .sightings
+        .into_iter()
+        .filter(|sighting| args.all || !sighting.session.exited)
+        .map(|sighting| (sighting.host, sighting.session))
+        .collect();
+    let unreachable = sweep.unreachable;
     // Counted whether or not they are shown, so the footer can say what was
     // left out rather than letting a filtered view read as an empty fleet.
-    let mut hidden = 0usize;
-    for (host, result) in hosts.iter().zip(found) {
-        match result {
-            Ok(sessions) => {
-                for session in sessions {
-                    if session.exited {
-                        hidden += 1;
-                        if !args.all {
-                            continue;
-                        }
-                    }
-                    rows.push((host.name.clone(), session));
-                }
-            }
-            Err(_) => unreachable += 1,
-        }
-    }
+    let hidden = sweep.exited;
 
     if cli.json {
         println!(
@@ -299,19 +283,10 @@ async fn locate(
         .iter()
         .find(|h| h.name == host_name)
         .ok_or_else(|| format!("{host_name} is not in the host set"))?;
-    let sessions = client.sessions(host).await.map_err(|e| e.to_string())?;
-    let found = sessions
-        .iter()
-        .filter(|s| s.name == session_name)
-        .find(|s| hint.is_none_or(|want| s.backend == want));
-    match found {
-        Some(session) => Ok((host.clone(), session.backend)),
-        None => Err(session::SessionError::NoSuchSession {
-            name: session_name.to_owned(),
-            host: host_name.to_owned(),
-        }
-        .to_string()),
-    }
+    let backend = spacedeck::ops::locate_session(client, host, session_name, hint)
+        .await
+        .map_err(|e| e.message)?;
+    Ok((host.clone(), backend))
 }
 
 fn backend_hint(raw: Option<&str>) -> Result<Option<Backend>, String> {

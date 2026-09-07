@@ -238,15 +238,15 @@ pub async fn run(
 /// existed.
 enum Answer {
     Fleet(
-        Result<Vec<spacedeck::telemetry::HostSample>, String>,
+        Result<Vec<spacedeck::telemetry::HostSample>, ops::OpsError>,
         /// The trend series per host, read after the sweep.
         crate::ops::Trends,
     ),
-    Jobs(Result<Listing<JobRow>, String>),
-    Sessions(Result<Listing<ops::SessionRow>, String>),
+    Jobs(Result<Listing<JobRow>, ops::OpsError>),
+    Sessions(Result<Listing<ops::SessionRow>, ops::OpsError>),
     Logs {
         job: String,
-        result: Result<LogChunk, String>,
+        result: Result<LogChunk, ops::OpsError>,
     },
     Peek {
         host: String,
@@ -254,11 +254,11 @@ enum Answer {
         /// Started by the watch timer rather than by a key: dropped if the
         /// operator has since peeked at something else.
         refresh: bool,
-        result: Result<String, String>,
+        result: Result<String, ops::OpsError>,
     },
     Run {
         /// What came back: the answers, or the face's gate holding the call.
-        result: Result<crate::ops::RunAnswer, String>,
+        result: Result<crate::ops::RunAnswer, ops::OpsError>,
         /// The expression the call named, echoed so a confirmation can re-send
         /// exactly the same call.
         host_set: String,
@@ -270,33 +270,33 @@ enum Answer {
         jobs: Option<Listing<JobRow>>,
     },
     Ping(String),
-    FreeSlots(Result<std::collections::BTreeMap<String, u32>, String>),
-    IdleGpus(Result<std::collections::BTreeMap<String, usize>, String>),
+    FreeSlots(Result<std::collections::BTreeMap<String, u32>, ops::OpsError>),
+    IdleGpus(Result<std::collections::BTreeMap<String, usize>, ops::OpsError>),
     Wake(String),
-    Ledger(Result<Vec<ops::LedgerRow>, String>),
-    Checks(Result<Vec<ops::CheckRow>, String>),
+    Ledger(Result<Vec<ops::LedgerRow>, ops::OpsError>),
+    Checks(Result<Vec<ops::CheckRow>, ops::OpsError>),
     HostDetail {
         host: String,
-        result: Result<Vec<(String, String)>, String>,
+        result: Result<Vec<(String, String)>, ops::OpsError>,
     },
-    JobDetail(Result<ops::JobDetail, String>),
-    History(Result<Vec<ops::HistoryRow>, String>),
+    JobDetail(Result<ops::JobDetail, ops::OpsError>),
+    History(Result<Vec<ops::HistoryRow>, ops::OpsError>),
     Sync {
         profile: String,
         on: Option<String>,
         plan: bool,
-        result: Result<Vec<String>, String>,
+        result: Result<Vec<String>, ops::OpsError>,
     },
     Submit(String),
     Resume(String),
-    Plans(Result<Vec<ops::PlanRow>, String>),
+    Plans(Result<Vec<ops::PlanRow>, ops::OpsError>),
     RevokePlan {
         message: String,
         plans: Option<Vec<ops::PlanRow>>,
     },
     ProposeHost {
         alias: String,
-        result: Result<String, String>,
+        result: Result<String, ops::OpsError>,
     },
     WriteHost(String),
 }
@@ -489,21 +489,24 @@ fn start<'a>(app: &mut App, ops: &'a dyn FleetOps, effect: Effect) -> Option<Ans
         }
         Effect::Cancel { job } => Box::pin(async move {
             let message = match ops.cancel(&job).await {
-                Ok(message) | Err(message) => message,
+                Ok(message) => message,
+                Err(error) => error.message,
             };
             let jobs = ops.jobs(all).await.ok();
             Answer::Cancel { message, jobs }
         }),
         Effect::Ping { host } => Box::pin(async move {
             Answer::Ping(match ops.ping(&host).await {
-                Ok(message) | Err(message) => message,
+                Ok(message) => message,
+                Err(error) => error.message,
             })
         }),
         Effect::FreeSlots => Box::pin(async move { Answer::FreeSlots(ops.free_slots().await) }),
         Effect::IdleGpus => Box::pin(async move { Answer::IdleGpus(ops.idle_gpus().await) }),
         Effect::Wake { host } => Box::pin(async move {
             Answer::Wake(match ops.wake(&host).await {
-                Ok(message) | Err(message) => message,
+                Ok(message) => message,
+                Err(error) => error.message,
             })
         }),
         Effect::Ledger => Box::pin(async move { Answer::Ledger(ops.ledger().await) }),
@@ -542,19 +545,22 @@ fn start<'a>(app: &mut App, ops: &'a dyn FleetOps, effect: Effect) -> Option<Ans
         } => Box::pin(async move {
             Answer::Submit(
                 match ops.submit(&manifest, &token, on.as_deref(), plan).await {
-                    Ok(message) | Err(message) => message,
+                    Ok(message) => message,
+                    Err(error) => error.message,
                 },
             )
         }),
         Effect::Resume { manifest } => Box::pin(async move {
             Answer::Resume(match ops.resume(&manifest).await {
-                Ok(message) | Err(message) => message,
+                Ok(message) => message,
+                Err(error) => error.message,
             })
         }),
         Effect::Plans => Box::pin(async move { Answer::Plans(ops.plans().await) }),
         Effect::RevokePlan { token } => Box::pin(async move {
             let message = match ops.revoke_plan(&token).await {
-                Ok(message) | Err(message) => message,
+                Ok(message) => message,
+                Err(error) => error.message,
             };
             let plans = ops.plans().await.ok();
             Answer::RevokePlan { message, plans }
@@ -565,7 +571,8 @@ fn start<'a>(app: &mut App, ops: &'a dyn FleetOps, effect: Effect) -> Option<Ans
         }),
         Effect::WriteHost { alias } => Box::pin(async move {
             Answer::WriteHost(match ops.write_host(&alias).await {
-                Ok(message) | Err(message) => message,
+                Ok(message) => message,
+                Err(error) => error.message,
             })
         }),
     })
@@ -617,19 +624,19 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
             app.trends = trends;
             absorb_fleet(app, Ok(hosts));
         }
-        Answer::Fleet(Err(error), _) => app.fail(fresh.stale(View::Fleet, error)),
+        Answer::Fleet(Err(error), _) => app.fail(fresh.stale(View::Fleet, error.message)),
         Answer::Jobs(Ok(listing)) => {
             fresh.mark(View::Jobs);
             app.status = crate::app::jobs_summary(&listing);
             app.absorb_jobs(listing.rows);
         }
-        Answer::Jobs(Err(error)) => app.fail(fresh.stale(View::Jobs, error)),
+        Answer::Jobs(Err(error)) => app.fail(fresh.stale(View::Jobs, error.message)),
         Answer::Sessions(Ok(listing)) => {
             fresh.mark(View::Sessions);
             app.status = crate::app::sessions_summary(&listing);
             app.absorb_sessions(listing.rows);
         }
-        Answer::Sessions(Err(error)) => app.fail(fresh.stale(View::Sessions, error)),
+        Answer::Sessions(Err(error)) => app.fail(fresh.stale(View::Sessions, error.message)),
         Answer::Logs { job, result } => {
             // Only if it is still the log being looked at: the operator may
             // have opened another job's log while this chunk was in flight.
@@ -641,7 +648,7 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
                     fresh.mark(View::Logs);
                     app.absorb_logs(&chunk);
                 }
-                Err(error) => app.fail(fresh.stale(View::Logs, error)),
+                Err(error) => app.fail(fresh.stale(View::Logs, error.message)),
             }
         }
         Answer::Peek {
@@ -1350,7 +1357,7 @@ mod sweep_tests {
             &mut app,
             &mut fresh,
             &CannedOps::default(),
-            Answer::Jobs(Err("the server answered 502".to_owned())),
+            Answer::Jobs(Err("the server answered 502".into())),
         );
         assert_eq!(app.jobs.len(), 1, "a failure must not blank the table");
         assert!(app.alarm, "a failure is drawn as one");
@@ -1365,7 +1372,7 @@ mod sweep_tests {
             &mut app,
             &mut fresh,
             &CannedOps::default(),
-            Answer::Fleet(Err("down".to_owned()), std::collections::BTreeMap::new()),
+            Answer::Fleet(Err("down".into()), std::collections::BTreeMap::new()),
         );
         assert_eq!(app.status, "down");
     }

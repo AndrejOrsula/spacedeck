@@ -293,6 +293,7 @@ impl From<&crate::hostset::HostSetError> for ErrorCode {
     }
 }
 
+#[cfg(feature = "system")]
 impl From<&crate::plan::GateError> for ErrorCode {
     fn from(_: &crate::plan::GateError) -> Self {
         Self::PlanRefused

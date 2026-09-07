@@ -1520,24 +1520,21 @@ async fn cmd_run(cli: &Cli, args: &RunArgs) -> Result<ExitCode, String> {
     if let Some(cwd) = &args.cwd {
         script = script.with_cwd(cwd);
     }
-    for name in &args.env {
-        // Refused rather than sent empty. A job that runs with a credential
-        // silently absent produces a failure several minutes away from its
-        // cause, which is the whole thing this flag is for.
-        // `vars()` rather than `var(name)`: the generated environment reference
-        // is built by finding every `env::var` call site and reading its string
-        // literal, and it is fail-closed about a call whose name it cannot
-        // determine. A name that comes from the operator is not part of the
-        // documented interface, and this is the honest way to say so — the
-        // alternative is a marker that exempts this whole file, including the
-        // three variables here that *are* interface.
-        let value = std::env::vars()
-            .find(|(key, _)| key == name)
-            .map(|(_, value)| value)
-            .ok_or_else(|| {
-                format!("--env {name}: no {name} in this environment, so there is nothing to carry")
-            })?;
-        script = script.with_secret_env(name, value);
+    // Refused rather than sent empty. A job that runs with a credential
+    // silently absent produces a failure several minutes away from its cause,
+    // which is the whole thing this flag is for. The lookup is the core's, so
+    // the reading and the refusal cannot drift apart between faces — and it is
+    // also where the generated environment reference stops looking, since a
+    // name that comes from the operator is not part of the documented
+    // interface.
+    let carried = spacedeck::env::carried(&args.env).map_err(|missing| {
+        format!(
+            "--env {}: not set in this environment, so there is nothing to carry",
+            missing.join(", ")
+        )
+    })?;
+    for (name, value) in carried {
+        script = script.with_secret_env(&name, value);
     }
     let wire = WireCommand::default();
 
@@ -1553,6 +1550,8 @@ async fn cmd_run(cli: &Cli, args: &RunArgs) -> Result<ExitCode, String> {
         spend_plan_token(args, token, expression, &hosts, &config, command)?;
     }
 
+    // The face's own overrides on top of the shared defaults, which is the
+    // only part of this that is the command line's.
     let options = RunOptions {
         max_concurrent: args
             .max_concurrent
@@ -1562,7 +1561,7 @@ async fn cmd_run(cli: &Cli, args: &RunArgs) -> Result<ExitCode, String> {
             None => config.defaults.command_timeout,
         },
         retries: args.retries,
-        ..RunOptions::default()
+        ..RunOptions::for_commands(&config.defaults)
     };
 
     let transport = transport(&config, false);
@@ -1881,22 +1880,15 @@ async fn retain_placement_candidates(
     use std::collections::BTreeMap;
 
     let client = spacedeck::jobs::JobClient::new(transport);
-    let client = &client;
-    // Serially, this made `--free` cost a round trip per host on top of the
-    // sweep it filters, which is the one place a filter should not be the
-    // slowest part of the command.
-    let seen = job_cmds::for_each_host(
-        hosts,
-        job_cmds::DEFAULT_PROBE_CONCURRENCY,
-        move |host| async move { client.occupancy(host).await },
-    )
-    .await;
-    let mut free: BTreeMap<String, u32> = BTreeMap::new();
-    for (host, occupancy) in hosts.iter().zip(seen) {
-        if let Ok(occupancy) = occupancy {
-            free.insert(host.name.clone(), occupancy.free());
-        }
-    }
+    // Fanned out in the core: serially, this made `--free` cost a round trip
+    // per host on top of the sweep it filters, which is the one place a filter
+    // should not be the slowest part of the command.
+    let free: BTreeMap<String, u32> =
+        spacedeck::ops::capacity(&client, hosts, job_cmds::DEFAULT_PROBE_CONCURRENCY)
+            .await
+            .iter()
+            .map(|host| (host.host.clone(), host.free()))
+            .collect();
     taken.retain(|sample| {
         spacedeck::telemetry::HostSample::looks_free(sample)
             && free.get(&sample.host).copied().unwrap_or(0) > 0
@@ -2027,11 +2019,7 @@ async fn cmd_ping(cli: &Cli, args: &PingArgs) -> Result<ExitCode, String> {
     let hosts = resolved_hosts(cli, args.on(), &inventory, &config, Usage::ReadOnly)?;
 
     let transport = transport(&config, args.accept_new);
-    let options = RunOptions {
-        max_concurrent: config.defaults.max_concurrent,
-        timeout: config.defaults.connect_timeout,
-        ..RunOptions::default()
-    };
+    let options = RunOptions::for_contact(&config.defaults);
     // `true` is the cheapest thing that proves a session opened and a command
     // ran; ping is deliberately transport-level only.
     let deadline = match &args.wait {
@@ -2106,11 +2094,7 @@ async fn cmd_wake(cli: &Cli, args: &WakeArgs) -> Result<ExitCode, String> {
         Some(via) => {
             let peers = exec_hosts_matching(cli, via)?;
             let transport = transport(&config, false);
-            let options = RunOptions {
-                max_concurrent: config.defaults.max_concurrent,
-                timeout: config.defaults.connect_timeout,
-                ..RunOptions::default()
-            };
+            let options = RunOptions::for_contact(&config.defaults);
             spacedeck::wake::through_relays(&transport, &peers, &packets, &options)
                 .await
                 .map_err(|e| e.to_string())?
@@ -2570,7 +2554,10 @@ fn parse_prune_window(raw: &str) -> Result<Duration, String> {
         let days: u64 = days
             .parse()
             .map_err(|_| format!("could not read {raw:?} as a number of days"))?;
-        return Ok(Duration::from_secs(days * 86_400));
+        // Saturating rather than multiplying: `--older-than 999999999999999d`
+        // is a typo, and a typo should be a window nothing is older than
+        // rather than an arithmetic overflow panic.
+        return Ok(Duration::from_secs(days.saturating_mul(86_400)));
     }
     parse_duration(raw)
 }
@@ -2834,7 +2821,74 @@ fn report(cli: &Cli, command: &str, results: Vec<HostResult>, no_fold: bool) {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use super::{transport, HostKeyPolicy};
+    use super::{cancel_selector, parse_duration, parse_prune_window, transport, HostKeyPolicy};
+
+    fn cancel_args() -> crate::job_cmds::CancelArgs {
+        crate::job_cmds::CancelArgs {
+            id: None,
+            manifest: None,
+            gang: None,
+            all_mine: false,
+            on: "@all".to_owned(),
+            grace: 3,
+            plan: false,
+        }
+    }
+
+    #[test]
+    fn a_duration_that_cannot_be_read_says_what_would_have_worked() {
+        assert_eq!(
+            parse_duration("30s").unwrap(),
+            super::Duration::from_secs(30)
+        );
+        assert_eq!(
+            parse_duration("500ms").unwrap(),
+            super::Duration::from_millis(500)
+        );
+        let refusal = parse_duration("soon").unwrap_err();
+        // Both halves matter: the input, so the person sees what was read, and
+        // an example, so they do not have to find the syntax elsewhere.
+        assert!(refusal.contains("\"soon\""), "{refusal}");
+        assert!(refusal.contains("30s"), "{refusal}");
+    }
+
+    #[test]
+    fn a_prune_window_reads_days_and_falls_back_to_the_ordinary_syntax() {
+        assert_eq!(
+            parse_prune_window("7d").unwrap(),
+            super::Duration::from_secs(7 * 86_400)
+        );
+        assert_eq!(
+            parse_prune_window("90s").unwrap(),
+            super::Duration::from_secs(90)
+        );
+        assert!(parse_prune_window("7 days").is_err());
+    }
+
+    #[test]
+    fn an_absurd_number_of_days_is_a_window_and_not_a_panic() {
+        // `999999999999999d * 86_400` overflows a u64, which in a debug build
+        // is a panic rather than a refusal — from a typo, on a verb whose
+        // whole job is deleting old records.
+        let window = parse_prune_window("999999999999999d").unwrap();
+        assert_eq!(window, super::Duration::from_secs(u64::MAX));
+    }
+
+    #[test]
+    fn the_cancel_selector_names_the_narrowest_thing_that_was_asked_for() {
+        // What the audit record and the refusal both quote. Clap guarantees
+        // exactly one of these is set, so what is being pinned is the naming
+        // and the order, which the sweep's warning text depends on.
+        let mut args = cancel_args();
+        args.all_mine = true;
+        assert_eq!(cancel_selector(&args), "--all-mine");
+        args.gang = Some("g-1".to_owned());
+        assert_eq!(cancel_selector(&args), "--gang g-1");
+        args.manifest = Some("m-1".to_owned());
+        assert_eq!(cancel_selector(&args), "--manifest m-1");
+        args.id = Some("sd-01M0".to_owned());
+        assert_eq!(cancel_selector(&args), "sd-01M0");
+    }
 
     #[test]
     fn accept_new_is_the_only_thing_that_relaxes_the_host_key_policy() {

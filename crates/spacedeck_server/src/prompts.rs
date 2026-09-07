@@ -194,3 +194,91 @@ Finish with three sentences: how many jobs ran and how many failed, what the \
 failures have in common if anything, and what a person would have to do next. \
 If jobs are still unplaced, `resume` is what places the rest — say so, and let \
 whoever is reading decide.";
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::{prompt_manifest, render};
+
+    fn arguments(
+        pairs: &[(&str, serde_json::Value)],
+    ) -> serde_json::Map<String, serde_json::Value> {
+        pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), value.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn every_published_prompt_renders() {
+        // The list and the renderer are two places holding one set of names,
+        // and a prompt published but not rendered is an error a client meets
+        // rather than a build does.
+        for prompt in prompt_manifest() {
+            let required: Vec<String> = prompt
+                .arguments
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|argument| argument.required.unwrap_or(false))
+                .map(|argument| argument.name)
+                .collect();
+            let filled = arguments(
+                &required
+                    .iter()
+                    .map(|name| (name.as_str(), serde_json::json!("x")))
+                    .collect::<Vec<_>>(),
+            );
+            render(&prompt.name, Some(&filled)).unwrap_or_else(|e| {
+                panic!("{} is published but does not render: {e}", prompt.name)
+            });
+        }
+    }
+
+    #[test]
+    fn an_optional_argument_left_out_falls_back_and_one_supplied_is_used() {
+        let default = render("drift", None).unwrap();
+        let text = format!("{:?}", default.messages);
+        assert!(text.contains("@all"), "{text}");
+        assert!(text.contains("uname -sr"), "{text}");
+
+        let given = render(
+            "drift",
+            Some(&arguments(&[
+                ("hosts", serde_json::json!("%gpu")),
+                ("command", serde_json::json!("nvidia-smi")),
+            ])),
+        )
+        .unwrap();
+        let text = format!("{:?}", given.messages);
+        assert!(text.contains("%gpu"), "{text}");
+        assert!(text.contains("nvidia-smi"), "{text}");
+    }
+
+    #[test]
+    fn an_empty_string_is_not_an_argument() {
+        // A client that sends `""` for an optional argument means "I have
+        // nothing to say", not "run this against the empty host set".
+        let empty = render(
+            "drift",
+            Some(&arguments(&[("hosts", serde_json::json!(""))])),
+        )
+        .unwrap();
+        assert!(format!("{:?}", empty.messages).contains("@all"));
+
+        // For a required one it is the same nothing, and must be refused
+        // rather than rendered as a manifest named nothing.
+        let refused = render(
+            "drain-report",
+            Some(&arguments(&[("manifest_id", serde_json::json!(""))])),
+        )
+        .expect_err("an empty manifest id is not a manifest id");
+        assert!(refused.message.contains("manifest_id"), "{refused:?}");
+    }
+
+    #[test]
+    fn a_prompt_this_face_does_not_publish_says_which_it_does() {
+        let refusal = render("summon", None).expect_err("no such prompt");
+        assert!(refusal.message.contains("summon"), "{refusal:?}");
+        assert!(refusal.message.contains("triage"), "{refusal:?}");
+    }
+}

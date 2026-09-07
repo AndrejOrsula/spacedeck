@@ -289,20 +289,27 @@ pub type Trends = BTreeMap<String, Vec<Option<u64>>>;
 /// drain it between frames with `try_recv` on any target.
 pub type LiveRun = std::sync::mpsc::Receiver<spacedeck::contract::StreamEvent>;
 
+/// The failure every operation reports, which is the core's own.
+///
+/// Re-exported rather than redefined: this seam is the cockpit's presentation
+/// adapter over `spacedeck::ops`, and an adapter that invents a second error
+/// vocabulary is the drift S1 exists to remove.
+pub use spacedeck::ops::{FleetError as OpsError, FleetErrorKind as OpsErrorKind};
+
 /// What the cockpit can ask of a fleet.
 ///
 /// Deliberately small. Anything a view needs that is not here is a sign the
 /// view is about to grow logic that belongs in the core.
 pub trait FleetOps: Threadsafe {
     /// A telemetry snapshot of every host.
-    fn fleet(&self) -> OpsFuture<'_, Result<Vec<HostSample>, String>>;
+    fn fleet(&self) -> OpsFuture<'_, Result<Vec<HostSample>, OpsError>>;
 
     /// The trend behind each host's row: the last few points' activity from
     /// the telemetry ring, oldest first, a gap where the host was down.
     ///
     /// Asked after [`FleetOps::fleet`], which is what appends to the ring.
     /// Empty by default, for a source that keeps no history.
-    fn trends(&self) -> OpsFuture<'_, Result<Trends, String>> {
+    fn trends(&self) -> OpsFuture<'_, Result<Trends, OpsError>> {
         Box::pin(async { Ok(BTreeMap::new()) })
     }
 
@@ -312,7 +319,7 @@ pub trait FleetOps: Threadsafe {
     /// on the answer because a finished job has left the target's active index,
     /// so listing them means reading job directories — a different, more
     /// expensive read that the default should not pay for.
-    fn jobs(&self, all: bool) -> OpsFuture<'_, Result<Listing<JobRow>, String>>;
+    fn jobs(&self, all: bool) -> OpsFuture<'_, Result<Listing<JobRow>, OpsError>>;
 
     /// A slice of one job's log.
     ///
@@ -324,7 +331,7 @@ pub trait FleetOps: Threadsafe {
         job: &'a str,
         offset: u64,
         stderr: bool,
-    ) -> OpsFuture<'a, Result<LogChunk, String>>;
+    ) -> OpsFuture<'a, Result<LogChunk, OpsError>>;
 
     /// The configured sync profiles.
     fn sync_profiles(&self) -> Vec<SyncRow>;
@@ -343,7 +350,7 @@ pub trait FleetOps: Threadsafe {
         command: &'a [String],
         cwd: Option<&'a str>,
         env: &'a [String],
-    ) -> OpsFuture<'a, Result<RunAnswer, String>>;
+    ) -> OpsFuture<'a, Result<RunAnswer, OpsError>>;
 
     /// Re-sends a run the face's gate held, with the token it minted.
     ///
@@ -355,7 +362,7 @@ pub trait FleetOps: Threadsafe {
         host_set: &'a str,
         command: &'a [String],
         plan_token: &'a str,
-    ) -> OpsFuture<'a, Result<RunAnswer, String>> {
+    ) -> OpsFuture<'a, Result<RunAnswer, OpsError>> {
         let _ = plan_token;
         self.run(host_set, command, None, &[])
     }
@@ -381,7 +388,7 @@ pub trait FleetOps: Threadsafe {
     }
 
     /// Stop a job.
-    fn cancel<'a>(&'a self, job: &'a str) -> OpsFuture<'a, Result<String, String>>;
+    fn cancel<'a>(&'a self, job: &'a str) -> OpsFuture<'a, Result<String, OpsError>>;
 
     /// How OpenSSH should be told to reach this host, or `None` if this
     /// backend cannot say.
@@ -418,14 +425,14 @@ pub trait FleetOps: Threadsafe {
 
     /// Free capacity per host, which is a lease fact rather than a telemetry
     /// one and therefore its own read.
-    fn free_slots(&self) -> OpsFuture<'_, Result<BTreeMap<String, u32>, String>> {
-        Box::pin(async move { Err(unsupported("free slots")) })
+    fn free_slots(&self) -> OpsFuture<'_, Result<BTreeMap<String, u32>, OpsError>> {
+        Box::pin(async move { Err(OpsError::unsupported("free slots")) })
     }
 
     /// Reachability for one host, as a sentence.
-    fn ping<'a>(&'a self, host: &'a str) -> OpsFuture<'a, Result<String, String>> {
+    fn ping<'a>(&'a self, host: &'a str) -> OpsFuture<'a, Result<String, OpsError>> {
         let _ = host;
-        Box::pin(async move { Err(unsupported("ping")) })
+        Box::pin(async move { Err(OpsError::unsupported("ping")) })
     }
 
     /// What the capability probe says about one host, as label and value.
@@ -436,20 +443,20 @@ pub trait FleetOps: Threadsafe {
     fn host_detail<'a>(
         &'a self,
         host: &'a str,
-    ) -> OpsFuture<'a, Result<Vec<(String, String)>, String>> {
+    ) -> OpsFuture<'a, Result<Vec<(String, String)>, OpsError>> {
         let _ = host;
-        Box::pin(async move { Err(unsupported("host detail")) })
+        Box::pin(async move { Err(OpsError::unsupported("host detail")) })
     }
 
     /// One job's full record.
-    fn job_detail<'a>(&'a self, job: &'a str) -> OpsFuture<'a, Result<JobDetail, String>> {
+    fn job_detail<'a>(&'a self, job: &'a str) -> OpsFuture<'a, Result<JobDetail, OpsError>> {
         let _ = job;
-        Box::pin(async move { Err(unsupported("job detail")) })
+        Box::pin(async move { Err(OpsError::unsupported("job detail")) })
     }
 
     /// The terminal sessions on every host.
-    fn sessions(&self) -> OpsFuture<'_, Result<Listing<SessionRow>, String>> {
-        Box::pin(async move { Err(unsupported("sessions")) })
+    fn sessions(&self) -> OpsFuture<'_, Result<Listing<SessionRow>, OpsError>> {
+        Box::pin(async move { Err(OpsError::unsupported("sessions")) })
     }
 
     /// One session's visible pane, without attaching to it.
@@ -457,9 +464,9 @@ pub trait FleetOps: Threadsafe {
         &'a self,
         host: &'a str,
         session: &'a str,
-    ) -> OpsFuture<'a, Result<String, String>> {
+    ) -> OpsFuture<'a, Result<String, OpsError>> {
         let _ = (host, session);
-        Box::pin(async move { Err(unsupported("peek")) })
+        Box::pin(async move { Err(OpsError::unsupported("peek")) })
     }
 
     /// The argv that attaches a terminal to a session, or `None` if this
@@ -470,8 +477,8 @@ pub trait FleetOps: Threadsafe {
     }
 
     /// What was run against this fleet, newest first.
-    fn history(&self) -> OpsFuture<'_, Result<Vec<HistoryRow>, String>> {
-        Box::pin(async move { Err(unsupported("history")) })
+    fn history(&self) -> OpsFuture<'_, Result<Vec<HistoryRow>, OpsError>> {
+        Box::pin(async move { Err(OpsError::unsupported("history")) })
     }
 
     /// Manifest files the submit picker can offer.
@@ -486,15 +493,15 @@ pub trait FleetOps: Threadsafe {
         token: &'a str,
         on: Option<&'a str>,
         plan: bool,
-    ) -> OpsFuture<'a, Result<String, String>> {
+    ) -> OpsFuture<'a, Result<String, OpsError>> {
         let _ = (manifest, token, on, plan);
-        Box::pin(async move { Err(unsupported("submit")) })
+        Box::pin(async move { Err(OpsError::unsupported("submit")) })
     }
 
     /// Re-adopt a half-drained manifest.
-    fn resume<'a>(&'a self, manifest: &'a str) -> OpsFuture<'a, Result<String, String>> {
+    fn resume<'a>(&'a self, manifest: &'a str) -> OpsFuture<'a, Result<String, OpsError>> {
         let _ = manifest;
-        Box::pin(async move { Err(unsupported("resume")) })
+        Box::pin(async move { Err(OpsError::unsupported("resume")) })
     }
 
     /// Run a sync profile, or plan it. The plan is a list of lines to show.
@@ -503,9 +510,9 @@ pub trait FleetOps: Threadsafe {
         profile: &'a str,
         on: Option<&'a str>,
         plan: bool,
-    ) -> OpsFuture<'a, Result<Vec<String>, String>> {
+    ) -> OpsFuture<'a, Result<Vec<String>, OpsError>> {
         let _ = (profile, on, plan);
-        Box::pin(async move { Err(unsupported("sync")) })
+        Box::pin(async move { Err(OpsError::unsupported("sync")) })
     }
 
     /// Whether this backend can read the inventory at all.
@@ -535,38 +542,38 @@ pub trait FleetOps: Threadsafe {
     ///
     /// Mutating, and confirmed first whatever the count: a key pressed
     /// on the wrong row must not put a packet on the wire.
-    fn wake<'a>(&'a self, host: &'a str) -> OpsFuture<'a, Result<String, String>> {
+    fn wake<'a>(&'a self, host: &'a str) -> OpsFuture<'a, Result<String, OpsError>> {
         let _ = host;
-        Box::pin(async move { Err(unsupported("wake")) })
+        Box::pin(async move { Err(OpsError::unsupported("wake")) })
     }
 
     /// How many of each host's cards the ring saw idle through the window.
     ///
     /// A mark beside the trend column, on `gpus --idle`'s rule: a card counts
     /// only when every sample in the window is at or under the threshold.
-    fn idle_gpus(&self) -> OpsFuture<'_, Result<BTreeMap<String, usize>, String>> {
-        Box::pin(async move { Err(unsupported("idle GPUs")) })
+    fn idle_gpus(&self) -> OpsFuture<'_, Result<BTreeMap<String, usize>, OpsError>> {
+        Box::pin(async move { Err(OpsError::unsupported("idle GPUs")) })
     }
 
     /// Slot-hours over the window, by whatever the ledger totals by.
-    fn ledger(&self) -> OpsFuture<'_, Result<Vec<LedgerRow>, String>> {
-        Box::pin(async move { Err(unsupported("the ledger")) })
+    fn ledger(&self) -> OpsFuture<'_, Result<Vec<LedgerRow>, OpsError>> {
+        Box::pin(async move { Err(OpsError::unsupported("the ledger")) })
     }
 
     /// What this machine says about itself, as `doctor` reports it.
-    fn checks(&self) -> OpsFuture<'_, Result<Vec<CheckRow>, String>> {
-        Box::pin(async move { Err(unsupported("the self-check")) })
+    fn checks(&self) -> OpsFuture<'_, Result<Vec<CheckRow>, OpsError>> {
+        Box::pin(async move { Err(OpsError::unsupported("the self-check")) })
     }
 
     /// The plan tokens waiting to be confirmed.
-    fn plans(&self) -> OpsFuture<'_, Result<Vec<PlanRow>, String>> {
-        Box::pin(async move { Err(unsupported("plans")) })
+    fn plans(&self) -> OpsFuture<'_, Result<Vec<PlanRow>, OpsError>> {
+        Box::pin(async move { Err(OpsError::unsupported("plans")) })
     }
 
     /// Withdraw a plan token.
-    fn revoke_plan<'a>(&'a self, token: &'a str) -> OpsFuture<'a, Result<String, String>> {
+    fn revoke_plan<'a>(&'a self, token: &'a str) -> OpsFuture<'a, Result<String, OpsError>> {
         let _ = token;
-        Box::pin(async move { Err(unsupported("plans revoke")) })
+        Box::pin(async move { Err(OpsError::unsupported("plans revoke")) })
     }
 
     /// `~/.ssh/config` aliases that are not in the inventory yet.
@@ -578,9 +585,9 @@ pub trait FleetOps: Threadsafe {
     }
 
     /// The block `config init --write` would add for this alias, as a preview.
-    fn propose_host<'a>(&'a self, alias: &'a str) -> OpsFuture<'a, Result<String, String>> {
+    fn propose_host<'a>(&'a self, alias: &'a str) -> OpsFuture<'a, Result<String, OpsError>> {
         let _ = alias;
-        Box::pin(async move { Err(unsupported("proposing a host")) })
+        Box::pin(async move { Err(OpsError::unsupported("proposing a host")) })
     }
 
     /// Write a proposed host into the configuration.
@@ -588,14 +595,13 @@ pub trait FleetOps: Threadsafe {
     /// **Propose, never grant.** The refusal in the default is the important
     /// half: the inventory belongs to the machine running `serve`, and a phone
     /// driving a fleet over HTTP does not get to widen its own allowlist.
-    fn write_host<'a>(&'a self, alias: &'a str) -> OpsFuture<'a, Result<String, String>> {
+    fn write_host<'a>(&'a self, alias: &'a str) -> OpsFuture<'a, Result<String, OpsError>> {
         let _ = alias;
         Box::pin(async move {
-            Err(
+            Err(OpsError::refused(
                 "adding a host is refused from this backend: the inventory is the allowlist \
-                 and it belongs to the machine holding the keys"
-                    .to_owned(),
-            )
+                 and it belongs to the machine holding the keys",
+            ))
         })
     }
 
@@ -659,14 +665,6 @@ pub fn gpu_process_rows(sample: &spacedeck::telemetry::HostSample) -> Vec<(Strin
         .collect()
 }
 
-/// The sentence a backend gives for something it cannot do.
-///
-/// One phrasing, so the refusals read as a deliberate boundary rather than as
-/// several different things going wrong.
-fn unsupported(what: &str) -> String {
-    format!("{what} is not available from this backend")
-}
-
 /// A [`FleetOps`] that answers from canned data.
 ///
 /// Not only a test double: it is how the view layer is developed and reviewed
@@ -691,19 +689,19 @@ pub struct CannedOps {
 }
 
 impl FleetOps for CannedOps {
-    fn fleet(&self) -> OpsFuture<'_, Result<Vec<HostSample>, String>> {
+    fn fleet(&self) -> OpsFuture<'_, Result<Vec<HostSample>, OpsError>> {
         Box::pin(async move {
             match &self.failure {
-                Some(message) => Err(message.clone()),
+                Some(message) => Err(message.clone().into()),
                 None => Ok(self.hosts.clone()),
             }
         })
     }
 
-    fn jobs(&self, _all: bool) -> OpsFuture<'_, Result<Listing<JobRow>, String>> {
+    fn jobs(&self, _all: bool) -> OpsFuture<'_, Result<Listing<JobRow>, OpsError>> {
         Box::pin(async move {
             match &self.failure {
-                Some(message) => Err(message.clone()),
+                Some(message) => Err(message.clone().into()),
                 None => Ok(Listing::complete(self.jobs.clone())),
             }
         })
@@ -714,7 +712,7 @@ impl FleetOps for CannedOps {
         job: &'a str,
         offset: u64,
         _stderr: bool,
-    ) -> OpsFuture<'a, Result<LogChunk, String>> {
+    ) -> OpsFuture<'a, Result<LogChunk, OpsError>> {
         Box::pin(async move {
             let whole = self.logs.get(job).cloned().unwrap_or_default();
             let start = usize::try_from(offset)
@@ -752,16 +750,16 @@ impl FleetOps for CannedOps {
         _command: &'a [String],
         _cwd: Option<&'a str>,
         _env: &'a [String],
-    ) -> OpsFuture<'a, Result<RunAnswer, String>> {
+    ) -> OpsFuture<'a, Result<RunAnswer, OpsError>> {
         Box::pin(async move {
             match &self.failure {
-                Some(message) => Err(message.clone()),
+                Some(message) => Err(message.clone().into()),
                 None => Ok(RunAnswer::Rows(self.run.clone())),
             }
         })
     }
 
-    fn cancel<'a>(&'a self, job: &'a str) -> OpsFuture<'a, Result<String, String>> {
+    fn cancel<'a>(&'a self, job: &'a str) -> OpsFuture<'a, Result<String, OpsError>> {
         Box::pin(async move { Ok(format!("cancelled {job}")) })
     }
 }
@@ -771,7 +769,7 @@ mod native {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    use super::Trends;
+    use super::{OpsError, Trends};
 
     use spacedeck::hostset::Allowlist;
     use spacedeck::jobs::JobClient;
@@ -893,19 +891,18 @@ mod native {
             if let Some(cwd) = cwd {
                 script = script.with_cwd(cwd);
             }
-            for name in env {
-                // Refused rather than sent empty, as `run --env` refuses: a
-                // command running with a credential silently absent is the
-                // failure the field exists to avoid.
-                let value = std::env::vars()
-                    .find(|(key, _)| key == name)
-                    .map(|(_, value)| value)
-                    .ok_or_else(|| {
-                        format!(
-                            "env {name}: no {name} in this environment, so there is nothing to carry"
-                        )
-                    })?;
-                script = script.with_secret_env(name, value);
+            // Refused rather than sent empty, as `run --env` refuses: a command
+            // running with a credential silently absent is the failure the
+            // field exists to avoid. The rule is the core's; the wording is
+            // this face's, because the field has a different name here.
+            let carried = spacedeck::env::carried(env).map_err(|missing| {
+                format!(
+                    "env {}: not set in this environment, so there is nothing to carry",
+                    missing.join(", ")
+                )
+            })?;
+            for (name, value) in carried {
+                script = script.with_secret_env(&name, value);
             }
             Ok((hosts, script))
         }
@@ -915,11 +912,7 @@ mod native {
         /// Left at the type's default this was *no* bound, and the cockpit had
         /// no way out of a command that hung.
         fn run_options(&self) -> spacedeck::exec::RunOptions {
-            spacedeck::exec::RunOptions {
-                max_concurrent: self.config.defaults.max_concurrent,
-                timeout: self.config.defaults.command_timeout,
-                ..spacedeck::exec::RunOptions::default()
-            }
+            spacedeck::exec::RunOptions::for_commands(&self.config.defaults)
         }
 
         /// The deployment's half of a submit's options, as the other faces
@@ -984,24 +977,34 @@ mod native {
             }
         }
 
+        /// The inventory entry for a name, refused the same way everywhere.
+        fn host_named(&self, host: &str) -> Result<&Host, OpsError> {
+            self.inventory.get(host).ok_or_else(|| {
+                OpsError::not_found(format!("{host} is not in the inventory")).on_host(host)
+            })
+        }
+
         /// Finds the host holding a job, so a per-job read does not fan out
         /// twice.
+        ///
+        /// The search itself is the core's, and fanned out there: this face
+        /// walked the fleet one host at a time, so opening a log with one
+        /// machine switched off waited for its whole `connect_timeout` first.
         async fn host_of(&self, id: &spacedeck::job::JobId) -> Option<&Host> {
             let client = JobClient::new(self.transport.as_ref());
-            for host in &self.hosts {
-                let Ok(report) = client.poll(host, std::slice::from_ref(id)).await else {
-                    continue;
-                };
-                if report.jobs.iter().any(|j| j.id == *id) {
-                    return Some(host);
-                }
-            }
-            None
+            spacedeck::ops::locate_job(
+                &client,
+                &self.hosts,
+                id,
+                spacedeck::fanout::DEFAULT_PROBE_CONCURRENCY,
+            )
+            .await
+            .map(|found| found.host)
         }
     }
 
     impl FleetOps for NativeOps {
-        fn fleet(&self) -> OpsFuture<'_, Result<Vec<spacedeck::telemetry::HostSample>, String>> {
+        fn fleet(&self) -> OpsFuture<'_, Result<Vec<spacedeck::telemetry::HostSample>, OpsError>> {
             Box::pin(async move {
                 Ok(self
                     .sampler
@@ -1014,7 +1017,7 @@ mod native {
             })
         }
 
-        fn trends(&self) -> OpsFuture<'_, Result<Trends, String>> {
+        fn trends(&self) -> OpsFuture<'_, Result<Trends, OpsError>> {
             Box::pin(async move {
                 let Some(ring) = &self.ring else {
                     return Ok(BTreeMap::new());
@@ -1037,7 +1040,7 @@ mod native {
             })
         }
 
-        fn jobs(&self, all: bool) -> OpsFuture<'_, Result<Listing<JobRow>, String>> {
+        fn jobs(&self, all: bool) -> OpsFuture<'_, Result<Listing<JobRow>, OpsError>> {
             Box::pin(async move {
                 let client = JobClient::new(self.transport.as_ref());
                 let scope = if all {
@@ -1045,45 +1048,36 @@ mod native {
                 } else {
                     spacedeck::launch::PollScope::Active
                 };
-                // Fanned out, not walked: a fleet with nine unreachable hosts
-                // paid nine connect timeouts in a row on every refresh, which
-                // is a Jobs view that takes a minute to answer.
-                // A loop rather than a closure: a closure here has to satisfy
-                // a higher-ranked bound the borrow of `client` cannot meet.
-                let client = &client;
-                let mut pending = Vec::with_capacity(self.hosts.len());
-                for host in &self.hosts {
-                    pending.push(async move { (host, client.poll_scoped(host, &[], scope).await) });
-                }
-                let reports = spacedeck::fanout::buffered(
-                    pending,
+                // The core listing, like every other face (§15 S2). What this
+                // loses along with the duplication: a `meta.json` read per job,
+                // which cost one round trip each for a label the poll line
+                // already carries — sixteen jobs on a loopback host took 1.10 s
+                // against a 0.15 s baseline. An unreachable host still
+                // contributes nothing rather than failing the whole view, and
+                // is still counted, so the gap is announced rather than hidden.
+                let listing = spacedeck::listing::list_jobs(
+                    &client,
+                    &self.hosts,
+                    scope,
                     spacedeck::fanout::DEFAULT_PROBE_CONCURRENCY,
+                    spacedeck::listing::Retention::Days(self.config.defaults.job_retention_days),
                 )
                 .await;
-                let mut rows = Vec::new();
-                let mut unreachable = 0;
-                for (host, report) in reports {
-                    // An unreachable host contributes nothing rather than
-                    // failing the whole view: a cockpit that goes blank because
-                    // one machine rebooted is worse than one with a gap. It is
-                    // counted, though, so the gap is announced.
-                    let Ok(report) = report else {
-                        unreachable += 1;
-                        continue;
-                    };
-                    for observation in &report.jobs {
-                        let meta = client.meta(host, &observation.id).await.ok();
-                        rows.push(JobRow {
-                            id: observation.id.to_string(),
-                            host: host.name.clone(),
-                            tag: meta.as_ref().and_then(|m| m.tag.clone()),
-                            manifest: meta.and_then(|m| m.manifest_id),
-                            status: observation.reconcile(&report.boot_id),
-                        });
-                    }
-                }
-                rows.sort_by(|a, b| a.id.cmp(&b.id));
-                Ok(Listing { rows, unreachable })
+                let rows = listing
+                    .rows
+                    .into_iter()
+                    .map(|row| JobRow {
+                        id: row.job_id.to_string(),
+                        host: row.host,
+                        tag: row.tag,
+                        manifest: row.manifest_id,
+                        status: row.status,
+                    })
+                    .collect();
+                Ok(Listing {
+                    rows,
+                    unreachable: listing.unreachable,
+                })
             })
         }
 
@@ -1092,7 +1086,7 @@ mod native {
             job: &'a str,
             offset: u64,
             stderr: bool,
-        ) -> OpsFuture<'a, Result<LogChunk, String>> {
+        ) -> OpsFuture<'a, Result<LogChunk, OpsError>> {
             Box::pin(async move {
                 let id = spacedeck::job::JobId::parse(job).map_err(|e| e.to_string())?;
                 let client = JobClient::new(self.transport.as_ref());
@@ -1103,17 +1097,14 @@ mod native {
                     if !report.jobs.iter().any(|j| j.id == id) {
                         continue;
                     }
-                    let slice = client
-                        .log(host, &id, stderr, offset, 64 * 1024)
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    let slice = client.log(host, &id, stderr, offset, 64 * 1024).await?;
                     return Ok(LogChunk {
                         text: slice.text().into_owned(),
                         next_offset: slice.next_offset,
                         generation: slice.generation,
                     });
                 }
-                Err(format!("no job {job} on any host"))
+                Err(OpsError::not_found(format!("no job {job} on any host")))
             })
         }
 
@@ -1158,7 +1149,7 @@ mod native {
             command: &'a [String],
             cwd: Option<&'a str>,
             env: &'a [String],
-        ) -> OpsFuture<'a, Result<RunAnswer, String>> {
+        ) -> OpsFuture<'a, Result<RunAnswer, OpsError>> {
             Box::pin(async move {
                 let (hosts, script) = self.prepare_run(host_set, command, cwd, env)?;
                 let results = spacedeck::exec::run(
@@ -1168,8 +1159,7 @@ mod native {
                     &spacedeck::WireCommand::default(),
                     &self.run_options(),
                 )
-                .await
-                .map_err(|e| e.to_string())?;
+                .await?;
                 // Every field a replay needs, which this face used to omit:
                 // a cockpit run replayed from `history` ran in the wrong
                 // directory and without its credentials.
@@ -1256,7 +1246,7 @@ mod native {
             Ok(Some(rx))
         }
 
-        fn cancel<'a>(&'a self, job: &'a str) -> OpsFuture<'a, Result<String, String>> {
+        fn cancel<'a>(&'a self, job: &'a str) -> OpsFuture<'a, Result<String, OpsError>> {
             Box::pin(async move {
                 // The selector rule is core's, so the cockpit finds the
                 // same job the command line would.
@@ -1267,12 +1257,11 @@ mod native {
                 let targets =
                     spacedeck::jobs::resolve_cancel(&client, &self.hosts, &selector).await;
                 let Some((host, id)) = targets.first() else {
-                    return Err(format!("no job {job} on any host"));
+                    return Err(OpsError::not_found(format!("no job {job} on any host")));
                 };
                 let outcome = client
                     .cancel(host, id, spacedeck::launch::DEFAULT_KILL_GRACE_SECS)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                    .await?;
                 self.record(
                     &spacedeck::audit::AuditEntry::new(spacedeck::audit::Face::Tui, "cancel")
                         .on(&host.name)
@@ -1285,76 +1274,44 @@ mod native {
 
         fn free_slots(
             &self,
-        ) -> OpsFuture<'_, Result<std::collections::BTreeMap<String, u32>, String>> {
+        ) -> OpsFuture<'_, Result<std::collections::BTreeMap<String, u32>, OpsError>> {
             Box::pin(async move {
                 let client = JobClient::new(self.transport.as_ref());
-                let client = &client;
-                let mut pending = Vec::with_capacity(self.hosts.len());
-                for host in &self.hosts {
-                    pending.push(async move { (host, client.poll(host, &[]).await) });
-                }
-                let reports = spacedeck::fanout::buffered(
-                    pending,
+                // Leases, which is what capacity means. This pane used
+                // to count the non-terminal jobs a poll returned instead, and
+                // that is a different question: a slot another operator is
+                // holding showed here as free.
+                let capacity = spacedeck::ops::capacity(
+                    &client,
+                    &self.hosts,
                     spacedeck::fanout::DEFAULT_PROBE_CONCURRENCY,
                 )
                 .await;
-                let mut out = std::collections::BTreeMap::new();
-                for (host, report) in reports {
-                    // Occupancy is read from the host rather than remembered
-                    // here, so a second operator's jobs are visible.
-                    let used: u32 = report
-                        .map_or(0, |report| {
-                            report
-                                .jobs
-                                .iter()
-                                .filter(|job| !job.reconcile(&report.boot_id).is_terminal())
-                                .count()
-                        })
-                        .try_into()
-                        .unwrap_or(u32::MAX);
-                    out.insert(host.name.clone(), host.slots.saturating_sub(used));
-                }
-                Ok(out)
+                Ok(capacity
+                    .iter()
+                    .map(|host| (host.host.clone(), host.free()))
+                    .collect())
             })
         }
 
-        fn ping<'a>(&'a self, host: &'a str) -> OpsFuture<'a, Result<String, String>> {
+        fn ping<'a>(&'a self, host: &'a str) -> OpsFuture<'a, Result<String, OpsError>> {
             Box::pin(async move {
-                let Some(entry) = self.inventory.get(host) else {
-                    return Err(format!("{host} is not in the inventory"));
-                };
-                let started = std::time::Instant::now();
-                let script = spacedeck::Script::new(["true"]);
-                let results = spacedeck::exec::run(
-                    self.transport.as_ref(),
-                    std::slice::from_ref(entry),
-                    &script,
-                    &spacedeck::WireCommand::default(),
-                    &spacedeck::exec::RunOptions::default(),
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-                let elapsed = started.elapsed().as_millis();
-                match results.first() {
-                    Some(result) if result.error.is_none() => {
-                        Ok(format!("{host}: answered in {elapsed} ms"))
-                    }
-                    Some(result) => Err(format!(
-                        "{host}: {}",
-                        result.error.as_deref().unwrap_or("unreachable")
-                    )),
-                    None => Err(format!("{host}: no answer")),
-                }
+                let entry = self.host_named(host)?;
+                let pong = spacedeck::ops::ping(self.transport.as_ref(), entry).await?;
+                Ok(format!("{host}: answered in {} ms", pong.elapsed_ms))
             })
         }
 
         fn host_detail<'a>(
             &'a self,
             host: &'a str,
-        ) -> OpsFuture<'a, Result<Vec<(String, String)>, String>> {
+        ) -> OpsFuture<'a, Result<Vec<(String, String)>, OpsError>> {
             Box::pin(async move {
                 let Some(entry) = self.inventory.get(host) else {
-                    return Err(format!("{host} is not in the inventory"));
+                    return Err(
+                        OpsError::not_found(format!("{host} is not in the inventory"))
+                            .on_host(host),
+                    );
                 };
                 let mut facts = vec![
                     ("addr".to_owned(), entry.addr.clone()),
@@ -1406,18 +1363,15 @@ mod native {
             })
         }
 
-        fn job_detail<'a>(&'a self, job: &'a str) -> OpsFuture<'a, Result<JobDetail, String>> {
+        fn job_detail<'a>(&'a self, job: &'a str) -> OpsFuture<'a, Result<JobDetail, OpsError>> {
             Box::pin(async move {
                 let id = spacedeck::job::JobId::parse(job).map_err(|e| e.to_string())?;
                 let Some(host) = self.host_of(&id).await else {
-                    return Err(format!("no job {job} on any host"));
+                    return Err(OpsError::not_found(format!("no job {job} on any host")));
                 };
                 let client = JobClient::new(self.transport.as_ref());
-                let meta = client.meta(host, &id).await.map_err(|e| e.to_string())?;
-                let report = client
-                    .poll(host, std::slice::from_ref(&id))
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let meta = client.meta(host, &id).await?;
+                let report = client.poll(host, std::slice::from_ref(&id)).await?;
                 let status = report
                     .jobs
                     .iter()
@@ -1464,39 +1418,31 @@ mod native {
             })
         }
 
-        fn sessions(&self) -> OpsFuture<'_, Result<Listing<SessionRow>, String>> {
+        fn sessions(&self) -> OpsFuture<'_, Result<Listing<SessionRow>, OpsError>> {
             Box::pin(async move {
                 let client = JobClient::new(self.transport.as_ref());
-                let client = &client;
-                let mut pending = Vec::with_capacity(self.hosts.len());
-                for host in &self.hosts {
-                    pending.push(async move { (host, client.sessions(host).await) });
-                }
-                let answers = spacedeck::fanout::buffered(
-                    pending,
+                // The sweep is the core's; the rows are this view's. A host
+                // that cannot be reached contributes nothing and is counted,
+                // which is the same everywhere because it happens once.
+                let sweep = spacedeck::ops::sessions(
+                    &client,
+                    &self.hosts,
                     spacedeck::fanout::DEFAULT_PROBE_CONCURRENCY,
                 )
                 .await;
-                let mut rows = Vec::new();
-                let mut unreachable = 0;
-                for (host, sessions) in answers {
-                    // A host that cannot be reached contributes nothing rather
-                    // than failing the view, as everywhere else here — and is
-                    // counted, as everywhere else here.
-                    let Ok(sessions) = sessions else {
-                        unreachable += 1;
-                        continue;
-                    };
-                    for session in sessions {
-                        rows.push(SessionRow {
-                            host: host.name.clone(),
-                            name: session.name.clone(),
-                            backend: session.backend.as_str().to_owned(),
-                            exited: session.exited,
-                        });
-                    }
-                }
-                Ok(Listing { rows, unreachable })
+                Ok(Listing {
+                    rows: sweep
+                        .sightings
+                        .iter()
+                        .map(|sighting| SessionRow {
+                            host: sighting.host.clone(),
+                            name: sighting.session.name.clone(),
+                            backend: sighting.session.backend.as_str().to_owned(),
+                            exited: sighting.session.exited,
+                        })
+                        .collect(),
+                    unreachable: sweep.unreachable,
+                })
             })
         }
 
@@ -1504,17 +1450,23 @@ mod native {
             &'a self,
             host: &'a str,
             session: &'a str,
-        ) -> OpsFuture<'a, Result<String, String>> {
+        ) -> OpsFuture<'a, Result<String, OpsError>> {
             Box::pin(async move {
-                let Some(entry) = self.inventory.get(host) else {
-                    return Err(format!("{host} is not in the inventory"));
-                };
+                let entry = self.host_named(host)?;
                 let client = JobClient::new(self.transport.as_ref());
-                let bytes = client
-                    .peek(entry, spacedeck::session::Backend::Zellij, session, 200)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                Ok(String::from_utf8_lossy(&bytes).into_owned())
+                // The multiplexer is resolved by listing, as the other two
+                // faces have always resolved it. This one asked zellij for
+                // every session, so a tmux session listed one pane away could
+                // not be read from the pane that listed it.
+                let peek = spacedeck::ops::peek_session(
+                    &client,
+                    entry,
+                    session,
+                    None,
+                    spacedeck::ops::DEFAULT_PEEK_LINES,
+                )
+                .await?;
+                Ok(peek.text)
             })
         }
 
@@ -1535,7 +1487,7 @@ mod native {
             ))
         }
 
-        fn history(&self) -> OpsFuture<'_, Result<Vec<HistoryRow>, String>> {
+        fn history(&self) -> OpsFuture<'_, Result<Vec<HistoryRow>, OpsError>> {
             Box::pin(async move {
                 let Some(log) = &self.audit else {
                     return Ok(Vec::new());
@@ -1587,7 +1539,7 @@ mod native {
             profile: &'a str,
             on: Option<&'a str>,
             plan: bool,
-        ) -> OpsFuture<'a, Result<Vec<String>, String>> {
+        ) -> OpsFuture<'a, Result<Vec<String>, OpsError>> {
             Box::pin(async move {
                 let found = spacedeck::sync::lookup(&self.config.sync, profile)
                     .map_err(|e| e.to_string())?;
@@ -1598,7 +1550,9 @@ mod native {
                 };
                 let hosts = self.resolve_hosts(&expression);
                 if hosts.is_empty() {
-                    return Err(format!("{expression} matched no hosts"));
+                    return Err(OpsError::not_found(format!(
+                        "{expression} matched no hosts"
+                    )));
                 }
                 let mut transfers = Vec::with_capacity(hosts.len());
                 for host in &hosts {
@@ -1713,10 +1667,13 @@ mod native {
             out
         }
 
-        fn wake<'a>(&'a self, host: &'a str) -> OpsFuture<'a, Result<String, String>> {
+        fn wake<'a>(&'a self, host: &'a str) -> OpsFuture<'a, Result<String, OpsError>> {
             Box::pin(async move {
                 let Some(entry) = self.inventory.get(host) else {
-                    return Err(format!("{host} is not in the inventory"));
+                    return Err(
+                        OpsError::not_found(format!("{host} is not in the inventory"))
+                            .on_host(host),
+                    );
                 };
                 let packets = spacedeck::wake::packets_for(std::slice::from_ref(entry))
                     .map_err(|e| e.to_string())?;
@@ -1725,13 +1682,18 @@ mod native {
                     Some((_, None)) => Ok(format!(
                         "{host}: magic packet sent; the fleet view says when it answers"
                     )),
-                    Some((_, Some(error))) => Err(format!("{host}: {error}")),
-                    None => Err(format!("{host}: nothing to send")),
+                    Some((_, Some(error))) => {
+                        Err(OpsError::transport(format!("{host}: {error}"), false).on_host(host))
+                    }
+                    None => Err(
+                        OpsError::transport(format!("{host}: nothing to send"), false)
+                            .on_host(host),
+                    ),
                 }
             })
         }
 
-        fn idle_gpus(&self) -> OpsFuture<'_, Result<BTreeMap<String, usize>, String>> {
+        fn idle_gpus(&self) -> OpsFuture<'_, Result<BTreeMap<String, usize>, OpsError>> {
             Box::pin(async move {
                 let Some(ring) = spacedeck::ring::Ring::discover(self.config.defaults.ring_samples)
                 else {
@@ -1757,7 +1719,7 @@ mod native {
             })
         }
 
-        fn ledger(&self) -> OpsFuture<'_, Result<Vec<LedgerRow>, String>> {
+        fn ledger(&self) -> OpsFuture<'_, Result<Vec<LedgerRow>, OpsError>> {
             Box::pin(async move {
                 let Some(ledger) = spacedeck::ledger::Ledger::discover() else {
                     return Ok(Vec::new());
@@ -1781,7 +1743,7 @@ mod native {
             })
         }
 
-        fn checks(&self) -> OpsFuture<'_, Result<Vec<CheckRow>, String>> {
+        fn checks(&self) -> OpsFuture<'_, Result<Vec<CheckRow>, OpsError>> {
             Box::pin(async move {
                 // This machine only: probing the fleet is a connection per
                 // host, and the Config view is a description of what was
@@ -1797,13 +1759,20 @@ mod native {
             })
         }
 
-        fn plans(&self) -> OpsFuture<'_, Result<Vec<PlanRow>, String>> {
+        fn plans(&self) -> OpsFuture<'_, Result<Vec<PlanRow>, OpsError>> {
             Box::pin(async move {
                 let Some(store) = &self.plans else {
                     return Ok(Vec::new());
                 };
                 let now = spacedeck::plan::now_secs();
-                let pending = store.pending(now).map_err(|e| e.to_string())?;
+                // Off the async worker: the scan reads every file in the store
+                // and deletes the expired ones, and the design allows the state root
+                // to be a slow or networked `$HOME`.
+                let store = store.clone();
+                let pending = tokio::task::spawn_blocking(move || store.pending(now))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?;
                 Ok(pending
                     .into_iter()
                     .map(|plan| PlanRow {
@@ -1817,10 +1786,12 @@ mod native {
             })
         }
 
-        fn revoke_plan<'a>(&'a self, token: &'a str) -> OpsFuture<'a, Result<String, String>> {
+        fn revoke_plan<'a>(&'a self, token: &'a str) -> OpsFuture<'a, Result<String, OpsError>> {
             Box::pin(async move {
                 let Some(store) = &self.plans else {
-                    return Err("there is no plan store on this machine".to_owned());
+                    return Err(OpsError::not_found(
+                        "there is no plan store on this machine",
+                    ));
                 };
                 match store.revoke(token) {
                     Ok(()) => {
@@ -1833,7 +1804,7 @@ mod native {
                         );
                         Ok(format!("{token} revoked"))
                     }
-                    Err(error) => Err(error.to_string()),
+                    Err(error) => Err(error.to_string().into()),
                 }
             })
         }
@@ -1860,7 +1831,7 @@ mod native {
             token: &'a str,
             on: Option<&'a str>,
             plan: bool,
-        ) -> OpsFuture<'a, Result<String, String>> {
+        ) -> OpsFuture<'a, Result<String, OpsError>> {
             Box::pin(async move {
                 let text = std::fs::read_to_string(manifest)
                     .map_err(|e| format!("could not read {manifest}: {e}"))?;
@@ -1934,7 +1905,7 @@ mod native {
             })
         }
 
-        fn resume<'a>(&'a self, manifest: &'a str) -> OpsFuture<'a, Result<String, String>> {
+        fn resume<'a>(&'a self, manifest: &'a str) -> OpsFuture<'a, Result<String, OpsError>> {
             Box::pin(async move {
                 let client = JobClient::new(self.transport.as_ref());
                 let found = spacedeck::schedule::find_resumption(
@@ -1960,8 +1931,7 @@ mod native {
                     &spacedeck::schedule::Recorder::for_manifest(&found.manifest.manifest.name)
                         .with_job_done(self.config.hooks.job_done.clone()),
                 )
-                .await
-                .map_err(|e| e.to_string())?;
+                .await?;
                 self.record(
                     &spacedeck::audit::AuditEntry::new(spacedeck::audit::Face::Tui, "resume")
                         .on(&found.manifest.manifest.on)
@@ -1996,35 +1966,35 @@ mod native {
             out
         }
 
-        fn propose_host<'a>(&'a self, alias: &'a str) -> OpsFuture<'a, Result<String, String>> {
+        fn propose_host<'a>(&'a self, alias: &'a str) -> OpsFuture<'a, Result<String, OpsError>> {
             Box::pin(async move {
                 let text = ssh_config_text()
                     .ok_or_else(|| "no ~/.ssh/config to propose from".to_owned())?;
                 let proposal = spacedeck::propose::propose_host(&text, alias)
                     .ok_or_else(|| format!("{alias} is not in ~/.ssh/config"))?;
                 if proposal.accepted == 0 {
-                    return Err(format!(
+                    return Err(OpsError::refused(format!(
                         "{alias} would be proposed commented out:\n{}",
                         proposal.rendered.trim()
-                    ));
+                    )));
                 }
                 Ok(proposal.rendered)
             })
         }
 
-        fn write_host<'a>(&'a self, alias: &'a str) -> OpsFuture<'a, Result<String, String>> {
+        fn write_host<'a>(&'a self, alias: &'a str) -> OpsFuture<'a, Result<String, OpsError>> {
             Box::pin(async move {
                 let Some(path) = self.config_path.clone() else {
-                    return Err("no configuration file to write to".to_owned());
+                    return Err(OpsError::not_found("no configuration file to write to"));
                 };
                 let text = ssh_config_text()
                     .ok_or_else(|| "no ~/.ssh/config to propose from".to_owned())?;
                 let proposal = spacedeck::propose::propose_host(&text, alias)
                     .ok_or_else(|| format!("{alias} is not in ~/.ssh/config"))?;
                 if proposal.accepted == 0 {
-                    return Err(format!(
+                    return Err(OpsError::refused(format!(
                         "{alias} is not something to add unreviewed; edit the file by hand"
-                    ));
+                    )));
                 }
                 // Appended, never rewritten. The configuration is the operator's
                 // file and holds comments this has no business reflowing, so the
@@ -2106,8 +2076,8 @@ tags = ["no-exec"]
                 .run("login", &["true".to_owned()], None, &[])
                 .await
                 .expect_err("a no-exec host must be refused");
-            assert!(error.contains("login"), "{error}");
-            assert!(error.contains("no-exec"), "{error}");
+            assert!(error.message.contains("login"), "{error}");
+            assert!(error.message.contains("no-exec"), "{error}");
         }
 
         #[tokio::test]
@@ -2116,7 +2086,10 @@ tags = ["no-exec"]
                 .run("edge,login", &["true".to_owned()], None, &[])
                 .await
                 .expect_err("two hosts against a cap of one must be refused");
-            assert!(error.contains('2') && error.contains('1'), "{error}");
+            assert!(
+                error.message.contains('2') && error.message.contains('1'),
+                "{error}"
+            );
         }
     }
 }
@@ -2129,6 +2102,175 @@ pub use native::NativeOps;
 mod tests {
     use super::gpu_process_rows;
     use spacedeck::telemetry::{GpuProcess, HostSample};
+
+    /// The methods `FleetOps` defaults to a refusal, and the backends that
+    /// answer them for real.
+    ///
+    /// The audit's finding was that a defaulted method drifts without the
+    /// compiler noticing: add one, implement it in the native backend, forget
+    /// the HTTP one, and the cockpit silently says "not available from this
+    /// backend" forever. Requiring all of them is the wrong fix — the two
+    /// backends have genuinely different reach, and stubs nobody reads are
+    /// worse than a refusal that is read. So the census is written down, and
+    /// changing it is a deliberate edit rather than an omission.
+    const DEFAULTED: &[&str] = &[
+        "free_slots",
+        "ping",
+        "host_detail",
+        "job_detail",
+        "sessions",
+        "peek",
+        "history",
+        "submit",
+        "resume",
+        "sync",
+        "wake",
+        "idle_gpus",
+        "ledger",
+        "checks",
+        "plans",
+        "revoke_plan",
+        "propose_host",
+    ];
+
+    /// What the HTTP backend deliberately leaves refused, and why.
+    ///
+    /// Proposing a host reads the operator's own `~/.ssh/config`, which is a
+    /// file on the machine holding the keys and not on the one holding the
+    /// browser.
+    const HTTP_LEAVES_REFUSED: &[&str] = &["propose_host"];
+
+    /// The trait's own text, read as text.
+    ///
+    /// A test in the style of the server's route census: the source is the
+    /// only place the defaults exist, so the source is what is read.
+    fn defaulted_in_source() -> Vec<String> {
+        let source = include_str!("ops.rs");
+        let trait_start = source
+            .find("pub trait FleetOps")
+            .expect("the trait is in this file");
+        let trait_end = source[trait_start..].find("\n}\n").expect("the trait ends") + trait_start;
+        source[trait_start..trait_end]
+            .split("\n    fn ")
+            .skip(1)
+            .filter(|method| method.contains("OpsError::unsupported("))
+            .map(|method| {
+                method
+                    .split(['<', '('])
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    /// Every refusal a backend gives for something it cannot do, checked as a
+    /// contract rather than as a sentence.
+    ///
+    /// The `Transport` conformance suite's shape: one function that any
+    /// implementation can be run through, so a second backend inherits the
+    /// checks instead of restating them.
+    #[cfg(feature = "native")]
+    async fn conformance_a_refusal_is_typed_as_one(ops: &dyn super::FleetOps) {
+        let refusals: Vec<(&str, super::OpsError)> = vec![
+            ("free_slots", ops.free_slots().await.expect_err("refused")),
+            ("ping", ops.ping("h").await.expect_err("refused")),
+            (
+                "host_detail",
+                ops.host_detail("h").await.expect_err("refused"),
+            ),
+            (
+                "job_detail",
+                ops.job_detail("j").await.expect_err("refused"),
+            ),
+            ("sessions", ops.sessions().await.expect_err("refused")),
+            ("peek", ops.peek("h", "s").await.expect_err("refused")),
+            ("history", ops.history().await.expect_err("refused")),
+            (
+                "submit",
+                ops.submit("m", "t", None, false)
+                    .await
+                    .expect_err("refused"),
+            ),
+            ("resume", ops.resume("m").await.expect_err("refused")),
+            (
+                "sync",
+                ops.sync("p", None, false).await.expect_err("refused"),
+            ),
+            ("wake", ops.wake("h").await.expect_err("refused")),
+            ("idle_gpus", ops.idle_gpus().await.expect_err("refused")),
+            ("ledger", ops.ledger().await.expect_err("refused")),
+            ("checks", ops.checks().await.expect_err("refused")),
+            ("plans", ops.plans().await.expect_err("refused")),
+            (
+                "revoke_plan",
+                ops.revoke_plan("tok").await.expect_err("refused"),
+            ),
+            (
+                "propose_host",
+                ops.propose_host("a").await.expect_err("refused"),
+            ),
+        ];
+        assert_eq!(refusals.len(), DEFAULTED.len());
+        for (name, error) in refusals {
+            assert_eq!(
+                error.kind,
+                super::OpsErrorKind::Unsupported,
+                "{name}: a backend that cannot do a thing says so as Unsupported"
+            );
+            assert!(
+                !error.retryable,
+                "{name}: asking a backend twice for something it cannot do is still no"
+            );
+            assert!(
+                !error.message.is_empty(),
+                "{name}: a refusal a person cannot read is not a refusal"
+            );
+        }
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn a_backend_that_takes_the_defaults_refuses_in_one_voice() {
+        conformance_a_refusal_is_typed_as_one(&super::CannedOps::default()).await;
+    }
+
+    #[test]
+    fn every_defaulted_method_is_in_the_census() {
+        assert_eq!(defaulted_in_source(), DEFAULTED);
+    }
+
+    #[test]
+    fn the_native_backend_answers_every_defaulted_method_for_real() {
+        let source = include_str!("ops.rs");
+        let native = &source[source
+            .find("impl FleetOps for NativeOps")
+            .expect("the native backend is in this file")..];
+        for method in DEFAULTED {
+            assert!(
+                native.contains(&format!("fn {method}")),
+                "the native backend leaves {method} refused, which is not what it is for"
+            );
+        }
+    }
+
+    #[test]
+    fn the_http_backend_answers_every_defaulted_method_it_can_reach() {
+        let source = include_str!("remote.rs");
+        let http = &source[source
+            .find("impl FleetOps for HttpOps")
+            .expect("the HTTP backend is in that file")..];
+        for method in DEFAULTED {
+            let implemented = http.contains(&format!("fn {method}"));
+            let excused = HTTP_LEAVES_REFUSED.contains(method);
+            assert!(
+                implemented != excused,
+                "{method}: the HTTP backend and HTTP_LEAVES_REFUSED disagree; \
+                 implement it or say here why it stays refused"
+            );
+        }
+    }
 
     #[test]
     fn the_detail_pane_names_who_is_holding_each_card() {

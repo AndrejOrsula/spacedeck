@@ -42,6 +42,36 @@ pub struct RunOptions {
     pub supervision: Option<String>,
 }
 
+impl RunOptions {
+    /// The options a face uses when nothing overrode them.
+    ///
+    /// Every face built this by hand from the same two configuration fields,
+    /// which is three chances to read a different one — and one of them did:
+    /// `wake`'s relay hop wants the *connect* timeout, because it is waiting
+    /// for a machine that is by definition not up yet, while a command wants
+    /// the command timeout. Naming both here makes the choice visible instead
+    /// of leaving it to whichever line was copied.
+    #[must_use]
+    pub fn for_commands(defaults: &crate::inventory::Defaults) -> Self {
+        Self {
+            max_concurrent: defaults.max_concurrent,
+            timeout: defaults.command_timeout,
+            ..Self::default()
+        }
+    }
+
+    /// The options for a fan-out that is waiting for a host to come up, rather
+    /// than waiting for it to finish something.
+    #[must_use]
+    pub fn for_contact(defaults: &crate::inventory::Defaults) -> Self {
+        Self {
+            max_concurrent: defaults.max_concurrent,
+            timeout: defaults.connect_timeout,
+            ..Self::default()
+        }
+    }
+}
+
 /// A fresh supervision token.
 ///
 /// A ULID rather than a counter: two clients on one shared host must not pick

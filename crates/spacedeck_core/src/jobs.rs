@@ -173,6 +173,27 @@ pub enum JobClientError {
         /// What this client speaks.
         expected: &'static str,
     },
+    /// The job's `meta.json` is there and is not readable as one.
+    ///
+    /// Distinct from [`JobClientError::NoSuchJob`], which is what a *missing*
+    /// record is, and the distinction is the point: a partial read used to
+    /// surface as "no such job", so a live job became invisible and the error
+    /// told the operator something false about their fleet. The record is
+    /// written through `.tmp` plus `mv` so this should not happen from a
+    /// concurrent read at all — which is why, if it does, saying what was
+    /// actually found matters more than guessing.
+    #[error(
+        "job {id} on {host} has a meta.json that could not be read as one ({message}); the \
+         job may well be running — check `spacedeck jobs --on {host}` before assuming it is gone"
+    )]
+    CorruptMetadata {
+        /// The job asked about.
+        id: String,
+        /// Inventory name of the host.
+        host: String,
+        /// What the parser said.
+        message: String,
+    },
 }
 
 /// The knobs a gang launch shares across every rank.
@@ -767,9 +788,10 @@ impl<'a> JobClient<'a> {
     ///
     /// # Errors
     ///
-    /// [`JobClientError::NoSuchJob`] when the file is absent or unreadable, and
-    /// [`JobClientError::SchemaMismatch`] when the record names a contract this
-    /// client does not speak.
+    /// [`JobClientError::NoSuchJob`] when there is no record to read,
+    /// [`JobClientError::CorruptMetadata`] when there is one and it is not
+    /// readable as a record, and [`JobClientError::SchemaMismatch`] when it
+    /// names a contract this client does not speak.
     pub async fn meta(&self, host: &Host, id: &JobId) -> Result<JobMeta, JobClientError> {
         let context = self.context(host).await?;
         let script = Script::new([
@@ -788,12 +810,26 @@ impl<'a> JobClient<'a> {
                 None,
             )
             .await?;
-        let meta: JobMeta =
-            serde_json::from_str(&out.stdout).map_err(|e| JobClientError::NoSuchJob {
-                id: id.to_string(),
-                host: host.name.clone(),
-                message: e.to_string(),
-            })?;
+        // Absent and unreadable are different facts and used to be the same
+        // error. `cat` of a file that is not there writes nothing, so an empty
+        // answer is "no such job"; anything else is a record that exists and
+        // did not parse, and calling that "no such job" tells an operator their
+        // running job is gone.
+        let meta: JobMeta = serde_json::from_str(&out.stdout).map_err(|e| {
+            if out.stdout.trim().is_empty() {
+                JobClientError::NoSuchJob {
+                    id: id.to_string(),
+                    host: host.name.clone(),
+                    message: e.to_string(),
+                }
+            } else {
+                JobClientError::CorruptMetadata {
+                    id: id.to_string(),
+                    host: host.name.clone(),
+                    message: e.to_string(),
+                }
+            }
+        })?;
         // The field exists "so an older client can refuse a newer layout"
         // (`JobMeta::schema`), and until now nothing read it — a promise of
         // forward compatibility that would have been discovered as a

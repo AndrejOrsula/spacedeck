@@ -588,17 +588,17 @@ impl Spacedeck {
             })
             .collect();
 
-        let mut pending = Vec::with_capacity(eligible.len());
-        for host in &eligible {
-            pending.push(client.occupancy(host));
-        }
-        let occupancies =
-            spacedeck::fanout::buffered(pending, spacedeck::fanout::DEFAULT_PROBE_CONCURRENCY)
-                .await;
+        let eligible: Vec<spacedeck::Host> = eligible.into_iter().cloned().collect();
+        let read = spacedeck::ops::capacity(
+            &client,
+            &eligible,
+            spacedeck::fanout::DEFAULT_PROBE_CONCURRENCY,
+        )
+        .await;
 
         let mut candidates = Vec::new();
-        for (host, occupancy) in eligible.iter().zip(occupancies) {
-            match occupancy {
+        for (host, capacity) in eligible.iter().zip(read) {
+            match capacity.occupancy {
                 Ok(occupancy) => candidates.push(answers::SlotCandidate::Free(answers::FreeHost {
                     host: host.name.clone(),
                     free: occupancy.free(),
@@ -615,7 +615,7 @@ impl Spacedeck {
                     candidates.push(answers::SlotCandidate::Unreachable(
                         answers::UnreachableHost {
                             host: host.name.clone(),
-                            unreachable: error.to_string(),
+                            unreachable: error.message,
                         },
                     ));
                 }
@@ -640,54 +640,41 @@ impl Spacedeck {
         let hosts = self.hosts(args.hosts.as_deref().unwrap_or("@all"))?;
         let client = self.job_client();
 
-        // Fanned out. Asked one at a time, an unreachable host put its whole
-        // `connect_timeout` in series with the rest — the same arithmetic the
-        // CLI's session verbs were fixed for, still being paid here.
-        let mut pending = Vec::with_capacity(hosts.len());
-        for host in &hosts {
-            pending.push(client.sessions(host));
-        }
-        let found_all =
-            spacedeck::fanout::buffered(pending, spacedeck::fanout::DEFAULT_PROBE_CONCURRENCY)
-                .await;
+        // The sweep is the core's, fanned out there: asked one at a time, an
+        // unreachable host put its whole `connect_timeout` in series with the
+        // rest. What is left here is the filter this face offers and the
+        // envelope it answers in.
+        let sweep = spacedeck::ops::sessions(
+            &client,
+            &hosts,
+            spacedeck::fanout::DEFAULT_PROBE_CONCURRENCY,
+        )
+        .await;
 
         let include_exited = args.include_exited.unwrap_or(false);
-        let mut sessions = Vec::new();
-        let mut unreachable = 0usize;
-        let mut exited_hidden = 0usize;
-        for (host, result) in hosts.iter().zip(found_all) {
-            match result {
-                Ok(found) => {
-                    for session in found {
-                        if session.exited {
-                            exited_hidden += 1;
-                            if !include_exited {
-                                continue;
-                            }
-                        }
-                        sessions.push(answers::SessionRow {
-                            host: host.name.clone(),
-                            backend: session.backend.as_str().to_owned(),
-                            name: session.name.clone(),
-                            created_unix: session.created_unix,
-                            attached: session.attached,
-                            windows: session.windows,
-                            exited: session.exited,
-                        });
-                    }
-                }
-                // A host that cannot be reached is counted rather than dropped:
-                // "no sessions anywhere" and "I could not look at four
-                // machines" mean different things to whoever asked.
-                Err(_) => unreachable += 1,
-            }
-        }
+        let sessions: Vec<answers::SessionRow> = sweep
+            .sightings
+            .iter()
+            .filter(|sighting| include_exited || !sighting.session.exited)
+            .map(|sighting| answers::SessionRow {
+                host: sighting.host.clone(),
+                backend: sighting.session.backend.as_str().to_owned(),
+                name: sighting.session.name.clone(),
+                created_unix: sighting.session.created_unix,
+                attached: sighting.session.attached,
+                windows: sighting.session.windows,
+                exited: sighting.session.exited,
+            })
+            .collect();
         let summary = answers::SessionCounts {
             total: sessions.len(),
             // Named rather than silently dropped, so an agent that wanted them
             // knows they exist and which argument returns them.
-            exited_hidden: if include_exited { 0 } else { exited_hidden },
-            unreachable,
+            exited_hidden: if include_exited { 0 } else { sweep.exited },
+            // A host that cannot be reached is counted rather than dropped:
+            // "no sessions anywhere" and "I could not look at four machines"
+            // mean different things to whoever asked.
+            unreachable: sweep.unreachable,
         };
         Ok(Json(answers::Sessions {
             schema: answers::schema(),
@@ -725,40 +712,26 @@ impl Spacedeck {
         let client = self.job_client();
         // Resolved by listing rather than by making the caller name a
         // multiplexer: an agent knows the session name it was told about.
-        let sessions = client
-            .sessions(host)
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-        let found = sessions
-            .iter()
-            .filter(|s| s.name == args.session)
-            .find(|s| hint.is_none_or(|want| s.backend == want))
-            .ok_or_else(|| {
-                ErrorData::invalid_params(
-                    spacedeck::session::SessionError::NoSuchSession {
-                        name: args.session.clone(),
-                        host: host.name.clone(),
-                    }
-                    .to_string(),
-                    None,
-                )
-            })?;
-
-        let pane = client
-            .peek(
-                host,
-                found.backend,
-                &args.session,
-                args.lines.unwrap_or(200),
-            )
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        // Both halves are the core's, so all three faces resolve it the same
+        // way and the pane is decoded once.
+        let peek = spacedeck::ops::peek_session(
+            &client,
+            host,
+            &args.session,
+            hint,
+            args.lines.unwrap_or(spacedeck::ops::DEFAULT_PEEK_LINES),
+        )
+        .await
+        .map_err(|e| match e.kind {
+            spacedeck::ops::FleetErrorKind::NotFound => ErrorData::invalid_params(e.message, None),
+            _ => ErrorData::internal_error(e.message, None),
+        })?;
         Ok(Json(answers::Peek {
             schema: answers::schema(),
-            host: host.name.clone(),
-            session: args.session.clone(),
-            backend: found.backend.as_str().to_owned(),
-            text: String::from_utf8_lossy(&pane).into_owned(),
+            host: peek.host,
+            session: peek.session,
+            backend: peek.backend.as_str().to_owned(),
+            text: peek.text,
         }))
     }
 
@@ -884,19 +857,29 @@ impl Spacedeck {
             ));
         }
 
-        let mut active = Vec::new();
-        for host in &hosts {
-            let Ok(report) = client.poll(host, &[]).await else {
-                continue;
-            };
-            for observation in &report.jobs {
-                active.push(answers::ActiveJobRow {
-                    host: host.name.clone(),
-                    job_id: observation.id.clone(),
-                    status: observation.reconcile(&report.boot_id).to_string(),
-                });
-            }
-        }
+        // The core listing, like every other face (§15 S2). This branch asked
+        // the hosts one at a time, so a fleet with nine machines down paid nine
+        // connect timeouts in sequence before an agent got an answer — and it
+        // returned them unsorted, where the CLI sorted by id. The retention
+        // sweep travels with the listing, which is how an agent-only
+        // operator collects finished job directories at all.
+        let listing = spacedeck::listing::list_jobs(
+            &client,
+            &hosts,
+            spacedeck::launch::PollScope::Active,
+            spacedeck::fanout::DEFAULT_PROBE_CONCURRENCY,
+            spacedeck::listing::Retention::Days(self.config().defaults.job_retention_days),
+        )
+        .await;
+        let active = listing
+            .rows
+            .iter()
+            .map(|row| answers::ActiveJobRow {
+                host: row.host.clone(),
+                job_id: row.job_id.clone(),
+                status: row.status.to_string(),
+            })
+            .collect();
         Ok(Json(answers::JobStatus::Active(answers::ActiveJobs {
             schema: answers::schema(),
             active,
@@ -920,24 +903,18 @@ impl Spacedeck {
         let offset = args.offset.unwrap_or(0);
         let max_bytes = args.max_bytes.unwrap_or(64 * 1024).min(1024 * 1024);
 
-        // Fanned out to find the host holding the job, keeping the hosts' order
-        // so the same host answers as before. Serially, an agent tailing a log
-        // paid every switched-off machine's `connect_timeout` on every poll.
-        let mut pending = Vec::with_capacity(hosts.len());
-        for host in &hosts {
-            pending.push(client.poll(host, std::slice::from_ref(&id)));
-        }
-        let polled =
-            spacedeck::fanout::buffered(pending, spacedeck::fanout::DEFAULT_PROBE_CONCURRENCY)
-                .await;
-
-        for (host, result) in hosts.iter().zip(polled) {
-            let Ok(report) = result else {
-                continue;
-            };
-            if !report.jobs.iter().any(|j| j.id == id) {
-                continue;
-            }
+        // The search is the core's, fanned out there and keeping the hosts'
+        // order so the same host answers as before. Serially, an agent tailing
+        // a log paid every switched-off machine's `connect_timeout` per poll.
+        if let Some(found) = spacedeck::ops::locate_job(
+            &client,
+            &hosts,
+            &id,
+            spacedeck::fanout::DEFAULT_PROBE_CONCURRENCY,
+        )
+        .await
+        {
+            let host = found.host;
             let slice = client
                 .log(host, &id, args.stderr.unwrap_or(false), offset, max_bytes)
                 .await
@@ -1044,7 +1021,7 @@ impl Spacedeck {
                 .map_or(self.config().defaults.command_timeout, |s| {
                     std::time::Duration::from_secs(s)
                 }),
-            ..spacedeck::exec::RunOptions::default()
+            ..spacedeck::exec::RunOptions::for_commands(&self.config().defaults)
         };
         let results = spacedeck::exec::run(
             self.transport(),
@@ -1195,11 +1172,7 @@ impl Spacedeck {
         let relayed = match &args.via {
             Some(via) => {
                 let peers = self.exec_hosts(via)?;
-                let options = spacedeck::exec::RunOptions {
-                    max_concurrent: self.config().defaults.max_concurrent,
-                    timeout: self.config().defaults.connect_timeout,
-                    ..spacedeck::exec::RunOptions::default()
-                };
+                let options = spacedeck::exec::RunOptions::for_contact(&self.config().defaults);
                 spacedeck::wake::through_relays(self.transport(), &peers, &packets, &options)
                     .await
                     .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?
@@ -1489,11 +1462,7 @@ impl Spacedeck {
         }
 
         let wire = spacedeck::WireCommand::default();
-        let options = spacedeck::exec::RunOptions {
-            max_concurrent: self.config().defaults.max_concurrent,
-            timeout: self.config().defaults.command_timeout,
-            ..spacedeck::exec::RunOptions::default()
-        };
+        let options = spacedeck::exec::RunOptions::for_commands(&self.config().defaults);
         let results = spacedeck::exec::run(self.transport(), &hosts, &rendered, &wire, &options)
             .await
             .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
@@ -1724,11 +1693,17 @@ impl Spacedeck {
     /// let alone withdraw it — so the token sat until it expired, still able to
     /// authorise the call.
     #[rmcp::tool(annotations(read_only_hint = true))]
-    pub(crate) fn plans_list(&self) -> Result<Json<answers::PlansList>, ErrorData> {
-        let pending = self
-            .plans()
-            .pending(spacedeck::plan::now_secs())
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+    pub(crate) async fn plans_list(&self) -> Result<Json<answers::PlansList>, ErrorData> {
+        // The scan reads and may delete every file in the store, on a state
+        // root that allows to be a slow or networked `$HOME`. On the
+        // async worker that is a stalled runtime thread rather than a slow
+        // listing, and this face serves other calls from the same threads.
+        let store = self.plans().clone();
+        let pending =
+            tokio::task::spawn_blocking(move || store.pending(spacedeck::plan::now_secs()))
+                .await
+                .map_err(|e| ErrorData::internal_error(e.to_string(), None))?
+                .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
         Ok(Json(answers::PlansList {
             schema: answers::schema(),
             plans: pending,
@@ -2214,7 +2189,13 @@ impl ServerHandler for Spacedeck {
         // audit record of whatever this call does (§12 A0).
         let client = context.peer.peer_info().map(|info| client_record(&info));
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-        let call = crate::state::CLIENT.scope(client, router.call(tcc));
+        // Both: this crate's `CLIENT`, which tool bodies read, and the core's
+        // `ACTOR`, which is what `AuditLog::append` stamps every record with
+        // whatever face wrote it (§15 S4).
+        let call = spacedeck::audit::ACTOR.scope(
+            client.clone(),
+            crate::state::CLIENT.scope(client, router.call(tcc)),
+        );
         match grant {
             // In scope so the record says which token acted, stamped in the
             // one place records are written.
@@ -2501,4 +2482,105 @@ pub async fn serve_stdio(server: Spacedeck) -> Result<(), Box<dyn std::error::Er
         .await?;
     service.waiting().await?;
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::{client_record, declared_capabilities, tool_is_read_only, tool_manifest};
+
+    /// Every tool the read-only token may call.
+    ///
+    /// Written down rather than derived, because deriving it from the same
+    /// annotation the rail reads would assert nothing. A tool added without an
+    /// annotation is treated as mutating and fails this list loudly, which is
+    /// the safe direction; a *mutating* tool that gains `read_only_hint` by
+    /// copy-paste is the failure this exists to catch.
+    const READ_ONLY: &[&str] = &[
+        "config_check",
+        "doctor",
+        "fleet_status",
+        "free_slots",
+        "gpus_idle",
+        "history",
+        "job_logs",
+        "job_status",
+        "ledger",
+        "list_sessions",
+        "peek_session",
+        "plans_list",
+        "sync_plan",
+    ];
+
+    #[test]
+    fn the_read_only_rail_opens_exactly_the_tools_that_only_read() {
+        let mut open: Vec<String> = tool_manifest()
+            .iter()
+            .map(|tool| tool.name.to_string())
+            .filter(|name| tool_is_read_only(name))
+            .collect();
+        open.sort();
+        assert_eq!(open, READ_ONLY);
+    }
+
+    #[test]
+    fn a_tool_nobody_has_heard_of_is_not_read_only() {
+        // The rail asks this question of whatever name arrived on the wire.
+        // An unknown tool must fall on the mutating side: the call fails
+        // either way, and failing as "not for this token" is the honest order
+        // to fail in.
+        assert!(!tool_is_read_only("rm_minus_rf"));
+        assert!(!tool_is_read_only(""));
+    }
+
+    #[test]
+    fn a_client_that_declares_nothing_declares_nothing() {
+        let capabilities = rmcp::model::ClientCapabilities::default();
+        assert!(declared_capabilities(&capabilities).is_empty());
+    }
+
+    #[test]
+    fn the_capabilities_a_client_declares_are_named_the_way_the_wire_names_them() {
+        // Built from the wire's own JSON rather than from a struct literal:
+        // these types are `non_exhaustive`, and a test that goes through the
+        // deserializer is testing what a client actually sends.
+        let capabilities: rmcp::model::ClientCapabilities = serde_json::from_value(
+            serde_json::json!({"elicitation": {"form": {}}, "roots": {"listChanged": false}}),
+        )
+        .expect("the wire shape of a client's capabilities");
+        // Sorted, dotted where the capability has a shape beneath it, and
+        // `sampling` absent because it was not offered. the plan-gate dialog
+        // turns on `elicitation.form` being visible here.
+        assert_eq!(
+            declared_capabilities(&capabilities),
+            ["elicitation", "elicitation.form", "roots"]
+        );
+    }
+
+    #[test]
+    fn a_client_speaking_a_protocol_this_server_does_not_know_is_recorded_as_the_latest() {
+        // The trail must not carry a version string the client invented: what
+        // was negotiated is what rmcp will speak, which is the latest known.
+        let latest = rmcp::model::ProtocolVersion::LATEST.to_string();
+        let info: rmcp::model::InitializeRequestParams =
+            serde_json::from_value(serde_json::json!({
+                "protocolVersion": latest,
+                "capabilities": {},
+                "clientInfo": {"name": "a-client", "version": "9.9.9"},
+            }))
+            .expect("the wire shape of an initialize request");
+        let known = client_record(&info);
+        assert_eq!(known.name, "a-client");
+        assert_eq!(known.version, "9.9.9");
+        assert_eq!(known.protocol, latest);
+
+        let invented: rmcp::model::InitializeRequestParams =
+            serde_json::from_value(serde_json::json!({
+                "protocolVersion": "1999-01-01",
+                "capabilities": {},
+                "clientInfo": {"name": "a-client", "version": "9.9.9"},
+            }))
+            .expect("a client may send any string here");
+        assert_eq!(client_record(&invented).protocol, latest);
+    }
 }

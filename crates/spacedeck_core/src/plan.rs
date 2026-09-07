@@ -397,6 +397,7 @@ pub enum GateError {
 /// for another verb, [`GateError::WrongCall`] for one minted for a different
 /// call, and [`GateError::Token`] wrapping [`PlanError::Io`] when the store
 /// cannot be written.
+#[cfg(feature = "system")]
 pub fn check(
     store: &PlanStore,
     request: &Gate<'_>,

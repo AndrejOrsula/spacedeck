@@ -11,8 +11,11 @@
 //! names the variables at most, never their contents.
 
 use std::fmt::Write as _;
+#[cfg(feature = "system")]
 use std::io::Write as _;
+#[cfg(feature = "system")]
 use std::path::{Path, PathBuf};
+#[cfg(feature = "system")]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -181,6 +184,11 @@ pub struct RunRecord<'a> {
 
 impl AuditEntry {
     /// Builds a record stamped with the current time and user.
+    ///
+    /// Behind `system`: it reads the clock, which panics on
+    /// `wasm32-unknown-unknown`, and the environment, which a browser does not
+    /// have. A browser face *reads* the trail and never writes one.
+    #[cfg(feature = "system")]
     #[must_use]
     pub fn new(face: Face, action: impl Into<String>) -> Self {
         let at_unix_ms = SystemTime::now()
@@ -221,6 +229,7 @@ impl AuditEntry {
     /// asked for by an agent silently re-ran it in the wrong directory,
     /// without its credentials, and without its payload. Naming every field
     /// here means a face has to say `None` on purpose.
+    #[cfg(feature = "system")]
     #[must_use]
     pub fn for_run(record: RunRecord<'_>) -> Self {
         Self::new(record.face, "run")
@@ -322,6 +331,7 @@ impl AuditEntry {
 
 /// A record id: the instant in hex, then four hex digits from a per-process
 /// counter, so two records this process writes in one millisecond differ.
+#[cfg(feature = "system")]
 fn record_id(at_unix_ms: u64) -> String {
     use std::sync::atomic::{AtomicU16, Ordering};
     static TAIL: AtomicU16 = AtomicU16::new(0);
@@ -331,11 +341,16 @@ fn record_id(at_unix_ms: u64) -> String {
 }
 
 /// An append-only audit file.
+///
+/// Behind `system`: it is a file, and the build that has no filesystem reads
+/// the trail over HTTP instead.
+#[cfg(feature = "system")]
 #[derive(Debug, Clone)]
 pub struct AuditLog {
     path: PathBuf,
 }
 
+#[cfg(feature = "system")]
 impl AuditLog {
     /// Opens the log at an explicit path.
     #[must_use]
@@ -452,6 +467,19 @@ impl AuditLog {
     /// the action already happened, and swallowing the error silently is what
     /// makes an audit trail untrustworthy.
     pub fn append(&self, entry: &AuditEntry) -> std::io::Result<()> {
+        // Attribution is stamped here, at the one place a record is written,
+        // rather than by each face before it calls. It used to live in the
+        // server's own `record`, which is the only face that had it: a `run`
+        // recorded by the cockpit or the CLI carried no client and no token
+        // name, and "what does an audit line contain" had a different answer
+        // depending on who asked. The trail is the security record; the one
+        // thing it must not be is inconsistent about what it says (§15 S4).
+        //
+        // Behind the feature because the task-locals it reads are tokio's, and
+        // a browser build has neither a runtime nor a listener to be
+        // authorised by — it reads the trail rather than writing one.
+        #[cfg(feature = "system")]
+        let entry = &stamped(entry);
         if let Some(parent) = self.path.parent() {
             crate::statedir::create_private_dir(parent)?;
         }
@@ -468,11 +496,51 @@ impl AuditLog {
     }
 }
 
+#[cfg(feature = "system")]
+tokio::task_local! {
+    /// The client behind the action being recorded, when a face knows it.
+    ///
+    /// Set by the MCP face around every tool call. Absent everywhere else,
+    /// which is what "nobody declared themselves" means: a person at a
+    /// terminal is the operator, and inventing a client record for them would
+    /// put a fact in the trail that nothing established.
+    pub static ACTOR: Option<ClientRecord>;
+
+    /// Which of a listener's tokens authorised the action, by name.
+    ///
+    /// The *name* — `full` or `readonly` — and never the secret. Set by the
+    /// HTTP face around every handler, including the one that carries MCP.
+    pub static AUTHORISED_BY: Option<String>;
+}
+
+/// The entry as it should be written: what the caller built, plus who did it.
+///
+/// A face that already named the client or the token keeps what it said; the
+/// task-locals fill only what is missing, so a record can still be constructed
+/// complete by a caller that knows better.
+#[cfg(feature = "system")]
+#[must_use]
+pub fn stamped(entry: &AuditEntry) -> AuditEntry {
+    let mut stamped = entry.clone();
+    if stamped.client.is_none() {
+        if let Ok(Some(client)) = ACTOR.try_with(Clone::clone) {
+            stamped = stamped.client(client);
+        }
+    }
+    if stamped.token.is_none() {
+        if let Ok(Some(name)) = AUTHORISED_BY.try_with(Clone::clone) {
+            stamped = stamped.token(name);
+        }
+    }
+    stamped
+}
+
 /// This machine's name, for the `from` field.
 ///
 /// Read from the kernel rather than from `$HOSTNAME`, which a shell may not
 /// export and which anything can set. `unknown` rather than a guess when it
 /// cannot be read: a wrong name in an audit log is worse than an absent one.
+#[cfg(feature = "system")]
 pub(crate) fn local_hostname() -> String {
     for path in ["/proc/sys/kernel/hostname", "/etc/hostname"] {
         if let Ok(name) = std::fs::read_to_string(path) {
@@ -950,5 +1018,58 @@ mod tests {
     fn every_record_carries_the_schema_key_like_the_rest_of_the_surface() {
         let entry = AuditEntry::new(Face::Mcp, "submit");
         assert_eq!(entry.schema, crate::contract::SCHEMA);
+    }
+
+    #[cfg(feature = "system")]
+    #[tokio::test]
+    async fn the_same_verb_through_three_faces_differs_only_in_the_face() {
+        // "What does an audit line contain" had a different answer depending on
+        // who wrote it: the server stamped the client and the token, and the
+        // CLI and the cockpit — which append to the same file — stamped
+        // neither. The stamping is at the one place a record is written now, so
+        // a face cannot forget it (§15 S4).
+        let client = ClientRecord {
+            name: "claude-code".to_owned(),
+            version: "1.0".to_owned(),
+            protocol: "2026-07-28".to_owned(),
+            extensions: Vec::new(),
+            capabilities: Vec::new(),
+        };
+
+        // Outside any scope: nothing is invented. A person at a terminal is the
+        // operator, and a client record for them would be a fact nothing
+        // established.
+        let bare = stamped(&AuditEntry::new(Face::Cli, "run"));
+        assert!(bare.client.is_none() && bare.token.is_none());
+
+        // Inside one: every face that appends gets the same attribution.
+        let inside = ACTOR
+            .scope(Some(client.clone()), async {
+                AUTHORISED_BY
+                    .scope(Some("readonly".to_owned()), async {
+                        [Face::Cli, Face::Mcp, Face::Server]
+                            .map(|face| stamped(&AuditEntry::new(face, "run")))
+                    })
+                    .await
+            })
+            .await;
+        for entry in &inside {
+            assert_eq!(
+                entry.client.as_ref().map(|c| c.name.as_str()),
+                Some("claude-code")
+            );
+            assert_eq!(entry.token.as_deref(), Some("readonly"));
+            assert_eq!(entry.action, "run");
+        }
+        assert_eq!(inside[0].face, Face::Cli);
+        assert_eq!(inside[2].face, Face::Server);
+
+        // A caller that knows better keeps what it said.
+        let named = ACTOR
+            .scope(Some(client), async {
+                stamped(&AuditEntry::new(Face::Mcp, "run").token("full"))
+            })
+            .await;
+        assert_eq!(named.token.as_deref(), Some("full"));
     }
 }

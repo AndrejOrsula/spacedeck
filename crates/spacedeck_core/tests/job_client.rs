@@ -157,6 +157,195 @@ async fn submit_claims_a_slot_and_the_supervisor_gives_it_back() {
 }
 
 #[tokio::test]
+async fn one_listing_answers_for_every_face() {
+    // Four faces built this answer four times, and two of them had already
+    // diverged: the CLI dropped jobs that had reached a terminal state and
+    // sorted by id, the HTTP route did neither, the cockpit paid a `meta.json`
+    // read per job for a label the poll line carries, and the MCP tool asked
+    // the hosts one at a time. What this pins is the reconciled behaviour they
+    // all get now — the part a face could quietly drift from again.
+    use spacedeck_core::launch::PollScope;
+    use spacedeck_core::listing::{list_jobs, Retention};
+
+    let fixture = Fixture::new("listing", 4);
+    let transport = LocalTransport::new();
+    let client = JobClient::new(&transport);
+    let hosts = [fixture.host.clone()];
+
+    let long = client
+        .submit(&fixture.host, &request(&["sh", "-c", "sleep 30"]))
+        .await
+        .unwrap();
+    let short = client
+        .submit(&fixture.host, &request(&["sh", "-c", "exit 0"]))
+        .await
+        .unwrap();
+    assert_eq!(
+        await_terminal(&client, &fixture.host, &short).await,
+        JobStatus::Exited(0)
+    );
+
+    // Active means what is running. A job that exited a moment before the poll
+    // is still in the index and is not.
+    let active = list_jobs(&client, &hosts, PollScope::Active, 4, Retention::Skip).await;
+    let ids: Vec<String> = active.rows.iter().map(|r| r.job_id.to_string()).collect();
+    assert!(ids.contains(&long.to_string()), "{ids:?}");
+    assert!(
+        !ids.contains(&short.to_string()),
+        "a finished job is not active: {ids:?}"
+    );
+    assert_eq!(active.unreachable, 0);
+
+    // All means the directories, finished ones included.
+    let all = list_jobs(&client, &hosts, PollScope::All, 4, Retention::Skip).await;
+    let ids: Vec<String> = all.rows.iter().map(|r| r.job_id.to_string()).collect();
+    assert!(
+        ids.contains(&long.to_string()) && ids.contains(&short.to_string()),
+        "{ids:?}"
+    );
+
+    // Sorted by id, which is a ULID and therefore by age. Two faces sorted and
+    // two did not, so one fleet answered in two orders.
+    let mut sorted = all.rows.clone();
+    sorted.sort_by(|a, b| a.job_id.cmp(&b.job_id));
+    assert_eq!(all.rows, sorted, "the listing is not in id order");
+
+    // Every field comes off the poll line, not from a per-job `meta.json` read:
+    // this request carries no label, and the row says so without a round trip.
+    let row = all.rows.iter().find(|r| r.job_id == long).unwrap();
+    assert_eq!(row.host, "sandbox");
+    assert_eq!(row.tag, None);
+    assert_eq!(row.manifest_id, None);
+
+    // An unreachable host is counted rather than silently dropped, or a fleet
+    // with nine machines down answers with a short list that looks complete.
+    let mut absent = fixture.host.clone();
+    absent.name = "gone".to_owned();
+    absent.state_root = Some("/nonexistent/spacedeck-listing".to_owned());
+    let mixed = list_jobs(
+        &client,
+        &[fixture.host.clone(), absent],
+        PollScope::Active,
+        4,
+        Retention::Skip,
+    )
+    .await;
+    assert!(mixed.rows.iter().all(|r| r.host == "sandbox"));
+
+    let _ = client.cancel(&fixture.host, &long, 1).await;
+}
+
+#[tokio::test]
+async fn a_half_written_record_is_not_a_missing_job() {
+    // U2. `meta.json` is written through `.tmp` plus `mv` so a reader cannot
+    // catch it half-written, but a truncated file on disk -- a full disk, a
+    // crash under an older client -- surfaced as `NoSuchJob`: a live job
+    // reported as gone, which is worse than an error because the operator acts
+    // on it.
+    let fixture = Fixture::new("corrupt-meta", 1);
+    let transport = LocalTransport::new();
+    let client = JobClient::new(&transport);
+
+    let id = client
+        .submit(&fixture.host, &request(&["sh", "-c", "exit 0"]))
+        .await
+        .unwrap();
+    assert_eq!(
+        await_terminal(&client, &fixture.host, &id).await,
+        JobStatus::Exited(0)
+    );
+    let meta_path = fixture.job_dir(&id).join("meta.json");
+    let whole = std::fs::read_to_string(&meta_path).unwrap();
+    assert!(client.meta(&fixture.host, &id).await.is_ok());
+
+    // Half of it, which is what a partial write leaves behind.
+    std::fs::write(&meta_path, &whole[..whole.len() / 2]).unwrap();
+    match client.meta(&fixture.host, &id).await {
+        Err(JobClientError::CorruptMetadata { id: reported, .. }) => {
+            assert_eq!(reported, id.to_string());
+        }
+        other => panic!("a record that exists and does not parse is not a missing job: {other:?}"),
+    }
+
+    // And nothing there is still nothing there.
+    std::fs::remove_file(&meta_path).unwrap();
+    assert!(matches!(
+        client.meta(&fixture.host, &id).await,
+        Err(JobClientError::NoSuchJob { .. })
+    ));
+}
+
+#[tokio::test]
+async fn the_listing_collects_what_the_retention_window_has_released() {
+    // S3's other half. The sweep used to run only when somebody typed
+    // `sd job list`, so an operator driving the fleet from the cockpit or
+    // through an agent collected nothing — and every job directory holds the
+    // mode-0600 `env` file whose life at rest the retention window is what
+    // bounds. It now travels with the listing every face calls, and this is
+    // the test that it actually deletes something.
+    use spacedeck_core::launch::PollScope;
+    use spacedeck_core::listing::{list_jobs, Retention};
+
+    let fixture = Fixture::new("retention", 2);
+    let transport = LocalTransport::new();
+    let client = JobClient::new(&transport);
+    let hosts = [fixture.host.clone()];
+
+    let old = client
+        .submit(&fixture.host, &request(&["sh", "-c", "exit 0"]))
+        .await
+        .unwrap();
+    let recent = client
+        .submit(&fixture.host, &request(&["sh", "-c", "exit 0"]))
+        .await
+        .unwrap();
+    assert_eq!(
+        await_terminal(&client, &fixture.host, &old).await,
+        JobStatus::Exited(0)
+    );
+    assert_eq!(
+        await_terminal(&client, &fixture.host, &recent).await,
+        JobStatus::Exited(0)
+    );
+
+    // Age is the `ended` file's mtime, which is what the sweep's `find` reads.
+    // Backdated through the shell for the same reason the rest of this file
+    // runs through one: the recipe under test is shell, and the fixture is a
+    // real directory.
+    let old_dir = fixture.job_dir(&old);
+    let status = std::process::Command::new("touch")
+        .arg("-d")
+        .arg("10 days ago")
+        .arg(old_dir.join("ended"))
+        .status()
+        .unwrap();
+    assert!(status.success(), "the fixture could not be aged");
+
+    // Retention off sweeps nothing, whatever the ages are.
+    let untouched = list_jobs(&client, &hosts, PollScope::All, 4, Retention::Days(0)).await;
+    assert!(untouched.prune_failed.is_empty());
+    assert!(
+        old_dir.is_dir(),
+        "`days = 0` is retention off, not delete all"
+    );
+
+    let swept = list_jobs(&client, &hosts, PollScope::All, 4, Retention::Days(1)).await;
+    assert!(swept.prune_failed.is_empty(), "{:?}", swept.prune_failed);
+    assert!(
+        !old_dir.is_dir(),
+        "a job that ended ten days ago is past a one-day window"
+    );
+    assert!(
+        fixture.job_dir(&recent).is_dir(),
+        "a job that ended a moment ago is not"
+    );
+    // And the answer no longer mentions what it just deleted.
+    let ids: Vec<String> = swept.rows.iter().map(|r| r.job_id.to_string()).collect();
+    assert!(!ids.contains(&old.to_string()), "{ids:?}");
+    assert!(ids.contains(&recent.to_string()), "{ids:?}");
+}
+
+#[tokio::test]
 async fn a_full_host_refuses_the_next_job_rather_than_overcommitting() {
     let fixture = Fixture::new("full", 1);
     let transport = LocalTransport::new();

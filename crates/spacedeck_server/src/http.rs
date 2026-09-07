@@ -783,40 +783,42 @@ async fn jobs(
     } else {
         spacedeck::launch::PollScope::Active
     };
-    let mut pending = Vec::with_capacity(hosts.len());
-    for host in &hosts {
-        pending.push(client.poll_scoped(host, &[], scope));
-    }
-    let polled =
-        spacedeck::fanout::buffered(pending, spacedeck::fanout::DEFAULT_PROBE_CONCURRENCY).await;
-
-    let mut rows = Vec::new();
-    let mut unreachable = 0usize;
-    for (host, result) in hosts.iter().zip(polled) {
-        let Ok(report) = result else {
-            // Counted, not merely skipped. A host that could not be polled
-            // contributes no rows, and without saying so the answer is a
-            // shorter list that looks complete — the cockpit's Jobs view then
-            // shows a quiet fleet rather than an unreachable one.
-            unreachable += 1;
-            continue;
-        };
-        for observation in &report.jobs {
-            rows.push(json!({
-                "job_id": observation.id,
-                "host": host.name,
-                "status": observation.reconcile(&report.boot_id).to_string(),
+    // One listing for every face (§15 S2). This route used to fan out and build
+    // its own rows, and it neither dropped a job that had already reached a
+    // terminal state nor sorted the answer — so the same fleet, at the same
+    // instant, gave a person at a terminal and an agent over HTTP two different
+    // lists in two different orders. The retention sweep travels with it:
+    // an operator who drives the fleet from the cockpit collected nothing
+    // before, and every job directory holds the mode-0600 `env` file the
+    // retention window is what bounds.
+    let listing = spacedeck::listing::list_jobs(
+        &client,
+        &hosts,
+        scope,
+        spacedeck::fanout::DEFAULT_PROBE_CONCURRENCY,
+        spacedeck::listing::Retention::Days(api.deck.config().defaults.job_retention_days),
+    )
+    .await;
+    let unreachable = listing.unreachable;
+    let rows: Vec<serde_json::Value> = listing
+        .rows
+        .iter()
+        .map(|row| {
+            json!({
+                "job_id": row.job_id,
+                "host": row.host,
+                "status": row.status.to_string(),
                 // The label and the manifest, which `HttpOps` has always read
                 // from this response and which this response never sent — so
                 // the Jobs view showed them in the terminal build and left the
-                // columns empty in the browser. The poll carries both now, so
-                // they cost nothing to include.
-                "tag": observation.tag,
-                "manifest_id": observation.manifest,
-                "gang_id": observation.gang,
-            }));
-        }
-    }
+                // columns empty in the browser. The poll carries both, so they
+                // cost nothing to include.
+                "tag": row.tag,
+                "manifest_id": row.manifest_id,
+                "gang_id": row.gang_id,
+            })
+        })
+        .collect();
     Json(json!({
         "schema": spacedeck::contract::SCHEMA,
         // The query succeeded whatever the jobs did, which is the exit-code
@@ -830,6 +832,10 @@ async fn jobs(
             "total": rows.len(),
             "hosts": hosts.len(),
             "unreachable": unreachable,
+            // Named where it happened, for the same reason the CLI prints it
+            // on stderr: a sweep that has been failing on one host for a month
+            // means the retention window bounds nothing there.
+            "prune_failed": listing.prune_failed,
         },
     }))
     .into_response()
@@ -862,26 +868,21 @@ async fn logs(
     // should get a bounded answer rather than a bounded wait.
     let max_bytes = query.max_bytes.unwrap_or(64 * 1024).min(1024 * 1024);
 
-    // The search for the host holding this job is fanned out for the same
-    // reason the jobs listing is: walked serially it paid every switched-off
-    // machine's `connect_timeout` before trying the next, so the cockpit's Log
-    // view waited on the whole fleet to read one file. `buffered` keeps the
-    // hosts' order, so the host that answers for a job is still the first one
-    // in the inventory that has it, exactly as before.
-    let mut pending = Vec::with_capacity(hosts.len());
-    for host in &hosts {
-        pending.push(client.poll(host, std::slice::from_ref(&job)));
-    }
-    let polled =
-        spacedeck::fanout::buffered(pending, spacedeck::fanout::DEFAULT_PROBE_CONCURRENCY).await;
-
-    for (host, result) in hosts.iter().zip(polled) {
-        let Ok(report) = result else {
-            continue;
-        };
-        if !report.jobs.iter().any(|j| j.id == job) {
-            continue;
-        }
+    // The search for the host holding this job is the core's, and fanned out
+    // there for the same reason the jobs listing is: walked serially it paid
+    // every switched-off machine's `connect_timeout` before trying the next, so
+    // the cockpit's Log view waited on the whole fleet to read one file. The
+    // hosts' order is kept, so the host that answers for a job is still the
+    // first one in the inventory that has it.
+    if let Some(found) = spacedeck::ops::locate_job(
+        &client,
+        &hosts,
+        &job,
+        spacedeck::fanout::DEFAULT_PROBE_CONCURRENCY,
+    )
+    .await
+    {
+        let host = found.host;
         return match client
             .log(host, &job, query.stderr.unwrap_or(false), offset, max_bytes)
             .await
@@ -953,11 +954,7 @@ async fn run(State(api): State<Api>, headers: HeaderMap, Json(body): Json<RunBod
         Err(error) => return error.into_response(),
     }
 
-    let options = spacedeck::exec::RunOptions {
-        max_concurrent: api.deck.config().defaults.max_concurrent,
-        timeout: api.deck.config().defaults.command_timeout,
-        ..spacedeck::exec::RunOptions::default()
-    };
+    let options = spacedeck::exec::RunOptions::for_commands(&api.deck.config().defaults);
     let results = match spacedeck::exec::run(
         api.deck.transport(),
         &hosts,
@@ -1190,7 +1187,7 @@ async fn plans(State(api): State<Api>, headers: HeaderMap) -> Response {
     let may_mutate = grant_of(&headers, &api).is_some_and(Grant::may_mutate);
     api.deck.note_usage(Face::Server, "plans");
     match crate::state::FACE
-        .scope(Face::Server, async { api.deck.plans_list() })
+        .scope(Face::Server, api.deck.plans_list())
         .await
     {
         Ok(rmcp::handler::server::wrapper::Json(mut body)) => {

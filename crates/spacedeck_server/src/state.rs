@@ -649,24 +649,17 @@ impl Spacedeck {
         let Some(log) = &self.inner.audit else {
             return;
         };
-        // The client and the token, when a face put them in scope and the
-        // entry does not already name them. Stamped in one place rather than
-        // by every caller: an action recorded without saying which token
+        // The client and the token are stamped by `AuditLog::append` itself,
+        // from the core's own task-locals, so every face gets them and not
+        // only this one — an action recorded without saying which token
         // authorised it is one the trail cannot attribute to the phone or to
-        // the operator, and that is the question the design exists to answer.
-        let client = CLIENT.try_with(Clone::clone).ok().flatten();
-        let mut stamped = None;
-        if let (Some(client), true) = (client, entry.client.is_none()) {
-            stamped = Some(entry.clone().client(client));
-        }
-        if let (Some(grant), true) = (Grant::current(), entry.token.is_none()) {
-            stamped = Some(
-                stamped
-                    .unwrap_or_else(|| entry.clone())
-                    .token(grant.as_str()),
-            );
-        }
-        let _ = log.append(stamped.as_ref().unwrap_or(entry));
+        // the operator, and that is the question the design exists to answer (§15 S4).
+        // What is left here is bridging this crate's `Grant`, which is an
+        // authorisation decision, to the *name* the trail records.
+        let _ = spacedeck::audit::AUTHORISED_BY.sync_scope(
+            Grant::current().map(|grant| grant.as_str().to_owned()),
+            || log.append(entry),
+        );
     }
 
     /// The plan-then-confirm gate every mutating tool passes through.

@@ -411,13 +411,10 @@ async fn the_jobs_endpoint_sends_the_fields_its_own_client_reads() {
     assert!(body["results"].is_array());
 
     // The keys the client reads, asserted against the handler's own source of
-    // truth rather than against a live fleet: a row is built from a
-    // `JobObservation`, and every field below is one the poll carries.
+    // truth rather than against a live fleet: a row is built from the core
+    // listing's `JobRecord`, and every field below is one the poll carries.
     let source = include_str!("../src/http.rs");
-    for key in [
-        "\"tag\": observation.tag",
-        "\"manifest_id\": observation.manifest",
-    ] {
+    for key in ["\"tag\": row.tag", "\"manifest_id\": row.manifest_id"] {
         assert!(
             source.contains(key),
             "the jobs row no longer sends {key}, which HttpOps reads"

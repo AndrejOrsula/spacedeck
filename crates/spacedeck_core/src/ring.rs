@@ -252,6 +252,12 @@ impl SweepSummary {
 }
 
 /// Milliseconds since the Unix epoch, now.
+///
+/// Behind `system` because `SystemTime::now` **panics** on
+/// `wasm32-unknown-unknown` — there is no system clock to read, and a browser
+/// face that wants the moment takes it from `Date.now` and passes it in, the
+/// way [`crate::job::JobId::age_seconds`] has always required.
+#[cfg(feature = "system")]
 #[must_use]
 pub fn now_unix_ms() -> u64 {
     std::time::SystemTime::now()
@@ -319,6 +325,7 @@ pub fn idle_over(
 /// are around forty; this is the floor, not the average, because it is used as a
 /// lower bound to decide whether a file *could* hold more lines than the cap.
 /// How many it does hold is still counted by reading, when it might matter.
+#[cfg(feature = "system")]
 const MIN_POINT_LINE_BYTES: usize = 24;
 
 /// The ring on disk: one NDJSON file per host, capped at `keep` points.
@@ -548,6 +555,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "system")]
     #[test]
     fn the_shortest_possible_point_is_longer_than_the_bound_that_skips_reading() {
         // The append path skips counting lines when the file is too small to

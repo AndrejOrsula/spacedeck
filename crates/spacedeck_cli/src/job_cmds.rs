@@ -315,22 +315,20 @@ const LOG_CHUNK_BYTES: u64 = 256 * 1024;
 
 /// Finds the host holding a job's paper trail.
 ///
-/// Sequential rather than concurrent on purpose: the common case is a fleet
-/// where the first or second host answers, and firing a probe at forty machines
-/// to find one job is a worse trade than a few extra milliseconds.
+/// The search is `spacedeck::ops::locate_job`, which every face uses and which
+/// keeps the hosts' order — so the host that answers for a job is still the
+/// first one in the inventory that has it. This copy walked the fleet one host
+/// at a time on the theory that the first or second usually answers; the case
+/// that theory misses is a switched-off machine early in the inventory, which
+/// costs its whole `connect_timeout` before the next is tried.
 async fn locate<'h>(
     client: &JobClient<'_>,
     hosts: &'h [Host],
     id: &JobId,
 ) -> Option<(&'h Host, JobStatus)> {
-    for host in hosts {
-        if let Ok(report) = client.poll(host, std::slice::from_ref(id)).await {
-            if let Some(observation) = report.jobs.iter().find(|j| &j.id == id) {
-                return Some((host, observation.reconcile(&report.boot_id)));
-            }
-        }
-    }
-    None
+    spacedeck::ops::locate_job(client, hosts, id, DEFAULT_PROBE_CONCURRENCY)
+        .await
+        .map(|found| (found.host, found.status))
 }
 
 fn parse_id(raw: &str) -> Result<JobId, String> {
@@ -952,51 +950,6 @@ impl Placement {
     }
 }
 
-/// Drops finished job directories older than the retention window.
-///
-/// The architecture says they are "garbage-collected on next contact", and a submit is the
-/// most natural contact there is: it is the moment this client is about to add
-/// to what the host is holding. Doing it here also means the cost is paid by
-/// the operation that creates the growth, rather than by a poll that only
-/// wanted to read.
-///
-/// Best effort throughout — a host that cannot be reached keeps its
-/// directories until it can be, and a submit must not fail because a tidy-up
-/// did — but never silent. Each job directory holds the mode-0600 `env` file
-/// that carries the job's secrets, so the retention window is what bounds a
-/// forwarded secret's life at rest; a prune that has been failing on one host
-/// for a month means that bound does not exist there, and nothing said so.
-///
-/// Returns the hosts whose prune failed, so the caller can put them in its
-/// envelope as well as on stderr.
-async fn prune_old_jobs(
-    client: &JobClient<'_>,
-    hosts: &[Host],
-    days: u32,
-    concurrency: usize,
-) -> Vec<String> {
-    if days == 0 {
-        return Vec::new();
-    }
-    let outcomes = for_each_host(hosts, concurrency, move |host| async move {
-        client.prune(host, days).await
-    })
-    .await;
-    let mut failed = Vec::new();
-    for (host, outcome) in hosts.iter().zip(outcomes) {
-        if let Err(error) = outcome {
-            // stderr, so a `--json` consumer's stdout keeps exactly the shape
-            // its schema promises.
-            eprintln!(
-                "warning: could not prune finished job directories on {}: {error}",
-                host.name
-            );
-            failed.push(host.name.clone());
-        }
-    }
-    failed
-}
-
 /// How many hosts a probe keeps in flight.
 ///
 /// Re-exported from the core alongside the fan-out it bounds.
@@ -1349,37 +1302,20 @@ async fn foreign_rows(
     (foreign, denied)
 }
 
-/// `spacedeck jobs`.
+/// The row as `jobs --json` sends it, and as `/api/v1/jobs` sends the same one.
 ///
-/// # Errors
-///
-/// Inventory or transport failures.
-/// One row of `spacedeck jobs`, built entirely from the poll line.
-///
-/// A tuple until the manifest and gang ids went in, at which point four
-/// anonymous fields became six and `a.1` stopped being readable.
-struct JobListRow {
-    host: String,
-    id: spacedeck::job::JobId,
-    tag: Option<String>,
-    manifest: Option<String>,
-    gang: Option<String>,
-    status: spacedeck::job::JobStatus,
-}
-
-impl JobListRow {
-    /// The row as `jobs --json` sends it, and as `/api/v1/jobs` sends the same
-    /// one — the two faces answered with different field sets until now.
-    fn as_json(&self) -> serde_json::Value {
-        serde_json::json!({
-            "job_id": self.id,
-            "host": self.host,
-            "tag": self.tag,
-            "manifest_id": self.manifest,
-            "gang_id": self.gang,
-            "status": self.status.to_string(),
-        })
-    }
+/// The rows themselves are [`spacedeck::listing::JobRecord`], built by the core
+/// listing every face now calls; this is only the JSON shape the CLI publishes,
+/// which is a wire contract and stays where it is written down.
+fn row_as_json(row: &spacedeck::listing::JobRecord) -> serde_json::Value {
+    serde_json::json!({
+        "job_id": row.job_id,
+        "host": row.host,
+        "tag": row.tag,
+        "manifest_id": row.manifest_id,
+        "gang_id": row.gang_id,
+        "status": row.status.to_string(),
+    })
 }
 
 pub async fn list(
@@ -1428,66 +1364,39 @@ async fn list_once(
     let transport = crate::transport_for(cli)?;
     let client = JobClient::new(&transport);
 
-    // The architecture says job dirs past the retention window are collected "on next
-    // contact", and only `submit` collected them. A fleet somebody has stopped
-    // submitting to is exactly the fleet where dirs pile up — and each one
-    // holds the mode-0600 `env` file, so the window that is supposed to bound a
-    // forwarded secret's life at rest bounded nothing there.
-    //
-    // Here rather than in the drain's poll loop, which runs every few seconds:
-    // this is the listing a person types, and one extra round trip on it is
-    // affordable where one per poll is not.
-    let _ = prune_old_jobs(&client, hosts, retention_days, concurrency).await;
-
+    // The fan-out, the reconciliation, the order and the retention sweep are
+    // one function in the core now, because four faces had four copies of them
+    // and two had already diverged (§15 S2). The architecture's "collected on next contact"
+    // is part of the listing rather than of this face, so an operator who never
+    // opens a terminal collects too (§15 S3).
     let scope = if args.all {
         spacedeck::launch::PollScope::All
     } else {
         spacedeck::launch::PollScope::Active
     };
-    let client = &client;
-    let reports = for_each_host(hosts, concurrency, move |host| async move {
-        client.poll_scoped(host, &[], scope).await
-    })
+    let listing = spacedeck::listing::list_jobs(
+        &client,
+        hosts,
+        scope,
+        concurrency,
+        spacedeck::listing::Retention::Days(retention_days),
+    )
     .await;
-
-    let mut rows = Vec::new();
-    let mut unreachable = 0usize;
-    for (host, report) in hosts.iter().zip(reports) {
-        match report {
-            Ok(report) => {
-                for observation in &report.jobs {
-                    let status = observation.reconcile(&report.boot_id);
-                    if !args.all && status.is_terminal() {
-                        continue;
-                    }
-                    // The label comes from the poll line. Reading `meta.json`
-                    // for it, which is what this did, cost one round trip per
-                    // job — sixteen jobs on a *loopback* host took 1.10 s
-                    // against a 0.15 s baseline, and the whole point is
-                    // that a host costs the same whatever it is running.
-                    rows.push(JobListRow {
-                        host: host.name.clone(),
-                        id: observation.id.clone(),
-                        tag: observation.tag.clone(),
-                        // Both are on the poll line already, so they cost
-                        // nothing here — and the HTTP face has been returning
-                        // them all along, so an agent could group jobs by
-                        // manifest over the network and not from a shell.
-                        manifest: observation.manifest.clone(),
-                        gang: observation.gang.clone(),
-                        status,
-                    });
-                }
-            }
-            Err(_) => unreachable += 1,
-        }
+    for host in &listing.prune_failed {
+        // stderr, so a `--json` consumer's stdout keeps exactly the shape its
+        // schema promises. A prune that has been failing on one host for a
+        // month means the window that bounds a forwarded secret's life at rest
+        // does not exist there, and nothing said so.
+        eprintln!("warning: could not prune finished job directories on {host}");
     }
-    rows.sort_by(|a, b| a.id.cmp(&b.id));
+    let rows = listing.rows;
+    let unreachable = listing.unreachable;
+    let client = &client;
 
     let (foreign, denied_total) = foreign_rows(client, hosts, args.all_users, concurrency).await;
 
     if cli.json {
-        let jobs: Vec<_> = rows.iter().map(JobListRow::as_json).collect();
+        let jobs: Vec<_> = rows.iter().map(row_as_json).collect();
         println!(
             "{}",
             serde_json::json!({
@@ -1550,7 +1459,7 @@ fn age_column(seconds: Option<u64>) -> String {
 /// be incomplete, each said out loud.
 fn print_job_listing(
     args: &JobsArgs,
-    rows: &[JobListRow],
+    rows: &[spacedeck::listing::JobRecord],
     foreign: &[(String, spacedeck::launch::ForeignJob)],
     denied_total: u32,
     unreachable: usize,
@@ -1583,10 +1492,10 @@ fn print_job_listing(
     for row in rows {
         println!(
             "{:<29}  {:<12}  {:<10}  {:>4}  {}",
-            row.id.to_string(),
+            row.job_id.to_string(),
             row.host,
             row.status.to_string(),
-            age_column(row.id.age_seconds(now_ms)),
+            age_column(row.job_id.age_seconds(now_ms)),
             row.tag.as_deref().unwrap_or("-")
         );
     }

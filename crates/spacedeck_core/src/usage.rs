@@ -19,12 +19,16 @@
 //! skipped, never fatal — the file exists to answer a question.
 
 use std::collections::BTreeMap;
+#[cfg(feature = "system")]
 use std::io::Write as _;
+#[cfg(feature = "system")]
 use std::path::{Path, PathBuf};
+#[cfg(feature = "system")]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "system")]
 use crate::audit::{rfc3339_utc, Face};
 
 /// The `[usage]` table of `config.toml`.
@@ -51,6 +55,7 @@ pub struct Usage {
 
 /// The counter's file.
 #[derive(Debug, Clone)]
+#[cfg(feature = "system")]
 pub struct UsageCounter {
     path: PathBuf,
 }
@@ -79,6 +84,7 @@ pub struct Tally {
     pub skipped: u64,
 }
 
+#[cfg(feature = "system")]
 impl UsageCounter {
     /// Opens the counter at an explicit path.
     #[must_use]
@@ -216,6 +222,7 @@ impl UsageCounter {
 }
 
 /// The face's wire name, the same spelling the audit log uses.
+#[cfg(feature = "system")]
 fn face_name(face: Face) -> &'static str {
     match face {
         Face::Cli => "cli",
@@ -229,6 +236,7 @@ fn face_name(face: Face) -> &'static str {
 ///
 /// Dates are `YYYY-MM-DD`, so the comparison is on the text; that is the
 /// reason the file uses that shape and not a timestamp.
+#[cfg(feature = "system")]
 fn tally_lines(text: &str, since: &str) -> Tally {
     let mut tally = Tally {
         since: since.to_owned(),

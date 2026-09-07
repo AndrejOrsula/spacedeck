@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::ops::OpsFuture;
+use crate::ops::{OpsError, OpsFuture};
 use spacedeck::job::JobStatus;
 use spacedeck::telemetry::HostSample;
 
@@ -84,6 +84,24 @@ fn describe(error: &reqwest::Error) -> String {
     text
 }
 
+/// A request that never became a response, classified.
+///
+/// Retryable only when the connection was never established, which is the same
+/// line [`spacedeck::transport::TransportError::is_retryable`] draws over SSH
+/// and for the same reason: a request that timed out may be running on the
+/// server right now, and asking again would be asking twice.
+fn unanswered(error: &reqwest::Error) -> OpsError {
+    // A browser build cannot tell the two apart: `fetch` reports one opaque
+    // failure and reqwest's wasm client has no `is_connect`. Failing closed
+    // costs a retry that would have worked; failing open costs a command that
+    // ran twice, which is the trade the SSH side makes as well.
+    #[cfg(target_arch = "wasm32")]
+    let retryable = false;
+    #[cfg(not(target_arch = "wasm32"))]
+    let retryable = error.is_connect();
+    OpsError::transport(describe(error), retryable)
+}
+
 impl HttpOps {
     /// Reads a `/api/v1/run` response, plan gate included.
     ///
@@ -92,7 +110,7 @@ impl HttpOps {
     /// rather than with a refusal is what makes a wide run possible from a
     /// browser at all — the message used to end at "confirm from a shell", on
     /// the one face that has no shell.
-    async fn answer(response: reqwest::Response) -> Result<RunAnswer, String> {
+    async fn answer(response: reqwest::Response) -> Result<RunAnswer, OpsError> {
         let status = response.status();
         let body: serde_json::Value = response.json().await.unwrap_or(serde_json::Value::Null);
         if status == reqwest::StatusCode::ACCEPTED {
@@ -185,9 +203,10 @@ impl HttpOps {
     /// # Errors
     ///
     /// Whatever the request or the decode did.
-    pub async fn fetch_sync_profiles(&self) -> Result<Vec<SyncRow>, String> {
+    pub async fn fetch_sync_profiles(&self) -> Result<Vec<SyncRow>, OpsError> {
         let body = self.get("/api/v1/sync").await?;
-        serde_json::from_value(body["results"].clone()).map_err(|e| e.to_string())
+        serde_json::from_value(body["results"].clone())
+            .map_err(|e| OpsError::transport(e.to_string(), false))
     }
 
     fn url(&self, path: &str) -> String {
@@ -199,7 +218,7 @@ impl HttpOps {
         &self,
         path: &str,
         body: &serde_json::Value,
-    ) -> Result<serde_json::Value, String> {
+    ) -> Result<serde_json::Value, OpsError> {
         let response = self
             .client
             .post(self.url(path))
@@ -207,7 +226,7 @@ impl HttpOps {
             .json(body)
             .send()
             .await
-            .map_err(|e| describe(&e))?;
+            .map_err(|e| unanswered(&e))?;
         let status = response.status();
         let body: serde_json::Value = response.json().await.unwrap_or(serde_json::Value::Null);
         // A plan is 202, which `interpret` reads as a success — which it is:
@@ -215,14 +234,14 @@ impl HttpOps {
         interpret(status, body)
     }
 
-    async fn get(&self, path: &str) -> Result<serde_json::Value, String> {
+    async fn get(&self, path: &str) -> Result<serde_json::Value, OpsError> {
         let response = self
             .client
             .get(self.url(path))
             .bearer_auth(&self.token)
             .send()
             .await
-            .map_err(|e| describe(&e))?;
+            .map_err(|e| unanswered(&e))?;
         let status = response.status();
         let body: serde_json::Value = response.json().await.unwrap_or(serde_json::Value::Null);
         interpret(status, body)
@@ -240,28 +259,51 @@ impl HttpOps {
 fn interpret(
     status: reqwest::StatusCode,
     body: serde_json::Value,
-) -> Result<serde_json::Value, String> {
+) -> Result<serde_json::Value, OpsError> {
     // A 401 deserves its own message: "expected value at line 1" tells a user
     // nothing about the token they got wrong.
     if status == reqwest::StatusCode::UNAUTHORIZED {
-        return Err("the server refused the token".to_owned());
+        return Err(OpsError::refused("the server refused the token"));
     }
     if status.is_success() {
         if body.is_null() {
-            return Err(format!("{status}: the server sent no JSON body"));
+            return Err(OpsError::transport(
+                format!("{status}: the server sent no JSON body"),
+                false,
+            ));
         }
         return Ok(body);
     }
     // The server's own sentence when it sent one — it names the fix, which is
     // the whole reason the error catalogue exists.
-    match body.get("error").and_then(serde_json::Value::as_str) {
-        Some(message) => Err(message.to_owned()),
-        None => Err(format!("the server answered {status}")),
-    }
+    // A 5xx is the server having failed rather than having refused, and a
+    // gateway status is one where the fleet was never asked at all — the same
+    // distinction the SSH side draws between unreachable and refused.
+    let retryable = matches!(
+        status,
+        reqwest::StatusCode::BAD_GATEWAY
+            | reqwest::StatusCode::SERVICE_UNAVAILABLE
+            | reqwest::StatusCode::GATEWAY_TIMEOUT
+    );
+    let kind = if status.is_server_error() {
+        crate::ops::OpsErrorKind::Transport
+    } else {
+        crate::ops::OpsErrorKind::Refused
+    };
+    let message = match body.get("error").and_then(serde_json::Value::as_str) {
+        Some(message) => message.to_owned(),
+        None => format!("the server answered {status}"),
+    };
+    Err(OpsError {
+        host: None,
+        kind,
+        retryable,
+        message,
+    })
 }
 
 impl FleetOps for HttpOps {
-    fn fleet(&self) -> OpsFuture<'_, Result<Vec<HostSample>, String>> {
+    fn fleet(&self) -> OpsFuture<'_, Result<Vec<HostSample>, OpsError>> {
         Box::pin(async move {
             let body = self.get("/api/v1/fleet").await?;
             if let Ok(trends) = serde_json::from_value(body["trends"].clone()) {
@@ -269,11 +311,12 @@ impl FleetOps for HttpOps {
                     *slot = trends;
                 }
             }
-            serde_json::from_value(body["results"].clone()).map_err(|e| e.to_string())
+            serde_json::from_value(body["results"].clone())
+                .map_err(|e| OpsError::transport(e.to_string(), false))
         })
     }
 
-    fn trends(&self) -> OpsFuture<'_, Result<Trends, String>> {
+    fn trends(&self) -> OpsFuture<'_, Result<Trends, OpsError>> {
         Box::pin(async move {
             Ok(self
                 .trends
@@ -283,7 +326,7 @@ impl FleetOps for HttpOps {
         })
     }
 
-    fn jobs(&self, all: bool) -> OpsFuture<'_, Result<Listing<JobRow>, String>> {
+    fn jobs(&self, all: bool) -> OpsFuture<'_, Result<Listing<JobRow>, OpsError>> {
         Box::pin(async move {
             let body = self.get(&format!("/api/v1/jobs?all={all}")).await?;
             let rows = body["results"].as_array().cloned().unwrap_or_default();
@@ -319,7 +362,7 @@ impl FleetOps for HttpOps {
         job: &'a str,
         offset: u64,
         stderr: bool,
-    ) -> OpsFuture<'a, Result<LogChunk, String>> {
+    ) -> OpsFuture<'a, Result<LogChunk, OpsError>> {
         Box::pin(async move {
             let body = self
                 .get(&format!(
@@ -356,7 +399,7 @@ impl FleetOps for HttpOps {
         command: &'a [String],
         cwd: Option<&'a str>,
         env: &'a [String],
-    ) -> OpsFuture<'a, Result<RunAnswer, String>> {
+    ) -> OpsFuture<'a, Result<RunAnswer, OpsError>> {
         Box::pin(async move {
             // Neither travels over HTTP. A directory could, but an environment
             // name cannot mean anything: the value would be read from the
@@ -364,11 +407,10 @@ impl FleetOps for HttpOps {
             // typed the name on. Refusing both keeps the two fields honest
             // rather than silently running the command without them.
             if cwd.is_some() || !env.is_empty() {
-                return Err(
+                return Err(OpsError::refused(
                     "cwd and env are not carried over HTTP; clear both fields, or run this \
-                     from the machine holding the keys"
-                        .to_owned(),
-                );
+                     from the machine holding the keys",
+                ));
             }
             let response = self
                 .client
@@ -377,7 +419,7 @@ impl FleetOps for HttpOps {
                 .json(&serde_json::json!({"hosts": host_set, "command": command}))
                 .send()
                 .await
-                .map_err(|e| describe(&e))?;
+                .map_err(|e| unanswered(&e))?;
             Self::answer(response).await
         })
     }
@@ -387,7 +429,7 @@ impl FleetOps for HttpOps {
         host_set: &'a str,
         command: &'a [String],
         plan_token: &'a str,
-    ) -> OpsFuture<'a, Result<RunAnswer, String>> {
+    ) -> OpsFuture<'a, Result<RunAnswer, OpsError>> {
         Box::pin(async move {
             let response = self
                 .client
@@ -400,12 +442,12 @@ impl FleetOps for HttpOps {
                 }))
                 .send()
                 .await
-                .map_err(|e| describe(&e))?;
+                .map_err(|e| unanswered(&e))?;
             Self::answer(response).await
         })
     }
 
-    fn cancel<'a>(&'a self, job: &'a str) -> OpsFuture<'a, Result<String, String>> {
+    fn cancel<'a>(&'a self, job: &'a str) -> OpsFuture<'a, Result<String, OpsError>> {
         Box::pin(async move {
             let body = self
                 .post(
@@ -429,7 +471,7 @@ impl FleetOps for HttpOps {
         })
     }
 
-    fn free_slots(&self) -> OpsFuture<'_, Result<BTreeMap<String, u32>, String>> {
+    fn free_slots(&self) -> OpsFuture<'_, Result<BTreeMap<String, u32>, OpsError>> {
         Box::pin(async move {
             let body = self.get("/api/v1/free").await?;
             let mut out = BTreeMap::new();
@@ -451,7 +493,7 @@ impl FleetOps for HttpOps {
         })
     }
 
-    fn ping<'a>(&'a self, host: &'a str) -> OpsFuture<'a, Result<String, String>> {
+    fn ping<'a>(&'a self, host: &'a str) -> OpsFuture<'a, Result<String, OpsError>> {
         Box::pin(async move {
             let body = self.get(&format!("/api/v1/ping/{host}")).await?;
             let sample = body["hosts"]
@@ -464,7 +506,8 @@ impl FleetOps for HttpOps {
                 Err(format!(
                     "{host}: {}",
                     sample["error"].as_str().unwrap_or("unreachable")
-                ))
+                )
+                .into())
             }
         })
     }
@@ -472,7 +515,7 @@ impl FleetOps for HttpOps {
     fn host_detail<'a>(
         &'a self,
         host: &'a str,
-    ) -> OpsFuture<'a, Result<Vec<(String, String)>, String>> {
+    ) -> OpsFuture<'a, Result<Vec<(String, String)>, OpsError>> {
         Box::pin(async move {
             let body = self.get(&format!("/api/v1/hosts/{host}")).await?;
             let report = body["hosts"]
@@ -507,7 +550,7 @@ impl FleetOps for HttpOps {
         })
     }
 
-    fn job_detail<'a>(&'a self, job: &'a str) -> OpsFuture<'a, Result<JobDetail, String>> {
+    fn job_detail<'a>(&'a self, job: &'a str) -> OpsFuture<'a, Result<JobDetail, OpsError>> {
         Box::pin(async move {
             let body = self.get(&format!("/api/v1/jobs/{job}")).await?;
             let meta = &body["meta"];
@@ -547,7 +590,7 @@ impl FleetOps for HttpOps {
         })
     }
 
-    fn sessions(&self) -> OpsFuture<'_, Result<Listing<SessionRow>, String>> {
+    fn sessions(&self) -> OpsFuture<'_, Result<Listing<SessionRow>, OpsError>> {
         Box::pin(async move {
             let body = self.get("/api/v1/sessions").await?;
             let mut rows = Vec::new();
@@ -571,7 +614,7 @@ impl FleetOps for HttpOps {
         &'a self,
         host: &'a str,
         session: &'a str,
-    ) -> OpsFuture<'a, Result<String, String>> {
+    ) -> OpsFuture<'a, Result<String, OpsError>> {
         Box::pin(async move {
             let body = self
                 .get(&format!("/api/v1/sessions/{host}/{session}"))
@@ -580,7 +623,7 @@ impl FleetOps for HttpOps {
         })
     }
 
-    fn history(&self) -> OpsFuture<'_, Result<Vec<HistoryRow>, String>> {
+    fn history(&self) -> OpsFuture<'_, Result<Vec<HistoryRow>, OpsError>> {
         Box::pin(async move {
             let body = self.get("/api/v1/history").await?;
             let mut rows = Vec::new();
@@ -604,7 +647,7 @@ impl FleetOps for HttpOps {
         })
     }
 
-    fn wake<'a>(&'a self, host: &'a str) -> OpsFuture<'a, Result<String, String>> {
+    fn wake<'a>(&'a self, host: &'a str) -> OpsFuture<'a, Result<String, OpsError>> {
         Box::pin(async move {
             let body = self
                 .post("/api/v1/wake", &serde_json::json!({"hosts": host}))
@@ -626,13 +669,14 @@ impl FleetOps for HttpOps {
                 Some(sent) => Err(format!(
                     "{host}: {}",
                     sent["error"].as_str().unwrap_or("the packet was not sent")
-                )),
-                None => Err(format!("{host}: nothing was sent")),
+                )
+                .into()),
+                None => Err(format!("{host}: nothing was sent").into()),
             }
         })
     }
 
-    fn idle_gpus(&self) -> OpsFuture<'_, Result<BTreeMap<String, usize>, String>> {
+    fn idle_gpus(&self) -> OpsFuture<'_, Result<BTreeMap<String, usize>, OpsError>> {
         Box::pin(async move {
             let body = self.get("/api/v1/gpus/idle").await?;
             let mut out = BTreeMap::new();
@@ -649,7 +693,7 @@ impl FleetOps for HttpOps {
         })
     }
 
-    fn ledger(&self) -> OpsFuture<'_, Result<Vec<LedgerRow>, String>> {
+    fn ledger(&self) -> OpsFuture<'_, Result<Vec<LedgerRow>, OpsError>> {
         Box::pin(async move {
             let body = self.get("/api/v1/ledger").await?;
             let mut rows = Vec::new();
@@ -664,7 +708,7 @@ impl FleetOps for HttpOps {
         })
     }
 
-    fn checks(&self) -> OpsFuture<'_, Result<Vec<CheckRow>, String>> {
+    fn checks(&self) -> OpsFuture<'_, Result<Vec<CheckRow>, OpsError>> {
         Box::pin(async move {
             // The server's own machine, not the fleet: probing every host is a
             // connection each, and the Config view describes what was
@@ -682,14 +726,15 @@ impl FleetOps for HttpOps {
         })
     }
 
-    fn plans(&self) -> OpsFuture<'_, Result<Vec<PlanRow>, String>> {
+    fn plans(&self) -> OpsFuture<'_, Result<Vec<PlanRow>, OpsError>> {
         Box::pin(async move {
             let body = self.get("/api/v1/plans").await?;
-            serde_json::from_value(body["plans"].clone()).map_err(|e| e.to_string())
+            serde_json::from_value(body["plans"].clone())
+                .map_err(|e| OpsError::transport(e.to_string(), false))
         })
     }
 
-    fn revoke_plan<'a>(&'a self, token: &'a str) -> OpsFuture<'a, Result<String, String>> {
+    fn revoke_plan<'a>(&'a self, token: &'a str) -> OpsFuture<'a, Result<String, OpsError>> {
         Box::pin(async move {
             let body = self
                 .post(
@@ -707,7 +752,7 @@ impl FleetOps for HttpOps {
         token: &'a str,
         on: Option<&'a str>,
         plan: bool,
-    ) -> OpsFuture<'a, Result<String, String>> {
+    ) -> OpsFuture<'a, Result<String, OpsError>> {
         Box::pin(async move {
             // The manifest travels as text, as it does over MCP: the server
             // has no access to a file on the phone that typed it.
@@ -736,7 +781,7 @@ impl FleetOps for HttpOps {
         })
     }
 
-    fn resume<'a>(&'a self, manifest: &'a str) -> OpsFuture<'a, Result<String, String>> {
+    fn resume<'a>(&'a self, manifest: &'a str) -> OpsFuture<'a, Result<String, OpsError>> {
         Box::pin(async move {
             let body = self
                 .post(
@@ -763,7 +808,7 @@ impl FleetOps for HttpOps {
         profile: &'a str,
         on: Option<&'a str>,
         plan: bool,
-    ) -> OpsFuture<'a, Result<Vec<String>, String>> {
+    ) -> OpsFuture<'a, Result<Vec<String>, OpsError>> {
         Box::pin(async move {
             // A host-set override is not carried: a sync profile names its own
             // endpoints, and the server's configuration is the authoritative
@@ -831,7 +876,7 @@ mod tests {
             "{error}"
         );
         assert!(
-            error.contains("timed out") || error.contains("timeout"),
+            error.message.contains("timed out") || error.message.contains("timeout"),
             "{error}"
         );
         hold.abort();
@@ -876,7 +921,7 @@ mod tests {
         });
         assert_eq!(
             interpret(StatusCode::BAD_REQUEST, body),
-            Err("no job sd-01M0 on any host in that set".to_owned())
+            Err(OpsError::refused("no job sd-01M0 on any host in that set"))
         );
     }
 
@@ -885,7 +930,7 @@ mod tests {
         // A 404 from the router carries no JSON at all, and "expected value at
         // line 1" is not an answer to what went wrong.
         let error = interpret(StatusCode::NOT_FOUND, serde_json::Value::Null).unwrap_err();
-        assert!(error.contains("404"), "{error}");
+        assert!(error.message.contains("404"), "{error}");
     }
 
     #[test]
@@ -898,15 +943,31 @@ mod tests {
             serde_json::json!({"ok": false, "error": "the inventory could not be read"}),
         )
         .unwrap_err();
-        assert_eq!(error, "the inventory could not be read");
+        assert_eq!(error.message, "the inventory could not be read");
     }
 
     #[test]
     fn the_token_refusal_keeps_its_own_words() {
         assert_eq!(
             interpret(StatusCode::UNAUTHORIZED, serde_json::Value::Null),
-            Err("the server refused the token".to_owned())
+            Err(OpsError::refused("the server refused the token"))
         );
+    }
+
+    #[test]
+    fn a_gateway_failure_is_worth_asking_again_and_a_refusal_is_not() {
+        // The distinction the seam exists to carry: a 502 is the server
+        // having failed to reach the fleet, which the next refresh may well
+        // find working; a 403 is an answer, and asking again gets the same
+        // one.
+        let gateway = interpret(StatusCode::BAD_GATEWAY, serde_json::Value::Null)
+            .expect_err("a 502 is not an answer");
+        assert_eq!(gateway.kind, crate::ops::OpsErrorKind::Transport);
+        assert!(gateway.retryable, "{gateway:?}");
+        let refused = interpret(StatusCode::FORBIDDEN, serde_json::Value::Null)
+            .expect_err("a 403 is not an answer");
+        assert_eq!(refused.kind, crate::ops::OpsErrorKind::Refused);
+        assert!(!refused.retryable, "{refused:?}");
     }
 
     #[test]

@@ -176,6 +176,30 @@ fn query_value<'a>(search: &'a str, key: &str) -> Option<&'a str> {
         .find_map(|pair| pair.strip_prefix(key)?.strip_prefix('='))
 }
 
+/// The query string with the `token` parameter taken out, ready to put back on
+/// the address bar.
+///
+/// Empty when nothing else was asked for. Removing the *whole* query is what
+/// this replaces, and it silently threw away the other parameter the page
+/// takes: a first visit to `?token=…&theme=eink` — a QR code onto an e-reader,
+/// which is the case both features exist for — kept the token and lost the
+/// theme, because the token convenience rewrites the URL before the theme is
+/// read.
+fn without_token(search: &str) -> String {
+    let rest: Vec<&str> = search
+        .trim_start_matches('?')
+        .split('&')
+        // `token=` and nothing else: a bare `token` with no value is not what
+        // `query_value` reads, so it is somebody else's parameter and stays.
+        .filter(|pair| !pair.is_empty() && !pair.starts_with("token="))
+        .collect();
+    if rest.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", rest.join("&"))
+    }
+}
+
 /// The e-ink repaint clock: how the throttle decides to let a frame through.
 ///
 /// `draw_web` runs on `requestAnimationFrame`, so the decision is made sixty
@@ -267,10 +291,12 @@ fn origin_and_token() -> (String, String) {
         let _ = storage.set_item(TOKEN_KEY, &from_url);
     }
     if let Ok(history) = window.history() {
+        let path = window.location().pathname().unwrap_or_else(|_| "/".into());
+        let kept = without_token(&search);
         let _ = history.replace_state_with_url(
             &wasm_bindgen::JsValue::NULL,
             "",
-            Some(&window.location().pathname().unwrap_or_else(|_| "/".into())),
+            Some(&format!("{path}{kept}")),
         );
     }
     (base, from_url)
@@ -386,7 +412,8 @@ fn perform(app: Rc<RefCell<App>>, ops: Rc<dyn spacedeck_tui::FleetOps>, effect: 
                 let answer = ops.cancel(&job).await;
                 let mut app = app.borrow_mut();
                 app.status = match answer {
-                    Ok(message) | Err(message) => message,
+                    Ok(message) => message,
+                    Err(error) => error.message,
                 };
             }
             // A confirmation is answered by a keystroke, not performed: this
@@ -501,7 +528,7 @@ fn console_error_panic_hook() {
 /// either the results or the plan.
 fn absorb_run(
     app: &mut App,
-    answer: Result<spacedeck_tui::ops::RunAnswer, String>,
+    answer: Result<spacedeck_tui::ops::RunAnswer, spacedeck_tui::ops::OpsError>,
     host_set: String,
     command: Vec<String>,
 ) {
@@ -624,6 +651,25 @@ mod tests {
     }
 
     #[wasm_bindgen_test]
+    fn taking_the_token_out_of_the_url_leaves_the_theme_in_it() {
+        // A QR code onto an e-reader carries both, and the token convenience
+        // used to rewrite the URL to the bare path — before the theme was
+        // read from it.
+        let _ = fresh_storage();
+        set_query("?token=correct-horse&theme=eink");
+
+        let (_, token) = origin_and_token();
+        assert_eq!(token, "correct-horse");
+        let search = web_sys::window()
+            .expect("a window")
+            .location()
+            .search()
+            .unwrap_or_default();
+        assert_eq!(search, "?theme=eink", "{search}");
+        assert!(eink_requested(), "the theme survived the token being taken");
+    }
+
+    #[wasm_bindgen_test]
     fn a_token_with_an_encoded_space_arrives_with_the_space() {
         let _ = fresh_storage();
         set_query("?token=two%20words");
@@ -701,5 +747,40 @@ mod tests {
         // 2026-01-01, comfortably after any release of this and comfortably
         // more than the milliseconds a page has been open.
         assert!(now > 1_767_225_600_000, "{now}");
+    }
+}
+
+/// The parsing this file does, tested where the gate runs it.
+///
+/// The suite below this one needs a browser; these two functions need only a
+/// string, and a pure function tested only in a runner nobody runs in CI is a
+/// pure function nobody tests.
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod parsing_tests {
+    use super::{query_value, without_token};
+
+    #[test]
+    fn a_query_string_is_read_by_key_and_not_by_prefix() {
+        assert_eq!(query_value("?token=abc", "token"), Some("abc"));
+        assert_eq!(query_value("?theme=eink&token=abc", "theme"), Some("eink"));
+        assert_eq!(query_value("?tokenish=abc", "token"), None);
+        assert_eq!(query_value("?next=/?token=abc", "token"), None);
+    }
+
+    #[test]
+    fn taking_the_token_out_of_the_address_bar_leaves_the_rest_of_it() {
+        // The case this was written for: a QR code onto an e-reader carries
+        // both parameters, and the token convenience used to drop the whole
+        // query — so the theme was read from an address bar that no longer
+        // had it, and the device the mode exists for did not get it.
+        assert_eq!(without_token("?token=abc&theme=eink"), "?theme=eink");
+        assert_eq!(without_token("?theme=eink&token=abc"), "?theme=eink");
+        assert_eq!(without_token("?token=abc"), "");
+        assert_eq!(without_token(""), "");
+        // Not ours: a parameter whose name merely starts with the word, and a
+        // bare `token` with no value, which is not a token.
+        assert_eq!(without_token("?tokenish=abc"), "?tokenish=abc");
+        assert_eq!(without_token("?token"), "?token");
     }
 }

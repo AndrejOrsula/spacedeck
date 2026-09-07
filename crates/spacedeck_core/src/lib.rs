@@ -30,11 +30,15 @@ pub mod gang;
 pub mod job;
 pub mod launch;
 pub mod manifest;
+#[cfg(feature = "system")]
 pub mod plan;
 pub mod session;
+#[cfg(feature = "system")]
 pub mod statedir;
 pub mod sync;
 pub mod token;
+// `usage` is a mixed module: `Usage` is a configuration field the browser
+// renders, and `UsageCounter` is a file. Only the counter is gated, inside.
 pub mod usage;
 
 // `capability` and `telemetry` are model modules: their types are what a
@@ -43,6 +47,9 @@ pub mod usage;
 // each module. Putting the whole module behind the feature made the types
 // unreachable in exactly the build the split exists for.
 pub mod capability;
+// `ops` is a mixed module: `FleetError` is what a browser face renders, and the
+// operations need a transport.
+pub mod ops;
 pub mod telemetry;
 
 #[cfg(feature = "system")]
@@ -53,8 +60,12 @@ pub mod exec;
 pub mod fanout;
 #[cfg(feature = "system")]
 pub mod jobs;
+// One listing for every face (§15 S2/S3): the fan-out, the reconciliation, the
+// order and the retention sweep, in the place all four faces can reach.
 #[cfg(feature = "system")]
 pub mod ledger;
+#[cfg(feature = "system")]
+pub mod listing;
 #[cfg(feature = "system")]
 pub mod schedule;
 // Behind the feature because it reads `~/.ssh/config` through `ssh`, which is

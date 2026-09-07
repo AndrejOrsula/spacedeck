@@ -18,7 +18,7 @@
 #[cfg(feature = "system")]
 use std::collections::HashMap;
 #[cfg(feature = "system")]
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 #[cfg(feature = "system")]
 use std::time::{Duration, Instant};
 
@@ -390,6 +390,17 @@ pub struct Sampler {
     /// was attached. A cached answer is not recorded again: the ring is a
     /// record of probes, not of reads.
     ring: Option<crate::ring::Ring>,
+    /// One turnstile per host, so N viewers asking about the same host at the
+    /// same moment cost one probe rather than N.
+    ///
+    /// The cache alone bounds the amplification by `period / ttl` and does not
+    /// remove it: every sweep that starts while the first is still out on the
+    /// wire misses the cache, because nothing has been stored yet. Three faces
+    /// refreshing a fleet on their own timers is exactly that case
+    /// (The architecture says one probe stream, and this is what makes the
+    /// sentence true). The waiter re-reads the cache after its turn, so it
+    /// takes the first probe's answer instead of taking its own.
+    in_flight: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 #[cfg(feature = "system")]
@@ -401,6 +412,7 @@ impl Sampler {
             ttl,
             cache: Mutex::new(HashMap::new()),
             ring: None,
+            in_flight: Mutex::new(HashMap::new()),
         }
     }
 
@@ -472,14 +484,27 @@ impl Sampler {
                 if let Some(cached) = self.cached(&host.name) {
                     return (index, cached);
                 }
+                // The turnstile is taken before the permit, so a second asker
+                // waits on the first host's probe rather than on a slot it
+                // would only use to repeat it.
+                let turnstile = self.turnstile(&host.name);
+                let _turn = turnstile.lock().await;
+                if let Some(cached) = self.cached(&host.name) {
+                    return (index, cached);
+                }
                 let _permit = permits.acquire().await;
                 let sample = match transport.exec(host, &command, None).await {
                     Ok(out) => HostSample::parse(host, &out.stdout),
                     Err(e) => HostSample::unreachable(host, e.to_string()),
                 };
                 self.store(&sample);
-                if let Some(ring) = &self.ring {
-                    let _ = ring.record(&sample);
+                if let Some(ring) = self.ring.clone() {
+                    // Off the async worker: the append may compact, and the
+                    // state root can be a slow or networked `$HOME` —
+                    // which is a stalled runtime thread rather than a slow
+                    // write.
+                    let recorded = sample.clone();
+                    let _ = tokio::task::spawn_blocking(move || ring.record(&recorded)).await;
                 }
                 (index, sample)
             }
@@ -496,11 +521,25 @@ impl Sampler {
             done[index] = Some(sample);
         }
         let samples: Vec<HostSample> = done.into_iter().flatten().collect();
-        if let Some(ring) = &self.ring {
+        if let Some(ring) = self.ring.clone() {
             let summary = crate::ring::SweepSummary::of(&samples, crate::ring::now_unix_ms());
-            let _ = ring.write_summary(&summary);
+            let _ = tokio::task::spawn_blocking(move || ring.write_summary(&summary)).await;
         }
         samples
+    }
+
+    /// The turnstile for one host, created on first use.
+    ///
+    /// Keyed by name and never removed: the key set is the inventory, which is
+    /// bounded by the file the operator wrote.
+    fn turnstile(&self, host: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut in_flight = match self.in_flight.lock() {
+            Ok(map) => map,
+            // A poisoned turnstile map is not a reason to refuse to sample:
+            // the worst case is one duplicated probe.
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        Arc::clone(in_flight.entry(host.to_owned()).or_default())
     }
 
     fn cached(&self, host: &str) -> Option<HostSample> {
@@ -727,6 +766,62 @@ gpu_procs=0
         assert!(!s.reachable);
         assert!(!s.looks_free());
         assert_eq!(s.error.as_deref(), Some("timed out"));
+    }
+
+    /// A transport that counts probes and takes long enough to overlap.
+    #[cfg(feature = "system")]
+    #[derive(Debug, Default)]
+    struct CountingTransport {
+        probes: std::sync::atomic::AtomicUsize,
+    }
+
+    #[cfg(feature = "system")]
+    impl crate::transport::Transport for CountingTransport {
+        fn exec<'a>(
+            &'a self,
+            _host: &'a Host,
+            _command: &'a str,
+            _stdin: Option<&'a [u8]>,
+        ) -> futures::future::BoxFuture<
+            'a,
+            Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
+        > {
+            Box::pin(async move {
+                self.probes
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                Ok(crate::transport::ExecOutcome {
+                    exit: Some(0),
+                    stdout: "uptime_s=1\n".to_owned(),
+                    stderr: String::new(),
+                    truncated: false,
+                })
+            })
+        }
+    }
+
+    #[cfg(feature = "system")]
+    #[tokio::test]
+    async fn two_sweeps_that_overlap_cost_one_probe_per_host() {
+        // The amplification the cache does not remove: a second sweep that
+        // starts while the first is still on the wire finds nothing stored,
+        // because nothing has been stored yet. Three faces on three timers is
+        // exactly this case, and the architecture promises one probe
+        // stream.
+        let sampler = Sampler::new(Duration::from_secs(60));
+        let transport = CountingTransport::default();
+        let hosts = [host("alpha", 1, 0), host("beta", 1, 0)];
+        let (first, second) = tokio::join!(
+            sampler.sample(&transport, &hosts, 4),
+            sampler.sample(&transport, &hosts, 4)
+        );
+        assert_eq!(first.len(), 2);
+        assert_eq!(second.len(), 2);
+        assert_eq!(
+            transport.probes.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "two hosts, two probes, however many faces asked"
+        );
     }
 
     #[cfg(feature = "system")]
