@@ -1034,6 +1034,100 @@ fn a_run_record_replays_with_its_argv_cwd_env_and_set_and_names_the_original() {
 }
 
 #[test]
+fn a_manifest_on_stdin_plans_what_the_same_file_would_and_a_set_narrows_it() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let dir = state_dir().join("submit-stdin");
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = dir.join("sweep.toml");
+    let text = "[manifest]\nname = \"sweep\"\non = \"@work\"\n[matrix]\nseed = [1, 2, 3]\nalgo = [\"ppo\", \"sac\"]\n[job]\ncommand = [\"true\", \"{seed}\", \"{algo}\"]\n";
+    std::fs::write(&manifest, text).unwrap();
+
+    let from_path = spacedeck_with_state(
+        &dir,
+        &["--json", "submit", "--plan", manifest.to_str().unwrap()],
+    );
+    let expected: serde_json::Value = serde_json::from_slice(&from_path.stdout).unwrap();
+    assert_eq!(expected["jobs"].as_array().unwrap().len(), 6);
+
+    // The same document, read from standard input. An agent composing a
+    // manifest had to write a file first.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_spacedeck"))
+        .env("SPACEDECK_CONFIG", config_path())
+        .env("XDG_STATE_HOME", &dir)
+        .args(["--json", "submit", "--plan", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(text.as_bytes())
+        .unwrap();
+    let piped = child.wait_with_output().unwrap();
+    assert_eq!(piped.status.code(), Some(0));
+    let from_stdin: serde_json::Value = serde_json::from_slice(&piped.stdout).unwrap();
+    assert_eq!(
+        from_stdin["jobs"], expected["jobs"],
+        "the same set of points"
+    );
+
+    // One column of the matrix: "seed 3 again", without editing the file.
+    let narrowed = spacedeck_with_state(
+        &dir,
+        &[
+            "--json",
+            "submit",
+            "--plan",
+            manifest.to_str().unwrap(),
+            "--set",
+            "seed=3",
+        ],
+    );
+    let value: serde_json::Value = serde_json::from_slice(&narrowed.stdout).unwrap();
+    let jobs = value["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 2, "one seed, both algorithms");
+    assert!(
+        jobs.iter().all(|job| job["axes"]["seed"] == "3"),
+        "{jobs:?}"
+    );
+
+    // An axis the manifest does not have is refused by name: silently adding
+    // one would plan the sweep the operator was narrowing away from.
+    let refused = spacedeck_with_state(
+        &dir,
+        &[
+            "submit",
+            "--plan",
+            manifest.to_str().unwrap(),
+            "--set",
+            "seeds=3",
+        ],
+    );
+    assert_ne!(refused.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&refused.stderr);
+    assert!(text.contains("no axis \"seeds\""), "{text}");
+    assert!(
+        text.contains("algo, seed"),
+        "it names the axes it has: {text}"
+    );
+}
+
+#[test]
+fn procs_belongs_to_gpus_and_says_so_rather_than_being_ignored() {
+    // `status --procs` parses — the two verbs share one argument type — and a
+    // flag that parses and does nothing is the worst kind of no-op: the
+    // command succeeds and the thing the flag was for never happened.
+    let out = spacedeck(&["status", "--on", "edge", "--procs"]);
+    assert_ne!(out.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(text.contains("belongs to `gpus`"), "{text}");
+}
+
+#[test]
 fn a_one_off_copy_plans_the_transfer_a_written_profile_would_have_made() {
     // `copy` exists so that sending one file to a set does not need a
     // `[sync.<name>]` block first. What makes that safe is that it is the same

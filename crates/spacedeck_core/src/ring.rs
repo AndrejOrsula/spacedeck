@@ -109,6 +109,7 @@ pub const TREND_POINTS: usize = 12;
 /// is using it.
 pub const DEFAULT_IDLE_THRESHOLD: u32 = 5;
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 /// A GPU that stayed idle through a window.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdleGpu {
@@ -258,6 +259,7 @@ pub fn now_unix_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 /// One host's idleness over a window.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdleHost {
@@ -270,6 +272,7 @@ pub struct IdleHost {
     pub idle: Vec<IdleGpu>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 /// What the ring says about a set of hosts over a window.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdleReport {
@@ -519,6 +522,7 @@ mod tests {
             memory_used_mb: None,
             utilization_pct: util,
             temperature_c: 40,
+            uuid: None,
         }
     }
 

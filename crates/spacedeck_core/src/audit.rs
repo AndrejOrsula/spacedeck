@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::contract::Summary;
 
 /// Which interface performed the action.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Face {
@@ -33,6 +34,7 @@ pub enum Face {
     Server,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 /// What an MCP client said about itself when it connected.
 ///
 /// Recorded on every action the client takes, because "does the user's
@@ -65,6 +67,7 @@ pub struct ClientRecord {
     pub capabilities: Vec<String>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 /// One audit record.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AuditEntry {
@@ -118,6 +121,14 @@ pub struct AuditEntry {
     /// Whether the action was only planned.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plan_only: bool,
+    /// Which of the listener's two tokens authorised it.
+    ///
+    /// `"full"` or `"readonly"`, and never the token itself — this file is
+    /// read back by people and by `history`, and a secret in it would be a
+    /// secret in every backup of it. Absent for a face that has no
+    /// token at all, which is every local one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
     /// The MCP client that issued it, when the face was MCP.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client: Option<ClientRecord>,
@@ -191,6 +202,7 @@ impl AuditEntry {
             argv: Vec::new(),
             summary: None,
             plan_only: false,
+            token: None,
             client: None,
             cwd: None,
             env: Vec::new(),
@@ -295,6 +307,15 @@ impl AuditEntry {
     #[must_use]
     pub fn client(mut self, client: ClientRecord) -> Self {
         self.client = Some(client);
+        self
+    }
+
+    /// Names which of a listener's tokens authorised this action.
+    ///
+    /// The name of the token, never the token: `"full"` or `"readonly"`.
+    #[must_use]
+    pub fn token(mut self, name: impl Into<String>) -> Self {
+        self.token = Some(name.into());
         self
     }
 }

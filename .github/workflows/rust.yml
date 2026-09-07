@@ -106,9 +106,18 @@ jobs:
       # Advisories, licences, bans and sources, on every push rather than at
       # release time: a licence problem found the week before publishing is a
       # problem with no cheap answer left.
-      - uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          command: check
+      #
+      # Run natively rather than through `EmbarkStudios/cargo-deny-action`. That
+      # action runs in a musl container whose rustup carries 1.85, so
+      # `rust-toolchain.toml` made it download the pinned 1.90 on every single
+      # run — and that download timed out three pushes in a row on this runner,
+      # failing a gate that had nothing to say about the change. The runner
+      # already has the toolchain; installing the tool once and keeping it is
+      # the version of this that does not depend on the network being kind.
+      - name: cargo-deny, installed once and kept
+        run: command -v cargo-deny >/dev/null || cargo install cargo-deny --locked
+
+      - run: cargo deny --all-features check
 
   wasm:
     runs-on: ubuntu-24.04

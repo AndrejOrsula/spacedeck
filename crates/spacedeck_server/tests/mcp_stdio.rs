@@ -158,7 +158,14 @@ async fn a_client_that_declares_the_tasks_extension_is_recorded_declaring_it() {
     assert_eq!(record["plan_only"], true);
     assert_eq!(record["client"]["name"], "test-client");
     assert_eq!(record["client"]["version"], "0.0.1");
-    assert_eq!(record["client"]["protocol"], "2026-07-28");
+    // The *negotiated* version, which over stdio is the server's own. This
+    // client asks for 2026-07-28 and rmcp 3.1.4's `initialize` echoed the ask
+    // back; 3.2.0 fixed that (its "keep initialize on legacy protocol
+    // versions"), so a handshake with a server advertising 2025-11-25 now
+    // settles there. The record says what the two ends actually speak, which
+    // is the point of recording it. The HTTP face reaches 2026-07-28 through
+    // `server/discover` and `tests/mcp_http.rs` pins that.
+    assert_eq!(record["client"]["protocol"], "2025-11-25");
     assert_eq!(
         record["client"]["extensions"],
         serde_json::json!([TASKS_EXTENSION_ID])
@@ -513,6 +520,217 @@ async fn the_verbs_that_came_late_refuse_what_the_command_line_refuses() {
     .await;
     assert!(text.contains("0000nosuch"), "{text}");
 
+    client.cancel().await.unwrap();
+}
+
+/// The three prompts: listed, rendered, and refused when unnamed.
+#[tokio::test]
+async fn the_prompts_are_listed_and_render_their_arguments() {
+    let (deck, _) = deck("prompts");
+    let client = connect(deck, ProtocolVersion::LATEST, &[]).await;
+
+    let listed = client.list_prompts(None).await.unwrap();
+    let mut names: Vec<&str> = listed.prompts.iter().map(|p| p.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["drain-report", "drift", "triage"]);
+    for prompt in &listed.prompts {
+        assert!(
+            prompt.description.as_ref().is_some_and(|d| !d.is_empty()),
+            "{} has no description, so a client would show a blank command",
+            prompt.name
+        );
+    }
+
+    // The argument reaches the text. A prompt whose placeholders survived into
+    // the rendered message would hand the agent `{hosts}` to run against.
+    let rendered = client
+        .get_prompt(
+            rmcp::model::GetPromptRequestParams::new("drift").with_arguments(
+                serde_json::json!({"hosts": "%gpu"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .await
+        .unwrap();
+    let text = format!("{:?}", rendered.messages);
+    assert!(text.contains("%gpu"), "{text}");
+    assert!(
+        !text.contains("{hosts}"),
+        "the placeholder survived: {text}"
+    );
+    // The default is rendered too, rather than left as a hole.
+    assert!(text.contains("uname -sr"), "{text}");
+
+    // A required argument that is missing is refused by name rather than
+    // rendered as a prompt about nothing.
+    let refused = client
+        .get_prompt(rmcp::model::GetPromptRequestParams::new("drain-report"))
+        .await;
+    assert!(
+        format!("{refused:?}").contains("manifest_id"),
+        "{refused:?}"
+    );
+
+    let unknown = client
+        .get_prompt(rmcp::model::GetPromptRequestParams::new("nosuch"))
+        .await;
+    assert!(
+        format!("{unknown:?}").contains("no prompt named"),
+        "{unknown:?}"
+    );
+
+    client.cancel().await.unwrap();
+}
+
+/// Whether `value` satisfies `schema`, resolving `$ref` against `document`.
+///
+/// A small JSON Schema validator rather than a dependency: these documents use
+/// exactly `type`, `required`, `properties`, `items`, `anyOf` and `$ref`, and a
+/// hundred lines that check those is easier to trust than a crate that checks
+/// three hundred keywords none of which appear here. It is deliberately strict
+/// about the one thing that matters — a required field that is absent, or a
+/// field whose type is not what was advertised — and silent about keywords it
+/// does not implement, which cannot make a wrong document look right because
+/// nothing here emits them.
+fn validates(
+    document: &serde_json::Value,
+    schema: &serde_json::Value,
+    value: &serde_json::Value,
+) -> bool {
+    if let Some(reference) = schema.get("$ref").and_then(|r| r.as_str()) {
+        let Some(name) = reference.strip_prefix("#/$defs/") else {
+            return true;
+        };
+        let Some(target) = document.get("$defs").and_then(|defs| defs.get(name)) else {
+            return true;
+        };
+        return validates(document, target, value);
+    }
+    if let Some(shapes) = schema.get("anyOf").and_then(|a| a.as_array()) {
+        return shapes.iter().any(|shape| validates(document, shape, value));
+    }
+    let type_ok = |name: &str| match name {
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "string" => value.is_string(),
+        "boolean" => value.is_boolean(),
+        "integer" => value.is_i64() || value.is_u64(),
+        "number" => value.is_number(),
+        "null" => value.is_null(),
+        _ => true,
+    };
+    match schema.get("type") {
+        Some(serde_json::Value::String(name)) => {
+            if !type_ok(name) {
+                return false;
+            }
+        }
+        Some(serde_json::Value::Array(names)) => {
+            if !names.iter().filter_map(|n| n.as_str()).any(type_ok) {
+                return false;
+            }
+        }
+        _ => {}
+    }
+    if let Some(required) = schema.get("required").and_then(|r| r.as_array()) {
+        let Some(object) = value.as_object() else {
+            return false;
+        };
+        for name in required.iter().filter_map(|n| n.as_str()) {
+            if !object.contains_key(name) {
+                return false;
+            }
+        }
+    }
+    if let (Some(properties), Some(object)) = (
+        schema.get("properties").and_then(|p| p.as_object()),
+        value.as_object(),
+    ) {
+        for (name, property) in properties {
+            if let Some(held) = object.get(name) {
+                if !validates(document, property, held) {
+                    return false;
+                }
+            }
+        }
+    }
+    if let (Some(items), Some(list)) = (schema.get("items"), value.as_array()) {
+        return list.iter().all(|item| validates(document, items, item));
+    }
+    true
+}
+
+/// Every tool's answer validates against the schema that tool publishes.
+///
+/// Until that change each tool advertised an `outputSchema` of `{}` — a schema that
+/// accepts anything, which is a promise to validate and a refusal to. The
+/// schema is now derived from the type the server builds, and this is what
+/// makes that a checked claim rather than a plausible one.
+#[tokio::test]
+async fn every_answer_validates_against_the_schema_its_tool_publishes() {
+    let (deck, _) = deck("output-schemas");
+    let client = connect(deck, ProtocolVersion::LATEST, &[]).await;
+    let listed = client.list_tools(None).await.unwrap();
+
+    // Every tool, whether or not this test can call it: a tool that publishes
+    // nothing is the failure this whole step was about.
+    for tool in &listed.tools {
+        let schema = tool
+            .output_schema
+            .as_ref()
+            .unwrap_or_else(|| panic!("{} publishes no output schema", tool.name));
+        assert!(
+            schema.contains_key("properties") || schema.contains_key("anyOf"),
+            "{}'s output schema constrains nothing: {schema:?}",
+            tool.name
+        );
+    }
+
+    // The calls this fixture can answer without a fleet. Each is a real
+    // answer, not a fabricated one: `free_slots` reports six unreachable
+    // hosts, `history` reads the trail this server just wrote, and the two
+    // gated calls come back as plans.
+    let calls: Vec<(&str, serde_json::Value)> = vec![
+        ("config_check", serde_json::json!({})),
+        ("doctor", serde_json::json!({"probe": false})),
+        ("free_slots", serde_json::json!({})),
+        ("fleet_status", serde_json::json!({})),
+        ("history", serde_json::json!({})),
+        ("job_status", serde_json::json!({})),
+        ("list_sessions", serde_json::json!({})),
+        ("plans_list", serde_json::json!({})),
+        ("plans_revoke", serde_json::json!({"plan_token": "nosuch"})),
+        (
+            "run",
+            serde_json::json!({"hosts": "@work", "command": ["true"]}),
+        ),
+        (
+            "copy",
+            serde_json::json!({
+                "hosts": "@work",
+                "sources": ["/etc/hostname"],
+                "destination": "~/tmp",
+            }),
+        ),
+    ];
+
+    for (name, arguments) in calls {
+        let tool = listed
+            .tools
+            .iter()
+            .find(|t| t.name == name)
+            .unwrap_or_else(|| panic!("no tool named {name}"));
+        let schema = serde_json::Value::Object((**tool.output_schema.as_ref().unwrap()).clone());
+        let answer = call_json(&client, name, arguments).await;
+        assert!(
+            validates(&schema, &schema, &answer),
+            "{name} answered something its own schema refuses:\n{}\nagainst\n{}",
+            serde_json::to_string_pretty(&answer).unwrap(),
+            serde_json::to_string_pretty(&schema).unwrap(),
+        );
+    }
     client.cancel().await.unwrap();
 }
 

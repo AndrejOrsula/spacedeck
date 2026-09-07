@@ -854,7 +854,8 @@ pub fn plans(json: bool, plans: &[spacedeck::plan::Plan], store: &std::path::Pat
 }
 
 /// Renders the fleet snapshot, or its GPU-focused twin.
-pub fn status(json: bool, samples: &[HostSample], gpus_only: bool, swept: Sweep) {
+pub fn status(json: bool, samples: &[HostSample], view: View, swept: Sweep) {
+    let gpus_only = view.gpus_only;
     if json {
         let body = serde_json::json!({
             "schema": spacedeck::contract::SCHEMA,
@@ -881,8 +882,21 @@ pub fn status(json: bool, samples: &[HostSample], gpus_only: bool, swept: Sweep)
 
     print_header(gpus_only);
     for sample in samples {
-        print_row(sample, gpus_only);
+        print_row(sample, view);
     }
+}
+
+/// Which table is being printed, and how much of it.
+///
+/// One value rather than two booleans threaded through four call sites: the
+/// second one arrived with `gpus --procs` and a third would arrive the same
+/// way.
+#[derive(Debug, Clone, Copy)]
+pub struct View {
+    /// The GPU table rather than the host table.
+    pub gpus_only: bool,
+    /// Name the compute processes under each card.
+    pub procs: bool,
 }
 
 /// What a sweep that kept no rows has to say for itself.
@@ -914,12 +928,33 @@ pub fn print_header(gpus_only: bool) {
     }
 }
 
+/// The processes holding one card, under its row.
+///
+/// Indented rather than columnar: these are a detail of the row above, and a
+/// process list that lined up with the GPU table would read as more cards.
+/// A card with nothing on it prints nothing at all, which is what makes
+/// `--procs` safe to leave on.
+fn print_gpu_processes(s: &HostSample, index: u32) {
+    for process in s.processes.iter().filter(|p| p.gpu == Some(index)) {
+        println!(
+            "                 pid {:<8} {:<10} {:>8}  {}",
+            process.pid,
+            process.user.as_deref().unwrap_or("?"),
+            process
+                .memory_mb
+                .map_or_else(|| "?".to_owned(), |mb| format!("{mb} MiB")),
+            truncate(&process.command, 40),
+        );
+    }
+}
+
 /// One host's row, in either view.
 ///
 /// Every column is a fixed width, which is what makes streaming safe: no row
 /// depends on a later one to know how wide to be, so printing them as they
 /// land produces exactly the table that printing them at the end would.
-pub fn print_row(s: &HostSample, gpus_only: bool) {
+pub fn print_row(s: &HostSample, view: View) {
+    let gpus_only = view.gpus_only;
     if !s.reachable {
         // Kept in the GPU view deliberately: nothing was established about
         // this host, so it is not one of the GPU-less hosts the view omits.
@@ -948,6 +983,9 @@ pub fn print_row(s: &HostSample, gpus_only: bool) {
                 gpu.temperature_c,
                 s.gpu_processes
             );
+            if view.procs {
+                print_gpu_processes(s, gpu.index);
+            }
         }
         return;
     }

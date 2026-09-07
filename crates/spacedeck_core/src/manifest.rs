@@ -308,6 +308,21 @@ pub enum ManifestError {
         /// The manifest name.
         name: String,
     },
+    /// An axis override naming an axis the manifest does not have.
+    ///
+    /// Refused rather than added. `--set seeds=3` on a manifest whose axis is
+    /// `seed` would otherwise plan the whole five-seed sweep *and* a new
+    /// one-point axis nobody asked for — the sweep runs, the results look
+    /// plausible, and the narrowing the operator typed did not happen.
+    #[error("manifest {name:?} has no axis {axis:?}; its axes are {known}")]
+    NoSuchAxis {
+        /// The manifest.
+        name: String,
+        /// The axis that was asked for.
+        axis: String,
+        /// The axes it does have, comma-separated, or `none`.
+        known: String,
+    },
     /// A key the schema accepts and nothing acts on.
     ///
     /// Refused rather than ignored. A manifest key that parses and does nothing
@@ -588,6 +603,40 @@ impl Manifest {
             .map(Vec::len)
             .try_fold(1usize, usize::checked_mul)
             .unwrap_or(usize::MAX)
+    }
+
+    /// Narrows or replaces one matrix axis, as `submit --set seed=3` does.
+    ///
+    /// "5 seeds x 3 algorithms", then "seed 3 again", without editing the
+    /// file: the second run is the same manifest with one axis narrowed, and
+    /// the manifest is the record of what ran. Axes only — `--on`
+    /// already moves placement, and everything else a manifest says is the
+    /// manifest's.
+    ///
+    /// # Errors
+    ///
+    /// [`ManifestError::NoSuchAxis`] for an axis this manifest does not have,
+    /// and [`ManifestError::EmptyAxis`] for an override with no values.
+    pub fn set_axis(&mut self, axis: &str, values: Vec<AxisValue>) -> Result<(), ManifestError> {
+        if values.is_empty() {
+            return Err(ManifestError::EmptyAxis {
+                axis: axis.to_owned(),
+            });
+        }
+        let Some(existing) = self.matrix.get_mut(axis) else {
+            let known = if self.matrix.is_empty() {
+                "none".to_owned()
+            } else {
+                self.matrix.keys().cloned().collect::<Vec<_>>().join(", ")
+            };
+            return Err(ManifestError::NoSuchAxis {
+                name: self.manifest.name.clone(),
+                axis: axis.to_owned(),
+                known,
+            });
+        };
+        *existing = values;
+        Ok(())
     }
 
     /// Expands the matrix into one [`PlannedJob`] per point.

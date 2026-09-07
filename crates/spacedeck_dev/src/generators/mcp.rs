@@ -52,9 +52,66 @@ impl GeneratedDoc for McpReference {
         for tool in &tools {
             render_tool(&mut out, tool)?;
         }
+        render_prompts(&mut out)?;
         render_resources(&mut out)?;
         Ok(out)
     }
+}
+
+/// The prompts, from the same function `prompts/list` answers from.
+///
+/// A client that turns prompts into typed commands shows the description, so a
+/// prompt without one is a command with a blank label: fail closed on it, as
+/// this page does for a tool.
+fn render_prompts(out: &mut String) -> Result<()> {
+    let prompts = spacedeck_server::mcp::prompt_manifest();
+    if prompts.is_empty() {
+        return Err(Error::unclassifiable(
+            GENERATOR,
+            "the face advertises no prompts, which cannot be right".to_owned(),
+        ));
+    }
+    let _ = writeln!(out, "## The prompts\n");
+    let _ = writeln!(
+        out,
+        "Read with `prompts/get`; listed by `prompts/list` from the same table. Each is a \
+         paragraph of instructions naming tools and rails — a client that turns prompts into \
+         commands shows these as the fleet's own verbs.\n"
+    );
+    let _ = writeln!(out, "| Prompt | Arguments | What it asks for |");
+    let _ = writeln!(out, "|--------|-----------|------------------|");
+    for prompt in &prompts {
+        let description = prompt.description.as_deref().unwrap_or_default();
+        if description.is_empty() {
+            return Err(Error::unclassifiable(
+                GENERATOR,
+                format!("prompt {} has no description", prompt.name),
+            ));
+        }
+        let arguments = prompt.arguments.as_ref().map_or_else(
+            || "—".to_owned(),
+            |list| {
+                list.iter()
+                    .map(|argument| {
+                        if argument.required.unwrap_or(false) {
+                            format!("`{}`", argument.name)
+                        } else {
+                            format!("`{}?`", argument.name)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            },
+        );
+        let _ = writeln!(
+            out,
+            "| `{}` | {arguments} | {} |",
+            prompt.name,
+            escape(&description.split_whitespace().collect::<Vec<_>>().join(" ")),
+        );
+    }
+    out.push('\n');
+    Ok(())
 }
 
 /// The resources, from the same function `resources/list` answers from.
@@ -175,6 +232,7 @@ fn render_tool(out: &mut String, tool: &rmcp::model::Tool) -> Result<()> {
         .and_then(serde_json::Value::as_object)
     else {
         let _ = writeln!(out, "Takes no arguments.\n");
+        render_answer(out, tool)?;
         return Ok(());
     };
 
@@ -207,6 +265,91 @@ fn render_tool(out: &mut String, tool: &rmcp::model::Tool) -> Result<()> {
         );
     }
     out.push('\n');
+    render_answer(out, tool)?;
+    Ok(())
+}
+
+/// The shape of what comes back, from the tool's own `outputSchema`.
+///
+/// Every tool published an `outputSchema` of `{}` until that change — a schema that
+/// accepts anything, which is a promise to validate and a refusal to. Now the
+/// schema is derived from the type the server actually builds, and this is that
+/// schema read back: rename a field in `answers.rs` and this table renames with
+/// it, because there is no second document.
+///
+/// A mutating tool's answer is `anyOf` — the plan-then-confirm envelope, or the
+/// result — so its fields are listed per shape. Fails closed on a tool with no
+/// output schema, which is how this stops being true again.
+fn render_answer(out: &mut String, tool: &rmcp::model::Tool) -> Result<()> {
+    let Some(schema) = tool.output_schema.as_deref() else {
+        return Err(Error::unclassifiable(
+            GENERATOR,
+            format!(
+                "tool {} publishes no output schema, so a client cannot know what it answers",
+                tool.name
+            ),
+        ));
+    };
+    let schema = serde_json::Value::Object(schema.clone());
+    let shapes: Vec<&serde_json::Value> = schema
+        .get("anyOf")
+        .and_then(serde_json::Value::as_array)
+        .map_or_else(|| vec![&schema], |list| list.iter().collect());
+
+    let mut rendered = 0usize;
+    let mut body = String::new();
+    for shape in shapes {
+        // An `anyOf` variant is a `$ref` into `$defs`, because that is how
+        // `schemars` renders a named type inside an untagged enum. Following it
+        // is the difference between "one of two shapes" and naming them.
+        let resolved = resolve(&schema, shape);
+        let Some(properties) = resolved
+            .get("properties")
+            .and_then(serde_json::Value::as_object)
+        else {
+            continue;
+        };
+        if properties.is_empty() {
+            continue;
+        }
+        rendered += 1;
+        let _ = writeln!(body, "| Field | Type | What it holds |");
+        let _ = writeln!(body, "|-------|------|---------------|");
+        for (name, property) in properties {
+            let doc = property
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let _ = writeln!(
+                body,
+                "| `{name}` | `{}` | {} |",
+                escape(&type_of(property)),
+                escape(&doc.split_whitespace().collect::<Vec<_>>().join(" ")),
+            );
+        }
+        body.push('\n');
+    }
+    if rendered == 0 {
+        return Err(Error::unclassifiable(
+            GENERATOR,
+            format!(
+                "tool {}'s output schema names no fields, so it constrains nothing",
+                tool.name
+            ),
+        ));
+    }
+    if rendered > 1 {
+        // The first shape of a mutating tool is always the gate's, because
+        // that is one of the two things the call means rather than an error.
+        let _ = writeln!(
+            out,
+            "Answers one of these shapes. The plan-then-confirm envelope is one of them: a \
+             mutating call either returns a token to confirm with or the thing itself.\n"
+        );
+    } else {
+        let _ = writeln!(out, "Answers:\n");
+    }
+    out.push_str(&body);
     Ok(())
 }
 
@@ -274,6 +417,27 @@ fn with_items(schema: &serde_json::Value, name: &str) -> String {
         || "array".to_owned(),
         |items| format!("array of {}", type_of(items)),
     )
+}
+
+/// Follows a `$ref` into the document's own `$defs`.
+///
+/// One level, which is all `schemars` produces for a named type in an untagged
+/// enum. A reference that names nothing resolves to itself, so the caller sees
+/// a shape with no fields rather than a panic.
+fn resolve<'a>(
+    document: &'a serde_json::Value,
+    shape: &'a serde_json::Value,
+) -> &'a serde_json::Value {
+    let Some(reference) = shape.get("$ref").and_then(serde_json::Value::as_str) else {
+        return shape;
+    };
+    let Some(name) = reference.strip_prefix("#/$defs/") else {
+        return shape;
+    };
+    document
+        .get("$defs")
+        .and_then(|defs| defs.get(name))
+        .unwrap_or(shape)
 }
 
 /// Escapes what a Markdown table cell cannot hold literally.

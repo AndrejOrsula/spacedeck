@@ -46,8 +46,23 @@ df -P -k "$HOME" 2>/dev/null | tail -1 | awk '{print "disk_total="$2; print "dis
 # `gpu=index, name, total, used, util, temp` shape, so the parser never learns
 # what made a line.
 if command -v nvidia-smi >/dev/null 2>&1; then
-  nvidia-smi --query-gpu=index,name,memory.total,memory.used,utilization.gpu,temperature.gpu --format=csv,noheader,nounits 2>/dev/null | sed 's/^/gpu=/'
-  echo "gpu_procs=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | grep -c . )"
+  nvidia-smi --query-gpu=index,name,memory.total,memory.used,utilization.gpu,temperature.gpu,uuid --format=csv,noheader,nounits 2>/dev/null | sed 's/^/gpu=/'
+  # The compute processes, and then one `ps` for every pid at once. Who holds a
+  # card is the question `strict_gpu` answers mechanically and nobody could ask
+  # by name; the driver knows the pid and the memory, and only the host
+  # knows whose process it is.
+  apps=$(nvidia-smi --query-compute-apps=gpu_uuid,pid,used_gpu_memory,process_name --format=csv,noheader,nounits 2>/dev/null)
+  echo "gpu_procs=$(printf '%s' "$apps" | grep -c .)"
+  pids=$(printf '%s\n' "$apps" | awk -F, 'NF>1 {gsub(/ /,"",$2); if ($2 != "") print $2}' | tr '\n' ',' | sed 's/,$//')
+  if [ -n "$pids" ]; then
+    owners=$(ps -o pid=,user= -p "$pids" 2>/dev/null | awk '{print $1"="$2}')
+    printf '%s\n' "$apps" | while IFS= read -r row; do
+      [ -n "$row" ] || continue
+      pid=$(printf '%s' "$row" | awk -F, '{gsub(/ /,"",$2); print $2}')
+      who=$(printf '%s\n' "$owners" | awk -F= -v p="$pid" '$1 == p {print $2}')
+      echo "gpu_proc=$row, $who"
+    done
+  fi
 fi
 "#;
 
@@ -92,6 +107,69 @@ pub struct GpuSample {
     pub utilization_pct: u32,
     /// Temperature in degrees Celsius.
     pub temperature_c: u32,
+    /// The driver's own identifier for this card.
+    ///
+    /// Carried because it is the only thing that ties a compute process to a
+    /// card: `--query-compute-apps` reports the GPU's UUID and not its index,
+    /// and a host with two cards would otherwise attribute every process to
+    /// whichever one sorted first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
+}
+
+/// One compute process holding a GPU.
+///
+/// Includes processes spacedeck did not start, which is the whole point: on a
+/// shared machine the question before submitting is "whose job is that, and
+/// how much memory does it hold". `gpu_processes` counted them;
+/// this says who.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GpuProcess {
+    /// Index of the card it is on, where the UUID matched one this sample saw.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<u32>,
+    /// Process id on that host.
+    pub pid: u32,
+    /// The user the process belongs to, where `ps` could say.
+    ///
+    /// Absent rather than guessed: a process owned by another user is exactly
+    /// the case this exists for, and `ps` on a locked-down host may refuse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// The process name the driver reports, which is a path on most systems.
+    pub command: String,
+    /// GPU memory it holds, in mebibytes, where the driver said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mb: Option<u64>,
+}
+
+impl GpuProcess {
+    /// Parses one `gpu_proc=` row: `uuid, pid, used_memory, name, user`.
+    ///
+    /// The user is appended by the probe rather than reported by the driver,
+    /// so it is the one field that may be an empty cell — and a missing one is
+    /// `None`, not `""`.
+    fn parse(row: &str) -> Option<(Option<String>, Self)> {
+        let cells: Vec<&str> = row.split(',').map(str::trim).collect();
+        if cells.len() < 4 {
+            return None;
+        }
+        let uuid = (!cells[0].is_empty()).then(|| cells[0].to_owned());
+        Some((
+            uuid,
+            Self {
+                gpu: None,
+                pid: cells[1].parse().ok()?,
+                user: cells
+                    .get(4)
+                    .filter(|user| !user.is_empty())
+                    .map(|user| (*user).to_owned()),
+                command: cells[3].to_owned(),
+                memory_mb: cells[2].parse().ok(),
+            },
+        ))
+    }
 }
 
 impl GpuSample {
@@ -108,6 +186,10 @@ impl GpuSample {
             memory_used_mb: cells[3].parse().ok(),
             utilization_pct: cells[4].parse().unwrap_or(0),
             temperature_c: cells[5].parse().unwrap_or(0),
+            uuid: cells
+                .get(6)
+                .filter(|uuid| !uuid.is_empty())
+                .map(|uuid| (*uuid).to_owned()),
         })
     }
 }
@@ -147,6 +229,12 @@ pub struct HostSample {
     /// that looks free to the scheduler may be occupied by a colleague.
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub gpu_processes: usize,
+    /// Who those processes belong to, where the host would say.
+    ///
+    /// Kept beside the count rather than replacing it: the count is what the
+    /// scheduler reads, and it stays right on a host whose `ps` refused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub processes: Vec<GpuProcess>,
     /// Configured schedulable capacity, carried through for the table.
     pub slots: u32,
     /// Why the host did not answer.
@@ -176,6 +264,10 @@ impl HostSample {
             slots: host.slots,
             ..Self::default()
         };
+        // The processes arrive with a card's UUID and are attached to an index
+        // afterwards, because the driver reports them in a separate query and
+        // the `gpu=` rows may not have been read yet when one arrives.
+        let mut by_uuid: Vec<(Option<String>, GpuProcess)> = Vec::new();
         for line in stdout.lines() {
             let Some((key, value)) = line.split_once('=') else {
                 continue;
@@ -207,9 +299,27 @@ impl HostSample {
                     }
                 }
                 "gpu_procs" => sample.gpu_processes = value.trim().parse().unwrap_or(0),
+                "gpu_proc" => {
+                    if let Some((uuid, process)) = GpuProcess::parse(value) {
+                        by_uuid.push((uuid, process));
+                    }
+                }
                 _ => {}
             }
         }
+        for (uuid, mut process) in by_uuid {
+            process.gpu = uuid.and_then(|uuid| {
+                sample
+                    .gpus
+                    .iter()
+                    .find(|gpu| gpu.uuid.as_deref() == Some(uuid.as_str()))
+                    .map(|gpu| gpu.index)
+            });
+            sample.processes.push(process);
+        }
+        // By card, then by pid: a table an operator reads down, and an order
+        // that does not change between two samples of the same machine.
+        sample.processes.sort_by_key(|p| (p.gpu, p.pid));
         sample
     }
 
@@ -462,6 +572,67 @@ gpu_procs=1
         assert_eq!(gpu.memory_used_mb, Some(7_242));
         assert_eq!(gpu.utilization_pct, 38);
         assert_eq!(gpu.temperature_c, 52);
+    }
+
+    /// A shared machine with two cards and two foreign processes on them.
+    ///
+    /// Written as the probe emits it, `ps`'s answer already appended to each
+    /// row. The second card has no process, and neither process is ours —
+    /// which is the case `strict_gpu` refuses mechanically and nobody could
+    /// ask about by name.
+    const SHARED_HOST: &str = "\
+mem_total=65520348
+gpu=0, NVIDIA GeForce RTX 4090, 24564, 21000, 97, 71, GPU-aaaa
+gpu=1, NVIDIA GeForce RTX 4090, 24564, 512, 3, 41, GPU-bbbb
+gpu_procs=2
+gpu_proc=GPU-aaaa, 31145, 18000, /usr/bin/python3, ada
+gpu_proc=GPU-aaaa, 4021, 2400, /opt/conda/bin/python, kwame
+";
+
+    #[test]
+    fn the_processes_holding_a_card_are_named_with_their_user_and_memory() {
+        let s = HostSample::parse(&host("lab01", 2, 2), SHARED_HOST);
+        assert_eq!(s.gpu_processes, 2, "the count stays what it was");
+        assert_eq!(s.processes.len(), 2);
+        // Attached to a card by the driver's UUID, not by position: card 1 has
+        // nothing on it, and attributing either process to it would be a
+        // confident wrong answer about where the memory went.
+        assert!(s.processes.iter().all(|p| p.gpu == Some(0)));
+        let first = &s.processes[0];
+        assert_eq!(first.pid, 4021);
+        assert_eq!(first.user.as_deref(), Some("kwame"));
+        assert_eq!(first.command, "/opt/conda/bin/python");
+        assert_eq!(first.memory_mb, Some(2400));
+        assert_eq!(s.processes[1].user.as_deref(), Some("ada"));
+        assert_eq!(s.gpus[1].uuid.as_deref(), Some("GPU-bbbb"));
+    }
+
+    #[test]
+    fn a_process_whose_owner_ps_would_not_say_is_still_reported() {
+        // A locked-down host answers `ps` with nothing for another user's pid.
+        // The process is the fact that matters; the missing name is absent
+        // rather than filled in with a guess.
+        let s = HostSample::parse(
+            &host("lab01", 1, 1),
+            "gpu=0, A100, 40536, 30000, 88, 60, GPU-cccc\ngpu_procs=1\ngpu_proc=GPU-cccc, 991, 30000, python, \n",
+        );
+        assert_eq!(s.processes.len(), 1);
+        assert_eq!(s.processes[0].user, None);
+        assert_eq!(s.processes[0].memory_mb, Some(30_000));
+    }
+
+    #[test]
+    fn a_host_without_nvidia_smi_samples_exactly_as_it_did() {
+        // The GPU section is capability-gated, and this is the check
+        // that adding a process query did not put a key on a host that has no
+        // GPU to run the query on.
+        let s = HostSample::parse(&host("vps1", 1, 0), "uptime=100\nmem_total=2048\n");
+        assert!(s.gpus.is_empty());
+        assert_eq!(s.gpu_processes, 0);
+        assert!(s.processes.is_empty());
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(!json.contains("processes"), "{json}");
+        assert!(!json.contains("gpu"), "{json}");
     }
 
     #[test]

@@ -104,6 +104,7 @@ pub enum By {
     Host,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 /// One row of a total.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TallyRow {

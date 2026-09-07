@@ -14,7 +14,10 @@ categories.workspace = true
 [features]
 default = ["mcp", "http", "mcp-http"]
 # The stdio MCP face.
-mcp = ["dep:rmcp", "dep:schemars"]
+# `schemars` is not optional: the answer types in `answers` are the output
+# schema every MCP tool publishes, and `state`'s gate returns one of them, so
+# it is needed wherever this crate is.
+mcp = ["dep:rmcp"]
 # The REST/WebSocket API and the cockpit bundle.
 http = ["dep:axum", "dep:futures", "dep:tower", "dep:tower-http"]
 # MCP over streamable HTTP at `/mcp`, so a remote agent gets the same tool
@@ -22,14 +25,14 @@ http = ["dep:axum", "dep:futures", "dep:tower", "dep:tower-http"]
 mcp-http = ["mcp", "http", "rmcp/transport-streamable-http-server"]
 
 [dependencies]
-spacedeck = { workspace = true, features = ["system"] }
+spacedeck = { workspace = true, features = ["system", "schema"] }
 axum = { workspace = true, optional = true }
 # The event stream's socket is split so it can be read and written at once: a
 # subscription that never reads is a subscription that cannot be closed, and
 # cannot take the token a browser has no other way to send.
 futures = { workspace = true, optional = true }
 rmcp = { workspace = true, optional = true, features = ["server", "transport-io", "macros"] }
-schemars = { workspace = true, optional = true }
+schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

@@ -28,11 +28,13 @@
 //! stubbed: a tool that exists and does nothing is worse for an agent than a
 //! tool that is absent, because absence is discoverable and a lie is not.
 
+pub mod answers;
 #[cfg(feature = "http")]
 pub mod http;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 #[cfg(feature = "mcp")]
+pub mod prompts;
 pub mod resources;
 pub mod state;
 

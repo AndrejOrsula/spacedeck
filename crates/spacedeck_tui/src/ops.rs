@@ -429,6 +429,10 @@ pub trait FleetOps: Threadsafe {
     }
 
     /// What the capability probe says about one host, as label and value.
+    ///
+    /// The rows are `(label, value)` rather than a struct because the two
+    /// backends learn different things about a host and this pane prints
+    /// whatever it is given.
     fn host_detail<'a>(
         &'a self,
         host: &'a str,
@@ -609,6 +613,38 @@ pub trait FleetOps: Threadsafe {
     fn refresh_interval(&self) -> std::time::Duration {
         std::time::Duration::from_secs(5)
     }
+}
+
+/// The processes holding this host's GPUs, as host-detail rows.
+///
+/// One rendering for both backends: the native one samples the host itself and
+/// the remote one reads the server's sample, and a detail pane that described
+/// the same processes two ways would be two panes.
+///
+/// A host with no GPU, or one whose cards are free, contributes nothing —
+/// which is what makes this safe to call unconditionally.
+#[must_use]
+pub fn gpu_process_rows(sample: &spacedeck::telemetry::HostSample) -> Vec<(String, String)> {
+    sample
+        .processes
+        .iter()
+        .map(|process| {
+            (
+                match process.gpu {
+                    Some(index) => format!("gpu {index} pid {}", process.pid),
+                    None => format!("gpu ? pid {}", process.pid),
+                },
+                format!(
+                    "{} {} {}",
+                    process.user.as_deref().unwrap_or("?"),
+                    process
+                        .memory_mb
+                        .map_or_else(|| "?".to_owned(), |mb| format!("{mb} MiB")),
+                    process.command,
+                ),
+            )
+        })
+        .collect()
 }
 
 /// The sentence a backend gives for something it cannot do.
@@ -1344,6 +1380,16 @@ mod native {
                     // where a detail view should be.
                     Err(error) => facts.push(("probe".to_owned(), error.to_string())),
                 }
+                // Who is on the card, from the sweep this cockpit is already
+                // running: the question before asking for a machine's GPUs is
+                // whether somebody else is on it.
+                let sampled = self
+                    .sampler
+                    .sample(self.transport.as_ref(), std::slice::from_ref(entry), 1)
+                    .await;
+                if let Some(sample) = sampled.first() {
+                    facts.extend(super::gpu_process_rows(sample));
+                }
                 Ok(facts)
             })
         }
@@ -2061,3 +2107,58 @@ tags = ["no-exec"]
 
 #[cfg(feature = "native")]
 pub use native::NativeOps;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::gpu_process_rows;
+    use spacedeck::telemetry::{GpuProcess, HostSample};
+
+    #[test]
+    fn the_detail_pane_names_who_is_holding_each_card() {
+        let sample = HostSample {
+            host: "lab01".to_owned(),
+            reachable: true,
+            gpu_processes: 2,
+            processes: vec![
+                GpuProcess {
+                    gpu: Some(0),
+                    pid: 4021,
+                    user: Some("kwame".to_owned()),
+                    command: "/opt/conda/bin/python".to_owned(),
+                    memory_mb: Some(2400),
+                },
+                // The owner `ps` would not say, which is exactly the case this
+                // exists for: another user's process on a shared machine.
+                GpuProcess {
+                    gpu: Some(1),
+                    pid: 991,
+                    user: None,
+                    command: "python".to_owned(),
+                    memory_mb: None,
+                },
+            ],
+            ..HostSample::default()
+        };
+        let rows = gpu_process_rows(&sample);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, "gpu 0 pid 4021");
+        assert!(rows[0].1.contains("kwame"), "{rows:?}");
+        assert!(rows[0].1.contains("2400 MiB"), "{rows:?}");
+        assert_eq!(rows[1].0, "gpu 1 pid 991");
+        assert!(rows[1].1.starts_with("? ?"), "{rows:?}");
+    }
+
+    #[test]
+    fn a_host_with_nothing_on_its_cards_adds_no_rows() {
+        // What makes this safe to call for every host: a GPU-less machine is a
+        // first-class member of the fleet and its detail pane says nothing
+        // about GPUs at all.
+        let sample = HostSample {
+            host: "vps1".to_owned(),
+            reachable: true,
+            ..HostSample::default()
+        };
+        assert!(gpu_process_rows(&sample).is_empty());
+    }
+}

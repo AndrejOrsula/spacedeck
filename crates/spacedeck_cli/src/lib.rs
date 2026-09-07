@@ -572,6 +572,16 @@ struct ServeArgs {
     #[arg(long, value_name = "TOKEN")]
     token: Option<String>,
 
+    /// A second token that opens the reads and nothing else.
+    ///
+    /// Prefer `SPACEDECK_SERVE_READONLY_TOKEN`, for the reason above. This is
+    /// the token to give a phone: it authorises the `GET` routes,
+    /// `resources/read` and the tools that declare themselves read-only, and
+    /// every mutating route and tool refuses it with a reason. The audit trail
+    /// names which token acted, so a record can be told from the operator's.
+    #[arg(long, value_name = "TOKEN")]
+    readonly_token: Option<String>,
+
     /// Directory holding the browser cockpit bundle.
     ///
     /// Build one with `cargo dev build-cockpit`. Without it the page says so
@@ -598,6 +608,9 @@ struct McpArgs {
     stdio: bool,
 }
 
+// Flags are bools by nature here, and grouping them would only move the
+// argument names a level down from where clap reads them.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Args)]
 struct StatusArgs {
     /// Host-set expression. Defaults to `@all`.
@@ -634,6 +647,17 @@ struct StatusArgs {
     /// sweeps that were run.
     #[arg(long, value_name = "DURATION", conflicts_with_all = ["watch", "free", "last"])]
     idle: Option<String>,
+
+    /// Name the processes holding each GPU: pid, user, command and memory.
+    ///
+    /// `gpus` only. Read from the same sweep as the table above — one
+    /// `nvidia-smi --query-compute-apps` and one `ps` per host, in the probe
+    /// that was already running — so it costs no extra round trip. Includes
+    /// processes spacedeck did not start, which is the point: `strict_gpu`
+    /// refuses a slot when a foreign process holds the card, and this is how
+    /// to see whose it is. A host with no GPU prints nothing.
+    #[arg(long, conflicts_with_all = ["idle", "last"])]
+    procs: bool,
 
     /// Utilisation at or under this percentage counts as idle.
     #[arg(long, value_name = "PCT", default_value_t = spacedeck::ring::DEFAULT_IDLE_THRESHOLD)]
@@ -1096,6 +1120,21 @@ async fn cmd_serve(cli: &Cli, args: &ServeArgs) -> Result<ExitCode, String> {
         .filter(|t| !t.is_empty())
         .or_else(|| args.token.clone())
         .unwrap_or_default();
+    // The second token, which opens the reads and nothing else. The same
+    // string for both would be a read-only token that authorises everything,
+    // which is the one configuration nobody means.
+    let readonly_token = std::env::var("SPACEDECK_SERVE_READONLY_TOKEN")
+        .ok()
+        .filter(|t| !t.is_empty())
+        .or_else(|| args.readonly_token.clone())
+        .filter(|t| !t.is_empty());
+    if readonly_token.as_deref() == Some(token.as_str()) {
+        return Err(
+            "the read-only token is the same string as the full one, so it would authorise \
+             everything; use a different value or drop it"
+                .to_owned(),
+        );
+    }
     let (config, inventory) = load(cli)?;
     let transport = transport(&config, false);
     let plans = spacedeck::plan::PlanStore::discover()
@@ -1114,6 +1153,7 @@ async fn cmd_serve(cli: &Cli, args: &ServeArgs) -> Result<ExitCode, String> {
     let options = spacedeck_server::ServeOptions {
         addr,
         token,
+        readonly_token,
         allow_public_bind: args.allow_public_bind,
         cockpit_dir: args.cockpit.clone(),
     };
@@ -1130,6 +1170,12 @@ async fn cmd_serve(cli: &Cli, args: &ServeArgs) -> Result<ExitCode, String> {
         // know that rather than infer it from "every request".
         println!("           every API request needs `Authorization: Bearer <token>`");
         println!("           the cockpit bundle and /health are served without one");
+        if options.readonly_token.is_some() {
+            println!(
+                "           a second token is configured: it reads the fleet and cannot run \
+                 on it"
+            );
+        }
         // The phone's way in: scan, open, install. Only on a terminal, where
         // the blocks render; in a log they would be noise.
         if std::io::IsTerminal::is_terminal(&std::io::stdout()) {
@@ -1667,6 +1713,16 @@ async fn cmd_status(cli: &Cli, args: &StatusArgs, gpus_only: bool) -> Result<Exi
     // depends on a later one to know how wide to be. It is deliberately not
     // done when a filter has to see the whole sweep first, and never for
     // `--json`, whose array stays in the fleet's order.
+    if args.procs && !gpus_only {
+        return Err(
+            "--procs belongs to `gpus`: it is a table of the processes holding each card"
+                .to_owned(),
+        );
+    }
+    let view = output::View {
+        gpus_only,
+        procs: args.procs,
+    };
     let streaming = !cli.json && !args.free;
     if streaming {
         output::print_header(gpus_only);
@@ -1681,7 +1737,7 @@ async fn cmd_status(cli: &Cli, args: &StatusArgs, gpus_only: bool) -> Result<Exi
                 // view a host with no cards is absent, but an unreachable one
                 // established nothing and stays.
                 if streaming && !(gpus_only && sample.reachable && sample.gpus.is_empty()) {
-                    output::print_row(sample, gpus_only);
+                    output::print_row(sample, view);
                 }
             },
         )
@@ -1711,7 +1767,7 @@ async fn cmd_status(cli: &Cli, args: &StatusArgs, gpus_only: bool) -> Result<Exi
             output::empty_sweep(swept);
         }
     } else {
-        output::status(cli.json, &taken, gpus_only, swept);
+        output::status(cli.json, &taken, view, swept);
     }
     Ok(swept.exit_code())
 }
@@ -2576,6 +2632,9 @@ async fn cmd_replay(cli: &Cli, args: &HistoryArgs, id: &str) -> Result<ExitCode,
             }
             let submit = job_cmds::SubmitArgs {
                 manifest,
+                // A replay repeats what ran, and what ran is the manifest the
+                // record names: narrowing it here would replay something else.
+                set: Vec::new(),
                 drain: false,
                 plan: args.plan,
                 allow_degraded: false,

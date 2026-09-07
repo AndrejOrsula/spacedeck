@@ -21,6 +21,14 @@
 //! timing oracle on a fleet controller is worth the four lines it costs to
 //! avoid.
 //!
+//! There may be a second token, and it is the one to give a phone. The
+//! read-only token authorises the `GET` routes, `resources/read` and the tools
+//! that declare themselves read-only; every mutating route answers it 403 with
+//! the reason, and every mutating tool refuses it by name. The two are not
+//! interchangeable in the trail either: each record says which token acted, so
+//! a fleet with a phone on it can tell the phone from the operator. Which token
+//! a device gets is the operator's decision; this makes the decision possible.
+//!
 //! # What is deliberately not here
 //!
 //! No TLS. PWA installation needs a secure context on both Android and iOS, and
@@ -42,7 +50,7 @@ use serde_json::json;
 use spacedeck::audit::{AuditEntry, Face};
 use spacedeck::job::JobId;
 
-use crate::state::{FaceError, Spacedeck};
+use crate::state::{FaceError, Grant, Spacedeck};
 
 /// How the listener is configured.
 #[derive(Debug, Clone)]
@@ -51,6 +59,15 @@ pub struct ServeOptions {
     pub addr: SocketAddr,
     /// The bearer token every request must carry.
     pub token: String,
+    /// A second token that authorises reads and nothing else.
+    ///
+    /// The listener reaches every host in the inventory, and the phone that
+    /// installed the cockpit from a QR code carries whichever token it was
+    /// given. This is the one to give it: it opens the `GET` routes,
+    /// `resources/read` and the tools that declare themselves read-only, and
+    /// every mutating route and tool refuses it with a reason. Which token the
+    /// phone gets is the operator's choice; this makes the choice possible.
+    pub readonly_token: Option<String>,
     /// Whether the caller knowingly asked for a non-loopback, non-private bind.
     pub allow_public_bind: bool,
     /// Directory holding the browser bundle, when one has been built.
@@ -124,6 +141,7 @@ pub fn secrets_match(offered: &str, expected: &str) -> bool {
 struct Api {
     deck: Spacedeck,
     token: Arc<String>,
+    readonly_token: Arc<Option<String>>,
 }
 
 impl IntoResponse for FaceError {
@@ -147,30 +165,71 @@ impl IntoResponse for FaceError {
     }
 }
 
-/// Whether the request carries the right bearer token.
+/// Which token the request carries, if either.
 ///
 /// Returns the refusal rather than a bool so no caller can forget to build one,
 /// and boxed because a `Response` is large and this is not a hot path.
-fn authorised(headers: &HeaderMap, token: &str) -> Result<(), Box<Response>> {
+fn authorised(headers: &HeaderMap, api: &Api) -> Result<Grant, Box<Response>> {
+    match grant_of(headers, api) {
+        Some(grant) => Ok(grant),
+        None => Err(Box::new(
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({
+                    "schema": spacedeck::contract::SCHEMA,
+                    "ok": false,
+                    "error": "a valid bearer token is required",
+                })),
+            )
+                .into_response(),
+        )),
+    }
+}
+
+/// [`authorised`], for a route that changes something.
+///
+/// The read-only token is refused here with 403 and a reason rather than 401:
+/// the caller is authenticated and this is not what its token is for, and
+/// telling it to try another token would be telling it to guess.
+fn authorised_to_mutate(headers: &HeaderMap, api: &Api) -> Result<(), Box<Response>> {
+    let grant = authorised(headers, api)?;
+    if grant.may_mutate() {
+        return Ok(());
+    }
+    Err(Box::new(
+        (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "schema": spacedeck::contract::SCHEMA,
+                "ok": false,
+                "error": "this is the read-only token: it opens the GET routes and the \
+                          read-only tools, and this route changes something on the fleet",
+            })),
+        )
+            .into_response(),
+    ))
+}
+
+/// Which of the listener's tokens the request presented.
+///
+/// Both comparisons run whichever matches, so the answer does not depend on
+/// which token was tried first — the same reason the comparison itself is
+/// constant-time.
+fn grant_of(headers: &HeaderMap, api: &Api) -> Option<Grant> {
     let offered = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
         .unwrap_or("");
-    if secrets_match(offered, token) {
-        return Ok(());
+    if secrets_match(offered, &api.token) {
+        return Some(Grant::Full);
     }
-    Err(Box::new(
-        (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({
-                "schema": spacedeck::contract::SCHEMA,
-                "ok": false,
-                "error": "a valid bearer token is required",
-            })),
-        )
-            .into_response(),
-    ))
+    match api.readonly_token.as_deref() {
+        Some(readonly) if !readonly.is_empty() && secrets_match(offered, readonly) => {
+            Some(Grant::ReadOnly)
+        }
+        _ => None,
+    }
 }
 
 /// Query parameters shared by the read endpoints.
@@ -362,15 +421,37 @@ pub fn router(deck: Spacedeck, token: String) -> Router {
     router_with_cockpit(deck, token, None)
 }
 
+/// Builds the router with both tokens.
+///
+/// Public so a test can present each of them without opening a socket.
+pub fn router_with_tokens(
+    deck: Spacedeck,
+    token: String,
+    readonly_token: Option<String>,
+    cockpit_dir: Option<std::path::PathBuf>,
+) -> Router {
+    build_router(deck, token, readonly_token, cockpit_dir)
+}
+
 /// Builds the router, optionally serving a built cockpit bundle from disk.
 pub fn router_with_cockpit(
     deck: Spacedeck,
     token: String,
     cockpit_dir: Option<std::path::PathBuf>,
 ) -> Router {
+    build_router(deck, token, None, cockpit_dir)
+}
+
+fn build_router(
+    deck: Spacedeck,
+    token: String,
+    readonly_token: Option<String>,
+    cockpit_dir: Option<std::path::PathBuf>,
+) -> Router {
     let api = Api {
         deck,
         token: Arc::new(token),
+        readonly_token: Arc::new(readonly_token),
     };
     let mut router = Router::new();
     for (path, content_type, body) in SHELL {
@@ -437,7 +518,29 @@ pub fn router_with_cockpit(
         .route("/api/v1/wake", post(wake))
         .with_state(api.clone());
 
+    // Every request passes here on its way in, so the audit trail can say
+    // which token acted without each handler remembering to. It refuses
+    // nothing: the handlers own that, and a layer that answered 401 first
+    // would also answer it for `/health` and for the cockpit bundle.
+    let router = router.layer(axum::middleware::from_fn_with_state(
+        api.clone(),
+        note_grant,
+    ));
     mount_mcp(router, api)
+}
+
+/// Puts the request's grant in scope for whatever it goes on to record.
+async fn note_grant(
+    State(api): State<Api>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    match grant_of(request.headers(), &api) {
+        Some(grant) => crate::state::GRANT.scope(grant, next.run(request)).await,
+        // No token, or one this listener does not know: the handler refuses
+        // it, and there is no grant to name in a record that will not exist.
+        None => next.run(request).await,
+    }
 }
 
 /// Mounts the MCP tool catalog at `/mcp`, when the feature is on.
@@ -474,10 +577,17 @@ async fn guard_mcp(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    if let Err(response) = authorised(request.headers(), &api.token) {
-        return *response;
-    }
-    next.run(request).await
+    let grant = match authorised(request.headers(), &api) {
+        Ok(grant) => grant,
+        Err(response) => return *response,
+    };
+    // Into the request rather than into a task-local: the MCP service runs the
+    // tool call on a task of its own, and rmcp carries the request's parts
+    // into the call's context, so this is the one place the decision survives
+    // to where the tool is refused.
+    let mut request = request;
+    request.extensions_mut().insert(grant);
+    crate::state::GRANT.scope(grant, next.run(request)).await
 }
 
 #[cfg(not(feature = "mcp-http"))]
@@ -504,7 +614,7 @@ async fn health() -> impl IntoResponse {
 /// verb and flag, which is a map of the surface, and a map is for the holder
 /// of the key.
 async fn schema(State(api): State<Api>, headers: HeaderMap) -> Response {
-    if let Err(response) = authorised(&headers, &api.token) {
+    if let Err(response) = authorised(&headers, &api) {
         return *response;
     }
     api.deck.note_usage(Face::Server, "schema");
@@ -529,7 +639,7 @@ async fn schema(State(api): State<Api>, headers: HeaderMap) -> Response {
 /// — and the browser cockpit, which has no local config at all, showed an empty
 /// tab. Same views, two targets, different answers.
 async fn sync_profiles(State(api): State<Api>, headers: HeaderMap) -> Response {
-    if let Err(response) = authorised(&headers, &api.token) {
+    if let Err(response) = authorised(&headers, &api) {
         return *response;
     }
     let profiles: Vec<_> = api
@@ -568,7 +678,7 @@ async fn fleet(
     headers: HeaderMap,
     Query(query): Query<HostsQuery>,
 ) -> Response {
-    if let Err(response) = authorised(&headers, &api.token) {
+    if let Err(response) = authorised(&headers, &api) {
         return *response;
     }
     let hosts = match api.deck.hosts(query.hosts.as_deref().unwrap_or("@all")) {
@@ -618,7 +728,7 @@ async fn jobs(
     headers: HeaderMap,
     Query(query): Query<HostsQuery>,
 ) -> Response {
-    if let Err(response) = authorised(&headers, &api.token) {
+    if let Err(response) = authorised(&headers, &api) {
         return *response;
     }
     let hosts = match api.deck.hosts(query.hosts.as_deref().unwrap_or("@all")) {
@@ -702,7 +812,7 @@ async fn logs(
     Path(id): Path<String>,
     Query(query): Query<LogQuery>,
 ) -> Response {
-    if let Err(response) = authorised(&headers, &api.token) {
+    if let Err(response) = authorised(&headers, &api) {
         return *response;
     }
     let Ok(job) = JobId::parse(&id) else {
@@ -770,7 +880,7 @@ async fn logs(
 /// answered with a plan and a token rather than executed, and the same token is
 /// spendable from any face because the plan store is shared.
 async fn run(State(api): State<Api>, headers: HeaderMap, Json(body): Json<RunBody>) -> Response {
-    if let Err(response) = authorised(&headers, &api.token) {
+    if let Err(response) = authorised_to_mutate(&headers, &api) {
         return *response;
     }
     let (script, recorded) = match crate::state::run_payload(&body.command, body.script.as_deref())
@@ -843,15 +953,23 @@ async fn run(State(api): State<Api>, headers: HeaderMap, Json(body): Json<RunBod
 /// with the tool's refusal read back as this face's own. What each handler
 /// below adds is the shape of the request — a path segment, a query, a body —
 /// which is the only thing that genuinely differs between the two.
-async fn served<F>(api: &Api, verb: &str, call: F) -> Response
+async fn served<F, T>(api: &Api, verb: &str, call: F) -> Response
 where
     F: std::future::Future<
-        Output = Result<rmcp::handler::server::wrapper::Json<serde_json::Value>, rmcp::ErrorData>,
+        Output = Result<rmcp::handler::server::wrapper::Json<T>, rmcp::ErrorData>,
     >,
+    T: serde::Serialize,
 {
     api.deck.note_usage(Face::Server, verb);
     match crate::state::FACE.scope(Face::Server, call).await {
         Ok(rmcp::handler::server::wrapper::Json(body)) => {
+            // Through `Value` rather than straight to a response body: the
+            // status depends on what the answer *is*, and a plan and a result
+            // are two variants of one type.
+            let Ok(body) = serde_json::to_value(&body) else {
+                return FaceError::internal("this answer could not be rendered as JSON")
+                    .into_response();
+            };
             // A plan is not a result: the gate answers 202 over this face, as
             // `POST /api/v1/run` already did, so a client can branch on the
             // status before it parses anything.
@@ -871,7 +989,7 @@ async fn free(
     headers: HeaderMap,
     Query(query): Query<HostsQuery>,
 ) -> Response {
-    if let Err(response) = authorised(&headers, &api.token) {
+    if let Err(response) = authorised(&headers, &api) {
         return *response;
     }
     let args = crate::mcp::FreeSlotsArgs {
@@ -884,7 +1002,7 @@ async fn free(
 
 /// One host's reachability, as the fleet sweep sees it.
 async fn ping(State(api): State<Api>, headers: HeaderMap, Path(host): Path<String>) -> Response {
-    if let Err(response) = authorised(&headers, &api.token) {
+    if let Err(response) = authorised(&headers, &api) {
         return *response;
     }
     let args = crate::mcp::HostsArgs { hosts: Some(host) };
@@ -897,7 +1015,7 @@ async fn host_detail(
     headers: HeaderMap,
     Path(host): Path<String>,
 ) -> Response {
-    if let Err(response) = authorised(&headers, &api.token) {
+    if let Err(response) = authorised(&headers, &api) {
         return *response;
     }
     let args = crate::mcp::ConfigCheckArgs { hosts: Some(host) };
@@ -911,7 +1029,7 @@ async fn job_detail(
     Path(id): Path<String>,
     Query(query): Query<HostsQuery>,
 ) -> Response {
-    if let Err(response) = authorised(&headers, &api.token) {
+    if let Err(response) = authorised(&headers, &api) {
         return *response;
     }
     let args = crate::mcp::JobStatusArgs {
@@ -929,7 +1047,7 @@ async fn sessions(
     headers: HeaderMap,
     Query(query): Query<SessionsQuery>,
 ) -> Response {
-    if let Err(response) = authorised(&headers, &api.token) {
+    if let Err(response) = authorised(&headers, &api) {
         return *response;
     }
     let args = crate::mcp::ListSessionsArgs {
@@ -946,7 +1064,7 @@ async fn peek(
     Path((host, session)): Path<(String, String)>,
     Query(query): Query<PeekQuery>,
 ) -> Response {
-    if let Err(response) = authorised(&headers, &api.token) {
+    if let Err(response) = authorised(&headers, &api) {
         return *response;
     }
     let args = crate::mcp::PeekSessionArgs {
@@ -964,7 +1082,7 @@ async fn history(
     headers: HeaderMap,
     Query(query): Query<HistoryQuery>,
 ) -> Response {
-    if let Err(response) = authorised(&headers, &api.token) {
+    if let Err(response) = authorised(&headers, &api) {
         return *response;
     }
     let args = crate::mcp::HistoryArgs {
@@ -990,7 +1108,7 @@ async fn ledger(
     headers: HeaderMap,
     Query(query): Query<LedgerQuery>,
 ) -> Response {
-    if let Err(response) = authorised(&headers, &api.token) {
+    if let Err(response) = authorised(&headers, &api) {
         return *response;
     }
     let args = crate::mcp::LedgerArgs {
@@ -1006,7 +1124,7 @@ async fn doctor(
     headers: HeaderMap,
     Query(query): Query<DoctorQuery>,
 ) -> Response {
-    if let Err(response) = authorised(&headers, &api.token) {
+    if let Err(response) = authorised(&headers, &api) {
         return *response;
     }
     let args = crate::mcp::DoctorArgs { probe: query.probe };
@@ -1019,7 +1137,7 @@ async fn gpus_idle(
     headers: HeaderMap,
     Query(query): Query<GpusIdleQuery>,
 ) -> Response {
-    if let Err(response) = authorised(&headers, &api.token) {
+    if let Err(response) = authorised(&headers, &api) {
         return *response;
     }
     let args = crate::mcp::GpusIdleArgs {
@@ -1032,7 +1150,7 @@ async fn gpus_idle(
 
 /// The plan tokens this fleet has minted and not yet consumed.
 async fn plans(State(api): State<Api>, headers: HeaderMap) -> Response {
-    if let Err(response) = authorised(&headers, &api.token) {
+    if let Err(response) = authorised(&headers, &api) {
         return *response;
     }
     api.deck.note_usage(Face::Server, "plans");
@@ -1051,7 +1169,7 @@ async fn revoke_plan(
     headers: HeaderMap,
     Path(token): Path<String>,
 ) -> Response {
-    if let Err(response) = authorised(&headers, &api.token) {
+    if let Err(response) = authorised_to_mutate(&headers, &api) {
         return *response;
     }
     api.deck.note_usage(Face::Server, "plans revoke");
@@ -1073,7 +1191,7 @@ async fn cancel_job(
     Path(id): Path<String>,
     Json(body): Json<CancelBody>,
 ) -> Response {
-    if let Err(response) = authorised(&headers, &api.token) {
+    if let Err(response) = authorised_to_mutate(&headers, &api) {
         return *response;
     }
     let args = crate::mcp::JobCancelArgs {
@@ -1093,7 +1211,7 @@ async fn submit(
     headers: HeaderMap,
     Json(body): Json<SubmitBody>,
 ) -> Response {
-    if let Err(response) = authorised(&headers, &api.token) {
+    if let Err(response) = authorised_to_mutate(&headers, &api) {
         return *response;
     }
     let args = crate::mcp::SubmitArgs {
@@ -1112,7 +1230,7 @@ async fn resume(
     headers: HeaderMap,
     Json(body): Json<ResumeBody>,
 ) -> Response {
-    if let Err(response) = authorised(&headers, &api.token) {
+    if let Err(response) = authorised_to_mutate(&headers, &api) {
         return *response;
     }
     let args = crate::mcp::ResumeArgs {
@@ -1130,7 +1248,7 @@ async fn run_sync(
     headers: HeaderMap,
     Json(body): Json<SyncBody>,
 ) -> Response {
-    if let Err(response) = authorised(&headers, &api.token) {
+    if let Err(response) = authorised_to_mutate(&headers, &api) {
         return *response;
     }
     if body.plan.unwrap_or(false) {
@@ -1153,7 +1271,7 @@ async fn run_sync(
 /// the files are, and a phone asking for a copy is asking the server
 /// to send its own files.
 async fn copy(State(api): State<Api>, headers: HeaderMap, Json(body): Json<CopyBody>) -> Response {
-    if let Err(response) = authorised(&headers, &api.token) {
+    if let Err(response) = authorised_to_mutate(&headers, &api) {
         return *response;
     }
     let args = crate::mcp::CopyArgs {
@@ -1172,7 +1290,7 @@ async fn fetch(
     headers: HeaderMap,
     Json(body): Json<FetchBody>,
 ) -> Response {
-    if let Err(response) = authorised(&headers, &api.token) {
+    if let Err(response) = authorised_to_mutate(&headers, &api) {
         return *response;
     }
     let args = crate::mcp::FetchArgs {
@@ -1187,7 +1305,7 @@ async fn fetch(
 
 /// Wake hosts that are off.
 async fn wake(State(api): State<Api>, headers: HeaderMap, Json(body): Json<WakeBody>) -> Response {
-    if let Err(response) = authorised(&headers, &api.token) {
+    if let Err(response) = authorised_to_mutate(&headers, &api) {
         return *response;
     }
     let args = crate::mcp::WakeArgs {
@@ -1210,7 +1328,7 @@ async fn events(State(api): State<Api>, headers: HeaderMap, upgrade: WebSocketUp
     // authenticate to it at all, and the route had no consumer. The header is
     // still honoured, for the clients that can send one; anything else sends
     // the token as its first frame and gets nothing until it does.
-    let pre_authorised = authorised(&headers, &api.token).is_ok();
+    let pre_authorised = authorised(&headers, &api).is_ok();
     upgrade.on_upgrade(move |socket| stream_events(api, socket, pre_authorised))
 }
 
@@ -1238,7 +1356,13 @@ async fn stream_events(api: Api, socket: axum::extract::ws::WebSocket, pre_autho
             let _ = sink.close().await;
             return;
         };
-        if !secrets_match(offered.trim(), &api.token) {
+        // Either token opens the stream: it is a read, and the read-only
+        // token is what a phone watching the fleet carries.
+        let matches_full = secrets_match(offered.trim(), &api.token);
+        let matches_readonly = api.readonly_token.as_deref().is_some_and(|readonly| {
+            !readonly.is_empty() && secrets_match(offered.trim(), readonly)
+        });
+        if !matches_full && !matches_readonly {
             let _ = sink.close().await;
             return;
         }
@@ -1317,7 +1441,12 @@ pub async fn serve_http(deck: Spacedeck, options: ServeOptions) -> Result<(), Se
             addr: options.addr,
             message: e.to_string(),
         })?;
-    let app = router_with_cockpit(deck, options.token, options.cockpit_dir);
+    let app = build_router(
+        deck,
+        options.token,
+        options.readonly_token,
+        options.cockpit_dir,
+    );
     axum::serve(listener, app)
         .await
         .map_err(|e| ServeError::Bind {
@@ -1406,6 +1535,7 @@ mod tests {
             ServeOptions {
                 addr: public,
                 token: String::new(),
+                readonly_token: None,
                 allow_public_bind: true,
                 cockpit_dir: None,
             },
@@ -1419,6 +1549,7 @@ mod tests {
             ServeOptions {
                 addr: public,
                 token: "t".to_owned(),
+                readonly_token: None,
                 allow_public_bind: false,
                 cockpit_dir: None,
             },

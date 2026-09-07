@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use serde_json::{json, Value};
+use serde_json::Value;
 use spacedeck::audit::{AuditEntry, AuditLog, ClientRecord, Face};
 use spacedeck::contract::ErrorCode;
 use spacedeck::hostset::Allowlist;
@@ -32,6 +32,52 @@ tokio::task_local! {
     /// [`Face::Mcp`], because that face is the one that reaches a tool without
     /// going through anything else.
     pub static FACE: Face;
+
+    /// Which of the listener's tokens authorised the request being served.
+    ///
+    /// Set by the HTTP face around every handler, including the one that
+    /// carries MCP. Unset everywhere else, which is what "no token was
+    /// involved" means: a local `mcp --stdio` has no listener and no token,
+    /// and recording one would be inventing an authorisation.
+    pub static GRANT: Grant;
+}
+
+/// What a request presenting a token may do.
+///
+/// A listener can hold two tokens. The full one is the operator's; the
+/// read-only one is what a phone gets, and the difference between them is the
+/// difference between reading a fleet and running a command on twenty
+/// machines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Grant {
+    /// Everything this face can do.
+    Full,
+    /// Reads only: the `GET` routes, `resources/read`, and the tools that
+    /// declare themselves read-only.
+    ReadOnly,
+}
+
+impl Grant {
+    /// The word the audit trail records — the token's name, never its value.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::ReadOnly => "readonly",
+        }
+    }
+
+    /// Whether this grant may perform an action that changes something.
+    #[must_use]
+    pub fn may_mutate(self) -> bool {
+        self == Self::Full
+    }
+
+    /// The grant in scope, when a face put one there.
+    #[must_use]
+    pub fn current() -> Option<Self> {
+        GRANT.try_with(|grant| *grant).ok()
+    }
 }
 
 /// What a face says when it will not do something.
@@ -567,18 +613,24 @@ impl Spacedeck {
         let Some(log) = &self.inner.audit else {
             return;
         };
-        // The client, when a face put one in scope and the entry does not
-        // already name one.
+        // The client and the token, when a face put them in scope and the
+        // entry does not already name them. Stamped in one place rather than
+        // by every caller: an action recorded without saying which token
+        // authorised it is one the trail cannot attribute to the phone or to
+        // the operator, and that is the question the design exists to answer.
         let client = CLIENT.try_with(Clone::clone).ok().flatten();
-        match (client, entry.client.is_none()) {
-            (Some(client), true) => {
-                let named = entry.clone().client(client);
-                let _ = log.append(&named);
-            }
-            _ => {
-                let _ = log.append(entry);
-            }
+        let mut stamped = None;
+        if let (Some(client), true) = (client, entry.client.is_none()) {
+            stamped = Some(entry.clone().client(client));
         }
+        if let (Some(grant), true) = (Grant::current(), entry.token.is_none()) {
+            stamped = Some(
+                stamped
+                    .unwrap_or_else(|| entry.clone())
+                    .token(grant.as_str()),
+            );
+        }
+        let _ = log.append(stamped.as_ref().unwrap_or(entry));
     }
 
     /// The plan-then-confirm gate every mutating tool passes through.
@@ -592,7 +644,10 @@ impl Spacedeck {
     /// [`FaceError::refused`] for a token that is unknown, spent, expired or
     /// minted for another verb, and [`FaceError::internal`] when the plan store
     /// cannot be written.
-    pub fn gate(&self, request: &Gate<'_>) -> Result<Option<Value>, FaceError> {
+    pub fn gate(
+        &self,
+        request: &Gate<'_>,
+    ) -> Result<Option<crate::answers::PlanRequired>, FaceError> {
         let decided = plan::check(
             &self.inner.plans,
             request,
@@ -614,18 +669,18 @@ impl Spacedeck {
             }
             plan::Gated::Confirm { entry, plan } => {
                 self.record(&entry);
-                Ok(Some(json!({
-                    "confirmation_required": true,
-                    "plan_token": plan.token,
-                    "expires_at": plan.expires_at,
-                    "action": request.action,
-                    "summary": request.summary,
-                    "hosts": request.hosts,
-                    "next_step": format!(
+                Ok(Some(crate::answers::PlanRequired {
+                    confirmation_required: true,
+                    plan_token: plan.token,
+                    expires_at: plan.expires_at,
+                    action: request.action.to_owned(),
+                    summary: request.summary.to_owned(),
+                    hosts: request.hosts.to_vec(),
+                    next_step: format!(
                         "read the summary, then call {} again with plan_token to execute",
                         request.action
                     ),
-                })))
+                }))
             }
         }
     }
@@ -748,7 +803,7 @@ tags = ["gpu"]
             .gate(&gate_for("run", &three, &payload, None))
             .unwrap()
             .expect("three hosts is over autoconfirm_max_hosts");
-        assert!(plan.get("plan_token").is_some(), "{plan}");
+        assert!(!plan.plan_token.is_empty(), "{plan:?}");
     }
 
     #[test]
@@ -760,11 +815,7 @@ tags = ["gpu"]
             .gate(&gate_for("run", &three, &payload, None))
             .unwrap()
             .unwrap();
-        let token = plan
-            .get("plan_token")
-            .and_then(Value::as_str)
-            .unwrap()
-            .to_owned();
+        let token = plan.plan_token;
 
         // A different payload on the same hosts: refused, and the token is
         // spent either way — otherwise a caller could try variations until one
@@ -792,10 +843,7 @@ tags = ["gpu"]
             .gate(&gate_for("run", &three, &payload, None))
             .unwrap()
             .unwrap()
-            .get("plan_token")
-            .and_then(Value::as_str)
-            .unwrap()
-            .to_owned();
+            .plan_token;
         let error = deck
             .gate(&gate_for("sync", &three, &payload, Some(&token)))
             .unwrap_err();

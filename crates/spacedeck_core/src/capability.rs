@@ -84,6 +84,7 @@ echo "path=$PATH"
 echo "home=$HOME"
 "#;
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 /// Whether a host can carry detached jobs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -108,6 +109,7 @@ pub enum JobSupport {
     Unsupported,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 /// What one host can do, as measured rather than assumed.
 // The bools are independent facts about a machine, not a state machine; folding
 // them into sub-structs would obscure that each is one probe answer.
@@ -453,6 +455,7 @@ pub async fn probe(transport: &dyn Transport, host: &Host) -> Result<Capabilitie
     }))
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 /// One host's probe result, ready to report.
 #[derive(Debug, Clone, Serialize)]
 pub struct HostCapabilities {
@@ -465,7 +468,12 @@ pub struct HostCapabilities {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub jobs: Option<JobSupport>,
     /// Consequences an operator should know about.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    ///
+    /// `default` beside the skip so that the published JSON Schema does not
+    /// require a field this type omits: a host with nothing to warn about
+    /// sends no `warnings` key, and a schema that demanded one would refuse
+    /// the ordinary answer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     /// Why the probe failed, when it did.
     #[serde(skip_serializing_if = "Option::is_none")]

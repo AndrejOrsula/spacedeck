@@ -25,6 +25,7 @@ use serde::Serialize;
 use crate::capability::{HostCapabilities, JobSupport};
 use crate::contract::ExitCode;
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 /// The verdict on one check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -65,6 +66,7 @@ impl std::fmt::Display for Verdict {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 /// One line of the report.
 #[derive(Debug, Clone, Serialize)]
 pub struct Check {

@@ -125,6 +125,12 @@ The bearer token every `spacedeck serve` request must carry. Preferred over \
 `--token`, and read first: an argument is visible in `/proc/<pid>/cmdline` to \
 every other user on the machine, which is the same reason to keep job secrets out of argv."""
 
+[vars.SPACEDECK_SERVE_READONLY_TOKEN]
+scope = "user"
+origin = "read"
+summary = """
+A second bearer token for `spacedeck serve` that opens the reads and nothing else: the `GET` routes, `resources/read` and the tools that declare themselves read-only. Every mutating route answers it 403 with the reason, and every mutating tool refuses it by name. This is the token to give a phone — the listener reaches every host in the inventory, and a device that installed the cockpit from a QR code should not be able to `run` on twenty machines. The audit trail records which of the two tokens acted, so the phone can be told from the operator."""
+
 [vars.EDITOR]
 scope = "user"
 origin = "read"

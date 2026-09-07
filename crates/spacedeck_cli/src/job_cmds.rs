@@ -21,9 +21,22 @@ use spacedeck::Host;
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Args)]
 pub struct SubmitArgs {
-    /// Path to the manifest.
+    /// Path to the manifest, or `-` to read it from standard input.
+    ///
+    /// An agent composing a manifest had to write a file first; `-` is the
+    /// shape every other tool uses for the same thing.
     #[arg(value_name = "MANIFEST")]
     pub manifest: std::path::PathBuf,
+
+    /// Narrow or replace one matrix axis: `--set seed=3`, `--set algo=ppo,sac`.
+    ///
+    /// "5 seeds × 3 algorithms", then "seed 3 again", without editing the
+    /// file. Axes only: `--on` already moves placement, and everything else a
+    /// manifest says is the manifest's. An axis the manifest does not have is
+    /// refused by name — an override that silently added one would run the
+    /// sweep you were narrowing away from.
+    #[arg(long = "set", value_name = "AXIS=VALUES")]
+    pub set: Vec<String>,
 
     /// Run the queue to completion instead of placing what fits and returning.
     ///
@@ -68,6 +81,77 @@ pub struct SubmitArgs {
     /// nothing on the command line.
     #[arg(skip)]
     pub replay_of: Option<String>,
+}
+
+/// Reads a manifest from a path, or from standard input for `-`.
+///
+/// # Errors
+///
+/// The message a caller prints, naming the path or the stream.
+fn read_manifest(path: &std::path::Path) -> Result<String, String> {
+    if path == std::path::Path::new("-") {
+        use std::io::Read as _;
+        let mut text = String::new();
+        std::io::stdin()
+            .read_to_string(&mut text)
+            .map_err(|e| format!("could not read the manifest from standard input: {e}"))?;
+        return Ok(text);
+    }
+    std::fs::read_to_string(path).map_err(|e| format!("could not read {}: {e}", path.display()))
+}
+
+/// Parses `--set axis=v1,v2` into the overrides core applies.
+///
+/// Values are typed the way TOML would have typed them — `3` is an integer and
+/// `ppo` is a string — so that a narrowed run plans the same points the file
+/// would have planned with those values written in it.
+///
+/// # Errors
+///
+/// A message naming the argument, for anything without an `=` or with an empty
+/// axis name.
+fn parse_axis_overrides(
+    sets: &[String],
+) -> Result<Vec<(String, Vec<spacedeck::manifest::AxisValue>)>, String> {
+    use spacedeck::manifest::AxisValue;
+
+    let mut overrides = Vec::with_capacity(sets.len());
+    for raw in sets {
+        let Some((axis, values)) = raw.split_once('=') else {
+            return Err(format!(
+                "--set {raw:?} is not `axis=value`; several values are a comma-separated list"
+            ));
+        };
+        let axis = axis.trim();
+        if axis.is_empty() {
+            return Err(format!("--set {raw:?} names no axis"));
+        }
+        let parsed: Vec<AxisValue> = values
+            .split(',')
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| {
+                if let Ok(number) = value.parse::<i64>() {
+                    return AxisValue::Int(number);
+                }
+                if let Ok(number) = value.parse::<f64>() {
+                    return AxisValue::Float(number);
+                }
+                match value {
+                    "true" => AxisValue::Bool(true),
+                    "false" => AxisValue::Bool(false),
+                    other => AxisValue::Str(other.to_owned()),
+                }
+            })
+            .collect();
+        if parsed.is_empty() {
+            return Err(format!(
+                "--set {raw:?} has no values; an axis with no points plans no jobs"
+            ));
+        }
+        overrides.push((axis.to_owned(), parsed));
+    }
+    Ok(overrides)
 }
 
 /// Arguments for `jobs`.
@@ -550,8 +634,8 @@ pub async fn submit(
     hosts_for: &dyn Fn(&str) -> Result<Vec<Host>, String>,
     config: &spacedeck::Config,
 ) -> Result<(ExitCode, Placement), String> {
-    let text = std::fs::read_to_string(&args.manifest)
-        .map_err(|e| format!("could not read {}: {e}", args.manifest.display()))?;
+    let text = read_manifest(&args.manifest)?;
+    let axes = parse_axis_overrides(&args.set)?;
 
     // A gang is a different verb wearing the same file: it does not expand,
     // does not drain, and does not go through the queue at all.
@@ -563,9 +647,10 @@ pub async fn submit(
 
     // Read, override, expand, resolve — all of it in core, including the
     // rule that an `--on` override lands on the manifest before expansion.
-    let prepared = spacedeck::schedule::prepare_submit(
+    let prepared = spacedeck::schedule::prepare_submit_with(
         &text,
         args.on.as_deref(),
+        &axes,
         args.max_parallel,
         &config.limits,
         hosts_for,

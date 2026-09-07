@@ -25,6 +25,9 @@ use spacedeck_server::Spacedeck;
 
 const TOKEN: &str = "correct-horse-battery-staple";
 
+/// The token the phone gets.
+const READONLY: &str = "read-only-and-nothing-else";
+
 const INVENTORY: &str = r#"
 [defaults]
 # Not the default five seconds, so a `ttlMs` of the sampler's window cannot be
@@ -58,7 +61,12 @@ async fn served(name: &str) -> (String, std::path::PathBuf, tokio::task::JoinHan
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bound = listener.local_addr().unwrap();
-    let router = spacedeck_server::http::router(deck, TOKEN.to_owned());
+    let router = spacedeck_server::http::router_with_tokens(
+        deck,
+        TOKEN.to_owned(),
+        Some(READONLY.to_owned()),
+        None,
+    );
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
@@ -245,5 +253,43 @@ async fn a_read_says_how_fresh_it_is_and_a_listen_is_accepted() {
 
     drop(subscription);
     client.cancel().await.ok();
+    server.abort();
+}
+
+/// The read-only token over `/mcp`: the reads answer, the rest is refused.
+#[tokio::test]
+async fn the_read_only_token_calls_a_read_only_tool_and_no_other() {
+    let (uri, audit, server) = served("readonly-tools").await;
+    let client = connect(&uri, Some(READONLY))
+        .await
+        .expect("the handshake, which is a read");
+
+    // A read-only tool answers: this is the point of the token, not a
+    // consolation for it.
+    let answer = client
+        .call_tool(CallToolRequestParams::new("plans_list"))
+        .await
+        .unwrap();
+    assert!(!answer.is_error.unwrap_or(false), "{answer:?}");
+
+    // `run` is refused before the plan gate, so no token is minted and
+    // nothing is recorded: the refusal is about what this caller may ask for,
+    // not about how wide the ask was.
+    let mut arguments = serde_json::Map::new();
+    arguments.insert("hosts".to_owned(), serde_json::json!("@work"));
+    arguments.insert("command".to_owned(), serde_json::json!(["true"]));
+    let refused = client
+        .call_tool(CallToolRequestParams::new("run").with_arguments(arguments))
+        .await;
+    let text = format!("{refused:?}");
+    assert!(text.contains("read-only token"), "{text}");
+
+    client.cancel().await.ok();
+    assert!(
+        records(&audit).is_empty(),
+        "a refused call is not an action: {:?}",
+        records(&audit)
+    );
+
     server.abort();
 }

@@ -490,6 +490,19 @@ impl FleetOps for HttpOps {
                     ));
                 }
             }
+            // The capability probe says what the host *can* do; who is on its
+            // cards is a telemetry fact, and it comes from the sweep the
+            // server is already running. A server too old to send it, or
+            // a host with no GPU, simply adds no rows.
+            if let Ok(body) = self.get(&format!("/api/v1/fleet?hosts={host}")).await {
+                if let Some(sample) = body["hosts"].as_array().and_then(|hosts| hosts.first()) {
+                    if let Ok(sample) =
+                        serde_json::from_value::<spacedeck::telemetry::HostSample>(sample.clone())
+                    {
+                        facts.extend(crate::ops::gpu_process_rows(&sample));
+                    }
+                }
+            }
             Ok(facts)
         })
     }

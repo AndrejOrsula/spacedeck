@@ -37,6 +37,7 @@ use serde::{Deserialize, Serialize};
 /// changed underneath it.
 pub const DEFAULT_TTL_SECS: u64 = 900;
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 /// A plan awaiting confirmation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Plan {

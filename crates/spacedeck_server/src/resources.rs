@@ -303,7 +303,9 @@ impl Spacedeck {
                 let body = self
                     .fleet_status(Parameters(HostsArgs { hosts: None }))
                     .await?;
-                Ok((body.0.to_string(), "application/json"))
+                let text = serde_json::to_string(&body.0)
+                    .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+                Ok((text, "application/json"))
             }
             JOBS_URI => {
                 let body = self
@@ -314,7 +316,9 @@ impl Spacedeck {
                         hosts: None,
                     }))
                     .await?;
-                Ok((body.0.to_string(), "application/json"))
+                let text = serde_json::to_string(&body.0)
+                    .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+                Ok((text, "application/json"))
             }
             other => {
                 let Some(id) = parse_log_uri(other) else {
@@ -332,7 +336,7 @@ impl Spacedeck {
                         hosts: None,
                     }))
                     .await?;
-                let text = body.0["text"].as_str().unwrap_or_default().to_owned();
+                let text = body.0.text;
                 Ok((text, "text/plain"))
             }
         }

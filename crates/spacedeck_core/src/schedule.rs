@@ -372,9 +372,46 @@ pub fn prepare_submit(
     limits: &crate::inventory::Limits,
     hosts_for: &dyn Fn(&str) -> Result<Vec<Host>, String>,
 ) -> Result<Prepared, PrepareError> {
+    prepare_submit_with(text, on, &[], max_parallel, limits, hosts_for)
+}
+
+/// [`prepare_submit`], with axis overrides.
+///
+/// The overrides are applied before expansion and *before* the stored text is
+/// taken, so what the targets keep is the manifest that ran rather than the
+/// one it was narrowed from. A `resume` reads that copy, and resuming a
+/// one-seed run into a five-seed sweep would be the surprise this avoids.
+///
+/// # Errors
+///
+/// As [`prepare_submit`], plus [`PrepareError::Parse`] for an axis the
+/// manifest does not have — refused by name, because an override that silently
+/// added an axis would run the sweep the operator was narrowing away from.
+pub fn prepare_submit_with(
+    text: &str,
+    on: Option<&str>,
+    axes: &[(String, Vec<crate::manifest::AxisValue>)],
+    max_parallel: Option<usize>,
+    limits: &crate::inventory::Limits,
+    hosts_for: &dyn Fn(&str) -> Result<Vec<Host>, String>,
+) -> Result<Prepared, PrepareError> {
     let mut manifest = Manifest::from_toml(text).map_err(|e| PrepareError::Parse(e.to_string()))?;
     if let Some(on) = on {
         on.clone_into(&mut manifest.manifest.on);
+    }
+    let mut text = text.to_owned();
+    if !axes.is_empty() {
+        for (axis, values) in axes {
+            manifest
+                .set_axis(axis, values.clone())
+                .map_err(|e| PrepareError::Parse(e.to_string()))?;
+        }
+        // Re-serialised rather than patched: the document the targets store is
+        // the one that was planned, and there is one place that turns a
+        // manifest into TOML.
+        text = toml::to_string(&manifest).map_err(|e| {
+            PrepareError::Parse(format!("could not write the narrowed manifest: {e}"))
+        })?;
     }
     let expression = manifest.manifest.on.clone();
     let planned = manifest
@@ -391,7 +428,7 @@ pub fn prepare_submit(
         hosts,
         host_sets,
         expression,
-        text: text.to_owned(),
+        text,
     })
 }
 
@@ -1501,6 +1538,7 @@ mod tests {
                 memory_used_mb: None,
                 utilization_pct: 0,
                 temperature_c: temp,
+                uuid: None,
             });
         }
         Candidate {
@@ -1938,6 +1976,32 @@ seed = ["1", "2", "3"]
         let text = MANIFEST.replace("[job]", "max_parallel = 1\n\n[job]");
         let prepared = prepare_submit(&text, None, None, &limits, &|_| Ok(two_hosts())).unwrap();
         assert_eq!(prepared.max_parallel, 1);
+    }
+
+    #[test]
+    fn a_narrowed_submit_stores_the_manifest_that_ran_and_not_the_one_it_came_from() {
+        let limits = crate::inventory::Limits::default();
+        let axes = vec![(
+            "seed".to_owned(),
+            vec![crate::manifest::AxisValue::Str("2".to_owned())],
+        )];
+        let prepared =
+            prepare_submit_with(MANIFEST, None, &axes, None, &limits, &|_| Ok(two_hosts()))
+                .unwrap();
+        assert_eq!(prepared.planned.len(), 1);
+
+        // The stored copy is what `resume` reads from a target. If it
+        // were the original, resuming a one-seed run would place the other two
+        // seeds — work nobody asked for, from a manifest nobody submitted.
+        let stored = Manifest::from_toml(&prepared.text).unwrap();
+        assert_eq!(stored.matrix["seed"].len(), 1);
+
+        // An axis this manifest does not have is refused rather than added.
+        let bogus = vec![("seeds".to_owned(), vec![crate::manifest::AxisValue::Int(2)])];
+        let error =
+            prepare_submit_with(MANIFEST, None, &bogus, None, &limits, &|_| Ok(two_hosts()))
+                .unwrap_err();
+        assert!(format!("{error}").contains("no axis \"seeds\""), "{error}");
     }
 
     /// Each stage is its own variant, because the CLI names the file for two

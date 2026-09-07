@@ -35,6 +35,7 @@ pub const ACTIVE_DIR: &str = "active";
 /// Sortable by construction, and collision-free across clients without any
 /// coordination — which matters because several clients submit to the same
 /// fleet (the premise).
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct JobId(String);
@@ -347,6 +348,7 @@ impl StartKey {
 /// runs it. A client that has never seen the manifest can still list, follow
 /// and cancel its jobs, which is what makes `resume` work from a second
 /// machine.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobMeta {
     /// Contract version, so an older client can refuse a newer layout.

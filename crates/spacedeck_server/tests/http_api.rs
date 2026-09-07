@@ -61,6 +61,29 @@ async fn call(deck: Spacedeck, request: Request<Body>) -> (StatusCode, serde_jso
     (status, body)
 }
 
+/// The read-only token this fixture hands to the phone.
+const READONLY: &str = "read-only-and-nothing-else";
+
+/// Drives the router with both tokens configured.
+async fn call_two_token(
+    deck: Spacedeck,
+    request: Request<Body>,
+) -> (StatusCode, serde_json::Value) {
+    let response = spacedeck_server::http::router_with_tokens(
+        deck,
+        TOKEN.to_owned(),
+        Some(READONLY.to_owned()),
+        None,
+    )
+    .oneshot(request)
+    .await
+    .unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    (status, body)
+}
+
 fn get(path: &str, token: Option<&str>) -> Request<Body> {
     let mut builder = Request::builder().uri(path);
     if let Some(token) = token {
@@ -305,7 +328,7 @@ async fn a_plan_token_authorises_the_plan_and_not_the_verb() {
         ))
         .unwrap()
         .expect("three hosts is past the autoconfirm limit, so this mints a plan");
-    let token = plan["plan_token"].as_str().unwrap().to_owned();
+    let token = plan.plan_token.clone();
 
     // The same token, a different command.
     let substituted = serde_json::json!({"command": ["echo", "SUBSTITUTED"]});
@@ -342,14 +365,13 @@ async fn a_plan_token_confirms_the_call_it_was_minted_for() {
         ))
         .unwrap()
         .expect("mints a plan");
-    let token = plan["plan_token"].as_str().unwrap().to_owned();
+    let token = plan.plan_token.clone();
 
     // `None` means "proceed": the plan matched, so the call executes.
-    assert_eq!(
-        deck.gate(&gate_of("run", Some(&token), "run", &hosts, payload))
-            .unwrap(),
-        None
-    );
+    assert!(deck
+        .gate(&gate_of("run", Some(&token), "run", &hosts, payload))
+        .unwrap()
+        .is_none());
 }
 
 #[tokio::test]
@@ -581,11 +603,11 @@ async fn a_plan_record_and_a_completed_record_identify_the_same_call() {
         ))
         .unwrap()
         .expect("three hosts is past the autoconfirm limit");
-    let token = plan["plan_token"].as_str().unwrap().to_owned();
-    assert_eq!(
+    let token = plan.plan_token.clone();
+    assert!(
         deck.gate(&gate_of("run", Some(&token), "run", &hosts, payload))
-            .unwrap(),
-        None,
+            .unwrap()
+            .is_none(),
         "the token confirms the call it was minted for"
     );
 
@@ -908,4 +930,90 @@ async fn the_schema_endpoint_serves_what_the_cli_attached_and_needs_the_token() 
         body["error"].as_str().unwrap().contains("not attached"),
         "{body}"
     );
+}
+
+#[tokio::test]
+async fn the_read_only_token_reads_the_fleet_and_cannot_run_on_it() {
+    // The listener reaches every host in the inventory, and the phone that
+    // installed the cockpit from a QR code carries whichever token it was
+    // given. This is what makes it safe to give it one.
+    let deck = deck("readonly");
+
+    let (status, body) = call_two_token(deck.clone(), get("/api/v1/plans", Some(READONLY))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let mut request = Request::builder()
+        .uri("/api/v1/run")
+        .method("POST")
+        .header("Authorization", format!("Bearer {READONLY}"))
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            serde_json::json!({"hosts": "@work", "command": ["true"]}).to_string(),
+        ))
+        .unwrap();
+    let (status, body) = call_two_token(deck.clone(), request).await;
+    // 403 rather than 401: the caller is authenticated, and this is not what
+    // its token is for. Answering "unauthorised" would invite it to retry with
+    // a token it does not have.
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("read-only token"),
+        "{body}"
+    );
+
+    // The full token still runs the same route: this narrowed nothing for the
+    // operator.
+    request = Request::builder()
+        .uri("/api/v1/wake")
+        .method("POST")
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            serde_json::json!({"hosts": "@work"}).to_string(),
+        ))
+        .unwrap();
+    let (status, _) = call_two_token(deck.clone(), request).await;
+    assert_ne!(status, StatusCode::FORBIDDEN);
+
+    // A token this listener does not know is still 401, and neither token's
+    // absence changes that.
+    let (status, _) = call_two_token(deck, get("/api/v1/plans", Some("guessed"))).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn the_trail_says_which_token_acted() {
+    // Two devices, one fleet: a record that cannot say whether the phone or
+    // the operator ran something is a record that cannot answer the question
+    // the second token was added for.
+    let deck = deck("which-token");
+    let request = Request::builder()
+        .uri("/api/v1/plans")
+        .method("GET")
+        .header("Authorization", format!("Bearer {READONLY}"))
+        .body(Body::empty())
+        .unwrap();
+    let (status, _) = call_two_token(deck.clone(), request).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // A read leaves no record — only actions do — so the recorded call is a
+    // gated one, which the read-only token cannot make. The operator's does.
+    let request = Request::builder()
+        .uri("/api/v1/run")
+        .method("POST")
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            serde_json::json!({"hosts": "@work", "command": ["true"]}).to_string(),
+        ))
+        .unwrap();
+    let (status, body) = call_two_token(deck, request).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+    let dir =
+        std::env::temp_dir().join(format!("spacedeck-http-{}-which-token", std::process::id()));
+    let text = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
+    let record: serde_json::Value =
+        serde_json::from_str(text.lines().next_back().unwrap()).unwrap();
+    assert_eq!(record["token"], "full", "{record}");
 }

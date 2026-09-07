@@ -112,6 +112,13 @@ transfer rather than during one.
 |----------|------|----------|--------------|
 | `hosts` | `string` | no | Host-set expression. Defaults to `@all`. |
 
+Answers:
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `hosts` | `array of object` | One report per host. |
+| `schema` | `string` | The contract version. |
+
 ### `copy`
 
 Send local files to a host set, without a profile.
@@ -128,6 +135,25 @@ move exactly as a written profile's would.
 | `plan_token` | `string` | no | A token from a previous call's plan. |
 | `sources` | `array of string` | yes | Local paths to send. |
 
+Answers one of these shapes. The plan-then-confirm envelope is one of them: a mutating call either returns a token to confirm with or the thing itself.
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `action` | `string` | The verb this plan is for. |
+| `confirmation_required` | `boolean` | Always true: it is what distinguishes this from the answer. |
+| `expires_at` | `integer` | Unix seconds after which the token is refused. |
+| `hosts` | `array of string` | Every host the call would reach. |
+| `next_step` | `string` | What to do with the token. |
+| `plan_token` | `string` | The one-shot token that authorises the same call again. |
+| `summary` | `string` | What would happen, in a sentence a person reads. |
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `direction` | `string` | `push` or `pull`. |
+| `ok` | `boolean` | Whether every host's transfer succeeded. |
+| `schema` | `string` | The contract version. |
+| `transfers` | `array of object` | One row per host. |
+
 ### `doctor`
 
 Why this machine cannot do what it is being asked to do.
@@ -141,6 +167,16 @@ why without a human reading a terminal.
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
 | `probe` | `boolean` | no | Probe every host as well, which costs one connection each. Defaults to true; false reports this machine only. |
+
+Answers:
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `checks` | `array of object` | Every check, in the order they ran. |
+| `ok` | `boolean` | Whether every check passed. |
+| `schema` | `string` | The contract version. |
+| `summary` | `object` | The verdicts, counted. |
+| `worst` | `object` | The worst verdict any check reached. |
 
 ### `fetch`
 
@@ -158,6 +194,25 @@ of them and the last one would win.
 | `plan_token` | `string` | no | A token from a previous call's plan. |
 | `remote` | `string` | yes | The path on each host. |
 
+Answers one of these shapes. The plan-then-confirm envelope is one of them: a mutating call either returns a token to confirm with or the thing itself.
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `action` | `string` | The verb this plan is for. |
+| `confirmation_required` | `boolean` | Always true: it is what distinguishes this from the answer. |
+| `expires_at` | `integer` | Unix seconds after which the token is refused. |
+| `hosts` | `array of string` | Every host the call would reach. |
+| `next_step` | `string` | What to do with the token. |
+| `plan_token` | `string` | The one-shot token that authorises the same call again. |
+| `summary` | `string` | What would happen, in a sentence a person reads. |
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `direction` | `string` | `push` or `pull`. |
+| `ok` | `boolean` | Whether every host's transfer succeeded. |
+| `schema` | `string` | The contract version. |
+| `transfers` | `array of object` | One row per host. |
+
 ### `fleet_status`
 
 Per-host reachability, load, memory, disk and GPU snapshot.
@@ -165,6 +220,14 @@ Per-host reachability, load, memory, disk and GPU snapshot.
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
 | `hosts` | `string` | no | Host-set expression such as `@queues`, `queue[1-10]` or `%gpu!edge`. Defaults to every inventory host that is not tagged `no-exec`. |
+
+Answers:
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `hosts` | `array of object` | One sample per host, in inventory order. |
+| `schema` | `string` | The contract version. |
+| `trends` | `object` | The last few activity points per host, as the cockpit draws them. |
 
 ### `free_slots`
 
@@ -178,6 +241,13 @@ second operator's jobs are visible.
 | `hosts` | `string` | no | Host-set expression. Defaults to `@all`. |
 | `min_free_mem_mb` | `integer` | no | Mebibytes of memory a candidate must have available.  A slot says how many jobs a host will take, not how much memory each one needs. A host with a free slot and 400 MiB left will accept a job and then have it OOM-killed, which spacedeck reports faithfully as a job that died — true, and not the answer that helps. |
 | `require` | `array of string` | no | Tags every candidate must carry, as bare names. |
+
+Answers:
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `candidates` | `array of object` | Every host that passed the filters, whether or not it answered. |
+| `schema` | `string` | The contract version. |
 
 ### `gpus_idle`
 
@@ -193,6 +263,16 @@ could not reach contributes no samples and therefore no verdict — the
 | `hosts` | `string` | no | Host-set expression. Defaults to `@all`. |
 | `threshold` | `integer` | no | The utilisation, in percent, a card must have stayed at or under for every sample in the window. Defaults to 5. |
 | `window` | `string` | no | How far back to look, as a duration such as `30m`, `2h` or `1d`. Defaults to `1h`. |
+
+Answers:
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `idle_threshold_pct` | `integer` | The utilisation at or under which a card counts as idle. |
+| `results` | `array of object` | One row per host asked about. |
+| `schema` | `string` | The contract version. |
+| `skipped_lines` | `integer` | Ring lines nothing could parse, which every verdict above rests on fewer samples for. |
+| `window_s` | `integer` | The window judged, in seconds. |
 
 ### `history`
 
@@ -211,6 +291,19 @@ which an agent otherwise has no way to ask at all.
 | `limit` | `integer` | no | How many records to return. Defaults to 20, capped at 200. |
 | `plans` | `boolean` | no | Include actions that were only planned. Off by default. |
 
+Answers one of these shapes. The plan-then-confirm envelope is one of them: a mutating call either returns a token to confirm with or the thing itself.
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `records` | `array of object` | The records, newest first. |
+| `schema` | `string` | The contract version. |
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `note` | `string` | Why it is empty, which is not the same as "nothing has been run". |
+| `records` | `array of object` | Always empty. |
+| `schema` | `string` | The contract version. |
+
 ### `job_cancel`
 
 Stop a job, killing its whole process group.
@@ -223,6 +316,25 @@ Stop a job, killing its whole process group.
 | `job_id` | `string` | no | One job to stop. Give exactly one of this, `manifest_id` or `gang_id`. |
 | `manifest_id` | `string` | no | Every job of one manifest. A sweep is stopped as a unit. |
 | `plan_token` | `string` | no | A token from a previous call's plan. |
+
+Answers one of these shapes. The plan-then-confirm envelope is one of them: a mutating call either returns a token to confirm with or the thing itself.
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `action` | `string` | The verb this plan is for. |
+| `confirmation_required` | `boolean` | Always true: it is what distinguishes this from the answer. |
+| `expires_at` | `integer` | Unix seconds after which the token is refused. |
+| `hosts` | `array of string` | Every host the call would reach. |
+| `next_step` | `string` | What to do with the token. |
+| `plan_token` | `string` | The one-shot token that authorises the same call again. |
+| `summary` | `string` | What would happen, in a sentence a person reads. |
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `cancelled` | `array of object` | One row per job. |
+| `ok` | `boolean` | Always true: a cancel that matched nothing is refused rather than reported as a success over an empty set. |
+| `schema` | `string` | The contract version. |
+| `summary` | `object` | The counts. |
 
 ### `job_logs`
 
@@ -239,6 +351,18 @@ holds the partial sequence back rather than returning a broken one.
 | `offset` | `integer` | no | Byte offset to read from. Pass back `next_offset` to pay only for new output. |
 | `stderr` | `boolean` | no | Read the error stream instead of the output stream. |
 
+Answers:
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `generation` | `integer` | Which generation of the file this is, so a truncation is visible. |
+| `host` | `string` | The host holding it. |
+| `job_id` | `object` | The job. |
+| `next_offset` | `integer` | The offset to ask for next, which is the point of the tool. |
+| `schema` | `string` | The contract version. |
+| `size` | `integer` | How large the log is now. |
+| `text` | `string` | The slice itself. |
+
 ### `job_status`
 
 Lifecycle state, placement, timing and `result_line` for jobs.
@@ -249,6 +373,37 @@ Lifecycle state, placement, timing and `result_line` for jobs.
 | `hosts` | `string` | no | Host-set expression to search. Defaults to `@all`. |
 | `job_id` | `string` | no | One job. Omit to list what is active. |
 | `manifest_id` | `string` | no | Every job from one manifest. |
+
+Answers one of these shapes. The plan-then-confirm envelope is one of them: a mutating call either returns a token to confirm with or the thing itself.
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `gang_id` | `string` | The gang asked about. |
+| `ranks` | `array of object` | Every rank found, by rank. |
+| `schema` | `string` | The contract version. |
+| `supervision` | `string` | Always `unsupervised` from this face: supervision is a property of a live client, and a conversation ends. |
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `jobs` | `array of object` | Every job of it that any host still knows about. |
+| `manifest_id` | `string` | The manifest asked about. |
+| `schema` | `string` | The contract version. |
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `ended_at` | `string` | When it ended, as the supervisor wrote it. |
+| `host` | `string` | The host holding it. |
+| `job_id` | `object` | The job asked about. |
+| `meta` | `object` | What the target recorded about it at launch. |
+| `result_line` | `string` | The last non-empty line of its stdout, by the ecosystem's convention. |
+| `schema` | `string` | The contract version. |
+| `started_at` | `string` | When it started, as the supervisor wrote it. |
+| `status` | `string` | Its lifecycle state. |
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `active` | `array of object` | Every job every reachable host is running. |
+| `schema` | `string` | The contract version. |
 
 ### `ledger`
 
@@ -262,6 +417,17 @@ a record of observed work rather than of every job ever placed.
 | `by` | `string` | no | What to total by: `manifest`, `actor` or `host`. Defaults to `manifest`. |
 | `days` | `integer` | no | How many days back to total. Defaults to 30. |
 
+Answers:
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `by` | `string` | What the rows are grouped by: `manifest`, `actor` or `host`. |
+| `days` | `integer` | How many days back the totals cover. |
+| `jobs` | `integer` | How many observed jobs the totals rest on. |
+| `schema` | `string` | The contract version. |
+| `skipped_lines` | `integer` | Ledger lines nothing could parse. |
+| `totals` | `array of object` | The totals, largest first. |
+
 ### `list_sessions`
 
 Terminal sessions per host: who is working where, and on what.
@@ -273,6 +439,14 @@ asking for its GPUs.
 |----------|------|----------|--------------|
 | `hosts` | `string` | no | Host-set expression to search. Defaults to `@all`. |
 | `include_exited` | `boolean` | no | Include sessions that have already exited. Defaults to false.  zellij keeps an exited session listed so it can be resurrected, and they accumulate: on the reference fleet 151 of 154 were dead. An agent asking "is somebody working here" is answered wrongly by those, and pays for them in context. |
+
+Answers:
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `schema` | `string` | The contract version. |
+| `sessions` | `array of object` | Every session found, host by host. |
+| `summary` | `object` | What was seen and what was not. |
 
 ### `peek_session`
 
@@ -292,6 +466,16 @@ read-only.
 | `lines` | `integer` | no | How many lines of the pane to return. Defaults to 200. |
 | `session` | `string` | yes | The session name, as `list_sessions` reported it. |
 
+Answers:
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `backend` | `string` | Which multiplexer answered. |
+| `host` | `string` | The host the session is on. |
+| `schema` | `string` | The contract version. |
+| `session` | `string` | The session's name. |
+| `text` | `string` | What the focused pane is showing. |
+
 ### `plans_list`
 
 The plan tokens this fleet has minted and not yet consumed.
@@ -301,6 +485,13 @@ authorise the call.
 
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
+
+Answers:
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `plans` | `array of object` | Every token minted and not yet used, revoked or expired. |
+| `schema` | `string` | The contract version. |
 
 ### `plans_revoke`
 
@@ -313,6 +504,15 @@ of its own.
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
 | `plan_token` | `string` | yes | The token to revoke. |
+
+Answers:
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `note` | `string` | Which of the two happened, in a sentence. |
+| `ok` | `boolean` | Always true: the caller has the outcome it wanted either way. |
+| `revoked` | `boolean` | Whether a token was actually removed. |
+| `schema` | `string` | The contract version. |
 
 ### `replay`
 
@@ -329,6 +529,18 @@ something else.
 | `idempotency_token` | `string` | no | Required when the record is a `submit`: submitting twice with the same token submits once, and the token is the caller's to choose. |
 | `plan_token` | `string` | no | A token from a previous call's plan. |
 | `record_id` | `string` | yes | The record's id, or enough of its start to name one record. |
+
+Answers:
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `action` | `string` | The verb this plan is for. |
+| `confirmation_required` | `boolean` | Always true: it is what distinguishes this from the answer. |
+| `expires_at` | `integer` | Unix seconds after which the token is refused. |
+| `hosts` | `array of string` | Every host the call would reach. |
+| `next_step` | `string` | What to do with the token. |
+| `plan_token` | `string` | The one-shot token that authorises the same call again. |
+| `summary` | `string` | What would happen, in a sentence a person reads. |
 
 ### `resume`
 
@@ -349,6 +561,18 @@ can use; poll `job_status`, and call this again for the rest.
 | `plan` | `boolean` | no | Report what is left and place nothing. |
 | `plan_token` | `string` | no | A token from a previous `resume` answer, to confirm it. |
 
+Answers:
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `action` | `string` | The verb this plan is for. |
+| `confirmation_required` | `boolean` | Always true: it is what distinguishes this from the answer. |
+| `expires_at` | `integer` | Unix seconds after which the token is refused. |
+| `hosts` | `array of string` | Every host the call would reach. |
+| `next_step` | `string` | What to do with the token. |
+| `plan_token` | `string` | The one-shot token that authorises the same call again. |
+| `summary` | `string` | What would happen, in a sentence a person reads. |
+
 ### `run`
 
 Run one command across a host set and fold identical answers together.
@@ -361,6 +585,25 @@ Run one command across a host set and fold identical answers together.
 | `plan_token` | `string` | no | A token from a previous call's plan. |
 | `script` | `string` | no | A shell script to run instead of a command: the body itself, not a path. It runs under `sh` with `set -e`, so the first failing line ends it and is the host's exit status. At most 65536 bytes. One of `command` and `script`, never both. |
 | `timeout_secs` | `integer` | no | Seconds before a host is given up on. Zero means no limit. |
+
+Answers one of these shapes. The plan-then-confirm envelope is one of them: a mutating call either returns a token to confirm with or the thing itself.
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `action` | `string` | The verb this plan is for. |
+| `confirmation_required` | `boolean` | Always true: it is what distinguishes this from the answer. |
+| `expires_at` | `integer` | Unix seconds after which the token is refused. |
+| `hosts` | `array of string` | Every host the call would reach. |
+| `next_step` | `string` | What to do with the token. |
+| `plan_token` | `string` | The one-shot token that authorises the same call again. |
+| `summary` | `string` | What would happen, in a sentence a person reads. |
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `folded` | `array of object` | The answers, folded. |
+| `ok` | `boolean` | Whether every host ran it and none failed. |
+| `schema` | `string` | The contract version. |
+| `summary` | `object` | The counts. |
 
 ### `submit`
 
@@ -377,6 +620,18 @@ retry launches a second copy of work that is already running.
 | `manifest` | `string` | yes | The manifest, as inline TOML. |
 | `plan_token` | `string` | no | A token from a previous call's plan. |
 
+Answers:
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `action` | `string` | The verb this plan is for. |
+| `confirmation_required` | `boolean` | Always true: it is what distinguishes this from the answer. |
+| `expires_at` | `integer` | Unix seconds after which the token is refused. |
+| `hosts` | `array of string` | Every host the call would reach. |
+| `next_step` | `string` | What to do with the token. |
+| `plan_token` | `string` | The one-shot token that authorises the same call again. |
+| `summary` | `string` | What would happen, in a sentence a person reads. |
+
 ### `sync`
 
 Execute a named sync profile.
@@ -386,6 +641,27 @@ Execute a named sync profile.
 | `plan_token` | `string` | no | A token from a previous call's plan. |
 | `profile` | `string` | yes | Profile name, as declared under `[sync.<name>]`. |
 
+Answers one of these shapes. The plan-then-confirm envelope is one of them: a mutating call either returns a token to confirm with or the thing itself.
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `action` | `string` | The verb this plan is for. |
+| `confirmation_required` | `boolean` | Always true: it is what distinguishes this from the answer. |
+| `expires_at` | `integer` | Unix seconds after which the token is refused. |
+| `hosts` | `array of string` | Every host the call would reach. |
+| `next_step` | `string` | What to do with the token. |
+| `plan_token` | `string` | The one-shot token that authorises the same call again. |
+| `summary` | `string` | What would happen, in a sentence a person reads. |
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `direction` | `string` | `push` or `pull`. |
+| `ok` | `boolean` | Whether every host's transfer succeeded. |
+| `profile` | `string` | The profile. |
+| `results` | `array of object` | One row per host. |
+| `schema` | `string` | The contract version. |
+| `summary` | `object` | The counts. |
+
 ### `sync_plan`
 
 What a sync profile would transfer, without transferring it.
@@ -394,6 +670,15 @@ What a sync profile would transfer, without transferring it.
 |----------|------|----------|--------------|
 | `plan_token` | `string` | no | A token from a previous call's plan. |
 | `profile` | `string` | yes | Profile name, as declared under `[sync.<name>]`. |
+
+Answers:
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `direction` | `string` | `push` or `pull`. |
+| `profile` | `string` | The profile. |
+| `schema` | `string` | The contract version. |
+| `transfers` | `array of object` | One planned transfer per host. |
 
 ### `wake`
 
@@ -409,6 +694,36 @@ well, for a fleet this machine has no broadcast route to.
 | `hosts` | `string` | yes | Host-set expression naming what to wake. Every host in it needs a `mac` in the inventory. |
 | `plan_token` | `string` | no | A token from a previous call's plan. |
 | `via` | `string` | no | A host set to send the packet from as well, for targets this machine has no broadcast route to — a tailnet carries none. Each relay needs `python3`. |
+
+Answers one of these shapes. The plan-then-confirm envelope is one of them: a mutating call either returns a token to confirm with or the thing itself.
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `action` | `string` | The verb this plan is for. |
+| `confirmation_required` | `boolean` | Always true: it is what distinguishes this from the answer. |
+| `expires_at` | `integer` | Unix seconds after which the token is refused. |
+| `hosts` | `array of string` | Every host the call would reach. |
+| `next_step` | `string` | What to do with the token. |
+| `plan_token` | `string` | The one-shot token that authorises the same call again. |
+| `summary` | `string` | What would happen, in a sentence a person reads. |
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `ok` | `boolean` | Whether the packets went out. A packet sent is not a host awake. |
+| `relayed` | `array of object` | What each relay peer answered, where `via` named any. |
+| `schema` | `string` | The contract version. |
+| `sent` | `array of object` | What this machine sent, and to whom. |
+| `summary` | `object` | The relays' counts. |
+
+## The prompts
+
+Read with `prompts/get`; listed by `prompts/list` from the same table. Each is a paragraph of instructions naming tools and rails — a client that turns prompts into commands shows these as the fleet's own verbs.
+
+| Prompt | Arguments | What it asks for |
+|--------|-----------|------------------|
+| `triage` | — | Look over the fleet and say what needs attention: what is unreachable, what is idle, and what is running. |
+| `drift` | `hosts?`, `command?` | Run one command across a host set and report only how the hosts differ from one another. |
+| `drain-report` | `manifest_id` | Say how one manifest's sweep went, job by job, and what it cost. |
 
 ## The resources
 
