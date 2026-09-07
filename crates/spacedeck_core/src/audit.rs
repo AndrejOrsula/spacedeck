@@ -393,6 +393,35 @@ impl AuditLog {
         Ok(out)
     }
 
+    /// Removes records older than `older_than_ms` before `now_unix_ms`.
+    ///
+    /// The trail is a record and not a control, so nothing here happens
+    /// unasked: this is what `history --prune` calls once an operator has
+    /// typed it. Records that stay are copied byte for byte, so a kept id is
+    /// still the id `--replay` finds, and a line this release cannot parse is
+    /// kept and counted rather than deleted for being unreadable.
+    ///
+    /// # Errors
+    ///
+    /// The read or the replacement.
+    pub fn prune(
+        &self,
+        older_than_ms: u64,
+        now_unix_ms: u64,
+        dry_run: bool,
+    ) -> std::io::Result<crate::statedir::PruneReport> {
+        let floor = now_unix_ms.saturating_sub(older_than_ms);
+        crate::statedir::prune_lines(
+            &self.path,
+            &|line| {
+                serde_json::from_str::<AuditEntry>(line)
+                    .ok()
+                    .map(|entry| entry.at_unix_ms >= floor)
+            },
+            dry_run,
+        )
+    }
+
     /// Appends one record.
     ///
     /// # Errors
@@ -644,6 +673,62 @@ mod from_tests {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+
+    /// A prune keeps what it keeps exactly as it was.
+    #[test]
+    fn pruning_a_trail_keeps_every_newer_record_byte_for_byte() {
+        let dir = std::env::temp_dir().join(format!("spacedeck-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("audit.jsonl");
+        let log = AuditLog::at(path.clone());
+
+        let now = 1_800_000_000_000_u64;
+        let day = 86_400_000_u64;
+        let mut old = AuditEntry::new(Face::Cli, "run").on("@work").argv(["true"]);
+        old.at_unix_ms = now - 100 * day;
+        let mut recent = AuditEntry::new(Face::Cli, "run")
+            .on("@work")
+            .argv(["false"]);
+        recent.at_unix_ms = now - day;
+        log.append(&old).unwrap();
+        log.append(&recent).unwrap();
+        // A line from a release this one does not know.
+        std::fs::write(
+            &path,
+            format!(
+                "{}{{\"schema\":\"spacedeck/v2\",\"something\":true}}\n",
+                std::fs::read_to_string(&path).unwrap()
+            ),
+        )
+        .unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        let kept_line = before
+            .lines()
+            .find(|line| line.contains("false"))
+            .unwrap()
+            .to_owned();
+
+        // Without `--yes`: counted, and the file untouched.
+        let would = log.prune(90 * day, now, true).unwrap();
+        assert_eq!(would.removed, 1, "{would:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+        let report = log.prune(90 * day, now, false).unwrap();
+        assert_eq!(report.removed, 1, "{report:?}");
+        // The unreadable line is kept and counted rather than deleted for
+        // being unreadable, which is the one outcome a trail must not have.
+        assert_eq!(report.unreadable, 1, "{report:?}");
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(after.contains(&kept_line), "{after}");
+        assert!(!after.contains("true\""), "{after}");
+        assert!(after.contains("spacedeck/v2"), "{after}");
+
+        // And the kept record still answers to its id.
+        let found = find_record(&log, &recent.id, &recent.actor).unwrap();
+        assert_eq!(found.id, recent.id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     // Replaying a record, moved here with `replay_of` from the command
     // line, where it lived while the CLI was the only face that could replay.

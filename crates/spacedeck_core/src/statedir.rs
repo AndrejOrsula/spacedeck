@@ -69,6 +69,84 @@ pub fn open_private(path: &std::path::Path, append: bool) -> std::io::Result<std
     options.open(path)
 }
 
+/// What a prune did, or would do.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PruneReport {
+    /// Lines that were removed, or would be.
+    pub removed: usize,
+    /// Lines that stay.
+    pub kept: usize,
+    /// Lines nothing could read, which are kept.
+    ///
+    /// A line this process cannot parse may be a record a newer release
+    /// writes, and deleting it because it was unreadable *here* is the one
+    /// outcome a trail must never have.
+    pub unreadable: usize,
+    /// The file's size before, in bytes.
+    pub bytes_before: u64,
+}
+
+impl PruneReport {
+    /// Whether anything would change.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.removed == 0
+    }
+}
+
+/// Rewrites a line-oriented state file without the lines `keep` rejects.
+///
+/// The kept lines are copied **byte for byte** rather than re-serialised: a
+/// prune is a deletion of old records, not a rewrite of the ones that stay,
+/// and a record whose bytes changed is a record whose signature — or whose
+/// reader on a newer release — no longer sees what was written.
+///
+/// `dry_run` reads and counts and writes nothing, which is what a verb that
+/// deletes a trail owes its operator before it does it.
+///
+/// # Errors
+///
+/// The read or the replacement. A file that does not exist is an empty
+/// report rather than an error: nothing to prune is not a failure.
+pub fn prune_lines(
+    path: &std::path::Path,
+    keep: &dyn Fn(&str) -> Option<bool>,
+    dry_run: bool,
+) -> std::io::Result<PruneReport> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(PruneReport::default()),
+        Err(e) => return Err(e),
+    };
+    let mut report = PruneReport {
+        bytes_before: text.len() as u64,
+        ..PruneReport::default()
+    };
+    let mut kept = String::with_capacity(text.len());
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match keep(line) {
+            Some(true) => report.kept += 1,
+            Some(false) => {
+                report.removed += 1;
+                continue;
+            }
+            None => {
+                report.unreadable += 1;
+                report.kept += 1;
+            }
+        }
+        kept.push_str(line);
+        kept.push('\n');
+    }
+    if !dry_run && report.removed > 0 {
+        replace_atomically(path, kept.as_bytes(), None)?;
+    }
+    Ok(report)
+}
+
 /// Replaces `path`'s whole contents through a temporary file and a rename.
 ///
 /// The direct form — open with `O_TRUNC`, write — has a window in which the

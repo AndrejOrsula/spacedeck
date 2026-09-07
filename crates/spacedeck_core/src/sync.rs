@@ -186,6 +186,25 @@ pub enum SyncError {
         /// The destination template, as written.
         into: String,
     },
+    /// A one-off `fetch` would land several hosts in one directory.
+    ///
+    /// A written profile may pull many hosts into one path: an operator who
+    /// typed that block chose it, and there are trees where the files are
+    /// disjoint and accumulating them is the point. A `fetch` is typed once, at
+    /// a prompt, about a directory whose contents nobody has looked at yet —
+    /// and the shape it is used for is `~/runs` from every host, where the file
+    /// names are identical on every one of them. The last host would win and
+    /// nothing would say so.
+    ///
+    /// Refused rather than serialised, because "which host did this come
+    /// from" is not a question the result can answer afterwards.
+    #[error("fetching from {hosts} hosts into {into:?} would put them all in one directory, and files with the same name would overwrite each other; put {{host}} in the destination")]
+    FetchIntoSharedPath {
+        /// The destination, as typed.
+        into: String,
+        /// How many hosts the set matched.
+        hosts: usize,
+    },
     /// `rsync` could not be started.
     #[error("could not run rsync: {message}")]
     NotRunnable {
@@ -250,6 +269,74 @@ pub struct Transfer {
 }
 
 impl SyncProfile {
+    /// A one-off push: `spacedeck copy <set> <src>... <dest>`.
+    ///
+    /// The same type a `[sync.<name>]` block parses into, built in memory. That
+    /// is the whole design: a one-off transfer goes through the same
+    /// validation, the same `rsync` argument construction, the same fan-out and
+    /// the same audit record as a profile, so there is one transfer
+    /// implementation and not two that drift.
+    #[must_use]
+    pub fn copy(host_set: &str, sources: Vec<String>, destination: &str) -> Self {
+        Self {
+            direction: Direction::Push,
+            sources,
+            to: Some(format!("{host_set}:{destination}")),
+            from: None,
+            into: None,
+            include: Vec::new(),
+            exclude: Vec::new(),
+            prune_empty_dirs: false,
+            // Never on a one-off. `delete` removes files on the far side, and
+            // a command typed once at a prompt is not where that belongs; a
+            // profile is a considered document and can say so.
+            delete: false,
+            verify: Vec::new(),
+            rsync_args: Vec::new(),
+        }
+    }
+
+    /// A one-off pull: `spacedeck fetch <set> <remote> <into>`.
+    #[must_use]
+    pub fn fetch(host_set: &str, remote: &str, into: &str) -> Self {
+        Self {
+            direction: Direction::Pull,
+            sources: Vec::new(),
+            to: None,
+            from: Some(format!("{host_set}:{remote}")),
+            into: Some(into.to_owned()),
+            include: Vec::new(),
+            exclude: Vec::new(),
+            prune_empty_dirs: false,
+            delete: false,
+            verify: Vec::new(),
+            rsync_args: Vec::new(),
+        }
+    }
+
+    /// Refuses a one-off pull that would land several hosts in one directory.
+    ///
+    /// Separate from [`Self::validate`] because it needs the host count, which
+    /// is an inventory question, and because it is a rule about `fetch` rather
+    /// than about pull profiles in general.
+    ///
+    /// # Errors
+    ///
+    /// [`SyncError::FetchIntoSharedPath`].
+    pub fn check_one_destination_per_host(&self, hosts: usize) -> Result<(), SyncError> {
+        if self.direction != Direction::Pull || hosts < 2 {
+            return Ok(());
+        }
+        let into = self.into.as_deref().unwrap_or_default();
+        if into.contains("{host}") {
+            return Ok(());
+        }
+        Err(SyncError::FetchIntoSharedPath {
+            into: into.to_owned(),
+            hosts,
+        })
+    }
+
     /// The host-set expression this profile operates on.
     ///
     /// # Errors
@@ -1622,5 +1709,60 @@ excludes = ["x"]
 "#,
         );
         assert!(result.is_err(), "a silently ignored exclude ships secrets");
+    }
+    #[test]
+    fn a_one_off_copy_builds_the_argv_the_written_profile_would_have() {
+        // The claim the design makes is that `copy` is the same transfer as a profile
+        // and not a second implementation of one. The way to check that is to
+        // write the profile and compare argv.
+        let written: SyncProfile = toml::from_str(
+            r#"
+direction = "push"
+sources = ["~/models/policy.safetensors"]
+to = "@queues:~/models"
+"#,
+        )
+        .unwrap();
+        let one_off = SyncProfile::copy(
+            "@queues",
+            vec!["~/models/policy.safetensors".to_owned()],
+            "~/models",
+        );
+        assert_eq!(one_off, written);
+        assert_eq!(
+            one_off.transfer("copy", "queue1", "queue1", false).unwrap(),
+            written
+                .transfer("push-model", "queue1", "queue1", false)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn a_fetch_with_host_in_the_destination_lands_each_host_somewhere_of_its_own() {
+        let one_off = SyncProfile::fetch("@work", "~/runs", "~/fleet/runs/{host}");
+        one_off.check_one_destination_per_host(3).unwrap();
+        let first = one_off.transfer("fetch", "edge", "edge", false).unwrap();
+        let second = one_off
+            .transfer("fetch", "ghost1", "ghost1", false)
+            .unwrap();
+        assert!(first.destination.ends_with("/fleet/runs/edge"));
+        assert!(second.destination.ends_with("/fleet/runs/ghost1"));
+        assert_ne!(first.destination, second.destination);
+        assert!(!first.destination_is_remote);
+    }
+
+    #[test]
+    fn a_fetch_from_several_hosts_into_one_directory_is_refused_by_name() {
+        let one_off = SyncProfile::fetch("@work", "~/runs", "~/fleet/runs");
+        // One host is not a collision, so it is allowed: `fetch edge ~/runs
+        // ~/here` is the ordinary use.
+        one_off.check_one_destination_per_host(1).unwrap();
+        let error = one_off.check_one_destination_per_host(4).unwrap_err();
+        assert!(
+            matches!(error, SyncError::FetchIntoSharedPath { hosts: 4, .. }),
+            "{error}"
+        );
+        // Named, so the reader knows which flag to reach for.
+        assert!(error.to_string().contains("{host}"), "{error}");
     }
 }

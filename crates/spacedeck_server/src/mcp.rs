@@ -271,6 +271,37 @@ pub struct SyncArgs {
     pub plan_token: Option<String>,
 }
 
+/// Arguments for `copy`: a push with no profile behind it.
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct CopyArgs {
+    /// Host-set expression: where the files go.
+    pub hosts: String,
+    /// Local paths to send.
+    pub sources: Vec<String>,
+    /// The destination directory on each host.
+    pub destination: String,
+    /// Patterns to skip, as `rsync` spells them.
+    pub exclude: Option<Vec<String>>,
+    /// A token from a previous call's plan.
+    pub plan_token: Option<String>,
+}
+
+/// Arguments for `fetch`: a pull with no profile behind it.
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct FetchArgs {
+    /// Host-set expression: where the files come from.
+    pub hosts: String,
+    /// The path on each host.
+    pub remote: String,
+    /// Local destination. Put `{host}` in it to keep the hosts apart; a set of
+    /// more than one host is refused without it.
+    pub into: String,
+    /// Patterns to skip, as `rsync` spells them.
+    pub exclude: Option<Vec<String>>,
+    /// A token from a previous call's plan.
+    pub plan_token: Option<String>,
+}
+
 /// Arguments for `config_check`.
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct ConfigCheckArgs {
@@ -1038,6 +1069,71 @@ impl Spacedeck {
         })))
     }
 
+    /// Send local files to a host set, without a profile.
+    ///
+    /// The one-off half of `sync`: a model file to every Queue, where writing
+    /// a `[sync.<name>]` block first would be ceremony. It builds the same
+    /// profile type in memory and hands it to the same transfer, so the bytes
+    /// move exactly as a written profile's would.
+    #[rmcp::tool(annotations(read_only_hint = false, destructive_hint = true))]
+    pub(crate) async fn copy(
+        &self,
+        Parameters(args): Parameters<CopyArgs>,
+    ) -> Result<Json<Value>, ErrorData> {
+        let mut profile = spacedeck::sync::SyncProfile::copy(
+            &args.hosts,
+            args.sources.clone(),
+            &args.destination,
+        );
+        profile.exclude = args.exclude.clone().unwrap_or_default();
+        let mut argv = args.sources.clone();
+        argv.push(args.destination.clone());
+        self.transfer_once(
+            "copy",
+            &profile,
+            &args.hosts,
+            args.plan_token.as_deref(),
+            argv,
+            json!({
+                "hosts": args.hosts,
+                "sources": args.sources,
+                "destination": args.destination,
+                "exclude": args.exclude,
+            }),
+        )
+        .await
+    }
+
+    /// Bring a path back from each host, without a profile.
+    ///
+    /// `{host}` in `into` is what keeps the hosts apart, and a set of more
+    /// than one host without it is refused: the shape this is used for is
+    /// `~/runs` from every machine, where the file names are the same on all
+    /// of them and the last one would win.
+    #[rmcp::tool(annotations(read_only_hint = false, destructive_hint = true))]
+    pub(crate) async fn fetch(
+        &self,
+        Parameters(args): Parameters<FetchArgs>,
+    ) -> Result<Json<Value>, ErrorData> {
+        let mut profile =
+            spacedeck::sync::SyncProfile::fetch(&args.hosts, &args.remote, &args.into);
+        profile.exclude = args.exclude.clone().unwrap_or_default();
+        self.transfer_once(
+            "fetch",
+            &profile,
+            &args.hosts,
+            args.plan_token.as_deref(),
+            vec![args.remote.clone(), args.into.clone()],
+            json!({
+                "hosts": args.hosts,
+                "remote": args.remote,
+                "into": args.into,
+                "exclude": args.exclude,
+            }),
+        )
+        .await
+    }
+
     /// Wake hosts that are off, by wake-on-LAN.
     ///
     /// Every target needs a `mac` in the inventory, and a set containing one
@@ -1203,6 +1299,88 @@ impl Spacedeck {
                 .await
             }
         }
+    }
+
+    /// The half `copy` and `fetch` share: check, gate, transfer, record.
+    ///
+    /// A one-off goes through the same `execute_all` a named profile does, so
+    /// there is one transfer implementation on this face as there is on the
+    /// command line.
+    async fn transfer_once(
+        &self,
+        verb: &'static str,
+        profile: &spacedeck::sync::SyncProfile,
+        expression: &str,
+        plan_token: Option<&str>,
+        argv: Vec<String>,
+        payload: Value,
+    ) -> Result<Json<Value>, ErrorData> {
+        profile
+            .validate(verb)
+            .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
+        let hosts = self.hosts(expression)?;
+        let names: Vec<String> = hosts.iter().map(|h| h.name.clone()).collect();
+        profile
+            .check_one_destination_per_host(hosts.len())
+            .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
+
+        let summary = format!(
+            "{verb} ({}) across {} host(s): {}",
+            profile.direction,
+            names.len(),
+            names.join(", ")
+        );
+        if let Some(plan) = self.gate(&crate::state::Gate {
+            face: self.face(),
+            action: verb,
+            token: plan_token,
+            summary: &summary,
+            on: expression,
+            argv: argv.clone(),
+            hosts: &names,
+            payload,
+        })? {
+            return Ok(Json(plan));
+        }
+
+        let mut transfers = Vec::with_capacity(hosts.len());
+        for host in &hosts {
+            transfers.push(
+                profile
+                    .transfer(verb, &host.name, &host.addr, false)
+                    .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?,
+            );
+        }
+        let outcomes = spacedeck::sync::execute_all(
+            &transfers,
+            &profile.verify,
+            self.config().defaults.max_concurrent,
+        )
+        .await
+        .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+
+        let mut results = Vec::with_capacity(outcomes.len());
+        for ((host, transfer), outcome) in hosts.iter().zip(&transfers).zip(outcomes) {
+            results.push(json!({
+                "host": host.name,
+                "ok": outcome.ok(),
+                "exit": outcome.exit,
+                "files": outcome.files_transferred(),
+                "destination": transfer.destination,
+            }));
+        }
+        self.record(
+            &AuditEntry::new(self.face(), verb)
+                .on(expression)
+                .hosts(names)
+                .argv(argv),
+        );
+        Ok(Json(json!({
+            "schema": spacedeck::contract::SCHEMA,
+            "ok": results.iter().all(|r| r["ok"] == true),
+            "direction": profile.direction.to_string(),
+            "transfers": results,
+        })))
     }
 
     /// The `run` half of a replay: the gate, the run, and a record that says

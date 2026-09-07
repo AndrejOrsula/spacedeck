@@ -122,6 +122,10 @@ enum Command {
     Cancel(job_cmds::CancelArgs),
     /// Run a named sync profile.
     Sync(job_cmds::SyncArgs),
+    /// Send local files to a host set, without a profile.
+    Copy(job_cmds::CopyArgs),
+    /// Bring a path back from each host, without a profile.
+    Fetch(job_cmds::FetchArgs),
     /// Re-adopt a half-drained manifest.
     Resume(job_cmds::ResumeArgs),
     /// Serve the MCP tool interface to callers.
@@ -178,6 +182,9 @@ enum Command {
 /// the face it came from — and the design guarantees no secret is, because values
 /// that must not be readable travel as channel data and never enter argv.
 #[derive(Debug, Args)]
+// Flags, which is what a command line is made of: the lint is about a struct
+// whose state has become a set of booleans, and this one is an argument list.
+#[allow(clippy::struct_excessive_bools)]
 struct HistoryArgs {
     /// How many records to show.
     #[arg(long, default_value_t = 20, value_name = "N")]
@@ -225,6 +232,24 @@ struct HistoryArgs {
     /// Show what the replay would run, and exit.
     #[arg(long, requires = "replay")]
     plan: bool,
+
+    /// Delete records older than the window, and the same for the ledger and
+    /// the usage counter.
+    ///
+    /// The trail is a record and not a control, so nothing prunes it
+    /// unasked and there is no `[audit] retention_days` key: deleting the
+    /// trail is a verb typed on purpose. Prints what it would remove and
+    /// changes nothing until `--yes`.
+    #[arg(long, conflicts_with = "replay")]
+    prune: bool,
+
+    /// How far back to keep, as a duration such as `90d`, `12h` or `30m`.
+    #[arg(long, value_name = "SPAN", default_value = "90d", requires = "prune")]
+    older_than: String,
+
+    /// Actually delete, rather than saying what would be deleted.
+    #[arg(long, requires = "prune")]
+    yes: bool,
 }
 
 /// `spacedeck usage`.
@@ -269,6 +294,8 @@ impl Command {
             Self::Tail(_) => "tail",
             Self::Cancel(_) => "cancel",
             Self::Sync(_) => "sync",
+            Self::Copy(_) => "copy",
+            Self::Fetch(_) => "fetch",
             Self::Resume(_) => "resume",
             Self::Mcp(_) => "mcp",
             Self::Tui(_) => "tui",
@@ -931,6 +958,8 @@ async fn run_command(cli: &Cli) -> Result<ExitCode, String> {
             );
             Ok(code)
         }
+        Command::Copy(args) => cmd_copy(cli, args).await,
+        Command::Fetch(args) => cmd_fetch(cli, args).await,
         Command::Shell(_) => run_session_command(cli).await,
         Command::History(args) => cmd_history_or_replay(cli, args).await,
         Command::Usage(args) => cmd_usage(cli, args),
@@ -2302,6 +2331,39 @@ fn record_action(action: &str, on: &str, hosts: &[spacedeck::Host], argv: Vec<St
 }
 
 /// The same, for a caller that already resolved names rather than hosts.
+/// `spacedeck copy`: a one-off push.
+async fn cmd_copy(cli: &Cli, args: &job_cmds::CopyArgs) -> Result<ExitCode, String> {
+    let (config, _) = load(cli)?;
+    let resolve = |expression: &str| hosts_matching(cli, expression);
+    let (code, placement) = job_cmds::copy(cli, args, &config, &resolve).await?;
+    // The paths, because that is the whole of what a one-off was: a record
+    // naming only the host set would leave the trail unable to say what moved
+    //
+    record_names(
+        "copy",
+        &placement.on,
+        &placement.hosts,
+        args.paths.clone(),
+        args.plan,
+    );
+    Ok(code)
+}
+
+/// `spacedeck fetch`: a one-off pull.
+async fn cmd_fetch(cli: &Cli, args: &job_cmds::FetchArgs) -> Result<ExitCode, String> {
+    let (config, _) = load(cli)?;
+    let resolve = |expression: &str| hosts_matching(cli, expression);
+    let (code, placement) = job_cmds::fetch(cli, args, &config, &resolve).await?;
+    record_names(
+        "fetch",
+        &placement.on,
+        &placement.hosts,
+        vec![args.remote.clone(), args.into.clone()],
+        args.plan,
+    );
+    Ok(code)
+}
+
 fn record_names(action: &str, on: &str, hosts: &[String], argv: Vec<String>, plan: bool) {
     let mut entry = AuditEntry::new(Face::Cli, action)
         .on(on)
@@ -2345,10 +2407,116 @@ fn cancel_selector(args: &job_cmds::CancelArgs) -> String {
 /// empty history, not a failure: a fleet nobody has mutated yet has none.
 /// `history`, or `history --replay`.
 async fn cmd_history_or_replay(cli: &Cli, args: &HistoryArgs) -> Result<ExitCode, String> {
+    if args.prune {
+        return cmd_prune(cli, args);
+    }
     match &args.replay {
         Some(id) => cmd_replay(cli, args, id).await,
         None => cmd_history(cli, args),
     }
+}
+
+/// `spacedeck history --prune`: the three state files that grow without end.
+///
+/// The trail, the ledger and the usage counter, in one pass. They are bounded
+/// together because they are bounded for the same reason — every one of them
+/// gains a line per action and none of them ever lost one — and because an
+/// operator who has decided to forget the last quarter has decided it about
+/// the machine rather than about one file.
+fn cmd_prune(cli: &Cli, args: &HistoryArgs) -> Result<ExitCode, String> {
+    let window = parse_prune_window(&args.older_than)?;
+    let now_ms = spacedeck::ring::now_unix_ms();
+    let older_than_ms = u64::try_from(window.as_millis()).unwrap_or(u64::MAX);
+    let dry_run = !args.yes;
+
+    let mut files = Vec::new();
+    if let Some(log) = AuditLog::discover() {
+        let report = log
+            .prune(older_than_ms, now_ms, dry_run)
+            .map_err(|e| format!("could not prune {}: {e}", log.path().display()))?;
+        files.push(("audit", log.path().to_path_buf(), report));
+    }
+    if let Some(ledger) = spacedeck::ledger::Ledger::discover() {
+        let report = ledger
+            .prune(older_than_ms, now_ms, dry_run)
+            .map_err(|e| format!("could not prune {}: {e}", ledger.path().display()))?;
+        files.push(("ledger", ledger.path().to_path_buf(), report));
+    }
+    if let Some(counter) = spacedeck::usage::UsageCounter::discover() {
+        // Dated to the day, so the window is a date rather than an instant.
+        let since = spacedeck::audit::rfc3339_utc(now_ms.saturating_sub(older_than_ms) / 1000)
+            [..10]
+            .to_owned();
+        let report = counter
+            .prune(&since, dry_run)
+            .map_err(|e| format!("could not prune {}: {e}", counter.path().display()))?;
+        files.push(("usage", counter.path().to_path_buf(), report));
+    }
+
+    let removed: usize = files.iter().map(|(_, _, r)| r.removed).sum();
+    if cli.json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema": spacedeck::contract::SCHEMA,
+                "ok": true,
+                "command": "history",
+                "pruned": args.yes,
+                "older_than": args.older_than,
+                "files": files.iter().map(|(name, path, report)| serde_json::json!({
+                    "file": name,
+                    "path": path,
+                    "removed": report.removed,
+                    "kept": report.kept,
+                    "unreadable": report.unreadable,
+                    "bytes_before": report.bytes_before,
+                })).collect::<Vec<_>>(),
+                "removed": removed,
+            })
+        );
+        return Ok(ExitCode::Success);
+    }
+    for (name, path, report) in &files {
+        println!(
+            "{name:<7} {:>6} to remove, {:>6} kept  {}",
+            report.removed,
+            report.kept,
+            path.display()
+        );
+        if report.unreadable > 0 {
+            eprintln!(
+                "spacedeck: {} line(s) in {} could not be read and were kept; a line this \
+                 release cannot parse may be one a newer release writes",
+                report.unreadable,
+                path.display()
+            );
+        }
+    }
+    if args.yes {
+        println!("removed {removed} record(s) older than {}", args.older_than);
+    } else {
+        println!(
+            "nothing was deleted: {removed} record(s) older than {} would be. Add --yes.",
+            args.older_than
+        );
+    }
+    Ok(ExitCode::Success)
+}
+
+/// A prune window, which may be given in days.
+///
+/// `parse_duration` knows `ms`, `s`, `m` and `h`, which are the units a
+/// timeout is written in. A retention window is written in days, and refusing
+/// `90d` here because the timeout parser has never needed it would be the
+/// tool's problem showing through.
+fn parse_prune_window(raw: &str) -> Result<Duration, String> {
+    if let Some(days) = raw.trim().strip_suffix('d') {
+        let days: u64 = days
+            .parse()
+            .map_err(|_| format!("could not read {raw:?} as a number of days"))?;
+        return Ok(Duration::from_secs(days * 86_400));
+    }
+    parse_duration(raw)
 }
 
 /// `history --replay <id>`: the record, through the same verb it came from.

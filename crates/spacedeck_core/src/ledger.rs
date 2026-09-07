@@ -206,6 +206,32 @@ impl Ledger {
         file.write_all(line.as_bytes())
     }
 
+    /// Removes lines older than `older_than_ms` before `now_unix_ms`.
+    ///
+    /// The same rule the trail is pruned by, for the same reason: this file
+    /// grows by a line per observed job and nothing bounded it.
+    ///
+    /// # Errors
+    ///
+    /// The read or the replacement.
+    pub fn prune(
+        &self,
+        older_than_ms: u64,
+        now_unix_ms: u64,
+        dry_run: bool,
+    ) -> std::io::Result<crate::statedir::PruneReport> {
+        let floor = now_unix_ms.saturating_sub(older_than_ms);
+        crate::statedir::prune_lines(
+            &self.path,
+            &|line| {
+                serde_json::from_str::<LedgerEntry>(line)
+                    .ok()
+                    .map(|entry| entry.at_unix_ms >= floor)
+            },
+            dry_run,
+        )
+    }
+
     /// Every line no older than `days` before `now`, oldest first. A missing
     /// file is an empty ledger; a malformed line is skipped.
     ///

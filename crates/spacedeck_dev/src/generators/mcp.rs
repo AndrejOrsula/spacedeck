@@ -363,7 +363,7 @@ mod tests {
         // drain it lost, could not see or withdraw a plan it had issued, and
         // then could not read the ledger, ask which cards had been idle,
         // wake a host that was off, or run a record again.
-        assert_eq!(rows, 21, "one row per tool, each on its own line:\n{page}");
+        assert_eq!(rows, 23, "one row per tool, each on its own line:\n{page}");
         assert_eq!(
             first_sentence("Placement candidates.\nNamed for capacity. Because."),
             "Placement candidates."

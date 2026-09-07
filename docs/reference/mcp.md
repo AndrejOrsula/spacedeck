@@ -77,7 +77,9 @@ from a shell inside a session is what attaches it.
 | Tool | Reads or writes | What it does |
 |------|-----------------|--------------|
 | [`config_check`](#config_check) | read-only | Whether each host can carry detached jobs, and what it is missing. |
+| [`copy`](#copy) | mutating — plan then confirm | Send local files to a host set, without a profile. |
 | [`doctor`](#doctor) | read-only | Why this machine cannot do what it is being asked to do. |
+| [`fetch`](#fetch) | mutating — plan then confirm | Bring a path back from each host, without a profile. |
 | [`fleet_status`](#fleet_status) | read-only | Per-host reachability, load, memory, disk and GPU snapshot. |
 | [`free_slots`](#free_slots) | read-only | Placement candidates: hosts and how many capacity slots each has free. |
 | [`gpus_idle`](#gpus_idle) | read-only | The GPUs the telemetry ring saw idle for a whole window. |
@@ -110,6 +112,22 @@ transfer rather than during one.
 |----------|------|----------|--------------|
 | `hosts` | `string` | no | Host-set expression. Defaults to `@all`. |
 
+### `copy`
+
+Send local files to a host set, without a profile.
+The one-off half of `sync`: a model file to every Queue, where writing
+a `[sync.<name>]` block first would be ceremony. It builds the same
+profile type in memory and hands it to the same transfer, so the bytes
+move exactly as a written profile's would.
+
+| Argument | Type | Required | What it does |
+|----------|------|----------|--------------|
+| `destination` | `string` | yes | The destination directory on each host. |
+| `exclude` | `array of string` | no | Patterns to skip, as `rsync` spells them. |
+| `hosts` | `string` | yes | Host-set expression: where the files go. |
+| `plan_token` | `string` | no | A token from a previous call's plan. |
+| `sources` | `array of string` | yes | Local paths to send. |
+
 ### `doctor`
 
 Why this machine cannot do what it is being asked to do.
@@ -123,6 +141,22 @@ why without a human reading a terminal.
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
 | `probe` | `boolean` | no | Probe every host as well, which costs one connection each. Defaults to true; false reports this machine only. |
+
+### `fetch`
+
+Bring a path back from each host, without a profile.
+`{host}` in `into` is what keeps the hosts apart, and a set of more
+than one host without it is refused: the shape this is used for is
+`~/runs` from every machine, where the file names are the same on all
+of them and the last one would win.
+
+| Argument | Type | Required | What it does |
+|----------|------|----------|--------------|
+| `exclude` | `array of string` | no | Patterns to skip, as `rsync` spells them. |
+| `hosts` | `string` | yes | Host-set expression: where the files come from. |
+| `into` | `string` | yes | Local destination. Put `{host}` in it to keep the hosts apart; a set of more than one host is refused without it. |
+| `plan_token` | `string` | no | A token from a previous call's plan. |
+| `remote` | `string` | yes | The path on each host. |
 
 ### `fleet_status`
 

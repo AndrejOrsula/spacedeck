@@ -354,7 +354,9 @@ async fn call_json(
 /// Every tool the face publishes, and what an argument-free call to it means.
 const TOOLS: &[&str] = &[
     "config_check",
+    "copy",
     "doctor",
+    "fetch",
     "fleet_status",
     "free_slots",
     "gpus_idle",
@@ -379,10 +381,11 @@ const TOOLS: &[&str] = &[
 #[tokio::test]
 async fn every_tool_is_published_with_a_schema_and_a_description() {
     // The catalog is what an agent reads before it does anything, and it is
-    // the one part of this face that every client sees. Twenty-one tools, each
-    // with an input schema and a sentence — the MCP spec lists them, and this is what
-    // makes the list checkable rather than aspirational. The five most recent
-    // are the: the verbs an operator had and an agent did not.
+    // the one part of this face that every client sees. Twenty-three tools,
+    // each with an input schema and a sentence — the MCP spec lists them, and this is
+    // what makes the list checkable rather than aspirational. Five of them are
+    // The, the verbs an operator had and an agent did not; the two newest are
+    // The one-off transfers.
     let (deck, _) = deck("catalog");
     let client = connect(deck, ProtocolVersion::LATEST, &[]).await;
     let listed = client.list_tools(None).await.unwrap();
@@ -511,6 +514,51 @@ async fn the_verbs_that_came_late_refuse_what_the_command_line_refuses() {
     assert!(text.contains("0000nosuch"), "{text}");
 
     client.cancel().await.unwrap();
+}
+
+/// The one-off transfers, over the face that has no shell to type them in.
+#[tokio::test]
+async fn a_wide_copy_is_a_plan_and_a_fetch_into_one_directory_is_refused() {
+    let (deck, audit) = deck("h1-transfers");
+    let client = connect(deck, ProtocolVersion::LATEST, &[]).await;
+
+    // Six hosts is wider than `autoconfirm_max_hosts`, so the answer is a plan
+    // and no bytes move. A one-off is gated exactly as a profile's `sync` is:
+    // the blast radius is the same, and the absence of a written block is not
+    // a reason to ask less.
+    let body = call_json(
+        &client,
+        "copy",
+        serde_json::json!({
+            "hosts": "@work",
+            "sources": ["/etc/hostname"],
+            "destination": "~/tmp",
+        }),
+    )
+    .await;
+    assert_eq!(body["confirmation_required"], true, "{body}");
+    assert!(body["plan_token"].as_str().is_some_and(|t| !t.is_empty()));
+
+    // A fetch that would land six hosts in one directory is refused before the
+    // gate: there is no confirmation that makes overwriting five of them the
+    // thing anyone asked for.
+    let text = call(
+        &client,
+        "fetch",
+        serde_json::json!({
+            "hosts": "@work",
+            "remote": "~/runs",
+            "into": "~/fleet/runs",
+        }),
+    )
+    .await;
+    assert!(text.contains("{host}"), "{text}");
+
+    // The plan is recorded, the refusal is not an action.
+    let records = records(&audit);
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["action"], "copy");
+    assert_eq!(records[0]["plan_only"], true);
 }
 
 /// `wake` on a set the inventory can wake: the gate, and nothing sent.

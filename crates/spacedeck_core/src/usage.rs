@@ -169,6 +169,41 @@ impl UsageCounter {
         Ok(self.tally_at(now, days))
     }
 
+    /// Removes lines dated before `since`, an RFC 3339 date such as
+    /// `2026-06-01`.
+    ///
+    /// A date rather than a duration, because that is what this file holds:
+    /// one line per use, dated to the day and carrying nothing else. Lines
+    /// that stay are copied byte for byte and a line that is not three
+    /// tab-separated fields is kept and counted, not deleted for being
+    /// unreadable.
+    ///
+    /// # Errors
+    ///
+    /// The read or the replacement.
+    pub fn prune(
+        &self,
+        since: &str,
+        dry_run: bool,
+    ) -> std::io::Result<crate::statedir::PruneReport> {
+        crate::statedir::prune_lines(
+            &self.path,
+            &|line| {
+                let mut fields = line.splitn(3, '\t');
+                let (Some(date), Some(_), Some(verb)) =
+                    (fields.next(), fields.next(), fields.next())
+                else {
+                    return None;
+                };
+                if date.len() != 10 || verb.is_empty() {
+                    return None;
+                }
+                Some(date >= since)
+            },
+            dry_run,
+        )
+    }
+
     /// [`Self::tally`] as of `now_unix`, for tests.
     #[must_use]
     pub fn tally_at(&self, now_unix: u64, days: u32) -> Tally {

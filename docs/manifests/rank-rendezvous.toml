@@ -1,0 +1,23 @@
+# Use a test inventory. Planning may probe selected hosts.
+# spacedeck submit docs/manifests/rank-rendezvous.toml --plan
+# Each rank prints its placement and rendezvous address.
+
+[manifest]
+name = "rank-rendezvous"
+kind = "gang"
+workers = 5
+min_workers = 3
+on = "%gpu"
+require = ["gpu"]
+placement = "spread"
+coord_port = 7878
+on_worker_exit = "notify"
+
+[job]
+cwd = "~/src/example-project"
+slots_per_job = 1
+command = ["printf", "worker rank=%s/%s connects to %s:%s\n", "{rank}", "{world_size}", "{coord_addr}", "{coord_port}"]
+
+[rank.0]
+slots_per_job = 0
+command = ["printf", "coordinator rank=%s/%s publishes %s:%s\n", "{rank}", "{world_size}", "{coord_addr}", "{coord_port}"]

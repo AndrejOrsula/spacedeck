@@ -291,6 +291,26 @@ struct SyncBody {
     plan_token: Option<String>,
 }
 
+/// The body of a one-off push.
+#[derive(Debug, Deserialize)]
+struct CopyBody {
+    hosts: String,
+    sources: Vec<String>,
+    destination: String,
+    exclude: Option<Vec<String>>,
+    plan_token: Option<String>,
+}
+
+/// The body of a one-off pull.
+#[derive(Debug, Deserialize)]
+struct FetchBody {
+    hosts: String,
+    remote: String,
+    into: String,
+    exclude: Option<Vec<String>>,
+    plan_token: Option<String>,
+}
+
 /// The body of a wake.
 #[derive(Debug, Deserialize)]
 struct WakeBody {
@@ -390,6 +410,8 @@ pub fn router_with_cockpit(
         .route("/api/v1/jobs", get(jobs))
         .route("/api/v1/jobs/{id}/logs", get(logs))
         .route("/api/v1/sync", get(sync_profiles).post(run_sync))
+        .route("/api/v1/copy", post(copy))
+        .route("/api/v1/fetch", post(fetch))
         .route("/api/v1/schema", get(schema))
         .route("/api/v1/run", post(run))
         .route("/api/v1/events", get(events))
@@ -1123,6 +1145,44 @@ async fn run_sync(
         plan_token: body.plan_token,
     };
     served(&api, "sync", api.deck.sync(Parameters(args))).await
+}
+
+/// Send local files to a host set, without a profile.
+///
+/// "Local" is the server's machine, not the browser's: this face runs where
+/// the files are, and a phone asking for a copy is asking the server
+/// to send its own files.
+async fn copy(State(api): State<Api>, headers: HeaderMap, Json(body): Json<CopyBody>) -> Response {
+    if let Err(response) = authorised(&headers, &api.token) {
+        return *response;
+    }
+    let args = crate::mcp::CopyArgs {
+        hosts: body.hosts,
+        sources: body.sources,
+        destination: body.destination,
+        exclude: body.exclude,
+        plan_token: body.plan_token,
+    };
+    served(&api, "copy", api.deck.copy(Parameters(args))).await
+}
+
+/// Bring a path back from each host, without a profile.
+async fn fetch(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Json(body): Json<FetchBody>,
+) -> Response {
+    if let Err(response) = authorised(&headers, &api.token) {
+        return *response;
+    }
+    let args = crate::mcp::FetchArgs {
+        hosts: body.hosts,
+        remote: body.remote,
+        into: body.into,
+        exclude: body.exclude,
+        plan_token: body.plan_token,
+    };
+    served(&api, "fetch", api.deck.fetch(Parameters(args))).await
 }
 
 /// Wake hosts that are off.

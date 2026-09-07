@@ -1034,6 +1034,112 @@ fn a_run_record_replays_with_its_argv_cwd_env_and_set_and_names_the_original() {
 }
 
 #[test]
+fn a_one_off_copy_plans_the_transfer_a_written_profile_would_have_made() {
+    // `copy` exists so that sending one file to a set does not need a
+    // `[sync.<name>]` block first. What makes that safe is that it is the same
+    // transfer: same rsync argv, same `--plan`, same audit record.
+    let out = spacedeck(&[
+        "--json",
+        "copy",
+        "@work",
+        "/etc/hostname",
+        "~/tmp",
+        "--plan",
+    ]);
+    assert_eq!(out.status.code(), Some(0));
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["command"], "copy");
+    assert_eq!(value["direction"], "push");
+    let transfers = value["transfers"].as_array().unwrap();
+    assert_eq!(transfers.len(), 3, "edge and both ghosts");
+    let argv: Vec<String> = transfers[0]["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(argv[0], "rsync");
+    assert!(argv.contains(&"--dry-run".to_owned()), "{argv:?}");
+    // The source is a source and the destination is `<addr>:<path>`, with the
+    // `--` between the options and the paths that keeps a path starting with a
+    // dash from becoming a flag.
+    assert_eq!(argv[argv.len() - 2], "/etc/hostname");
+    assert!(argv.last().unwrap().ends_with(":~/tmp"), "{argv:?}");
+    assert!(argv.contains(&"--".to_owned()));
+}
+
+#[test]
+fn a_fetch_from_several_hosts_into_one_directory_is_refused_before_anything_moves() {
+    // Every host's `~/runs` has the same file names in it. Without `{host}`
+    // they would land on top of each other, and the result could not say which
+    // host any surviving file came from.
+    let out = spacedeck(&["fetch", "@work", "~/runs", "~/fleet/runs", "--plan"]);
+    assert_ne!(out.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(text.contains("{host}"), "the refusal names the fix: {text}");
+
+    // With it, the same command is fine.
+    let out = spacedeck(&[
+        "--json",
+        "fetch",
+        "@work",
+        "~/runs",
+        "~/fleet/runs/{host}",
+        "--plan",
+    ]);
+    assert_eq!(out.status.code(), Some(0));
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let destinations: Vec<&str> = value["transfers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["destination"].as_str().unwrap())
+        .collect();
+    assert_eq!(destinations.len(), 3);
+    let mut unique = destinations.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(
+        unique.len(),
+        3,
+        "one destination per host: {destinations:?}"
+    );
+}
+
+#[test]
+fn a_plan_names_a_sync_profile_this_configuration_does_not_define() {
+    // `--plan` is the one output whose whole value is that it is exactly what
+    // would happen. A hook naming a profile that does not exist stops the
+    // submit when it is reached, so listing it as though it would run promises
+    // something that cannot occur — and the shape of the mistake is a typo in
+    // a profile name, which reads perfectly well.
+    let dir = state_dir().join("plan-unknown-sync");
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = dir.join("gate.toml");
+    std::fs::write(
+        &manifest,
+        "[manifest]\nname = \"gate\"\non = \"@work\"\nsync_before = [\"push-cod\"]\n[job]\ncommand = [\"true\"]\n",
+    )
+    .unwrap();
+    let path = manifest.to_str().unwrap();
+
+    let out = spacedeck_with_state(&dir, &["submit", "--plan", path]);
+    assert_eq!(out.status.code(), Some(0));
+    let text = stdout(&out);
+    assert!(
+        text.contains("no sync profile named push-cod"),
+        "the plan must say the profile does not exist: {text}"
+    );
+
+    let out = spacedeck_with_state(&dir, &["--json", "submit", "--plan", path]);
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        value["unknown_sync_profiles"],
+        serde_json::json!(["push-cod"])
+    );
+}
+
+#[test]
 fn a_submit_record_replays_the_manifest_it_recorded_and_refuses_a_changed_file() {
     let dir = state_dir().join("replay-submit");
     let _ = std::fs::remove_dir_all(&dir);
@@ -1238,4 +1344,67 @@ fn a_watch_ends_on_an_interrupt_with_exit_four() {
         "the closing summary is what says what the last tick found: {rest}"
     );
     drop(watchdog);
+}
+
+/// `history --prune` says what it would delete and deletes nothing.
+#[test]
+fn a_prune_without_yes_leaves_every_file_exactly_as_it_was() {
+    let dir = std::env::temp_dir().join(format!("spacedeck-prune-cli-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let state = dir.join("spacedeck");
+    std::fs::create_dir_all(&state).unwrap();
+
+    // Written through the type that reads them, so the fixture cannot drift
+    // from the record shape the way a hand-written line does.
+    let trail = state.join("audit.jsonl");
+    let log = spacedeck::audit::AuditLog::at(trail.clone());
+    let now_ms = spacedeck::ring::now_unix_ms();
+    let mut old = spacedeck::audit::AuditEntry::new(spacedeck::audit::Face::Cli, "run")
+        .on("@work")
+        .argv(["true"]);
+    old.at_unix_ms = now_ms - 200 * 86_400_000;
+    let mut recent = spacedeck::audit::AuditEntry::new(spacedeck::audit::Face::Cli, "run")
+        .on("@work")
+        .argv(["false"]);
+    recent.at_unix_ms = now_ms - 86_400_000;
+    log.append(&old).unwrap();
+    log.append(&recent).unwrap();
+    let before = std::fs::read_to_string(&trail).unwrap();
+
+    let out = spacedeck_with_state(&dir, &["history", "--prune", "--older-than", "90d"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let said = stdout(&out);
+    assert!(said.contains("nothing was deleted"), "{said}");
+    assert!(said.contains("1 record(s)"), "{said}");
+    assert_eq!(
+        std::fs::read_to_string(&trail).unwrap(),
+        before,
+        "a prune without --yes rewrote the trail"
+    );
+
+    // And with `--yes`, the old record goes and the newer one stays exactly
+    // as it was written.
+    let kept = before
+        .lines()
+        .find(|line| line.contains(&recent.id))
+        .unwrap()
+        .to_owned();
+    let out = spacedeck_with_state(
+        &dir,
+        &["history", "--prune", "--older-than", "90d", "--yes"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let after = std::fs::read_to_string(&trail).unwrap();
+    assert!(!after.contains(&old.id), "{after}");
+    assert!(after.contains(&kept), "{after}");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

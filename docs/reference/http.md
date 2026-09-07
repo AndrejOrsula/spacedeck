@@ -37,8 +37,10 @@ envelope and a streaming one the NDJSON shape, both described once in
 
 | Method | Path | Handler | What it is for |
 |--------|------|---------|----------------|
+| `POST` | `/api/v1/copy` | `copy` | Send local files to a host set, without a profile. |
 | `GET` | `/api/v1/doctor` | `doctor` | Why this machine cannot do what it is being asked to do. |
 | `GET` | `/api/v1/events` | `events` | The event stream the cockpit subscribes to. |
+| `POST` | `/api/v1/fetch` | `fetch` | Bring a path back from each host, without a profile. |
 | `GET` | `/api/v1/fleet` | `fleet` | A telemetry sweep of a host set: reachability, load, memory, disk and GPUs. |
 | `GET` | `/api/v1/free` | `free` | Free capacity per host: a lease fact, not a telemetry one. |
 | `GET` | `/api/v1/gpus/idle` | `gpus_idle` | The cards the telemetry ring saw idle for a whole window. |

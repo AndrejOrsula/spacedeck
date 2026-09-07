@@ -580,6 +580,7 @@ pub async fn submit(
             &prepared.planned,
             &prepared.hosts,
             &prepared.expression,
+            config,
         );
         return Ok((ExitCode::Success, placement));
     }
@@ -922,49 +923,77 @@ pub(crate) use spacedeck::fanout::DEFAULT_PROBE_CONCURRENCY;
 /// used to live here, which is why the server never got it.
 pub(crate) use spacedeck::fanout::for_each_host;
 
+/// The `--plan` envelope for a matrix manifest.
+///
+/// Split out from the prose form because the two say the same things in two
+/// languages and neither is short.
+fn plan_json(
+    manifest: &Manifest,
+    planned: &[spacedeck::PlannedJob],
+    hosts: &[Host],
+    expression: &str,
+    shell_form: bool,
+    unknown: &[&String],
+) {
+    let jobs: Vec<_> = planned
+        .iter()
+        .map(|job| {
+            serde_json::json!({
+                "index": job.index,
+                "axes": job.axes,
+                "slots": job.slots,
+                "require": job.require,
+            })
+        })
+        .collect();
+    println!(
+        "{}",
+        serde_json::json!({
+            "schema": spacedeck::contract::SCHEMA,
+            "ok": true,
+            "command": "submit",
+            "plan": true,
+            "manifest": manifest.manifest.name,
+            "on": expression,
+            "shell_form": shell_form,
+            "candidates": hosts.iter().map(|h| &h.name).collect::<Vec<_>>(),
+            "prefer": manifest.manifest.prefer.map(|p| p.to_string()),
+            // The hooks move files before and after the jobs, so a plan
+            // that omits them is not "exactly what would happen".
+            "sync_before": manifest.manifest.sync_before,
+            "sync_after": manifest.manifest.sync_after,
+            "unknown_sync_profiles": unknown,
+            "jobs": jobs,
+        })
+    );
+}
+
 fn plan(
     json: bool,
     manifest: &Manifest,
     planned: &[spacedeck::PlannedJob],
     hosts: &[Host],
     expression: &str,
+    config: &spacedeck::Config,
 ) {
     let shell_form = manifest
         .job
         .command
         .as_ref()
         .is_some_and(ManifestCommand::is_shell);
+    // A hook naming a profile this config does not define stops the submit when
+    // it is reached, so a plan that lists it as though it would run promises
+    // something that cannot happen. `--plan` is the one output whose whole
+    // value is that it is exactly what would occur.
+    let unknown: Vec<&String> = manifest
+        .manifest
+        .sync_before
+        .iter()
+        .chain(&manifest.manifest.sync_after)
+        .filter(|name| spacedeck::sync::lookup(&config.sync, name).is_err())
+        .collect();
     if json {
-        let jobs: Vec<_> = planned
-            .iter()
-            .map(|job| {
-                serde_json::json!({
-                    "index": job.index,
-                    "axes": job.axes,
-                    "slots": job.slots,
-                    "require": job.require,
-                })
-            })
-            .collect();
-        println!(
-            "{}",
-            serde_json::json!({
-                "schema": spacedeck::contract::SCHEMA,
-                "ok": true,
-                "command": "submit",
-                "plan": true,
-                "manifest": manifest.manifest.name,
-                "on": expression,
-                "shell_form": shell_form,
-                "candidates": hosts.iter().map(|h| &h.name).collect::<Vec<_>>(),
-                "prefer": manifest.manifest.prefer.map(|p| p.to_string()),
-                // The hooks move files before and after the jobs, so a plan
-                // that omits them is not "exactly what would happen".
-                "sync_before": manifest.manifest.sync_before,
-                "sync_after": manifest.manifest.sync_after,
-                "jobs": jobs,
-            })
-        );
+        plan_json(manifest, planned, hosts, expression, shell_form, &unknown);
         return;
     }
 
@@ -988,6 +1017,14 @@ fn plan(
         println!(
             "  afterwards, sync: {}",
             manifest.manifest.sync_after.join(", ")
+        );
+    }
+    if !unknown.is_empty() {
+        let names: Vec<&str> = unknown.iter().map(|n| n.as_str()).collect();
+        println!(
+            "  but this configuration defines no sync profile named {}, so the submit stops \
+             when it reaches that hook",
+            names.join(", ")
         );
     }
     if shell_form {
@@ -1907,6 +1944,139 @@ pub struct SyncArgs {
     pub watch: bool,
 }
 
+/// Arguments for `copy`.
+#[derive(Debug, Args)]
+pub struct CopyArgs {
+    /// Host-set expression: where the files go.
+    #[arg(value_name = "SET")]
+    pub on: String,
+
+    /// One or more local sources, then the remote destination directory.
+    ///
+    /// The last path is the destination, which is `cp` and `scp`'s order and
+    /// `rsync`'s: a shape nobody has to look up.
+    #[arg(value_name = "SRC... DEST", required = true, num_args = 2..)]
+    pub paths: Vec<String>,
+
+    /// Patterns to skip, as `rsync` spells them.
+    #[arg(long, value_name = "PATTERN")]
+    pub exclude: Vec<String>,
+
+    /// Show the `rsync` invocations and what they would move, without moving
+    /// anything.
+    #[arg(long)]
+    pub plan: bool,
+}
+
+/// Arguments for `fetch`.
+#[derive(Debug, Args)]
+pub struct FetchArgs {
+    /// Host-set expression: where the files come from.
+    #[arg(value_name = "SET")]
+    pub on: String,
+
+    /// The path on each host.
+    #[arg(value_name = "REMOTE")]
+    pub remote: String,
+
+    /// Local destination. Put `{host}` in it to keep the hosts apart.
+    #[arg(value_name = "INTO")]
+    pub into: String,
+
+    /// Patterns to skip, as `rsync` spells them.
+    #[arg(long, value_name = "PATTERN")]
+    pub exclude: Vec<String>,
+
+    /// Show the `rsync` invocations and what they would move, without moving
+    /// anything.
+    #[arg(long)]
+    pub plan: bool,
+}
+
+/// `spacedeck copy`: a push with no profile behind it.
+///
+/// # Errors
+///
+/// A malformed destination, an unresolvable host set, or a failure to start
+/// `rsync`.
+pub async fn copy(
+    cli: &crate::Cli,
+    args: &CopyArgs,
+    config: &spacedeck::Config,
+    hosts_for: &dyn Fn(&str) -> Result<Vec<Host>, String>,
+) -> Result<(ExitCode, Placement), String> {
+    // `num_args = 2..` guarantees both halves exist, so the split cannot fail;
+    // it is written as a split rather than an index so that it stays true if
+    // the argument shape ever changes.
+    let (destination, sources) = args
+        .paths
+        .split_last()
+        .ok_or_else(|| "copy needs at least one source and a destination".to_owned())?;
+    let mut profile = spacedeck::sync::SyncProfile::copy(&args.on, sources.to_vec(), destination);
+    profile.exclude.clone_from(&args.exclude);
+    transfer_once(
+        cli, "copy", &profile, &args.on, args.plan, config, hosts_for,
+    )
+    .await
+}
+
+/// `spacedeck fetch`: a pull with no profile behind it.
+///
+/// # Errors
+///
+/// As [`copy`], plus a destination that several hosts would share.
+pub async fn fetch(
+    cli: &crate::Cli,
+    args: &FetchArgs,
+    config: &spacedeck::Config,
+    hosts_for: &dyn Fn(&str) -> Result<Vec<Host>, String>,
+) -> Result<(ExitCode, Placement), String> {
+    let mut profile = spacedeck::sync::SyncProfile::fetch(&args.on, &args.remote, &args.into);
+    profile.exclude.clone_from(&args.exclude);
+    transfer_once(
+        cli, "fetch", &profile, &args.on, args.plan, config, hosts_for,
+    )
+    .await
+}
+
+/// The half `copy` and `fetch` share: resolve, check, run.
+///
+/// A one-off goes through the same `run_profile` a named profile does, which is
+/// what keeps `copy` from being a second transfer implementation with its own
+/// bugs.
+async fn transfer_once(
+    cli: &crate::Cli,
+    verb: &str,
+    profile: &spacedeck::sync::SyncProfile,
+    expression: &str,
+    plan: bool,
+    config: &spacedeck::Config,
+    hosts_for: &dyn Fn(&str) -> Result<Vec<Host>, String>,
+) -> Result<(ExitCode, Placement), String> {
+    profile.validate(verb).map_err(|e| e.to_string())?;
+    let hosts = hosts_for(expression)?;
+    if hosts.is_empty() {
+        return Err(format!("{expression} matched no hosts"));
+    }
+    // Before the transfer and before the plan alike: a plan of a fetch that
+    // cannot be run is not a useful thing to print.
+    profile
+        .check_one_destination_per_host(hosts.len())
+        .map_err(|e| e.to_string())?;
+    let placement = Placement::of(expression, &hosts);
+    let code = run_profile(
+        cli,
+        verb,
+        verb,
+        profile,
+        &hosts,
+        plan,
+        config.defaults.max_concurrent,
+    )
+    .await?;
+    Ok((code, placement))
+}
+
 /// `spacedeck sync`.
 ///
 /// # Errors
@@ -1960,7 +2130,7 @@ pub async fn sync(
         // rather than the 4 that the CLI spec's table calls "cancelled by user/signal".
         let code = tokio::select! {
             result = sync::watch(&paths, || async {
-                let _ = run_profile(cli, &args.profile, profile, &hosts, false, config.defaults.max_concurrent).await;
+                let _ = run_profile(cli, "sync", &args.profile, profile, &hosts, false, config.defaults.max_concurrent).await;
             }) => result.map(|()| ExitCode::Success).map_err(|e| e.to_string()),
             _ = tokio::signal::ctrl_c() => {
                 close_stream(cli, hosts.len());
@@ -1972,6 +2142,7 @@ pub async fn sync(
 
     let code = run_profile(
         cli,
+        "sync",
         &args.profile,
         profile,
         &hosts,
@@ -2061,6 +2232,7 @@ async fn run_sync_hooks(
         }
         let code = run_profile(
             cli,
+            "sync",
             name,
             profile,
             &hosts,
@@ -2081,6 +2253,11 @@ async fn run_sync_hooks(
 
 async fn run_profile(
     cli: &crate::Cli,
+    // The verb that is running, which is `sync` for a profile and `copy` or
+    // `fetch` for a one-off. A `--json` consumer reads it as `command`, and
+    // reporting every transfer as a `sync` would make the one-offs invisible in
+    // exactly the output written for a machine.
+    verb: &str,
     name: &str,
     profile: &spacedeck::sync::SyncProfile,
     hosts: &[Host],
@@ -2102,7 +2279,7 @@ async fn run_profile(
             serde_json::json!({
                 "schema": spacedeck::contract::SCHEMA,
                 "ok": true,
-                "command": "sync",
+                "command": verb,
                 "plan": true,
                 "profile": name,
                 "direction": profile.direction.to_string(),
@@ -2116,8 +2293,13 @@ async fn run_profile(
         return Ok(ExitCode::Success);
     }
     if plan_only {
+        let heading = if name == verb {
+            verb.to_owned()
+        } else {
+            format!("{verb} {name}")
+        };
         println!(
-            "sync {name} ({}) on {} host(s)",
+            "{heading} ({}) on {} host(s)",
             profile.direction,
             hosts.len()
         );

@@ -193,6 +193,16 @@ const LEAVES: &[(&str, OutputKind, &str)] = &[
         "spacedeck sync checkpoints --plan",
     ),
     (
+        "copy",
+        OutputKind::Either,
+        "spacedeck copy @queues ~/models/policy.safetensors ~/models",
+    ),
+    (
+        "fetch",
+        OutputKind::Either,
+        "spacedeck fetch @work ~/runs ~/fleet/runs/{host}",
+    ),
+    (
         "resume",
         OutputKind::Either,
         "spacedeck resume <manifest-id>",

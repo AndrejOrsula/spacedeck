@@ -1,0 +1,20 @@
+# Use a test inventory. Planning may probe selected hosts.
+# spacedeck submit docs/manifests/release-gate.toml --plan
+# Requires the project's ./release-gate.sh entry point.
+[manifest]
+name = "release-gate"
+on = "%gpu"
+require = ["gpu"]
+slots_per_job = 1
+
+max_parallel = 1
+sync_before = ["push-code"]
+sync_after = ["pull-logs"]
+
+[matrix]
+suite = ["smoke", "integration"]
+
+[job]
+cwd = "~/src/example-project"
+tag = "gate-{suite}"
+command = ["./release-gate.sh", "{suite}", "{job_id}"]

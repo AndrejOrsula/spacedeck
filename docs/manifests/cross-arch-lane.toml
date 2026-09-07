@@ -1,0 +1,17 @@
+# Use a test inventory. Planning may probe selected hosts.
+# spacedeck submit docs/manifests/cross-arch-lane.toml --plan
+[manifest]
+name = "cross-arch-lane"
+on = "%aarch64"
+require = ["aarch64"]
+slots_per_job = 1
+
+sync_before = ["push-code"]
+
+[matrix]
+repo = ["core", "vector", "cockpit", "server", "spacedeck"]
+
+[job]
+cwd = "~/src/example-project/{repo}"
+tag = "arm64-{repo}"
+command = ["cargo", "test", "--workspace", "--all-features"]

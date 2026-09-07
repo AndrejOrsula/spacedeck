@@ -1,0 +1,16 @@
+# Use a test inventory. Planning may probe selected hosts.
+# spacedeck submit docs/manifests/backup-matrix.toml --plan
+[manifest]
+name = "backup-matrix"
+on = "%archive"
+slots_per_job = 1
+max_parallel = 3
+
+[matrix]
+
+tree = ["nextcloud", "media", "mail"]
+
+[job]
+tag = "backup-{tree}"
+env = { RESTIC_REPOSITORY = "sftp:nas:/backups/{host}", RESTIC_PASSWORD_FILE = "~/.config/restic/pass" }
+command = ["restic", "backup", "--tag", "{job_id}", "/srv/data/{tree}"]

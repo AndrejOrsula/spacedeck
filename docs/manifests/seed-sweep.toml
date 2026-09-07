@@ -1,0 +1,24 @@
+# Use a test inventory. Planning may probe selected hosts.
+# spacedeck submit docs/manifests/seed-sweep.toml --plan
+# Requires the project's scripts/with_exclusive_locks.sh and ./train entry point.
+[manifest]
+name = "seed-sweep"
+on = "%gpu"
+require = ["gpu"]
+slots_per_job = 1
+
+sync_after = ["pull-logs"]
+
+[matrix]
+seed = [0, 1, 2, 3, 4]
+algo = ["ppo", "sac", "td3"]
+
+[job]
+cwd = "~/src/example-project"
+tag = "{algo}-s{seed}"
+command = [
+  "./train", "run",
+  "--config", "configs/{algo}.toml",
+  "--seed", "{seed}",
+  "--run-dir", "~/runs/seed-sweep/{job_id}",
+]
