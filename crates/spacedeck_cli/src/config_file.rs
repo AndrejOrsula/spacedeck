@@ -36,6 +36,8 @@ pub fn path(explicit: Option<&Path>) -> Result<PathBuf, String> {
 // Re-exported rather than reimplemented: the cockpit's host proposer has to
 // produce the byte-identical block, and two implementations of "what belongs
 // in an allowlist" is one too many.
+// `config init` itself calls `propose_from_config` with the loaded file.
+#[cfg(test)]
 pub use spacedeck::propose::propose_inventory;
 
 /// The user's `~/.ssh/config`, for `config init`.
@@ -46,6 +48,25 @@ pub fn default_ssh_config() -> PathBuf {
         .unwrap_or_default()
         .join(".ssh")
         .join("config")
+}
+
+/// Loads an SSH configuration for listing its hosts, `Include` followed
+/// relative to the including file as `ssh` follows it.
+///
+/// Lenient about includes: one that is missing, unreadable or cyclic is kept
+/// as a diagnostic and every other file is still read, so `config init` names
+/// what it could not follow and still proposes what it could, and `config
+/// check` still recognises every alias defined elsewhere. Reading the root
+/// text alone — what both did before — made every alias under
+/// `Include config.d/*` look unknown, and `config check` then advised
+/// replacing it with an address, which drops its `User`, `Port` and
+/// `ProxyJump`.
+///
+/// `None` when the root file cannot be read at all.
+#[must_use]
+pub fn load_ssh_config(path: &Path) -> Option<spacedeck::ssh::SshConfigFile> {
+    std::fs::metadata(path).ok()?;
+    spacedeck::ssh::SshConfigFile::load_lenient(path).ok()
 }
 
 /// Parses a duration written as `15s`, `250ms`, `2m`, `1h` or `0`.

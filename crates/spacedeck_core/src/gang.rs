@@ -36,8 +36,16 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
-use crate::inventory::Host;
+use crate::inventory::{Host, Limits};
 use crate::manifest::{JobSpec, Manifest};
+
+/// Maximum number of search states explored by the default admission API.
+///
+/// Admission is deliberately bounded: a malformed or unusually large gang
+/// must not make a command line client spend an unbounded amount of time
+/// enumerating placements. Callers that need a smaller deterministic budget
+/// for a plan preview can use [`GangPlan::admit_with_limits_and_budget`].
+pub const DEFAULT_ADMISSION_SEARCH_BUDGET: usize = 100_000;
 
 /// The default port rank 0 binds and every peer dials.
 pub const DEFAULT_COORD_PORT: u16 = 5555;
@@ -163,7 +171,9 @@ pub enum AdmissionFailure {
     ///
     /// The gang waits whole rather than launching partially: a fragment sits
     /// forever on a `world_size` that will never arrive.
-    #[error("only {admitted} of {needed} rank(s) could be placed; the gang waits rather than launching partially")]
+    #[error(
+        "only {admitted} of {needed} rank(s) could be placed; the gang waits rather than launching partially"
+    )]
     BelowQuorum {
         /// How many were placeable.
         admitted: usize,
@@ -174,7 +184,9 @@ pub enum AdmissionFailure {
     ///
     /// Refused rather than attempted, because the alternative is a gang that
     /// launches and hangs at rendezvous with no spacedeck-visible cause.
-    #[error("host {host} has no peer_addr, and its addr {addr:?} is a bare name that other targets may not resolve; set peer_addr in the inventory")]
+    #[error(
+        "host {host} has no usable peer address (client addr {addr:?}); set peer_addr to an IP address or DNS hostname without a port"
+    )]
     NoPeerAddress {
         /// The host.
         host: String,
@@ -185,7 +197,9 @@ pub enum AdmissionFailure {
     ///
     /// Hard on purpose: a `[rank.0] on = "edge"` that degrades to "anywhere"
     /// strands the coordinator on a Queue while the big GPU idles.
-    #[error("rank {rank} requires {constraint}, which no host with room satisfies; the gang waits rather than misplacing it")]
+    #[error(
+        "rank {rank} requires {constraint}, which no host with room satisfies; the gang waits rather than misplacing it"
+    )]
     RankUnplaceable {
         /// The rank.
         rank: u32,
@@ -206,7 +220,9 @@ pub enum AdmissionFailure {
     /// The way in is the ordinary shape rather than an exotic one: the
     /// coordinator usually holds the model, so it is the largest rank and the
     /// first to fail to find room.
-    #[error("rank 0 could not be placed ({reason}), and every other rank is told to rendezvous with it; the gang waits rather than launching without a coordinator")]
+    #[error(
+        "rank 0 could not be placed ({reason}), and every other rank is told to rendezvous with it; the gang waits rather than launching without a coordinator"
+    )]
     NoCoordinator {
         /// Why no host suited it.
         reason: String,
@@ -219,7 +235,9 @@ pub enum AdmissionFailure {
     /// many ranks on one host. Refused at admission, where the number of ranks
     /// per host is finally known, rather than shipped into a peer list as
     /// `192.0.2.8:65600`.
-    #[error("worker_port_base = {base} plus {ranks} rank(s) on {host} reaches port {port}, which is past 65535; lower worker_port_base or spread the gang")]
+    #[error(
+        "worker_port_base = {base} plus {ranks} rank(s) on {host} reaches port {port}, which is past 65535; lower worker_port_base or spread the gang"
+    )]
     WorkerPortOutOfRange {
         /// The configured base.
         base: u16,
@@ -229,6 +247,30 @@ pub enum AdmissionFailure {
         host: String,
         /// The port that would have been handed out.
         port: u32,
+    },
+    /// A configured blast-radius or concurrency limit cannot carry the
+    /// requested gang.
+    #[error(
+        "gang requests {requested} rank(s), but {limit} permits at most {allowed}; lower workers or raise the configured limit"
+    )]
+    LimitExceeded {
+        /// The name of the limit that won the cap calculation.
+        limit: &'static str,
+        /// The requested rank or host count.
+        requested: usize,
+        /// The configured limit.
+        allowed: usize,
+    },
+    /// The bounded placement search could not establish a result before its
+    /// work budget ran out.
+    #[error(
+        "gang admission search exhausted after {explored} state(s) (budget {budget}); retry with a larger search budget"
+    )]
+    SearchExhausted {
+        /// Number of states visited before stopping.
+        explored: usize,
+        /// Maximum number of states allowed.
+        budget: usize,
     },
 }
 
@@ -258,6 +300,12 @@ pub struct GangPlan {
     pub workers: u32,
     /// How many must be placeable for the gang to launch.
     pub min_workers: u32,
+    /// Optional manifest cap on simultaneously admitted ranks.
+    ///
+    /// A gang cannot serialize its ranks: every admitted rank is launched as
+    /// one co-scheduled worker. This cap may lower the configured running cap,
+    /// and a declared quorum may allow the resulting smaller world size.
+    pub max_parallel: Option<usize>,
     /// Spread or pack.
     pub placement: Placement,
     /// The one port rank 0 binds.
@@ -338,7 +386,7 @@ impl Admission {
         vars.insert("world_size".to_owned(), self.world_size.to_string());
         vars.insert(
             "coord".to_owned(),
-            format!("{}:{}", self.coord_addr, self.coord_port),
+            endpoint(&self.coord_addr, self.coord_port),
         );
         vars.insert("coord_addr".to_owned(), self.coord_addr.clone());
         vars.insert("coord_port".to_owned(), self.coord_port.to_string());
@@ -414,7 +462,7 @@ impl Admission {
         let mut order: Vec<&str> = Vec::new();
         let mut counts: BTreeMap<&str, u32> = BTreeMap::new();
         for peer in &self.peers {
-            let addr = peer.rsplit_once(':').map_or(peer.as_str(), |(a, _)| a);
+            let addr = endpoint_address(peer);
             if !counts.contains_key(addr) {
                 order.push(addr);
             }
@@ -429,9 +477,49 @@ impl Admission {
     }
 }
 
+/// Formats an address and port without making an IPv6 endpoint ambiguous.
+///
+/// `coord_addr` and `peer_addr` are stored as host addresses, without a port.
+/// Brackets are accepted on input as a convenience and normalized to exactly
+/// one pair in the resulting endpoint.
+fn endpoint(addr: &str, port: u16) -> String {
+    endpoint_u32(addr, u32::from(port))
+}
+
+fn endpoint_u32(addr: &str, port: u32) -> String {
+    let addr = addr
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(addr);
+    if addr.contains(':') {
+        format!("[{addr}]:{port}")
+    } else {
+        format!("{addr}:{port}")
+    }
+}
+
+/// Extracts the host address from an endpoint produced by [`endpoint`].
+///
+/// The fallback keeps old, unbracketed IPv4 endpoints readable and leaves an
+/// unbracketed IPv6 value intact rather than dropping its final hextet.
+fn endpoint_address(value: &str) -> &str {
+    if let Some(value) = value.strip_prefix('[') {
+        if let Some((address, _port)) = value.split_once("]:") {
+            return address;
+        }
+    }
+    if let Some((address, port)) = value.rsplit_once(':') {
+        if port.parse::<u16>().is_ok() && !address.contains(':') {
+            return address;
+        }
+    }
+    value
+}
+
 /// Whether a host has an address other *targets* can use.
 ///
-/// An explicit `peer_addr` always wins. Failing that, an `addr` that is an IP
+/// An explicit valid `peer_addr` always wins; an invalid explicit value is
+/// refused. Failing that, an `addr` that is an IP
 /// literal or a dotted name is taken as fleet-resolvable. A bare label like
 /// `edge` is refused, because it is exactly as likely to be an `~/.ssh/config`
 /// alias — which means nothing on another machine — as it is to be a resolvable
@@ -439,17 +527,70 @@ impl Admission {
 #[must_use]
 pub fn peer_address(host: &Host) -> Option<String> {
     if let Some(peer) = &host.peer_addr {
-        if !peer.is_empty() {
-            return Some(peer.clone());
-        }
+        return valid_peer_address(peer).then(|| peer.clone());
     }
     let addr = host.addr.trim();
     let looks_routable = addr.contains('.') || addr.contains(':');
-    if looks_routable {
+    if looks_routable && valid_peer_address(addr) {
         Some(addr.to_owned())
     } else {
         None
     }
+}
+
+/// Validates a bounded host address, without DNS lookup or port interpretation.
+fn valid_peer_address(value: &str) -> bool {
+    if value.is_empty() || value.len() > 255 {
+        return false;
+    }
+    let bracketed = value.starts_with('[');
+    let address = if bracketed {
+        let Some(address) = value.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+            return false;
+        };
+        address
+    } else {
+        value
+    };
+    if let Some((ip, zone)) = address.split_once('%') {
+        return ip.parse::<std::net::Ipv6Addr>().is_ok()
+            && !zone.is_empty()
+            && zone
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'));
+    }
+    if address.parse::<std::net::Ipv6Addr>().is_ok() {
+        return true;
+    }
+    if bracketed {
+        return false;
+    }
+    if address.parse::<std::net::Ipv4Addr>().is_ok() {
+        return true;
+    }
+    let name = address.strip_suffix('.').unwrap_or(address);
+    if name.len() > 253
+        || name
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
+    {
+        return false;
+    }
+    name.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && label
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            && label
+                .as_bytes()
+                .last()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    })
 }
 
 impl GangPlan {
@@ -537,6 +678,7 @@ impl GangPlan {
             name,
             workers,
             min_workers,
+            max_parallel: manifest.manifest.max_parallel,
             placement,
             coord_port: manifest.manifest.coord_port.unwrap_or(DEFAULT_COORD_PORT),
             worker_port_base: manifest.manifest.worker_port_base,
@@ -561,99 +703,333 @@ impl GangPlan {
         candidates: &[(Host, u32)],
         constrained: &dyn Fn(&str, &Host) -> bool,
     ) -> Result<Admission, AdmissionFailure> {
-        let mut free: Vec<(usize, u32)> = candidates
+        let unlimited = Limits {
+            max_hosts_per_op: usize::MAX,
+            max_jobs_per_manifest: usize::MAX,
+            max_running_per_manifest: usize::MAX,
+            max_tenants: usize::MAX,
+            autoconfirm_max_hosts: usize::MAX,
+            ..Limits::default()
+        };
+        self.admit_with_limits_and_budget(
+            candidates,
+            constrained,
+            &unlimited,
+            None,
+            DEFAULT_ADMISSION_SEARCH_BUDGET,
+        )
+    }
+
+    /// Places the gang with configured rank, concurrency, tenant and host
+    /// limits.
+    ///
+    /// `max_parallel` is an optional caller cap (for example a CLI flag). It
+    /// can only lower the configured limit. A gang may use fewer than
+    /// `workers` ranks when and only when `min_workers < workers`; otherwise a
+    /// cap that is below the requested size is a refusal.
+    ///
+    /// # Errors
+    ///
+    /// [`AdmissionFailure::LimitExceeded`] for a hard cap,
+    /// [`AdmissionFailure::SearchExhausted`] when the bounded search cannot
+    /// establish a result, or another [`AdmissionFailure`] naming an invalid
+    /// placement.
+    pub fn admit_with_limits(
+        &self,
+        candidates: &[(Host, u32)],
+        constrained: &dyn Fn(&str, &Host) -> bool,
+        limits: &Limits,
+        max_parallel: Option<usize>,
+    ) -> Result<Admission, AdmissionFailure> {
+        self.admit_with_limits_and_budget(
+            candidates,
+            constrained,
+            limits,
+            max_parallel,
+            DEFAULT_ADMISSION_SEARCH_BUDGET,
+        )
+    }
+
+    /// [`Self::admit_with_limits`] with an explicit deterministic search
+    /// budget.
+    ///
+    /// The budget counts search states, not wall-clock time. A zero budget is
+    /// useful to a caller that wants to probe whether a plan is immediately
+    /// decidable, and is reported as [`AdmissionFailure::SearchExhausted`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::admit_with_limits`], with a distinct
+    /// [`AdmissionFailure::SearchExhausted`] when the supplied budget is too
+    /// small to establish a result.
+    #[allow(clippy::too_many_lines)]
+    pub fn admit_with_limits_and_budget(
+        &self,
+        candidates: &[(Host, u32)],
+        constrained: &dyn Fn(&str, &Host) -> bool,
+        limits: &Limits,
+        max_parallel: Option<usize>,
+        search_budget: usize,
+    ) -> Result<Admission, AdmissionFailure> {
+        let workers = usize::try_from(self.workers).unwrap_or(usize::MAX);
+        let min_workers = usize::try_from(self.min_workers).unwrap_or(usize::MAX);
+
+        if candidates.len() > limits.max_hosts_per_op {
+            return Err(AdmissionFailure::LimitExceeded {
+                limit: "max_hosts_per_op",
+                requested: candidates.len(),
+                allowed: limits.max_hosts_per_op,
+            });
+        }
+
+        // Unlike a running cap, this is the manifest expansion bound. A
+        // quorum changes how many ranks can launch, but it does not make a
+        // manifest that declares an over-sized rank set safe to expand.
+        if workers > limits.max_jobs_per_manifest {
+            return Err(AdmissionFailure::LimitExceeded {
+                limit: "max_jobs_per_manifest",
+                requested: workers,
+                allowed: limits.max_jobs_per_manifest,
+            });
+        }
+
+        // A rank is one running job. Every applicable cap contributes to the
+        // same upper bound, and a manifest or caller override can lower the
+        // configured running cap but never raise it.
+        let mut cap = limits.max_jobs_per_manifest;
+        let mut cap_name = "max_jobs_per_manifest";
+        if limits.max_running_per_manifest < cap {
+            cap = limits.max_running_per_manifest;
+            cap_name = "max_running_per_manifest";
+        }
+        if let Some(manifest_cap) = self.max_parallel {
+            if manifest_cap < cap {
+                cap = manifest_cap;
+                cap_name = "max_parallel";
+            }
+        }
+        if let Some(requested_cap) = max_parallel {
+            if requested_cap < cap {
+                cap = requested_cap;
+                cap_name = "max_parallel";
+            }
+        }
+
+        // A full gang may not be silently serialized or truncated. A declared
+        // quorum is the only permission to lower the requested rank count.
+        if min_workers == workers && workers > cap {
+            return Err(AdmissionFailure::LimitExceeded {
+                limit: cap_name,
+                requested: workers,
+                allowed: cap,
+            });
+        }
+
+        let mandatory: Vec<usize> = self
+            .ranks
             .iter()
             .enumerate()
-            .map(|(index, (_, slots))| (index, *slots))
+            .filter_map(|(index, rank)| (rank.rank == 0 || rank.on.is_some()).then_some(index))
             .collect();
-        let mut per_host: BTreeMap<usize, u32> = BTreeMap::new();
-        let mut assignments = Vec::new();
+        if mandatory.len() > cap {
+            return Err(AdmissionFailure::LimitExceeded {
+                limit: cap_name,
+                requested: mandatory.len(),
+                allowed: cap,
+            });
+        }
+        if mandatory.len() > workers {
+            // `from_manifest` currently always creates rank 0 and every rank
+            // is within `workers`; retain this guard if that representation is
+            // ever changed.
+            return Err(AdmissionFailure::LimitExceeded {
+                limit: cap_name,
+                requested: mandatory.len(),
+                allowed: workers,
+            });
+        }
 
-        // Constrained ranks first. A rank that can only go one place has to be
-        // decided before the unconstrained ones eat its host — the reason
-        // "search for a feasible assignment" is not the same as "walk the
-        // ranks in order".
-        let mut order: Vec<&RankRequirement> = self.ranks.iter().collect();
-        order.sort_by_key(|rank| (rank.on.is_none(), rank.rank));
+        let max_target = workers.min(cap);
+        let min_target = min_workers.max(mandatory.len());
 
-        for rank in order {
-            let choice = free
-                .iter()
-                .filter(|(index, slots)| {
-                    let (host, _) = &candidates[*index];
-                    let tags_ok = rank
-                        .require
-                        .iter()
-                        .all(|t| host.tags.iter().any(|h| h == t));
-                    let constraint_ok = rank.on.as_ref().is_none_or(|on| constrained(on, host));
-                    tags_ok && constraint_ok && *slots >= rank.slots
-                })
-                .min_by_key(|(index, slots)| match self.placement {
-                    // Spread: the emptiest host first, so ranks land one per
-                    // machine while machines remain.
-                    Placement::Spread => (per_host.get(index).copied().unwrap_or(0), *index),
-                    // Pack: the fullest host that still fits, so hosts fill
-                    // before the next one is touched.
-                    Placement::Pack => (*slots, *index),
-                })
-                .map(|(index, _)| *index);
+        // Build eligibility once. It is both the source of deterministic host
+        // order and the cheap proof for a hard rank that has no possible host.
+        let eligibility: Vec<Vec<usize>> = self
+            .ranks
+            .iter()
+            .map(|rank| {
+                candidates
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, (host, _))| {
+                        let tags_ok = rank
+                            .require
+                            .iter()
+                            .all(|tag| host.tags.iter().any(|host_tag| host_tag == tag));
+                        let constraint_ok = rank.on.as_ref().is_none_or(|on| constrained(on, host));
+                        (tags_ok && constraint_ok).then_some(index)
+                    })
+                    .collect()
+            })
+            .collect();
 
-            let Some(index) = choice else {
+        for &rank_index in &mandatory {
+            if eligibility[rank_index].is_empty() {
+                let rank = &self.ranks[rank_index];
                 if let Some(constraint) = &rank.on {
-                    // A hard constraint that cannot be met fails the gang
-                    // outright rather than degrading to "anywhere".
                     return Err(AdmissionFailure::RankUnplaceable {
                         rank: rank.rank,
                         constraint: constraint.clone(),
                     });
                 }
-                continue;
-            };
+                return Err(AdmissionFailure::NoCoordinator {
+                    reason: format!(
+                        "it needs {} slot(s) plus any tags it requires, and no candidate host satisfies its constraints",
+                        rank.slots
+                    ),
+                });
+            }
+        }
 
-            let local_rank = per_host.entry(index).or_default();
-            assignments.push(Assignment {
-                rank: rank.rank,
-                host: candidates[index].0.name.clone(),
-                local_rank: *local_rank,
-                slots: rank.slots,
+        if limits.max_tenants == 0
+            && mandatory
+                .iter()
+                .any(|&rank_index| self.ranks[rank_index].slots == 0)
+        {
+            return Err(AdmissionFailure::LimitExceeded {
+                limit: "max_tenants",
+                requested: 1,
+                allowed: limits.max_tenants,
             });
-            *local_rank += 1;
-            for entry in &mut free {
-                if entry.0 == index {
-                    entry.1 = entry.1.saturating_sub(rank.slots);
+        }
+
+        // max_target may be below quorum only when the quorum is impossible to
+        // meet under a declared cap. Report that cap before spending search
+        // work. The `min_target` comparison also covers max_tenants=0 below.
+        if max_target < min_target {
+            return Err(AdmissionFailure::LimitExceeded {
+                limit: cap_name,
+                requested: min_target,
+                allowed: max_target,
+            });
+        }
+
+        let order = search_order(self, &eligibility);
+        let mut budget = SearchBudget {
+            limit: search_budget,
+            explored: 0,
+        };
+        let mut below_quorum = None;
+
+        // Try the largest admissible world first. If the declared quorum is
+        // lower, a smaller target may be selected after a failed larger one;
+        // no rank is ever dropped simply because the greedy first choice got
+        // stuck.
+        for target in (mandatory.len()..=max_target).rev() {
+            let mut solver = AdmissionSearch {
+                plan: self,
+                eligibility: &eligibility,
+                order: &order,
+                target,
+                placement: self.placement,
+                max_tenants: limits.max_tenants,
+                exhaustive: self.ranks.len() <= 8 && candidates.len() <= 6,
+                budget: &mut budget,
+                free: candidates.iter().map(|(_, slots)| *slots).collect(),
+                used: vec![0; candidates.len()],
+                tenants: vec![0; candidates.len()],
+                selected: vec![None; self.ranks.len()],
+                best: None,
+            };
+            let search_result = solver.solve(0, 0);
+            let search_result =
+                if solver.exhaustive && matches!(&search_result, SearchResult::NoSolution) {
+                    solver
+                        .best
+                        .take()
+                        .map_or(SearchResult::NoSolution, |(selected, _)| {
+                            SearchResult::Found(selected)
+                        })
+                } else {
+                    search_result
+                };
+            match search_result {
+                SearchResult::Found(selected) => {
+                    let assignments = assignments_from_selection(self, candidates, &selected);
+                    if target < min_workers {
+                        below_quorum = Some(target);
+                        continue;
+                    }
+                    return self.rendezvous_facts(assignments, candidates);
+                }
+                SearchResult::NoSolution => {}
+                SearchResult::Exhausted => {
+                    return Err(AdmissionFailure::SearchExhausted {
+                        explored: budget.explored,
+                        budget: budget.limit,
+                    });
                 }
             }
         }
 
-        // Quorum counts *ranks*. Slots were the feasibility test above, and
-        // conflating the two is satisfied by four runners and no coordinator.
-        if assignments.len() < self.min_workers as usize {
+        if let Some(admitted) = below_quorum {
             return Err(AdmissionFailure::BelowQuorum {
-                admitted: assignments.len(),
-                needed: self.min_workers as usize,
+                admitted,
+                needed: min_workers,
             });
         }
-        // …and counting ranks is not sufficient on its own, because the ranks
-        // are not interchangeable. Rank 0 is what every other rank is pointed
-        // at, so a gang admitted without it aims its whole rendezvous at
-        // whichever worker happened to sort first. A tolerant `min_workers`,
-        // which is the ordinary configuration, is exactly what lets that
-        // through.
-        if self.ranks.iter().any(|r| r.rank == 0) && !assignments.iter().any(|a| a.rank == 0) {
-            let wanted = self
-                .ranks
+
+        // The search can fail even when each mandatory rank was eligible in
+        // isolation: two hard ranks may contend for the same last host. Keep
+        // the diagnostic tied to the hard requirement that made the joint
+        // placement impossible rather than blaming an unconstrained
+        // coordinator merely because it appears first in rank order.
+        for (rank_index, rank) in self.ranks.iter().enumerate() {
+            if rank.on.is_some()
+                && !eligibility[rank_index]
+                    .iter()
+                    .any(|&host_index| candidates[host_index].1 >= rank.slots)
+            {
+                return Err(AdmissionFailure::RankUnplaceable {
+                    rank: rank.rank,
+                    constraint: rank
+                        .on
+                        .clone()
+                        .unwrap_or_else(|| "rank requirements".to_owned()),
+                });
+            }
+        }
+        if let Some((rank_index, rank)) = self
+            .ranks
+            .iter()
+            .enumerate()
+            .find(|(_, rank)| rank.rank == 0 && rank.on.is_none())
+        {
+            if !eligibility[rank_index]
                 .iter()
-                .find(|r| r.rank == 0)
-                .map_or(0, |r| r.slots);
-            return Err(AdmissionFailure::NoCoordinator {
-                reason: format!(
-                    "it needs {wanted} slot(s) plus any tags it requires, and no candidate host \
-                     had both once the constrained ranks were placed"
-                ),
+                .any(|&host_index| candidates[host_index].1 >= rank.slots)
+            {
+                let wanted = rank.slots;
+                return Err(AdmissionFailure::NoCoordinator {
+                    reason: format!(
+                        "it needs {wanted} slot(s) plus any tags it requires, and no candidate host had room"
+                    ),
+                });
+            }
+        }
+        if let Some(rank) = self.ranks.iter().find(|rank| rank.on.is_some()) {
+            return Err(AdmissionFailure::RankUnplaceable {
+                rank: rank.rank,
+                constraint: rank
+                    .on
+                    .clone()
+                    .unwrap_or_else(|| "rank requirements".to_owned()),
             });
         }
-        assignments.sort_by_key(|a| a.rank);
-        self.rendezvous_facts(assignments, candidates)
+        Err(AdmissionFailure::BelowQuorum {
+            admitted: 0,
+            needed: min_workers,
+        })
     }
 
     /// Turns a placement into the addresses every rank will be told about.
@@ -716,10 +1092,8 @@ impl GangPlan {
                     Some(base) => u32::from(base) + a.local_rank,
                     None => u32::from(self.coord_port),
                 };
-                format!(
-                    "{}:{port}",
-                    addresses.get(&a.rank).cloned().unwrap_or_default()
-                )
+                let address = addresses.get(&a.rank).cloned().unwrap_or_default();
+                endpoint_u32(&address, port)
             })
             .collect();
 
@@ -731,6 +1105,240 @@ impl GangPlan {
             peers,
         })
     }
+}
+
+/// Counts recursive search states globally across candidate world sizes.
+struct SearchBudget {
+    limit: usize,
+    explored: usize,
+}
+
+enum SearchResult {
+    Found(Vec<Option<usize>>),
+    NoSolution,
+    Exhausted,
+}
+
+/// Deterministic bounded backtracking search for one exact admitted count.
+struct AdmissionSearch<'a> {
+    plan: &'a GangPlan,
+    eligibility: &'a [Vec<usize>],
+    order: &'a [usize],
+    target: usize,
+    placement: Placement,
+    max_tenants: usize,
+    exhaustive: bool,
+    budget: &'a mut SearchBudget,
+    free: Vec<u32>,
+    used: Vec<usize>,
+    tenants: Vec<usize>,
+    selected: Vec<Option<usize>>,
+    best: Option<(Vec<Option<usize>>, PlacementScore)>,
+}
+
+impl AdmissionSearch<'_> {
+    fn solve(&mut self, position: usize, admitted: usize) -> SearchResult {
+        if self.budget.explored >= self.budget.limit {
+            return SearchResult::Exhausted;
+        }
+        self.budget.explored += 1;
+
+        let remaining = self.order.len().saturating_sub(position);
+        if admitted > self.target || admitted + remaining < self.target {
+            return SearchResult::NoSolution;
+        }
+        if position == self.order.len() {
+            return if admitted == self.target {
+                if self.exhaustive {
+                    self.record_best();
+                    SearchResult::NoSolution
+                } else {
+                    SearchResult::Found(self.selected.clone())
+                }
+            } else {
+                SearchResult::NoSolution
+            };
+        }
+
+        let rank_index = self.order[position];
+        let rank = &self.plan.ranks[rank_index];
+        let mandatory = rank.rank == 0 || rank.on.is_some();
+        let choices = self.ordered_choices(rank_index);
+
+        // Include choices first. For equal objective scores this gives the
+        // lowest candidate index, preserving the host-set order as the final
+        // deterministic tie breaker.
+        for host_index in choices {
+            self.selected[rank_index] = Some(host_index);
+            self.free[host_index] -= rank.slots;
+            self.used[host_index] += 1;
+            if rank.slots == 0 {
+                self.tenants[host_index] += 1;
+            }
+
+            let result = self.solve(position + 1, admitted + 1);
+
+            if rank.slots == 0 {
+                self.tenants[host_index] -= 1;
+            }
+            self.used[host_index] -= 1;
+            self.free[host_index] += rank.slots;
+            self.selected[rank_index] = None;
+
+            match result {
+                SearchResult::Found(selected) => return SearchResult::Found(selected),
+                SearchResult::Exhausted => return SearchResult::Exhausted,
+                SearchResult::NoSolution => {}
+            }
+        }
+
+        // An unconstrained rank may be omitted only when the declared quorum
+        // or an explicit cap leaves room for a smaller world. Hard `on` ranks
+        // and rank 0 never take this branch.
+        if !mandatory {
+            return self.solve(position + 1, admitted);
+        }
+        SearchResult::NoSolution
+    }
+
+    fn ordered_choices(&self, rank_index: usize) -> Vec<usize> {
+        let rank = &self.plan.ranks[rank_index];
+        let mut choices: Vec<usize> = self.eligibility[rank_index]
+            .iter()
+            .copied()
+            .filter(|&host_index| {
+                self.free[host_index] >= rank.slots
+                    && (rank.slots != 0 || self.tenants[host_index] < self.max_tenants)
+            })
+            .collect();
+        choices.sort_by_key(|&host_index| match self.placement {
+            // One rank per host while possible. Candidate order remains the
+            // stable tie-breaker after the current rank count.
+            Placement::Spread => (self.used[host_index] as u64, host_index),
+            // The lowest remaining capacity is the fullest host, matching the
+            // old pack preference while still allowing backtracking.
+            Placement::Pack => (u64::from(self.free[host_index]), host_index),
+        });
+        choices
+    }
+
+    fn record_best(&mut self) {
+        let score = PlacementScore::for_selection(self.placement, &self.used, &self.selected);
+        let replace = self
+            .best
+            .as_ref()
+            .is_none_or(|(_, current)| score.is_better_than(current));
+        if replace {
+            self.best = Some((self.selected.clone(), score));
+        }
+    }
+}
+
+/// Lexicographic tie-break score for a fixed admitted rank count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PlacementScore {
+    objective: Vec<i64>,
+    assignment: Vec<usize>,
+}
+
+impl PlacementScore {
+    fn for_selection(placement: Placement, used: &[usize], selected: &[Option<usize>]) -> Self {
+        let distinct = used.iter().filter(|count| **count != 0).count();
+        let mut distribution: Vec<usize> =
+            used.iter().copied().filter(|count| *count != 0).collect();
+        distribution.sort_unstable_by(|left, right| right.cmp(left));
+        let mut objective = Vec::with_capacity(distribution.len() + 1);
+        match placement {
+            Placement::Spread => {
+                objective.push(i64::try_from(distinct).unwrap_or(i64::MAX));
+                objective.extend(
+                    distribution
+                        .into_iter()
+                        .map(|count| -i64::try_from(count).unwrap_or(i64::MAX)),
+                );
+            }
+            Placement::Pack => {
+                objective.push(-i64::try_from(distinct).unwrap_or(i64::MAX));
+                objective.extend(
+                    distribution
+                        .into_iter()
+                        .map(|count| i64::try_from(count).unwrap_or(i64::MAX)),
+                );
+            }
+        }
+        let assignment = selected
+            .iter()
+            .map(|host| host.unwrap_or(usize::MAX))
+            .collect();
+        Self {
+            objective,
+            assignment,
+        }
+    }
+
+    fn is_better_than(&self, other: &Self) -> bool {
+        self.objective
+            .cmp(&other.objective)
+            .then_with(|| other.assignment.cmp(&self.assignment))
+            == std::cmp::Ordering::Greater
+    }
+}
+
+/// Ranks with hard or narrow requirements are visited first. This is a search
+/// ordering heuristic only; unlike the former greedy planner, every allowed
+/// branch remains available to backtracking.
+fn search_order(plan: &GangPlan, eligibility: &[Vec<usize>]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..plan.ranks.len()).collect();
+    order.sort_by_key(|&rank_index| {
+        let rank = &plan.ranks[rank_index];
+        // A tag-constrained worker must get first claim on its host even when
+        // rank 0 is otherwise unconstrained. Rank 0 remains mandatory; this
+        // ordering only prevents it from consuming a host needed by a narrow
+        // optional rank before backtracking has a chance to place both.
+        let hard = rank.on.is_some();
+        let constrained = hard || !rank.require.is_empty();
+        (
+            if hard {
+                0_u8
+            } else if constrained {
+                1
+            } else if rank.rank == 0 {
+                2
+            } else {
+                3
+            },
+            eligibility[rank_index].len(),
+            rank.rank,
+        )
+    });
+    order
+}
+
+/// Converts a search selection into rank-ordered assignments and computes the
+/// local rank from that final order rather than from the search heuristic.
+fn assignments_from_selection(
+    plan: &GangPlan,
+    candidates: &[(Host, u32)],
+    selected: &[Option<usize>],
+) -> Vec<Assignment> {
+    let mut local_ranks = vec![0_u32; candidates.len()];
+    let mut assignments = Vec::new();
+    for (rank_index, selected_host) in selected.iter().enumerate() {
+        let Some(host_index) = selected_host else {
+            continue;
+        };
+        let rank = &plan.ranks[rank_index];
+        let local_rank = local_ranks[*host_index];
+        local_ranks[*host_index] += 1;
+        assignments.push(Assignment {
+            rank: rank.rank,
+            host: candidates[*host_index].0.name.clone(),
+            local_rank,
+            slots: rank.slots,
+        });
+    }
+    assignments.sort_by_key(|assignment| assignment.rank);
+    assignments
 }
 
 /// Which ranks a `[rank.*]` block applies to.
@@ -869,6 +1477,20 @@ command = ["python", "learner.py"]
             panic!("expected argv")
         };
         assert_eq!(argv, vec!["python", "learner.py"]);
+    }
+
+    #[test]
+    fn a_zoned_ipv6_peer_round_trips_through_the_endpoint_helpers() {
+        // A link-local peer keeps its zone, is bracketed exactly once
+        // with the port, and the address comes back out whole.
+        for input in ["fe80::1%eth0", "[fe80::1%eth0]"] {
+            let rendered = endpoint(input, 5555);
+            assert_eq!(rendered, "[fe80::1%eth0]:5555", "{input}");
+            assert_eq!(endpoint_address(&rendered), "fe80::1%eth0", "{input}");
+            assert!(valid_peer_address(input), "{input}");
+        }
+        assert_eq!(endpoint_address("fe80::1%eth0"), "fe80::1%eth0");
+        assert_eq!(endpoint_address("10.254.0.2:5555"), "10.254.0.2");
     }
 
     #[test]
@@ -1060,6 +1682,56 @@ command = ["python", "learner.py"]
             peer_address(&host("x", &[], Some("192.0.2.1"))).as_deref(),
             Some("192.0.2.1")
         );
+    }
+
+    #[test]
+    fn peer_addresses_reject_malformed_endpoints_before_admission() {
+        for peer in [
+            "[::1]:22",
+            "[[::1]]",
+            "::1]",
+            "[queue.example]",
+            "queue.example:22",
+            "user@queue.example",
+            "queue..example",
+            "-queue.example",
+            "queue/.example",
+            "999.1.1.1",
+            "fe80::1%",
+            "fe80::1%eth0%other",
+            " fe80::1",
+            "",
+        ] {
+            let mut candidate = host("candidate", &[], Some(peer));
+            // An explicit invalid value must not silently fall back to addr.
+            candidate.addr = "valid.example".to_owned();
+            assert!(
+                peer_address(&candidate).is_none(),
+                "accepted invalid peer {peer:?}"
+            );
+            candidate.slots = 4;
+            assert!(
+                matches!(
+                    plan().admit(&[(candidate, 4)], &always),
+                    Err(AdmissionFailure::NoPeerAddress { .. })
+                ),
+                "invalid peer {peer:?} was not refused by admission"
+            );
+        }
+        for peer in [
+            "queue",
+            "queue.example.",
+            "127.0.0.1",
+            "::1",
+            "[::1]",
+            "fe80::1%eth0",
+            "[fe80::1%eth0]",
+        ] {
+            assert_eq!(
+                peer_address(&host("candidate", &[], Some(peer))).as_deref(),
+                Some(peer)
+            );
+        }
     }
 
     #[test]

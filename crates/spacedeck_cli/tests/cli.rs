@@ -99,10 +99,34 @@ fn stdout(out: &Output) -> String {
 }
 
 #[test]
-fn config_check_describes_the_inventory_and_exits_zero() {
+fn config_check_describes_the_inventory_and_exits_with_its_worst_finding() {
+    // The fixture's cap is below its fleet size, which `config check` has
+    // always printed as a warning; it also determines the exit code,
+    // as it does for `doctor`.
     let out = spacedeck(&["config", "check", "--no-probe"]);
-    assert_eq!(out.status.code(), Some(0));
-    assert!(stdout(&out).contains("5 host(s)"));
+    assert_eq!(out.status.code(), Some(1));
+    let text = stdout(&out);
+    assert!(text.contains("5 host(s)"), "{text}");
+    assert!(text.contains("warning: limits.max_hosts_per_op"), "{text}");
+}
+
+#[test]
+fn token_migration_plan_refuses_missing_authority_before_network_access() {
+    let out = spacedeck(&[
+        "config",
+        "token-migration-plan",
+        "--legacy-authority",
+        "edge",
+        "--namespace",
+        "fleet",
+        "--writers-fenced",
+        "--json",
+    ]);
+    assert!(!out.status.success());
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["command"], "config token-migration-plan");
+    assert!(body["error"].as_str().unwrap().contains("token_authority"));
 }
 
 #[test]
@@ -432,6 +456,47 @@ fn ping_reports_unreachability_in_its_exit_code() {
 }
 
 #[test]
+fn a_ping_row_that_did_not_run_says_whether_to_retry() {
+    // `ping` renders the core's rows, and a row that did not run
+    // carries the transport's own verdict on a retry as data. This suite has
+    // no reachable host — `ghost1` is a `.invalid` address — so it proves the
+    // down side; the up side (exit 0, a numeric `duration_ms`, no `retryable`
+    // key) is the same core row under a mock transport in the HTTP test
+    // `a_ping_is_a_fresh_round_trip_that_says_whether_to_retry` and the MCP
+    // test `a_ping_is_read_only_and_each_row_says_whether_to_retry`.
+    let out = spacedeck(&["--json", "ping", "--on", "ghost1"]);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let body: serde_json::Value = serde_json::from_str(stdout(&out).trim()).unwrap();
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["command"], "ping");
+    assert_eq!(body["summary"]["unreachable"], 1);
+    let row = &body["results"][0];
+    assert_eq!(row["host"], "ghost1");
+    assert_eq!(row["status"], "unreachable");
+    assert_eq!(row["retryable"], true, "{row}");
+    assert!(row["error"].is_string(), "{row}");
+    assert!(row["duration_ms"].is_u64(), "{row}");
+    assert!(row.get("exit").is_none(), "{row}");
+}
+
+#[test]
+fn ping_wait_stops_at_its_deadline_rather_than_a_whole_round_later() {
+    // The pause between rounds is clamped to what is left of `--wait`,
+    // so a one-second wait on a dead host finishes in about a second and a
+    // probe, never five seconds and a probe.
+    let started = std::time::Instant::now();
+    let out = spacedeck(&["--json", "ping", "--on", "ghost1", "--wait", "1s"]);
+    let took = started.elapsed();
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert!(
+        took < std::time::Duration::from_secs(5),
+        "a 1s wait must not sleep a full 5s round: took {took:?}"
+    );
+    let body: serde_json::Value = serde_json::from_str(stdout(&out).trim()).unwrap();
+    assert_eq!(body["results"][0]["status"], "unreachable", "{body}");
+}
+
+#[test]
 fn gpus_reports_a_dead_fleet_rather_than_calling_it_gpu_less() {
     // `gpus` drops GPU-less hosts, which is by design and right. It dropped
     // unreachable ones too, and those are not the same thing: nothing was
@@ -471,6 +536,112 @@ fn the_json_error_shape_is_still_json_when_the_command_fails() {
     // not — so an agent switching on `command` had it whenever things went
     // right and lost it exactly when they did not.
     assert_eq!(body["command"], "run");
+}
+
+#[test]
+fn a_json_failure_carries_its_class_beside_the_sentence() {
+    // The envelope says what kind of refusal this was, not only how
+    // to phrase it. An unknown host is `unknown_host`, and nothing ran: 2.
+    let out = spacedeck(&["--json", "run", "--on", "stranger", "--", "true"]);
+    assert_eq!(out.status.code(), Some(2));
+    let body: serde_json::Value = serde_json::from_str(stdout(&out).trim()).unwrap();
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["command"], "run");
+    assert_eq!(body["code"], "unknown_host");
+    assert!(body["error"]
+        .as_str()
+        .unwrap()
+        .contains("not in the inventory"));
+    assert_eq!(body["host"], "stranger");
+    // Nothing knows whether a retry would help, so the key is absent rather
+    // than null: the fields are additive and omitted when unknown.
+    assert!(body.get("retryable").is_none(), "{body}");
+
+    // A malformed flag value is `invalid_arguments` (every refusal
+    // carries a code), with the sentence and exit 2.
+    let out = spacedeck(&["--json", "ping", "--on", "ghost1", "--wait", "soon"]);
+    assert_eq!(out.status.code(), Some(2));
+    let body: serde_json::Value = serde_json::from_str(stdout(&out).trim()).unwrap();
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["code"], "invalid_arguments", "{body}");
+}
+
+/// A private configuration and home for `config check`: no `~/.ssh/config`
+/// to drift against, and only the hosts named here.
+fn check_fixture(name: &str, config: &str) -> (PathBuf, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("spacedeck-check-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.toml");
+    std::fs::write(&path, config).unwrap();
+    (dir, path)
+}
+
+fn spacedeck_check(home: &std::path::Path, config: &std::path::Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_spacedeck"))
+        .env("HOME", home)
+        .env("SPACEDECK_CONFIG", config)
+        .env("XDG_STATE_HOME", home.join("state"))
+        .args(args)
+        .output()
+        .expect("failed to run the spacedeck binary")
+}
+
+#[test]
+fn config_check_exits_with_its_worst_finding_when_the_hosts_cannot_be_reached() {
+    // The probe path: every host here is unresolvable, so each probe fails,
+    // and a check that found that is `warn` — exit 1, not the 0 it always
+    // returned over a fleet it could not reach.
+    let (home, config) = check_fixture(
+        "probe",
+        "[hosts.\"ghost[1-2]\"]\naddr = \"ghost[1-2].invalid\"\n",
+    );
+    let out = spacedeck_check(&home, &config, &["--json", "config", "check"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body: serde_json::Value = serde_json::from_str(stdout(&out).trim()).unwrap();
+    assert_eq!(body["command"], "config check");
+    assert_eq!(body["verdict"], "warn");
+    let probed = body["probed"].as_array().unwrap();
+    assert_eq!(probed.len(), 2);
+    assert!(probed.iter().all(|p| p["error"].is_string()), "{body}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn config_check_without_a_probe_scores_its_local_findings() {
+    // The local path, with nothing to warn about: exit 0 and `verdict: ok`.
+    let (home, config) = check_fixture(
+        "local",
+        "[limits]\nmax_hosts_per_op = 8\n\n[hosts.\"ghost[1-2]\"]\naddr = \"ghost[1-2].invalid\"\n",
+    );
+    let out = spacedeck_check(&home, &config, &["--json", "config", "check", "--no-probe"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body: serde_json::Value = serde_json::from_str(stdout(&out).trim()).unwrap();
+    assert_eq!(body["verdict"], "ok");
+    assert_eq!(body["probed"], serde_json::json!([]));
+
+    // The same inventory with a cap below its size: the warning `config
+    // check` has always printed is now the exit code too.
+    std::fs::write(
+        &config,
+        "[limits]\nmax_hosts_per_op = 1\n\n[hosts.\"ghost[1-2]\"]\naddr = \"ghost[1-2].invalid\"\n",
+    )
+    .unwrap();
+    let out = spacedeck_check(&home, &config, &["--json", "config", "check", "--no-probe"]);
+    assert_eq!(out.status.code(), Some(1));
+    let body: serde_json::Value = serde_json::from_str(stdout(&out).trim()).unwrap();
+    assert_eq!(body["verdict"], "warn");
+    let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]
@@ -760,6 +931,67 @@ fn schema_lists_one_verb_per_line_of_help_and_needs_no_inventory() {
 }
 
 #[test]
+fn schema_json_keeps_the_raw_document_and_declares_contract_exceptions() {
+    let out = spacedeck(&["--json", "schema"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        out.stderr.is_empty(),
+        "schema diagnostics: {:?}",
+        out.stderr
+    );
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+
+    // `schema --json` predates the envelope and is consumed as the document
+    // itself. The exception is explicit metadata; adding an outer object would
+    // break those readers.
+    assert_eq!(body["schema"], "spacedeck/v1");
+    assert!(
+        body.get("ok").is_none(),
+        "raw schema became an envelope: {body}"
+    );
+    assert!(
+        body.get("command").is_none(),
+        "raw schema became an envelope: {body}"
+    );
+
+    let schema_verb = body["verbs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|verb| verb["name"] == "schema")
+        .unwrap();
+    assert_eq!(schema_verb["output"]["kind"], "json");
+    assert_eq!(schema_verb["output"]["exception"], "raw_schema");
+
+    for name in ["logs", "tail"] {
+        let verb = body["verbs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|verb| verb["name"] == name)
+            .unwrap();
+        assert_eq!(verb["output"]["kind"], "ndjson", "{name}");
+        assert_eq!(verb["output"]["shape"], "log_event", "{name}");
+    }
+    assert_eq!(body["errors"]["before_dispatch"], "text_stderr");
+    assert_eq!(body["errors"]["json"], "json_envelope");
+    assert!(body["shapes"]["log_event"]["oneOf"].is_array());
+}
+
+#[test]
+fn clap_usage_errors_stay_on_stderr_even_with_json() {
+    let out = spacedeck(&["--json", "run", "--on"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        out.stdout.is_empty(),
+        "clap wrote protocol data: {:?}",
+        out.stdout
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--on"), "{stderr}");
+}
+
+#[test]
 fn run_diff_answers_with_the_envelope_plus_a_reference_and_diffs() {
     // Nothing reachable, so there is no fold to be the reference: the keys are
     // still there, empty, because an agent reads the shape before the values.
@@ -918,10 +1150,14 @@ fn doctor_names_every_missing_thing_under_a_scratch_home() {
         .args(["--json", "doctor", "--no-probe"])
         .output()
         .unwrap();
-    // The worst verdict is the exit code: no configuration is a `fail`, 3.
+    // The worst verdict is the exit code. No configuration yet is a `warn`
+    // with the command that makes one, not a `fail`: `doctor` is what a
+    // newcomer runs to learn what is missing, and exit 3 is the CLI spec's code for
+    // work that started and failed. The agent line warns too — no agent and
+    // no key under this scratch home — so the answer is 1.
     assert_eq!(
         out.status.code(),
-        Some(3),
+        Some(1),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
@@ -930,11 +1166,10 @@ fn doctor_names_every_missing_thing_under_a_scratch_home() {
     assert_eq!(body["ok"], false);
     let checks = body["checks"].as_array().unwrap();
     let find = |name: &str| checks.iter().find(|c| c["name"] == name).unwrap().clone();
-    assert_eq!(find("config")["verdict"], "fail");
-    assert!(find("config")["detail"]
-        .as_str()
-        .unwrap()
-        .contains("none.toml"));
+    assert_eq!(find("config")["verdict"], "warn");
+    let config_detail = find("config")["detail"].as_str().unwrap().to_owned();
+    assert!(config_detail.contains("none.toml"), "{config_detail}");
+    assert!(config_detail.contains("config init"), "{config_detail}");
     assert_eq!(find("ssh-agent")["verdict"], "warn");
     assert!(find("ssh-agent")["detail"]
         .as_str()
@@ -949,7 +1184,7 @@ fn doctor_names_every_missing_thing_under_a_scratch_home() {
         )
     );
     assert_eq!(find("hosts")["verdict"], "ok");
-    assert_eq!(body["summary"]["fail"], 1);
+    assert_eq!(body["summary"]["fail"], 0);
 
     // With the test inventory the configuration line is `ok` and names it.
     let out = spacedeck_with_state(&home.join("state"), &["doctor", "--no-probe"]);
@@ -1031,6 +1266,36 @@ fn a_run_record_replays_with_its_argv_cwd_env_and_set_and_names_the_original() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("give more of the id"));
     let out = spacedeck_with_state(&dir, &["history", "--replay", "zzzz", "--plan"]);
     assert_eq!(out.status.code(), Some(2));
+}
+
+/// A lookup that finds nothing is the caller's error: exit 2 and
+/// `code: "not_found"` (as amended), never a total failure.
+///
+/// `job <id>` needs a host to answer "no such job" and every host in this
+/// inventory is unreachable, which is `unreachable`, not `not_found`; the
+/// audit log is the one lookup that answers locally, so it is the one tested.
+#[test]
+fn a_record_that_is_not_there_is_not_found_and_exits_two() {
+    let dir = state_dir().join("replay-not-found");
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = spacedeck_with_state(&dir, &["--json", "history", "--replay", "zzzz", "--plan"]);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body: serde_json::Value = serde_json::from_str(stdout(&out).trim()).unwrap();
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["command"], "history");
+    assert_eq!(body["code"], "not_found");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("no record with id zzzz"),
+        "{body}"
+    );
 }
 
 #[test]
@@ -1160,6 +1425,164 @@ fn a_one_off_copy_plans_the_transfer_a_written_profile_would_have_made() {
     assert_eq!(argv[argv.len() - 2], "/etc/hostname");
     assert!(argv.last().unwrap().ends_with(":~/tmp"), "{argv:?}");
     assert!(argv.contains(&"--".to_owned()));
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_watch_plan_does_not_start_rsync_or_a_watcher() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::time::{Duration, Instant};
+
+    let dir = std::env::temp_dir().join(format!(
+        "spacedeck-sync-watch-plan-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+
+    // A real rsync would try to contact edge. This shim records each call and
+    // exits successfully, so the test can distinguish one dry run from a
+    // watcher that keeps invoking the callback or never exits.
+    let rsync = bin.join("rsync");
+    std::fs::write(
+        &rsync,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$SPACEDECK_TEST_RSYNC_LOG\"\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&rsync, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let config = dir.join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "{CONFIG}\n[sync.watch]\ndirection = \"push\"\nsources = [\"/etc/hostname\"]\nto = \"edge:~/sync-target\"\n"
+        ),
+    )
+    .unwrap();
+    let log = dir.join("rsync.log");
+    let mut path = vec![bin.into_os_string()];
+    if let Some(existing) = std::env::var_os("PATH") {
+        path.extend(std::env::split_paths(&existing).map(std::path::PathBuf::into_os_string));
+    }
+    let path = std::env::join_paths(path).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_spacedeck"))
+        .env("SPACEDECK_CONFIG", &config)
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .env("PATH", &path)
+        .env("SPACEDECK_TEST_RSYNC_LOG", &log)
+        .args(["sync", "watch", "--on", "edge", "--watch", "--plan"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("failed to start sync --watch --plan");
+
+    // A regression that starts notify's loop before honoring --plan hangs
+    // here. Bound the child so that failure reports as a test failure rather
+    // than consuming the whole test run.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let out = child.wait_with_output().unwrap();
+            panic!(
+                "sync --watch --plan did not exit\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    assert!(
+        !log.exists(),
+        "--plan must not start rsync, even for --watch"
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_plan_intersects_the_profile_hosts_and_does_not_execute() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = std::env::temp_dir().join(format!(
+        "spacedeck-sync-plan-narrow-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+
+    let log = dir.join("rsync.log");
+    let rsync = bin.join("rsync");
+    std::fs::write(
+        &rsync,
+        "#!/bin/sh\nprintf '%s\\n' called >> \"$SPACEDECK_TEST_RSYNC_LOG\"\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&rsync, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let config = dir.join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "{CONFIG}\n[sync.scoped]\ndirection = \"push\"\nsources = [\"/etc/hostname\"]\nto = \"@work:~/sync-target\"\n"
+        ),
+    )
+    .unwrap();
+    let mut path = vec![bin.into_os_string()];
+    if let Some(existing) = std::env::var_os("PATH") {
+        path.extend(std::env::split_paths(&existing).map(std::path::PathBuf::into_os_string));
+    }
+    let path = std::env::join_paths(path).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_spacedeck"))
+        .env("SPACEDECK_CONFIG", &config)
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .env("PATH", &path)
+        .env("SPACEDECK_TEST_RSYNC_LOG", &log)
+        .args(["--json", "sync", "scoped", "--on", "edge", "--plan"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let transfers = value["transfers"].as_array().unwrap();
+    assert_eq!(transfers.len(), 1, "the override stays inside @work");
+    assert_eq!(transfers[0]["host"], "edge");
+    assert!(!log.exists(), "a plan must not invoke rsync");
+
+    let empty = Command::new(env!("CARGO_BIN_EXE_spacedeck"))
+        .env("SPACEDECK_CONFIG", &config)
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .env("PATH", &path)
+        .env("SPACEDECK_TEST_RSYNC_LOG", &log)
+        .args(["sync", "scoped", "--on", "vault", "--plan"])
+        .output()
+        .unwrap();
+    assert_eq!(empty.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&empty.stderr).contains("no hosts in sync profile"),
+        "{}",
+        String::from_utf8_lossy(&empty.stderr)
+    );
+    assert!(!log.exists(), "an empty selection must not invoke rsync");
+
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -1295,6 +1718,30 @@ fn wake_needs_a_mac_and_broadcasts_from_here_when_it_has_one() {
     assert_eq!(body["via"], serde_json::json!([]));
 }
 
+/// A `--via` that does not resolve is refused before any packet leaves this
+/// machine, so exit 2 is still the truth: nothing was sent.
+#[test]
+fn wake_with_a_relay_set_that_does_not_resolve_sends_nothing() {
+    let out = spacedeck(&["--json", "wake", "sleeper", "--via", "stranger"]);
+    assert_eq!(out.status.code(), Some(2));
+    let body: serde_json::Value = serde_json::from_str(stdout(&out).trim()).unwrap();
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["command"], "wake");
+    assert_eq!(body["code"], "unknown_host");
+    assert_eq!(body["host"], "stranger");
+    assert!(body.get("woken").is_none(), "a packet was sent: {body}");
+    assert!(body.get("via").is_none(), "{body}");
+
+    let out = spacedeck(&["wake", "sleeper", "--via", "stranger"]);
+    assert_eq!(out.status.code(), Some(2));
+    let text = stdout(&out);
+    assert!(
+        !text.contains("magic packet") && !text.contains("relayed"),
+        "nothing may be reported as sent: {text}"
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not in the inventory"));
+}
+
 /// Without a terminal, the bare invocation prints help rather than opening a
 /// cockpit: a cockpit whose keys arrive from a pipe reads nothing and never
 /// quits, and `echo | spacedeck` is a script asking for help.
@@ -1351,6 +1798,27 @@ fn a_malformed_wait_is_a_usage_error_and_contacts_nobody() {
     assert_eq!(out.status.code(), Some(2));
     let error = String::from_utf8_lossy(&out.stderr).into_owned();
     assert!(error.contains("soon"), "{error}");
+}
+
+#[test]
+fn a_maximum_wait_cannot_become_an_unrepresentable_deadline() {
+    for raw in ["18446744073709551615s", "18446744073709551615h"] {
+        let out = spacedeck(&["ping", "--on", "edge", "--wait", raw]);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{raw}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "{raw}: contacted a host: {:?}",
+            out.stdout
+        );
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(!error.contains("panicked"), "{raw}: {error}");
+        assert!(error.contains(raw), "{raw}: {error}");
+    }
 }
 
 /// A reader that stops reading is not a crash. `spacedeck … | head -1` closes
@@ -1440,6 +1908,159 @@ fn a_watch_ends_on_an_interrupt_with_exit_four() {
     drop(watchdog);
 }
 
+/// `ping --wait` listens for Ctrl-C during the probe, not only during the
+/// pause between rounds.
+///
+/// The handler used to be created per round inside the sleep, so an interrupt
+/// during the first round's probe took the signal's default disposition —
+/// dead by signal, no envelope — and in later rounds the earlier-installed
+/// handler swallowed it and the wait ran on. Now one handler is pinned before
+/// the first probe, and an interrupt at any point exits 4 with what the last
+/// completed round saw: nothing, when the first round never finished.
+///
+/// No network: the host is this test's own TCP listener on the loopback,
+/// which accepts the dial and never speaks, so the probe stalls on the
+/// handshake for as long as the (deliberately long) bounds allow. Accepting
+/// the connection is also the marker that the child is inside its first
+/// probe with the handler installed, so no timed sleep is needed.
+#[test]
+fn a_wait_interrupted_during_its_first_probe_exits_four_with_an_empty_round() {
+    use std::io::Read as _;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let home =
+        std::env::temp_dir().join(format!("spacedeck-ping-interrupt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(home.join(".ssh")).unwrap();
+    std::fs::write(
+        home.join(".ssh/config"),
+        format!("Host stall\n  HostName 127.0.0.1\n  Port {port}\n"),
+    )
+    .unwrap();
+    let config = home.join("config.toml");
+    std::fs::write(
+        &config,
+        "[defaults]\nconnect_timeout = \"60s\"\nhandshake_timeout = \"60s\"\n\n\
+         [hosts.stall]\naddr = \"stall\"\n",
+    )
+    .unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_spacedeck"))
+        .env("HOME", &home)
+        .env("SPACEDECK_CONFIG", &config)
+        .env("XDG_STATE_HOME", home.join("state"))
+        .args(["--json", "ping", "--on", "stall", "--wait", "120s"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("failed to start the wait");
+    let pid = child.id();
+    let watchdog = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(30));
+        let _ = Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status();
+    });
+
+    // The child is dialling: past configuration, inside the first probe.
+    let (stalled, _) = listener.accept().expect("the probe dialled the listener");
+
+    let interrupted = Command::new("kill")
+        .args(["-INT", &pid.to_string()])
+        .status()
+        .expect("failed to signal the wait");
+    assert!(interrupted.success(), "the signal was not delivered");
+
+    let mut out = String::new();
+    let _ = child
+        .stdout
+        .take()
+        .expect("stdout was piped")
+        .read_to_string(&mut out);
+    let status = child.wait().expect("the wait did not exit");
+    drop(stalled);
+    drop(watchdog);
+    assert_eq!(
+        status.code(),
+        Some(4),
+        "an interrupted wait is `Cancelled`, not dead by signal: {out}"
+    );
+    let body: serde_json::Value = serde_json::from_str(out.trim()).expect("an envelope");
+    assert_eq!(body["command"], "ping", "{body}");
+    assert_eq!(
+        body["results"].as_array().map(Vec::len),
+        Some(0),
+        "no round completed, so there is nothing to report: {body}"
+    );
+    assert_eq!(body["summary"]["total"], 0, "{body}");
+}
+
+/// The pause between rounds is covered by the same handler: an interrupt
+/// there exits 4 with the round that just finished.
+///
+/// Driven by the "waiting for" line rather than by a sleep, for the reason
+/// the watch test gives: a fixed wait long enough on an idle machine is not
+/// long enough on a busy one.
+#[test]
+fn a_wait_interrupted_between_rounds_exits_four_with_the_last_round() {
+    use std::io::{BufRead as _, Read as _};
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_spacedeck"))
+        .env("SPACEDECK_CONFIG", config_path())
+        .env("XDG_STATE_HOME", state_dir())
+        .args(["ping", "--on", "ghost1", "--wait", "120s"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("failed to start the wait");
+    let pid = child.id();
+    let watchdog = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(30));
+        let _ = Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status();
+    });
+
+    let mut err = std::io::BufReader::new(child.stderr.take().expect("stderr was piped"));
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read = err.read_line(&mut line).expect("stderr closed");
+        assert!(read > 0, "the wait ended before it said it was waiting");
+        if line.starts_with("waiting for ghost1") {
+            break;
+        }
+    }
+
+    let interrupted = Command::new("kill")
+        .args(["-INT", &pid.to_string()])
+        .status()
+        .expect("failed to signal the wait");
+    assert!(interrupted.success(), "the signal was not delivered");
+
+    // An unreachable row renders on stderr as `host: <why>`; stdout is
+    // drained too so the child cannot block on a full pipe.
+    let mut rest = String::new();
+    let _ = err.read_to_string(&mut rest);
+    let mut out = String::new();
+    let _ = child
+        .stdout
+        .take()
+        .expect("stdout was piped")
+        .read_to_string(&mut out);
+    let status = child.wait().expect("the wait did not exit");
+    drop(watchdog);
+    assert_eq!(
+        status.code(),
+        Some(4),
+        "an interrupted wait is `Cancelled`: {out} {rest}"
+    );
+    assert!(
+        rest.lines().any(|line| line.starts_with("ghost1: ")),
+        "the last round's row is what an interrupted wait reports: {rest:?}"
+    );
+}
+
 /// `history --prune` says what it would delete and deletes nothing.
 #[test]
 fn a_prune_without_yes_leaves_every_file_exactly_as_it_was() {
@@ -1501,4 +2122,990 @@ fn a_prune_without_yes_leaves_every_file_exactly_as_it_was() {
     assert!(after.contains(&kept), "{after}");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Parses the one `--json` document a failing or listing verb printed.
+fn json_body(out: &Output) -> serde_json::Value {
+    serde_json::from_str(stdout(out).trim())
+        .unwrap_or_else(|e| panic!("not one JSON document ({e}): {out:?}"))
+}
+
+#[test]
+fn a_cancel_that_could_not_ask_any_host_is_unreachable_not_nothing_to_cancel() {
+    // Every host running the manifest being down said "nothing to
+    // cancel" (exit 2, `not_found`) while the jobs kept running. A host that
+    // could not be asked is `unreachable`, exit 3, and the sentence names it.
+    let out = spacedeck(&[
+        "--json",
+        "cancel",
+        "--manifest",
+        "sweep",
+        "--on",
+        "ghost[1-2]",
+    ]);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let body = json_body(&out);
+    assert_eq!(body["ok"], false, "{body}");
+    assert_eq!(body["command"], "cancel", "{body}");
+    assert_eq!(body["code"], "unreachable", "{body}");
+    let error = body["error"].as_str().unwrap();
+    assert!(
+        error.contains("ghost1") && error.contains("ghost2"),
+        "{body}"
+    );
+    // Two hosts did not answer, so there is no one host to name.
+    assert!(body.get("host").is_none(), "{body}");
+
+    // One host: named in the class too, with the transport's retry verdict.
+    let out = spacedeck(&["--json", "cancel", "--manifest", "sweep", "--on", "ghost1"]);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let body = json_body(&out);
+    assert_eq!(body["code"], "unreachable", "{body}");
+    assert_eq!(body["host"], "ghost1", "{body}");
+    assert!(body["retryable"].is_boolean(), "{body}");
+}
+
+#[test]
+fn a_cancel_plan_that_could_not_see_any_host_is_unreachable() {
+    let out = spacedeck(&[
+        "--json",
+        "cancel",
+        "--all-mine",
+        "--plan",
+        "--on",
+        "ghost[1-2]",
+    ]);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let body = json_body(&out);
+    assert_eq!(body["ok"], false, "{body}");
+    assert_eq!(body["code"], "unreachable", "{body}");
+}
+
+#[test]
+fn a_resume_that_could_not_search_every_host_is_unreachable_not_unstored() {
+    // A stored manifest not found while some host did not answer may
+    // be on that host; "no stored manifest" would send the caller to submit
+    // it again beside itself.
+    let out = spacedeck(&["--json", "resume", "sweep", "--on", "ghost[1-2]"]);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let body = json_body(&out);
+    assert_eq!(body["ok"], false, "{body}");
+    assert_eq!(body["command"], "resume", "{body}");
+    assert_eq!(body["code"], "unreachable", "{body}");
+    let error = body["error"].as_str().unwrap();
+    assert!(
+        error.contains("ghost1") && error.contains("ghost2"),
+        "{body}"
+    );
+    assert!(!error.contains("no stored manifest"), "{body}");
+}
+
+#[test]
+fn a_listing_that_reached_no_host_is_not_ok() {
+    // Exit 3 beside `ok: true` told a reader of the body that an empty
+    // list was a complete one. `status`, `ping` and `run` already say false.
+    for verb in ["jobs", "sessions"] {
+        let out = spacedeck(&["--json", verb, "--on", "ghost[1-2]"]);
+        assert_eq!(out.status.code(), Some(3), "{verb}: {out:?}");
+        let body = json_body(&out);
+        assert_eq!(body["ok"], false, "{verb}: {body}");
+        assert_eq!(body["command"], verb, "{body}");
+        assert_eq!(body["summary"]["unreachable"], 2, "{verb}: {body}");
+    }
+}
+
+/// Runs the binary with a bearer token in the environment and kills it if it
+/// outlives `deadline`, so a regression that serves instead of refusing fails
+/// the test rather than hanging the suite.
+fn spacedeck_with_serve_env(
+    env: &[(&str, &str)],
+    args: &[&str],
+    deadline: std::time::Duration,
+) -> Option<Output> {
+    let state = state_dir();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_spacedeck"));
+    command
+        .env("SPACEDECK_CONFIG", config_path())
+        .env("XDG_STATE_HOME", state)
+        .env("XDG_CONFIG_HOME", state.join("config"))
+        .env("XDG_CACHE_HOME", state.join("cache"))
+        .env_remove("SPACEDECK_SERVE_TOKEN")
+        .env_remove("SPACEDECK_SERVE_READONLY_TOKEN")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    let mut child = command.args(args).spawn().unwrap();
+    let started = std::time::Instant::now();
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            return Some(child.wait_with_output().unwrap());
+        }
+        if started.elapsed() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_remote_cockpit_refuses_an_environment_token_that_differs_from_its_flag() {
+    // The environment used to win silently, so the local mutating token
+    // went to whatever server `--remote` named. A listener stands in for that
+    // server; it must never see a connection.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let out = spacedeck_with_serve_env(
+        &[("SPACEDECK_SERVE_TOKEN", "LOCAL-FULL-TOKEN")],
+        &[
+            "tui",
+            "--remote",
+            &url,
+            "--token",
+            "token-for-the-other-server",
+        ],
+        std::time::Duration::from_secs(20),
+    )
+    .expect("tui --remote with two different tokens should exit, not run");
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("SPACEDECK_SERVE_TOKEN"), "{stderr}");
+    assert!(stderr.contains("--token"), "{stderr}");
+    assert!(stderr.contains("differ"), "{stderr}");
+    assert!(!stderr.contains("LOCAL-FULL-TOKEN"), "{stderr}");
+    assert!(!stderr.contains("token-for-the-other-server"), "{stderr}");
+    assert!(
+        matches!(listener.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "the remote server was contacted"
+    );
+
+    // The same value both ways is not a conflict: resolution goes on to the
+    // next check, which without a terminal is the terminal one.
+    let out = spacedeck_with_serve_env(
+        &[("SPACEDECK_SERVE_TOKEN", "same-token")],
+        &["tui", "--remote", &url, "--token", "same-token"],
+        std::time::Duration::from_secs(20),
+    )
+    .expect("tui --remote without a terminal should exit");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("terminal"), "{stderr}");
+    assert!(!stderr.contains("differ"), "{stderr}");
+}
+
+#[test]
+fn serve_refuses_an_environment_token_that_differs_from_its_flag_before_binding() {
+    // `serve --token X` with the environment set used to serve the
+    // environment's token without a word. `127.0.0.1:0` would bind, so a
+    // regression runs until the deadline instead of exiting 2.
+    let cases: [(&str, &str, &str); 2] = [
+        ("SPACEDECK_SERVE_TOKEN", "--token", "--readonly-token"),
+        (
+            "SPACEDECK_SERVE_READONLY_TOKEN",
+            "--readonly-token",
+            "--token",
+        ),
+    ];
+    for (env_name, flag, other_flag) in cases {
+        let other_value = format!("other-flag-value-{other_flag}");
+        let out = spacedeck_with_serve_env(
+            &[(env_name, "ENV-SECRET-VALUE")],
+            &[
+                "serve",
+                "--addr",
+                "127.0.0.1:0",
+                flag,
+                "FLAG-SECRET-VALUE",
+                other_flag,
+                &other_value,
+            ],
+            std::time::Duration::from_secs(20),
+        )
+        .unwrap_or_else(|| panic!("serve with a differing {env_name} and {flag} kept running"));
+        assert_eq!(out.status.code(), Some(2), "{env_name}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(env_name), "{stderr}");
+        assert!(stderr.contains(flag), "{stderr}");
+        assert!(stderr.contains("differ"), "{stderr}");
+        assert!(!stderr.contains("ENV-SECRET-VALUE"), "{stderr}");
+        assert!(!stderr.contains("FLAG-SECRET-VALUE"), "{stderr}");
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("serving on"));
+    }
+}
+
+// --- and the CLI usability review ----------
+
+/// A scratch directory of this test's own, removed first.
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("spacedeck-usab-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn run_flags_between_the_set_and_the_command_are_spacedecks() {
+    // `run nas --json uptime` handed `--json` to the remote
+    // shell and printed prose; the documented drift example sent `--diff --`.
+    let out = spacedeck(&["run", "ghost1", "--json", "--plan", "uptime"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let body = json_body(&out);
+    assert_eq!(
+        body["plan"]["argv"],
+        serde_json::json!(["uptime"]),
+        "{body}"
+    );
+
+    let out = spacedeck(&[
+        "--json",
+        "run",
+        "@work",
+        "--diff",
+        "--plan",
+        "--",
+        "cat",
+        "/etc/os-release",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        json_body(&out)["plan"]["argv"],
+        serde_json::json!(["cat", "/etc/os-release"])
+    );
+
+    // A value-taking flag, in both spellings, and a flag before the set too.
+    let out = spacedeck(&[
+        "run",
+        "--plan",
+        "ghost1",
+        "--timeout",
+        "3s",
+        "--cwd=/tmp",
+        "--json",
+        "true",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(json_body(&out)["plan"]["argv"], serde_json::json!(["true"]));
+}
+
+#[test]
+fn a_command_that_starts_with_a_dash_goes_after_the_separator() {
+    // `run nas -- --json` still sends `--json` to the host.
+    let out = spacedeck(&["run", "ghost1", "--plan", "--", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let text = stdout(&out);
+    assert!(text.contains("[0] \"--json\""), "{text}");
+
+    // Words after the command word are the command's, flags or not.
+    let out = spacedeck(&[
+        "--json", "run", "ghost1", "--plan", "echo", "--json", "--plan",
+    ]);
+    assert_eq!(
+        json_body(&out)["plan"]["argv"],
+        serde_json::json!(["echo", "--json", "--plan"])
+    );
+
+    // A dash word that is not a `run` flag is refused, not sent.
+    let out = spacedeck(&["--json", "run", "ghost1", "--plan", "--dif", "x"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let body = json_body(&out);
+    assert_eq!(body["code"], "invalid_arguments", "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("spacedeck run ghost1 -- --dif"),
+        "{body}"
+    );
+}
+
+#[test]
+fn a_misspelt_flag_in_the_set_position_is_not_offered_the_allowlist_bypass() {
+    let out = spacedeck(&["--json", "run", "--stram", "@all", "uptime"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let body = json_body(&out);
+    assert_eq!(body["code"], "invalid_arguments", "{body}");
+    let error = body["error"].as_str().unwrap();
+    assert!(error.contains("--stram"), "{body}");
+    assert!(!error.contains("--unsafe-any-host"), "{body}");
+
+    // A bare command word as the set does not echo itself as both halves.
+    let out = spacedeck(&["run", "uptime"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("spacedeck run <set> uptime"), "{stderr}");
+}
+
+#[test]
+fn an_unknown_host_is_pointed_at_the_inventory_before_the_override() {
+    let out = spacedeck(&["--json", "run", "stranger", "--plan", "true"]);
+    assert_eq!(out.status.code(), Some(2));
+    let error = json_body(&out)["error"].as_str().unwrap().to_owned();
+    let inventory = error.find("[hosts.\"stranger\"]").expect(&error);
+    let bypass = error.find("--unsafe-any-host").expect(&error);
+    assert!(inventory < bypass, "{error}");
+}
+
+#[test]
+fn refusals_carry_the_code_the_contract_names() {
+    // (argv, exit, code): .
+    let missing = std::env::temp_dir().join("spacedeck-usab-no-such-manifest.toml");
+    let cases: &[(&[&str], i32, &str)] = &[
+        (&["--json", "sync", "nope", "--plan"], 2, "not_found"),
+        (&["--json", "job", "nonsense"], 2, "invalid_arguments"),
+        (
+            &["--json", "job", "sd-01M1EGZZZZZZZZZZZZZZZZZZZZZ"],
+            2,
+            "invalid_arguments",
+        ),
+        (&["--json", "peek", "stranger/x"], 2, "unknown_host"),
+        (&["--json", "attach", "stranger"], 2, "unknown_host"),
+        (
+            &["--json", "submit", missing.to_str().unwrap(), "--plan"],
+            2,
+            "not_found",
+        ),
+    ];
+    for (argv, exit, code) in cases {
+        let out = spacedeck(argv);
+        assert_eq!(out.status.code(), Some(*exit), "{argv:?}: {out:?}");
+        let body = json_body(&out);
+        assert_eq!(body["code"], *code, "{argv:?}: {body}");
+    }
+}
+
+#[test]
+fn a_missing_or_broken_inventory_is_classified_and_its_hint_keeps_the_config_flag() {
+    let dir = scratch("inventory");
+    let path = dir.join("alt fleet.toml");
+    let out = spacedeck(&["--json", "--config", path.to_str().unwrap(), "status"]);
+    assert_eq!(out.status.code(), Some(2));
+    let body = json_body(&out);
+    assert_eq!(body["code"], "not_found", "{body}");
+    let error = body["error"].as_str().unwrap();
+    // The suggested command writes the file that was asked about.
+    assert!(
+        error.contains(&format!(
+            "spacedeck --config '{}' config init --write",
+            path.display()
+        )),
+        "{error}"
+    );
+
+    std::fs::write(&path, "[hosts.a]\ntagz = []\n").unwrap();
+    let out = spacedeck(&["--json", "--config", path.to_str().unwrap(), "status"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(json_body(&out)["code"], "invalid_arguments");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_gang_plan_that_reached_no_candidate_is_unreachable_not_a_bad_manifest() {
+    let dir = scratch("gang");
+    let manifest = dir.join("gang.toml");
+    std::fs::write(
+        &manifest,
+        "[manifest]\nname = \"g\"\nkind = \"gang\"\nworkers = 2\non = \"ghost[1-2]\"\n\
+         coord_port = 7000\n\n[job]\ncommand = [\"true\"]\n",
+    )
+    .unwrap();
+    let out = spacedeck(&["--json", "submit", manifest.to_str().unwrap(), "--plan"]);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let body = json_body(&out);
+    assert_eq!(body["code"], "unreachable", "{body}");
+    assert_eq!(body["retryable"], true, "{body}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn copy_fetch_and_wake_take_the_set_as_a_flag_too() {
+    let word = spacedeck(&[
+        "--json",
+        "copy",
+        "@work",
+        "/etc/hostname",
+        "~/tmp",
+        "--plan",
+    ]);
+    let flag = spacedeck(&[
+        "--json",
+        "copy",
+        "--on",
+        "@work",
+        "/etc/hostname",
+        "~/tmp",
+        "--plan",
+    ]);
+    assert_eq!(word.status.code(), Some(0), "{word:?}");
+    assert_eq!(stdout(&word), stdout(&flag));
+
+    let word = spacedeck(&["--json", "fetch", "ghost1", "~/x", "/tmp/y", "--plan"]);
+    let flag = spacedeck(&[
+        "--json", "fetch", "--on", "ghost1", "~/x", "/tmp/y", "--plan",
+    ]);
+    assert_eq!(word.status.code(), Some(0), "{word:?}");
+    assert_eq!(stdout(&word), stdout(&flag));
+
+    // `ghost1` has no `mac`, so both are refused before any packet is sent.
+    let word = spacedeck(&["--json", "wake", "ghost1"]);
+    let flag = spacedeck(&["--json", "wake", "--on", "ghost1"]);
+    assert_eq!(word.status.code(), Some(2), "{word:?}");
+    assert_eq!(stdout(&word), stdout(&flag));
+}
+
+#[test]
+fn a_copy_plan_names_a_local_source_that_is_not_there() {
+    let missing = std::env::temp_dir().join("spacedeck-usab-missing-source");
+    let out = spacedeck(&[
+        "--json",
+        "copy",
+        "ghost1",
+        missing.to_str().unwrap(),
+        "~/dst",
+        "--plan",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        json_body(&out)["missing_sources"],
+        serde_json::json!([missing.to_str().unwrap()])
+    );
+    let out = spacedeck(&[
+        "copy",
+        "ghost1",
+        missing.to_str().unwrap(),
+        "~/dst",
+        "--plan",
+    ]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("does not exist"));
+}
+
+#[test]
+fn duration_flags_take_a_unit_or_bare_seconds() {
+    // Resolution fails on the unknown group after the flags parsed, so the
+    // JSON refusal proves `10s` and `2s` were accepted; clap's own error is
+    // plain text on stderr.
+    for argv in [
+        &[
+            "--json",
+            "cancel",
+            "sd-01M1EGR1",
+            "--grace",
+            "10s",
+            "--on",
+            "@nope",
+        ][..],
+        &[
+            "--json",
+            "cancel",
+            "sd-01M1EGR1",
+            "--grace",
+            "10",
+            "--on",
+            "@nope",
+        ][..],
+        &["--json", "watch", "g1", "--interval", "2s", "--on", "@nope"][..],
+        &["--json", "watch", "g1", "--interval", "2", "--on", "@nope"][..],
+    ] {
+        let out = spacedeck(argv);
+        assert_eq!(out.status.code(), Some(2), "{argv:?}: {out:?}");
+        assert_eq!(json_body(&out)["code"], "unknown_group", "{argv:?}");
+    }
+}
+
+#[test]
+fn a_listing_no_host_answered_does_not_also_claim_an_empty_fleet() {
+    let out = spacedeck(&["jobs", "--on", "ghost[1-2]"]);
+    assert_eq!(out.status.code(), Some(3));
+    let text = stdout(&out);
+    assert!(!text.contains("no active jobs"), "{text}");
+    assert!(text.contains("2 of 2 host(s) unreachable"), "{text}");
+    // A host that could not be polled is not reported as a failed prune too.
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("could not prune"), "{stderr}");
+
+    let out = spacedeck(&["sessions", "--on", "ghost[1-2]"]);
+    assert!(!stdout(&out).contains("no sessions"), "{}", stdout(&out));
+}
+
+#[test]
+fn every_config_listing_keeps_the_json_contract_and_all_is_a_set() {
+    let out = spacedeck(&["--json", "config", "profiles"]);
+    assert_eq!(out.status.code(), Some(0));
+    let body = json_body(&out);
+    assert_eq!(body["command"], "config profiles");
+    assert_eq!(body["profiles"], serde_json::json!([]));
+
+    let body = json_body(&spacedeck(&["--json", "config", "print"]));
+    assert_eq!(body["schema"], "spacedeck/v1");
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["command"], "config print");
+    assert!(
+        body["config"]["hosts"].is_object() || body["config"]["hosts"].is_array(),
+        "{body}"
+    );
+
+    let body = json_body(&spacedeck(&["--json", "config", "sets"]));
+    assert_eq!(body["groups"][0], "all", "{body}");
+    assert!(stdout(&spacedeck(&["config", "sets"]))
+        .lines()
+        .any(|l| l == "@all"));
+}
+
+#[test]
+fn status_help_lists_only_the_flags_status_accepts() {
+    let status = stdout(&spacedeck(&["status", "--help"]));
+    for flag in ["--idle", "--procs", "--idle-threshold"] {
+        assert!(!status.contains(flag), "{flag}: {status}");
+    }
+    assert!(status.contains("--last"), "{status}");
+    let gpus = stdout(&spacedeck(&["gpus", "--help"]));
+    assert!(
+        gpus.contains("--idle") && gpus.contains("--procs"),
+        "{gpus}"
+    );
+    assert!(!gpus.contains("--last"), "{gpus}");
+    assert!(!gpus.contains("spacedeck status @work"), "{gpus}");
+}
+
+#[test]
+fn schema_examples_for_the_session_verbs_name_both_halves() {
+    let body = json_body(&spacedeck(&["schema"]));
+    let verbs = body["verbs"].as_array().unwrap();
+    let example = |name: &str| {
+        verbs
+            .iter()
+            .find(|v| v["name"] == name)
+            .unwrap_or_else(|| panic!("{name}"))["example"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert!(example("peek").contains("<host>/<session>"));
+    assert!(example("watch-session").contains("<host>/<session>"));
+    let shell = verbs.iter().find(|v| v["name"] == "shell").unwrap();
+    assert_eq!(shell["output"]["kind"], "json", "{shell}");
+}
+
+#[test]
+fn config_init_follows_includes_and_keeps_bastions_and_negations_out_of_all() {
+    let home = scratch("init-include");
+    let ssh = home.join(".ssh");
+    std::fs::create_dir_all(ssh.join("config.d")).unwrap();
+    std::fs::write(
+        ssh.join("config.d/extra"),
+        "Host pi\n    HostName 192.0.2.50\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ssh.join("config"),
+        "Include config.d/*\n\nHost bastion\n    HostName 192.0.2.1\n\n\
+         Host queue1\n    ProxyJump bastion\n\nHost web1 !web-prod\n    User deploy\n",
+    )
+    .unwrap();
+    let config = home.join("config.toml");
+    let out = spacedeck_check(&home, &config, &["config", "init"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let text = stdout(&out);
+    assert!(text.contains("[hosts.\"pi\"]\naddr = \"pi\""), "{text}");
+    let bastion = text.split("[hosts.\"bastion\"]").nth(1).unwrap();
+    let bastion = bastion.split("[hosts.").next().unwrap();
+    assert!(bastion.contains("tags = [\"no-exec\"]"), "{bastion}");
+    assert!(text.contains("# skipped: \"!web-prod\""), "{text}");
+
+    // `config check` recognises the included alias rather than calling it an
+    // unknown bare name.
+    std::fs::write(&config, "[hosts.pi]\naddr = \"pi\"\n").unwrap();
+    let out = spacedeck_check(&home, &config, &["config", "check", "--no-probe"]);
+    assert!(
+        !stdout(&out).contains("neither an ~/.ssh/config alias"),
+        "{out:?}"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn config_check_refuses_a_port_in_addr_and_a_large_import_says_how_to_raise_the_cap() {
+    let (home, config) = check_fixture("host-port", "[hosts.nas]\naddr = \"192.0.2.1:2222\"\n");
+    let out = spacedeck_check(&home, &config, &["--json", "config", "check", "--no-probe"]);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert_eq!(json_body(&out)["verdict"], "fail");
+    let out = spacedeck_check(&home, &config, &["config", "check", "--no-probe"]);
+    let text = stdout(&out);
+    assert!(
+        text.contains("carries a port") && text.contains("Port 2222"),
+        "{text}"
+    );
+
+    // A bare IPv6 literal has colons and no port.
+    std::fs::write(&config, "[hosts.v6]\naddr = \"2001:db8::1\"\n").unwrap();
+    let out = spacedeck_check(&home, &config, &["--json", "config", "check", "--no-probe"]);
+    assert_ne!(json_body(&out)["verdict"], "fail");
+
+    let ssh = home.join("big_ssh_config");
+    let hosts = (1..=70).fold(String::new(), |mut acc, n| {
+        acc.push_str("Host node");
+        acc.push_str(&n.to_string());
+        acc.push('\n');
+        acc
+    });
+    std::fs::write(&ssh, hosts).unwrap();
+    let out = spacedeck_check(
+        &home,
+        &config,
+        &["config", "init", "--ssh-config", ssh.to_str().unwrap()],
+    );
+    assert!(
+        stdout(&out).contains("# [limits]\n# max_hosts_per_op = 70"),
+        "{out:?}"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn the_served_faces_refuse_the_allowlist_override() {
+    // MCP and HTTP have no override, so accepting the global flag on
+    // `mcp` or `serve` implied one. Refused before anything is bound.
+    for argv in [
+        &["--json", "--unsafe-any-host", "mcp", "--stdio"][..],
+        &[
+            "--json",
+            "--unsafe-any-host",
+            "serve",
+            "--addr",
+            "127.0.0.1:0",
+        ][..],
+    ] {
+        let out = spacedeck_with_serve_env(&[], argv, std::time::Duration::from_secs(20))
+            .unwrap_or_else(|| panic!("{argv:?} kept running"));
+        assert_eq!(out.status.code(), Some(2), "{argv:?}: {out:?}");
+        let body = json_body(&out);
+        assert_eq!(body["code"], "invalid_arguments", "{body}");
+        assert!(body["error"]
+            .as_str()
+            .unwrap()
+            .contains("--unsafe-any-host"));
+    }
+}
+
+// --- Review cycle 1 --------------------------------------------------------
+
+#[test]
+fn a_prune_window_without_a_unit_is_refused_rather_than_read_as_seconds() {
+    // `--older-than` defaults to `90d`; `--older-than 90 --yes` read as ninety
+    // seconds deleted every record older than a minute and a half.
+    let dir = scratch("prune-unit");
+    for window in ["90", "1"] {
+        let out = spacedeck_with_state(&dir, &["history", "--prune", "--older-than", window]);
+        assert_eq!(out.status.code(), Some(2), "{window}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(&format!("{window}d")), "{stderr}");
+    }
+    // `gpus --idle` is written in hours and days, and has no seconds default
+    // either.
+    let out = spacedeck_with_state(&dir, &["--json", "gpus", "--idle", "24"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(json_body(&out)["error"].as_str().unwrap().contains("unit"));
+
+    // The dry-run sentence names the window with its unit.
+    let out = spacedeck_with_state(&dir, &["history", "--prune", "--older-than", "90d"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(
+        stdout(&out).contains("older than 90 days"),
+        "{}",
+        stdout(&out)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn with_on_a_dash_command_still_needs_the_separator() {
+    let out = spacedeck(&[
+        "--json", "run", "--on", "ghost1", "--plan", "--dif", "uptime",
+    ]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let body = json_body(&out);
+    assert_eq!(body["code"], "invalid_arguments", "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("-- --dif"),
+        "{body}"
+    );
+
+    let out = spacedeck(&["--json", "run", "--on", "ghost1", "--plan", "--", "--dif"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        json_body(&out)["plan"]["argv"],
+        serde_json::json!(["--dif"])
+    );
+}
+
+#[test]
+fn a_spacedeck_flag_after_the_command_word_is_sent_and_said_to_be() {
+    let out = spacedeck(&["run", "--plan", "ghost1", "uptime", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(stdout(&out).contains("[1] \"--json\""), "{}", stdout(&out));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--json") && stderr.contains("before the command"),
+        "{stderr}"
+    );
+
+    // Under `--json` stdout stays one document and nothing is added to it.
+    let out = spacedeck(&["--json", "run", "--plan", "ghost1", "uptime", "--stream"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        json_body(&out)["plan"]["argv"],
+        serde_json::json!(["uptime", "--stream"])
+    );
+}
+
+#[test]
+fn a_misplaced_on_or_a_flag_missing_its_value_is_named() {
+    let out = spacedeck(&["--json", "run", "ghost1", "--on", "ghost1", "uptime"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let error = json_body(&out)["error"].as_str().unwrap().to_owned();
+    assert!(error.contains("--on names the host set"), "{error}");
+    assert!(!error.contains("-- --on"), "{error}");
+
+    let out = spacedeck(&["--json", "run", "ghost1", "--timeout", "uptime"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let error = json_body(&out)["error"].as_str().unwrap().to_owned();
+    assert!(error.contains("--timeout"), "{error}");
+}
+
+#[test]
+fn one_broken_include_does_not_hide_the_hosts_other_files_define() {
+    let home = scratch("include-broken");
+    let ssh = home.join(".ssh");
+    std::fs::create_dir_all(ssh.join("real")).unwrap();
+    std::fs::write(ssh.join("real/r1"), "Host r1\n    HostName 192.0.2.60\n").unwrap();
+    std::fs::write(
+        ssh.join("config"),
+        "Include real/*\nInclude nothere\nHost m3\n    HostName 192.0.2.61\n",
+    )
+    .unwrap();
+    let config = home.join("config.toml");
+    let out = spacedeck_check(&home, &config, &["config", "init"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let text = stdout(&out);
+    assert!(text.contains("[hosts.\"r1\"]"), "{text}");
+    assert!(text.contains("[hosts.\"m3\"]"), "{text}");
+    assert!(text.contains("nothere"), "{text}");
+    assert!(text.contains("will not connect"), "{text}");
+
+    // A zoned link-local address is an address, not an unknown bare name.
+    std::fs::write(ssh.join("config"), "Host m3\n").unwrap();
+    std::fs::write(&config, "[hosts.ll]\naddr = \"fe80::1%eth0\"\n").unwrap();
+    let out = spacedeck_check(&home, &config, &["config", "check", "--no-probe"]);
+    assert!(
+        !stdout(&out).contains("neither an ~/.ssh/config alias"),
+        "{out:?}"
+    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+// --- Review cycle 2 --------------------------------------------------------
+
+#[test]
+fn malformed_flag_values_are_invalid_arguments() {
+    let dir = scratch("codes-r2");
+    let missing = dir.join("no-such-script.sh");
+    let cases: &[&[&str]] = &[
+        &["--json", "history", "--prune", "--older-than", "90"],
+        &["--json", "gpus", "@all", "--idle", "24"],
+        &[
+            "--json",
+            "run",
+            "ghost1",
+            "--timeout",
+            "5x",
+            "--plan",
+            "uptime",
+        ],
+        &["--json", "ping", "ghost1", "--wait", "soon"],
+        &[
+            "--json",
+            "jobs",
+            "--on",
+            "ghost1",
+            "--watch",
+            "--interval",
+            "soon",
+        ],
+        &[
+            "--json",
+            "status",
+            "ghost1",
+            "--watch",
+            "--interval",
+            "soon",
+        ],
+        &[
+            "--json",
+            "run",
+            "ghost1",
+            "--script",
+            missing.to_str().unwrap(),
+        ],
+        &[
+            "--json",
+            "run",
+            "ghost1",
+            "--env",
+            "SPACEDECK_TEST_SURELY_UNSET",
+            "--plan",
+            "true",
+        ],
+    ];
+    for argv in cases {
+        let out = spacedeck_with_state(&dir, argv);
+        assert_eq!(out.status.code(), Some(2), "{argv:?}: {out:?}");
+        assert_eq!(json_body(&out)["code"], "invalid_arguments", "{argv:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_trailing_flag_note_is_on_stderr_with_or_without_json() {
+    for json in [false, true] {
+        let mut argv = vec!["run", "--plan", "ghost1", "uptime", "--plan"];
+        if json {
+            argv.insert(0, "--json");
+        }
+        let out = spacedeck(&argv);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("part of the remote command"),
+            "json={json}: {stderr}"
+        );
+        if json {
+            // stdout is still exactly one document.
+            assert_eq!(
+                json_body(&out)["plan"]["argv"],
+                serde_json::json!(["uptime", "--plan"])
+            );
+        } else {
+            assert!(!stdout(&out).contains("part of the remote command"));
+        }
+    }
+}
+
+#[test]
+fn an_unreadable_include_is_a_warning_that_nothing_will_connect() {
+    let home = scratch("include-warn");
+    let ssh = home.join(".ssh");
+    std::fs::create_dir_all(&ssh).unwrap();
+    std::fs::write(
+        ssh.join("config"),
+        "Include nothere\nHost nas2\n    HostName 127.0.0.1\n    Port 1\n",
+    )
+    .unwrap();
+    let config = home.join("config.toml");
+    let out = spacedeck_check(&home, &config, &["config", "init"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(
+        stdout(&out).contains("will not connect"),
+        "{}",
+        stdout(&out)
+    );
+
+    std::fs::write(&config, "[hosts.nas2]\naddr = \"nas2\"\n").unwrap();
+    let out = spacedeck_check(&home, &config, &["--json", "config", "check", "--no-probe"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(json_body(&out)["verdict"], "warn");
+    let out = spacedeck_check(&home, &config, &["config", "check", "--no-probe"]);
+    let text = stdout(&out);
+    assert!(
+        text.contains("nothere") && text.contains("will not connect"),
+        "{text}"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_cancel_that_cannot_see_its_host_names_the_canonical_id() {
+    let out = spacedeck(&[
+        "--json",
+        "cancel",
+        "sd-01m1egr1yhkyjp90vw9kk3ds2k",
+        "--plan",
+        "--on",
+        "ghost1",
+    ]);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let error = json_body(&out)["error"].as_str().unwrap().to_owned();
+    assert!(error.contains("sd-01M1EGR1YHKYJP90VW9KK3DS2K"), "{error}");
+    assert!(!error.contains("sd-01m1egr1"), "{error}");
+}
+
+// --- Review cycle 3 --------------------------------------------------------
+
+#[test]
+fn no_trailing_flag_note_after_an_explicit_separator() {
+    for argv in [
+        &["run", "--plan", "ghost1", "--", "uptime", "--plan"][..],
+        &["run", "--plan", "--on", "ghost1", "--", "uptime", "--plan"][..],
+    ] {
+        let out = spacedeck(argv);
+        assert_eq!(out.status.code(), Some(0), "{argv:?}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains("part of the remote command"),
+            "{argv:?}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn an_unreadable_include_is_named_in_json_config_check_and_in_doctor() {
+    let home = scratch("include-json");
+    let ssh = home.join(".ssh");
+    std::fs::create_dir_all(&ssh).unwrap();
+    std::fs::write(
+        ssh.join("config"),
+        "Include nothere\nHost nas2\n    HostName 127.0.0.1\n",
+    )
+    .unwrap();
+    let config = home.join("config.toml");
+    std::fs::write(&config, "[hosts.nas2]\naddr = \"nas2\"\n").unwrap();
+
+    let out = spacedeck_check(&home, &config, &["--json", "config", "check", "--no-probe"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let body = json_body(&out);
+    let checks = body["checks"].as_array().expect("checks array");
+    let include = checks
+        .iter()
+        .find(|c| c["name"] == "ssh include")
+        .unwrap_or_else(|| panic!("{body}"));
+    assert_eq!(include["verdict"], "warn");
+    assert!(
+        include["detail"].as_str().unwrap().contains("nothere"),
+        "{include}"
+    );
+
+    let out = Command::new(env!("CARGO_BIN_EXE_spacedeck"))
+        .env("HOME", &home)
+        .env("SPACEDECK_CONFIG", &config)
+        .env("XDG_STATE_HOME", home.join("state"))
+        .env_remove("SSH_AUTH_SOCK")
+        .args(["--json", "doctor", "--no-probe"])
+        .output()
+        .unwrap();
+    let body = json_body(&out);
+    let include = body["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "ssh include")
+        .unwrap_or_else(|| panic!("{body}"))
+        .clone();
+    assert_eq!(include["verdict"], "warn");
+    assert!(include["detail"]
+        .as_str()
+        .unwrap()
+        .contains("will not connect"));
+    let _ = std::fs::remove_dir_all(&home);
 }

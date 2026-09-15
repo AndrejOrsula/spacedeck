@@ -12,17 +12,172 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt as _;
 use spacedeck::audit::{AuditLog, Face};
-use spacedeck::plan::PlanStore;
+use spacedeck::plan::{self, Gated, PlanStore, RunApproval};
 use spacedeck::ssh::SshTransport;
+use spacedeck::transport::{BoxFuture, ExecOutcome, Transport, TransportError};
 use spacedeck::Inventory;
 use spacedeck_server::http::router;
 use spacedeck_server::state::Gate;
 use spacedeck_server::Spacedeck;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use tower::ServiceExt as _;
 
 const TOKEN: &str = "correct-horse-battery-staple";
+static FIXTURE_SERIAL: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone)]
+struct CountingTransport {
+    calls: Arc<AtomicUsize>,
+}
+
+impl Transport for CountingTransport {
+    fn exec<'a>(
+        &'a self,
+        _host: &'a spacedeck::Host,
+        _command: &'a str,
+        _stdin: Option<&'a [u8]>,
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {
+            Ok(ExecOutcome {
+                exit: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+                truncated: false,
+            })
+        })
+    }
+}
 
 fn deck(name: &str) -> Spacedeck {
+    deck_with_dir(name).0
+}
+
+/// The identity the capability probe reports for this machine, mirrored so a
+/// test can write a job directory where the real state root will look.
+fn local_machine_id() -> String {
+    for path in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
+        if let Ok(value) = std::fs::read_to_string(path) {
+            let value = value.trim();
+            if !value.is_empty() {
+                return value.to_owned();
+            }
+        }
+    }
+    let output = std::process::Command::new("uname")
+        .arg("-n")
+        .output()
+        .expect("uname target identity");
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+/// A finished job on a local target, with a lifecycle journal of three of its
+/// own events, one line nothing can parse, and one line another job wrote.
+/// Returns the deck and the job id.
+fn stored_job_with_journal(name: &str) -> (Spacedeck, String) {
+    const JOB: &str = "sd-01M0Q9KG24AKFRJAP7M14T8P3F";
+    const OTHER: &str = "sd-01M0Q9KG24AKFRJAP7M14T8P3G";
+    let dir = std::env::temp_dir().join(format!(
+        "spacedeck-journal-{}-{name}-{}",
+        std::process::id(),
+        FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let target = dir.join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    let text = format!(
+        "[hosts.target]\naddr = \"target\"\nstate_root = {:?}\n",
+        target.display().to_string()
+    );
+    let (config, inventory) = Inventory::from_toml(&text).unwrap();
+    let id = spacedeck::job::JobId::parse(JOB).unwrap();
+    let root = spacedeck::job::StateRoot::under(target.to_str().unwrap(), &local_machine_id());
+    let job_dir = std::path::PathBuf::from(root.job_dir(&id));
+    std::fs::create_dir_all(&job_dir).unwrap();
+    std::fs::write(
+        job_dir.join("meta.json"),
+        serde_json::json!({
+            "schema": spacedeck::contract::SCHEMA,
+            "job_id": JOB,
+            "host": "target",
+            "owner": "me",
+            "submitted_at": "2026-09-15T00:00:00Z",
+            "log_cap_bytes": 0,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(job_dir.join("status"), "exited:3\n").unwrap();
+    std::fs::write(job_dir.join("result_line"), "result: 0.5\n").unwrap();
+    let line = |event: &str, job: &str| {
+        format!(r#"{{"schema":"spacedeck/lifecycle-v1","event":"{event}","job_id":"{job}"}}"#)
+    };
+    std::fs::write(
+        job_dir.join("events.jsonl"),
+        [
+            line("supervisor_started", JOB),
+            "this is not json".to_owned(),
+            line("payload_started", JOB),
+            line("payload_started", OTHER),
+            line("status_written", JOB),
+        ]
+        .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    let deck = Spacedeck::new_with_transport(
+        config,
+        inventory,
+        Arc::new(spacedeck::transport::LocalTransport::new()),
+        PlanStore::at(dir.join("plans")),
+        None,
+        None,
+        None,
+    );
+    (deck, JOB.to_owned())
+}
+
+fn counting_deck(name: &str) -> (Spacedeck, Arc<AtomicUsize>) {
+    let text = r#"
+[hosts."h[1-6]"]
+addr = "h[1-6].example"
+
+[groups]
+work = ["h[1-6]"]
+"#;
+    let (config, inventory) = Inventory::from_toml(text).unwrap();
+    let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "spacedeck-http-expired-{}-{name}-{serial}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let transport = CountingTransport {
+        calls: Arc::clone(&calls),
+    };
+    let deck = Spacedeck::new_with_transport(
+        config,
+        inventory,
+        Arc::new(transport),
+        PlanStore::at(dir),
+        None,
+        None,
+        None,
+    );
+    (deck, calls)
+}
+
+fn expire_plan(deck: &Spacedeck, token: &str) {
+    let path = deck.plans().path().join(format!("{token}.json"));
+    let mut stored: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("the preview stored a plan")).unwrap();
+    stored["expires_at"] = serde_json::json!(0);
+    std::fs::write(path, serde_json::to_vec(&stored).unwrap()).unwrap();
+}
+
+fn deck_with_dir(name: &str) -> (Spacedeck, std::path::PathBuf) {
     // Six hosts, so the default autoconfirm limit of two is exceeded and the
     // plan gate is exercised.
     let text = r#"
@@ -34,19 +189,26 @@ tags = ["gpu"]
 work = ["h[1-6]"]
 "#;
     let (config, inventory) = Inventory::from_toml(text).unwrap();
-    let dir = std::env::temp_dir().join(format!("spacedeck-http-{}-{name}", std::process::id()));
+    let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "spacedeck-http-{}-{name}-{serial}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     // An audit log inside the fixture's own directory, never the operator's.
     // These tests used to reach `AuditLog::discover()` through the constructor
     // and append four records per run to `~/.local/state/spacedeck/audit.jsonl`
     // — a security trail interleaved with six fabricated hosts named `h1`..`h6`.
-    Spacedeck::new(
-        config,
-        inventory,
-        SshTransport::from_user_config("nobody".to_owned()),
-        PlanStore::at(dir.clone()),
-        Some(AuditLog::at(dir.join("audit.jsonl"))),
-        None,
+    (
+        Spacedeck::new(
+            config,
+            inventory,
+            SshTransport::from_user_config("nobody".to_owned()),
+            PlanStore::at(dir.clone()),
+            Some(AuditLog::at(dir.join("audit.jsonl"))),
+            None,
+        ),
+        dir,
     )
 }
 
@@ -174,6 +336,9 @@ async fn every_route_the_cockpit_asks_for_answers_through_the_same_rails() {
     // A cancel names a job before it can say which hosts a plan would name, so
     // on a fleet that answers nothing it refuses for want of a job rather than
     // minting a token for an empty set — the same answer the MCP face gives.
+    // This id is not one (no `sd-` prefix), so the refusal comes before any
+    // host is asked; a valid id on an unanswering fleet is `unreachable`, as
+    // `tests/job_lookup.rs` pins.
     let (status, body) = call(
         deck("f2-cancel"),
         post(
@@ -184,7 +349,8 @@ async fn every_route_the_cockpit_asks_for_answers_through_the_same_rails() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 
-    // A resume of a manifest nobody submitted says so.
+    // A resume of a manifest this unreachable fleet could not be searched for
+    // says that, rather than that nobody submitted it.
     let (status, body) = call(
         deck("f2-resume"),
         post(
@@ -193,7 +359,8 @@ async fn every_route_the_cockpit_asks_for_answers_through_the_same_rails() {
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["code"], "unreachable", "{body}");
 
     // Revoking a token that was never minted is not an error: the caller has
     // the outcome it wanted.
@@ -204,7 +371,9 @@ async fn every_route_the_cockpit_asks_for_answers_through_the_same_rails() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
-    // A sync plan names the profile it cannot find rather than moving files.
+    // A sync plan names the profile it cannot find rather than moving files,
+    // and a profile that is not there is `not_found`, 404, as the catalog
+    // documents.
     let (status, body) = call(
         deck("f2-sync"),
         post(
@@ -213,7 +382,8 @@ async fn every_route_the_cockpit_asks_for_answers_through_the_same_rails() {
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["code"], "not_found", "{body}");
     assert!(body["error"].as_str().is_some_and(|e| e.contains("nosuch")));
 }
 
@@ -321,6 +491,7 @@ fn gate_of<'a>(
         argv: vec!["echo".to_owned(), "hi".to_owned()],
         hosts,
         payload,
+        plan_only: false,
     }
 }
 
@@ -404,9 +575,12 @@ async fn the_jobs_endpoint_sends_the_fields_its_own_client_reads() {
     // The same views, the same API, two different tables.
     //
     // No host answers here, so the rows are empty; what this pins is the
-    // *shape*, which is the half that drifted.
+    // *shape*, which is the half that drifted. A listing no host answered is
+    // 503 and `ok: false`, and keeps the listing's own fields.
     let (status, body) = call(deck("jobsfields"), get("/api/v1/jobs", Some(TOKEN))).await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["ok"], false, "{body}");
+    assert_eq!(body["code"], "unreachable", "{body}");
     assert_eq!(body["command"], "jobs");
     assert!(body["results"].is_array());
 
@@ -478,6 +652,88 @@ work = ["h[1-6]"]
 }
 
 #[tokio::test]
+async fn a_watch_plan_uses_accepted_status_and_started_watch_uses_ok() {
+    let text = r#"
+[hosts."h[1-6]"]
+addr = "h[1-6].example"
+
+[groups]
+work = ["h[1-6]"]
+
+[sync.private]
+direction = "push"
+sources = ["/path/that/does/not/exist"]
+to = "@work:/tmp/spacedeck-watch-route"
+"#;
+    let (config, inventory) = Inventory::from_toml(text).unwrap();
+    let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "spacedeck-http-watch-route-{}-{serial}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let deck = Spacedeck::new_with_transport(
+        config,
+        inventory,
+        Arc::new(CountingTransport {
+            calls: Arc::clone(&calls),
+        }),
+        PlanStore::at(dir.clone()),
+        Some(AuditLog::at(dir.join("audit.jsonl"))),
+        None,
+        None,
+    );
+    let mut request = serde_json::json!({
+        "control_id": "http-watch-route-control",
+        "kind": "sync",
+        "profile": "private",
+        "hosts": "@work",
+        "plan": true,
+    });
+
+    let (status, plan) = call(deck.clone(), post("/api/v1/watch", &request)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{plan}");
+    assert_eq!(plan["confirmation_required"], true, "{plan}");
+    let token = plan["plan_token"]
+        .as_str()
+        .expect("watch plan has a token")
+        .to_owned();
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "planning reached the fake host"
+    );
+
+    request["plan"] = serde_json::json!(false);
+    request["plan_token"] = serde_json::json!(token);
+    let (status, started) = call(deck.clone(), post("/api/v1/watch", &request)).await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    assert_eq!(started["ok"], true, "{started}");
+    assert_eq!(started["kind"], "sync", "{started}");
+    assert_eq!(started["state"], "running", "{started}");
+    assert_eq!(started["idempotent"], false, "{started}");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "watch admission reached the fake host"
+    );
+
+    let operation_id = started["operation_id"]
+        .as_str()
+        .expect("started watch has an operation id");
+    let (status, stopped) = call(
+        deck,
+        post(
+            &format!("/api/v1/watch/{operation_id}/stop"),
+            &serde_json::json!({"control_id": "http-watch-route-control"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{stopped}");
+}
+
+#[tokio::test]
 async fn a_wrong_token_is_refused_and_a_prefix_of_the_right_one_is_too() {
     for offered in ["wrong", &TOKEN[..TOKEN.len() - 1], &format!("{TOKEN}x")] {
         let (status, _) = call(deck("badauth"), get("/api/v1/fleet", Some(offered))).await;
@@ -530,6 +786,147 @@ async fn a_wide_run_answers_with_a_plan_rather_than_acting() {
     let summary = body["summary"].as_str().unwrap();
     assert!(summary.contains("6 host(s)"), "{summary}");
     assert!(summary.contains("rm -rf /tmp/x"), "{summary}");
+}
+
+#[tokio::test]
+async fn an_expired_http_plan_is_refused_before_transport() {
+    let (deck, calls) = counting_deck("http");
+    let (status, preview) = call(
+        deck.clone(),
+        post(
+            "/api/v1/run",
+            &serde_json::json!({"hosts": "@work", "command": ["true"]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{preview}");
+    let token = preview["plan_token"].as_str().expect("a plan token");
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "planning reached a host");
+
+    // Expiry is private plan metadata, independent of the HMAC binding. This
+    // simulates time passing without sleeping through the fifteen-minute TTL.
+    expire_plan(&deck, token);
+    let (status, refused) = call(
+        deck,
+        post(
+            "/api/v1/run",
+            &serde_json::json!({
+                "hosts": "@work",
+                "command": ["true"],
+                "plan_token": token
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert!(
+        refused["error"]
+            .as_str()
+            .is_some_and(|message| message.contains("expired")),
+        "{refused}"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "an expired approval reached the target transport"
+    );
+}
+
+#[tokio::test]
+async fn a_run_preview_discloses_effective_settings_without_environment_values() {
+    let (status, body) = call(
+        deck("run-public-context"),
+        post(
+            "/api/v1/run",
+            &serde_json::json!({
+                "hosts": "@work",
+                "command": ["true"],
+                "cwd": "/tmp/reviewed directory",
+                "env": {"EXAMPLE_CREDENTIAL": "private-test-value"},
+                "timeout_secs": 17,
+                "max_concurrent": 1
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let summary = body["summary"].as_str().unwrap();
+    for expected in [
+        "6 host(s)",
+        "directory: \"/tmp/reviewed directory\"",
+        "environment names: [\"EXAMPLE_CREDENTIAL\"]",
+        "timeout: 17s",
+        "concurrency: 1",
+        "retries:",
+    ] {
+        assert!(
+            summary.contains(expected),
+            "missing {expected:?}: {summary}"
+        );
+    }
+    assert!(!body.to_string().contains("private-test-value"), "{body}");
+}
+
+/// A plan minted by the HTTP route is consumable by the CLI-shaped gate.
+///
+/// The two faces share the on-disk plan store, but that is not enough: the
+/// private binding must also be built from the same script, effective options,
+/// limits and resolved transport identities. This uses the exact core request
+/// the CLI's `spend_plan_token` builds, while keeping the test before SSH
+/// execution so no fixture host is contacted.
+#[tokio::test]
+async fn an_http_run_plan_confirms_through_the_cli_approval_shape() {
+    let deck = deck("http-to-cli");
+    let (status, body) = call(
+        deck.clone(),
+        post(
+            "/api/v1/run",
+            &serde_json::json!({"hosts": "@work", "command": ["true"]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let token = body["plan_token"].as_str().expect("HTTP minted a token");
+
+    let hosts = deck.hosts("@work").expect("the fixture host set resolves");
+    let names: Vec<String> = hosts.iter().map(|host| host.name.clone()).collect();
+    let script = spacedeck::Script::new(["true"]);
+    let options = spacedeck::exec::RunOptions::for_commands(&deck.config().defaults);
+    let identities = hosts
+        .iter()
+        .map(|host| spacedeck::transport::Transport::approval_identity(deck.transport(), host))
+        .collect::<Result<Vec<_>, _>>()
+        .expect("the fixture transport resolves identities");
+    let request = spacedeck::plan::Gate {
+        face: Face::Cli,
+        action: "run",
+        token: Some(token),
+        summary: "",
+        on: "@work",
+        argv: script.argv.clone(),
+        hosts: &names,
+        payload: RunApproval::new(&script, &options, &deck.config().limits, &identities).payload(),
+        plan_only: false,
+    };
+    assert!(matches!(
+        plan::check(
+            deck.plans(),
+            &request,
+            deck.config().limits.autoconfirm_max_hosts,
+            plan::now_secs(),
+        )
+        .expect("the CLI-shaped request matches the HTTP plan"),
+        Gated::Proceed { .. }
+    ));
+
+    // The shared token remains one-shot across faces.
+    assert!(plan::check(
+        deck.plans(),
+        &request,
+        deck.config().limits.autoconfirm_max_hosts,
+        plan::now_secs(),
+    )
+    .is_err());
 }
 
 /// Every record a face writes lands in this fixture's directory, and nowhere
@@ -842,6 +1239,14 @@ async fn the_shell_gives_a_phone_a_keyboard_and_a_keypad() {
         body.contains("new KeyboardEvent('keydown'"),
         "the keypad must produce the events the cockpit already reads"
     );
+    assert!(
+        body.contains("document.getElementById('grid')\n            || document.getElementById('cockpit_ratzilla_grid')\n            || document"),
+        "input events must target the Ratzilla terminal grid"
+    );
+    assert!(
+        body.contains("if (named) {\n              send(event.key);"),
+        "soft keyboard named keys must reach the terminal grid"
+    );
     // The digits reach all seven tabs, and the three global affordances are
     // there: without them a phone can look at the fleet and do nothing to it.
     for key in ['1', '7'] {
@@ -889,12 +1294,32 @@ async fn the_service_worker_never_caches_fleet_state() {
         .unwrap();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     let source = String::from_utf8(bytes.to_vec()).unwrap();
-    assert!(source.contains("/api/"), "{source}");
-    assert!(source.contains("/mcp"), "{source}");
+    // The API and MCP paths are recognised below the worker's scope, so a
+    // cockpit mounted under a proxy path is excluded exactly as one at the
+    // root, and the handler returns before `respondWith` for them.
+    assert!(source.contains("path.startsWith('api/')"), "{source}");
+    assert!(source.contains("path === 'mcp'"), "{source}");
+    assert!(source.contains("headers.has('authorization')"), "{source}");
+    let guard = source.find("path.startsWith('api/')").unwrap();
+    let bail = guard
+        + source[guard..]
+            .find("return;")
+            .expect("the API path is not excluded");
+    assert!(bail < source.find("event.respondWith").unwrap(), "{source}");
+    // What it does keep is the shell and the bundle, by name, and nothing
+    // answered from the network under any other path is put in the cache.
     assert!(
-        source.contains("return;"),
-        "the API path is not excluded from caching"
+        source.contains("KEPT_FILES.some((file) =>"),
+        "only named shell and bundle files may be cached: {source}"
     );
+    // Network first and a versioned cache: the two halves of an upgrade
+    // reaching an installed page; `cockpit_shell.rs` pins the name.
+    assert!(
+        source.find("fetch(event.request)").unwrap()
+            < source.find(".catch(() => cached()").unwrap(),
+        "{source}"
+    );
+    assert!(!source.contains("spacedeck-shell-v1"), "{source}");
 }
 
 #[tokio::test]
@@ -985,6 +1410,18 @@ async fn the_served_page_still_carries_the_touch_input_a_phone_needs() {
         page.contains("pointerdown"),
         "the keypad went back to click"
     );
+    for marker in [
+        "id=\"forget-token\"",
+        "id=\"manifest-text\"",
+        "id=\"manifest-file\"",
+        "spacedeck-clear-private",
+        "crypto.getRandomValues",
+    ] {
+        assert!(
+            page.contains(marker),
+            "browser private-input contract lost: {marker}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1106,7 +1543,7 @@ async fn the_trail_says_which_token_acted() {
     // Two devices, one fleet: a record that cannot say whether the phone or
     // the operator ran something is a record that cannot answer the question
     // the second token was added for.
-    let deck = deck("which-token");
+    let (deck, dir) = deck_with_dir("which-token");
     let request = Request::builder()
         .uri("/api/v1/plans")
         .method("GET")
@@ -1130,10 +1567,690 @@ async fn the_trail_says_which_token_acted() {
     let (status, body) = call_two_token(deck, request).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
 
-    let dir =
-        std::env::temp_dir().join(format!("spacedeck-http-{}-which-token", std::process::id()));
     let text = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
     let record: serde_json::Value =
         serde_json::from_str(text.lines().next_back().unwrap()).unwrap();
     assert_eq!(record["token"], "full", "{record}");
+}
+
+/// A transport that answers every call the way an unreachable host does.
+#[derive(Clone)]
+struct UnreachableTransport {
+    calls: Arc<AtomicUsize>,
+}
+
+impl Transport for UnreachableTransport {
+    fn exec<'a>(
+        &'a self,
+        host: &'a spacedeck::Host,
+        _command: &'a str,
+        _stdin: Option<&'a [u8]>,
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            Err(TransportError::Unreachable {
+                host: host.name.clone(),
+                message: "connection refused".to_owned(),
+            })
+        })
+    }
+}
+
+/// A deck over the six-host fleet with the given transport and its own
+/// scratch directory, with a usage counter and an audit log inside it.
+fn deck_counting_usage(
+    name: &str,
+    transport: Arc<dyn Transport>,
+) -> (Spacedeck, std::path::PathBuf) {
+    let text = r#"
+[hosts."h[1-6]"]
+addr = "h[1-6].example"
+tags = ["gpu"]
+
+[groups]
+work = ["h[1-6]"]
+"#;
+    let (config, inventory) = Inventory::from_toml(text).unwrap();
+    let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "spacedeck-http-usage-{}-{name}-{serial}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let deck = Spacedeck::new_with_transport(
+        config,
+        inventory,
+        transport,
+        PlanStore::at(dir.join("plans")),
+        Some(AuditLog::at(dir.join("audit.jsonl"))),
+        Some(spacedeck::usage::UsageCounter::at(dir.join("usage.tsv"))),
+        None,
+    );
+    (deck, dir)
+}
+
+/// The usage file's lines as `(face, verb)` pairs, in file order.
+fn usage_lines(dir: &std::path::Path) -> Vec<(String, String)> {
+    std::fs::read_to_string(dir.join("usage.tsv"))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| {
+            let fields: Vec<&str> = line.split('\t').collect();
+            assert_eq!(
+                fields.len(),
+                3,
+                "a usage line is date, face, verb: {line:?}"
+            );
+            assert_eq!(fields[0].len(), 10, "{line:?}");
+            (fields[1].to_owned(), fields[2].to_owned())
+        })
+        .collect()
+}
+
+/// A10: every route stamps the counter once, under `server`, and a refused
+/// request stamps nothing.
+#[tokio::test]
+async fn each_http_call_counts_exactly_once_under_the_server_face() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (deck, dir) = deck_counting_usage(
+        "a10",
+        Arc::new(CountingTransport {
+            calls: Arc::clone(&calls),
+        }),
+    );
+
+    // Refused before the counter: a stranger's request is not a use.
+    let (status, _) = call(deck.clone(), get("/api/v1/fleet", None)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(
+        !dir.join("usage.tsv").exists(),
+        "an unauthenticated request was counted: {:?}",
+        usage_lines(&dir)
+    );
+
+    let (status, body) = call(deck.clone(), get("/api/v1/fleet", Some(TOKEN))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // This transport answers every poll with nothing a poll can read, so the
+    // listing reached no host: 503, and still one use of the route.
+    let (status, body) = call(deck.clone(), get("/api/v1/jobs", Some(TOKEN))).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    let (status, body) = call(
+        deck.clone(),
+        post(
+            "/api/v1/submit",
+            &serde_json::json!({
+                "hosts": "@work",
+                "idempotency_token": "a10",
+                "plan": true,
+                "manifest": "[manifest]\nname = \"m\"\non = \"@work\"\n\n[job]\ncommand = [\"true\"]\n",
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(
+        usage_lines(&dir),
+        vec![
+            ("server".to_owned(), "fleet".to_owned()),
+            ("server".to_owned(), "jobs".to_owned()),
+            ("server".to_owned(), "submit".to_owned()),
+        ]
+    );
+
+    // The event stream is an upgrade, so it is driven over a real socket: the
+    // token as the first frame, one frame read, then dropped.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bound = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router(deck, TOKEN.to_owned())).await;
+    });
+    {
+        use futures::{SinkExt as _, StreamExt as _};
+        let (mut socket, _) =
+            tokio_tungstenite::connect_async(format!("ws://{bound}/api/v1/events"))
+                .await
+                .unwrap();
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(TOKEN.into()))
+            .await
+            .unwrap();
+        let first = tokio::time::timeout(std::time::Duration::from_secs(10), socket.next())
+            .await
+            .expect("a frame within ten seconds")
+            .expect("a frame")
+            .expect("a readable frame");
+        assert!(first.is_text(), "{first:?}");
+        drop(socket);
+    }
+    server.abort();
+
+    let lines = usage_lines(&dir);
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert_eq!(lines[3], ("server".to_owned(), "events".to_owned()));
+    assert!(
+        lines.iter().all(|(face, _)| face == "server"),
+        "a route counted under another face: {lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|(face, _)| face == "mcp"),
+        "a route counted as an agent's tool call: {lines:?}"
+    );
+}
+
+/// B26: a ping is one fresh round trip, and its failure says whether to retry.
+#[tokio::test]
+async fn a_ping_is_a_fresh_round_trip_that_says_whether_to_retry() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (deck, _dir) = deck_counting_usage(
+        "b26-ok",
+        Arc::new(CountingTransport {
+            calls: Arc::clone(&calls),
+        }),
+    );
+    for expected_calls in [1, 2] {
+        let (status, body) = call(deck.clone(), get("/api/v1/ping/h1", Some(TOKEN))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["ok"], true, "{body}");
+        assert_eq!(body["host"], "h1", "{body}");
+        assert_eq!(body["ran"], true, "{body}");
+        assert!(body["elapsed_ms"].is_number(), "{body}");
+        // `kind`, `retryable` and `error` are additive and omitted,
+        // not null, when there is nothing to retry.
+        assert!(body.get("kind").is_none(), "{body}");
+        assert!(body.get("retryable").is_none(), "{body}");
+        assert!(body.get("error").is_none(), "{body}");
+        // Not cached: each call is its own connection.
+        assert_eq!(calls.load(Ordering::SeqCst), expected_calls, "{body}");
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (deck, _dir) = deck_counting_usage(
+        "b26-down",
+        Arc::new(UnreachableTransport {
+            calls: Arc::clone(&calls),
+        }),
+    );
+    for expected_calls in [1, 2] {
+        let (status, body) = call(deck.clone(), get("/api/v1/ping/h1", Some(TOKEN))).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["ok"], false, "{body}");
+        assert_eq!(body["host"], "h1", "{body}");
+        assert_eq!(body["retryable"], true, "{body}");
+        assert_eq!(body["kind"], "transport", "{body}");
+        // Never reached, so the probe never ran: the fact the CLI sorts on.
+        assert_eq!(body["ran"], false, "{body}");
+        assert!(body["error"].is_string(), "{body}");
+        // The failure body is the same `Ping` answer as the success body,
+        // schema and all, rather than a hand-built object that could drift.
+        assert_eq!(body["schema"], spacedeck::contract::SCHEMA, "{body}");
+        // A failure is timed too, so a slow refusal reads as one.
+        assert!(body["elapsed_ms"].is_number(), "{body}");
+        assert_eq!(calls.load(Ordering::SeqCst), expected_calls, "{body}");
+    }
+}
+
+/// B10: `on` narrows a sync to part of its profile and can never widen it.
+#[tokio::test]
+async fn a_sync_narrowed_to_part_of_its_profile_plans_that_part_and_cannot_widen() {
+    let text = r#"
+[hosts."h[1-3]"]
+addr = "h[1-3].example"
+tags = ["gpu"]
+
+[hosts."h[4-6]"]
+addr = "h[4-6].example"
+
+[sync.push-code]
+direction = "push"
+sources = ["/path/that/does/not/exist/"]
+to = "%gpu:/tmp/spacedeck-b10"
+
+[groups]
+work = ["h[1-6]"]
+pair = ["h1", "h2"]
+"#;
+    let (config, inventory) = Inventory::from_toml(text).unwrap();
+    let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "spacedeck-http-sync-narrow-{}-{serial}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let deck = Spacedeck::new_with_transport(
+        config,
+        inventory,
+        Arc::new(CountingTransport {
+            calls: Arc::clone(&calls),
+        }),
+        PlanStore::at(dir.clone()),
+        Some(AuditLog::at(dir.join("audit.jsonl"))),
+        None,
+        None,
+    );
+
+    // A subset of the profile's `%gpu` (h1..h3): the plan names that subset.
+    let (status, plan) = call(
+        deck.clone(),
+        post(
+            "/api/v1/sync",
+            &serde_json::json!({"profile": "push-code", "on": "@pair", "plan": true}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{plan}");
+    assert_eq!(plan["confirmation_required"], true, "{plan}");
+    assert_eq!(plan["hosts"], serde_json::json!(["h1", "h2"]), "{plan}");
+    assert!(plan["plan_token"].as_str().is_some_and(|t| !t.is_empty()));
+
+    // `@work` reaches h4..h6, which the profile never named: refused whole.
+    let (status, refused) = call(
+        deck.clone(),
+        post(
+            "/api/v1/sync",
+            &serde_json::json!({"profile": "push-code", "on": "@work", "plan": true}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert!(
+        refused["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("widens")),
+        "{refused}"
+    );
+
+    // One host outside the profile is enough to widen it.
+    let (status, refused) = call(
+        deck,
+        post(
+            "/api/v1/sync",
+            &serde_json::json!({"profile": "push-code", "on": "h4", "plan": true}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert!(
+        refused["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("widens")),
+        "{refused}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "planning reached a host");
+}
+
+/// The lifecycle journal is readable on this face, and never the
+/// truth about the job.
+#[tokio::test]
+async fn a_job_detail_carries_its_lifecycle_journal_and_counts_what_it_could_not_read() {
+    let (deck, job) = stored_job_with_journal("http");
+    let (status, body) = call(deck, get(&format!("/api/v1/jobs/{job}"), Some(TOKEN))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["job_id"], job, "{body}");
+    // The status file and the result line stay what they were: an event
+    // never overrides them.
+    assert_eq!(body["status"], "exited:3", "{body}");
+    assert_eq!(body["result_line"], "result: 0.5", "{body}");
+    let events = body["events"].as_array().expect("an events list");
+    assert_eq!(
+        events
+            .iter()
+            .map(|e| e["event"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["supervisor_started", "payload_started", "status_written"],
+        "{body}"
+    );
+    assert!(
+        events
+            .iter()
+            .all(|e| e["schema"] == "spacedeck/lifecycle-v1"),
+        "{body}"
+    );
+    // One garbage line and one line another job wrote: counted, not shown.
+    assert_eq!(body["events_skipped"], 2, "{body}");
+}
+
+/// Every client error under `/api/v1` is the JSON envelope with a
+/// `code`, including the ones the router and the extractors raise before a
+/// handler runs — which answered an empty body or `text/plain` before.
+#[tokio::test]
+async fn every_refusal_under_the_api_is_json_with_a_code() {
+    let raw = |method: &str, path: &str, content_type: Option<&str>, body: &str| {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("Authorization", format!("Bearer {TOKEN}"));
+        if let Some(content_type) = content_type {
+            builder = builder.header("Content-Type", content_type);
+        }
+        builder.body(Body::from(body.to_owned())).unwrap()
+    };
+    let cases = [
+        (
+            "unknown route",
+            get("/api/v1/nope", Some(TOKEN)),
+            StatusCode::NOT_FOUND,
+            "not_found",
+        ),
+        (
+            "wrong method",
+            raw("DELETE", "/api/v1/jobs", None, ""),
+            StatusCode::METHOD_NOT_ALLOWED,
+            "invalid_arguments",
+        ),
+        (
+            "wrong body type",
+            raw(
+                "POST",
+                "/api/v1/run",
+                Some("application/json"),
+                r#"{"hosts": 7, "command": ["true"]}"#,
+            ),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_arguments",
+        ),
+        (
+            "not JSON",
+            raw("POST", "/api/v1/run", Some("application/json"), "{nope"),
+            StatusCode::BAD_REQUEST,
+            "invalid_arguments",
+        ),
+        (
+            "no content type",
+            raw("POST", "/api/v1/run", None, r#"{"hosts": "h1"}"#),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "invalid_arguments",
+        ),
+        (
+            "unparseable query value",
+            get("/api/v1/history?limit=abc", Some(TOKEN)),
+            StatusCode::BAD_REQUEST,
+            "invalid_arguments",
+        ),
+        (
+            "unknown query key",
+            get("/api/v1/history?limt=3", Some(TOKEN)),
+            StatusCode::BAD_REQUEST,
+            "invalid_arguments",
+        ),
+        (
+            "no token",
+            get("/api/v1/plans", None),
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+        ),
+    ];
+    for (what, request, status, code) in cases {
+        let response = router(deck("refusal-json"), TOKEN.to_owned())
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{what}");
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            content_type.starts_with("application/json"),
+            "{what}: {content_type}"
+        );
+        if status == StatusCode::METHOD_NOT_ALLOWED {
+            assert!(response.headers().contains_key("allow"), "{what}");
+        }
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["ok"], false, "{what}: {body}");
+        assert_eq!(body["code"], code, "{what}: {body}");
+        assert!(
+            body["error"].as_str().is_some_and(|e| !e.is_empty()),
+            "{what}: {body}"
+        );
+    }
+}
+
+/// The listener's own refusals carry codes too, and a path outside `/api/v1`
+/// keeps the answer it had.
+#[tokio::test]
+async fn the_listener_refusals_carry_codes_and_the_shell_is_untouched() {
+    // The read-only token on a mutation: 403 `refused`, the MCP face's word.
+    let (status, body) = call_two_token(
+        deck("refusal-readonly"),
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/run")
+            .header("Authorization", format!("Bearer {READONLY}"))
+            .header("Content-Type", "application/json")
+            .body(Body::from(r#"{"hosts": "h1", "command": ["true"]}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "refused", "{body}");
+
+    // Outside `/api/v1` nothing changes: the shell's 404 is not the API's.
+    let response = router(deck("refusal-shell"), TOKEN.to_owned())
+        .oneshot(get("/nope", None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert!(response.headers().get("content-type").is_none());
+}
+
+/// A cancel's fields are all optional, so it takes no body; a body
+/// that is present is still read as JSON and refused when it is not.
+#[tokio::test]
+async fn a_cancel_needs_no_body_and_a_present_one_is_still_json() {
+    let bodiless = Request::builder()
+        .method("POST")
+        .uri("/api/v1/jobs/not-a-job-id/cancel")
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .body(Body::empty())
+        .unwrap();
+    let (status, body) = call(deck("cancel-bodiless"), bodiless).await;
+    // Past the body: the job id is what is refused now, not the media type.
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "invalid_arguments", "{body}");
+    assert!(
+        !body["error"].as_str().unwrap().contains("Content-Type"),
+        "{body}"
+    );
+
+    let form = Request::builder()
+        .method("POST")
+        .uri("/api/v1/jobs/not-a-job-id/cancel")
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(Body::from("plan=true"))
+        .unwrap();
+    let (status, body) = call(deck("cancel-form"), form).await;
+    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{body}");
+    assert_eq!(body["code"], "invalid_arguments", "{body}");
+
+    let unknown = post(
+        "/api/v1/jobs/not-a-job-id/cancel",
+        &serde_json::json!({"grace": 3}),
+    );
+    let (status, body) = call(deck("cancel-unknown"), unknown).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+}
+
+/// REV1-S1: a mutation's arguments are its body. A query string
+/// on a non-GET route was ignored, so `POST /api/v1/run?plan=true` ran what
+/// the caller meant as a preview; it is refused before any work.
+#[tokio::test]
+async fn a_mutation_with_a_query_string_is_refused_before_it_runs() {
+    let (deck, calls) = counting_deck("post-query");
+    let (status, body) = call(
+        deck.clone(),
+        post(
+            "/api/v1/run?plan=true",
+            &serde_json::json!({"hosts": "h1", "command": ["true"]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "invalid_arguments", "{body}");
+    assert!(body["error"].as_str().unwrap().contains("plan"), "{body}");
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "the run went ahead");
+
+    let bodiless = Request::builder()
+        .method("POST")
+        .uri("/api/v1/jobs/sd-01M0Q9KG24AKFRJAP7M14T8P3F/cancel?hosts=h1")
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .body(Body::empty())
+        .unwrap();
+    let (status, body) = call(deck.clone(), bodiless).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "invalid_arguments", "{body}");
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "the cancel asked a host");
+
+    // A GET keeps its declared query keys.
+    let (status, body) = call(deck, get("/api/v1/history?limit=1", Some(TOKEN))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// REV1-S2: `require` is a comma-separated list, the one way a query string
+/// carries a sequence here; a repeated key is refused, not half-read.
+#[tokio::test]
+async fn free_takes_its_required_tags_as_a_comma_separated_list() {
+    for path in ["/api/v1/free?require=gpu", "/api/v1/free?require=gpu,fast"] {
+        let (deck, calls) = counting_deck("free-require");
+        let (status, body) = call(deck, get(path, Some(TOKEN))).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        // No fixture host carries `gpu`, so nothing qualified and nothing was
+        // dialled: the filter was read, not ignored.
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "{path}: {body}");
+    }
+    let (deck, _) = counting_deck("free-require-repeated");
+    let (status, body) = call(
+        deck,
+        get("/api/v1/free?require=gpu&require=fast", Some(TOKEN)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "invalid_arguments", "{body}");
+}
+
+/// REV1-S6: a ping that did not answer carries the refusal `code` beside its
+/// row, as every other 503 under `/api/v1` does.
+#[tokio::test]
+async fn an_unanswered_ping_carries_a_code() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (deck, _dir) = deck_counting_usage(
+        "ping-code",
+        Arc::new(UnreachableTransport {
+            calls: Arc::clone(&calls),
+        }),
+    );
+    let (status, body) = call(deck, get("/api/v1/ping/h1", Some(TOKEN))).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["code"], "unreachable", "{body}");
+    assert_eq!(body["ran"], false, "{body}");
+}
+
+/// REV2-S2: every `GET` route under `/api/v1` refuses a query key it does not
+/// declare — including the routes that declare none — and says so as the
+/// envelope. The event stream and the shell are not API reads and are not
+/// touched.
+#[tokio::test]
+async fn every_get_route_refuses_an_unknown_query_key() {
+    for path in [
+        "/api/v1/fleet",
+        "/api/v1/jobs",
+        "/api/v1/jobs/sd-01M0Q9KG24AKFRJAP7M14T8P3F",
+        "/api/v1/jobs/sd-01M0Q9KG24AKFRJAP7M14T8P3F/logs",
+        "/api/v1/sync",
+        "/api/v1/capabilities",
+        "/api/v1/schema",
+        "/api/v1/watch/op",
+        "/api/v1/free",
+        "/api/v1/ping/h1",
+        "/api/v1/hosts/h1",
+        "/api/v1/sessions",
+        "/api/v1/sessions/h1/main",
+        "/api/v1/history",
+        "/api/v1/ledger",
+        "/api/v1/doctor",
+        "/api/v1/gpus/idle",
+        "/api/v1/plans",
+    ] {
+        let (deck, calls) = counting_deck("get-bogus");
+        let (status, body) = call(deck, get(&format!("{path}?bogus=1"), Some(TOKEN))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+        assert_eq!(body["code"], "invalid_arguments", "{path}: {body}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "{path} asked a host");
+    }
+    let response = router(deck("get-bogus-shell"), TOKEN.to_owned())
+        .oneshot(get("/?bogus=1", None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+/// REV2-S5: a mutation with a query string is still asked for its token
+/// first; the query refusal is for a caller who may send one.
+#[tokio::test]
+async fn a_mutation_query_is_refused_after_the_token_is_checked() {
+    let request = |token: Option<&str>| {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/api/v1/run?plan=true")
+            .header("Content-Type", "application/json");
+        if let Some(token) = token {
+            builder = builder.header("Authorization", format!("Bearer {token}"));
+        }
+        builder
+            .body(Body::from(r#"{"hosts": "h1", "command": ["true"]}"#))
+            .unwrap()
+    };
+    let (status, body) = call_two_token(deck("query-no-token"), request(None)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    let (status, body) = call_two_token(deck("query-readonly"), request(Some(READONLY))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = call_two_token(deck("query-full"), request(Some(TOKEN))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}
+
+/// R3-S2: a method the route does not accept is 405 whatever its query says,
+/// and a query that names no key is told to go rather than to move nothing.
+#[tokio::test]
+async fn a_wrong_method_is_405_before_its_query_is_read() {
+    for (method, path) in [
+        ("DELETE", "/api/v1/jobs?x=1"),
+        ("PUT", "/api/v1/run?x=1"),
+        ("POST", "/api/v1/plans?x=1"),
+    ] {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("Authorization", format!("Bearer {TOKEN}"))
+            .body(Body::empty())
+            .unwrap();
+        let (status, body) = call(deck("wrong-method-query"), request).await;
+        assert_eq!(
+            status,
+            StatusCode::METHOD_NOT_ALLOWED,
+            "{method} {path}: {body}"
+        );
+    }
+    for query in ["?&", "?=1"] {
+        let (deck, calls) = counting_deck("empty-query-keys");
+        let (status, body) = call(
+            deck,
+            post(
+                &format!("/api/v1/run{query}"),
+                &serde_json::json!({"hosts": "h1", "command": ["true"]}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+        let error = body["error"].as_str().unwrap();
+        assert!(
+            error.contains("remove the query string"),
+            "{query}: {error}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
 }

@@ -13,23 +13,24 @@ the generator.
 `spacedeck mcp --stdio` for an agent on this machine, or `/mcp` on a running
 `spacedeck serve` for one somewhere else. Same tools either way.
 
-## The rails, which are not arguments
+## Shared controls
 
-Two things shape every call and appear in no table here.
+The tool schemas describe individual inputs. These controls apply across the face.
 
-**Plan then confirm.** A mutating tool called without `plan_token` returns the
-expanded plan and a one-shot token instead of acting; call it again with the
-token to execute. The token is minted for one verb *and one plan* — re-using it
-for a different host set or a different command is refused, not silently obeyed.
-`limits.autoconfirm_max_hosts` skips the round trip for calls below that host
-count, scoped by host count alone.
+**Plan then confirm.** Workload mutation tools expose their approval fields in
+the schemas below. An explicit plan request previews without executing, even
+below `limits.autoconfirm_max_hosts`. When confirmation is required, the answer
+contains a one-shot token; repeat the same effective request with `plan_token`
+to execute. The token binds the action, options and target identities, so a
+changed command or wider host set is refused. Watch heartbeats and stopping an
+existing watch use its operation identity and control credential rather than
+minting another workload approval.
 
 **The inventory is the allowlist.** A host that is not in `config.toml` is
 refused, and there is no override — `--unsafe-any-host` exists on the CLI and
 deliberately has no counterpart here.
 
-**What the trail records about you.** Every action a client takes through this
-face is an audit record, and since 2026-09-05 the record carries what the
+**What the trail records about you.** Audit records from this face carry what the
 client declared at `initialize`: its name and version, the protocol version the
 two sides settled on, and the extension identifiers it listed under
 `capabilities.extensions`, sorted — under a `client` key, absent on records
@@ -56,49 +57,61 @@ record.
 job's log are resources as well as tools: `resources/read` of
 `spacedeck://fleet/status`, `spacedeck://jobs` or `spacedeck://jobs/<id>/log`
 answers what `fleet_status`, `job_status` and `job_logs` answer with their
-defaults, from the same code. Subscribing turns two polls into notifications — a
+defaults, from the same code. Subscribing provides notifications of a
 job reaching a terminal state, a host changing reachability, a watched log
 growing — through `subscriptions/listen` under 2026-07-28 and
-`resources/subscribe` before it. The watching is done by this connection on a
-five-second cadence, one active-index read per host and one sweep, and ends
-with the connection: over stdio that is the conversation.
+`resources/subscribe` before it. Subscriptions belong to the connection and end
+when it closes; the bounded polling implementation and its current verification
+are recorded in the architecture and STATUS documents.
 
-One tool named in the MCP spec's design table is deliberately absent: `watch`, which would
-attach supervision to a gang. Supervision is a property of a live client, and
-over MCP that client is the conversation — it ends when you do. A gang
-launched from here is `unsupervised`, `job_status` says so when asked with a
-`gang_id`, and `on_worker_exit` is not enforced for it. `spacedeck watch <id>`
-from a shell inside a session is what attaches it.
+`watch_start` attaches a bounded sync watch or gang supervisor. Keep its lease
+alive with `watch_heartbeat`, read progress with `watch_status`, and detach with
+`watch_stop`. Gang policy applies while that supervisor remains attached.
+Stopping or expiring its lease detaches supervision without cancelling the gang
+merely because the watching client disappeared.
 
 <!-- Begin auto-generated mcp -->
+
+## Refusals
+
+Every refusal carries a `code` from `errors.md`. An argument that does not deserialize — a missing field, a misspelled one, a value of the wrong type — is a tool result with `isError: true`, the channel the MCP specification gives input validation so a model can correct its call; its text begins `invalid_arguments: ` and names the problem, and it carries no `structuredContent`, which would have to match the tool's `outputSchema`. Every other refusal is a JSON-RPC error whose `data.code` names it (`not_found`, `unknown_host`, `plan_refused`, `unreachable` with `host` and `retryable`, ...). A `job_status` or `list_sessions` listing that reached no host is an `isError` result carrying its own listing with `ok: false` and `code: "unreachable"`; a partial answer is `ok: false` without a `code` and is not an error.
 
 ## The tools
 
 | Tool | Reads or writes | What it does |
 |------|-----------------|--------------|
 | [`config_check`](#config_check) | read-only | Whether each host can carry detached jobs, and what it is missing. |
-| [`copy`](#copy) | mutating — plan then confirm | Send local files to a host set, without a profile. |
+| [`copy`](#copy) | mutating | Send local files to a host set, without a profile. |
 | [`doctor`](#doctor) | read-only | Why this machine cannot do what it is being asked to do. |
-| [`fetch`](#fetch) | mutating — plan then confirm | Bring a path back from each host, without a profile. |
+| [`fetch`](#fetch) | mutating | Bring a path back from each host, without a profile. |
 | [`fleet_status`](#fleet_status) | read-only | Per-host reachability, load, memory, disk and GPU snapshot. |
 | [`free_slots`](#free_slots) | read-only | Placement candidates: hosts and how many capacity slots each has free. |
 | [`gpus_idle`](#gpus_idle) | read-only | The GPUs the telemetry ring saw idle for a whole window. |
 | [`history`](#history) | read-only | What was run against this fleet, newest first. |
-| [`job_cancel`](#job_cancel) | mutating — plan then confirm | Stop a job, killing its whole process group. |
+| [`job_cancel`](#job_cancel) | mutating | Stop a job, killing its whole process group. |
 | [`job_logs`](#job_logs) | read-only | A slice of one job's log, with the offset to ask for next. |
 | [`job_status`](#job_status) | read-only | Lifecycle state, placement, timing and `result_line` for jobs. |
 | [`ledger`](#ledger) | read-only | Who ran what, where, and for how long, over the last few days. |
 | [`list_sessions`](#list_sessions) | read-only | Terminal sessions per host: who is working where, and on what. |
 | [`peek_session`](#peek_session) | read-only | The text a session is currently showing, without attaching to it. |
+| [`ping`](#ping) | read-only | A fresh round trip to every host of a set, and whether to try again. |
 | [`plans_list`](#plans_list) | read-only | The plan tokens this fleet has minted and not yet consumed. |
-| [`plans_revoke`](#plans_revoke) | mutating — plan then confirm | Withdraw a plan token before it is used or expires. |
-| [`replay`](#replay) | mutating — plan then confirm | Run an earlier record again, exactly as it ran. |
-| [`resume`](#resume) | mutating — plan then confirm | Re-adopt a half-drained manifest and place what is left. |
-| [`run`](#run) | mutating — plan then confirm | Run one command across a host set and fold identical answers together. |
-| [`submit`](#submit) | mutating — plan then confirm | Queue a manifest's jobs onto the fleet. |
-| [`sync`](#sync) | mutating — plan then confirm | Execute a named sync profile. |
+| [`plans_revoke`](#plans_revoke) | mutating | Withdraw a plan token before it is used or expires. |
+| [`replay`](#replay) | mutating | Run an earlier record again, exactly as it ran. |
+| [`resume`](#resume) | mutating | Re-adopt a stored manifest and place matrix work that is left. |
+| [`run`](#run) | mutating | Run one command across a host set and fold identical answers together. |
+| [`submit`](#submit) | mutating | Queue a manifest's jobs onto the fleet. |
+| [`sync`](#sync) | mutating | Execute a named sync profile. |
 | [`sync_plan`](#sync_plan) | read-only | What a sync profile would transfer, without transferring it. |
-| [`wake`](#wake) | mutating — plan then confirm | Wake hosts that are off, by wake-on-LAN. |
+| [`wake`](#wake) | mutating | Wake hosts that are off, by wake-on-LAN. |
+| [`watch_heartbeat`](#watch_heartbeat) | mutating | Renew an attached watch lease. |
+| [`watch_start`](#watch_start) | mutating | Start an owned, bounded sync or gang watch. |
+| [`watch_status`](#watch_status) | read-only | Read an owned watch's lifecycle and bounded event history. |
+| [`watch_stop`](#watch_stop) | mutating | Stop an owned watch, detaching gang supervision when applicable. |
+| [`workflow_control`](#workflow_control) | mutating | Acquire, renew, fence or release one target-owned workflow lease. |
+| [`workflow_copy`](#workflow_copy) | mutating | Push one prepared source through a configured, non-deleting workflow sync profile and a guarded rsync server. |
+| [`workflow_query`](#workflow_query) | read-only | Query one exact host's target-owned workflow capability and lease. |
+| [`workflow_submit`](#workflow_submit) | mutating | Launch one zero-slot detached job under a target-owned workflow guard. |
 
 ### `config_check`
 
@@ -111,6 +124,7 @@ transfer rather than during one.
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
 | `hosts` | `string` | no | Host-set expression. Defaults to `@all`. |
+| `on` | `string` | no | The same as `hosts`, as the command line spells it. Give one or the other. |
 
 Answers:
 
@@ -132,10 +146,11 @@ move exactly as a written profile's would.
 | `destination` | `string` | yes | The destination directory on each host. |
 | `exclude` | `array of string` | no | Patterns to skip, as `rsync` spells them. |
 | `hosts` | `string` | yes | Host-set expression: where the files go. |
+| `plan` | `boolean` | no | Preview and mint a confirmation token without transferring files. |
 | `plan_token` | `string` | no | A token from a previous call's plan. |
 | `sources` | `array of string` | yes | Local paths to send. |
 
-Answers one of these shapes. The plan-then-confirm envelope is one of them: a mutating call either returns a token to confirm with or the thing itself.
+Answers one of these shapes:
 
 | Field | Type | What it holds |
 |-------|------|---------------|
@@ -176,7 +191,7 @@ Answers:
 | `ok` | `boolean` | Whether every check passed. |
 | `schema` | `string` | The contract version. |
 | `summary` | `object` | The verdicts, counted. |
-| `worst` | `object` | The worst verdict any check reached. |
+| `worst` | `string` | The worst verdict any check reached. |
 
 ### `fetch`
 
@@ -191,10 +206,11 @@ of them and the last one would win.
 | `exclude` | `array of string` | no | Patterns to skip, as `rsync` spells them. |
 | `hosts` | `string` | yes | Host-set expression: where the files come from. |
 | `into` | `string` | yes | Local destination. Put `{host}` in it to keep the hosts apart; a set of more than one host is refused without it. |
+| `plan` | `boolean` | no | Preview and mint a confirmation token without transferring files. |
 | `plan_token` | `string` | no | A token from a previous call's plan. |
 | `remote` | `string` | yes | The path on each host. |
 
-Answers one of these shapes. The plan-then-confirm envelope is one of them: a mutating call either returns a token to confirm with or the thing itself.
+Answers one of these shapes:
 
 | Field | Type | What it holds |
 |-------|------|---------------|
@@ -220,6 +236,7 @@ Per-host reachability, load, memory, disk and GPU snapshot.
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
 | `hosts` | `string` | no | Host-set expression such as `@queues`, `queue[1-10]` or `%gpu!edge`. Defaults to every inventory host that is not tagged `no-exec`. |
+| `on` | `string` | no | The same as `hosts`, as the command line spells it. Give one or the other. |
 
 Answers:
 
@@ -240,6 +257,7 @@ second operator's jobs are visible.
 |----------|------|----------|--------------|
 | `hosts` | `string` | no | Host-set expression. Defaults to `@all`. |
 | `min_free_mem_mb` | `integer` | no | Mebibytes of memory a candidate must have available.  A slot says how many jobs a host will take, not how much memory each one needs. A host with a free slot and 400 MiB left will accept a job and then have it OOM-killed, which spacedeck reports faithfully as a job that died — true, and not the answer that helps. |
+| `on` | `string` | no | The same as `hosts`, as the command line spells it. Give one or the other. |
 | `require` | `array of string` | no | Tags every candidate must carry, as bare names. |
 
 Answers:
@@ -261,6 +279,7 @@ could not reach contributes no samples and therefore no verdict — the
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
 | `hosts` | `string` | no | Host-set expression. Defaults to `@all`. |
+| `on` | `string` | no | The same as `hosts`, as the command line spells it. Give one or the other. |
 | `threshold` | `integer` | no | The utilisation, in percent, a card must have stayed at or under for every sample in the window. Defaults to 5. |
 | `window` | `string` | no | How far back to look, as a duration such as `30m`, `2h` or `1d`. Defaults to `1h`. |
 
@@ -291,12 +310,13 @@ which an agent otherwise has no way to ask at all.
 | `limit` | `integer` | no | How many records to return. Defaults to 20, capped at 200. |
 | `plans` | `boolean` | no | Include actions that were only planned. Off by default. |
 
-Answers one of these shapes. The plan-then-confirm envelope is one of them: a mutating call either returns a token to confirm with or the thing itself.
+Answers one of these shapes:
 
 | Field | Type | What it holds |
 |-------|------|---------------|
 | `records` | `array of object` | The records, newest first. |
 | `schema` | `string` | The contract version. |
+| `skipped_lines` | `integer` | Audit lines nothing could parse. A damaged trail is not an empty one, and the reader is told how much of it the records above do not cover. |
 
 | Field | Type | What it holds |
 |-------|------|---------------|
@@ -315,9 +335,10 @@ Stop a job, killing its whole process group.
 | `hosts` | `string` | no | Host-set expression to search. Defaults to `@all`. |
 | `job_id` | `string` | no | One job to stop. Give exactly one of this, `manifest_id` or `gang_id`. |
 | `manifest_id` | `string` | no | Every job of one manifest. A sweep is stopped as a unit. |
+| `plan` | `boolean` | no | Preview and mint a confirmation token without signalling jobs. |
 | `plan_token` | `string` | no | A token from a previous call's plan. |
 
-Answers one of these shapes. The plan-then-confirm envelope is one of them: a mutating call either returns a token to confirm with or the thing itself.
+Answers one of these shapes:
 
 | Field | Type | What it holds |
 |-------|------|---------------|
@@ -331,10 +352,11 @@ Answers one of these shapes. The plan-then-confirm envelope is one of them: a mu
 
 | Field | Type | What it holds |
 |-------|------|---------------|
-| `cancelled` | `array of object` | One row per job. |
-| `ok` | `boolean` | Always true: a cancel that matched nothing is refused rather than reported as a success over an empty set. |
+| `cancelled` | `array of object` | One row per job, including the ones whose cancel failed. |
+| `ok` | `boolean` | Whether every named job definitely stopped and every host was polled. A cancel that matched nothing is refused rather than reported as a success over an empty set, so false means partial: a row with `stopped: false` (counted in `summary.not_stopped`) or an `unreachable` host. The same verdict as the command line's exit code. |
 | `schema` | `string` | The contract version. |
 | `summary` | `object` | The counts. |
+| `unreachable` | `array of object` | Hosts that could not be polled, sorted by name. Absent when every host answered. |
 
 ### `job_logs`
 
@@ -349,6 +371,7 @@ holds the partial sequence back rather than returning a broken one.
 | `job_id` | `string` | yes | The job. |
 | `max_bytes` | `integer` | no | Most bytes to return. |
 | `offset` | `integer` | no | Byte offset to read from. Pass back `next_offset` to pay only for new output. |
+| `on` | `string` | no | The same as `hosts`, as the command line spells it. Give one or the other. |
 | `stderr` | `boolean` | no | Read the error stream instead of the output stream. |
 
 Answers:
@@ -357,7 +380,7 @@ Answers:
 |-------|------|---------------|
 | `generation` | `integer` | Which generation of the file this is, so a truncation is visible. |
 | `host` | `string` | The host holding it. |
-| `job_id` | `object` | The job. |
+| `job_id` | `string` | The job. |
 | `next_offset` | `integer` | The offset to ask for next, which is the point of the tool. |
 | `schema` | `string` | The contract version. |
 | `size` | `integer` | How large the log is now. |
@@ -373,8 +396,9 @@ Lifecycle state, placement, timing and `result_line` for jobs.
 | `hosts` | `string` | no | Host-set expression to search. Defaults to `@all`. |
 | `job_id` | `string` | no | One job. Omit to list what is active. |
 | `manifest_id` | `string` | no | Every job from one manifest. |
+| `on` | `string` | no | The same as `hosts`, as the command line spells it. Give one or the other. |
 
-Answers one of these shapes. The plan-then-confirm envelope is one of them: a mutating call either returns a token to confirm with or the thing itself.
+Answers one of these shapes:
 
 | Field | Type | What it holds |
 |-------|------|---------------|
@@ -382,18 +406,26 @@ Answers one of these shapes. The plan-then-confirm envelope is one of them: a mu
 | `ranks` | `array of object` | Every rank found, by rank. |
 | `schema` | `string` | The contract version. |
 | `supervision` | `string` | Always `unsupervised` from this face: supervision is a property of a live client, and a conversation ends. |
+| `unreachable` | `integer` | How many hosts could not be polled, so `ranks` may be missing some. Always present, as on the manifest and active answers: a gang of four with two ranks listed beside a nonzero count is "could not look", not a gang that lost two ranks. |
+| `unreachable_hosts` | `array of string` | The hosts behind `unreachable`, sorted by name. Absent when every host was polled. |
 
 | Field | Type | What it holds |
 |-------|------|---------------|
 | `jobs` | `array of object` | Every job of it that any host still knows about. |
 | `manifest_id` | `string` | The manifest asked about. |
 | `schema` | `string` | The contract version. |
+| `unreachable` | `integer` | How many hosts could not be read completely, so `jobs` may be missing some. A count, as `GET /api/v1/jobs` carries: an empty `jobs` beside a nonzero count is "could not look", not "none". |
+| `unreachable_hosts` | `array of string` | The hosts behind `unreachable`, sorted by name. Absent when every host was read. |
+| `unreadable` | `integer` | How many retained records on hosts that answered could not be read: a job directory whose `meta.json` is missing, does not parse, or carries another schema, and whose poll line does not name another manifest. Each may be a job of this manifest, so `jobs` may be missing it even with `unreachable` at zero. Always present, as `unreachable` is. |
+| `unreadable_records` | `array of object` | The records behind `unreadable`, sorted by host and job id, with the directory an operator would look at. Absent when every record was read. |
 
 | Field | Type | What it holds |
 |-------|------|---------------|
 | `ended_at` | `string` | When it ended, as the supervisor wrote it. |
+| `events` | `array of object` | The job's lifecycle journal, in file order. A diagnostic trail, never an authority: `status`, `result_line` and the exit code stay the truth, and an event never overrides them. Absent when the target wrote none. |
+| `events_skipped` | `integer` | Journal lines nothing could read: not JSON, not an event, or written for another job. Absent when zero. |
 | `host` | `string` | The host holding it. |
-| `job_id` | `object` | The job asked about. |
+| `job_id` | `string` | The job asked about. |
 | `meta` | `object` | What the target recorded about it at launch. |
 | `result_line` | `string` | The last non-empty line of its stdout, by the ecosystem's convention. |
 | `schema` | `string` | The contract version. |
@@ -403,7 +435,12 @@ Answers one of these shapes. The plan-then-confirm envelope is one of them: a mu
 | Field | Type | What it holds |
 |-------|------|---------------|
 | `active` | `array of object` | Every job every reachable host is running. |
+| `code` | `string` | `unreachable` when the listing reached no host; absent otherwise. With it the tool result is `isError`, and the listing fields stay beside it. |
+| `error` | `string` | Why the listing is not an answer, when `code` is set. |
+| `ok` | `boolean` | False when the listing reached no host at all. |
+| `prune_failed` | `array of string` | Hosts whose retention sweep failed, as `GET /api/v1/jobs` names them. |
 | `schema` | `string` | The contract version. |
+| `unreachable` | `integer` | How many hosts could not be polled. The same count `GET /api/v1/jobs` carries in its summary: without it, a fleet with its only busy host down answered an empty list that looked complete. |
 
 ### `ledger`
 
@@ -414,7 +451,7 @@ a record of observed work rather than of every job ever placed.
 
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
-| `by` | `string` | no | What to total by: `manifest`, `actor` or `host`. Defaults to `manifest`. |
+| `by` | `object` | no | What to total by: `manifest`, `actor` or `host`. Defaults to `manifest`. |
 | `days` | `integer` | no | How many days back to total. Defaults to 30. |
 
 Answers:
@@ -439,11 +476,15 @@ asking for its GPUs.
 |----------|------|----------|--------------|
 | `hosts` | `string` | no | Host-set expression to search. Defaults to `@all`. |
 | `include_exited` | `boolean` | no | Include sessions that have already exited. Defaults to false.  zellij keeps an exited session listed so it can be resurrected, and they accumulate: on the reference fleet 151 of 154 were dead. An agent asking "is somebody working here" is answered wrongly by those, and pays for them in context. |
+| `on` | `string` | no | The same as `hosts`, as the command line spells it. Give one or the other. |
 
 Answers:
 
 | Field | Type | What it holds |
 |-------|------|---------------|
+| `code` | `string` | `unreachable` when the listing reached no host; absent otherwise. With it the tool result is `isError`, and the listing fields stay beside it. |
+| `error` | `string` | Why the listing is not an answer, when `code` is set. |
+| `ok` | `boolean` | False when the listing reached no host at all: an empty `sessions` then means "could not look", not "nobody is working". One host answering with nothing is an answer, and is `true`. |
 | `schema` | `string` | The contract version. |
 | `sessions` | `array of object` | Every session found, host by host. |
 | `summary` | `object` | What was seen and what was not. |
@@ -461,7 +502,7 @@ read-only.
 
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
-| `backend` | `string` | no | Which multiplexer, when one name exists in both. Usually unnecessary. |
+| `backend` | `object` | no | Which multiplexer, `tmux` or `zellij`, when one name exists in both. Usually unnecessary. |
 | `host` | `string` | yes | The host the session is on. |
 | `lines` | `integer` | no | How many lines of the pane to return. Defaults to 200. |
 | `session` | `string` | yes | The session name, as `list_sessions` reported it. |
@@ -476,6 +517,36 @@ Answers:
 | `session` | `string` | The session's name. |
 | `text` | `string` | What the focused pane is showing. |
 
+### `ping`
+
+A fresh round trip to every host of a set, and whether to try again.
+Cheap: one literal `true` per host over the fleet's contact
+concurrency, nothing cached, no telemetry, no job supervisor. The
+answer an agent wants after a launch fails or a host goes quiet,
+without paying for a full `fleet_status`. Each row carries `host`,
+`ok`, `ran` and `elapsed_ms`; a row that did not answer carries
+`kind`, `error` and `retryable`, which is the transport's own
+classification — `true` means the host was never reached, or gave no
+answer within the contact `connect_timeout`, and asking again could
+plausibly succeed; `false` means a repeat would say the same thing (a
+refused authentication, a probe that ran and failed). `ran` is whether
+the literal probe executed at all: false for every transport failure,
+true for a probe that ran and returned a failure, which is how the CLI
+tells `unreachable` from `failed`. `elapsed_ms` on a row that did not
+answer is how long it took to find out. `hosts` defaults to `@all`.
+
+| Argument | Type | Required | What it does |
+|----------|------|----------|--------------|
+| `hosts` | `string` | no | Host-set expression such as `@queues`, `queue[1-10]` or `%gpu!edge`. Defaults to every inventory host that is not tagged `no-exec`. |
+| `on` | `string` | no | The same as `hosts`, as the command line spells it. Give one or the other. |
+
+Answers:
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `hosts` | `array of object` | One row per host, in the order the host set expanded to. |
+| `schema` | `string` | The answer contract version. |
+
 ### `plans_list`
 
 The plan tokens this fleet has minted and not yet consumed.
@@ -483,8 +554,7 @@ An agent that issued a plan and changed its mind had no way to see it,
 let alone withdraw it — so the token sat until it expired, still able to
 authorise the call.
 
-| Argument | Type | Required | What it does |
-|----------|------|----------|--------------|
+Takes no arguments.
 
 Answers:
 
@@ -527,6 +597,7 @@ something else.
 |----------|------|----------|--------------|
 | `hosts` | `string` | no | Host-set expression to run it on instead of the one the record names. |
 | `idempotency_token` | `string` | no | Required when the record is a `submit`: submitting twice with the same token submits once, and the token is the caller's to choose. |
+| `plan` | `boolean` | no | Preview and mint a confirmation token without replaying the record. |
 | `plan_token` | `string` | no | A token from a previous call's plan. |
 | `record_id` | `string` | yes | The record's id, or enough of its start to name one record. |
 
@@ -544,7 +615,7 @@ Answers:
 
 ### `resume`
 
-Re-adopt a half-drained manifest and place what is left.
+Re-adopt a stored manifest and place matrix work that is left.
 The whole point, reachable from an agent: the manifest's text and
 every job it produced live on the targets, so this works from a process
 that has never seen the file. An agent whose session ended mid-drain had
@@ -552,11 +623,13 @@ no way back before this — the jobs kept running, and nothing would ever
 place the rest of the queue.
 It places what fits and returns, rather than draining to completion. A
 tool call that blocked for the length of a sweep is not a tool an agent
-can use; poll `job_status`, and call this again for the rest.
+can use; poll `job_status`, and call this again for the rest. A partial
+gang restart is refused because its original admission and peer world
+must remain fixed.
 
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
-| `hosts` | `string` | no | Host-set expression to search and place on. Defaults to `@all`. |
+| `hosts` | `string` | no | Host-set expression narrowing a matrix resume: the rest is placed only on hosts in both this set and each job's own `on`, never outside it. Also where the manifest is searched for without a token authority; defaults to `@all`. Hosts it leaves out are still read, and one that does not answer is named in `unread_excluded` rather than refused. |
 | `manifest_id` | `string` | yes | The manifest's name, as its `[manifest] name` gives it. |
 | `plan` | `boolean` | no | Report what is left and place nothing. |
 | `plan_token` | `string` | no | A token from a previous `resume` answer, to confirm it. |
@@ -580,13 +653,16 @@ Run one command across a host set and fold identical answers together.
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
 | `command` | `array of string` | no | The command, as an argv array. Element zero is the program. Omit it when `script` carries the payload. |
+| `cwd` | `string` | no | Working directory on the target. A leading `~` is not expanded. |
+| `env` | `object` | no | Explicit secret environment values delivered on stdin. The server does not look up these names in its own environment. |
 | `hosts` | `string` | yes | Host-set expression. |
 | `max_concurrent` | `integer` | no | Hosts to operate on at once. May lower the configured cap, never raise. |
+| `plan` | `boolean` | no | Preview and mint a confirmation token without running anything. |
 | `plan_token` | `string` | no | A token from a previous call's plan. |
 | `script` | `string` | no | A shell script to run instead of a command: the body itself, not a path. It runs under `sh` with `set -e`, so the first failing line ends it and is the host's exit status. At most 65536 bytes. One of `command` and `script`, never both. |
 | `timeout_secs` | `integer` | no | Seconds before a host is given up on. Zero means no limit. |
 
-Answers one of these shapes. The plan-then-confirm envelope is one of them: a mutating call either returns a token to confirm with or the thing itself.
+Answers one of these shapes:
 
 | Field | Type | What it holds |
 |-------|------|---------------|
@@ -618,6 +694,7 @@ retry launches a second copy of work that is already running.
 | `hosts` | `string` | no | Host-set expression, overriding the manifest's own. |
 | `idempotency_token` | `string` | yes | Required. Submitting twice with the same token submits once. |
 | `manifest` | `string` | yes | The manifest, as inline TOML. |
+| `plan` | `boolean` | no | Preview and mint a confirmation token without storing or launching the manifest. |
 | `plan_token` | `string` | no | A token from a previous call's plan. |
 
 Answers:
@@ -638,10 +715,12 @@ Execute a named sync profile.
 
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
+| `on` | `string` | no | Optional host set narrowed from the profile's endpoint. |
+| `plan` | `boolean` | no | Preview and mint a confirmation token without running rsync. |
 | `plan_token` | `string` | no | A token from a previous call's plan. |
 | `profile` | `string` | yes | Profile name, as declared under `[sync.<name>]`. |
 
-Answers one of these shapes. The plan-then-confirm envelope is one of them: a mutating call either returns a token to confirm with or the thing itself.
+Answers one of these shapes:
 
 | Field | Type | What it holds |
 |-------|------|---------------|
@@ -656,6 +735,7 @@ Answers one of these shapes. The plan-then-confirm envelope is one of them: a mu
 | Field | Type | What it holds |
 |-------|------|---------------|
 | `direction` | `string` | `push` or `pull`. |
+| `hosts` | `array of string` | The resolved selected hosts used by this transfer. |
 | `ok` | `boolean` | Whether every host's transfer succeeded. |
 | `profile` | `string` | The profile. |
 | `results` | `array of object` | One row per host. |
@@ -668,7 +748,8 @@ What a sync profile would transfer, without transferring it.
 
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
-| `plan_token` | `string` | no | A token from a previous call's plan. |
+| `hosts` | `string` | no | Optional host set narrowed from the profile's endpoint. |
+| `on` | `string` | no | The same as `hosts`, as the command line spells it. Give one or the other. |
 | `profile` | `string` | yes | Profile name, as declared under `[sync.<name>]`. |
 
 Answers:
@@ -676,6 +757,7 @@ Answers:
 | Field | Type | What it holds |
 |-------|------|---------------|
 | `direction` | `string` | `push` or `pull`. |
+| `hosts` | `array of string` | The resolved selected hosts, after an optional narrowing. |
 | `profile` | `string` | The profile. |
 | `schema` | `string` | The contract version. |
 | `transfers` | `array of object` | One planned transfer per host. |
@@ -692,10 +774,11 @@ well, for a fleet this machine has no broadcast route to.
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
 | `hosts` | `string` | yes | Host-set expression naming what to wake. Every host in it needs a `mac` in the inventory. |
+| `plan` | `boolean` | no | Preview and mint a confirmation token without sending packets. |
 | `plan_token` | `string` | no | A token from a previous call's plan. |
 | `via` | `string` | no | A host set to send the packet from as well, for targets this machine has no broadcast route to — a tailnet carries none. Each relay needs `python3`. |
 
-Answers one of these shapes. The plan-then-confirm envelope is one of them: a mutating call either returns a token to confirm with or the thing itself.
+Answers one of these shapes:
 
 | Field | Type | What it holds |
 |-------|------|---------------|
@@ -714,6 +797,256 @@ Answers one of these shapes. The plan-then-confirm envelope is one of them: a mu
 | `schema` | `string` | The contract version. |
 | `sent` | `array of object` | What this machine sent, and to whom. |
 | `summary` | `object` | The relays' counts. |
+
+### `watch_heartbeat`
+
+Renew an attached watch lease.
+
+| Argument | Type | Required | What it does |
+|----------|------|----------|--------------|
+| `control_id` | `string` | yes | Caller-private identity. 16-128 ASCII letters, digits, `.`, `_` or `-`, from a secure random source. |
+| `operation_id` | `string` | yes | Public operation identity. |
+
+Answers:
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `attached` | `boolean` | Whether this call still has an attached lease. |
+| `error` | `string` | Terminal error, if one occurred. Never contains the control identity. |
+| `events` | `array of object` | Events after the requested sequence, bounded by the ring. |
+| `events_truncated` | `boolean` | Whether event history was dropped or visibly truncated. |
+| `heartbeat_after_secs` | `integer` | Whole seconds until another heartbeat may renew, when applicable. |
+| `kind` | `string` | Kind of operation. |
+| `lease_remaining_secs` | `integer` | Whole seconds until the lease expires, when attached. |
+| `ok` | `boolean` | Success marker. |
+| `operation_id` | `string` | Public operation identity. |
+| `schema` | `string` | Answer schema. |
+| `snapshot` | `object` | Immutable gang facts, when this is a gang watch. |
+| `state` | `string` | Current lifecycle state. |
+| `summary` | `string` | Safe operation summary. |
+
+### `watch_start`
+
+Start an owned, bounded sync or gang watch.
+
+| Argument | Type | Required | What it does |
+|----------|------|----------|--------------|
+| `control_id` | `string` | yes | Private caller identity. Reuse it when retrying the same start. 16-128 ASCII letters, digits, `.`, `_` or `-`, from a secure random source. |
+| `gang_id` | `string` | no | Existing gang identity for a gang watch. |
+| `grace_secs` | `integer` | no | Gang cancellation grace, captured before approval. |
+| `hosts` | `string` | no | Optional host narrowing. |
+| `interval_secs` | `integer` | no | Gang polling interval. Values below one second are normalised. |
+| `kind` | `object` | yes | Operation kind. |
+| `on_worker_exit` | `object` | no | Gang worker-exit policy, captured before approval. |
+| `plan` | `boolean` | no | Explicit plan-only request. |
+| `plan_token` | `string` | no | One-shot approval token. |
+| `profile` | `string` | no | Configured push profile for a sync watch. |
+| `snapshot` | `object` | no | Client supplied only on a confirmation round after the server's plan. |
+
+Answers one of these shapes:
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `action` | `string` | The verb this plan is for. |
+| `confirmation_required` | `boolean` | Always true: it is what distinguishes this from the answer. |
+| `expires_at` | `integer` | Unix seconds after which the token is refused. |
+| `hosts` | `array of string` | Every host the call would reach. |
+| `next_step` | `string` | What to do with the token. |
+| `plan_token` | `string` | The one-shot token that authorises the same call again. |
+| `summary` | `string` | What would happen, in a sentence a person reads. |
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `control_id` | `string` | Private identity to retain for heartbeat/status/stop and retries. |
+| `idempotent` | `boolean` | Whether this was an idempotent retry of an existing operation. |
+| `kind` | `string` | Kind of operation. |
+| `lease_secs` | `integer` | Seconds in the client lease. |
+| `ok` | `boolean` | Success marker. |
+| `operation_id` | `string` | Public operation identity. |
+| `schema` | `string` | Answer schema. |
+| `snapshot` | `object` | Immutable gang facts, when this is a gang watch. |
+| `state` | `string` | Current lifecycle state. |
+| `summary` | `string` | Safe human-readable summary. |
+
+### `watch_status`
+
+Read an owned watch's lifecycle and bounded event history.
+
+| Argument | Type | Required | What it does |
+|----------|------|----------|--------------|
+| `after` | `integer` | no | Return events after this sequence number. |
+| `control_id` | `string` | yes | Caller-private identity. 16-128 ASCII letters, digits, `.`, `_` or `-`, from a secure random source. |
+| `operation_id` | `string` | yes | Public operation identity. |
+
+Answers:
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `attached` | `boolean` | Whether this call still has an attached lease. |
+| `error` | `string` | Terminal error, if one occurred. Never contains the control identity. |
+| `events` | `array of object` | Events after the requested sequence, bounded by the ring. |
+| `events_truncated` | `boolean` | Whether event history was dropped or visibly truncated. |
+| `heartbeat_after_secs` | `integer` | Whole seconds until another heartbeat may renew, when applicable. |
+| `kind` | `string` | Kind of operation. |
+| `lease_remaining_secs` | `integer` | Whole seconds until the lease expires, when attached. |
+| `ok` | `boolean` | Success marker. |
+| `operation_id` | `string` | Public operation identity. |
+| `schema` | `string` | Answer schema. |
+| `snapshot` | `object` | Immutable gang facts, when this is a gang watch. |
+| `state` | `string` | Current lifecycle state. |
+| `summary` | `string` | Safe operation summary. |
+
+### `watch_stop`
+
+Stop an owned watch, detaching gang supervision when applicable.
+
+| Argument | Type | Required | What it does |
+|----------|------|----------|--------------|
+| `control_id` | `string` | yes | Caller-private identity. 16-128 ASCII letters, digits, `.`, `_` or `-`, from a secure random source. |
+| `operation_id` | `string` | yes | Public operation identity. |
+
+Answers:
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `attached` | `boolean` | Whether this call still has an attached lease. |
+| `error` | `string` | Terminal error, if one occurred. Never contains the control identity. |
+| `events` | `array of object` | Events after the requested sequence, bounded by the ring. |
+| `events_truncated` | `boolean` | Whether event history was dropped or visibly truncated. |
+| `heartbeat_after_secs` | `integer` | Whole seconds until another heartbeat may renew, when applicable. |
+| `kind` | `string` | Kind of operation. |
+| `lease_remaining_secs` | `integer` | Whole seconds until the lease expires, when attached. |
+| `ok` | `boolean` | Success marker. |
+| `operation_id` | `string` | Public operation identity. |
+| `schema` | `string` | Answer schema. |
+| `snapshot` | `object` | Immutable gang facts, when this is a gang watch. |
+| `state` | `string` | Current lifecycle state. |
+| `summary` | `string` | Safe operation summary. |
+
+### `workflow_control`
+
+Acquire, renew, fence or release one target-owned workflow lease.
+
+| Argument | Type | Required | What it does |
+|----------|------|----------|--------------|
+| `acquire` | `object` | no | Private acquisition inputs. Required only for `acquire`; its `token_digest` is never copied into a public answer or summary. |
+| `action` | `object` | yes | Lifecycle operation to perform. |
+| `context` | `object` | no | Public ownership context. Required for renew, fence and release. |
+| `host` | `string` | yes | Exact inventory host name. Groups and rangesets are refused. |
+| `plan` | `boolean` | no | Preview and mint a confirmation token without contacting the target. |
+| `plan_token` | `string` | no | A token from a previous call's plan. |
+| `ttl_seconds` | `integer` | no | New idle lease duration for `renew`. |
+
+Answers one of these shapes:
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `action` | `string` | The verb this plan is for. |
+| `confirmation_required` | `boolean` | Always true: it is what distinguishes this from the answer. |
+| `expires_at` | `integer` | Unix seconds after which the token is refused. |
+| `hosts` | `array of string` | Every host the call would reach. |
+| `next_step` | `string` | What to do with the token. |
+| `plan_token` | `string` | The one-shot token that authorises the same call again. |
+| `summary` | `string` | What would happen, in a sentence a person reads. |
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `action` | `string` | Lifecycle operation performed. |
+| `response` | `object` | Structured target response. |
+| `schema` | `string` | The workflow wire schema and capability version. |
+
+### `workflow_copy`
+
+Push one prepared source through a configured, non-deleting workflow
+sync profile and a guarded rsync server.
+
+| Argument | Type | Required | What it does |
+|----------|------|----------|--------------|
+| `context` | `object` | yes | Exact target-owned context returned by a successful acquisition. |
+| `destination` | `string` | yes | Explicit destination. It must equal the configured profile destination. |
+| `plan` | `boolean` | no | Preview and mint a confirmation token without starting rsync. |
+| `plan_token` | `string` | no | A token from a previous call's plan. |
+| `profile` | `string` | yes | Existing configured push profile. Its host set and destination remain authoritative for this call. |
+| `source` | `string` | yes | Prepared source below one of the profile's configured source roots. Workflow metadata cannot authorize a caller-chosen directory; use a dedicated snapshot profile/root when the ordinary profile roots do not contain the prepared source. |
+| `stage` | `string` | yes | Stable target stage identity for the guarded rsync server. |
+
+Answers one of these shapes:
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `action` | `string` | The verb this plan is for. |
+| `confirmation_required` | `boolean` | Always true: it is what distinguishes this from the answer. |
+| `expires_at` | `integer` | Unix seconds after which the token is refused. |
+| `hosts` | `array of string` | Every host the call would reach. |
+| `next_step` | `string` | What to do with the token. |
+| `plan_token` | `string` | The one-shot token that authorises the same call again. |
+| `summary` | `string` | What would happen, in a sentence a person reads. |
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `context` | `object` | Public workflow context attribution. |
+| `destination` | `string` | Configured destination path. |
+| `exit` | `integer` | Rsync exit status. |
+| `files` | `integer` | Files transferred, when rsync emitted its stats line. |
+| `host` | `string` | Exact inventory host used for the transfer. |
+| `ok` | `boolean` | Whether rsync completed successfully. |
+| `schema` | `string` | The workflow wire schema and capability version. |
+| `stage` | `string` | Stable stage identity. |
+| `truncated` | `boolean` | Whether the bounded `rsync` output was shortened. |
+
+### `workflow_query`
+
+Query one exact host's target-owned workflow capability and lease.
+
+| Argument | Type | Required | What it does |
+|----------|------|----------|--------------|
+| `host` | `string` | yes | Exact inventory host name. Groups and rangesets are refused. |
+
+Answers:
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `boot_id` | `string` | Current target boot identity. |
+| `capabilities` | `array of string` | Target workflow guarantees available to guarded stages. |
+| `host` | `string` | Exact inventory identity queried. |
+| `lease` | `object` | Current target ownership, when one exists. |
+| `machine_id` | `string` | Current target machine identity. |
+| `schema` | `string` | The workflow wire schema and capability version. |
+
+### `workflow_submit`
+
+Launch one zero-slot detached job under a target-owned workflow guard.
+
+| Argument | Type | Required | What it does |
+|----------|------|----------|--------------|
+| `argv` | `array of string` | yes | Payload argv. It is wrapped by the core workflow guard before launch. |
+| `context` | `object` | yes | Exact target-owned context returned by a successful acquisition. |
+| `env` | `object` | no | Explicit values delivered through the existing private stdin protocol. |
+| `external_work` | `boolean` | no | Mark this stage as external work. The target proves completion only after a normal exit 0 and descendant-tree quiescence; failure, interruption, controller loss, or reboot stays indeterminate until a daemon-specific terminal proof exists. |
+| `job_id` | `string` | no | Optional preassigned job identity for lost-response reconciliation. |
+| `plan` | `boolean` | no | Preview and mint a confirmation token without launching a job. |
+| `plan_token` | `string` | no | A token from a previous call's plan. |
+| `stage` | `string` | yes | Stable target stage identity. |
+
+Answers one of these shapes:
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `action` | `string` | The verb this plan is for. |
+| `confirmation_required` | `boolean` | Always true: it is what distinguishes this from the answer. |
+| `expires_at` | `integer` | Unix seconds after which the token is refused. |
+| `hosts` | `array of string` | Every host the call would reach. |
+| `next_step` | `string` | What to do with the token. |
+| `plan_token` | `string` | The one-shot token that authorises the same call again. |
+| `summary` | `string` | What would happen, in a sentence a person reads. |
+
+| Field | Type | What it holds |
+|-------|------|---------------|
+| `context` | `object` | Public workflow context attribution. |
+| `host` | `string` | Exact inventory host used for the submission. |
+| `job_id` | `string` | Actual detached job identity returned by the target launch path. |
+| `schema` | `string` | The workflow wire schema and capability version. |
+| `stage` | `string` | Stable stage identity. |
 
 ## The prompts
 

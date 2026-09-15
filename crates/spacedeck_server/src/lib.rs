@@ -20,13 +20,9 @@
 //! `max_concurrent` than the configuration allows. It cannot ask for a larger
 //! one, however it phrases the request.
 //!
-//! # What is not here yet
-//!
-//! `list_sessions` and `peek_session` need the session adapter, which
-//! waits on a zellij version the reference fleet has not been upgraded to.
-//! `watch` needs gang supervision. Both are named in the MCP spec and neither is
-//! stubbed: a tool that exists and does nothing is worse for an agent than a
-//! tool that is absent, because absence is discoverable and a lie is not.
+//! Interactive watch tools use the bounded registry in [`crate::watch`].
+//! Start captures sync or gang inputs through the shared approval rail;
+//! heartbeat, status and stop use the caller's private control identity.
 
 pub mod answers;
 #[cfg(feature = "http")]
@@ -37,6 +33,9 @@ pub mod mcp;
 pub mod prompts;
 pub mod resources;
 pub mod state;
+pub mod watch;
+#[cfg(feature = "mcp")]
+pub mod workflow;
 
 pub use state::{FaceError, FaceErrorKind, Gate, Spacedeck};
 
@@ -44,4 +43,4 @@ pub use state::{FaceError, FaceErrorKind, Gate, Spacedeck};
 pub use mcp::serve_stdio;
 
 #[cfg(feature = "http")]
-pub use http::{check_servable, serve_http, ServeOptions};
+pub use http::{check_servable, serve_http, serve_listener, ServeLimits, ServeOptions};

@@ -152,10 +152,15 @@ impl UsageCounter {
         if let Some(dir) = self.path.parent() {
             crate::statedir::create_private_dir(dir)?;
         }
+        let _lock = crate::statedir::StateLock::acquire(&self.path)?;
         let mut file = crate::statedir::open_private(&self.path, true)?;
         // One `write_all` of one line: with `O_APPEND` that is one atomic
         // append on every platform this runs on, so two faces writing at once
         // cannot leave half a line each.
+        // Usage is advisory measurement rather than an audit or accounting
+        // record. It intentionally accepts the crash-loss window of an
+        // unsynced append; enabling it must not turn every read-only face into
+        // a synchronous filesystem flush.
         file.write_all(format!("{date}\t{}\t{verb}\n", face_name(face)).as_bytes())
     }
 
@@ -172,7 +177,7 @@ impl UsageCounter {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or_default();
-        Ok(self.tally_at(now, days))
+        self.tally_at_result(now, days)
     }
 
     /// Removes lines dated before `since`, an RFC 3339 date such as
@@ -201,7 +206,7 @@ impl UsageCounter {
                 else {
                     return None;
                 };
-                if date.len() != 10 || verb.is_empty() {
+                if !valid_date(date) || verb.is_empty() {
                     return None;
                 }
                 Some(date >= since)
@@ -213,11 +218,41 @@ impl UsageCounter {
     /// [`Self::tally`] as of `now_unix`, for tests.
     #[must_use]
     pub fn tally_at(&self, now_unix: u64, days: u32) -> Tally {
-        let text = std::fs::read_to_string(&self.path).unwrap_or_default();
+        self.tally_at_result(now_unix, days).unwrap_or_else(|_| {
+            let since =
+                rfc3339_utc(now_unix.saturating_sub(u64::from(days.saturating_sub(1)) * 86_400))
+                    [..10]
+                    .to_owned();
+            Tally {
+                since,
+                ..Tally::default()
+            }
+        })
+    }
+
+    /// [`Self::tally_at`] with I/O errors preserved for diagnostics.
+    ///
+    /// A missing counter is an empty tally. An existing counter that cannot be
+    /// read is returned as an error instead of being mistaken for no usage.
+    /// Malformed lines remain non-fatal and are counted in [`Tally::skipped`].
+    ///
+    /// # Errors
+    ///
+    /// The underlying lock or read error.
+    pub fn tally_at_result(&self, now_unix: u64, days: u32) -> std::io::Result<Tally> {
+        let _lock = crate::statedir::StateLock::acquire(&self.path)?;
+        let text = match crate::statedir::read_to_string_bounded(
+            &self.path,
+            crate::statedir::MAX_STATE_READ_BYTES,
+        ) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => return Err(error),
+        };
         let since =
             rfc3339_utc(now_unix.saturating_sub(u64::from(days.saturating_sub(1)) * 86_400))[..10]
                 .to_owned();
-        tally_lines(&text, &since)
+        Ok(tally_lines(&text, &since))
     }
 }
 
@@ -249,7 +284,7 @@ fn tally_lines(text: &str, since: &str) -> Tally {
             tally.skipped += 1;
             continue;
         };
-        if date.len() != 10 || verb.is_empty() {
+        if !valid_date(date) || verb.is_empty() {
             tally.skipped += 1;
             continue;
         }
@@ -265,6 +300,17 @@ fn tally_lines(text: &str, since: &str) -> Tally {
         tally.total += 1;
     }
     tally
+}
+
+#[cfg(feature = "system")]
+fn valid_date(date: &str) -> bool {
+    date.len() == 10
+        && date.as_bytes()[4] == b'-'
+        && date.as_bytes()[7] == b'-'
+        && date
+            .bytes()
+            .enumerate()
+            .all(|(index, byte)| matches!(index, 4 | 7) || byte.is_ascii_digit())
 }
 
 #[cfg(test)]

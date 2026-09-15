@@ -19,11 +19,11 @@ default = ["native"]
 # data source. A member cannot turn off an inherited dependency's default
 # features, which is why `spacedeck` is default-features-off at the workspace
 # level and `system` is named here instead.
-native = ["dep:tokio", "dep:crossterm", "dep:base64", "ratatui/crossterm", "spacedeck/system"]
+native = ["dep:tokio", "dep:crossterm", "dep:base64", "dep:serde_json", "ratatui/crossterm", "spacedeck/system"]
 # Talk to a `spacedeck serve` over HTTP instead of over SSH. This is what the
 # web cockpit uses, and it is equally useful natively: `tui --remote <url>`
 # drives a fleet the local machine has no SSH reach into.
-http = ["dep:reqwest", "dep:serde_json"]
+http = ["dep:reqwest", "dep:serde_json", "dep:js-sys"]
 
 [dependencies]
 spacedeck.workspace = true
@@ -37,6 +37,16 @@ futures.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
+
+# The browser's wall clock, for a plan's remaining lifetime. A wasm32 build has
+# no `SystemTime`: calling it panics, which left the Config tab of the browser
+# cockpit busy forever. Already in the graph through reqwest's wasm client.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = { version = "0.3", optional = true }
+
+# Native HTTPS uses platform certificate verification. Browser builds use fetch.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+reqwest = { workspace = true, optional = true, features = ["rustls"] }
 
 [dev-dependencies]
 axum.workspace = true

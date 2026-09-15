@@ -21,6 +21,7 @@
 use crate::error::{Error, Result};
 use crate::generated_doc::{repo_root, GeneratedDoc};
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 use syn::{Attribute, Expr, ExprLit, Fields, Item, ItemEnum, Lit, Meta, Variant};
 
 /// This generator's name, for fail-closed error messages.
@@ -36,6 +37,51 @@ const ERROR_CODES: (&str, &str) = ("crates/spacedeck_core/src/contract.rs", "Err
 /// command line rejects first, then what the fleet model rejects, then what the
 /// network does.
 const ERROR_ENUMS: &[(&str, &str, &str)] = &[
+    (
+        "crates/spacedeck_core/src/ops.rs",
+        "WatchModelError",
+        "spacedeck_core::ops",
+    ),
+    (
+        "crates/spacedeck_core/src/ops.rs",
+        "GangWatchError",
+        "spacedeck_core::ops",
+    ),
+    (
+        "crates/spacedeck_server/src/watch.rs",
+        "WatchError",
+        "spacedeck_server::watch",
+    ),
+    (
+        "crates/spacedeck_core/src/env.rs",
+        "SecretEnvironmentError",
+        "spacedeck_core::env",
+    ),
+    (
+        "crates/spacedeck_core/src/ssh.rs",
+        "SshConfigDiagnostic",
+        "spacedeck_core::ssh",
+    ),
+    (
+        "crates/spacedeck_core/src/ssh.rs",
+        "SshConfigError",
+        "spacedeck_core::ssh",
+    ),
+    (
+        "crates/spacedeck_core/src/token.rs",
+        "AuthorityError",
+        "spacedeck_core::token",
+    ),
+    (
+        "crates/spacedeck_core/src/token.rs",
+        "MigrationError",
+        "spacedeck_core::token",
+    ),
+    (
+        "crates/spacedeck_core/src/token_migration.rs",
+        "LegacyScanError",
+        "spacedeck_core::token_migration",
+    ),
     (
         "crates/spacedeck_core/src/inventory.rs",
         "InventoryError",
@@ -136,6 +182,11 @@ const ERROR_ENUMS: &[(&str, &str, &str)] = &[
         "SessionError",
         "spacedeck_core::session",
     ),
+    (
+        "crates/spacedeck_core/src/workflow.rs",
+        "WorkflowError",
+        "spacedeck_core::workflow",
+    ),
     // `FaceError` is not here because it is a struct carrying an
     // `ErrorCode` and a sentence, and the codes are the
     // table above.
@@ -167,22 +218,12 @@ fn refuse_unlisted_enums() -> Result<()> {
         ERROR_ENUMS.iter().map(|(_, name, _)| *name).collect();
     let mut missing = Vec::new();
 
-    for directory in SCANNED {
-        let Ok(entries) = std::fs::read_dir(root.join(directory)) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().is_none_or(|e| e != "rs") {
-                continue;
-            }
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            for name in error_enums_in(&text) {
-                if !listed.contains(name.as_str()) {
-                    missing.push(format!("{}::{name}", path.display()));
-                }
+    for path in rust_sources(&root)? {
+        let relative = relative_path(&root, &path);
+        let text = source_text(&root, &path)?;
+        for name in error_enums_in(&text, &relative)? {
+            if !listed.contains(name.as_str()) {
+                missing.push(format!("{relative}::{name}"));
             }
         }
     }
@@ -200,12 +241,62 @@ fn refuse_unlisted_enums() -> Result<()> {
     ))
 }
 
-/// Every `pub enum` deriving `thiserror::Error` in one file.
-fn error_enums_in(text: &str) -> Vec<String> {
-    let Ok(file) = syn::parse_file(text) else {
-        return Vec::new();
-    };
-    file.items
+/// Every `.rs` source below the scanned source roots, recursively.
+///
+/// Recursive enumeration keeps the completeness check true when a crate
+/// moves a module into a directory. Every filesystem failure is returned with
+/// the directory or entry that caused it; treating one as an empty directory
+/// would turn a missing error enum into a successful, incomplete page.
+fn rust_sources(root: &Path) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for directory in SCANNED {
+        collect_rust(&root.join(directory), root, &mut files)?;
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// Appends regular Rust source files below `directory`.
+fn collect_rust(directory: &Path, root: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+    let relative = relative_path(root, directory);
+    let entries = std::fs::read_dir(directory).map_err(|io| Error::io(&relative, io))?;
+    for entry in entries {
+        let entry = entry.map_err(|io| Error::io(&relative, io))?;
+        let path = entry.path();
+        let path_relative = relative_path(root, &path);
+        let file_type = entry
+            .file_type()
+            .map_err(|io| Error::io(&path_relative, io))?;
+        if file_type.is_dir() {
+            collect_rust(&path, root, files)?;
+        } else if file_type.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
+            files.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// Displays a source path relative to the repository root.
+fn relative_path(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Reads one source file with the path that failed attached to the error.
+fn source_text(root: &Path, path: &Path) -> Result<String> {
+    let relative = relative_path(root, path);
+    std::fs::read_to_string(path).map_err(|io| Error::io(relative, io))
+}
+
+/// Every enum deriving `thiserror::Error` in one file.
+fn error_enums_in(text: &str, path: &str) -> Result<Vec<String>> {
+    let file = syn::parse_file(text).map_err(|error| {
+        Error::unclassifiable(GENERATOR, format!("{path} does not parse: {error}"))
+    })?;
+    Ok(file
+        .items
         .into_iter()
         .filter_map(|item| {
             let syn::Item::Enum(item) = item else {
@@ -220,7 +311,7 @@ fn error_enums_in(text: &str) -> Vec<String> {
             });
             derives_error.then(|| item.ident.to_string())
         })
-        .collect()
+        .collect())
 }
 
 /// Generates the error and exit-code reference page.
@@ -631,6 +722,40 @@ mod tests {
     fn a_missing_enum_is_an_error_rather_than_an_empty_section() {
         let error = find_enum(EXIT_CODES.0, "NoSuchEnum").unwrap_err();
         assert!(error.to_string().contains("has it moved?"), "{error}");
+    }
+
+    #[test]
+    fn an_unreadable_source_is_an_error_with_file_context() {
+        let root = Path::new("/tmp/spacedeck-dev-no-such-root");
+        let path = root.join("crates/spacedeck_core/src/missing.rs");
+        let error = source_text(root, &path).unwrap_err();
+        match error {
+            Error::Io { path, .. } => assert_eq!(path, "crates/spacedeck_core/src/missing.rs"),
+            other => panic!("expected source I/O error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_source_parse_failure_is_not_treated_as_an_empty_enum_set() {
+        let error = error_enums_in("enum {", "crates/spacedeck_core/src/broken.rs").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("crates/spacedeck_core/src/broken.rs does not parse"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn source_enumeration_reports_a_missing_directory() {
+        let root = Path::new("/tmp/spacedeck-dev-no-such-root");
+        let directory = root.join("crates/spacedeck_core/src");
+        let mut files = Vec::new();
+        let error = collect_rust(&directory, root, &mut files).unwrap_err();
+        match error {
+            Error::Io { path, .. } => assert_eq!(path, "crates/spacedeck_core/src"),
+            other => panic!("expected directory I/O error, got {other:?}"),
+        }
     }
 
     #[test]

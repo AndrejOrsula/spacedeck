@@ -48,3 +48,8 @@ serde_json.workspace = true
 
 [lints]
 workspace = true
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/spacedeck-{ version }-{ target }.tar.gz"
+bin-dir = "spacedeck-{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"

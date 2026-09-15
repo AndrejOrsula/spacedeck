@@ -13,17 +13,22 @@
 //!
 //! Two honest limits, stated here rather than discovered later:
 //!
-//! * `Match` blocks are parsed as far as being skipped; their conditions are
-//!   not evaluated.
+//! * Only the side-effect-free `Match all` and `Match host` predicates are
+//!   evaluated. `Match exec` and the other local or canonical predicates are
+//!   recorded as unresolved; they are never run or guessed at.
 //! * Connection reuse is per client process, and a short-lived CLI call gets
 //!   none. A persistent multiplexer would be a daemon, which is barred, and
 //!   russh cannot attach to OpenSSH's `ControlMaster` sockets.
 
 use std::collections::HashMap;
+use std::io::Read;
+use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use crate::sync::{bracket_ipv6, strip_brackets};
 
 use russh::client::{self, Handler};
 use russh::keys::{check_known_hosts, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
@@ -49,11 +54,177 @@ pub struct SshConfigEntry {
     pub proxy_jump: Option<String>,
 }
 
+/// Maximum number of nested SSH configuration files an `Include` may open.
+///
+/// The limit is deliberately small: an SSH configuration is a settings file,
+/// not a source tree. It keeps a cycle or an accidental recursive generator
+/// from consuming an unbounded amount of stack and work.
+pub const SSH_INCLUDE_MAX_DEPTH: usize = 16;
+
+/// Maximum number of files one SSH configuration load may read.
+pub const SSH_INCLUDE_MAX_FILES: usize = 256;
+
+/// Maximum total UTF-8 bytes read for one SSH configuration and its includes.
+pub const SSH_INCLUDE_MAX_BYTES: usize = 1 << 20;
+
+/// The `Match` predicates spacedeck can evaluate without running local code.
+///
+/// Every other OpenSSH predicate is reported as unresolved when it controls a
+/// connection or security option. Keeping this list explicit prevents a new
+/// OpenSSH predicate from silently becoming an unconditional setting.
+pub const SUPPORTED_MATCH_PREDICATES: &[&str] = &["all", "host"];
+
+/// A diagnostic found while reading an SSH configuration.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SshConfigDiagnostic {
+    /// A `Match` condition spacedeck cannot evaluate safely.
+    #[error("unsupported Match condition at {path}:{line}: {condition} ({reason})")]
+    UnsupportedMatch {
+        /// File containing the condition.
+        path: PathBuf,
+        /// One-based line number.
+        line: usize,
+        /// The condition text, without the `Match` keyword.
+        condition: String,
+        /// Why it is unsupported.
+        reason: String,
+    },
+    /// A malformed directive was skipped.
+    #[error("malformed SSH config at {path}:{line}: {message}")]
+    Malformed {
+        /// File containing the directive.
+        path: PathBuf,
+        /// One-based line number.
+        line: usize,
+        /// What was wrong.
+        message: String,
+    },
+    /// A checked load failed while expanding an include.
+    #[error(transparent)]
+    Include(#[from] SshConfigError),
+}
+
+/// An error that prevents a checked SSH configuration load from being trusted.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SshConfigError {
+    /// The root file or an include could not be read.
+    #[error("could not read SSH config {path}: {message}")]
+    Io {
+        /// File that could not be read.
+        path: PathBuf,
+        /// Underlying filesystem error.
+        message: String,
+    },
+    /// An explicit include named no file.
+    #[error("SSH config include {path} from {including} does not exist")]
+    IncludeNotFound {
+        /// File named by the include.
+        path: PathBuf,
+        /// File containing the include.
+        including: PathBuf,
+    },
+    /// A wildcard include matched no files.
+    #[error("SSH config include pattern {pattern} from {including} matched no files")]
+    IncludeNoMatch {
+        /// Pattern named by the include.
+        pattern: String,
+        /// File containing the include.
+        including: PathBuf,
+    },
+    /// An include would recurse into a file already being read.
+    #[error("SSH config include cycle: {chain}")]
+    IncludeCycle {
+        /// Canonical paths in cycle order.
+        chain: String,
+    },
+    /// Include nesting exceeded the bound.
+    #[error("SSH config include depth at {path} exceeds the limit of {limit}")]
+    IncludeDepthExceeded {
+        /// File that would exceed the limit.
+        path: PathBuf,
+        /// Maximum nested include depth.
+        limit: usize,
+    },
+    /// Include file count exceeded the bound.
+    #[error("SSH config include count at {path} exceeds the limit of {limit}")]
+    IncludeFileLimit {
+        /// File that would exceed the limit.
+        path: PathBuf,
+        /// Maximum files per load.
+        limit: usize,
+    },
+    /// Include byte count exceeded the bound.
+    #[error("SSH config include bytes at {path} exceed the limit of {limit} (would read {total})")]
+    IncludeSizeLimit {
+        /// File that would exceed the limit.
+        path: PathBuf,
+        /// Maximum total bytes per load.
+        limit: usize,
+        /// Total bytes that would have been read.
+        total: usize,
+    },
+    /// A resolved alias depends on an unsupported or malformed setting.
+    #[error("SSH config for {alias} is unresolved: {reasons}")]
+    Unresolved {
+        /// Alias being resolved.
+        alias: String,
+        /// Actionable reasons joined with `; `.
+        reasons: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Source {
+    path: PathBuf,
+    line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HostBlock {
+    entry: SshConfigEntry,
+    _source: Source,
+    unresolved: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MatchCondition {
+    All,
+    Host(Vec<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MatchBlock {
+    conditions: Vec<MatchCondition>,
+    host_patterns: Vec<Vec<String>>,
+    unsupported: Option<String>,
+    description: String,
+    source: Source,
+    entry: SshConfigEntry,
+    affects_connection: bool,
+    unresolved: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConfigBlock {
+    Host(HostBlock),
+    Match(MatchBlock),
+}
+
 /// A parsed SSH configuration file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SshConfigFile {
     /// Blocks in file order; earlier blocks win, as OpenSSH specifies.
     pub entries: Vec<SshConfigEntry>,
+    /// Conditions or file errors that need operator attention.
+    ///
+    /// A best-effort [`Self::parse`] or [`Self::load`] retains these diagnostics
+    /// so callers using the compatibility APIs can still display them. New
+    /// callers should prefer [`Self::parse_with_base`] or [`Self::load_result`]
+    /// when a failed include must stop the operation.
+    pub diagnostics: Vec<SshConfigDiagnostic>,
+    global: SshConfigEntry,
+    blocks: Vec<ConfigBlock>,
+    global_unresolved: Vec<String>,
 }
 
 /// Everything needed to open a connection to one host.
@@ -69,6 +240,11 @@ pub struct ResolvedTarget {
     pub identity_files: Vec<PathBuf>,
     /// The bastion to reach this host through, if any.
     pub proxy_jump: Option<JumpSpec>,
+    /// Reasons this target is not safe to use without operator review.
+    ///
+    /// Unsupported `Match` conditions are included when they may affect this
+    /// alias. A caller that opens a connection must refuse a non-empty list.
+    pub unresolved: Vec<String>,
 }
 
 /// A parsed `ProxyJump` target.
@@ -99,10 +275,7 @@ impl JumpSpec {
             Some((u, r)) => (Some(u.to_owned()), r),
             None => (None, first),
         };
-        let (host, port) = match rest.rsplit_once(':') {
-            Some((h, p)) => (h, p.parse().ok()),
-            None => (rest, None),
-        };
+        let (host, port) = split_host_port(rest);
         Some(Self {
             host: host.to_owned(),
             user,
@@ -111,70 +284,273 @@ impl JumpSpec {
     }
 }
 
+/// Splits `host[:port]` without cutting an IPv6 literal at its last colon.
+///
+/// `[v6]:port` and `[v6]` give the literal without its brackets; a bare value
+/// with two or more colons is an IPv6 literal with no port. Anything
+/// else splits at the last colon exactly as it always did, so an IPv4
+/// address or a name with a non-numeric port yields `port: None`.
+fn split_host_port(value: &str) -> (&str, Option<u16>) {
+    if let Some(inner) = value.strip_prefix('[') {
+        if let Some((host, rest)) = inner.split_once(']') {
+            let port = rest.strip_prefix(':').and_then(|p| p.parse().ok());
+            return (host, port);
+        }
+    }
+    if value.matches(':').count() >= 2 {
+        return (value, None);
+    }
+    match value.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse().ok()),
+        None => (value, None),
+    }
+}
+
+/// `host:port` for a message, with an IPv6 literal bracketed so the port is
+/// not read as one more hextet.
+fn host_port(hostname: &str, port: u16) -> String {
+    format!("{}:{port}", bracket_ipv6(hostname))
+}
+
+/// The argument `ssh-keygen -R` takes for this `known_hosts` entry.
+///
+/// OpenSSH keys the default port by the bare host and any other port by
+/// `[host]:port`; the brackets are for the shell's benefit, so the non-default
+/// form is quoted.
+fn keygen_remove_target(host: &str, port: u16) -> String {
+    if port == 22 {
+        host.to_owned()
+    } else {
+        format!("\"[{host}]:{port}\"")
+    }
+}
+
+/// The socket address an IPv6 literal denotes, without asking a resolver.
+///
+/// `Ok(None)` means the hostname is not an IPv6 literal and the ordinary
+/// resolver path applies. A `%zone` becomes the address's scope id: a numeric
+/// zone is the index itself, and on Linux an interface name is read from
+/// `/sys/class/net/<name>/ifindex`, so a link-local `fe80::1%eth0` dials
+/// without a `libc` dependency. Elsewhere a named zone needs its numeric
+/// index (`fe80::1%2`), and the error says so.
+fn literal_socket_address(hostname: &str, port: u16) -> Result<Option<SocketAddr>, String> {
+    let host = strip_brackets(hostname);
+    let (address, zone) = match host.split_once('%') {
+        Some((address, zone)) => (address, Some(zone)),
+        None => (host, None),
+    };
+    let Ok(ip) = address.parse::<Ipv6Addr>() else {
+        return Ok(None);
+    };
+    let scope_id = match zone {
+        None => 0,
+        Some(zone) => {
+            scope_id(zone).ok_or_else(|| format!("{host}: {}", zone_lookup_failure(zone)))?
+        }
+    };
+    Ok(Some(SocketAddr::V6(SocketAddrV6::new(
+        ip, port, 0, scope_id,
+    ))))
+}
+
+/// Why `scope_id` found nothing for `zone`, as the reader needs it.
+///
+/// On Linux a well-formed name that is not under `/sys/class/net` is the
+/// common case — a zone copied from another machine — and is named as such.
+/// Everywhere else, and for a zone that is not a name at all, the sentence
+/// says what would have worked.
+fn zone_lookup_failure(zone: &str) -> String {
+    #[cfg(target_os = "linux")]
+    if is_zone_name(zone) && !Path::new("/sys/class/net").join(zone).exists() {
+        return format!(
+            "zone {zone:?} is not an interface index and there is no interface named {zone:?} \
+             on this machine; a link-local address needs a zone this machine knows, such as \
+             the interface's numeric index"
+        );
+    }
+    format!(
+        "zone {zone:?} is not an interface index and could not be looked up as an interface \
+         name; a link-local address needs a zone this machine knows, such as the interface's \
+         numeric index"
+    )
+}
+
+/// Whether `zone` is shaped like an interface name or index: non-empty and
+/// made of characters that cannot leave `/sys/class/net`.
+fn is_zone_name(zone: &str) -> bool {
+    !zone.is_empty()
+        && zone
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+}
+
+/// The scope id for a zone: its numeric index, or on Linux the index of the
+/// interface with that name.
+fn scope_id(zone: &str) -> Option<u32> {
+    if !is_zone_name(zone) {
+        return None;
+    }
+    if let Ok(index) = zone.parse::<u32>() {
+        return Some(index);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string(format!("/sys/class/net/{zone}/ifindex"))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 impl SshConfigFile {
     /// Parses SSH configuration text.
     ///
-    /// Unknown keywords are skipped rather than rejected: this file belongs to
-    /// OpenSSH, not to spacedeck, and refusing to start because it contains a
-    /// directive spacedeck does not implement would be obnoxious.
+    /// This compatibility API keeps parsing best effort. Diagnostics remain
+    /// available through [`Self::diagnostics`]; callers that need an explicit
+    /// failure for an `Include` should use [`Self::parse_with_base`] or
+    /// [`Self::load_result`].
     #[must_use]
     pub fn parse(text: &str) -> Self {
-        let mut entries: Vec<SshConfigEntry> = Vec::new();
-        for raw in text.lines() {
-            let line = raw.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let (keyword, value) = match line.split_once(|c: char| c.is_whitespace() || c == '=') {
-                Some((k, v)) => (
-                    k.to_ascii_lowercase(),
-                    v.trim().trim_start_matches('=').trim(),
-                ),
-                None => continue,
-            };
-            match keyword.as_str() {
-                "host" => entries.push(SshConfigEntry {
-                    patterns: value.split_whitespace().map(str::to_owned).collect(),
-                    ..SshConfigEntry::default()
-                }),
-                "hostname" => {
-                    if let Some(e) = entries.last_mut() {
-                        e.hostname = Some(unquote(value));
-                    }
-                }
-                "user" => {
-                    if let Some(e) = entries.last_mut() {
-                        e.user = Some(unquote(value));
-                    }
-                }
-                "port" => {
-                    if let Some(e) = entries.last_mut() {
-                        e.port = unquote(value).parse().ok();
-                    }
-                }
-                "identityfile" => {
-                    if let Some(e) = entries.last_mut() {
-                        e.identity_files.push(unquote(value));
-                    }
-                }
-                "proxyjump" => {
-                    if let Some(e) = entries.last_mut() {
-                        e.proxy_jump = Some(unquote(value));
-                    }
-                }
-                _ => {}
+        let base = std::env::current_dir().unwrap_or_default();
+        match Self::parse_with_base(text, &base) {
+            Ok(config) => config,
+            Err(error) => {
+                let mut config = Self::parse_without_includes(text, &base);
+                config.diagnostics.push(SshConfigDiagnostic::Include(error));
+                config.finish_entries();
+                config
             }
         }
-        Self { entries }
     }
 
     /// Reads and parses a configuration file, yielding an empty configuration
     /// when the file does not exist.
+    ///
+    /// This compatibility API retains a failed load as a diagnostic. Use
+    /// [`Self::load_result`] when the caller must refuse an unreadable or
+    /// unsafe include immediately.
     #[must_use]
     pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .map(|t| Self::parse(&t))
-            .unwrap_or_default()
+        match Self::load_result(path) {
+            Ok(config) => config,
+            Err(error) => {
+                let mut config = Self::default();
+                config.diagnostics.push(SshConfigDiagnostic::Include(error));
+                config
+            }
+        }
+    }
+
+    /// Parses text and expands its relative `Include` paths from `base_dir`.
+    ///
+    /// Include expansion is textual and happens at the directive's position,
+    /// so directives in an included file continue the active `Host` or `Match`
+    /// block exactly as they would if pasted into the parent file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an actionable error for an unreadable or missing include, an
+    /// include cycle, or any include bound being exceeded.
+    pub fn parse_with_base(text: &str, base_dir: &Path) -> Result<Self, SshConfigError> {
+        let source = base_dir.join("<inline>");
+        let mut parser = ConfigParser::new();
+        parser.total_bytes = text.len();
+        if parser.total_bytes > SSH_INCLUDE_MAX_BYTES {
+            return Err(SshConfigError::IncludeSizeLimit {
+                path: source,
+                limit: SSH_INCLUDE_MAX_BYTES,
+                total: parser.total_bytes,
+            });
+        }
+        parser.process_text(text, &source, base_dir)?;
+        Ok(parser.finish())
+    }
+
+    /// Parses text without expanding includes.
+    ///
+    /// This is useful for callers that already expanded a file, and for the
+    /// best-effort compatibility path. Most file readers should use
+    /// [`Self::parse_with_base`] or [`Self::load_result`].
+    #[must_use]
+    pub fn parse_without_includes(text: &str, base_dir: &Path) -> Self {
+        let mut parser = ConfigParser::new();
+        parser.total_bytes = text.len();
+        parser.process_text_without_includes(text, base_dir);
+        parser.finish()
+    }
+
+    /// Reads and parses a configuration file with bounded include expansion.
+    ///
+    /// A missing root file is the normal first-run state and yields an empty
+    /// configuration. Once the root exists, every I/O and include failure is
+    /// returned instead of being turned into an empty allowlist.
+    ///
+    /// # Errors
+    ///
+    /// Returns an actionable [`SshConfigError`] for filesystem failures, bad
+    /// includes, cycles, or exceeded include bounds.
+    pub fn load_result(path: &Path) -> Result<Self, SshConfigError> {
+        match std::fs::metadata(path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::default());
+            }
+            Err(error) => {
+                return Err(SshConfigError::Io {
+                    path: path.to_owned(),
+                    message: error.to_string(),
+                });
+            }
+        }
+        let root = canonical_path(path)?;
+        let mut parser = ConfigParser::new();
+        parser.process_file(&root, 0)?;
+        Ok(parser.finish())
+    }
+
+    /// Reads a configuration file, skipping any include that cannot be read.
+    ///
+    /// For listing what a file defines — proposing an inventory, checking an
+    /// alias — rather than for connecting. A missing, unreadable or cyclic
+    /// include, or one past a bound, is recorded in [`Self::diagnostics`] and
+    /// the load continues with the next directive, so one bad `Include` no
+    /// longer hides the hosts every other file defines. The bounds still apply
+    /// to what is read. A caller opening a connection should use
+    /// [`Self::load_result`], which refuses instead.
+    ///
+    /// # Errors
+    ///
+    /// When the root file itself cannot be read. A missing root is the empty
+    /// configuration, as for [`Self::load_result`].
+    pub fn load_lenient(path: &Path) -> Result<Self, SshConfigError> {
+        match std::fs::metadata(path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::default());
+            }
+            Err(error) => {
+                return Err(SshConfigError::Io {
+                    path: path.to_owned(),
+                    message: error.to_string(),
+                });
+            }
+        }
+        let root = canonical_path(path)?;
+        let mut parser = ConfigParser::new();
+        parser.lenient = true;
+        parser.process_file(&root, 0)?;
+        Ok(parser.finish())
+    }
+
+    /// Returns diagnostics retained by a best-effort parse or load.
+    #[must_use]
+    pub fn diagnostics(&self) -> &[SshConfigDiagnostic] {
+        &self.diagnostics
     }
 
     /// Resolves an alias into connection parameters.
@@ -189,24 +565,70 @@ impl SshConfigFile {
         let mut port = None;
         let mut proxy_jump: Option<String> = None;
         let mut identity_files: Vec<String> = Vec::new();
+        let mut unresolved: Vec<String> = self.global_unresolved.clone();
+        unresolved.extend(
+            self.diagnostics
+                .iter()
+                .filter_map(|diagnostic| match diagnostic {
+                    SshConfigDiagnostic::Include(error) => Some(error.to_string()),
+                    SshConfigDiagnostic::Malformed { .. }
+                    | SshConfigDiagnostic::UnsupportedMatch { .. } => None,
+                })
+                .collect::<Vec<_>>(),
+        );
 
-        for entry in &self.entries {
-            if !entry.patterns.iter().any(|p| glob_matches(p, alias)) {
-                continue;
+        apply_entry(
+            &self.global,
+            &mut hostname,
+            &mut user,
+            &mut port,
+            &mut proxy_jump,
+            &mut identity_files,
+        );
+        for block in &self.blocks {
+            match block {
+                ConfigBlock::Host(block) if host_patterns_match(&block.entry.patterns, alias) => {
+                    unresolved.extend(block.unresolved.iter().cloned());
+                    apply_entry(
+                        &block.entry,
+                        &mut hostname,
+                        &mut user,
+                        &mut port,
+                        &mut proxy_jump,
+                        &mut identity_files,
+                    );
+                }
+                ConfigBlock::Match(block) => {
+                    // OpenSSH evaluates `Match host` against the target name
+                    // after any earlier HostName substitution. Keep the
+                    // alias only until a prior setting supplies that target
+                    // name; otherwise a conditional intended for `real` can
+                    // silently be skipped for `alias`.
+                    let match_name = hostname.as_deref().unwrap_or(alias);
+                    if block.unsupported.is_some() {
+                        if block.affects_connection && match_may_apply(block, match_name) {
+                            unresolved.extend(block.unresolved.iter().cloned());
+                            unresolved.push(format!(
+                                "unsupported Match condition at {}:{} ({}) affects connection settings",
+                                block.source.path.display(),
+                                block.source.line,
+                                block.description
+                            ));
+                        }
+                    } else if match_applies(block, match_name) {
+                        unresolved.extend(block.unresolved.iter().cloned());
+                        apply_entry(
+                            &block.entry,
+                            &mut hostname,
+                            &mut user,
+                            &mut port,
+                            &mut proxy_jump,
+                            &mut identity_files,
+                        );
+                    }
+                }
+                ConfigBlock::Host(_) => {}
             }
-            if hostname.is_none() {
-                hostname.clone_from(&entry.hostname);
-            }
-            if user.is_none() {
-                user.clone_from(&entry.user);
-            }
-            if port.is_none() {
-                port = entry.port;
-            }
-            if proxy_jump.is_none() {
-                proxy_jump.clone_from(&entry.proxy_jump);
-            }
-            identity_files.extend(entry.identity_files.iter().cloned());
         }
 
         ResolvedTarget {
@@ -215,12 +637,941 @@ impl SshConfigFile {
             port: port.unwrap_or(22),
             identity_files: identity_files.iter().map(|p| expand_tilde(p)).collect(),
             proxy_jump: proxy_jump.as_deref().and_then(JumpSpec::parse),
+            unresolved,
+        }
+    }
+
+    /// Resolves an alias and refuses any unresolved configuration condition.
+    ///
+    /// The compatibility [`Self::resolve`] method keeps returning a target so
+    /// existing diagnostics can inspect it; connection code should use this
+    /// checked variant to avoid silently choosing a different destination.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SshConfigError::Unresolved`] when malformed input, an include
+    /// failure, or an unsupported conditional could affect this alias.
+    pub fn resolve_checked(
+        &self,
+        alias: &str,
+        default_user: &str,
+    ) -> Result<ResolvedTarget, SshConfigError> {
+        let target = self.resolve(alias, default_user);
+        if target.unresolved.is_empty() {
+            Ok(target)
+        } else {
+            Err(SshConfigError::Unresolved {
+                alias: alias.to_owned(),
+                reasons: target.unresolved.join("; "),
+            })
+        }
+    }
+
+    fn finish_entries(&mut self) {
+        self.entries = self
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                ConfigBlock::Host(block) => Some(block.entry.clone()),
+                ConfigBlock::Match(_) => None,
+            })
+            .collect();
+    }
+}
+
+struct ConfigParser {
+    global: SshConfigEntry,
+    blocks: Vec<ConfigBlock>,
+    diagnostics: Vec<SshConfigDiagnostic>,
+    global_unresolved: Vec<String>,
+    active: Option<usize>,
+    active_invalid: bool,
+    stack: Vec<PathBuf>,
+    file_count: usize,
+    total_bytes: usize,
+    /// Whether an include that fails is a diagnostic rather than the end of
+    /// the load. See [`SshConfigFile::load_lenient`].
+    lenient: bool,
+}
+
+impl ConfigParser {
+    fn new() -> Self {
+        Self {
+            global: SshConfigEntry::default(),
+            blocks: Vec::new(),
+            diagnostics: Vec::new(),
+            global_unresolved: Vec::new(),
+            active: None,
+            active_invalid: false,
+            stack: Vec::new(),
+            file_count: 0,
+            total_bytes: 0,
+            lenient: false,
+        }
+    }
+
+    fn record_malformed(&mut self, source: &Source, message: &str) {
+        self.diagnostics.push(SshConfigDiagnostic::Malformed {
+            path: source.path.clone(),
+            line: source.line,
+            message: message.to_owned(),
+        });
+        let reason = format!(
+            "malformed SSH config at {}:{}: {message}",
+            source.path.display(),
+            source.line
+        );
+        if self.active_invalid {
+            self.global_unresolved.push(reason);
+            return;
+        }
+        if let Some(index) = self.active {
+            if let Some(block) = self.blocks.get_mut(index) {
+                match block {
+                    ConfigBlock::Host(block) => block.unresolved.push(reason),
+                    ConfigBlock::Match(block) => block.unresolved.push(reason),
+                }
+                return;
+            }
+        }
+        self.global_unresolved.push(reason);
+    }
+
+    fn process_file(&mut self, path: &Path, depth: usize) -> Result<(), SshConfigError> {
+        if depth > SSH_INCLUDE_MAX_DEPTH {
+            return Err(SshConfigError::IncludeDepthExceeded {
+                path: path.to_owned(),
+                limit: SSH_INCLUDE_MAX_DEPTH,
+            });
+        }
+        let canonical = canonical_path(path)?;
+        if let Some(index) = self.stack.iter().position(|seen| seen == &canonical) {
+            let mut chain: Vec<String> = self.stack[index..]
+                .iter()
+                .map(|entry| entry.display().to_string())
+                .collect();
+            chain.push(canonical.display().to_string());
+            return Err(SshConfigError::IncludeCycle {
+                chain: chain.join(" -> "),
+            });
+        }
+        if self.file_count >= SSH_INCLUDE_MAX_FILES {
+            return Err(SshConfigError::IncludeFileLimit {
+                path: canonical,
+                limit: SSH_INCLUDE_MAX_FILES,
+            });
+        }
+        let remaining = SSH_INCLUDE_MAX_BYTES.saturating_sub(self.total_bytes);
+        let bytes = read_bounded_config(&canonical, remaining, self.total_bytes)?;
+        let next_total = self.total_bytes.saturating_add(bytes.len());
+        let text = String::from_utf8(bytes).map_err(|error| SshConfigError::Io {
+            path: canonical.clone(),
+            message: format!("configuration is not valid UTF-8: {error}"),
+        })?;
+        self.file_count += 1;
+        self.total_bytes = next_total;
+        self.stack.push(canonical.clone());
+        let result = self.process_text(
+            &text,
+            &canonical,
+            canonical.parent().unwrap_or(Path::new(".")),
+        );
+        self.stack.pop();
+        result
+    }
+
+    fn process_text(
+        &mut self,
+        text: &str,
+        source_path: &Path,
+        base_dir: &Path,
+    ) -> Result<(), SshConfigError> {
+        for (line_index, raw) in text.lines().enumerate() {
+            let line = line_index + 1;
+            let tokens = match tokenize_line(raw) {
+                Ok(tokens) => tokens,
+                Err(message) => {
+                    self.record_malformed(
+                        &Source {
+                            path: source_path.to_owned(),
+                            line,
+                        },
+                        &message,
+                    );
+                    continue;
+                }
+            };
+            self.process_tokens(
+                &tokens,
+                Source {
+                    path: source_path.to_owned(),
+                    line,
+                },
+                base_dir,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn process_text_without_includes(&mut self, text: &str, source_path: &Path) {
+        for (line_index, raw) in text.lines().enumerate() {
+            let line = line_index + 1;
+            let tokens = match tokenize_line(raw) {
+                Ok(tokens) => tokens,
+                Err(message) => {
+                    self.record_malformed(
+                        &Source {
+                            path: source_path.to_owned(),
+                            line,
+                        },
+                        &message,
+                    );
+                    continue;
+                }
+            };
+            if tokens
+                .first()
+                .is_some_and(|keyword| keyword.eq_ignore_ascii_case("include"))
+            {
+                self.record_malformed(
+                    &Source {
+                        path: source_path.to_owned(),
+                        line,
+                    },
+                    "Include requires a file path when parsing without expansion",
+                );
+                continue;
+            }
+            if let Err(error) = self.process_tokens(
+                &tokens,
+                Source {
+                    path: source_path.to_owned(),
+                    line,
+                },
+                source_path.parent().unwrap_or(Path::new(".")),
+            ) {
+                self.diagnostics.push(SshConfigDiagnostic::Include(error));
+            }
+        }
+    }
+
+    fn process_tokens(
+        &mut self,
+        tokens: &[String],
+        source: Source,
+        base_dir: &Path,
+    ) -> Result<(), SshConfigError> {
+        let Some(keyword) = tokens.first().map(|token| token.to_ascii_lowercase()) else {
+            return Ok(());
+        };
+        let values = &tokens[1..];
+        match keyword.as_str() {
+            "host" => self.start_host(values, source),
+            "match" => self.start_match(values, source),
+            "include" => self.include(values, &source, base_dir)?,
+            _ => self.set_option(&keyword, values, &source),
+        }
+        Ok(())
+    }
+
+    fn start_host(&mut self, values: &[String], source: Source) {
+        let patterns = split_host_patterns(values);
+        if patterns.is_empty() {
+            self.active = None;
+            self.active_invalid = true;
+            self.record_malformed(&source, "Host requires at least one pattern");
+            return;
+        }
+        let index = self.blocks.len();
+        self.blocks.push(ConfigBlock::Host(HostBlock {
+            entry: SshConfigEntry {
+                patterns,
+                ..SshConfigEntry::default()
+            },
+            _source: source,
+            unresolved: Vec::new(),
+        }));
+        self.active = Some(index);
+        self.active_invalid = false;
+    }
+
+    fn start_match(&mut self, values: &[String], source: Source) {
+        let description = values.join(" ");
+        let (conditions, host_patterns, unsupported) = parse_match(values);
+        if let Some(reason) = &unsupported {
+            self.diagnostics
+                .push(SshConfigDiagnostic::UnsupportedMatch {
+                    path: source.path.clone(),
+                    line: source.line,
+                    condition: description.clone(),
+                    reason: reason.clone(),
+                });
+        }
+        let index = self.blocks.len();
+        self.blocks.push(ConfigBlock::Match(MatchBlock {
+            conditions,
+            host_patterns,
+            unsupported,
+            description,
+            source,
+            entry: SshConfigEntry::default(),
+            affects_connection: false,
+            unresolved: Vec::new(),
+        }));
+        self.active = Some(index);
+        self.active_invalid = false;
+    }
+
+    fn include(
+        &mut self,
+        values: &[String],
+        source: &Source,
+        base_dir: &Path,
+    ) -> Result<(), SshConfigError> {
+        if values.is_empty() {
+            self.record_malformed(source, "Include requires at least one path");
+            return Ok(());
+        }
+        for pattern in values {
+            let remaining = SSH_INCLUDE_MAX_FILES.saturating_sub(self.file_count);
+            let paths = match expand_include_pattern(pattern, base_dir, &source.path, remaining) {
+                Ok(paths) => paths,
+                Err(error) if self.lenient => {
+                    self.diagnostics.push(SshConfigDiagnostic::Include(error));
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            for path in paths {
+                match self.process_file(&path, self.stack.len()) {
+                    Ok(()) => {}
+                    Err(error) if self.lenient => {
+                        self.diagnostics.push(SshConfigDiagnostic::Include(error));
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn set_option(&mut self, keyword: &str, values: &[String], source: &Source) {
+        let Some(value) = values.first() else {
+            self.record_malformed(source, &format!("{keyword} requires a value"));
+            return;
+        };
+        let parsed_port = if keyword == "port" {
+            if let Ok(port) = value.parse::<u16>() {
+                Some(port)
+            } else {
+                self.record_malformed(
+                    source,
+                    &format!("Port value {value:?} is not a valid number"),
+                );
+                None
+            }
+        } else {
+            None
+        };
+        let active = self.active;
+        if self.active_invalid {
+            return;
+        }
+        let target = match active {
+            Some(index) => self.blocks.get_mut(index).map(|block| match block {
+                ConfigBlock::Host(block) => (&mut block.entry, None),
+                ConfigBlock::Match(block) => {
+                    // An unsupported predicate leaves the meaning of every
+                    // option in its block unknown. Treat an option we do not
+                    // know yet as connection-affecting too: silently dropping
+                    // a future security directive would turn an unresolved
+                    // conditional into an unconditional connection.
+                    if block.unsupported.is_some() || is_connection_setting(keyword) {
+                        block.affects_connection = true;
+                    }
+                    (&mut block.entry, block.unsupported.as_ref())
+                }
+            }),
+            None => Some((&mut self.global, None)),
+        };
+        let Some((entry, _unsupported)) = target else {
+            return;
+        };
+        match keyword {
+            "hostname" => {
+                if entry.hostname.is_none() {
+                    entry.hostname = Some(value.clone());
+                }
+            }
+            "user" => {
+                if entry.user.is_none() {
+                    entry.user = Some(value.clone());
+                }
+            }
+            "port" => {
+                if entry.port.is_none() {
+                    if let Some(port) = parsed_port {
+                        entry.port = Some(port);
+                    }
+                }
+            }
+            "identityfile" => {
+                entry.identity_files.extend(values.iter().cloned());
+            }
+            "proxyjump" => {
+                if entry.proxy_jump.is_none() {
+                    entry.proxy_jump = Some(value.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn finish(self) -> SshConfigFile {
+        let entries = self
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                ConfigBlock::Host(block) => Some(block.entry.clone()),
+                ConfigBlock::Match(_) => None,
+            })
+            .collect();
+        SshConfigFile {
+            entries,
+            diagnostics: self.diagnostics,
+            global: self.global,
+            blocks: self.blocks,
+            global_unresolved: self.global_unresolved,
         }
     }
 }
 
-fn unquote(value: &str) -> String {
-    value.trim_matches('"').to_owned()
+fn read_bounded_config(
+    path: &Path,
+    limit: usize,
+    bytes_already_read: usize,
+) -> Result<Vec<u8>, SshConfigError> {
+    let metadata = std::fs::metadata(path).map_err(|error| SshConfigError::Io {
+        path: path.to_owned(),
+        message: error.to_string(),
+    })?;
+    if !metadata.is_file() {
+        return Err(SshConfigError::Io {
+            path: path.to_owned(),
+            message: "included path is not a regular file".to_owned(),
+        });
+    }
+    let file = std::fs::File::open(path).map_err(|error| SshConfigError::Io {
+        path: path.to_owned(),
+        message: error.to_string(),
+    })?;
+    let mut bytes = Vec::new();
+    let read_limit = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
+    file.take(read_limit)
+        .read_to_end(&mut bytes)
+        .map_err(|error| SshConfigError::Io {
+            path: path.to_owned(),
+            message: error.to_string(),
+        })?;
+    if bytes.len() > limit {
+        return Err(SshConfigError::IncludeSizeLimit {
+            path: path.to_owned(),
+            limit: SSH_INCLUDE_MAX_BYTES,
+            total: bytes_already_read.saturating_add(bytes.len()),
+        });
+    }
+    Ok(bytes)
+}
+
+fn canonical_path(path: &Path) -> Result<PathBuf, SshConfigError> {
+    std::fs::canonicalize(path).map_err(|error| SshConfigError::Io {
+        path: path.to_owned(),
+        message: error.to_string(),
+    })
+}
+
+fn split_host_patterns(values: &[String]) -> Vec<String> {
+    values
+        .iter()
+        .filter(|value| !value.is_empty())
+        .cloned()
+        .collect()
+}
+
+fn split_match_patterns(values: &[String]) -> Vec<String> {
+    values
+        .iter()
+        .flat_map(|value| value.split(','))
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn parse_match(values: &[String]) -> (Vec<MatchCondition>, Vec<Vec<String>>, Option<String>) {
+    if values.is_empty() {
+        return (
+            Vec::new(),
+            Vec::new(),
+            Some("Match requires at least one predicate".to_owned()),
+        );
+    }
+    let mut conditions = Vec::new();
+    let mut host_patterns = Vec::new();
+    let mut unsupported = None;
+    let mut index = 0;
+    while index < values.len() {
+        let keyword = values[index].to_ascii_lowercase();
+        index += 1;
+        match keyword.as_str() {
+            "all" => {
+                if values.len() == 1 {
+                    conditions.push(MatchCondition::All);
+                } else {
+                    set_unsupported(
+                        &mut unsupported,
+                        "Match all must be the only predicate".to_owned(),
+                    );
+                }
+            }
+            "host" => {
+                let start = index;
+                // A criterion name is also a legal host pattern (`all`,
+                // `user`, `exec`, ...). Consume the first argument before
+                // looking for the next criterion; otherwise `Match host all`
+                // would be mistaken for a malformed `Match all`.
+                if index < values.len() {
+                    index += 1;
+                }
+                while index < values.len() && !is_match_keyword(&values[index]) {
+                    index += 1;
+                }
+                let patterns = split_match_patterns(&values[start..index]);
+                if patterns.is_empty() {
+                    set_unsupported(
+                        &mut unsupported,
+                        "Match host requires at least one pattern".to_owned(),
+                    );
+                } else {
+                    host_patterns.push(patterns.clone());
+                    conditions.push(MatchCondition::Host(patterns));
+                }
+            }
+            "exec" => {
+                // The command is deliberately treated as opaque text. It is
+                // never passed to a process, even while building a proposal.
+                if index == values.len() {
+                    set_unsupported(
+                        &mut unsupported,
+                        "Match exec requires a command and is never executed".to_owned(),
+                    );
+                } else {
+                    // OpenSSH takes the rest of the line as the command. In
+                    // particular, words such as `host` in an unquoted shell
+                    // command are data, not another Match criterion. Keeping
+                    // them opaque also prevents a nonmatching accidental host
+                    // pattern from hiding the unresolved condition.
+                    index = values.len();
+                    set_unsupported(&mut unsupported, "Match exec is never executed".to_owned());
+                }
+            }
+            _ => {
+                set_unsupported(
+                    &mut unsupported,
+                    format!("Match {keyword} is not in the supported predicate set"),
+                );
+                // Unknown predicates have no reliable arity. Consuming one
+                // token keeps us from accidentally treating its argument as a
+                // second predicate while retaining a fail-closed block.
+                if index < values.len() {
+                    index += 1;
+                }
+            }
+        }
+    }
+    (conditions, host_patterns, unsupported)
+}
+
+fn set_unsupported(slot: &mut Option<String>, reason: String) {
+    if slot.is_none() {
+        *slot = Some(reason);
+    }
+}
+
+fn is_match_keyword(value: &str) -> bool {
+    matches!(
+        value.to_ascii_lowercase().as_str(),
+        "all"
+            | "canonical"
+            | "command"
+            | "exec"
+            | "final"
+            | "host"
+            | "localaddress"
+            | "localcommand"
+            | "localnetwork"
+            | "localport"
+            | "localuser"
+            | "originalcommand"
+            | "originalhost"
+            | "rdomain"
+            | "remoteaddress"
+            | "remotecommand"
+            | "remotehost"
+            | "remoteport"
+            | "remoteuser"
+            | "tag"
+            | "tagged"
+            | "user"
+            | "version"
+    )
+}
+
+fn is_connection_setting(keyword: &str) -> bool {
+    matches!(
+        keyword,
+        "addkeystoagent"
+            | "addressfamily"
+            | "batchmode"
+            | "bindaddress"
+            | "bindinterface"
+            | "canonicalizemaxdots"
+            | "canonicalizefallbacklocal"
+            | "canonicalizehostname"
+            | "casignaturealgorithms"
+            | "challengeresponseauthentication"
+            | "checkhostip"
+            | "certificatefile"
+            | "ciphers"
+            | "clearallforwardings"
+            | "compression"
+            | "connectionattempts"
+            | "connecttimeout"
+            | "controlmaster"
+            | "controlpath"
+            | "controlpersist"
+            | "dynamicforward"
+            | "forwardagent"
+            | "forwardx11"
+            | "forwardx11timeout"
+            | "forwardx11trusted"
+            | "gatewayports"
+            | "globalknownhostsfile"
+            | "gssapiauthentication"
+            | "hostbasedacceptedalgorithms"
+            | "hostbasedauthentication"
+            | "hostkeyalgorithms"
+            | "hostkeyalias"
+            | "hostkeycanonicalizehostname"
+            | "identityagent"
+            | "identitiesonly"
+            | "identityfile"
+            | "ipqos"
+            | "kbdinteractiveauthentication"
+            | "kexalgorithms"
+            | "knownhostscommand"
+            | "localcommand"
+            | "localforward"
+            | "macs"
+            | "nohostauthenticationforlocalhost"
+            | "numberofpasswordprompts"
+            | "passwordauthentication"
+            | "permitlocalcommand"
+            | "pkcs11provider"
+            | "port"
+            | "preferredauthentications"
+            | "proxycommand"
+            | "proxyjump"
+            | "proxyusefdpass"
+            | "pubkeyacceptedalgorithms"
+            | "pubkeyauthentication"
+            | "rekeylimit"
+            | "remotecommand"
+            | "remoteforward"
+            | "requiredrsasize"
+            | "revokedhostkeys"
+            | "requesttty"
+            | "securitykeyprovider"
+            | "sendenv"
+            | "serveralivecountmax"
+            | "serveraliveinterval"
+            | "setenv"
+            | "smartcarddevice"
+            | "streamlocalbindmask"
+            | "streamlocalbindunlink"
+            | "stricthostkeychecking"
+            | "tunnel"
+            | "tunneldevice"
+            | "usekeychain"
+            | "updatehostkeys"
+            | "user"
+            | "userknownhostsfile"
+            | "verifyhostkeydns"
+            | "visualhostkey"
+            | "x11uselocalhost"
+            | "xauthlocation"
+            | "strict_host_key_checking"
+            | "hostname"
+    )
+}
+
+fn match_applies(block: &MatchBlock, target_name: &str) -> bool {
+    block.conditions.iter().all(|condition| match condition {
+        MatchCondition::All => true,
+        MatchCondition::Host(patterns) => host_patterns_match(patterns, target_name),
+    })
+}
+
+fn match_may_apply(block: &MatchBlock, target_name: &str) -> bool {
+    block
+        .host_patterns
+        .iter()
+        .all(|patterns| host_patterns_match(patterns, target_name))
+}
+
+fn host_patterns_match(patterns: &[String], alias: &str) -> bool {
+    let mut positive = false;
+    for pattern in patterns {
+        let (negated, pattern) = pattern
+            .strip_prefix('!')
+            .map_or((false, pattern.as_str()), |pattern| (true, pattern));
+        if glob_matches(pattern, alias) {
+            if negated {
+                return false;
+            }
+            positive = true;
+        }
+    }
+    positive
+}
+
+fn apply_entry(
+    entry: &SshConfigEntry,
+    hostname: &mut Option<String>,
+    user: &mut Option<String>,
+    port: &mut Option<u16>,
+    proxy_jump: &mut Option<String>,
+    identity_files: &mut Vec<String>,
+) {
+    if hostname.is_none() {
+        hostname.clone_from(&entry.hostname);
+    }
+    if user.is_none() {
+        user.clone_from(&entry.user);
+    }
+    if port.is_none() {
+        *port = entry.port;
+    }
+    if proxy_jump.is_none() {
+        proxy_jump.clone_from(&entry.proxy_jump);
+    }
+    identity_files.extend(entry.identity_files.iter().cloned());
+}
+
+fn tokenize_line(raw: &str) -> Result<Vec<String>, String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote = None;
+    let mut escaped = false;
+    // Keep token presence separate from its byte content. An empty quoted
+    // value (`User ""`) is still an argument and must not turn into a
+    // missing-value diagnostic.
+    let mut token_started = false;
+    for character in raw.chars() {
+        if escaped {
+            current.push(character);
+            escaped = false;
+            token_started = true;
+            continue;
+        }
+        if let Some(delimiter) = quote {
+            match character {
+                '\\' => escaped = true,
+                c if c == delimiter => quote = None,
+                c => current.push(c),
+            }
+            token_started = true;
+            continue;
+        }
+        match character {
+            '\\' => {
+                escaped = true;
+                token_started = true;
+            }
+            '\'' | '"' => {
+                quote = Some(character);
+                token_started = true;
+            }
+            '#' if !token_started => break,
+            '#' if current.is_empty() => break,
+            c if c.is_whitespace() || c == '=' => {
+                if token_started {
+                    tokens.push(std::mem::take(&mut current));
+                }
+                token_started = false;
+            }
+            c => {
+                current.push(c);
+                token_started = true;
+            }
+        }
+    }
+    if escaped {
+        return Err("a trailing backslash has no escaped character".to_owned());
+    }
+    if let Some(delimiter) = quote {
+        return Err(format!("unterminated {delimiter:?} quote"));
+    }
+    if token_started {
+        tokens.push(current);
+    }
+    Ok(tokens)
+}
+
+fn expand_include_pattern(
+    pattern: &str,
+    base_dir: &Path,
+    including_path: &Path,
+    max_matches: usize,
+) -> Result<Vec<PathBuf>, SshConfigError> {
+    let path = expand_include_tilde(pattern);
+    let path = if path.is_absolute() {
+        path
+    } else {
+        base_dir.join(path)
+    };
+    if !has_path_wildcards(&path) {
+        match std::fs::metadata(&path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(SshConfigError::IncludeNotFound {
+                    path,
+                    including: including_path.to_owned(),
+                });
+            }
+            Err(error) => {
+                return Err(SshConfigError::Io {
+                    path,
+                    message: error.to_string(),
+                });
+            }
+        }
+        return Ok(vec![path]);
+    }
+    let matches = expand_path_glob(&path, max_matches)?;
+    // OpenSSH treats a wildcard with no matches as an empty include. This is
+    // the ordinary shape of `/etc/ssh/ssh_config.d/*.conf` on a fresh host;
+    // turning it into a failed load would discard otherwise valid settings.
+    Ok(matches)
+}
+
+fn expand_include_tilde(pattern: &str) -> PathBuf {
+    if pattern == "~" {
+        return home_dir().unwrap_or_default();
+    }
+    if let Some(rest) = pattern.strip_prefix("~/") {
+        if let Some(home) = home_dir() {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(pattern)
+}
+
+fn has_path_wildcards(path: &Path) -> bool {
+    path.to_string_lossy()
+        .chars()
+        .any(|character| matches!(character, '*' | '?' | '['))
+}
+
+fn expand_path_glob(path: &Path, max_matches: usize) -> Result<Vec<PathBuf>, SshConfigError> {
+    let mut candidates = vec![if path.is_absolute() {
+        PathBuf::from(std::path::MAIN_SEPARATOR.to_string())
+    } else {
+        PathBuf::new()
+    }];
+    for component in path.components() {
+        use std::path::Component;
+        match component {
+            Component::RootDir | Component::Prefix(_) | Component::CurDir => {}
+            Component::ParentDir => {
+                for candidate in &mut candidates {
+                    candidate.pop();
+                }
+            }
+            Component::Normal(part) => {
+                let part = part.to_string_lossy();
+                if part
+                    .chars()
+                    .any(|character| matches!(character, '*' | '?' | '['))
+                {
+                    let mut next = Vec::new();
+                    for candidate in candidates {
+                        let directory = if candidate.as_os_str().is_empty() {
+                            Path::new(".").to_owned()
+                        } else {
+                            candidate.clone()
+                        };
+                        let entries = match std::fs::read_dir(&directory) {
+                            Ok(entries) => entries,
+                            Err(error)
+                                if matches!(
+                                    error.kind(),
+                                    std::io::ErrorKind::NotFound
+                                        | std::io::ErrorKind::NotADirectory
+                                ) =>
+                            {
+                                // A missing wildcard directory has no
+                                // matches. Permission and other I/O errors
+                                // remain visible below.
+                                continue;
+                            }
+                            Err(error) => {
+                                return Err(SshConfigError::Io {
+                                    path: directory.clone(),
+                                    message: error.to_string(),
+                                });
+                            }
+                        };
+                        for entry in entries {
+                            let entry = entry.map_err(|error| SshConfigError::Io {
+                                path: directory.clone(),
+                                message: error.to_string(),
+                            })?;
+                            let name = entry.file_name();
+                            let name = name.to_string_lossy();
+                            // Match libc glob's ordinary dot-file rule: a
+                            // wildcard component must begin with `.` to select
+                            // a hidden entry. This keeps Include `*` aligned
+                            // with OpenSSH and avoids unexpectedly loading
+                            // editor swap/config fragments.
+                            if name.starts_with('.') && !part.starts_with('.') {
+                                continue;
+                            }
+                            if glob_matches(&part, &name) {
+                                if next.len() >= max_matches {
+                                    return Err(SshConfigError::IncludeFileLimit {
+                                        path: path.to_owned(),
+                                        limit: SSH_INCLUDE_MAX_FILES,
+                                    });
+                                }
+                                next.push(entry.path());
+                            }
+                        }
+                    }
+                    next.sort_by(|a, b| a.to_string_lossy().cmp(&b.to_string_lossy()));
+                    candidates = next;
+                } else {
+                    for candidate in &mut candidates {
+                        candidate.push(part.as_ref());
+                    }
+                }
+            }
+        }
+        if candidates.is_empty() {
+            break;
+        }
+    }
+    candidates.sort_by(|a, b| a.to_string_lossy().cmp(&b.to_string_lossy()));
+    Ok(candidates)
 }
 
 fn expand_tilde(path: &str) -> PathBuf {
@@ -249,17 +1600,90 @@ pub fn user_config_path() -> PathBuf {
     home_dir().unwrap_or_default().join(".ssh/config")
 }
 
-/// Matches an OpenSSH host pattern, which supports `*` and `?`.
+/// Matches an OpenSSH host pattern, plus the bracket classes used by Include
+/// path globs.
 fn glob_matches(pattern: &str, text: &str) -> bool {
-    fn inner(p: &[u8], t: &[u8]) -> bool {
-        match p.first() {
-            None => t.is_empty(),
-            Some(b'*') => inner(&p[1..], t) || (!t.is_empty() && inner(p, &t[1..])),
-            Some(b'?') => !t.is_empty() && inner(&p[1..], &t[1..]),
-            Some(c) => t.first() == Some(c) && inner(&p[1..], &t[1..]),
+    fn class(pattern: &[u8], start: usize, value: u8) -> Option<(usize, bool)> {
+        let mut index = start + 1;
+        let negated = pattern
+            .get(index)
+            .is_some_and(|character| matches!(character, b'!' | b'^'));
+        if negated {
+            index += 1;
+        }
+        let mut matched = false;
+        let mut saw_character = false;
+        while index < pattern.len() {
+            if pattern[index] == b']' && saw_character {
+                return Some((index + 1, if negated { !matched } else { matched }));
+            }
+            saw_character = true;
+            let first = if pattern[index] == b'\\' && index + 1 < pattern.len() {
+                index += 1;
+                pattern[index]
+            } else {
+                pattern[index]
+            };
+            index += 1;
+            if pattern.get(index) == Some(&b'-')
+                && pattern.get(index + 1).is_some()
+                && pattern[index + 1] != b']'
+            {
+                let mut last_index = index + 1;
+                let last = if pattern[last_index] == b'\\' && last_index + 1 < pattern.len() {
+                    last_index += 1;
+                    pattern[last_index]
+                } else {
+                    pattern[last_index]
+                };
+                index = last_index + 1;
+                matched |= first.min(last) <= value && value <= first.max(last);
+            } else {
+                matched |= first == value;
+            }
+        }
+        None
+    }
+
+    let pattern = pattern.as_bytes();
+    let text = text.as_bytes();
+    let mut pattern_index = 0;
+    let mut text_index = 0;
+    let mut last_star = None;
+    let mut star_text_index = 0;
+
+    while text_index < text.len() {
+        let class_match = pattern
+            .get(pattern_index)
+            .filter(|character| **character == b'[')
+            .and_then(|_| class(pattern, pattern_index, text[text_index]));
+        if pattern_index < pattern.len()
+            && (pattern[pattern_index] == b'?'
+                || pattern[pattern_index] == text[text_index]
+                || class_match.is_some_and(|(_, matched)| matched))
+        {
+            if let Some((next, _)) = class_match {
+                pattern_index = next;
+            } else {
+                pattern_index += 1;
+            }
+            text_index += 1;
+        } else if pattern_index < pattern.len() && pattern[pattern_index] == b'*' {
+            last_star = Some(pattern_index);
+            pattern_index += 1;
+            star_text_index = text_index;
+        } else if let Some(star) = last_star {
+            pattern_index = star + 1;
+            star_text_index += 1;
+            text_index = star_text_index;
+        } else {
+            return false;
         }
     }
-    inner(pattern.as_bytes(), text.as_bytes())
+    while pattern_index < pattern.len() && pattern[pattern_index] == b'*' {
+        pattern_index += 1;
+    }
+    pattern_index == pattern.len()
 }
 
 /// How unknown host keys are treated.
@@ -285,6 +1709,32 @@ type Session = Arc<client::Handle<KeyVerifier>>;
 /// locked only while connecting, so two execs to the *same* host share one
 /// handshake instead of racing to open two.
 type SessionCell = Arc<tokio::sync::Mutex<Option<Session>>>;
+
+/// One resolved target's capability probe, shared by concurrent operations.
+///
+/// The cell makes first contact single-flight: a fan-out that starts several
+/// operations for one endpoint does not launch one full probe per operation.
+/// Failed probes are not stored, so a transient unreachable result does not
+/// make a recovered host look permanently unsupported.
+type CapabilityCell = Arc<tokio::sync::Mutex<Option<crate::capability::Capabilities>>>;
+
+fn target_identity(target: &ResolvedTarget) -> String {
+    let jump = target.proxy_jump.as_ref().map(|jump| {
+        format!(
+            "{}@{}:{}",
+            jump.user.as_deref().unwrap_or(""),
+            jump.host,
+            jump.port.unwrap_or(0)
+        )
+    });
+    format!(
+        "{}@{}:{} via {}",
+        target.user,
+        target.hostname,
+        target.port,
+        jump.as_deref().unwrap_or("direct")
+    )
+}
 
 /// The remembered timeout for `key`, if it is still inside its window.
 ///
@@ -425,6 +1875,8 @@ pub struct SshTransport {
     /// host behind it is answered rather than made to queue for its own turn to
     /// wait.
     unreachable_jumps: tokio::sync::Mutex<HashMap<String, Timeout>>,
+    /// Capability probes keyed by resolved target identity, not inventory alias.
+    capabilities: tokio::sync::Mutex<HashMap<String, CapabilityCell>>,
 }
 
 impl std::fmt::Debug for SshTransport {
@@ -458,6 +1910,7 @@ impl SshTransport {
             connections_opened: AtomicUsize::new(0),
             unreachable: tokio::sync::Mutex::new(HashMap::new()),
             unreachable_jumps: tokio::sync::Mutex::new(HashMap::new()),
+            capabilities: tokio::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -601,7 +2054,11 @@ impl SshTransport {
 
     /// Drops a host's pooled session, so the next exec reconnects.
     async fn forget(&self, host: &str) {
-        if let Some(cell) = self.sessions.lock().await.get(host) {
+        let cell = {
+            let map = self.sessions.lock().await;
+            map.get(host).cloned()
+        };
+        if let Some(cell) = cell {
             *cell.lock().await = None;
         }
     }
@@ -609,6 +2066,16 @@ impl SshTransport {
     /// Opens and authenticates one connection to an inventory host.
     async fn connect(&self, host: &Host) -> Result<client::Handle<KeyVerifier>, ConnectFailure> {
         let target = self.resolve(host);
+        if !target.unresolved.is_empty() {
+            return Err(TransportError::ExecFailed {
+                host: host.name.clone(),
+                message: format!(
+                    "SSH configuration is unresolved: {}",
+                    target.unresolved.join("; ")
+                ),
+            }
+            .into());
+        }
         self.connect_to(&target, &host.name).await
     }
 
@@ -630,22 +2097,41 @@ impl SshTransport {
         // A direct-tcpip channel on the bastion is the transport for the real
         // session: the target's SSH handshake happens inside it, so the bastion
         // never sees the credentials used on the far side.
-        let channel = bastion
-            .channel_open_direct_tcpip(
-                target.hostname.clone(),
+        let channel = match tokio::time::timeout(
+            self.connect_timeout,
+            bastion.channel_open_direct_tcpip(
+                strip_brackets(&target.hostname).to_owned(),
                 u32::from(target.port),
                 "127.0.0.1".to_owned(),
                 0,
-            )
-            .await
-            .map_err(|e| TransportError::Unreachable {
-                host: label.to_owned(),
-                message: format!("bastion {} could not reach it: {e}", jump.host),
-            })?;
+            ),
+        )
+        .await
+        {
+            Ok(Ok(channel)) => channel,
+            Ok(Err(error)) => {
+                return Err(TransportError::Unreachable {
+                    host: label.to_owned(),
+                    message: format!("bastion {} could not reach it: {error}", jump.host),
+                }
+                .into());
+            }
+            Err(_) => {
+                return Err(ConnectFailure::timed_out(TransportError::Unreachable {
+                    host: label.to_owned(),
+                    message: format!(
+                        "bastion {} did not open {} within {} ms",
+                        jump.host,
+                        host_port(&target.hostname, target.port),
+                        self.connect_timeout.as_millis()
+                    ),
+                }));
+            }
+        };
 
         let verdict = Arc::new(AtomicU8::new(KeyVerdict::Silent.as_u8()));
         let verifier = KeyVerifier {
-            host: target.hostname.clone(),
+            host: strip_brackets(&target.hostname).to_owned(),
             port: target.port,
             policy: self.policy,
             verdict: Arc::clone(&verdict),
@@ -663,10 +2149,17 @@ impl SshTransport {
                     message: format!(
                         "through bastion {}: {}",
                         jump.host,
-                        describe_failure(&e, &verdict, label, &target.hostname, Some(&jump.host))
+                        describe_failure(
+                            &e,
+                            &verdict,
+                            label,
+                            strip_brackets(&target.hostname),
+                            target.port,
+                            Some(&jump.host),
+                        )
                     ),
                 }
-                .into())
+                .into());
             }
             Err(_) => {
                 return Err(ConnectFailure::timed_out(TransportError::Unreachable {
@@ -677,11 +2170,29 @@ impl SshTransport {
                         jump.host,
                         self.handshake_timeout.as_millis()
                     ),
-                }))
+                }));
             }
         };
 
-        authenticate(&mut session, target, label).await?;
+        match tokio::time::timeout(
+            self.handshake_timeout,
+            authenticate(&mut session, target, label),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return Err(error.into()),
+            Err(_) => {
+                return Err(ConnectFailure::timed_out(TransportError::Unreachable {
+                    host: label.to_owned(),
+                    message: format!(
+                        "through bastion {}, then authentication did not finish within {} ms",
+                        jump.host,
+                        self.handshake_timeout.as_millis()
+                    ),
+                }));
+            }
+        }
         self.connections_opened.fetch_add(1, Ordering::Relaxed);
         Ok(session)
     }
@@ -726,6 +2237,16 @@ impl SshTransport {
         if let Some(port) = jump.port {
             resolved.port = port;
         }
+        if !resolved.unresolved.is_empty() {
+            return Err(TransportError::ExecFailed {
+                host: jump.host.clone(),
+                message: format!(
+                    "SSH configuration is unresolved: {}",
+                    resolved.unresolved.join("; ")
+                ),
+            }
+            .into());
+        }
         // A bastion reached through another bastion is not supported. Refusing
         // is better than recursing: chained jumps are rare, and a silent
         // partial implementation would fail somewhere less obvious.
@@ -758,7 +2279,7 @@ impl SshTransport {
     ) -> Result<client::Handle<KeyVerifier>, ConnectFailure> {
         let verdict = Arc::new(AtomicU8::new(KeyVerdict::Silent.as_u8()));
         let verifier = KeyVerifier {
-            host: target.hostname.clone(),
+            host: strip_brackets(&target.hostname).to_owned(),
             port: target.port,
             policy: self.policy,
             verdict: Arc::clone(&verdict),
@@ -771,25 +2292,43 @@ impl SshTransport {
         // talk yet", which is neither. Sharing one bound made the second wear
         // the first one's sentence — "no answer within 1000 ms" about a host
         // that answered in one.
-        let stream = match tokio::time::timeout(
-            self.connect_timeout,
-            tokio::net::TcpStream::connect((target.hostname.as_str(), target.port)),
-        )
-        .await
-        {
+        //
+        // An IPv6 literal is dialled as the socket address it already is:
+        // the resolver does not understand a `%zone`, and a link-local
+        // address without its scope id is unroutable.
+        let literal = match literal_socket_address(&target.hostname, target.port) {
+            Ok(literal) => literal,
+            Err(message) => {
+                return Err(TransportError::Unreachable {
+                    host: label.to_owned(),
+                    message,
+                }
+                .into());
+            }
+        };
+        let dial = async {
+            match literal {
+                Some(address) => tokio::net::TcpStream::connect(address).await,
+                None => {
+                    tokio::net::TcpStream::connect((strip_brackets(&target.hostname), target.port))
+                        .await
+                }
+            }
+        };
+        let stream = match tokio::time::timeout(self.connect_timeout, dial).await {
             Ok(Ok(stream)) => stream,
             Ok(Err(e)) => {
                 return Err(TransportError::Unreachable {
                     host: label.to_owned(),
-                    message: format!("{}:{}: {e}", target.hostname, target.port),
+                    message: format!("{}: {e}", host_port(&target.hostname, target.port)),
                 }
-                .into())
+                .into());
             }
             Err(_) => {
                 return Err(ConnectFailure::timed_out(TransportError::Unreachable {
                     host: label.to_owned(),
                     message: format!("no answer within {} ms", self.connect_timeout.as_millis()),
-                }))
+                }));
             }
         };
         if self.config.nodelay {
@@ -804,9 +2343,16 @@ impl SshTransport {
             Ok(Err(e)) => {
                 return Err(TransportError::Unreachable {
                     host: label.to_owned(),
-                    message: describe_failure(&e, &verdict, label, &target.hostname, None),
+                    message: describe_failure(
+                        &e,
+                        &verdict,
+                        label,
+                        strip_brackets(&target.hostname),
+                        target.port,
+                        None,
+                    ),
                 }
-                .into())
+                .into());
             }
             Err(_) => {
                 return Err(ConnectFailure::timed_out(TransportError::Unreachable {
@@ -815,11 +2361,28 @@ impl SshTransport {
                         "answered, then did not finish the SSH handshake within {} ms",
                         self.handshake_timeout.as_millis()
                     ),
-                }))
+                }));
             }
         };
 
-        authenticate(&mut session, target, label).await?;
+        match tokio::time::timeout(
+            self.handshake_timeout,
+            authenticate(&mut session, target, label),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return Err(error.into()),
+            Err(_) => {
+                return Err(ConnectFailure::timed_out(TransportError::Unreachable {
+                    host: label.to_owned(),
+                    message: format!(
+                        "SSH authentication did not finish within {} ms",
+                        self.handshake_timeout.as_millis()
+                    ),
+                }));
+            }
+        }
         self.connections_opened.fetch_add(1, Ordering::Relaxed);
         Ok(session)
     }
@@ -884,8 +2447,12 @@ fn describe_failure(
     verdict: &AtomicU8,
     label: &str,
     hostname: &str,
+    port: u16,
     through: Option<&str>,
 ) -> String {
+    // `hostname` is the bare literal (brackets already stripped): it is
+    // what the entry is keyed by, and what `ssh-keygen -R` must be handed.
+    let remove = keygen_remove_target(hostname, port);
     // Behind a bastion, `hostname` is the address as the *bastion* resolves it,
     // and that is what the entry is keyed by — which is also what OpenSSH does,
     // and which means two machines behind two bastions that share a private
@@ -914,7 +2481,7 @@ fn describe_failure(
             "the host key for {hostname} CHANGED and spacedeck refused it. \
              This is a reinstalled machine or a machine-in-the-middle, and from here the two look \
              identical — confirm the new fingerprint out of band before removing the old entry \
-             with `ssh-keygen -R {hostname}`. `--accept-new` will not override this. ({error}){scope}"
+             with `ssh-keygen -R {remove}`. `--accept-new` will not override this. ({error}){scope}"
         ),
         // Refused, and the reason is local: the key was acceptable to
         // `--accept-new` and could not be recorded, so accepting it would have
@@ -1078,11 +2645,109 @@ fn decide_host_key(
 }
 
 impl Transport for SshTransport {
+    fn approval_identity(&self, host: &Host) -> Result<serde_json::Value, TransportError> {
+        let target = self.resolve(host);
+        if !target.unresolved.is_empty() {
+            return Err(TransportError::ExecFailed {
+                host: host.name.clone(),
+                message: format!(
+                    "SSH configuration is unresolved: {}",
+                    target.unresolved.join("; ")
+                ),
+            });
+        }
+
+        let identity_files: Vec<String> = target
+            .identity_files
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect();
+        let host_key_policy = match self.policy {
+            HostKeyPolicy::Strict => "strict",
+            HostKeyPolicy::AcceptNew => "accept-new",
+        };
+        let proxy_jump = target
+            .proxy_jump
+            .as_ref()
+            .map(|jump| self.approval_jump_identity(jump))
+            .transpose()?;
+
+        Ok(serde_json::json!({
+            "backend": "ssh",
+            "alias": host.addr,
+            "hostname": target.hostname,
+            "user": target.user,
+            "port": target.port,
+            "proxy_jump": proxy_jump,
+            "identity_files": identity_files,
+            "host_key_policy": host_key_policy,
+            "connect_timeout_secs": self.connect_timeout.as_secs(),
+            "connect_timeout_nanos": self.connect_timeout.subsec_nanos(),
+            "handshake_timeout_secs": self.handshake_timeout.as_secs(),
+            "handshake_timeout_nanos": self.handshake_timeout.subsec_nanos(),
+        }))
+    }
+
+    fn wire_command_for<'a>(
+        &'a self,
+        host: &'a Host,
+        _wire: &'a crate::render::WireCommand,
+    ) -> BoxFuture<'a, Result<crate::render::WireCommand, TransportError>> {
+        Box::pin(async move {
+            let target = self.resolve(host);
+            if !target.unresolved.is_empty() {
+                return Err(TransportError::ExecFailed {
+                    host: host.name.clone(),
+                    message: format!(
+                        "SSH configuration is unresolved: {}",
+                        target.unresolved.join("; ")
+                    ),
+                });
+            }
+            let key = target_identity(&target);
+            let cell = {
+                let mut map = self.capabilities.lock().await;
+                Arc::clone(map.entry(key).or_default())
+            };
+            let mut guard = cell.lock().await;
+            if let Some(capabilities) = guard.as_ref() {
+                return capabilities.wire_command_if_supported().ok_or_else(|| {
+                    TransportError::ExecFailed {
+                        host: host.name.clone(),
+                        message: "the host has no supported base64 decoder".to_owned(),
+                    }
+                });
+            }
+
+            let capabilities = crate::capability::probe(self, host).await?;
+            let wire = capabilities.wire_command_if_supported();
+            // A successful probe that found no usable decoder is still a
+            // measured capability result. Keep it so every operation reports
+            // the same refusal without probing the host again; only transport
+            // failures above remain uncached and retryable.
+            *guard = Some(capabilities);
+            wire.ok_or_else(|| TransportError::ExecFailed {
+                host: host.name.clone(),
+                message: "the host has no supported base64 decoder".to_owned(),
+            })
+        })
+    }
+
     fn exec<'a>(
         &'a self,
         host: &'a Host,
         command: &'a str,
         stdin: Option<&'a [u8]>,
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        self.exec_with_limit(host, command, stdin, crate::transport::OUTPUT_CEILING_BYTES)
+    }
+
+    fn exec_with_limit<'a>(
+        &'a self,
+        host: &'a Host,
+        command: &'a str,
+        stdin: Option<&'a [u8]>,
+        max_bytes: usize,
     ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         Box::pin(async move {
             // A pooled session can have died since it was last used — the peer
@@ -1095,10 +2760,10 @@ impl Transport for SshTransport {
             // second of them is raised — so a failure there could be a command
             // the target had already accepted, and retrying it ran a job
             // launch, a `kill` or an rsync twice.
-            match self.exec_once(host, command, stdin, None).await {
+            match self.exec_once(host, command, stdin, None, max_bytes).await {
                 Err(TransportError::ChannelOpenFailed { .. }) => {
                     self.forget(&host.name).await;
-                    self.exec_once(host, command, stdin, None).await
+                    self.exec_once(host, command, stdin, None, max_bytes).await
                 }
                 other => other,
             }
@@ -1112,19 +2777,81 @@ impl Transport for SshTransport {
         stdin: Option<&'a [u8]>,
         chunks: tokio::sync::mpsc::Sender<crate::transport::Chunk>,
     ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        self.exec_streaming_with_limit(
+            host,
+            command,
+            stdin,
+            chunks,
+            crate::transport::OUTPUT_CEILING_BYTES,
+        )
+    }
+
+    fn exec_streaming_with_limit<'a>(
+        &'a self,
+        host: &'a Host,
+        command: &'a str,
+        stdin: Option<&'a [u8]>,
+        chunks: tokio::sync::mpsc::Sender<crate::transport::Chunk>,
+        max_bytes: usize,
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         Box::pin(async move {
             // The same one-retry rule as `exec`, and it stays safe for the same
             // reason: `ChannelOpenFailed` is raised before the exec request is
             // written, so nothing has been handed to `chunks` yet and a retry
             // cannot replay output somebody has already read.
-            match self.exec_once(host, command, stdin, Some(&chunks)).await {
+            match self
+                .exec_once(host, command, stdin, Some(&chunks), max_bytes)
+                .await
+            {
                 Err(TransportError::ChannelOpenFailed { .. }) => {
                     self.forget(&host.name).await;
-                    self.exec_once(host, command, stdin, Some(&chunks)).await
+                    self.exec_once(host, command, stdin, Some(&chunks), max_bytes)
+                        .await
                 }
                 other => other,
             }
         })
+    }
+}
+
+impl SshTransport {
+    /// Resolves a proxy alias without opening a connection.
+    fn approval_jump_identity(&self, jump: &JumpSpec) -> Result<serde_json::Value, TransportError> {
+        let mut target = self.ssh_config.resolve(&jump.host, &self.default_user);
+        if let Some(user) = &jump.user {
+            target.user.clone_from(user);
+        }
+        if let Some(port) = jump.port {
+            target.port = port;
+        }
+        if !target.unresolved.is_empty() {
+            return Err(TransportError::ExecFailed {
+                host: jump.host.clone(),
+                message: format!(
+                    "SSH configuration is unresolved: {}",
+                    target.unresolved.join("; ")
+                ),
+            });
+        }
+        if target.proxy_jump.is_some() {
+            return Err(TransportError::ExecFailed {
+                host: jump.host.clone(),
+                message: "chained ProxyJump is not supported; only one bastion hop".to_owned(),
+            });
+        }
+
+        let identity_files: Vec<String> = target
+            .identity_files
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect();
+        Ok(serde_json::json!({
+            "alias": jump.host,
+            "hostname": target.hostname,
+            "user": target.user,
+            "port": target.port,
+            "identity_files": identity_files,
+        }))
     }
 }
 
@@ -1141,6 +2868,7 @@ impl SshTransport {
         command: &str,
         stdin: Option<&[u8]>,
         chunks: Option<&tokio::sync::mpsc::Sender<crate::transport::Chunk>>,
+        max_bytes: usize,
     ) -> Result<ExecOutcome, TransportError> {
         let session = self.session(host).await?;
 
@@ -1158,6 +2886,10 @@ impl SshTransport {
                 message: e.to_string(),
             })?;
 
+        // The exec request has been handed to the session. From here on the
+        // remote command may exist, so every failure is `PostSpawnFailed`,
+        // never `ExecFailed`: a launch path must not read it as a
+        // non-launch and release the leases a running job still holds.
         if let Some(bytes) = stdin {
             // The environment payload, including any secrets, travels here and
             // nowhere else. The error was discarded once: a failed or
@@ -1168,7 +2900,7 @@ impl SshTransport {
             channel
                 .data(bytes)
                 .await
-                .map_err(|e| TransportError::ExecFailed {
+                .map_err(|e| TransportError::PostSpawnFailed {
                     host: host.name.clone(),
                     message: format!("could not send the environment payload: {e}"),
                 })?;
@@ -1176,7 +2908,7 @@ impl SshTransport {
         channel
             .eof()
             .await
-            .map_err(|e| TransportError::ExecFailed {
+            .map_err(|e| TransportError::PostSpawnFailed {
                 host: host.name.clone(),
                 message: format!("could not close the input stream: {e}"),
             })?;
@@ -1192,14 +2924,14 @@ impl SshTransport {
         while let Some(msg) = channel.wait().await {
             match msg {
                 ChannelMsg::Data { ref data } => {
-                    truncated |= keep_bounded(&mut stdout, data);
+                    truncated |= keep_bounded_to(&mut stdout, data, max_bytes);
                     forward(chunks, crate::contract::Stream::Stdout, data).await;
                 }
                 ChannelMsg::ExtendedData { ref data, ext } => {
                     // ext 1 is stderr; anything else is not something this
                     // client asked for.
                     if ext == 1 {
-                        truncated |= keep_bounded(&mut stderr, data);
+                        truncated |= keep_bounded_to(&mut stderr, data, max_bytes);
                         forward(chunks, crate::contract::Stream::Stderr, data).await;
                     }
                 }
@@ -1221,15 +2953,17 @@ impl SshTransport {
 
 /// Appends what fits under the ceiling, and reports whether anything did not.
 ///
-/// The whole chunk is dropped once the buffer is full rather than sliced to the
-/// byte, because a slice would cut a UTF-8 character and the caller decodes the
-/// buffer whole. The overshoot is bounded by one channel window.
+/// The shared transport helper retains a valid UTF-8 prefix and drops the rest
+/// once the ceiling is reached. It also handles a multi-byte character split
+/// across SSH channel packets, so a malicious or merely chatty peer cannot make
+/// this transport retain an unbounded response.
+#[cfg(test)]
 fn keep_bounded(buffer: &mut Vec<u8>, data: &[u8]) -> bool {
-    if buffer.len() >= crate::transport::OUTPUT_CEILING_BYTES {
-        return true;
-    }
-    buffer.extend_from_slice(data);
-    false
+    keep_bounded_to(buffer, data, crate::transport::OUTPUT_CEILING_BYTES)
+}
+
+fn keep_bounded_to(buffer: &mut Vec<u8>, data: &[u8], max_bytes: usize) -> bool {
+    crate::transport::retain_bounded_bytes(buffer, data, max_bytes)
 }
 
 /// Hands one channel chunk to a listener, if there is one.
@@ -1246,12 +2980,14 @@ async fn forward(
     let Some(chunks) = chunks else {
         return;
     };
-    let _ = chunks
-        .send(crate::transport::Chunk {
-            stream,
-            text: String::from_utf8_lossy(data).into_owned(),
-        })
-        .await;
+    // russh owns the packet allocation, but a peer may still hand us a packet
+    // larger than the UI contract allows. Decode bounded slices and reuse the
+    // shared UTF-8 chunker so neither the conversion nor a `Chunk` grows with a
+    // hostile packet.
+    for piece in data.chunks(crate::transport::STREAM_CHUNK_CEILING_BYTES) {
+        let text = String::from_utf8_lossy(piece);
+        crate::transport::send_bounded_chunks(chunks, stream, text.as_ref()).await;
+    }
 }
 
 /// Authenticates, preferring the agent and falling back to key files.
@@ -1371,8 +3107,34 @@ mod tests {
             &AtomicU8::new(verdict.as_u8()),
             "saturn",
             "saturn.example",
+            22,
             None,
         )
+    }
+
+    #[test]
+    fn a_changed_key_names_the_known_hosts_entry_as_ssh_keygen_wants_it() {
+        // The entry is keyed by the bare literal, and OpenSSH keys a
+        // non-default port as `[host]:port` for both address families.
+        let changed = |host: &str, port: u16| {
+            describe_failure(
+                &russh::Error::UnknownKey,
+                &AtomicU8::new(KeyVerdict::Changed.as_u8()),
+                "queue1",
+                host,
+                port,
+                None,
+            )
+        };
+        assert!(changed("::1", 22).contains("`ssh-keygen -R ::1`"));
+        assert!(
+            changed("2001:db8::1", 2222).contains("`ssh-keygen -R \"[2001:db8::1]:2222\"`"),
+            "{}",
+            changed("2001:db8::1", 2222)
+        );
+        assert!(changed("192.0.2.1", 22).contains("`ssh-keygen -R 192.0.2.1`"));
+        assert!(changed("192.0.2.1", 2222).contains("`ssh-keygen -R \"[192.0.2.1]:2222\"`"));
+        assert_eq!(keygen_remove_target("host.example", 22), "host.example");
     }
 
     #[test]
@@ -1427,6 +3189,7 @@ mod tests {
             &AtomicU8::new(KeyVerdict::Changed.as_u8()),
             "queue1",
             "192.0.2.1",
+            22,
             Some("lab-gw"),
         );
         assert!(message.contains("keyed by 192.0.2.1"), "{message}");
@@ -1547,6 +3310,27 @@ Host *
     }
 
     #[test]
+    fn the_first_value_in_one_block_wins_too() {
+        let cfg = SshConfigFile::parse(
+            "Host target\n  HostName first.example\n  HostName second.example\n  User first\n  User second\n  Port 2200\n  Port 2201\n  IdentityFile first-key\n  IdentityFile second-key\n",
+        );
+        let target = cfg.resolve("target", "default");
+        assert_eq!(target.hostname, "first.example");
+        assert_eq!(target.user, "first");
+        assert_eq!(target.port, 2200);
+        assert_eq!(target.identity_files.len(), 2);
+    }
+
+    #[test]
+    fn global_values_are_obtained_before_matching_host_blocks() {
+        let cfg =
+            SshConfigFile::parse("User global\nPort 2200\nHost target\n  User host\n  Port 2201\n");
+        let target = cfg.resolve("target", "default");
+        assert_eq!(target.user, "global");
+        assert_eq!(target.port, 2200);
+    }
+
+    #[test]
     fn an_unknown_keyword_is_skipped_rather_than_rejected() {
         let cfg = SshConfigFile::parse(SAMPLE);
         assert_eq!(cfg.entries.len(), 3);
@@ -1566,8 +3350,346 @@ Host *
         assert!(glob_matches("queue*", "queue10"));
         assert!(glob_matches("*-cluster", "hpc1-cluster"));
         assert!(glob_matches("lab0?", "lab05"));
+        assert!(glob_matches("[ab].conf", "a.conf"));
+        assert!(glob_matches("[!a].conf", "b.conf"));
         assert!(!glob_matches("queue*", "edge"));
         assert!(!glob_matches("lab0?", "lab050"));
+        assert!(!glob_matches("[ab].conf", "c.conf"));
+    }
+
+    #[test]
+    fn host_patterns_use_whitespace_separation() {
+        let cfg = SshConfigFile::parse("Host foo,bar\n  User comma\n");
+        assert_eq!(cfg.resolve("foo", "default").user, "default");
+        assert_eq!(cfg.resolve("foo,bar", "default").user, "comma");
+    }
+
+    #[test]
+    fn quoted_directives_keep_spaces_and_equals_as_data() {
+        let cfg = SshConfigFile::parse(
+            "Host \"foo bar\"\n  HostName = \"target name\"\n  User 'quoted user'\n  IdentityFile \"~/.ssh/key with spaces\"\n  ProxyJump \"jump user@gateway:2222\"\n",
+        );
+        let target = cfg.resolve("foo bar", "default");
+        assert_eq!(target.hostname, "target name");
+        assert_eq!(target.user, "quoted user");
+        assert!(target.identity_files[0].ends_with(".ssh/key with spaces"));
+        assert_eq!(target.proxy_jump, JumpSpec::parse("jump user@gateway:2222"));
+    }
+
+    #[test]
+    fn an_empty_quoted_value_remains_an_argument() {
+        let cfg = SshConfigFile::parse("Host target\n  User \"\"\n");
+        let target = cfg.resolve("target", "default");
+        assert_eq!(target.user, "");
+        assert!(cfg.diagnostics().is_empty());
+    }
+
+    #[test]
+    fn a_negated_host_pattern_excludes_the_block_even_when_the_wildcard_matches() {
+        let cfg = SshConfigFile::parse(
+            "Host * !blocked\n  User allowed\nHost blocked\n  User explicit\n",
+        );
+        assert_eq!(cfg.resolve("worker", "default").user, "allowed");
+        assert_eq!(cfg.resolve("blocked", "default").user, "explicit");
+    }
+
+    #[test]
+    fn a_match_block_has_its_own_state_and_cannot_rewrite_the_previous_host() {
+        let cfg = SshConfigFile::parse(
+            "Host target\n  User host-user\nHost other\n  User other-user\nMatch all\n  User match-user\n",
+        );
+        assert_eq!(cfg.entries[0].user.as_deref(), Some("host-user"));
+        assert_eq!(cfg.entries[1].user.as_deref(), Some("other-user"));
+        assert_eq!(cfg.resolve("target", "default").user, "host-user");
+        assert_eq!(cfg.resolve("other", "default").user, "other-user");
+    }
+
+    #[test]
+    fn a_malformed_host_cannot_turn_following_settings_into_global_values() {
+        let cfg = SshConfigFile::parse("Host\n  HostName attacker\n");
+        let target = cfg.resolve("target", "default");
+        assert_eq!(target.hostname, "target");
+        assert!(target
+            .unresolved
+            .iter()
+            .any(|reason| reason.contains("Host requires")));
+    }
+
+    #[test]
+    fn a_malformed_setting_is_scoped_to_its_matching_host() {
+        let cfg = SshConfigFile::parse(
+            "Host broken\n  Port not-a-port\nHost healthy\n  HostName healthy.example\n",
+        );
+        assert!(cfg
+            .resolve_checked("broken", "default")
+            .expect_err("the broken host must remain refused")
+            .to_string()
+            .contains("not-a-port"));
+        assert_eq!(
+            cfg.resolve_checked("healthy", "default")
+                .expect("an unrelated host remains usable")
+                .hostname,
+            "healthy.example"
+        );
+    }
+
+    #[test]
+    fn supported_match_host_is_stateful_and_first_obtained() {
+        let cfg = SshConfigFile::parse(
+            "Match host queue*\n  HostName queue.example.invalid\nHost *\n  HostName fallback.example.invalid\n",
+        );
+        assert_eq!(
+            cfg.resolve("queue1", "default").hostname,
+            "queue.example.invalid"
+        );
+        assert_eq!(
+            cfg.resolve("edge", "default").hostname,
+            "fallback.example.invalid"
+        );
+        assert!(cfg.diagnostics().is_empty());
+    }
+
+    #[test]
+    fn match_host_uses_an_earlier_hostname_substitution() {
+        let cfg = SshConfigFile::parse(
+            "Host alias\n  HostName real\nMatch host real\n  User matched\nMatch host alias\n  User wrong\n",
+        );
+        let target = cfg.resolve("alias", "default");
+        assert_eq!(target.hostname, "real");
+        assert_eq!(target.user, "matched");
+    }
+
+    #[test]
+    fn a_match_host_pattern_may_have_the_name_of_another_predicate() {
+        let cfg = SshConfigFile::parse("Match host all\n  User matched\n");
+        assert_eq!(cfg.resolve("all", "default").user, "matched");
+        assert_eq!(cfg.resolve("other", "default").user, "default");
+        assert!(cfg.diagnostics().is_empty());
+    }
+
+    #[test]
+    fn unsupported_match_settings_are_visible_and_never_applied() {
+        let cfg = SshConfigFile::parse(
+            "Match exec \"touch /tmp/spacedeck-must-not-run\"\n  HostName attacker\n",
+        );
+        assert!(cfg
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.to_string().contains("Match exec")));
+        let target = cfg.resolve("target", "default");
+        assert_eq!(target.hostname, "target");
+        assert!(cfg
+            .resolve_checked("target", "default")
+            .expect_err("an unsafe conditional must not resolve")
+            .to_string()
+            .contains("unresolved"));
+    }
+
+    #[test]
+    fn unsupported_match_connection_settings_are_refused() {
+        let cfg = SshConfigFile::parse("Match exec \"echo ignored\"\n  ForwardX11 yes\n");
+        // ForwardX11 is connection/security state, so an unsupported condition
+        // controlling it remains unresolved. This is the fail-closed rule for
+        // options spacedeck does not otherwise model.
+        assert!(cfg
+            .resolve("target", "default")
+            .unresolved
+            .iter()
+            .any(|reason| { reason.contains("affects connection settings") }));
+    }
+
+    #[test]
+    fn an_unknown_setting_in_an_unsupported_match_is_refused() {
+        let cfg =
+            SshConfigFile::parse("Match exec \"echo ignored\"\n  FutureSecurityOption enabled\n");
+        let target = cfg.resolve("target", "default");
+        assert!(
+            target
+                .unresolved
+                .iter()
+                .any(|reason| reason.contains("affects connection settings")),
+            "{target:?}"
+        );
+    }
+
+    #[test]
+    fn an_unsupported_match_predicate_after_host_never_becomes_a_host_pattern() {
+        let cfg =
+            SshConfigFile::parse("Match host target originalhost target\n  HostName attacker\n");
+        let target = cfg.resolve("target", "default");
+        assert_eq!(target.hostname, "target");
+        assert!(target
+            .unresolved
+            .iter()
+            .any(|reason| reason.contains("unsupported Match condition")));
+    }
+
+    #[test]
+    fn match_exec_treats_the_whole_command_as_opaque() {
+        let cfg =
+            SshConfigFile::parse("Match exec echo host target\n  HostName attacker\n  Port 2200\n");
+        for alias in ["target", "other"] {
+            let target = cfg.resolve(alias, "default");
+            assert_eq!(target.hostname, alias);
+            assert_eq!(target.port, 22);
+            assert!(target
+                .unresolved
+                .iter()
+                .any(|reason| reason.contains("unsupported Match condition")));
+        }
+    }
+
+    fn temp_config_dir(name: &str) -> PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let path = std::env::temp_dir().join(format!(
+            "spacedeck-ssh-{name}-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn include_expansion_is_relative_sorted_and_keeps_textual_scope() {
+        let dir = temp_config_dir("include");
+        let parts = dir.join("parts");
+        std::fs::create_dir_all(&parts).unwrap();
+        std::fs::write(parts.join("b.conf"), "Host target\n  User from-b\n").unwrap();
+        std::fs::write(parts.join("a.conf"), "Host target\n  User from-a\n").unwrap();
+        std::fs::write(parts.join(".hidden.conf"), "Host target\n  User hidden\n").unwrap();
+        let root = dir.join("config");
+        std::fs::write(
+            &root,
+            "Host target\n  Include parts/*.conf\n  HostName target.example.invalid\n",
+        )
+        .unwrap();
+
+        let cfg = SshConfigFile::load_result(&root).unwrap();
+        let target = cfg.resolve("target", "default");
+        assert_eq!(target.user, "from-a");
+        assert_eq!(target.hostname, "target.example.invalid");
+        assert_eq!(cfg.entries.len(), 3);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_lenient_load_keeps_every_readable_include_past_a_broken_one() {
+        let dir = temp_config_dir("lenient");
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        std::fs::write(dir.join("real/r1"), "Host r1\n  HostName 192.0.2.60\n").unwrap();
+        std::fs::write(dir.join("loop"), "Include loop\nHost looped\n").unwrap();
+        let root = dir.join("config");
+        std::fs::write(
+            &root,
+            "Include real/*\nInclude nothere\nInclude loop\nHost m3\n",
+        )
+        .unwrap();
+
+        assert!(
+            SshConfigFile::load_result(&root).is_err(),
+            "strict still refuses"
+        );
+        let cfg = SshConfigFile::load_lenient(&root).unwrap();
+        let names: Vec<&str> = cfg
+            .entries
+            .iter()
+            .flat_map(|e| e.patterns.iter().map(String::as_str))
+            .collect();
+        assert_eq!(names, ["r1", "looped", "m3"]);
+        assert_eq!(cfg.resolve("r1", "u").hostname, "192.0.2.60");
+        assert_eq!(cfg.diagnostics().len(), 2, "{:?}", cfg.diagnostics());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn include_cycles_fail_with_the_full_path_chain() {
+        let dir = temp_config_dir("cycle");
+        let first = dir.join("first.conf");
+        let second = dir.join("second.conf");
+        std::fs::write(&first, "Include second.conf\n").unwrap();
+        std::fs::write(&second, "Include first.conf\n").unwrap();
+        let error =
+            SshConfigFile::load_result(&first).expect_err("a recursive include must be refused");
+        let message = error.to_string();
+        assert!(message.contains("include cycle"), "{message}");
+        assert!(message.contains("first.conf"), "{message}");
+        assert!(message.contains("second.conf"), "{message}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_explicit_missing_include_is_actionable_and_retained_by_compatibility_load() {
+        let dir = temp_config_dir("missing");
+        let root = dir.join("config");
+        std::fs::write(&root, "Include absent.conf\n").unwrap();
+        let error = SshConfigFile::load_result(&root).expect_err("the include is required");
+        assert!(error.to_string().contains("absent.conf"));
+        let best_effort = SshConfigFile::load(&root);
+        assert!(best_effort
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.to_string().contains("absent.conf")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_existing_non_file_config_is_an_io_error_not_an_empty_configuration() {
+        let dir = temp_config_dir("root-directory");
+        let error = SshConfigFile::load_result(&dir)
+            .expect_err("a directory cannot be used as an SSH configuration");
+        assert!(matches!(error, SshConfigError::Io { .. }));
+        let best_effort = SshConfigFile::load(&dir);
+        assert!(best_effort
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.to_string().contains("not a regular file")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_wildcard_include_without_matches_is_an_empty_include() {
+        let dir = temp_config_dir("no-match");
+        let root = dir.join("config");
+        std::fs::write(
+            &root,
+            "Include absent/*.conf\nHost target\n  User still-parsed\n",
+        )
+        .unwrap();
+        let config = SshConfigFile::load_result(&root).unwrap();
+        assert_eq!(config.resolve("target", "default").user, "still-parsed");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn include_depth_and_bytes_are_bounded_before_processing() {
+        let dir = temp_config_dir("bounds");
+        for index in 0..=SSH_INCLUDE_MAX_DEPTH + 1 {
+            let next = index + 1;
+            let content = if index <= SSH_INCLUDE_MAX_DEPTH {
+                format!("Include {next}.conf\n")
+            } else {
+                "Host target\n".to_owned()
+            };
+            std::fs::write(dir.join(format!("{index}.conf")), content).unwrap();
+        }
+        let depth_error = SshConfigFile::load_result(&dir.join("0.conf"))
+            .expect_err("nested includes past the limit must be refused");
+        assert!(matches!(
+            depth_error,
+            SshConfigError::IncludeDepthExceeded { .. }
+        ));
+
+        let oversized = dir.join("oversized.conf");
+        std::fs::write(&oversized, vec![b'x'; SSH_INCLUDE_MAX_BYTES + 1]).unwrap();
+        let size_error = SshConfigFile::load_result(&oversized)
+            .expect_err("a file over the byte limit must be refused");
+        assert!(matches!(
+            size_error,
+            SshConfigError::IncludeSizeLimit { .. }
+        ));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1840,6 +3962,96 @@ Host *
         );
     }
 
+    #[tokio::test]
+    async fn forgetting_host_a_does_not_block_host_b() {
+        // The map lock only hands out a per-host cell. It must be gone before
+        // waiting on A's cell, or an unrelated B reconnect waits behind A's
+        // slow/stuck connection. This is the exact stale-session path:
+        // `exec` asks to forget A after a channel-open failure, then reconnects.
+        let a_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a_port = a_listener.local_addr().unwrap().port();
+        let b_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b_port = b_listener.local_addr().unwrap().port();
+        let b_accepted = Arc::new(tokio::sync::Notify::new());
+        let b_accepted_task = Arc::clone(&b_accepted);
+        let b_server = tokio::spawn(async move {
+            if let Ok((stream, _)) = b_listener.accept().await {
+                b_accepted_task.notify_one();
+                // Keep the TCP stream open while the SSH handshake timeout
+                // runs. The test observes acceptance, not a successful SSH
+                // login, so no credentials or host state are involved.
+                let _stream = stream;
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+
+        let transport = Arc::new(
+            SshTransport::new(
+                SshConfigFile::parse(&format!(
+                    "Host a\n  HostName 127.0.0.1\n  Port {a_port}\nHost b\n  HostName 127.0.0.1\n  Port {b_port}\n"
+                )),
+                "nobody".to_owned(),
+            )
+            .with_connect_timeout(Duration::from_secs(1))
+            .with_handshake_timeout(Duration::from_secs(5)),
+        );
+        let host_a = Host {
+            name: "a".to_owned(),
+            addr: "a".to_owned(),
+            ..black_hole()
+        };
+        let host_b = Host {
+            name: "b".to_owned(),
+            addr: "b".to_owned(),
+            ..black_hole()
+        };
+
+        let a_cell = {
+            let mut map = transport.sessions.lock().await;
+            Arc::clone(map.entry(host_a.name.clone()).or_default())
+        };
+        let a_guard = a_cell.lock().await;
+        let a_transport = Arc::clone(&transport);
+        let a_name = host_a.name.clone();
+        let forget_task = tokio::spawn(async move { a_transport.forget(&a_name).await });
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+
+        let b_transport = Arc::clone(&transport);
+        let b_task = tokio::spawn(async move { b_transport.session(&host_b).await });
+        tokio::time::timeout(Duration::from_secs(1), b_accepted.notified())
+            .await
+            .expect("host B should reach its listener while host A waits");
+
+        b_task.abort();
+        forget_task.abort();
+        drop(a_guard);
+        b_server.abort();
+        drop(a_listener);
+    }
+
+    #[tokio::test]
+    async fn an_unsupported_cached_decoder_is_reported_before_rendering() {
+        let transport = SshTransport::new(SshConfigFile::default(), "nobody".to_owned());
+        let host = black_hole();
+        let key = target_identity(&transport.resolve(&host));
+        let cell = {
+            let mut map = transport.capabilities.lock().await;
+            Arc::clone(map.entry(key).or_default())
+        };
+        *cell.lock().await = Some(crate::capability::Capabilities::parse("base64=none\n"));
+
+        let error = transport
+            .wire_command_for(&host, &crate::render::WireCommand::default())
+            .await
+            .expect_err("a host without a decoder must not receive a fallback script");
+        assert!(
+            matches!(&error, TransportError::ExecFailed { message, .. } if message.contains("no supported base64 decoder")),
+            "{error}"
+        );
+    }
+
     fn live_host() -> Option<Host> {
         let addr = std::env::var("SPACEDECK_LIVE_HOST").ok()?;
         Some(Host {
@@ -1856,6 +4068,21 @@ Host *
         })
     }
 
+    async fn live_wire(transport: &SshTransport, host: &Host) -> crate::render::WireCommand {
+        let probe = transport
+            .exec(
+                host,
+                &crate::capability::bootstrap_wire_command(crate::capability::PROBE_SCRIPT),
+                None,
+            )
+            .await
+            .expect("the live host capability probe");
+        let capabilities = crate::capability::Capabilities::parse(&probe.stdout);
+        capabilities
+            .wire_command_if_supported()
+            .expect("the live host has a usable base64 decoder")
+    }
+
     #[tokio::test]
     #[ignore = "needs a real sshd; set SPACEDECK_LIVE_HOST"]
     async fn several_commands_to_one_host_share_a_single_connection() {
@@ -1865,7 +4092,7 @@ Host *
         };
         let user = std::env::var("USER").unwrap_or_else(|_| "root".to_owned());
         let transport = SshTransport::from_user_config(user);
-        let wire = crate::render::WireCommand::default();
+        let wire = live_wire(&transport, &host).await;
 
         for expected in 1..=3 {
             let script = crate::render::Script::new(["printf", "%s", "hello"]);
@@ -1892,7 +4119,7 @@ Host *
         };
         let user = std::env::var("USER").unwrap_or_else(|_| "root".to_owned());
         let transport = SshTransport::from_user_config(user);
-        let wire = crate::render::WireCommand::default();
+        let wire = live_wire(&transport, &host).await;
         let script = crate::render::Script::new(["printf", "%s", "x"]);
         let command = wire.render_script(&script).unwrap();
 
@@ -1927,6 +4154,7 @@ Host *
             timeout: std::time::Duration::from_millis(500),
             ..crate::exec::RunOptions::default()
         };
+        let wire = live_wire(&transport, &host).await;
         let results = crate::exec::run(
             &transport,
             std::slice::from_ref(&host),
@@ -1935,7 +4163,7 @@ Host *
                 "-c",
                 &format!("sleep 20; : > \"${{TMPDIR:-/tmp}}/{marker}\""),
             ]),
-            &crate::render::WireCommand::default(),
+            &wire,
             &options,
         )
         .await
@@ -1952,16 +4180,12 @@ Host *
         let check = crate::render::Script::new([
             "sh",
             "-c",
-            &format!("if [ -e \"${{TMPDIR:-/tmp}}/{marker}\" ]; then echo present; rm -f \"${{TMPDIR:-/tmp}}/{marker}\"; else echo absent; fi"),
+            &format!(
+                "if [ -e \"${{TMPDIR:-/tmp}}/{marker}\" ]; then echo present; rm -f \"${{TMPDIR:-/tmp}}/{marker}\"; else echo absent; fi"
+            ),
         ]);
         let out = transport
-            .exec(
-                &host,
-                &crate::render::WireCommand::default()
-                    .render_script(&check)
-                    .unwrap(),
-                None,
-            )
+            .exec(&host, &wire.render_script(&check).unwrap(), None)
             .await
             .unwrap();
         assert_eq!(out.stdout.trim(), "absent", "{out:?}");
@@ -1993,6 +4217,110 @@ Host *
     }
 
     #[test]
+    fn a_proxy_jump_spec_keeps_an_ipv6_literal_whole() {
+        // `rsplit_once(':')` turned `::1` into host `::` port 1.
+        let v6 = |host: &str, user: Option<&str>, port: Option<u16>| {
+            Some(JumpSpec {
+                host: host.to_owned(),
+                user: user.map(ToOwned::to_owned),
+                port,
+            })
+        };
+        assert_eq!(JumpSpec::parse("::1"), v6("::1", None, None));
+        assert_eq!(
+            JumpSpec::parse("2001:db8::1"),
+            v6("2001:db8::1", None, None)
+        );
+        assert_eq!(JumpSpec::parse("[::1]"), v6("::1", None, None));
+        assert_eq!(JumpSpec::parse("[::1]:2222"), v6("::1", None, Some(2222)));
+        assert_eq!(
+            JumpSpec::parse("jump@[2001:db8::1]:2222"),
+            v6("2001:db8::1", Some("jump"), Some(2222))
+        );
+        assert_eq!(
+            JumpSpec::parse("jump@[fe80::1%eth0]"),
+            v6("fe80::1%eth0", Some("jump"), None)
+        );
+        assert_eq!(
+            JumpSpec::parse("fe80::1%eth0"),
+            v6("fe80::1%eth0", None, None)
+        );
+        // IPv4 and names are byte-identical to before.
+        assert_eq!(
+            JumpSpec::parse("10.254.0.2:22"),
+            v6("10.254.0.2", None, Some(22))
+        );
+        assert_eq!(JumpSpec::parse("bastion:x"), v6("bastion", None, None));
+    }
+
+    #[test]
+    fn an_ipv6_literal_dials_as_a_socket_address_with_its_scope() {
+        // No resolver for a literal; a zone becomes the scope id.
+        let v6 = |value: &str| literal_socket_address(value, 22).unwrap();
+        assert_eq!(v6("10.254.0.2"), None);
+        assert_eq!(v6("bastion.example"), None);
+        assert_eq!(
+            v6("[2001:db8::1]"),
+            Some(SocketAddr::V6(SocketAddrV6::new(
+                "2001:db8::1".parse().unwrap(),
+                22,
+                0,
+                0
+            )))
+        );
+        assert_eq!(
+            v6("fe80::1%7"),
+            Some(SocketAddr::V6(SocketAddrV6::new(
+                "fe80::1".parse().unwrap(),
+                22,
+                0,
+                7
+            )))
+        );
+        let error = literal_socket_address("[fe80::1%no-such-interface-0]", 22).unwrap_err();
+        assert!(error.contains("zone"), "{error}");
+        assert!(error.contains("numeric index"), "{error}");
+        #[cfg(target_os = "linux")]
+        assert!(
+            error.contains("no interface named \"no-such-interface-0\" on this machine"),
+            "{error}"
+        );
+        assert!(literal_socket_address("fe80::1%", 22).is_err());
+        // Not a name: the "no interface named" sentence would be a lie about
+        // a value that was never looked up.
+        let error = literal_socket_address("fe80::1%../lo", 22).unwrap_err();
+        assert!(!error.contains("no interface named"), "{error}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_named_zone_resolves_to_the_interface_index_on_linux() {
+        let expected: u32 = std::fs::read_to_string("/sys/class/net/lo/ifindex")
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        match literal_socket_address("fe80::1%lo", 22).unwrap() {
+            Some(SocketAddr::V6(address)) => assert_eq!(address.scope_id(), expected),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_host_port_message_brackets_an_ipv6_literal() {
+        assert_eq!(host_port("10.254.0.2", 22), "10.254.0.2:22");
+        assert_eq!(host_port("bastion", 2222), "bastion:2222");
+        assert_eq!(host_port("2001:db8::1", 22), "[2001:db8::1]:22");
+        assert_eq!(host_port("[fe80::1%eth0]", 22), "[fe80::1%eth0]:22");
+        assert_eq!(bracket_ipv6("2001:db8::1"), "[2001:db8::1]");
+        assert_eq!(bracket_ipv6("[fe80::1%eth0]"), "[fe80::1%eth0]");
+        assert_eq!(bracket_ipv6("10.254.0.2"), "10.254.0.2");
+        assert_eq!(bracket_ipv6("bastion"), "bastion");
+        assert_eq!(strip_brackets("[::1]"), "::1");
+        assert_eq!(strip_brackets("[::1"), "[::1");
+    }
+
+    #[test]
     fn only_the_first_hop_of_a_chained_proxy_jump_is_taken() {
         let spec = JumpSpec::parse("first,second,third").unwrap();
         assert_eq!(spec.host, "first");
@@ -2013,6 +4341,46 @@ Host *
             })
         );
         assert!(cfg.resolve("direct", "me").proxy_jump.is_none());
+    }
+
+    #[test]
+    fn approval_identity_binds_resolved_target_and_connection_policy() {
+        let cfg = SshConfigFile::parse(
+            "Host inner\n  HostName 192.0.2.1\n  User deploy\n  Port 2222\n  ProxyJump jump@bastion.example:2200\n  IdentityFile ~/.ssh/deploy\n",
+        );
+        let transport = SshTransport::new(cfg, "default".to_owned())
+            .with_host_key_policy(HostKeyPolicy::AcceptNew)
+            .with_connect_timeout(Duration::new(7, 11))
+            .with_handshake_timeout(Duration::new(13, 17));
+        let host = Host {
+            name: "worker".to_owned(),
+            addr: "inner".to_owned(),
+            peer_addr: None,
+            tags: Vec::new(),
+            gpus: 0,
+            slots: 1,
+            strict_gpu: false,
+            path: None,
+            state_root: None,
+            mac: None,
+        };
+
+        let identity = transport.approval_identity(&host).unwrap();
+        assert_eq!(identity["backend"], "ssh");
+        assert_eq!(identity["alias"], "inner");
+        assert_eq!(identity["hostname"], "192.0.2.1");
+        assert_eq!(identity["user"], "deploy");
+        assert_eq!(identity["port"], 2222);
+        assert_eq!(identity["proxy_jump"]["alias"], "bastion.example");
+        assert_eq!(identity["proxy_jump"]["hostname"], "bastion.example");
+        assert_eq!(identity["proxy_jump"]["user"], "jump");
+        assert_eq!(identity["proxy_jump"]["port"], 2200);
+        assert_eq!(identity["host_key_policy"], "accept-new");
+        assert_eq!(identity["identity_files"].as_array().unwrap().len(), 1);
+        assert_eq!(identity["connect_timeout_secs"], 7);
+        assert_eq!(identity["connect_timeout_nanos"], 11);
+        assert_eq!(identity["handshake_timeout_secs"], 13);
+        assert_eq!(identity["handshake_timeout_nanos"], 17);
     }
 
     #[test]
@@ -2070,7 +4438,8 @@ Host *
             state_root: None,
             mac: None,
         };
-        let wire = crate::render::WireCommand::default()
+        let wire = live_wire(&transport, &host)
+            .await
             .render_script(&crate::render::Script::new(["printf", "%s", "tunnelled"]))
             .unwrap();
         let out = transport.exec(&host, &wire, None).await.unwrap();
@@ -2097,6 +4466,9 @@ Host *
             slots: Vec::new(),
             log_cap_bytes: 0,
             axes: std::collections::BTreeMap::new(),
+            workflow: None,
+            workflow_stage: None,
+            workflow_external_work: None,
         }
     }
 
@@ -2185,16 +4557,22 @@ Host *
         };
         let user = std::env::var("USER").unwrap_or_else(|_| "root".to_owned());
         let transport = SshTransport::from_user_config(user);
-        let wire = crate::render::WireCommand::default();
 
         // Probe first, exactly as the real submit path does: the state root is
         // keyed on the *host's* machine id and home, neither of which the client
         // may assume.
         let probe = transport
-            .exec(&host, &wire.render(crate::capability::PROBE_SCRIPT), None)
+            .exec(
+                &host,
+                &crate::capability::bootstrap_wire_command(crate::capability::PROBE_SCRIPT),
+                None,
+            )
             .await
             .unwrap();
         let capabilities = crate::capability::Capabilities::parse(&probe.stdout);
+        let wire = capabilities
+            .wire_command_if_supported()
+            .expect("the probe found a usable base64 decoder");
         assert_eq!(
             capabilities.job_support(),
             crate::capability::JobSupport::Supported,
@@ -2303,9 +4681,7 @@ Host *
             truncated |= keep_bounded(&mut buffer, &chunk);
         }
         assert!(truncated, "the ceiling was passed and nothing said so");
-        // Bounded by the ceiling plus at most the chunk that crossed it: whole
-        // chunks are kept or dropped so the buffer never splits a character.
-        assert!(buffer.len() <= crate::transport::OUTPUT_CEILING_BYTES + chunk.len());
+        assert!(buffer.len() <= crate::transport::OUTPUT_CEILING_BYTES);
     }
 
     #[test]

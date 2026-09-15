@@ -91,8 +91,6 @@ tested first.
 
 ## Status
 
-What works today, verified against a real sshd rather than only compiled:
-
 - **Exec** — `run`, `ping`, `status`, `gpus`, `config` over a russh transport
   with per-host connection pooling and one pooled bastion hop; host-set algebra
   (rangesets, groups, tags, unions, differences); the inventory as an allowlist
@@ -110,23 +108,11 @@ What works today, verified against a real sshd rather than only compiled:
   zellij: what is running, whether anybody is attached, and a look at a pane
   without taking anyone's focus.
 - **Sync** — named rsync profiles with `--plan` and `--watch`.
-- **Faces** — `mcp --stdio` for local agents, `serve` for the REST/WebSocket API
-  and MCP over HTTP, `tui` for the terminal cockpit, and the same cockpit
-  compiled to WASM for a browser and for a phone. The browser face is no longer
-  a viewer: it submits, resumes, syncs, cancels, peeks at sessions, reads the
-  history and the ledger, wakes a host and revokes a plan — twenty-two
-  operations over the HTTP API. What it does *not* do is read or write the
-  inventory, and it says so where the panes would otherwise be empty: the
-  inventory belongs to the machine holding the keys.
 - **The cockpit** — seven views over one fleet, a help overlay on `?`, a filter
   on `/`, a command line on `:`, a confirmation before anything wide, and
   OSC 52 yank. Inside zellij it opens shells and editors in panes beside itself
   rather than taking the terminal; outside it, it suspends. `spacedeck shell
   <host>` is the same login from a shell prompt.
-
-**What is not done**, stated rather than implied: `aarch64-unknown-linux-musl`
-is built in CI but has never been *run*, because no machine of that class has
-been reachable; macOS and Windows/WSL are neither built nor run.
 
 ### Reference, generated from the code
 
@@ -154,7 +140,7 @@ $ spacedeck submit gang.toml           # co-scheduled worker set with rendezvous
                                        # HPO, actor-learner RL, mpirun — app owns the data plane
 $ spacedeck jobs --json                # machine-readable state for agents
 $ spacedeck tail <job> --follow        # byte-offset log tailing
-$ spacedeck mcp                        # expose the fleet to coding agents over MCP
+$ spacedeck mcp --stdio                # expose the fleet to coding agents over MCP
 $ spacedeck shell nova                 # a login, resolved the way every other verb resolves
 $ spacedeck history                    # what you ran, from the audit log
 $ spacedeck usage                      # which verbs you use, if [usage] enabled = true

@@ -19,6 +19,9 @@
 //! schedules exactly the same way.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::future::Future;
+use std::pin::Pin;
 
 use crate::inventory::Host;
 use crate::job::{JobId, JobStatus};
@@ -30,6 +33,16 @@ pub const ACTIVE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_
 
 /// How often the poller runs when nothing is draining.
 pub const IDLE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Maximum time a queued job may wait for a capacity change made by another
+/// client while this drain still has one of its own jobs in flight.
+///
+/// A capacity read is normally triggered by a placement or by one of this
+/// drain's jobs finishing. That optimization is safe only for changes made by
+/// this client. Another client can release a lease at any time, so a long job
+/// must not suppress reads forever.
+pub const EXTERNAL_CAPACITY_REFRESH_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(5);
 
 /// Consecutive rounds with no answer from any host before a drain gives up.
 const SILENT_ROUNDS_BEFORE_GIVING_UP: u32 = 10;
@@ -238,6 +251,12 @@ pub struct DrainOptions {
     /// Passed in rather than built here so that the face's ring — the one
     /// `status` appends to — is the one these samples land in too.
     pub sampler: Option<std::sync::Arc<crate::telemetry::Sampler>>,
+    /// Maximum interval between capacity snapshots while work remains queued.
+    ///
+    /// This bounds how long an external lease release can remain invisible.
+    /// Tests may set a shorter interval and inject their own clock through
+    /// [`drain_with_clock`].
+    pub capacity_refresh_interval: std::time::Duration,
 }
 
 impl Default for DrainOptions {
@@ -253,6 +272,7 @@ impl Default for DrainOptions {
             host_sets: BTreeMap::new(),
             max_tenants: None,
             sampler: None,
+            capacity_refresh_interval: EXTERNAL_CAPACITY_REFRESH_INTERVAL,
         }
     }
 }
@@ -348,6 +368,106 @@ pub struct Prepared {
     pub text: String,
 }
 
+/// A gang prepared by the same submit seam as a matrix.
+///
+/// The planner remains responsible for admission and the job client remains
+/// responsible for rank launch. Keeping the parsed manifest, resolved base
+/// hosts and rank constraints together prevents a face from accidentally
+/// expanding a gang as one ordinary matrix job.
+#[derive(Debug, Clone)]
+pub struct PreparedGang {
+    /// The manifest as parsed, with its effective host expression.
+    pub manifest: Manifest,
+    /// The validated gang plan.
+    pub plan: crate::gang::GangPlan,
+    /// The candidate pool from the manifest's host expression.
+    pub hosts: Vec<Host>,
+    /// Resolved rank-specific host sets, keyed by expression.
+    pub host_sets: BTreeMap<String, std::collections::BTreeSet<String>>,
+    /// The host-set expression used by the manifest.
+    pub expression: String,
+    /// Effective configured concurrency cap.
+    pub max_parallel: usize,
+    /// The manifest text, as stored for resume and watch.
+    pub text: String,
+    /// The limits used during preparation, retained for target-side admission.
+    ///
+    /// A plan that was shown under one cap must not be launched under a
+    /// different cap merely because the caller reached the execution seam
+    /// later. The caller may still lower `max_tenants` through
+    /// [`SubmitOptions`].
+    pub limits: crate::inventory::Limits,
+}
+
+/// A prepared submission, with kind dispatch centralized in core.
+///
+/// Every face can inspect the same preparation result and then apply its own
+/// presentation, approval and observer behavior. A gang never reaches the
+/// matrix expander.
+#[derive(Debug, Clone)]
+pub enum PreparedSubmission {
+    /// An independent matrix submission.
+    Matrix(Prepared),
+    /// A co-scheduled gang submission.
+    Gang(PreparedGang),
+}
+
+impl PreparedSubmission {
+    /// The parsed manifest shared by both submission kinds.
+    #[must_use]
+    pub fn manifest(&self) -> &Manifest {
+        match self {
+            Self::Matrix(prepared) => &prepared.manifest,
+            Self::Gang(prepared) => &prepared.manifest,
+        }
+    }
+
+    /// The candidate host pool shared by both submission kinds.
+    #[must_use]
+    pub fn hosts(&self) -> &[Host] {
+        match self {
+            Self::Matrix(prepared) => &prepared.hosts,
+            Self::Gang(prepared) => &prepared.hosts,
+        }
+    }
+
+    /// The effective manifest text stored for resume/watch.
+    #[must_use]
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Matrix(prepared) => &prepared.text,
+            Self::Gang(prepared) => &prepared.text,
+        }
+    }
+
+    /// Effective concurrency cap for the prepared submission.
+    #[must_use]
+    pub fn max_parallel(&self) -> usize {
+        match self {
+            Self::Matrix(prepared) => prepared.max_parallel,
+            Self::Gang(prepared) => prepared.max_parallel,
+        }
+    }
+
+    /// Resolved host sets for placement constraints.
+    #[must_use]
+    pub fn host_sets(&self) -> &BTreeMap<String, std::collections::BTreeSet<String>> {
+        match self {
+            Self::Matrix(prepared) => &prepared.host_sets,
+            Self::Gang(prepared) => &prepared.host_sets,
+        }
+    }
+
+    /// The kind named by the manifest.
+    #[must_use]
+    pub fn kind(&self) -> crate::manifest::ManifestKind {
+        match self {
+            Self::Matrix(_) => crate::manifest::ManifestKind::Matrix,
+            Self::Gang(_) => crate::manifest::ManifestKind::Gang,
+        }
+    }
+}
+
 /// Reads, overrides, expands and resolves a manifest, and decides nothing else.
 ///
 /// The `on` override lands on the manifest *before* expansion, never beside it:
@@ -439,6 +559,119 @@ pub fn prepare_submit_with(
     })
 }
 
+/// Reads, overrides and prepares either a matrix or a gang.
+///
+/// This is the shared kind-dispatch seam for CLI, HTTP and MCP callers. Matrix
+/// preparation keeps the existing expansion and per-job host resolution.
+/// Gang preparation builds a `crate::gang::GangPlan` and resolves every
+/// rank-specific host expression without performing target I/O.
+///
+/// # Errors
+///
+/// `PrepareError` for parsing, expansion, host resolution or gang planning.
+pub fn prepare_submission(
+    text: &str,
+    on: Option<&str>,
+    max_parallel: Option<usize>,
+    limits: &crate::inventory::Limits,
+    hosts_for: &dyn Fn(&str) -> Result<Vec<Host>, String>,
+) -> Result<PreparedSubmission, PrepareError> {
+    prepare_submission_with(text, on, &[], max_parallel, limits, hosts_for)
+}
+
+/// `prepare_submission`, with matrix axis overrides.
+///
+/// Overrides are applied before the kind branch, so the stored text and all
+/// planning facts describe the same effective manifest on every face.
+///
+/// # Errors
+///
+/// Returns [`PrepareError`] when parsing, expansion, host resolution, or gang
+/// planning fails.
+pub fn prepare_submission_with(
+    text: &str,
+    on: Option<&str>,
+    axes: &[(String, Vec<crate::manifest::AxisValue>)],
+    max_parallel: Option<usize>,
+    limits: &crate::inventory::Limits,
+    hosts_for: &dyn Fn(&str) -> Result<Vec<Host>, String>,
+) -> Result<PreparedSubmission, PrepareError> {
+    let mut manifest = Manifest::from_toml(text).map_err(|e| PrepareError::Parse(e.to_string()))?;
+    if let Some(on) = on {
+        on.clone_into(&mut manifest.manifest.on);
+    }
+    for (axis, values) in axes {
+        manifest
+            .set_axis(axis, values.clone())
+            .map_err(|e| PrepareError::Parse(e.to_string()))?;
+    }
+
+    if manifest.manifest.kind == crate::manifest::ManifestKind::Matrix {
+        let effective_text =
+            text_with_overrides(&manifest, text, on.is_some() || !axes.is_empty())?;
+        return prepare_submit_with(&effective_text, None, &[], max_parallel, limits, hosts_for)
+            .map(PreparedSubmission::Matrix);
+    }
+
+    let effective_text = text_with_overrides(&manifest, text, on.is_some() || !axes.is_empty())?;
+    manifest
+        .validate()
+        .map_err(|e| PrepareError::Expand(e.to_string()))?;
+    if !axes.is_empty() {
+        return Err(PrepareError::Expand(
+            "gang submissions cannot carry matrix axis overrides".to_owned(),
+        ));
+    }
+    let plan = crate::gang::GangPlan::from_manifest(&manifest)
+        .map_err(|e| PrepareError::Expand(e.to_string()))?;
+    if usize::try_from(plan.workers).unwrap_or(usize::MAX) > limits.max_jobs_per_manifest {
+        return Err(PrepareError::Expand(format!(
+            "gang {:?} has {} workers, above max_jobs_per_manifest {}",
+            manifest.manifest.name, plan.workers, limits.max_jobs_per_manifest
+        )));
+    }
+    let expression = manifest.manifest.on.clone();
+    let hosts = hosts_for(&expression).map_err(PrepareError::Hosts)?;
+    let mut host_sets = BTreeMap::new();
+    host_sets.insert(
+        expression.clone(),
+        hosts.iter().map(|host| host.name.clone()).collect(),
+    );
+    for rank in &plan.ranks {
+        if let Some(expression) = rank.on.as_deref() {
+            let matched = hosts_for(expression).map_err(PrepareError::Hosts)?;
+            host_sets.insert(
+                expression.to_owned(),
+                matched.iter().map(|host| host.name.clone()).collect(),
+            );
+        }
+    }
+    let max_parallel = bounded_parallelism(max_parallel, &manifest, limits);
+    Ok(PreparedSubmission::Gang(PreparedGang {
+        manifest,
+        plan,
+        hosts,
+        host_sets,
+        expression,
+        max_parallel,
+        text: effective_text,
+        limits: limits.clone(),
+    }))
+}
+
+fn text_with_overrides(
+    manifest: &Manifest,
+    original: &str,
+    changed: bool,
+) -> Result<String, PrepareError> {
+    if changed {
+        toml::to_string(manifest)
+            .map_err(|e| PrepareError::Parse(format!("could not write the narrowed manifest: {e}")))
+    } else {
+        Ok(original.to_owned())
+    }
+}
+
 /// A manifest may lower the configured cap but never raise it.
 ///
 /// A blast-radius limit that a submitted file can widen is not a limit.
@@ -504,7 +737,35 @@ pub struct SubmitReport {
     /// host means that bound does not exist there.
     pub prune_failed: Vec<PruneFailure>,
     /// The host the manifest text was stored on, or `None` when no host took
-    /// it — in which case `resume` will need the file.
+    /// it because placement had no candidate; a submission that launches work
+    /// always has a stored manifest.
+    pub stored_on: Option<String>,
+}
+
+/// The result of submitting either manifest kind through the shared seam.
+#[derive(Debug, Clone)]
+pub enum SubmittedSubmission {
+    /// The idempotency token already belongs to an earlier submission.
+    AlreadyDone {
+        /// The framed owner's decoded identity.
+        owner: String,
+    },
+    /// An independent matrix drain.
+    Matrix(Box<SubmitReport>),
+    /// A co-scheduled gang launch.
+    Gang(Box<GangSubmitReport>),
+}
+
+/// What a shared gang submission did after admission.
+#[derive(Debug, Clone)]
+pub struct GangSubmitReport {
+    /// The deterministic rank-to-host admission.
+    pub admission: crate::gang::Admission,
+    /// Ranks accepted by the target job engine.
+    pub launched: Vec<(u32, String, JobId)>,
+    /// Hosts whose finished-job prune failed.
+    pub prune_failed: Vec<PruneFailure>,
+    /// The host holding the effective manifest text.
     pub stored_on: Option<String>,
 }
 
@@ -532,6 +793,89 @@ pub enum SubmitError {
         /// The token in question.
         token: String,
     },
+    /// The token names a different effective submission.
+    #[error(
+        "token {token} already belongs to a different submission (owner {owner}); refusing to launch the changed content"
+    )]
+    TokenConflict {
+        /// The caller-supplied token.
+        token: String,
+        /// The existing framed owner's decoded identity.
+        owner: String,
+    },
+    /// An existing authority claim has no durable stored manifest and no
+    /// target job carrying the stable submission identity.
+    ///
+    /// The claim is deliberately retained. It may belong to a client whose
+    /// response was lost between claim, storage or launch; treating absence of
+    /// evidence as `AlreadyDone` would hide work, while taking it over could
+    /// launch a duplicate.
+    #[error(
+        "token {token} has owner {owner}, but no execution proof was found; reconcile the authority before retrying ({detail})"
+    )]
+    TokenExecutionUnknown {
+        /// The caller-supplied token.
+        token: String,
+        /// The existing framed owner's decoded identity.
+        owner: String,
+        /// What evidence was absent or inconsistent.
+        detail: String,
+    },
+    /// A gang could not be admitted under the configured constraints.
+    #[error("gang admission failed: {0}")]
+    GangAdmission(String),
+    /// The effective manifest could not be fingerprinted for token replay.
+    #[error("could not fingerprint effective submission: {0}")]
+    Fingerprint(String),
+    /// The manifest could not be durably stored before placement.
+    ///
+    /// The submit order claims a token before it stores the manifest. A
+    /// definite store failure therefore leaves that claim in place; callers
+    /// must report this error and must not launch a job that cannot be resumed
+    /// from the target's copy. Any token claim remains in place for explicit
+    /// reconciliation; this path has no safe rollback operation.
+    #[error(
+        "manifest {manifest_id} could not be durably stored on {host}; no jobs were launched and any token claim remains in place: {source}"
+    )]
+    ManifestStore {
+        /// The manifest identity being persisted.
+        manifest_id: String,
+        /// The target that owns the recoverable manifest copy.
+        host: String,
+        /// The definite storage failure.
+        #[source]
+        source: Box<JobClientError>,
+    },
+    /// The manifest store may have committed, but its acknowledgement was
+    /// lost before the client could confirm it.
+    ///
+    /// No placement is attempted. Any token claim remains in place so a retry
+    /// cannot race an unknown first write into a duplicate submission; the
+    /// caller must reconcile the authority or target manifest first.
+    #[error(
+        "manifest {manifest_id} storage on {host} is indeterminate; no jobs were launched and any token claim remains in place until the target is reconciled: {source}"
+    )]
+    ManifestStoreIndeterminate {
+        /// The manifest identity being persisted.
+        manifest_id: String,
+        /// The target that owns the recoverable manifest copy.
+        host: String,
+        /// The transport or response failure that lost the acknowledgement.
+        #[source]
+        source: Box<JobClientError>,
+    },
+    /// A caller-owned pre-launch side effect failed after claim and storage.
+    ///
+    /// The claim remains owned and no rank launch is attempted. Retrying the
+    /// side effect blindly could apply it twice, so callers must reconcile the
+    /// side effect and the retained claim before trying again.
+    #[error(
+        "pre-launch hook failed after the submission was claimed and stored; no gang ranks were launched and the claim remains in place until reconciliation: {detail}"
+    )]
+    PreLaunchHook {
+        /// The hook's diagnostic.
+        detail: String,
+    },
 }
 
 /// What claiming, storing and pruning found, before anything is placed.
@@ -543,8 +887,22 @@ pub struct Claimed {
     /// Hosts whose finished-job prune failed, with what went wrong.
     pub prune_failed: Vec<PruneFailure>,
     /// The host the manifest text was stored on, or `None` when no host took
-    /// it — in which case `resume` will need the file.
+    /// it because placement had no candidate; a submission that launches work
+    /// always has a stored manifest.
     pub stored_on: Option<String>,
+    /// Authority claim creation time used in stable job ULID prefixes.
+    pub submission_created_at_ms: Option<u64>,
+    /// Stable identity used for deterministic matrix point job ids.
+    pub submission_id: Option<String>,
+    /// Passthrough values captured before claim and reused for every launch.
+    ///
+    /// The type redacts values from `Debug`; values only enter target job
+    /// environments through the private stdin channel.
+    pub effective_environment: crate::env::CapturedEnvironment,
+    /// The durable authority record, when this was a tokenized submission.
+    pub submission_record: Option<crate::token::SubmissionRecord>,
+    /// The owner frame used to authenticate progress updates.
+    pub submission_owner: Option<crate::token::TokenOwner>,
 }
 
 /// Everything a submit does before the first job is placed.
@@ -563,46 +921,58 @@ pub struct Claimed {
 ///
 /// # Errors
 ///
-/// [`SubmitError::TokenPending`] for a contended idempotency token, and
-/// [`SubmitError::Client`] for a transport failure while claiming.
+/// [`SubmitError::TokenPending`] for a contended idempotency token,
+/// [`SubmitError::ManifestStore`] or
+/// [`SubmitError::ManifestStoreIndeterminate`] when the recoverable manifest
+/// cannot be confirmed, and [`SubmitError::Client`] for other client errors.
 pub async fn claim_store_and_prune(
     client: &JobClient<'_>,
     prepared: &Prepared,
     options: &SubmitOptions,
 ) -> Result<Claimed, SubmitError> {
     let name = prepared.manifest.manifest.name.clone();
+    // Capture before claiming or storing anything. A later environment change
+    // must not alter this submission's jobs or retry fingerprint.
+    let effective_environment = crate::env::CapturedEnvironment::capture(&options.env_passthrough);
+    let submission_id = effective_submission_fingerprint(
+        &prepared.manifest,
+        options,
+        crate::manifest::ManifestKind::Matrix,
+        &effective_environment,
+    )
+    .ok()
+    .map(|fingerprint| {
+        submission_identity(
+            &name,
+            crate::manifest::ManifestKind::Matrix,
+            options.token.as_deref().unwrap_or_default(),
+            &fingerprint,
+        )
+    });
     // An empty token is no token, as a `submit` without `--token` is — not a
     // token every submission shares. Claiming `""` would make the second
     // submit of the evening answer "already used" whatever manifest it named.
-    if let Some(token) = options.token.as_ref().filter(|t| !t.is_empty()) {
-        match client
-            .claim_token_fleetwide(&prepared.hosts, token, &name)
-            .await?
-        {
-            crate::token::TokenClaim::Won => {}
-            crate::token::TokenClaim::Lost { owner } => {
-                return Ok(Claimed {
-                    already_done: Some(owner),
-                    ..Claimed::default()
-                })
-            }
-            crate::token::TokenClaim::Pending => {
-                return Err(SubmitError::TokenPending {
-                    token: token.clone(),
-                })
-            }
-        }
+    if options.token.as_ref().is_some_and(|t| !t.is_empty()) {
+        // A tokened submission needs the pinned authority and goes
+        // through [`claim_store_and_prune_with_authority`]. The fleet-wide
+        // sweep this function used to run rehomes the token with the
+        // inventory, which is exactly the at-most-once failure the authority
+        // exists to close, so no library caller can reach it with a token.
+        return Err(SubmitError::Client(JobClientError::TokenAuthorityRequired));
     }
 
-    // Best effort on purpose: a submit that works must not fail because the
-    // host holding the record is down, and the only thing lost is resuming
-    // from a machine that has never seen the file.
+    // The manifest is part of the submit's recoverable state. Do not place a
+    // job when this write fails: a target that has no complete copy cannot
+    // support `resume`. If a token was won above, deliberately leave it
+    // claimed; an ambiguous response must never be retried as a fresh submit.
     let stored_on = match crate::token::home(&name, &prepared.hosts) {
-        Some(home) => client
-            .store_manifest(home, &name, &prepared.text)
-            .await
-            .ok()
-            .map(|()| home.name.clone()),
+        Some(home) => {
+            client
+                .store_manifest(home, &name, &prepared.text)
+                .await
+                .map_err(|source| manifest_store_error(home, &name, source))?;
+            Some(home.name.clone())
+        }
         None => None,
     };
 
@@ -618,7 +988,470 @@ pub async fn claim_store_and_prune(
         already_done: None,
         prune_failed,
         stored_on,
+        submission_created_at_ms: None,
+        submission_id,
+        effective_environment,
+        submission_record: None,
+        submission_owner: None,
     })
+}
+
+/// The authority-backed claim/store/prune half of a submission.
+///
+/// `inventory` is the complete declared inventory, even when `prepared.hosts`
+/// is narrowed by `--on`. The authority is resolved from that complete set and
+/// the manifest is stored there, so placement changes cannot move either the
+/// claim or its resume record. This is the production path for tokenized
+/// submissions; [`claim_store_and_prune`] remains for untokened and legacy
+/// callers.
+///
+/// # Errors
+///
+/// Refuses a missing or replaced authority, a changed token fingerprint, and a
+/// claim whose durable publication is not acknowledged. Returns
+/// [`SubmitError`] for authority, token, storage, pruning, or drain failures.
+pub async fn claim_store_and_prune_with_authority(
+    client: &JobClient<'_>,
+    prepared: &Prepared,
+    options: &SubmitOptions,
+    authority: &crate::token::TokenAuthority,
+    inventory: &[Host],
+) -> Result<Claimed, SubmitError> {
+    let name = prepared.manifest.manifest.name.clone();
+    // Capture before the authority claim and before any admission work. The
+    // same snapshot is carried through hooks, placement, and recovery.
+    let effective_environment = crate::env::CapturedEnvironment::capture(&options.env_passthrough);
+    let fingerprint = effective_submission_fingerprint(
+        &prepared.manifest,
+        options,
+        crate::manifest::ManifestKind::Matrix,
+        &effective_environment,
+    )?;
+    let submission_id = submission_identity(
+        &name,
+        crate::manifest::ManifestKind::Matrix,
+        options.token.as_deref().unwrap_or_default(),
+        &fingerprint,
+    );
+    let token = options.token.as_ref().filter(|token| !token.is_empty());
+    let mut durable = None;
+    if let Some(token) = token {
+        let submission_options =
+            submission_record_options(prepared.max_parallel, &prepared.manifest, options);
+        let members = matrix_submission_members(&prepared.planned)?;
+        let candidate_host_identities =
+            capture_submission_host_identities(client, &prepared.hosts).await?;
+        durable = Some(
+            claim_submission_record(
+                client,
+                SubmissionClaimRequest {
+                    authority,
+                    inventory,
+                    token,
+                    manifest_id: &name,
+                    kind: crate::manifest::ManifestKind::Matrix,
+                    fingerprint: &fingerprint,
+                    options: submission_options,
+                    candidate_hosts: prepared
+                        .hosts
+                        .iter()
+                        .map(|host| host.name.clone())
+                        .collect(),
+                    candidate_host_identities,
+                    members,
+                    submission_id: &submission_id,
+                },
+            )
+            .await?,
+        );
+        if durable
+            .as_ref()
+            .is_some_and(|submission| submission.record.is_completed())
+        {
+            let owner = durable
+                .as_ref()
+                .and_then(|submission| owner_display(&submission.owner).ok())
+                .unwrap_or_default();
+            return Ok(Claimed {
+                already_done: Some(owner),
+                submission_created_at_ms: durable
+                    .as_ref()
+                    .map(|submission| submission.record.created_at_ms),
+                submission_id: Some(submission_id),
+                submission_record: durable.map(|submission| submission.record),
+                submission_owner: None,
+                effective_environment,
+                ..Claimed::default()
+            });
+        }
+    }
+
+    let submission_created_at_ms = durable
+        .as_ref()
+        .map(|submission| submission.record.created_at_ms);
+    let submission_owner = durable.as_ref().map(|submission| submission.owner.clone());
+    let submission_record = durable.as_ref().map(|submission| submission.record.clone());
+
+    let authority_host = authority
+        .host(inventory)
+        .map_err(|error| SubmitError::Client(JobClientError::Authority(error)))?;
+    // The authority copy is the resume source for every placement choice. A
+    // failed or unacknowledged publication must stop before any job launch;
+    // the claim, if won above, remains owned for reconciliation.
+    client
+        .store_manifest(authority_host, &name, &prepared.text)
+        .await
+        .map_err(|source| manifest_store_error(authority_host, &name, source))?;
+    let stored_on = Some(authority_host.name.clone());
+    let prune_failed = prune_finished_jobs(
+        client,
+        &prepared.hosts,
+        options.retention_days,
+        options.concurrency,
+    )
+    .await;
+    Ok(Claimed {
+        already_done: None,
+        prune_failed,
+        stored_on,
+        submission_created_at_ms,
+        submission_id: Some(submission_id),
+        effective_environment,
+        submission_record,
+        submission_owner,
+    })
+}
+
+/// Submits a prepared matrix through the stable authority protocol.
+///
+/// # Errors
+///
+/// Returns [`SubmitError`] when claiming, storing, pruning, or draining fails.
+pub async fn submit_manifest_with_authority(
+    client: &JobClient<'_>,
+    prepared: &Prepared,
+    options: &SubmitOptions,
+    authority: &crate::token::TokenAuthority,
+    inventory: &[Host],
+    observer: &dyn DrainObserver,
+) -> Result<Submitted, SubmitError> {
+    submit_manifest_with_authority_and_hook(
+        client,
+        prepared,
+        options,
+        authority,
+        inventory,
+        observer,
+        || async { Ok(()) },
+    )
+    .await
+}
+
+/// Authority-backed matrix submit with an explicit pre-launch hook.
+///
+/// The record marks a hook running before the callback starts. A lost callback
+/// result remains Running, so a retry reports indeterminate ownership rather
+/// than applying the side effect twice.
+///
+/// # Errors
+///
+/// Returns [`SubmitError`] when authority state, the hook, durable progress, or
+/// matrix draining cannot be completed.
+#[allow(
+    clippy::too_many_lines,
+    reason = "authority progress and matrix drain are one crash-recovery protocol"
+)]
+pub async fn submit_manifest_with_authority_and_hook<F, Fut>(
+    client: &JobClient<'_>,
+    prepared: &Prepared,
+    options: &SubmitOptions,
+    authority: &crate::token::TokenAuthority,
+    inventory: &[Host],
+    observer: &dyn DrainObserver,
+    before_launch: F,
+) -> Result<Submitted, SubmitError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), SubmitError>>,
+{
+    let claimed =
+        claim_store_and_prune_with_authority(client, prepared, options, authority, inventory)
+            .await?;
+    if let Some(owner) = claimed.already_done {
+        return Ok(Submitted::AlreadyDone { owner });
+    }
+    let token = options.token.as_deref().filter(|token| !token.is_empty());
+    let mut record = claimed.submission_record.clone();
+    if let Some(current) = &record {
+        validate_matrix_admission_selection(current, prepared)?;
+    }
+    if let (Some(token), Some(owner), Some(current)) =
+        (token, claimed.submission_owner.as_ref(), record.as_mut())
+    {
+        match current.progress.hook {
+            crate::token::SubmissionHookPhase::Pending => {
+                let expected = current.clone();
+                current.mark_hook_running().map_err(|error| {
+                    SubmitError::Client(JobClientError::SubmissionRecordProtocol {
+                        host: authority.locator.clone(),
+                        message: error.to_string(),
+                    })
+                })?;
+                store_submission_progress(
+                    client, authority, inventory, token, owner, &expected, current,
+                )
+                .await?;
+                before_launch().await?;
+                let expected = current.clone();
+                current.mark_hook_completed().map_err(|error| {
+                    SubmitError::Client(JobClientError::SubmissionRecordProtocol {
+                        host: authority.locator.clone(),
+                        message: error.to_string(),
+                    })
+                })?;
+                store_submission_progress(
+                    client, authority, inventory, token, owner, &expected, current,
+                )
+                .await?;
+            }
+            crate::token::SubmissionHookPhase::Running => {
+                return Err(SubmitError::TokenExecutionUnknown {
+                    token: token.to_owned(),
+                    owner: owner_display(owner)?,
+                    detail: "the durable record says the pre-launch hook started but its completion is unknown"
+                        .to_owned(),
+                });
+            }
+            crate::token::SubmissionHookPhase::Completed => {}
+        }
+    } else {
+        before_launch().await?;
+    }
+
+    let submission_id = claimed.submission_id.as_deref().ok_or_else(|| {
+        SubmitError::Fingerprint("submission identity was not captured".to_owned())
+    })?;
+    let mut recovered_matrix_members = Vec::new();
+    let (planned, submission_hosts) = if let Some(current) = &record {
+        let recovery = recoverable_matrix_planned(client, prepared, inventory, current).await?;
+        recovered_matrix_members = recovery.observed_members;
+        let original_hosts = recovery.original_hosts;
+        let submission_hosts = retry_submission_hosts(
+            current,
+            original_hosts,
+            &prepared.hosts,
+            !recovery.planned.is_empty(),
+        )?;
+        (recovery.planned, submission_hosts)
+    } else {
+        (prepared.planned.clone(), prepared.hosts.clone())
+    };
+    if !recovered_matrix_members.is_empty() {
+        if let (Some(token), Some(owner), Some(current)) =
+            (token, claimed.submission_owner.as_ref(), record.as_mut())
+        {
+            let expected = current.clone();
+            let admission_hosts = current.admission.as_ref().map_or_else(
+                || current.candidate_hosts.clone(),
+                |admission| admission.hosts.clone(),
+            );
+            for observed in &recovered_matrix_members {
+                let member_id = format!("matrix:{}", observed.index);
+                let host = observed.host.as_str();
+                current
+                    .mark_member_admitted(&member_id, host, &admission_hosts)
+                    .map_err(|error| {
+                        SubmitError::Client(JobClientError::SubmissionRecordProtocol {
+                            host: authority.locator.clone(),
+                            message: error.to_string(),
+                        })
+                    })?;
+                current.mark_member_launched(&member_id).map_err(|error| {
+                    SubmitError::Client(JobClientError::SubmissionRecordProtocol {
+                        host: authority.locator.clone(),
+                        message: error.to_string(),
+                    })
+                })?;
+            }
+            store_submission_progress(
+                client, authority, inventory, token, owner, &expected, current,
+            )
+            .await?;
+            if current.is_completed() {
+                return Ok(Submitted::AlreadyDone {
+                    owner: owner_display(owner)?,
+                });
+            }
+        }
+    }
+    // A token retry uses the intersection of the immutable candidate snapshot
+    // and the current selection. The durable member admission driver then
+    // pins each newly selected member before the target submit call.
+    let prepared_for_drain = Prepared {
+        planned,
+        hosts: submission_hosts,
+        ..prepared.clone()
+    };
+    let admission_driver = match (token, claimed.submission_owner.as_ref(), record.as_mut()) {
+        (Some(token), Some(owner), Some(record)) => Some(DurableMatrixAdmission {
+            client,
+            authority,
+            inventory,
+            token,
+            owner,
+            record,
+        }),
+        _ => None,
+    };
+    let mut report = if let Some(mut admission_driver) = admission_driver {
+        drain_prepared_with_submission_id_and_environment_and_admission(
+            client,
+            &prepared_for_drain,
+            options,
+            observer,
+            submission_id,
+            claimed.submission_created_at_ms,
+            &claimed.effective_environment,
+            &mut admission_driver,
+        )
+        .await?
+    } else {
+        drain_prepared_with_submission_id_and_environment(
+            client,
+            &prepared_for_drain,
+            options,
+            observer,
+            submission_id,
+            claimed.submission_created_at_ms,
+            &claimed.effective_environment,
+        )
+        .await?
+    };
+    // Jobs found during recovery were already launched by an earlier client.
+    // Include their target-side observations in this caller's final report,
+    // but do not replay `DrainObserver` hooks: this client did not place or
+    // finish them. The fresh drain excludes the same stable ids, so appending
+    // these observations cannot duplicate a newly observed job.
+    for observed in recovered_matrix_members {
+        if observed.status.is_terminal() {
+            report.finished.push(observed);
+        } else {
+            report.running.push(observed);
+        }
+    }
+    if let (Some(token), Some(owner), Some(mut current)) =
+        (token, claimed.submission_owner.as_ref(), record)
+    {
+        let expected = current.clone();
+        let admission_hosts = current.candidate_hosts.clone();
+        for outcome in report.finished.iter().chain(&report.running) {
+            let member_id = format!("matrix:{}", outcome.index);
+            current
+                .mark_member_admitted(&member_id, &outcome.host, &admission_hosts)
+                .map_err(|error| {
+                    SubmitError::Client(JobClientError::SubmissionRecordProtocol {
+                        host: authority.locator.clone(),
+                        message: error.to_string(),
+                    })
+                })?;
+            current.mark_member_launched(&member_id).map_err(|error| {
+                SubmitError::Client(JobClientError::SubmissionRecordProtocol {
+                    host: authority.locator.clone(),
+                    message: error.to_string(),
+                })
+            })?;
+        }
+        store_submission_progress(
+            client, authority, inventory, token, owner, &expected, &current,
+        )
+        .await?;
+    }
+    Ok(Submitted::Placed(Box::new(SubmitReport {
+        report,
+        prune_failed: claimed.prune_failed,
+        stored_on: claimed.stored_on,
+    })))
+}
+
+/// Submits either a matrix or a gang through one core execution seam.
+///
+/// Callers that may carry a token should use
+/// [`submit_prepared_with_authority`], passing the configured authority and
+/// complete inventory. This convenience form retains the legacy matrix path
+/// for existing untokened callers and refuses a tokenized gang rather than
+/// silently falling back to placement-derived token state.
+///
+/// # Errors
+///
+/// Returns [`SubmitError`] when claiming, storing, pruning, admission, or
+/// launching fails.
+pub async fn submit_prepared(
+    client: &JobClient<'_>,
+    prepared: &PreparedSubmission,
+    options: &SubmitOptions,
+    observer: &dyn DrainObserver,
+) -> Result<SubmittedSubmission, SubmitError> {
+    match prepared {
+        PreparedSubmission::Matrix(prepared) => {
+            submit_manifest(client, prepared, options, observer)
+                .await
+                .map(|submitted| match submitted {
+                    Submitted::AlreadyDone { owner } => SubmittedSubmission::AlreadyDone { owner },
+                    Submitted::Placed(report) => SubmittedSubmission::Matrix(report),
+                })
+        }
+        PreparedSubmission::Gang(prepared) => {
+            if options
+                .token
+                .as_ref()
+                .is_some_and(|token| !token.is_empty())
+            {
+                return Err(SubmitError::Client(JobClientError::TokenAuthorityRequired));
+            }
+            submit_gang_with_hook(client, prepared, options, None, &[], observer, || async {
+                Ok(())
+            })
+            .await
+        }
+    }
+}
+
+/// The authority-backed variant of [`submit_prepared`].
+///
+/// # Errors
+///
+/// Returns [`SubmitError`] when authority validation, claiming, storing,
+/// pruning, admission, or launching fails.
+pub async fn submit_prepared_with_authority(
+    client: &JobClient<'_>,
+    prepared: &PreparedSubmission,
+    options: &SubmitOptions,
+    authority: &crate::token::TokenAuthority,
+    inventory: &[Host],
+    observer: &dyn DrainObserver,
+) -> Result<SubmittedSubmission, SubmitError> {
+    match prepared {
+        PreparedSubmission::Matrix(prepared) => submit_manifest_with_authority(
+            client, prepared, options, authority, inventory, observer,
+        )
+        .await
+        .map(|submitted| match submitted {
+            Submitted::AlreadyDone { owner } => SubmittedSubmission::AlreadyDone { owner },
+            Submitted::Placed(report) => SubmittedSubmission::Matrix(report),
+        }),
+        PreparedSubmission::Gang(prepared) => {
+            submit_gang_with_hook(
+                client,
+                prepared,
+                options,
+                Some(authority),
+                inventory,
+                observer,
+                || async { Ok(()) },
+            )
+            .await
+        }
+    }
 }
 
 /// Drains a prepared manifest under a deployment's policy.
@@ -632,13 +1465,193 @@ pub async fn drain_prepared(
     options: &SubmitOptions,
     observer: &dyn DrainObserver,
 ) -> Result<DrainReport, JobClientError> {
-    drain(
+    let effective_environment = crate::env::CapturedEnvironment::capture(&options.env_passthrough);
+    drain_prepared_with_environment(client, prepared, options, observer, &effective_environment)
+        .await
+}
+
+/// Drains a prepared manifest using a passthrough snapshot captured by the
+/// surrounding claim and hook phase.
+///
+/// Callers that separate claim from launch must use this seam so a changed
+/// client environment cannot alter a retry after the claim was won.
+///
+/// # Errors
+///
+/// Returns [`JobClientError`] when the drain cannot place or observe work.
+pub async fn drain_prepared_with_environment(
+    client: &JobClient<'_>,
+    prepared: &Prepared,
+    options: &SubmitOptions,
+    observer: &dyn DrainObserver,
+    effective_environment: &crate::env::CapturedEnvironment,
+) -> Result<DrainReport, JobClientError> {
+    let fingerprint = effective_submission_fingerprint(
+        &prepared.manifest,
+        options,
+        crate::manifest::ManifestKind::Matrix,
+        effective_environment,
+    )
+    .unwrap_or_else(|_| {
+        prepared
+            .manifest
+            .effective_fingerprint()
+            .unwrap_or_else(|_| prepared.manifest.manifest.name.clone())
+    });
+    let submission_id = submission_identity(
+        &prepared.manifest.manifest.name,
+        crate::manifest::ManifestKind::Matrix,
+        options.token.as_deref().unwrap_or_default(),
+        &fingerprint,
+    );
+    drain_with_submission_id_and_environment(
         client,
         &prepared.hosts,
         &prepared.manifest,
         &prepared.planned,
         &drain_options(prepared, options),
         observer,
+        DrainSubmission {
+            id: &submission_id,
+            created_at_ms: None,
+        },
+        effective_environment,
+    )
+    .await
+}
+
+/// Drains a prepared matrix with the identity and passthrough snapshot chosen
+/// by the claim/store layer.
+///
+/// The identity and creation timestamp must come from the durable claim. They
+/// determine deterministic point job ids, while the captured environment keeps
+/// retries byte-for-byte aligned with the original launch.
+///
+/// # Errors
+///
+/// [`JobClientError`] for a drain that could not start.
+pub async fn drain_prepared_with_submission_id_and_environment(
+    client: &JobClient<'_>,
+    prepared: &Prepared,
+    options: &SubmitOptions,
+    observer: &dyn DrainObserver,
+    submission_id: &str,
+    created_at_ms: Option<u64>,
+    effective_environment: &crate::env::CapturedEnvironment,
+) -> Result<DrainReport, JobClientError> {
+    drain_with_submission_id_and_environment(
+        client,
+        &prepared.hosts,
+        &prepared.manifest,
+        &prepared.planned,
+        &drain_options(prepared, options),
+        observer,
+        DrainSubmission {
+            id: submission_id,
+            created_at_ms,
+        },
+        effective_environment,
+    )
+    .await
+}
+
+/// Runs a drain with a stable submission identity and the production clock.
+#[derive(Debug, Clone, Copy)]
+struct DrainSubmission<'a> {
+    id: &'a str,
+    created_at_ms: Option<u64>,
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the internal seam keeps the stable identity and captured environment explicit"
+)]
+async fn drain_with_submission_id_and_environment(
+    client: &JobClient<'_>,
+    hosts: &[Host],
+    manifest: &Manifest,
+    planned: &[PlannedJob],
+    options: &DrainOptions,
+    observer: &dyn DrainObserver,
+    submission: DrainSubmission<'_>,
+    effective_environment: &crate::env::CapturedEnvironment,
+) -> Result<DrainReport, JobClientError> {
+    drain_with_clock_and_submission_id(
+        client,
+        hosts,
+        manifest,
+        planned,
+        options,
+        observer,
+        Some(submission.id),
+        submission.created_at_ms,
+        effective_environment,
+        None,
+        &std::time::Instant::now,
+    )
+    .await
+}
+
+/// Runs a matrix drain with a durable member admission fence.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the internal seam keeps the stable identity, captured environment, and admission fence explicit"
+)]
+async fn drain_with_submission_id_and_environment_and_admission(
+    client: &JobClient<'_>,
+    hosts: &[Host],
+    manifest: &Manifest,
+    planned: &[PlannedJob],
+    options: &DrainOptions,
+    observer: &dyn DrainObserver,
+    submission: DrainSubmission<'_>,
+    effective_environment: &crate::env::CapturedEnvironment,
+    admission: &mut dyn MatrixAdmission,
+) -> Result<DrainReport, JobClientError> {
+    drain_with_clock_and_submission_id(
+        client,
+        hosts,
+        manifest,
+        planned,
+        options,
+        observer,
+        Some(submission.id),
+        submission.created_at_ms,
+        effective_environment,
+        Some(admission),
+        &std::time::Instant::now,
+    )
+    .await
+}
+
+/// Prepared-matrix wrapper for a drain that fences each member admission.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the prepared wrapper forwards the explicit stable identity and admission fence"
+)]
+async fn drain_prepared_with_submission_id_and_environment_and_admission(
+    client: &JobClient<'_>,
+    prepared: &Prepared,
+    options: &SubmitOptions,
+    observer: &dyn DrainObserver,
+    submission_id: &str,
+    created_at_ms: Option<u64>,
+    effective_environment: &crate::env::CapturedEnvironment,
+    admission: &mut dyn MatrixAdmission,
+) -> Result<DrainReport, JobClientError> {
+    drain_with_submission_id_and_environment_and_admission(
+        client,
+        &prepared.hosts,
+        &prepared.manifest,
+        &prepared.planned,
+        &drain_options(prepared, options),
+        observer,
+        DrainSubmission {
+            id: submission_id,
+            created_at_ms,
+        },
+        effective_environment,
+        admission,
     )
     .await
 }
@@ -663,7 +1676,19 @@ pub async fn submit_manifest(
     if let Some(owner) = claimed.already_done {
         return Ok(Submitted::AlreadyDone { owner });
     }
-    let report = drain_prepared(client, prepared, options, observer).await?;
+    let submission_id = claimed.submission_id.as_deref().ok_or_else(|| {
+        SubmitError::Fingerprint("submission identity was not captured".to_owned())
+    })?;
+    let report = drain_prepared_with_submission_id_and_environment(
+        client,
+        prepared,
+        options,
+        observer,
+        submission_id,
+        None,
+        &claimed.effective_environment,
+    )
+    .await?;
     Ok(Submitted::Placed(Box::new(SubmitReport {
         report,
         prune_failed: claimed.prune_failed,
@@ -692,6 +1717,7 @@ fn drain_options(prepared: &Prepared, options: &SubmitOptions) -> DrainOptions {
         max_tenants: options.max_tenants,
         sampler: options.sampler.clone(),
         host_sets: prepared.host_sets.clone(),
+        capacity_refresh_interval: EXTERNAL_CAPACITY_REFRESH_INTERVAL,
     }
 }
 
@@ -731,6 +1757,1135 @@ async fn prune_finished_jobs(
         .collect()
 }
 
+/// Computes the immutable identity bound to an idempotency token.
+///
+/// The manifest fingerprint alone is insufficient: changing the effective
+/// degraded-job policy, tenant cap, or passthrough names changes what reaches a
+/// target. The passthrough digest includes each requested name's presence and
+/// value, while the raw values remain in the private launch channel and never
+/// enter owner metadata.
+fn effective_submission_fingerprint(
+    manifest: &Manifest,
+    options: &SubmitOptions,
+    kind: crate::manifest::ManifestKind,
+    effective_environment: &crate::env::CapturedEnvironment,
+) -> Result<String, SubmitError> {
+    let manifest_fingerprint = manifest
+        .effective_fingerprint()
+        .map_err(|error| SubmitError::Fingerprint(error.to_string()))?;
+    let kind = kind.to_string();
+    let allow_degraded = options.allow_degraded.to_string();
+    let drain_to_completion = options.drain_to_completion.to_string();
+    let retention_days = options.retention_days.to_string();
+    let concurrency = options.concurrency.to_string();
+    let max_tenants = options
+        .max_tenants
+        .map_or_else(|| "none".to_owned(), |value| value.to_string());
+    let env_passthrough = effective_environment.fingerprint();
+    Ok(crate::token::fingerprint_fields(&[
+        ("manifest", manifest_fingerprint.as_bytes()),
+        ("kind", kind.as_bytes()),
+        ("allow_degraded", allow_degraded.as_bytes()),
+        ("drain_to_completion", drain_to_completion.as_bytes()),
+        ("retention_days", retention_days.as_bytes()),
+        ("concurrency", concurrency.as_bytes()),
+        ("max_tenants", max_tenants.as_bytes()),
+        ("env_passthrough", env_passthrough.as_bytes()),
+    ]))
+}
+
+fn owner_display(owner: &crate::token::TokenOwner) -> Result<String, SubmitError> {
+    owner
+        .decode_owner()
+        .map_err(|error| SubmitError::Client(JobClientError::Authority(error)))
+}
+
+/// Builds the identity that is persisted in an authority owner record and
+/// reused by every retry of the same effective submission.
+fn submission_identity(
+    manifest_id: &str,
+    kind: crate::manifest::ManifestKind,
+    token: &str,
+    fingerprint: &str,
+) -> String {
+    crate::token::stable_submission_id(manifest_id, &kind.to_string(), token, fingerprint)
+}
+
+/// The non-secret scheduler choices retained by a durable submission record.
+fn submission_record_options(
+    max_parallel: usize,
+    manifest: &Manifest,
+    options: &SubmitOptions,
+) -> crate::token::SubmissionOptions {
+    crate::token::SubmissionOptions {
+        allow_degraded: options.allow_degraded,
+        drain_to_completion: options.drain_to_completion,
+        max_parallel,
+        max_tenants: options.max_tenants,
+        retention_days: options.retention_days,
+        log_cap_bytes: manifest
+            .manifest
+            .log_cap_bytes
+            .unwrap_or(crate::launch::DEFAULT_LOG_CAP_BYTES),
+        env_passthrough: options.env_passthrough.clone(),
+    }
+}
+
+fn matrix_submission_members(
+    planned: &[PlannedJob],
+) -> Result<Vec<crate::token::SubmissionMember>, SubmitError> {
+    planned
+        .iter()
+        .map(|job| {
+            let ordinal = u32::try_from(job.index).map_err(|_| {
+                SubmitError::Fingerprint("matrix member index exceeds u32".to_owned())
+            })?;
+            Ok(crate::token::SubmissionMember::new(
+                format!("matrix:{}", job.index),
+                ordinal,
+            ))
+        })
+        .collect()
+}
+
+fn gang_submission_members(plan: &crate::gang::GangPlan) -> Vec<crate::token::SubmissionMember> {
+    plan.ranks
+        .iter()
+        .map(|rank| {
+            crate::token::SubmissionMember::new(format!("gang-rank:{}", rank.rank), rank.rank)
+        })
+        .collect()
+}
+
+/// Captures the target identity behind every candidate before an authority
+/// record is claimed, and freshly validates that identity on retries.
+async fn capture_submission_host_identities(
+    client: &JobClient<'_>,
+    hosts: &[Host],
+) -> Result<Vec<crate::token::SubmissionCandidateHost>, SubmitError> {
+    let mut identities = Vec::with_capacity(hosts.len());
+    for host in hosts {
+        // A candidate alias can be retargeted without changing its inventory
+        // name. Do not trust a cached probe at this identity boundary.
+        client.forget(&host.name).await;
+        let context = client.context(host).await.map_err(SubmitError::Client)?;
+        let machine_id = context
+            .capabilities
+            .machine_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| {
+                SubmitError::Client(JobClientError::NoMachineId {
+                    host: host.name.clone(),
+                })
+            })?;
+        let identity = crate::token::SubmissionCandidateHost::new(
+            host.name.clone(),
+            host.addr.clone(),
+            machine_id,
+            context.state_root.path().to_owned(),
+        )
+        .map_err(|error| {
+            SubmitError::Client(JobClientError::SubmissionRecordProtocol {
+                host: host.name.clone(),
+                message: error.to_string(),
+            })
+        })?;
+        identities.push(identity);
+    }
+    Ok(identities)
+}
+
+/// A claimed token together with its complete durable submission record.
+struct DurableSubmission {
+    owner: crate::token::TokenOwner,
+    record: crate::token::SubmissionRecord,
+}
+
+/// Inputs for one authority-backed submission claim. Keeping these fields in
+/// one value prevents the claim helper's call order from becoming another
+/// recovery invariant.
+struct SubmissionClaimRequest<'a> {
+    authority: &'a crate::token::TokenAuthority,
+    inventory: &'a [Host],
+    token: &'a str,
+    manifest_id: &'a str,
+    kind: crate::manifest::ManifestKind,
+    fingerprint: &'a str,
+    options: crate::token::SubmissionOptions,
+    candidate_hosts: Vec<String>,
+    candidate_host_identities: Vec<crate::token::SubmissionCandidateHost>,
+    members: Vec<crate::token::SubmissionMember>,
+    submission_id: &'a str,
+}
+
+/// Claims a token and ensures that its complete submission record is durable
+/// before the caller is allowed to run a hook or launch a member.
+async fn claim_submission_record(
+    client: &JobClient<'_>,
+    request: SubmissionClaimRequest<'_>,
+) -> Result<DurableSubmission, SubmitError> {
+    let claim = client
+        .claim_token_with_authority(
+            request.authority,
+            request.inventory,
+            request.token,
+            request.submission_id,
+            request.fingerprint,
+        )
+        .await?;
+    match claim {
+        crate::token::AuthorityClaim::Won(owner) => {
+            let created_at_ms =
+                owner
+                    .created_at_ms
+                    .ok_or_else(|| SubmitError::TokenExecutionUnknown {
+                        token: request.token.to_owned(),
+                        owner: request.submission_id.to_owned(),
+                        detail: "the winning authority record has no creation time".to_owned(),
+                    })?;
+            let record = crate::token::SubmissionRecord::new_with_candidates_and_identities(
+                request.submission_id,
+                request.manifest_id,
+                request.kind,
+                request.fingerprint,
+                created_at_ms,
+                request.options,
+                request.candidate_hosts,
+                request.candidate_host_identities,
+                request.members,
+            )
+            .map_err(|error| {
+                SubmitError::Client(JobClientError::SubmissionRecordProtocol {
+                    host: request.authority.locator.clone(),
+                    message: error.to_string(),
+                })
+            })?;
+            client
+                .store_submission_record(
+                    request.authority,
+                    request.inventory,
+                    request.token,
+                    &owner,
+                    &record,
+                )
+                .await?;
+            Ok(DurableSubmission { owner, record })
+        }
+        crate::token::AuthorityClaim::Existing(owner) => {
+            let owner_display = owner_display(&owner)?;
+            let Some(record) = client
+                .read_submission_record(request.authority, request.inventory, request.token, &owner)
+                .await?
+            else {
+                return Err(SubmitError::TokenExecutionUnknown {
+                    token: request.token.to_owned(),
+                    owner: owner_display,
+                    detail: "the token owner exists but its durable submission record is absent"
+                        .to_owned(),
+                });
+            };
+            validate_submission_record(&SubmissionRecordValidation {
+                record: &record,
+                submission_id: request.submission_id,
+                manifest_id: request.manifest_id,
+                kind: request.kind,
+                fingerprint: request.fingerprint,
+                options: &request.options,
+                members: &request.members,
+                owner: &owner,
+            })?;
+            Ok(DurableSubmission { owner, record })
+        }
+        crate::token::AuthorityClaim::Pending | crate::token::AuthorityClaim::Absent => {
+            Err(SubmitError::TokenPending {
+                token: request.token.to_owned(),
+            })
+        }
+        crate::token::AuthorityClaim::Conflict { existing, .. } => {
+            Err(SubmitError::TokenConflict {
+                token: request.token.to_owned(),
+                owner: owner_display(&existing)?,
+            })
+        }
+    }
+}
+
+struct SubmissionRecordValidation<'a> {
+    record: &'a crate::token::SubmissionRecord,
+    submission_id: &'a str,
+    manifest_id: &'a str,
+    kind: crate::manifest::ManifestKind,
+    fingerprint: &'a str,
+    options: &'a crate::token::SubmissionOptions,
+    members: &'a [crate::token::SubmissionMember],
+    owner: &'a crate::token::TokenOwner,
+}
+
+fn validate_submission_record(
+    validation: &SubmissionRecordValidation<'_>,
+) -> Result<(), SubmitError> {
+    validation
+        .record
+        .validate()
+        .map_err(|error| SubmitError::TokenExecutionUnknown {
+            token: validation.submission_id.to_owned(),
+            owner: owner_display(validation.owner).unwrap_or_else(|_| "<invalid owner>".to_owned()),
+            detail: error.to_string(),
+        })?;
+    let owner_text = owner_display(validation.owner)?;
+    if owner_text != validation.submission_id
+        || validation.record.submission_id != validation.submission_id
+        || validation.record.manifest_id != validation.manifest_id
+        || validation.record.kind != validation.kind
+        || validation.record.fingerprint != validation.fingerprint
+        || validation.record.options != *validation.options
+        || validation.record.member_ids != validation.members
+        || validation.record.created_at_ms != validation.owner.created_at_ms.unwrap_or_default()
+    {
+        return Err(SubmitError::TokenExecutionUnknown {
+            token: validation.submission_id.to_owned(),
+            owner: owner_text,
+            detail: "the durable submission record does not match the retry".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn admission_fingerprint(admission: &crate::gang::Admission) -> String {
+    let mut material = format!(
+        "{}\0{}\0{}\0",
+        admission.world_size, admission.coord_addr, admission.coord_port
+    );
+    for assignment in &admission.assignments {
+        let _ = write!(
+            material,
+            "{}\0{}\0{}\0{}\0",
+            assignment.rank, assignment.host, assignment.local_rank, assignment.slots
+        );
+    }
+    for peer in &admission.peers {
+        material.push_str(peer);
+        material.push('\0');
+    }
+    crate::token::fingerprint(material.as_bytes())
+}
+
+fn token_admission_from_gang(
+    admission: &crate::gang::Admission,
+) -> Result<crate::token::SubmissionAdmission, SubmitError> {
+    let mut hosts: Vec<String> = admission
+        .assignments
+        .iter()
+        .map(|assignment| assignment.host.clone())
+        .collect();
+    hosts.sort();
+    hosts.dedup();
+    let mut members: Vec<crate::token::SubmissionMember> = admission
+        .assignments
+        .iter()
+        .map(|assignment| {
+            crate::token::SubmissionMember::on_host(
+                format!("gang-rank:{}", assignment.rank),
+                assignment.rank,
+                assignment.host.clone(),
+            )
+            .with_admission_facts(assignment.local_rank, assignment.slots)
+        })
+        .collect();
+    members.sort_by_key(|member| member.ordinal);
+    let mut token_admission =
+        crate::token::SubmissionAdmission::new(hosts, members, admission_fingerprint(admission))
+            .map_err(|error| SubmitError::Fingerprint(error.to_string()))?;
+    token_admission.world_size = admission.world_size;
+    token_admission.coord_addr.clone_from(&admission.coord_addr);
+    token_admission.coord_port = admission.coord_port;
+    token_admission.peers.clone_from(&admission.peers);
+    token_admission
+        .validate()
+        .map_err(|error| SubmitError::Fingerprint(error.to_string()))?;
+    Ok(token_admission)
+}
+
+fn gang_from_token_admission(
+    token_admission: &crate::token::SubmissionAdmission,
+) -> Result<crate::gang::Admission, String> {
+    if token_admission.peers.len() != token_admission.members.len()
+        || token_admission.coord_addr.is_empty()
+        || token_admission.coord_port == 0
+    {
+        return Err("the stored gang admission has incomplete rendezvous facts".to_owned());
+    }
+    let assignments = token_admission
+        .members
+        .iter()
+        .map(|member| {
+            let host = member
+                .host
+                .clone()
+                .ok_or_else(|| "the stored gang admission has an unpinned member".to_owned())?;
+            let rank = member
+                .id
+                .strip_prefix("gang-rank:")
+                .ok_or_else(|| "the stored gang admission has an invalid rank id".to_owned())?
+                .parse::<u32>()
+                .map_err(|_| "the stored gang admission has an invalid rank id".to_owned())?;
+            Ok(crate::gang::Assignment {
+                rank,
+                host,
+                local_rank: member.local_rank,
+                slots: member.slots,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(crate::gang::Admission {
+        world_size: token_admission.world_size,
+        assignments,
+        coord_addr: token_admission.coord_addr.clone(),
+        coord_port: token_admission.coord_port,
+        peers: token_admission.peers.clone(),
+    })
+}
+
+async fn store_submission_progress(
+    client: &JobClient<'_>,
+    authority: &crate::token::TokenAuthority,
+    inventory: &[Host],
+    token: &str,
+    owner: &crate::token::TokenOwner,
+    expected: &crate::token::SubmissionRecord,
+    record: &crate::token::SubmissionRecord,
+) -> Result<(), SubmitError> {
+    client
+        .store_submission_record_cas(authority, inventory, token, owner, expected, record)
+        .await
+        .map_err(SubmitError::Client)
+}
+
+/// Resolves the immutable candidate-host snapshot carried by a durable
+/// submission record.
+async fn submission_candidate_hosts(
+    client: &JobClient<'_>,
+    record: &crate::token::SubmissionRecord,
+    inventory: &[Host],
+) -> Result<Vec<Host>, SubmitError> {
+    if record.candidate_hosts.is_empty() || record.candidate_host_identities.is_empty() {
+        return Err(SubmitError::TokenExecutionUnknown {
+            token: record.submission_id.clone(),
+            owner: record.submission_id.clone(),
+            detail: "durable submission record has no immutable candidate-host identity snapshot"
+                .to_owned(),
+        });
+    }
+    let hosts = record
+        .candidate_hosts
+        .iter()
+        .map(|name| {
+            inventory
+                .iter()
+                .find(|host| host.name == *name)
+                .cloned()
+                .ok_or_else(|| SubmitError::TokenExecutionUnknown {
+                    token: record.submission_id.clone(),
+                    owner: record.submission_id.clone(),
+                    detail: format!(
+                        "original candidate host {name:?} is absent from the current complete inventory"
+                    ),
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let current_identities = capture_submission_host_identities(client, &hosts).await?;
+    if current_identities != record.candidate_host_identities {
+        return Err(SubmitError::TokenExecutionUnknown {
+            token: record.submission_id.clone(),
+            owner: record.submission_id.clone(),
+            detail: "an original candidate alias now resolves to a different target identity"
+                .to_owned(),
+        });
+    }
+    Ok(hosts)
+}
+
+/// Restricts a retry to the current selection while retaining the immutable
+/// submission boundary as its upper bound.
+fn retry_submission_hosts(
+    record: &crate::token::SubmissionRecord,
+    original_hosts: Vec<Host>,
+    current_hosts: &[Host],
+    has_remaining: bool,
+) -> Result<Vec<Host>, SubmitError> {
+    let current_names: std::collections::BTreeSet<&str> = current_hosts
+        .iter()
+        .map(|host| host.name.as_str())
+        .collect();
+    let submission_hosts: Vec<Host> = original_hosts
+        .into_iter()
+        .filter(|host| current_names.contains(host.name.as_str()))
+        .collect();
+    if has_remaining && submission_hosts.is_empty() {
+        return Err(token_execution_unknown(
+            record,
+            "the current candidate set has no host in common with the immutable submission candidates",
+        ));
+    }
+    Ok(submission_hosts)
+}
+
+fn token_execution_unknown(
+    record: &crate::token::SubmissionRecord,
+    detail: impl Into<String>,
+) -> SubmitError {
+    SubmitError::TokenExecutionUnknown {
+        token: record.submission_id.clone(),
+        owner: record.submission_id.clone(),
+        detail: detail.into(),
+    }
+}
+
+/// Refuses a retry whose already-pinned matrix member falls outside the
+/// current explicit selection. The original host remains the only safe retry
+/// target, but silently widening the current request to reach it would violate
+/// the caller's selection contract.
+fn validate_matrix_admission_selection(
+    record: &crate::token::SubmissionRecord,
+    prepared: &Prepared,
+) -> Result<(), SubmitError> {
+    let Some(admission) = &record.admission else {
+        return Ok(());
+    };
+    for member in &admission.members {
+        let Some(host) = member.host.as_deref() else {
+            return Err(token_execution_unknown(
+                record,
+                format!("matrix member {:?} has no pinned host", member.id),
+            ));
+        };
+        let Some(job) = prepared
+            .planned
+            .iter()
+            .find(|job| format!("matrix:{}", job.index) == member.id)
+        else {
+            return Err(token_execution_unknown(
+                record,
+                format!(
+                    "durable admission names unknown matrix member {:?}",
+                    member.id
+                ),
+            ));
+        };
+        let selected = prepared.host_sets.get(&job.on).is_some_and(|names| {
+            names.contains(host)
+                && prepared
+                    .hosts
+                    .iter()
+                    .any(|candidate| candidate.name == host)
+        });
+        if !selected {
+            return Err(token_execution_unknown(
+                record,
+                format!(
+                    "matrix member {:?} is pinned to {host:?}, outside the current host selection",
+                    member.id
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a pending or partially admitted gang retry whose durable rank pin
+/// falls outside the current explicit selection. A pending gang is admitted
+/// only from the intersection of the current and immutable candidate sets.
+fn validate_gang_admission_selection(
+    record: &crate::token::SubmissionRecord,
+    prepared: &PreparedGang,
+) -> Result<(), SubmitError> {
+    let Some(admission) = &record.admission else {
+        return Ok(());
+    };
+    for member in &admission.members {
+        let Some(host) = member.host.as_deref() else {
+            return Err(token_execution_unknown(
+                record,
+                format!("gang member {:?} has no pinned host", member.id),
+            ));
+        };
+        let Some(rank) = member
+            .id
+            .strip_prefix("gang-rank:")
+            .and_then(|rank| rank.parse::<u32>().ok())
+            .and_then(|rank| {
+                prepared
+                    .plan
+                    .ranks
+                    .iter()
+                    .find(|candidate| candidate.rank == rank)
+            })
+        else {
+            return Err(token_execution_unknown(
+                record,
+                format!(
+                    "durable admission names unknown gang member {:?}",
+                    member.id
+                ),
+            ));
+        };
+        let selected = prepared
+            .hosts
+            .iter()
+            .any(|candidate| candidate.name == host)
+            && rank.on.as_ref().is_none_or(|expression| {
+                prepared
+                    .host_sets
+                    .get(expression)
+                    .is_some_and(|names| names.contains(host))
+            });
+        if !selected {
+            return Err(token_execution_unknown(
+                record,
+                format!(
+                    "gang member {:?} is pinned to {host:?}, outside the current host selection",
+                    member.id
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Removes matrix points whose stable target identity is already present.
+///
+/// The authority record is the durable source of member identity, while the
+/// target job directories are the execution evidence. Querying every selected
+/// host before a retry prevents a partial launch on one host from being
+/// repeated on another after placement or inventory order changes. A missing
+/// host answer is an error here: best-effort listing would turn a partition
+/// into permission to launch a second copy elsewhere.
+struct MatrixRecovery {
+    planned: Vec<PlannedJob>,
+    original_hosts: Vec<Host>,
+    observed_members: Vec<JobOutcome>,
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "durable matrix recovery validates target evidence before planning retries"
+)]
+async fn recoverable_matrix_planned(
+    client: &JobClient<'_>,
+    prepared: &Prepared,
+    inventory: &[Host],
+    record: &crate::token::SubmissionRecord,
+) -> Result<MatrixRecovery, SubmitError> {
+    if record.candidate_hosts.is_empty() || record.candidate_host_identities.is_empty() {
+        return Err(SubmitError::TokenExecutionUnknown {
+            token: record.submission_id.clone(),
+            owner: record.submission_id.clone(),
+            detail: "durable submission record has no immutable candidate-host identity snapshot"
+                .to_owned(),
+        });
+    }
+    let recovery_hosts = submission_candidate_hosts(client, record, inventory).await?;
+    let jobs = client
+        .jobs_of_manifest_strict(&recovery_hosts, &prepared.manifest.manifest.name)
+        .await
+        .map_err(SubmitError::Client)?;
+    let observed: std::collections::BTreeSet<String> = jobs
+        .iter()
+        .map(|(_, meta, _)| meta.job_id.to_string())
+        .collect();
+    let stable_ids: std::collections::BTreeMap<&str, String> = record
+        .member_ids
+        .iter()
+        .map(|member| {
+            (
+                member.id.as_str(),
+                crate::token::stable_job_id(
+                    &record.submission_id,
+                    &member.id,
+                    record.created_at_ms,
+                )
+                .to_string(),
+            )
+        })
+        .collect();
+    for member in &record.progress.launched_members {
+        let Some(expected) = stable_ids.get(member.as_str()) else {
+            return Err(SubmitError::TokenExecutionUnknown {
+                token: record.submission_id.clone(),
+                owner: record.submission_id.clone(),
+                detail: format!("durable progress names unknown member {member:?}"),
+            });
+        };
+        if !observed.contains(expected) {
+            return Err(SubmitError::TokenExecutionUnknown {
+                token: record.submission_id.clone(),
+                owner: record.submission_id.clone(),
+                detail: format!(
+                    "durable progress says member {member:?} launched, but its target record was not found"
+                ),
+            });
+        }
+    }
+    let observed_members = jobs
+        .iter()
+        .filter_map(|(host, meta, status)| {
+            stable_ids.iter().find_map(|(member, stable_id)| {
+                if stable_id != &meta.job_id.to_string() {
+                    return None;
+                }
+                let index = member
+                    .strip_prefix("matrix:")
+                    .and_then(|index| index.parse::<usize>().ok())?;
+                let slots = prepared
+                    .planned
+                    .iter()
+                    .find(|job| job.index == index)
+                    .map_or_else(
+                        || u32::try_from(meta.slots.len()).unwrap_or(u32::MAX),
+                        |job| job.slots,
+                    );
+                Some(JobOutcome {
+                    index,
+                    id: meta.job_id.clone(),
+                    host: host.clone(),
+                    tag: meta.tag.clone(),
+                    status: status.clone(),
+                    slots,
+                    placed_at_unix_ms: meta
+                        .job_id
+                        .submitted_at_ms()
+                        .unwrap_or(record.created_at_ms),
+                })
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut observed_members = observed_members;
+    observed_members.sort_by_key(|outcome| outcome.index);
+    let planned = prepared
+        .planned
+        .iter()
+        .filter(|job| {
+            let member = format!("matrix:{}", job.index);
+            stable_ids
+                .get(member.as_str())
+                .is_none_or(|id| !observed.contains(id))
+        })
+        .cloned()
+        .collect();
+    Ok(MatrixRecovery {
+        planned,
+        original_hosts: recovery_hosts,
+        observed_members,
+    })
+}
+
+/// Classifies a failed manifest publication without changing the claim that
+/// preceded it.
+///
+/// `JobClient::store_manifest` returns a normal typed command/transport error
+/// for a write that is known not to have completed. A timeout, a channel with
+/// no exit status, or a bounded response that was cut off can also mean that
+/// the target completed the atomic rename and only the acknowledgement was
+/// lost. Those outcomes are deliberately surfaced as indeterminate so a
+/// caller cannot retry by claiming a new home or launch around the missing
+/// response.
+fn manifest_store_error(host: &Host, manifest_id: &str, source: JobClientError) -> SubmitError {
+    if manifest_store_is_indeterminate(&source) {
+        SubmitError::ManifestStoreIndeterminate {
+            manifest_id: manifest_id.to_owned(),
+            host: host.name.clone(),
+            source: Box::new(source),
+        }
+    } else {
+        SubmitError::ManifestStore {
+            manifest_id: manifest_id.to_owned(),
+            host: host.name.clone(),
+            source: Box::new(source),
+        }
+    }
+}
+
+/// Whether the target may have published the manifest before its answer was
+/// lost.
+fn manifest_store_is_indeterminate(error: &JobClientError) -> bool {
+    match error {
+        JobClientError::Transport(crate::transport::TransportError::TimedOut { .. }) => true,
+        JobClientError::RemoteFailed { exit, stderr, .. } => {
+            *exit < 0
+                || stderr.contains("response exceeded the output ceiling")
+                // Older JobClient implementations collapse a missing
+                // `result=stored` acknowledgement into this generic message.
+                // Treat it conservatively until the storage seam can preserve
+                // the target's exact result separately.
+                || stderr == "the target could not decode the manifest"
+        }
+        _ => false,
+    }
+}
+
+/// Claims and stores a gang, then runs `before_launch` before admission and
+/// rank launch.
+///
+/// The callback is deliberately inside this seam. A caller that runs a
+/// `sync_before` hook before calling the scheduler can perform the side effect
+/// before the durable token/manifest phase, and a caller that runs it after the
+/// scheduler can race the first rank. This ordering also means a replay that
+/// has an execution proof returns before the callback, while a claim with no
+/// proof remains an explicit reconciliation error rather than repeating the
+/// side effect.
+///
+/// The callback's error is retained as a [`SubmitError::PreLaunchHook`]
+/// boundary by the caller, so the claim is not released or silently retried.
+///
+/// # Errors
+///
+/// Returns [`SubmitError`] when claiming, storing, the hook, admission, or
+/// launching fails.
+#[allow(clippy::too_many_lines)]
+pub async fn submit_gang_with_hook<F, Fut>(
+    client: &JobClient<'_>,
+    prepared: &PreparedGang,
+    options: &SubmitOptions,
+    authority: Option<&crate::token::TokenAuthority>,
+    inventory: &[Host],
+    observer: &dyn DrainObserver,
+    before_launch: F,
+) -> Result<SubmittedSubmission, SubmitError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), SubmitError>>,
+{
+    let name = prepared.manifest.manifest.name.clone();
+    let token = options.token.as_ref().filter(|token| !token.is_empty());
+    // Capture before claim, hook, and admission. Every rank gets this exact
+    // snapshot, including the distinction between unset and empty values.
+    let effective_environment = crate::env::CapturedEnvironment::capture(&options.env_passthrough);
+    let fingerprint = effective_submission_fingerprint(
+        &prepared.manifest,
+        options,
+        crate::manifest::ManifestKind::Gang,
+        &effective_environment,
+    )?;
+    let submission_id = submission_identity(
+        &name,
+        crate::manifest::ManifestKind::Gang,
+        token.map(String::as_str).unwrap_or_default(),
+        &fingerprint,
+    );
+    if token.is_some() && authority.is_none() {
+        return Err(SubmitError::Client(JobClientError::TokenAuthorityRequired));
+    }
+    let mut submission_created_at_ms = None;
+    let mut submission_owner = None;
+    let mut submission_record = None;
+    if let (Some(token), Some(authority)) = (token, authority) {
+        let candidate_host_identities =
+            capture_submission_host_identities(client, &prepared.hosts).await?;
+        let durable = claim_submission_record(
+            client,
+            SubmissionClaimRequest {
+                authority,
+                inventory,
+                token,
+                manifest_id: &name,
+                kind: crate::manifest::ManifestKind::Gang,
+                fingerprint: &fingerprint,
+                options: submission_record_options(
+                    prepared.max_parallel,
+                    &prepared.manifest,
+                    options,
+                ),
+                candidate_hosts: prepared
+                    .hosts
+                    .iter()
+                    .map(|host| host.name.clone())
+                    .collect(),
+                candidate_host_identities,
+                members: gang_submission_members(&prepared.plan),
+                submission_id: &submission_id,
+            },
+        )
+        .await?;
+        if durable.record.is_completed() {
+            return Ok(SubmittedSubmission::AlreadyDone {
+                owner: owner_display(&durable.owner)?,
+            });
+        }
+        submission_created_at_ms = Some(durable.record.created_at_ms);
+        submission_owner = Some(durable.owner);
+        submission_record = Some(durable.record);
+    }
+
+    // A retry may arrive with a reordered, narrowed, or expanded candidate
+    // set. Once a token record exists, its original candidates are the only
+    // safe recovery boundary; using the current placement set could admit a
+    // second gang on a host that was never queried by the first attempt.
+    let submission_hosts = if let Some(record) = submission_record.as_ref() {
+        submission_candidate_hosts(client, record, inventory).await?
+    } else {
+        prepared.hosts.clone()
+    };
+    if let Some(record) = submission_record.as_ref() {
+        validate_gang_admission_selection(record, prepared)?;
+    }
+    let selected_names: std::collections::BTreeSet<&str> = prepared
+        .hosts
+        .iter()
+        .map(|host| host.name.as_str())
+        .collect();
+    let submission_hosts: Vec<Host> = submission_hosts
+        .into_iter()
+        .filter(|host| selected_names.contains(host.name.as_str()))
+        .collect();
+
+    // The token authority, when configured, is also the only stable manifest
+    // home. An untokened legacy call retains the old hash-derived home solely
+    // for compatibility with existing resume records. Both are mandatory
+    // before a gang rank is launched.
+    let stored_on = if let Some(authority) = authority {
+        let authority_host = authority
+            .host(inventory)
+            .map_err(|error| SubmitError::Client(JobClientError::Authority(error)))?;
+        client
+            .store_manifest(authority_host, &name, &prepared.text)
+            .await
+            .map_err(|source| manifest_store_error(authority_host, &name, source))?;
+        Some(authority_host.name.clone())
+    } else if let Some(home) = crate::token::home(&name, &prepared.hosts) {
+        client
+            .store_manifest(home, &name, &prepared.text)
+            .await
+            .map_err(|source| manifest_store_error(home, &name, source))?;
+        Some(home.name.clone())
+    } else {
+        None
+    };
+    let prune_failed = prune_finished_jobs(
+        client,
+        &prepared.hosts,
+        options.retention_days,
+        options.concurrency,
+    )
+    .await;
+
+    // Claim and manifest publication are durable before any caller-owned
+    // side-effect runs. A failed hook leaves the claim in place and returns an
+    // explicit reconciliation error; a retry therefore cannot repeat the hook
+    // merely because no rank reached the target.
+    if let (Some(token), Some(authority), Some(owner), Some(record)) = (
+        token,
+        authority,
+        submission_owner.as_ref(),
+        submission_record.as_mut(),
+    ) {
+        match record.progress.hook {
+            crate::token::SubmissionHookPhase::Pending => {
+                let expected = record.clone();
+                record.mark_hook_running().map_err(|error| {
+                    SubmitError::Client(JobClientError::SubmissionRecordProtocol {
+                        host: authority.locator.clone(),
+                        message: error.to_string(),
+                    })
+                })?;
+                store_submission_progress(
+                    client, authority, inventory, token, owner, &expected, record,
+                )
+                .await?;
+                before_launch().await?;
+                let expected = record.clone();
+                record.mark_hook_completed().map_err(|error| {
+                    SubmitError::Client(JobClientError::SubmissionRecordProtocol {
+                        host: authority.locator.clone(),
+                        message: error.to_string(),
+                    })
+                })?;
+                store_submission_progress(
+                    client, authority, inventory, token, owner, &expected, record,
+                )
+                .await?;
+            }
+            crate::token::SubmissionHookPhase::Running => {
+                return Err(SubmitError::TokenExecutionUnknown {
+                    token: token.to_owned(),
+                    owner: owner_display(owner)?,
+                    detail: "the durable record says the pre-launch hook started but its completion is unknown"
+                        .to_owned(),
+                });
+            }
+            crate::token::SubmissionHookPhase::Completed => {}
+        }
+    } else {
+        before_launch().await?;
+    }
+
+    let admission = if let Some(record) = submission_record.as_ref() {
+        if let Some(token_admission) = record.admission.as_ref() {
+            gang_from_token_admission(token_admission).map_err(|detail| {
+                SubmitError::TokenExecutionUnknown {
+                    token: token.map_or("", String::as_str).to_owned(),
+                    owner: submission_owner
+                        .as_ref()
+                        .map(|owner| owner_display(owner).unwrap_or_default())
+                        .unwrap_or_default(),
+                    detail,
+                }
+            })?
+        } else {
+            let candidates: Vec<(Host, u32)> = read_capacity(client, &submission_hosts)
+                .await
+                .into_iter()
+                .map(|candidate| (candidate.host.clone(), candidate.free))
+                .collect();
+            let constrained = |expression: &str, host: &Host| {
+                prepared
+                    .host_sets
+                    .get(expression)
+                    .is_some_and(|names| names.contains(&host.name))
+            };
+            let mut limits = prepared.limits.clone();
+            if let Some(max_tenants) = options.max_tenants {
+                limits.max_tenants = limits.max_tenants.min(max_tenants);
+            }
+            prepared
+                .plan
+                .admit_with_limits(
+                    &candidates,
+                    &constrained,
+                    &limits,
+                    Some(prepared.max_parallel),
+                )
+                .map_err(|error| SubmitError::GangAdmission(error.to_string()))?
+        }
+    } else {
+        let candidates: Vec<(Host, u32)> = read_capacity(client, &submission_hosts)
+            .await
+            .into_iter()
+            .map(|candidate| (candidate.host.clone(), candidate.free))
+            .collect();
+        let constrained = |expression: &str, host: &Host| {
+            prepared
+                .host_sets
+                .get(expression)
+                .is_some_and(|names| names.contains(&host.name))
+        };
+        let mut limits = prepared.limits.clone();
+        if let Some(max_tenants) = options.max_tenants {
+            limits.max_tenants = limits.max_tenants.min(max_tenants);
+        }
+        prepared
+            .plan
+            .admit_with_limits(
+                &candidates,
+                &constrained,
+                &limits,
+                Some(prepared.max_parallel),
+            )
+            .map_err(|error| SubmitError::GangAdmission(error.to_string()))?
+    };
+    if let (Some(token), Some(authority), Some(owner), Some(record)) = (
+        token,
+        authority,
+        submission_owner.as_ref(),
+        submission_record.as_mut(),
+    ) {
+        if record.admission.is_none() {
+            let token_admission = token_admission_from_gang(&admission)?;
+            let expected = record.clone();
+            record.mark_launch_ready(token_admission).map_err(|error| {
+                SubmitError::Client(JobClientError::SubmissionRecordProtocol {
+                    host: authority.locator.clone(),
+                    message: error.to_string(),
+                })
+            })?;
+            store_submission_progress(
+                client, authority, inventory, token, owner, &expected, record,
+            )
+            .await?;
+        }
+    }
+    let launch_options = crate::jobs::GangLaunchOptions {
+        log_cap_bytes: prepared
+            .manifest
+            .manifest
+            .log_cap_bytes
+            .unwrap_or(crate::launch::DEFAULT_LOG_CAP_BYTES),
+        allow_degraded: options.allow_degraded,
+        env_passthrough: options.env_passthrough.clone(),
+        max_tenants: options.max_tenants,
+    };
+    let launched = if let Some(created_at_ms) = submission_created_at_ms {
+        client
+            .launch_gang_with_submission_id_at_and_environment(
+                &submission_hosts,
+                &prepared.plan,
+                &admission,
+                &name,
+                &submission_id,
+                created_at_ms,
+                &launch_options,
+                &effective_environment,
+            )
+            .await?
+    } else {
+        client
+            .launch_gang_with_submission_id_and_environment(
+                &submission_hosts,
+                &prepared.plan,
+                &admission,
+                &name,
+                &submission_id,
+                &launch_options,
+                &effective_environment,
+            )
+            .await?
+    };
+    for (rank, host, id) in &launched {
+        let slots = admission
+            .assignments
+            .iter()
+            .find(|assignment| assignment.rank == *rank)
+            .map_or(0, |assignment| assignment.slots);
+        observer.placed(&JobOutcome {
+            index: *rank as usize,
+            id: id.clone(),
+            host: host.clone(),
+            tag: None,
+            status: JobStatus::Launching,
+            slots,
+            placed_at_unix_ms: crate::ring::now_unix_ms(),
+        });
+    }
+    if let (Some(token), Some(authority), Some(owner), Some(record)) = (
+        token,
+        authority,
+        submission_owner.as_ref(),
+        submission_record.as_mut(),
+    ) {
+        let expected = record.clone();
+        for (rank, _, _) in &launched {
+            record
+                .mark_member_launched(&format!("gang-rank:{rank}"))
+                .map_err(|error| {
+                    SubmitError::Client(JobClientError::SubmissionRecordProtocol {
+                        host: authority.locator.clone(),
+                        message: error.to_string(),
+                    })
+                })?;
+        }
+        store_submission_progress(
+            client, authority, inventory, token, owner, &expected, record,
+        )
+        .await?;
+    }
+    Ok(SubmittedSubmission::Gang(Box::new(GangSubmitReport {
+        admission,
+        launched,
+        prune_failed,
+        stored_on,
+    })))
+}
+
 /// A stored manifest, the jobs already on the fleet, and what is left to place.
 #[derive(Debug, Clone)]
 pub struct Resumption {
@@ -750,6 +2905,15 @@ pub struct Resumption {
     pub host_sets: BTreeMap<String, std::collections::BTreeSet<String>>,
     /// Jobs in flight at once, capped as at submit.
     pub max_parallel: usize,
+    /// Hosts that could have held a point but did not answer, tolerated only
+    /// because the caller's explicit narrowing leaves them out, sorted by name.
+    ///
+    /// Leaving a host out is the operator's "gone for good" choice, never a
+    /// silent one: its points could not be counted, so whatever it
+    /// still runs may be placed again inside the narrowing, and every face
+    /// names these hosts in its plan and its answer. Always empty without a
+    /// narrowing, because then any unanswered host refuses.
+    pub unread_excluded: Vec<String>,
 }
 
 /// Errors from finding a manifest to resume.
@@ -772,9 +2936,178 @@ pub enum ResumeError {
     /// A host-set expression did not resolve.
     #[error("{0}")]
     Hosts(String),
+    /// The caller's narrowing leaves a job still to place with no host at all.
+    ///
+    /// A narrowing intersects each remaining job's own host set (the stored
+    /// manifest's `on`, or the job's `on`) and never replaces it: a
+    /// narrowing that replaced it sent a plain `resume` of an `on = "@queues"`
+    /// sweep to every exec host, and `hosts = "queue9"` placed entirely outside
+    /// the stored set. An empty intersection is refused rather than widened.
+    #[error(
+        "cannot resume manifest {name:?}: narrowing {narrowing:?} leaves no host for the jobs \
+         on {on:?}; a resume narrowing only selects among the hosts the manifest already names"
+    )]
+    NarrowedAway {
+        /// The manifest id being resumed.
+        name: String,
+        /// The remaining jobs' own host-set expression.
+        on: String,
+        /// The caller's narrowing.
+        narrowing: String,
+    },
     /// The transport or the job engine failed.
     #[error(transparent)]
     Client(#[from] JobClientError),
+    /// Some host could not be read, so what is left to place is not known.
+    ///
+    /// A resume reads the retained jobs completely or refuses: a matrix
+    /// point still running on a host that did not answer would otherwise be
+    /// placed again beside itself, and a stored manifest not found while a
+    /// host did not answer may well be on that host. Narrowing the host set to
+    /// leave out a machine known to be gone is the operator's explicit choice,
+    /// and the hosts it leaves out are named in
+    /// [`Resumption::unread_excluded`]; there is no flag that makes the
+    /// omission silent.
+    ///
+    /// Build it with [`ResumeError::unreachable`], which works out
+    /// `retryable` from every host's error rather than the first one's.
+    #[error("cannot resume manifest {name:?}: hosts {hosts:?} could not be read: {source}")]
+    Unreachable {
+        /// The manifest id being resumed.
+        name: String,
+        /// Every host that did not answer, sorted by name.
+        hosts: Vec<String>,
+        /// The error from the first of `hosts`.
+        source: JobClientError,
+        /// Whether trying again unchanged could succeed: `Some(true)` only
+        /// when every host's error is a transport failure the transport calls
+        /// retryable, `None` when no host's error came from the transport.
+        retryable: Option<bool>,
+    },
+    /// A host answered, but a retained job on it has no readable `meta.json`,
+    /// so whether it is a point of this manifest is not known.
+    ///
+    /// Not [`ResumeError::Unreachable`]: the host is up, and waiting will not
+    /// repair a broken record, so calling it unreachable sent operators to
+    /// look at a network that was fine. Still a refusal, for the same reason
+    /// — the record may be a point that already ran. Only records whose poll
+    /// line does not name another manifest can cause this. `spacedeck cancel`
+    /// is not the advice: it refuses a directory whose metadata is unreadable,
+    /// because it cannot tell an ordinary job from a workflow one.
+    #[error(
+        "cannot resume manifest {name:?}: job {job_id} on {host} has no readable meta.json in \
+         {path} ({detail}), so whether it is a point of this manifest is not known; if a launch \
+         was in progress there, resume again once it has settled, and if nothing is running \
+         under that directory, remove it on {host} and resume again"
+    )]
+    UnreadableRecord {
+        /// The manifest id being resumed.
+        name: String,
+        /// The host holding the first unreadable record.
+        host: String,
+        /// The first unreadable record's job id.
+        job_id: crate::job::JobId,
+        /// The first unreadable record's job directory on `host`.
+        path: String,
+        /// Why the first record could not be read.
+        detail: String,
+        /// Every unreadable record, the first included, sorted by host name
+        /// and then job id. Never empty.
+        records: Vec<crate::jobs::UnreadableJob>,
+    },
+}
+
+impl ResumeError {
+    /// Builds [`ResumeError::Unreachable`] from the per-host errors a counted
+    /// read collected, or `None` when every host answered.
+    ///
+    /// `retryable` is true only when every host's error is retryable: one host
+    /// that will not come back by itself makes the whole resume one that
+    /// retrying unchanged will not fix.
+    #[must_use]
+    pub fn unreachable(name: &str, mut unanswered: Vec<(String, JobClientError)>) -> Option<Self> {
+        if unanswered.is_empty() {
+            return None;
+        }
+        unanswered.sort_by(|a, b| a.0.cmp(&b.0));
+        let hosts = unanswered.iter().map(|(host, _)| host.clone()).collect();
+        let transport = |error: &JobClientError| match error {
+            JobClientError::Transport(transport) => Some(transport.is_retryable()),
+            _ => None,
+        };
+        let retryable = if unanswered
+            .iter()
+            .all(|(_, error)| transport(error).is_none())
+        {
+            None
+        } else {
+            Some(
+                unanswered
+                    .iter()
+                    .all(|(_, error)| transport(error) == Some(true)),
+            )
+        };
+        let source = unanswered.swap_remove(0).1;
+        Some(Self::Unreachable {
+            name: name.to_owned(),
+            hosts,
+            source,
+            retryable,
+        })
+    }
+
+    /// Builds the refusal for an incomplete [`crate::jobs::ManifestJobs`]
+    /// read, taking the failures out of `read`: [`ResumeError::Unreachable`]
+    /// when a host did not answer (that one may clear by itself), otherwise
+    /// [`ResumeError::UnreadableRecord`] when a record could not be read,
+    /// otherwise `None`, and `read.jobs` is the complete answer.
+    #[must_use]
+    pub fn incomplete_read(name: &str, read: &mut crate::jobs::ManifestJobs) -> Option<Self> {
+        if let Some(error) = Self::unreachable(name, std::mem::take(&mut read.unreachable)) {
+            return Some(error);
+        }
+        let records = std::mem::take(&mut read.unreadable);
+        let first = records.first()?;
+        Some(Self::UnreadableRecord {
+            name: name.to_owned(),
+            host: first.host.clone(),
+            job_id: first.job_id.clone(),
+            path: first.path.clone(),
+            detail: first.error.to_string(),
+            records,
+        })
+    }
+
+    /// The one host a failure is about, when there is exactly one.
+    #[must_use]
+    pub fn host(&self) -> Option<&str> {
+        match self {
+            Self::Stored { host, .. } => Some(host),
+            Self::Unreachable { hosts, .. } if hosts.len() == 1 => Some(&hosts[0]),
+            Self::UnreadableRecord { records, .. }
+                if records.iter().all(|r| r.host == records[0].host) =>
+            {
+                records.first().map(|r| r.host.as_str())
+            }
+            Self::Client(JobClientError::Transport(transport)) => Some(transport.host()),
+            _ => None,
+        }
+    }
+
+    /// Whether trying again unchanged could succeed, when the failure came
+    /// from the transport and the transport can say.
+    ///
+    /// An unreadable record is `Some(false)`: the host answered, and a broken
+    /// record does not repair itself.
+    #[must_use]
+    pub fn retryable(&self) -> Option<bool> {
+        match self {
+            Self::Client(JobClientError::Transport(transport)) => Some(transport.is_retryable()),
+            Self::Unreachable { retryable, .. } => *retryable,
+            Self::UnreadableRecord { .. } => Some(false),
+            _ => None,
+        }
+    }
 }
 
 /// Finds a stored manifest and works out what a resume would still place.
@@ -785,23 +3118,83 @@ pub enum ResumeError {
 /// `@queues` and `%gpu` are expressions, and matching them by name would
 /// quietly resolve to nothing.
 ///
+/// `search_hosts` is where the stored manifest is looked for. The retained
+/// jobs are read somewhere wider: on every host a point of the manifest could
+/// have been placed on — the manifest's own `on` and every job's `on`,
+/// resolved through `hosts_for` — as well as on `search_hosts`. A job's `on`
+/// that no longer resolves adds nothing to that read set rather than failing
+/// it; only the jobs still to place need their host set to resolve. A face with a
+/// token authority searches the authority alone, and reading jobs only there
+/// counted every point already running or finished on a worker as remaining,
+/// so the resume launched it again.
+///
+/// `narrowing` is the caller's explicit host-set expression, resolved through
+/// the same `hosts_for`, and it applies to the manifest this call loads, not
+/// to one a face looked up separately. It *intersects* the placement: every
+/// remaining job's candidates are its own `on` (the manifest's, or the job's)
+/// resolved and then cut down to the narrowing, and a job left with none is
+/// [`ResumeError::NarrowedAway`]. It never widens the placement, and it never
+/// shrinks the read: retained jobs are still read on every host above, so a
+/// point running on a healthy host the narrowing leaves out is still counted
+/// and is not placed again inside the narrowing.
+///
+/// Every one of those hosts must answer, both for the manifest search and for
+/// the retained jobs: a host that does not is [`ResumeError::Unreachable`],
+/// never a host with nothing on it. The one exception is a read host
+/// that did not answer and that an explicit narrowing leaves out: the operator
+/// has said that host is gone for good, so the resume proceeds and names it in
+/// [`Resumption::unread_excluded`]. A host inside the narrowing, or any host
+/// when there is no narrowing, still refuses. A job directory removed between
+/// the poll and its metadata read is skipped, since it is definitively gone;
+/// one still there whose metadata cannot be read is
+/// [`ResumeError::UnreadableRecord`]. `concurrency` bounds the fan-out of the
+/// retained-job reads; callers pass their configured contact concurrency.
+///
 /// # Errors
 ///
 /// [`ResumeError`], one variant per stage.
+#[allow(clippy::too_many_arguments)]
 pub async fn find_resumption(
     client: &JobClient<'_>,
-    hosts: &[Host],
+    search_hosts: &[Host],
     manifest_id: &str,
     max_parallel: Option<usize>,
     limits: &crate::inventory::Limits,
     // `Sync` because this reference is held across an await: the future has to
     // be `Send` for a server face to spawn it.
     hosts_for: &(dyn Fn(&str) -> Result<Vec<Host>, String> + Sync),
+    concurrency: usize,
+    narrowing: Option<&str>,
 ) -> Result<Resumption, ResumeError> {
-    let Some((found_on, text)) = client.find_manifest(hosts, manifest_id).await? else {
-        return Err(ResumeError::NotStored {
-            name: manifest_id.to_owned(),
-        });
+    // Resolved first, so a narrowing that does not resolve is refused before
+    // any host is asked anything.
+    let narrowed: Option<std::collections::BTreeSet<String>> = narrowing
+        .map(|expression| {
+            hosts_for(expression).map(|hosts| hosts.into_iter().map(|host| host.name).collect())
+        })
+        .transpose()
+        .map_err(ResumeError::Hosts)?;
+    let (found_on, text) = match client
+        .find_manifest_counted(search_hosts, manifest_id)
+        .await
+    {
+        crate::jobs::ManifestSearch::Found { host, text } => (host, text),
+        crate::jobs::ManifestSearch::Missing => {
+            return Err(ResumeError::NotStored {
+                name: manifest_id.to_owned(),
+            });
+        }
+        // Not stored on any host that answered is not "not stored": the copy
+        // may be on a host that did not.
+        crate::jobs::ManifestSearch::Unanswered(unanswered) => {
+            return Err(
+                ResumeError::unreachable(manifest_id, unanswered).unwrap_or_else(|| {
+                    ResumeError::NotStored {
+                        name: manifest_id.to_owned(),
+                    }
+                }),
+            );
+        }
     };
     let stored = |detail: String| ResumeError::Stored {
         host: found_on.clone(),
@@ -811,14 +3204,75 @@ pub async fn find_resumption(
     let planned = manifest
         .expand(limits.max_jobs_per_manifest)
         .map_err(|e| stored(e.to_string()))?;
-    let existing = client.jobs_of_manifest(hosts, manifest_id).await?;
-    let remaining = remaining_after(&planned, &existing);
-
     let expression = manifest.manifest.on.clone();
     let manifest_hosts = hosts_for(&expression).map_err(ResumeError::Hosts)?;
-    let (candidates, host_sets) =
+
+    // The placement universe of the *whole* manifest, not of what remains:
+    // what remains is not known until every host a point could be on has been
+    // read. The search hosts are added because a face may have placed there
+    // under a narrower or older resolution of the same expression.
+    //
+    // Resolved leniently, unlike the placement below. A job whose own `on` no
+    // longer resolves — its host left the inventory, or is now `no-exec` —
+    // made a resume of a finished manifest fail with a host-set error once the
+    // read set covered every job, where it used to succeed. Reading is
+    // harmless, so such a set contributes nothing beyond the manifest's hosts
+    // and the search hosts; a host the inventory no longer names cannot be
+    // read at all, and placing a *remaining* job there still fails strictly.
+    let mut read_hosts = manifest_hosts.clone();
+    for job_expression in planned
+        .iter()
+        .map(|job| job.on.as_str())
+        .filter(|on| *on != expression)
+        .collect::<std::collections::BTreeSet<_>>()
+    {
+        if let Ok(resolved) = hosts_for(job_expression) {
+            for host in resolved {
+                if !read_hosts.iter().any(|h| h.name == host.name) {
+                    read_hosts.push(host);
+                }
+            }
+        }
+    }
+    for host in search_hosts {
+        if !read_hosts.iter().any(|h| h.name == host.name) {
+            read_hosts.push(host.clone());
+        }
+    }
+    // Complete or refused, except for a host the explicit narrowing
+    // leaves out: that one is named, not refused. The read itself is never
+    // narrowed, so a host that answers is always counted.
+    let mut read = client
+        .jobs_of_manifest_counted(&read_hosts, manifest_id, concurrency.max(1))
+        .await;
+    let mut unread_excluded = Vec::new();
+    if let Some(narrowed) = &narrowed {
+        read.unreachable.retain(|(host, _)| {
+            let inside = narrowed.contains(host);
+            if !inside {
+                unread_excluded.push(host.clone());
+            }
+            inside
+        });
+    }
+    if let Some(error) = ResumeError::incomplete_read(manifest_id, &mut read) {
+        return Err(error);
+    }
+    let existing = read.jobs;
+    let remaining = remaining_after(&planned, &existing);
+
+    let (mut candidates, mut host_sets) =
         resolve_job_host_sets(&remaining, &manifest_hosts, &expression, hosts_for)
             .map_err(ResumeError::Hosts)?;
+    if let (Some(narrowed), Some(narrowing)) = (&narrowed, narrowing) {
+        if let Some(on) = narrow_placement(narrowed, &mut candidates, &mut host_sets) {
+            return Err(ResumeError::NarrowedAway {
+                name: manifest_id.to_owned(),
+                on,
+                narrowing: narrowing.to_owned(),
+            });
+        }
+    }
     Ok(Resumption {
         found_on,
         max_parallel: bounded_parallelism(max_parallel, &manifest, limits),
@@ -828,7 +3282,30 @@ pub async fn find_resumption(
         remaining,
         hosts: candidates,
         host_sets,
+        unread_excluded,
     })
+}
+
+/// Cuts a resume's placement down to the caller's narrowing.
+///
+/// An intersection, per job expression: the narrowing selects among the hosts
+/// each remaining job may already use. Returns the first job expression it
+/// leaves with no host, which the caller refuses as
+/// [`ResumeError::NarrowedAway`] rather than sending that job somewhere its
+/// manifest never named.
+fn narrow_placement(
+    narrowed: &std::collections::BTreeSet<String>,
+    candidates: &mut Vec<Host>,
+    host_sets: &mut BTreeMap<String, std::collections::BTreeSet<String>>,
+) -> Option<String> {
+    for (on, names) in host_sets.iter_mut() {
+        names.retain(|name| narrowed.contains(name));
+        if names.is_empty() {
+            return Some(on.clone());
+        }
+    }
+    candidates.retain(|host| narrowed.contains(&host.name));
+    None
 }
 
 /// Places what a resume found left to do.
@@ -854,13 +3331,35 @@ pub async fn resume_manifest(
         max_parallel: resumption.max_parallel,
         text: String::new(),
     };
-    drain(
+    // Capture passthrough values once for the whole recovery operation. The
+    // same snapshot determines the retry identity and every job request; a
+    // client environment change between those steps must not fork recovery.
+    let effective_environment = crate::env::CapturedEnvironment::capture(&options.env_passthrough);
+    let fingerprint = effective_submission_fingerprint(
+        &resumption.manifest,
+        options,
+        crate::manifest::ManifestKind::Matrix,
+        &effective_environment,
+    )
+    .unwrap_or_else(|_| resumption.manifest.manifest.name.clone());
+    let submission_id = submission_identity(
+        &resumption.manifest.manifest.name,
+        crate::manifest::ManifestKind::Matrix,
+        options.token.as_deref().unwrap_or_default(),
+        &fingerprint,
+    );
+    drain_with_submission_id_and_environment(
         client,
         &resumption.hosts,
         &resumption.manifest,
         &resumption.remaining,
         &drain_options(&prepared, options),
         observer,
+        DrainSubmission {
+            id: &submission_id,
+            created_at_ms: None,
+        },
+        &effective_environment,
     )
     .await
 }
@@ -1073,6 +3572,74 @@ struct DrainState<'a> {
     report: DrainReport,
 }
 
+/// A durable matrix admission fence used by authority-backed drains.
+///
+/// The scheduler chooses a host from the immutable candidate snapshot, then
+/// asks this seam to persist the member-to-host choice before calling the
+/// target job client. A retry can therefore restrict the same member to its
+/// recorded host, while a concurrent CAS loser stops before launch.
+trait MatrixAdmission: Send {
+    fn pinned_host(&self, member_id: &str) -> Option<String>;
+
+    fn admit<'a>(
+        &'a mut self,
+        member_id: &str,
+        host: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), JobClientError>> + Send + 'a>>;
+}
+
+struct DurableMatrixAdmission<'client, 'transport, 'record> {
+    client: &'client JobClient<'transport>,
+    authority: &'client crate::token::TokenAuthority,
+    inventory: &'client [Host],
+    token: &'client str,
+    owner: &'client crate::token::TokenOwner,
+    record: &'record mut crate::token::SubmissionRecord,
+}
+
+impl MatrixAdmission for DurableMatrixAdmission<'_, '_, '_> {
+    fn pinned_host(&self, member_id: &str) -> Option<String> {
+        self.record.admission.as_ref().and_then(|admission| {
+            admission
+                .members
+                .iter()
+                .find(|member| member.id == member_id)
+                .and_then(|member| member.host.clone())
+        })
+    }
+
+    fn admit<'a>(
+        &'a mut self,
+        member_id: &str,
+        host: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), JobClientError>> + Send + 'a>> {
+        let member_id = member_id.to_owned();
+        let host = host.to_owned();
+        Box::pin(async move {
+            let expected = self.record.clone();
+            let mut next = expected.clone();
+            let candidate_hosts = next.candidate_hosts.clone();
+            next.mark_member_admitted(&member_id, &host, &candidate_hosts)
+                .map_err(|error| JobClientError::SubmissionRecordProtocol {
+                    host: self.authority.locator.clone(),
+                    message: error.to_string(),
+                })?;
+            self.client
+                .store_submission_record_cas(
+                    self.authority,
+                    self.inventory,
+                    self.token,
+                    self.owner,
+                    &expected,
+                    &next,
+                )
+                .await?;
+            *self.record = next;
+            Ok(())
+        })
+    }
+}
+
 /// Runs a manifest's queue until it is empty.
 ///
 /// The loop is deliberately simple and re-derived every round: read occupancy
@@ -1092,6 +3659,75 @@ pub async fn drain(
     planned: &[PlannedJob],
     options: &DrainOptions,
     observer: &dyn DrainObserver,
+) -> Result<DrainReport, JobClientError> {
+    drain_with_clock(
+        client,
+        hosts,
+        manifest,
+        planned,
+        options,
+        observer,
+        &std::time::Instant::now,
+    )
+    .await
+}
+
+/// [`drain`] with an injected monotonic clock.
+///
+/// Capacity refresh is time based because a round count silently changes when
+/// transport latency or the poll interval changes. Keeping the clock at this
+/// seam makes the external-release guarantee testable without sleeping for the
+/// production interval.
+///
+/// # Errors
+///
+/// Returns [`JobClientError`] only when the drain cannot continue after its
+/// bounded placement and observation rounds.
+pub async fn drain_with_clock(
+    client: &JobClient<'_>,
+    hosts: &[Host],
+    manifest: &Manifest,
+    planned: &[PlannedJob],
+    options: &DrainOptions,
+    observer: &dyn DrainObserver,
+    clock: &(dyn Fn() -> std::time::Instant + Send + Sync),
+) -> Result<DrainReport, JobClientError> {
+    let effective_environment = crate::env::CapturedEnvironment::capture(&options.env_passthrough);
+    drain_with_clock_and_submission_id(
+        client,
+        hosts,
+        manifest,
+        planned,
+        options,
+        observer,
+        None,
+        None,
+        &effective_environment,
+        None,
+        clock,
+    )
+    .await
+}
+
+/// Internal drain entry point carrying the stable submission identity used by
+/// matrix point retries. The public clock seam remains unchanged for callers
+/// and tests that do not need token reconciliation.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the internal seam keeps injected clock and retry identity explicit"
+)]
+async fn drain_with_clock_and_submission_id(
+    client: &JobClient<'_>,
+    hosts: &[Host],
+    manifest: &Manifest,
+    planned: &[PlannedJob],
+    options: &DrainOptions,
+    observer: &dyn DrainObserver,
+    submission_id: Option<&str>,
+    created_at_ms: Option<u64>,
+    effective_environment: &crate::env::CapturedEnvironment,
+    mut admission: Option<&mut dyn MatrixAdmission>,
+    clock: &(dyn Fn() -> std::time::Instant + Send + Sync),
 ) -> Result<DrainReport, JobClientError> {
     let mut state = DrainState {
         queue: planned.iter().collect(),
@@ -1115,19 +3751,35 @@ pub async fn drain(
     let mut barren_rounds = 0u32;
 
     // The first round always asks: nothing has happened yet, so nothing can
-    // have made the question pointless.
+    // have made the question pointless. The deadline independently forces a
+    // refresh while this drain has queued work and somebody else's lease may
+    // have changed.
     let mut worth_asking = true;
+    let mut next_capacity_refresh = clock();
     while !state.queue.is_empty() || !state.in_flight.is_empty() {
-        let (placed, placement_contacts) = place_round(
+        let refresh_due = clock() >= next_capacity_refresh;
+        let (placed, placement_contacts, capacity_read, admission_error) = place_round(
             client,
             hosts,
             manifest,
             options,
             observer,
             &mut state,
-            worth_asking,
+            worth_asking || refresh_due,
+            submission_id,
+            created_at_ms,
+            effective_environment,
+            &mut admission,
         )
         .await;
+        if let Some(error) = admission_error {
+            return Err(error);
+        }
+        if capacity_read {
+            next_capacity_refresh = clock()
+                .checked_add(options.capacity_refresh_interval)
+                .unwrap_or_else(clock);
+        }
 
         if state.in_flight.is_empty() && state.queue.is_empty() {
             break;
@@ -1139,10 +3791,9 @@ pub async fn drain(
         let (finished, poll_contacts) =
             observe_round(client, hosts, options, observer, &mut state).await;
 
-        // Ask again next round only if something changed: a placement means the
+        // Ask again next round if something changed: a placement means the
         // fleet had room and may have more, and a finish is the event that
-        // frees a slot. Otherwise the capacity read is skipped and this round
-        // costs one exec per host rather than two.
+        // frees a slot. The deadline above adds the external-client case.
         worth_asking = capacity_worth_reading(placed, finished, state.in_flight.is_empty());
 
         // Only a round that actually reached out can testify to reachability.
@@ -1206,11 +3857,16 @@ pub async fn drain(
 
 /// Places as many queued jobs as the fleet and the parallelism cap allow.
 ///
-/// Returns the number placed, and how many hosts answered — or `None` when no
-/// host was contacted at all. That distinction is what lets the caller tell
-/// "the fleet is full" from "the fleet is gone".
+/// Returns the number placed, how many hosts answered — or `None` when no host
+/// was contacted at all — and whether a capacity snapshot was taken. That
+/// distinction is what lets the caller tell "the fleet is full" from "the
+/// fleet is gone" and maintain the external refresh deadline.
 // One line over the limit for the drain's one loop, which reads top to bottom.
 #[allow(clippy::too_many_lines)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the round seam keeps injected clock, observer, and retry identity explicit"
+)]
 async fn place_round(
     client: &JobClient<'_>,
     hosts: &[Host],
@@ -1219,11 +3875,15 @@ async fn place_round(
     observer: &dyn DrainObserver,
     state: &mut DrainState<'_>,
     worth_asking: bool,
-) -> (usize, Option<usize>) {
+    submission_id: Option<&str>,
+    created_at_ms: Option<u64>,
+    effective_environment: &crate::env::CapturedEnvironment,
+    admission: &mut Option<&mut dyn MatrixAdmission>,
+) -> (usize, Option<usize>, bool, Option<JobClientError>) {
     if state.queue.is_empty() || state.in_flight.len() >= options.max_parallel {
         // No attempt was made, so this round has nothing to say about whether
         // the fleet is there. `None` is that answer; a number would be a claim.
-        return (0, None);
+        return (0, None, false, None);
     }
     if !worth_asking {
         // The previous round placed nothing and nothing finished, so no slot
@@ -1238,7 +3898,7 @@ async fn place_round(
         // does. Another operator freeing a slot is picked up on the next round
         // that has something to say, and `observe_round` still runs, so a drain
         // never stops watching what it launched.
-        return (0, None);
+        return (0, None, false, None);
     }
     let mut room = read_capacity(client, hosts).await;
     let seen = Some(room.len());
@@ -1261,13 +3921,30 @@ async fn place_round(
         // A job's own `on` narrows the candidates before anything else looks at
         // them. Absent an entry the job may go anywhere the manifest's set
         // reaches, which is what every job without an override wants.
+        let member_id = format!("matrix:{}", job.index);
+        let pinned_host = admission
+            .as_ref()
+            .and_then(|driver| driver.pinned_host(&member_id));
         let eligible: Vec<Candidate<'_>> = match options.host_sets.get(&job.on) {
             Some(names) => room
                 .iter()
-                .filter(|candidate| names.contains(&candidate.host.name))
+                .filter(|candidate| {
+                    names.contains(&candidate.host.name)
+                        && pinned_host
+                            .as_deref()
+                            .is_none_or(|pinned| pinned == candidate.host.name)
+                })
                 .cloned()
                 .collect(),
-            None => room.clone(),
+            None => room
+                .iter()
+                .filter(|candidate| {
+                    pinned_host
+                        .as_deref()
+                        .is_none_or(|pinned| pinned == candidate.host.name)
+                })
+                .cloned()
+                .collect(),
         };
         let Some(host) = choose(job, &eligible, &mut state.cursor, manifest.manifest.prefer) else {
             observer.waiting(
@@ -1287,7 +3964,14 @@ async fn place_round(
         // placeholder gave every job in a sweep the same string, so a manifest
         // using the documented idiom for collision-free artifact paths had all
         // of its jobs write to one path and overwrite each other.
-        let id = crate::job::JobId::mint();
+        let id = match (submission_id, created_at_ms) {
+            (Some(submission_id), Some(created_at_ms)) => crate::token::stable_job_id(
+                submission_id,
+                &format!("matrix:{}", job.index),
+                created_at_ms,
+            ),
+            _ => crate::job::JobId::mint(),
+        };
         let rendered = match job.render(manifest, id.as_str(), &host_name) {
             Ok(rendered) => rendered,
             Err(error) => {
@@ -1303,9 +3987,7 @@ async fn place_round(
         // The manifest's own values win: a job that sets a variable explicitly
         // meant that value, and a passthrough silently overriding it would be
         // the configuration reaching past the thing it is configuring.
-        for (key, value) in crate::env::lift(&options.env_passthrough) {
-            env.entry(key).or_insert(value);
-        }
+        effective_environment.apply_to(&mut env);
         let request = SubmitRequest {
             command: rendered.command,
             cwd: rendered.cwd,
@@ -1318,12 +4000,22 @@ async fn place_round(
             gang_id: None,
             rank: None,
             axes: job.axes.clone(),
+            workflow: None,
+            workflow_stage: None,
+            workflow_external_work: false,
             slots: job.slots,
             log_cap_bytes: options.log_cap_bytes,
             allow_degraded: options.allow_degraded,
             max_tenants: options.max_tenants,
             id: Some(id),
         };
+        if pinned_host.is_none() {
+            if let Some(driver) = admission.as_deref_mut() {
+                if let Err(error) = driver.admit(&member_id, &host_name).await {
+                    return (placed, seen, true, Some(error));
+                }
+            }
+        }
         match client.submit(host, &request).await {
             Ok(id) => {
                 state.queue.remove(0);
@@ -1358,7 +4050,7 @@ async fn place_round(
             }
         }
     }
-    (placed, seen)
+    (placed, seen, true, None)
 }
 
 /// Whether the next round should ask the fleet how much room it has.
@@ -1579,6 +4271,79 @@ pub fn resolve_job_host_sets(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    fn submission_options() -> crate::token::SubmissionOptions {
+        crate::token::SubmissionOptions {
+            allow_degraded: false,
+            drain_to_completion: true,
+            max_parallel: 1,
+            max_tenants: None,
+            retention_days: 0,
+            log_cap_bytes: 4096,
+            env_passthrough: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn manifest_store_outcomes_are_typed_before_placement() {
+        let target = host("authority", &[], 1);
+        let definite = manifest_store_error(
+            &target,
+            "sweep",
+            JobClientError::RemoteFailed {
+                operation: "manifest store".to_owned(),
+                host: target.name.clone(),
+                exit: 1,
+                stderr: "disk full".to_owned(),
+            },
+        );
+        assert!(matches!(definite, SubmitError::ManifestStore { .. }));
+        assert!(definite.to_string().contains("no jobs were launched"));
+
+        let timed_out = manifest_store_error(
+            &target,
+            "sweep",
+            JobClientError::Transport(crate::transport::TransportError::TimedOut {
+                host: target.name.clone(),
+                timeout_ms: 30_000,
+            }),
+        );
+        assert!(matches!(
+            timed_out,
+            SubmitError::ManifestStoreIndeterminate { .. }
+        ));
+        assert!(timed_out.to_string().contains("remains in place"));
+
+        let lost_status = manifest_store_error(
+            &target,
+            "sweep",
+            JobClientError::RemoteFailed {
+                operation: "manifest store".to_owned(),
+                host: target.name.clone(),
+                exit: -1,
+                stderr: "the remote command ended without an exit status".to_owned(),
+            },
+        );
+        assert!(matches!(
+            lost_status,
+            SubmitError::ManifestStoreIndeterminate { .. }
+        ));
+
+        let missing_ack = manifest_store_error(
+            &target,
+            "sweep",
+            JobClientError::RemoteFailed {
+                operation: "manifest store".to_owned(),
+                host: target.name.clone(),
+                exit: 1,
+                stderr: "the target could not decode the manifest".to_owned(),
+            },
+        );
+        assert!(matches!(
+            missing_ack,
+            SubmitError::ManifestStoreIndeterminate { .. }
+        ));
+    }
 
     fn sampled(host: &Host, free: u32, load: f64, temp: Option<u32>) -> Candidate<'_> {
         let mut sample = crate::telemetry::HostSample {
@@ -1827,6 +4592,124 @@ mod tests {
             elapsed < std::time::Duration::from_millis(900),
             "the reads were serial: {elapsed:?} for eight hosts at 200 ms"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_external_lease_release_is_seen_while_our_long_job_runs() {
+        use std::sync::Mutex;
+
+        struct Placed(Mutex<Vec<usize>>);
+
+        impl DrainObserver for Placed {
+            fn placed(&self, outcome: &JobOutcome) {
+                self.0.lock().unwrap().push(outcome.index);
+            }
+        }
+
+        // One lease belongs to another client. The first job below uses the
+        // other slot for three seconds, leaving the second matrix point queued.
+        // The external client releases its lease before that job finishes. A
+        // drain that only asks after its own job finishes would place the queued
+        // point second only after five seconds; the deadline must notice the
+        // external change while the first job remains in flight.
+        let root =
+            std::env::temp_dir().join(format!("spacedeck-capacity-refresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let host = Host {
+            name: "refresh".to_owned(),
+            addr: "refresh".to_owned(),
+            peer_addr: None,
+            tags: Vec::new(),
+            gpus: 0,
+            slots: 2,
+            strict_gpu: false,
+            path: None,
+            state_root: Some(root.to_string_lossy().into_owned()),
+            mac: None,
+        };
+        let transport = crate::transport::LocalTransport::new();
+        let external = JobClient::new(&transport);
+        let held = external
+            .submit(
+                &host,
+                &crate::jobs::SubmitRequest {
+                    command: crate::manifest::RenderedCommand::Argv(vec![
+                        "sh".to_owned(),
+                        "-c".to_owned(),
+                        "sleep 30".to_owned(),
+                    ]),
+                    slots: 1,
+                    log_cap_bytes: 0,
+                    ..crate::jobs::SubmitRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let release_host = host.clone();
+        let release_id = held.clone();
+        let release_contexts = external.contexts();
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            let transport = crate::transport::LocalTransport::new();
+            // This is a separate client, but it shares the already-probed
+            // target facts. A fresh capability probe includes host-side
+            // service discovery and can consume most of the short fixture
+            // window before cancellation is even published.
+            let client = JobClient::with_contexts(&transport, release_contexts);
+            let result = client.cancel(&release_host, &release_id, 1).await;
+            result.unwrap();
+        });
+
+        let manifest = Manifest::from_toml(
+            r#"
+[manifest]
+name = "external-refresh"
+on = "refresh"
+
+[matrix]
+seed = ["own", "queued"]
+
+[job]
+command = ["sh", "-c", "if [ \"{seed}\" = own ]; then sleep 3; else true; fi"]
+"#,
+        )
+        .unwrap();
+        let planned = manifest.expand(256).unwrap();
+        let options = DrainOptions {
+            max_parallel: 2,
+            poll_interval: std::time::Duration::from_millis(20),
+            capacity_refresh_interval: std::time::Duration::from_millis(50),
+            log_cap_bytes: 0,
+            ..DrainOptions::default()
+        };
+        let observer = Placed(Mutex::new(Vec::new()));
+        let client = JobClient::new(&transport);
+        let report = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            drain_with_clock(
+                &client,
+                std::slice::from_ref(&host),
+                &manifest,
+                &planned,
+                &options,
+                &observer,
+                &std::time::Instant::now,
+            ),
+        )
+        .await
+        .expect("capacity refresh drain timed out")
+        .unwrap();
+        release.await.unwrap();
+
+        assert!(report.unplaced.is_empty(), "{:?}", report.unplaced);
+        assert_eq!(report.finished.len(), 2, "{report:?}");
+        assert_eq!(*observer.0.lock().unwrap(), vec![0, 1]);
+        assert_eq!(report.finished[0].index, 1);
+        assert_eq!(report.finished[1].index, 0);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn host(name: &str, tags: &[&str], slots: u32) -> Host {
@@ -2093,6 +4976,289 @@ seed = ["1", "2", "3"]
             prepare_submit_with(MANIFEST, None, &bogus, None, &limits, &|_| Ok(two_hosts()))
                 .unwrap_err();
         assert!(format!("{error}").contains("no axis \"seeds\""), "{error}");
+    }
+
+    #[test]
+    fn retry_candidates_preserve_the_original_order_and_current_intersection() {
+        let record = crate::token::SubmissionRecord::new_with_candidates(
+            "a".repeat(64),
+            "sweep",
+            crate::manifest::ManifestKind::Matrix,
+            "b".repeat(64),
+            1_725_000_000_123,
+            submission_options(),
+            vec!["b".to_owned(), "a".to_owned()],
+            vec![crate::token::SubmissionMember::new("matrix:0", 0)],
+        )
+        .unwrap();
+        let original = vec![host("b", &[], 1), host("a", &[], 1)];
+        let current = vec![host("a", &[], 1), host("b", &[], 1)];
+        let retry = retry_submission_hosts(&record, original, &current, true).unwrap();
+        assert_eq!(
+            retry
+                .iter()
+                .map(|host| host.name.as_str())
+                .collect::<Vec<_>>(),
+            ["b", "a"],
+            "reordering the current inventory must not change the immutable candidate order"
+        );
+
+        let disjoint = vec![host("c", &[], 1)];
+        let error = retry_submission_hosts(
+            &record,
+            vec![host("b", &[], 1), host("a", &[], 1)],
+            &disjoint,
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("no host in common with the immutable submission candidates"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_pinned_matrix_member_cannot_escape_a_narrowed_retry() {
+        let mut record = crate::token::SubmissionRecord::new_with_candidates(
+            "a".repeat(64),
+            "sweep",
+            crate::manifest::ManifestKind::Matrix,
+            "b".repeat(64),
+            1_725_000_000_123,
+            submission_options(),
+            vec!["a".to_owned(), "b".to_owned()],
+            vec![crate::token::SubmissionMember::new("matrix:0", 0)],
+        )
+        .unwrap();
+        record.mark_hook_running().unwrap();
+        record.mark_hook_completed().unwrap();
+        record
+            .mark_member_admitted("matrix:0", "a", &["a".to_owned(), "b".to_owned()])
+            .unwrap();
+
+        let manifest = crate::manifest::Manifest::from_toml(
+            r#"
+[manifest]
+name = "sweep"
+on = "@all"
+[job]
+command = ["true"]
+"#,
+        )
+        .unwrap();
+        let mut host_sets = BTreeMap::new();
+        host_sets.insert("@all".to_owned(), ["b".to_owned()].into_iter().collect());
+        let prepared = Prepared {
+            manifest,
+            planned: vec![PlannedJob {
+                index: 0,
+                axes: BTreeMap::new(),
+                slots: 1,
+                require: Vec::new(),
+                on: "@all".to_owned(),
+            }],
+            hosts: vec![host("b", &[], 1)],
+            host_sets,
+            expression: "@all".to_owned(),
+            max_parallel: 1,
+            text: String::new(),
+        };
+        let error = validate_matrix_admission_selection(&record, &prepared).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("outside the current host selection"));
+    }
+
+    #[cfg(all(feature = "system", target_os = "linux"))]
+    #[tokio::test]
+    async fn an_inventory_alias_remap_is_refused_during_retry_probe() {
+        let root = std::env::temp_dir().join(format!(
+            "spacedeck-alias-remap-{}-{}",
+            std::process::id(),
+            crate::ring::now_unix_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut original = host("alias", &[], 1);
+        original.addr = "alias.example.test".to_owned();
+        original.state_root = Some(root.to_string_lossy().into_owned());
+        let transport = crate::transport::LocalTransport::new();
+        let client = crate::jobs::JobClient::new(&transport);
+        let identities = capture_submission_host_identities(&client, &[original.clone()])
+            .await
+            .unwrap();
+        let record = crate::token::SubmissionRecord::new_with_candidates_and_identities(
+            "a".repeat(64),
+            "sweep",
+            crate::manifest::ManifestKind::Matrix,
+            "b".repeat(64),
+            1_725_000_000_123,
+            submission_options(),
+            vec!["alias".to_owned()],
+            identities,
+            vec![crate::token::SubmissionMember::new("matrix:0", 0)],
+        )
+        .unwrap();
+        let mut replacement = original;
+        replacement.addr = "replacement.example.test".to_owned();
+        let error = submission_candidate_hosts(&client, &record, &[replacement])
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("different target identity"),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(all(feature = "system", target_os = "linux"))]
+    #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the report regression exercises the complete durable retry path"
+    )]
+    async fn recovery_report_includes_existing_jobs_without_replaying_observer_events() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingObserver {
+            placed: AtomicUsize,
+            finished: AtomicUsize,
+        }
+
+        impl DrainObserver for CountingObserver {
+            fn placed(&self, _outcome: &JobOutcome) {
+                self.placed.fetch_add(1, Ordering::Relaxed);
+            }
+
+            fn finished(&self, _outcome: &JobOutcome) {
+                self.finished.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "spacedeck-partial-recovery-{}-{}",
+            std::process::id(),
+            crate::ring::now_unix_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let target = host("authority", &[], 2);
+        let mut target = target;
+        target.state_root = Some(root.to_string_lossy().into_owned());
+        let inventory = vec![target.clone()];
+        let machine_id = std::fs::read_to_string("/etc/machine-id")
+            .unwrap()
+            .trim()
+            .to_owned();
+        let authority =
+            crate::token::TokenAuthority::new("authority", machine_id, "partial-recovery").unwrap();
+        let transport = crate::transport::LocalTransport::new();
+        let client = crate::jobs::JobClient::new(&transport);
+        let manifest_text = r#"
+[manifest]
+name = "partial-recovery"
+on = "authority"
+
+[job]
+command = ["true"]
+
+[matrix]
+seed = ["zero", "one"]
+"#;
+        let prepared = prepare_submit(
+            manifest_text,
+            None,
+            None,
+            &crate::inventory::Limits::default(),
+            &|_| Ok(inventory.clone()),
+        )
+        .unwrap();
+        let options = SubmitOptions {
+            token: Some("partial-recovery-token".to_owned()),
+            drain_to_completion: true,
+            concurrency: 1,
+            ..SubmitOptions::default()
+        };
+
+        let claimed = claim_store_and_prune_with_authority(
+            &client, &prepared, &options, &authority, &inventory,
+        )
+        .await
+        .unwrap();
+        let record = claimed.submission_record.unwrap();
+        let first = prepared.planned.iter().find(|job| job.index == 0).unwrap();
+        let first_id =
+            crate::token::stable_job_id(&record.submission_id, "matrix:0", record.created_at_ms);
+        client
+            .submit(
+                &target,
+                &crate::jobs::SubmitRequest {
+                    command: crate::manifest::RenderedCommand::Argv(vec!["true".to_owned()]),
+                    tag: Some("zero".to_owned()),
+                    manifest_id: Some("partial-recovery".to_owned()),
+                    axes: first.axes.clone(),
+                    slots: first.slots,
+                    log_cap_bytes: 4096,
+                    id: Some(first_id.clone()),
+                    ..crate::jobs::SubmitRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !client
+            .status(&target, &first_id)
+            .await
+            .unwrap()
+            .is_terminal()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "existing recovery job did not reach a terminal state"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        let observer = CountingObserver {
+            placed: AtomicUsize::new(0),
+            finished: AtomicUsize::new(0),
+        };
+        let submitted = submit_manifest_with_authority_and_hook(
+            &client,
+            &prepared,
+            &options,
+            &authority,
+            &inventory,
+            &observer,
+            || async { Ok(()) },
+        )
+        .await
+        .unwrap();
+        let Submitted::Placed(report) = submitted else {
+            panic!("partial recovery unexpectedly reported an already-complete submission");
+        };
+        assert_eq!(report.report.running.len(), 0, "{report:?}");
+        assert_eq!(report.report.finished.len(), 2, "{report:?}");
+        assert_eq!(
+            report
+                .report
+                .finished
+                .iter()
+                .map(|outcome| outcome.index)
+                .collect::<std::collections::BTreeSet<_>>(),
+            [0, 1].into_iter().collect()
+        );
+        assert_eq!(
+            observer.placed.load(Ordering::Relaxed),
+            1,
+            "the recovered member must not look newly placed"
+        );
+        assert_eq!(
+            observer.finished.load(Ordering::Relaxed),
+            1,
+            "the recovered member must not replay completion hooks"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// Each stage is its own variant, because the CLI names the file for two

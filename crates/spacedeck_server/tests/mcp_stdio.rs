@@ -12,6 +12,7 @@
 #![allow(deprecated)]
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use rmcp::model::{
     CallToolRequestParams, ClientCapabilities, ClientInfo, Implementation, ProtocolVersion,
@@ -21,6 +22,8 @@ use rmcp::ServiceExt as _;
 use spacedeck::audit::AuditLog;
 use spacedeck::plan::PlanStore;
 use spacedeck::ssh::SshTransport;
+use spacedeck::transport::LocalTransport;
+use spacedeck::usage::UsageCounter;
 use spacedeck::Inventory;
 use spacedeck_server::Spacedeck;
 
@@ -87,6 +90,27 @@ fn deck_over(name: &str, toml: &str) -> (Spacedeck, std::path::PathBuf) {
     )
     .with_schema(serde_json::json!({"schema": "spacedeck/v1"}));
     (deck, audit)
+}
+
+/// A server with an explicit usage counter, so rejected requests can prove
+/// they did not count as a tool use.
+fn deck_with_usage(name: &str) -> (Spacedeck, std::path::PathBuf, std::path::PathBuf) {
+    let (config, inventory) = Inventory::from_toml(INVENTORY).unwrap();
+    let dir =
+        std::env::temp_dir().join(format!("spacedeck-mcp-usage-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let audit = dir.join("audit.jsonl");
+    let usage = dir.join("usage.tsv");
+    let deck = Spacedeck::new(
+        config,
+        inventory,
+        SshTransport::from_user_config("nobody".to_owned()),
+        PlanStore::at(dir),
+        Some(AuditLog::at(audit.clone())),
+        Some(UsageCounter::at(usage.clone())),
+    )
+    .with_schema(serde_json::json!({"schema": "spacedeck/v1"}));
+    (deck, audit, usage)
 }
 
 /// A client that declares `extensions`, connected to `deck` over a pipe.
@@ -174,6 +198,32 @@ async fn a_client_that_declares_the_tasks_extension_is_recorded_declaring_it() {
 }
 
 #[tokio::test]
+async fn initialize_advertises_machine_readable_safety_capability() {
+    let (deck, _) = deck("safety-capability");
+    let client = connect(deck, ProtocolVersion::LATEST, &[]).await;
+    let info = client.peer_info().expect("the server answered initialize");
+    let safety = info
+        .capabilities
+        .experimental
+        .as_ref()
+        .and_then(|capabilities| capabilities.get("spacedeck/safety"))
+        .expect("initialize must advertise spacedeck safety");
+    assert_eq!(safety["schema"], "spacedeck/v1");
+    assert_eq!(safety["api_version"], "spacedeck/http/v1");
+    assert_eq!(safety["approval_version"], "spacedeck/approval/v2");
+    for feature in [
+        "plan_only",
+        "narrowed_sync",
+        "safe_plan_summaries",
+        "typed_mutations",
+        "interactive_watches",
+    ] {
+        assert_eq!(safety["features"][feature], true, "{feature}");
+    }
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_client_that_declares_nothing_is_recorded_declaring_none() {
     let (deck, audit) = deck("declares-none");
     let client = connect(deck, ProtocolVersion::V_2025_11_25, &[]).await;
@@ -188,6 +238,27 @@ async fn a_client_that_declares_nothing_is_recorded_declaring_none() {
     // there, which is what an older reader of the file expects.
     assert!(record["client"].get("extensions").is_none(), "{record}");
     assert!(record["client"].get("capabilities").is_none(), "{record}");
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn unknown_mutation_fields_refuse_before_count_or_plan() {
+    let (deck, audit, usage) = deck_with_usage("unknown-fields");
+    let client = connect(deck, ProtocolVersion::LATEST, &[]).await;
+    let text = call(
+        &client,
+        "run",
+        serde_json::json!({
+            "hosts": "@work",
+            "command": ["true"],
+            "plan": true,
+            "unexpected_safety_field": true,
+        }),
+    )
+    .await;
+    assert!(text.contains("unexpected_safety_field"), "{text}");
+    assert!(records(&audit).is_empty(), "{text}");
+    assert!(!usage.exists(), "rejected calls must not count: {text}");
     client.cancel().await.unwrap();
 }
 
@@ -374,6 +445,7 @@ const TOOLS: &[&str] = &[
     "ledger",
     "list_sessions",
     "peek_session",
+    "ping",
     "plans_list",
     "plans_revoke",
     "replay",
@@ -383,16 +455,22 @@ const TOOLS: &[&str] = &[
     "sync",
     "sync_plan",
     "wake",
+    "watch_heartbeat",
+    "watch_start",
+    "watch_status",
+    "watch_stop",
+    "workflow_control",
+    "workflow_copy",
+    "workflow_query",
+    "workflow_submit",
 ];
 
 #[tokio::test]
 async fn every_tool_is_published_with_a_schema_and_a_description() {
     // The catalog is what an agent reads before it does anything, and it is
-    // the one part of this face that every client sees. Twenty-three tools,
-    // each with an input schema and a sentence — the MCP spec lists them, and this is
-    // what makes the list checkable rather than aspirational. Five of them are
-    // The, the verbs an operator had and an agent did not; the two newest are
-    // The one-off transfers.
+    // the one part of this face that every client sees. Every advertised tool,
+    // including watch controls and workflow operations, needs an input schema
+    // and a description that callers can use.
     let (deck, _) = deck("catalog");
     let client = connect(deck, ProtocolVersion::LATEST, &[]).await;
     let listed = client.list_tools(None).await.unwrap();
@@ -430,7 +508,7 @@ async fn every_mutating_tool_answers_a_wide_call_with_a_plan_and_touches_nothing
     // never reach the gate, and that is worth pinning rather than papering
     // over: `sync` refuses a profile nobody declared, and `job_cancel` has to
     // find the jobs before it can say which hosts a plan would name — so on a
-    // fleet that answers nothing it refuses for want of a job rather than
+    // fleet that answers nothing it refuses as `unreachable` rather than
     // minting a token for an empty set.
     let calls: Vec<(&str, serde_json::Value, &str)> = vec![
         (
@@ -451,7 +529,7 @@ async fn every_mutating_tool_answers_a_wide_call_with_a_plan_and_touches_nothing
         (
             "job_cancel",
             serde_json::json!({"hosts": "@work", "manifest_id": "m"}),
-            "matched no running job",
+            "could not be asked",
         ),
         (
             "resume",
@@ -804,7 +882,7 @@ async fn a_wide_wake_is_a_plan_and_a_set_missing_a_mac_is_refused_whole() {
 /// `doctor` without the probe: this machine's own answer, no connection.
 #[tokio::test]
 async fn doctor_answers_about_this_machine_without_touching_the_fleet() {
-    let (deck, _) = deck("f1-doctor");
+    let (deck, audit) = deck("f1-doctor");
     let client = connect(deck, ProtocolVersion::LATEST, &[]).await;
     let body = call_json(&client, "doctor", serde_json::json!({"probe": false})).await;
     let checks = body["checks"].as_array().unwrap();
@@ -818,12 +896,69 @@ async fn doctor_answers_about_this_machine_without_touching_the_fleet() {
     for expected in ["config", "state", "ssh-agent", "serve", "hosts"] {
         assert!(names.contains(&expected), "{names:?}");
     }
+    let audit_check = checks
+        .iter()
+        .find(|check| check["name"] == "audit")
+        .expect("the injected audit store is diagnosed");
+    assert!(
+        audit_check["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains(audit.to_string_lossy().as_ref())),
+        "{audit_check}"
+    );
+    let state_root = audit.parent().unwrap();
+    for (name, expected) in [
+        ("ledger", state_root.join("ledger.jsonl")),
+        ("telemetry", state_root.join("telemetry")),
+        ("plans", state_root.to_path_buf()),
+    ] {
+        let check = checks
+            .iter()
+            .find(|check| check["name"] == name)
+            .unwrap_or_else(|| panic!("missing {name} check: {checks:?}"));
+        assert!(
+            check["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains(expected.to_string_lossy().as_ref())),
+            "{check}"
+        );
+    }
     for check in checks {
         assert!(
             ["ok", "warn", "fail"].contains(&check["verdict"].as_str().unwrap_or_default()),
             "{check}"
         );
     }
+    client.cancel().await.unwrap();
+}
+
+/// The server's ledger follows its injected audit state, rather than the
+/// process owner's ambient state directory.
+#[tokio::test]
+async fn ledger_reads_the_server_selected_state() {
+    let (deck, audit) = deck("f1-ledger-state");
+    let now = spacedeck::ring::now_unix_ms();
+    let ledger = audit.parent().unwrap().join("ledger.jsonl");
+    std::fs::create_dir_all(audit.parent().unwrap()).unwrap();
+    let entry = serde_json::json!({
+        "schema": spacedeck::contract::SCHEMA,
+        "at_unix_ms": now,
+        "at": "2026-09-08T00:00:00Z",
+        "actor": "state-test",
+        "from": "scratch",
+        "manifest": null,
+        "job_id": "job-state-test",
+        "host": "h1",
+        "tag": null,
+        "status": "exited(0)",
+        "slots": 1,
+        "wall_s": 1,
+        "slot_hours": 0.000_277_777_8
+    });
+    std::fs::write(&ledger, format!("{entry}\n")).unwrap();
+    let client = connect(deck, ProtocolVersion::LATEST, &[]).await;
+    let body = call_json(&client, "ledger", serde_json::json!({"days": 1})).await;
+    assert_eq!(body["jobs"], 1, "{body}");
     client.cancel().await.unwrap();
 }
 
@@ -846,6 +981,250 @@ async fn fleet_status_carries_the_trends_the_http_route_carries() {
     client.cancel().await.unwrap();
 }
 
+static JOURNAL_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The identity the capability probe reports for this machine, mirrored so a
+/// test can write a job directory where the real state root will look.
+fn local_machine_id() -> String {
+    for path in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
+        if let Ok(value) = std::fs::read_to_string(path) {
+            let value = value.trim();
+            if !value.is_empty() {
+                return value.to_owned();
+            }
+        }
+    }
+    let output = std::process::Command::new("uname")
+        .arg("-n")
+        .output()
+        .expect("uname target identity");
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+/// A finished job on a local target, with a lifecycle journal of three of its
+/// own events, one line nothing can parse, and one line another job wrote.
+/// Returns the deck and the job id.
+fn stored_job_with_journal(name: &str) -> (Spacedeck, String) {
+    const JOB: &str = "sd-01M0Q9KG24AKFRJAP7M14T8P3F";
+    const OTHER: &str = "sd-01M0Q9KG24AKFRJAP7M14T8P3G";
+    let dir = std::env::temp_dir().join(format!(
+        "spacedeck-journal-{}-{name}-{}",
+        std::process::id(),
+        JOURNAL_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let target = dir.join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    let text = format!(
+        "[hosts.target]\naddr = \"target\"\nstate_root = {:?}\n",
+        target.display().to_string()
+    );
+    let (config, inventory) = Inventory::from_toml(&text).unwrap();
+    let id = spacedeck::job::JobId::parse(JOB).unwrap();
+    let root = spacedeck::job::StateRoot::under(target.to_str().unwrap(), &local_machine_id());
+    let job_dir = std::path::PathBuf::from(root.job_dir(&id));
+    std::fs::create_dir_all(&job_dir).unwrap();
+    std::fs::write(
+        job_dir.join("meta.json"),
+        serde_json::json!({
+            "schema": spacedeck::contract::SCHEMA,
+            "job_id": JOB,
+            "host": "target",
+            "owner": "me",
+            "submitted_at": "2026-09-15T00:00:00Z",
+            "log_cap_bytes": 0,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(job_dir.join("status"), "exited:3\n").unwrap();
+    std::fs::write(job_dir.join("result_line"), "result: 0.5\n").unwrap();
+    let line = |event: &str, job: &str| {
+        format!(r#"{{"schema":"spacedeck/lifecycle-v1","event":"{event}","job_id":"{job}"}}"#)
+    };
+    std::fs::write(
+        job_dir.join("events.jsonl"),
+        [
+            line("supervisor_started", JOB),
+            "this is not json".to_owned(),
+            line("payload_started", JOB),
+            line("payload_started", OTHER),
+            line("status_written", JOB),
+        ]
+        .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    let deck = Spacedeck::new_with_transport(
+        config,
+        inventory,
+        Arc::new(spacedeck::transport::LocalTransport::new()),
+        PlanStore::at(dir.join("plans")),
+        None,
+        None,
+        None,
+    );
+    (deck, JOB.to_owned())
+}
+
+/// `job_status` for one job carries the lifecycle journal, its own
+/// schema says so, and the status the tool reports is the status file's.
+#[tokio::test]
+async fn job_status_carries_the_lifecycle_journal_within_its_published_schema() {
+    let (deck, job) = stored_job_with_journal("mcp");
+    let client = connect(deck, ProtocolVersion::LATEST, &[]).await;
+    let listed = client.list_tools(None).await.unwrap();
+    let tool = listed
+        .tools
+        .iter()
+        .find(|t| t.name == "job_status")
+        .expect("job_status is published");
+    let schema = serde_json::Value::Object((**tool.output_schema.as_ref().unwrap()).clone());
+
+    let body = call_json(&client, "job_status", serde_json::json!({"job_id": job})).await;
+    assert!(
+        validates(&schema, &schema, &body),
+        "job_status answered something its own schema refuses:\n{}",
+        serde_json::to_string_pretty(&body).unwrap()
+    );
+    assert_eq!(body["status"], "exited:3", "{body}");
+    assert_eq!(body["result_line"], "result: 0.5", "{body}");
+    assert_eq!(
+        body["events"]
+            .as_array()
+            .expect("an events list")
+            .iter()
+            .map(|e| e["event"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["supervisor_started", "payload_started", "status_written"],
+        "{body}"
+    );
+    assert_eq!(body["events_skipped"], 2, "{body}");
+    client.cancel().await.unwrap();
+}
+
+/// `ping` is the same fan-out every face calls, and a row that did
+/// not answer says whether to try again.
+#[tokio::test]
+async fn a_ping_is_read_only_and_each_row_says_whether_to_retry() {
+    let (config, inventory) = Inventory::from_toml(INVENTORY).unwrap();
+    let dir = std::env::temp_dir().join(format!("spacedeck-mcp-{}-d064-ping", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let deck = Spacedeck::new_with_transport(
+        config,
+        inventory,
+        Arc::new(LocalTransport::new().with_unreachable("h2")),
+        PlanStore::at(dir.clone()),
+        Some(AuditLog::at(dir.join("audit.jsonl"))),
+        None,
+        None,
+    )
+    .with_schema(serde_json::json!({"schema": "spacedeck/v1"}));
+    let client = connect(deck, ProtocolVersion::LATEST, &[]).await;
+
+    let listed = client.list_tools(None).await.unwrap();
+    let tool = listed
+        .tools
+        .iter()
+        .find(|t| t.name == "ping")
+        .expect("ping is published");
+    assert_eq!(
+        tool.annotations.as_ref().and_then(|a| a.read_only_hint),
+        Some(true),
+        "ping reads and must say so: {tool:?}"
+    );
+    let schema = serde_json::Value::Object((**tool.output_schema.as_ref().unwrap()).clone());
+
+    let body = call_json(&client, "ping", serde_json::json!({"hosts": "h1,h2"})).await;
+    assert!(
+        validates(&schema, &schema, &body),
+        "ping answered something its own schema refuses:\n{}",
+        serde_json::to_string_pretty(&body).unwrap()
+    );
+    let rows = body["hosts"].as_array().expect("one row per host");
+    assert_eq!(rows.len(), 2, "{body}");
+
+    // Up: the number, and nothing about retrying, because there is nothing
+    // to retry.
+    assert_eq!(rows[0]["host"], "h1", "{body}");
+    assert_eq!(rows[0]["ok"], true, "{body}");
+    assert_eq!(rows[0]["ran"], true, "{body}");
+    assert!(rows[0]["elapsed_ms"].is_number(), "{body}");
+    assert!(rows[0].get("kind").is_none(), "{body}");
+    assert!(rows[0].get("retryable").is_none(), "{body}");
+    assert!(rows[0].get("error").is_none(), "{body}");
+
+    // Down: never reached, so worth another try, and the sentence says why.
+    assert_eq!(rows[1]["host"], "h2", "{body}");
+    assert_eq!(rows[1]["ok"], false, "{body}");
+    assert_eq!(rows[1]["ran"], false, "{body}");
+    assert_eq!(rows[1]["kind"], "transport", "{body}");
+    assert_eq!(rows[1]["retryable"], true, "{body}");
+    assert!(
+        rows[1]["error"].as_str().is_some_and(|e| e.contains("h2")),
+        "{body}"
+    );
+    client.cancel().await.unwrap();
+}
+
+/// Both `job_status` listings say how many hosts they could not read,
+/// inside the schema the tool publishes.
+#[tokio::test]
+async fn job_status_listings_count_unreachable_hosts_within_their_published_schema() {
+    let (config, inventory) = Inventory::from_toml(INVENTORY).unwrap();
+    let dir =
+        std::env::temp_dir().join(format!("spacedeck-mcp-{}-d067-status", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let deck = Spacedeck::new_with_transport(
+        config,
+        inventory,
+        Arc::new(LocalTransport::new().with_unreachable("h2")),
+        PlanStore::at(dir.clone()),
+        None,
+        None,
+        None,
+    );
+    let client = connect(deck, ProtocolVersion::LATEST, &[]).await;
+    let listed = client.list_tools(None).await.unwrap();
+    let tool = listed
+        .tools
+        .iter()
+        .find(|t| t.name == "job_status")
+        .expect("job_status is published");
+    let schema = serde_json::Value::Object((**tool.output_schema.as_ref().unwrap()).clone());
+
+    let active = call_json(&client, "job_status", serde_json::json!({"hosts": "h2"})).await;
+    assert!(
+        validates(&schema, &schema, &active),
+        "job_status answered something its own schema refuses:\n{}",
+        serde_json::to_string_pretty(&active).unwrap()
+    );
+    assert_eq!(active["active"], serde_json::json!([]), "{active}");
+    assert_eq!(active["unreachable"], 1, "{active}");
+    assert!(active["prune_failed"].is_array(), "{active}");
+
+    let manifest = call_json(
+        &client,
+        "job_status",
+        serde_json::json!({"hosts": "h2", "manifest_id": "sweep"}),
+    )
+    .await;
+    assert!(
+        validates(&schema, &schema, &manifest),
+        "job_status answered something its own schema refuses:\n{}",
+        serde_json::to_string_pretty(&manifest).unwrap()
+    );
+    assert_eq!(manifest["jobs"], serde_json::json!([]), "{manifest}");
+    assert_eq!(manifest["unreachable"], 1, "{manifest}");
+    assert_eq!(
+        manifest["unreachable_hosts"],
+        serde_json::json!(["h2"]),
+        "{manifest}"
+    );
+    client.cancel().await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[tokio::test]
 async fn a_read_only_tool_refuses_an_expression_that_names_nothing() {
     // The read-only half, one call each. None of these reaches a host either:
@@ -860,6 +1239,7 @@ async fn a_read_only_tool_refuses_an_expression_that_names_nothing() {
         "job_status",
         "config_check",
         "list_sessions",
+        "ping",
     ] {
         let text = call(&client, tool, serde_json::json!({"hosts": "%nosuchtag"})).await;
         assert!(
@@ -952,5 +1332,217 @@ async fn a_log_read_and_a_peek_need_the_arguments_they_declare() {
     )
     .await;
     assert!(plan.contains("nosuch"), "{plan}");
+    client.cancel().await.unwrap();
+}
+
+/// A server whose configuration names a token authority, so a confirming
+/// `submit` reaches the plan gate rather than refusing for want of one.
+fn deck_with_authority(name: &str) -> (Spacedeck, std::path::PathBuf) {
+    let (mut config, inventory) = Inventory::from_toml(INVENTORY).unwrap();
+    config.token_authority = Some(
+        spacedeck::token::TokenAuthority::new("h1", "fixture-machine", "fixture-namespace")
+            .unwrap(),
+    );
+    let dir = std::env::temp_dir().join(format!(
+        "spacedeck-mcp-authority-{}-{name}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let audit = dir.join("audit.jsonl");
+    let deck = Spacedeck::new(
+        config,
+        inventory,
+        SshTransport::from_user_config("nobody".to_owned()),
+        PlanStore::at(dir),
+        Some(AuditLog::at(audit.clone())),
+        None,
+    )
+    .with_schema(serde_json::json!({"schema": "spacedeck/v1"}));
+    (deck, audit)
+}
+
+/// B17: a window that does not fit a duration is refused as one, and the
+/// refusal is neither a use nor a record.
+#[tokio::test]
+async fn an_overflowing_window_is_refused_as_a_duration_and_counts_for_nothing() {
+    let (deck, audit, usage) = deck_with_usage("b17-window");
+    let client = connect(deck, ProtocolVersion::LATEST, &[]).await;
+    // u64::MAX hours overflows the seconds multiplication; twenty nines do not
+    // parse as a u64 at all. Both are the same answer.
+    for window in ["18446744073709551615h", "99999999999999999999m"] {
+        let text = call(
+            &client,
+            "gpus_idle",
+            serde_json::json!({"hosts": "@work", "window": window}),
+        )
+        .await;
+        assert!(text.contains("duration"), "{window}: {text}");
+        assert!(text.contains(window), "{window}: {text}");
+    }
+    assert!(records(&audit).is_empty());
+    assert!(!usage.exists(), "a refused window counted as a use");
+    client.cancel().await.unwrap();
+}
+
+/// B28: a `submit` token is bound to `drain` as it was approved. Offered with
+/// the other value it is refused, and — per `plan::check` — spent by the
+/// refusal, so the right call cannot be found by trying variations.
+#[tokio::test]
+async fn a_submit_token_minted_without_drain_does_not_confirm_a_drain_and_is_spent() {
+    let (deck, audit) = deck_with_authority("b28-drain");
+    let client = connect(deck, ProtocolVersion::LATEST, &[]).await;
+    let manifest = "[manifest]\nname = \"m\"\non = \"@work\"\n\n[job]\ncommand = [\"true\"]\n";
+
+    let plan = call_json(
+        &client,
+        "submit",
+        serde_json::json!({
+            "hosts": "@work",
+            "idempotency_token": "b28",
+            "manifest": manifest,
+            "drain": false,
+        }),
+    )
+    .await;
+    assert_eq!(plan["confirmation_required"], true, "{plan}");
+    let token = plan["plan_token"].as_str().unwrap().to_owned();
+
+    let refused = call(
+        &client,
+        "submit",
+        serde_json::json!({
+            "hosts": "@work",
+            "idempotency_token": "b28",
+            "manifest": manifest,
+            "drain": true,
+            "plan_token": token,
+        }),
+    )
+    .await;
+    assert!(
+        refused.contains("minted for a different submit"),
+        "{refused}"
+    );
+    assert!(refused.contains("now spent"), "{refused}");
+
+    // Spent: the call it was minted for is refused too.
+    let again = call(
+        &client,
+        "submit",
+        serde_json::json!({
+            "hosts": "@work",
+            "idempotency_token": "b28",
+            "manifest": manifest,
+            "drain": false,
+            "plan_token": token,
+        }),
+    )
+    .await;
+    assert!(
+        again.contains("unknown, already used, or revoked"),
+        "{again}"
+    );
+
+    // The trail holds the plan and nothing performed.
+    let records = records(&audit);
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["plan_only"], true, "{}", records[0]);
+    client.cancel().await.unwrap();
+}
+
+/// A watch control identity refusal states the rule it broke, and
+/// the schema an agent reads first carries the same rule.
+#[tokio::test]
+async fn a_watch_control_identity_refusal_states_the_rule_the_schema_carries() {
+    let (deck, _) = deck("watch-control-rule");
+    let client = connect(deck, ProtocolVersion::LATEST, &[]).await;
+    let status = call(
+        &client,
+        "watch_status",
+        serde_json::json!({"operation_id": "x", "control_id": "y"}),
+    )
+    .await;
+    assert!(status.contains("16-128"), "{status}");
+    let start = call(
+        &client,
+        "watch_start",
+        serde_json::json!({"control_id": "c1", "kind": "sync", "profile": "p"}),
+    )
+    .await;
+    assert!(start.contains("16-128"), "{start}");
+
+    let tools = client.list_all_tools().await.unwrap();
+    for name in [
+        "watch_start",
+        "watch_status",
+        "watch_stop",
+        "watch_heartbeat",
+    ] {
+        let tool = tools.iter().find(|tool| tool.name == name).unwrap();
+        let control = &tool.input_schema["properties"]["control_id"];
+        assert_eq!(control["minLength"], 16, "{name}: {control}");
+        assert_eq!(control["maxLength"], 128, "{name}: {control}");
+        assert!(control["pattern"].is_string(), "{name}: {control}");
+    }
+    client.cancel().await.unwrap();
+}
+
+/// The instructions name every tool that takes `plan`, and do not
+/// advertise an override this face does not have.
+#[tokio::test]
+async fn the_instructions_name_every_tool_that_takes_a_plan() {
+    let (deck, _) = deck("instructions-plan");
+    let client = connect(deck, ProtocolVersion::LATEST, &[]).await;
+    let instructions = client
+        .peer_info()
+        .and_then(|info| info.instructions.clone())
+        .expect("instructions");
+    for tool in client.list_all_tools().await.unwrap() {
+        let takes_plan = tool
+            .input_schema
+            .get("properties")
+            .and_then(|properties| properties.get("plan"))
+            .is_some();
+        if takes_plan {
+            assert!(
+                instructions.contains(tool.name.as_ref()),
+                "{} takes plan and the instructions do not name it",
+                tool.name
+            );
+        }
+    }
+    assert!(!instructions.contains("--unsafe-any-host"));
+    client.cancel().await.unwrap();
+}
+
+/// A plan with no timeout says "none", not `0ns`, and a token
+/// offered for a changed call says what changed rather than "other arguments".
+#[tokio::test]
+async fn a_plan_says_what_it_approved_and_what_a_changed_call_changed() {
+    let (deck, _) = deck("plan-difference");
+    let client = connect(deck, ProtocolVersion::LATEST, &[]).await;
+    let plan = call_json(
+        &client,
+        "run",
+        serde_json::json!({"hosts": "@work", "command": ["true"], "timeout_secs": 0, "plan": true}),
+    )
+    .await;
+    let summary = plan["summary"].as_str().unwrap();
+    assert!(summary.contains("timeout: none"), "{summary}");
+    let token = plan["plan_token"].as_str().unwrap();
+    let refused = call(
+        &client,
+        "run",
+        serde_json::json!({
+            "hosts": "@work",
+            "command": ["false"],
+            "timeout_secs": 0,
+            "plan_token": token,
+        }),
+    )
+    .await;
+    assert!(refused.contains("plan_refused"), "{refused}");
+    assert!(refused.contains("run true"), "{refused}");
+    assert!(refused.contains("run false"), "{refused}");
     client.cancel().await.unwrap();
 }

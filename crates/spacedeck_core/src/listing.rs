@@ -117,6 +117,12 @@ pub async fn list_jobs(
     for (host, report) in hosts.iter().zip(reports) {
         let Ok(report) = report else {
             listing.unreachable += 1;
+            // A host that could not be polled could not be pruned either, and
+            // it is already counted as unreachable. Reporting it again as a
+            // failed prune printed one retention warning per down host — sixty
+            // on a sixty-host fleet — about a sweep nobody could have run,
+            // above a listing that already says the host was not reached.
+            listing.prune_failed.retain(|name| name != &host.name);
             continue;
         };
         for observation in &report.jobs {

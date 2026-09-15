@@ -30,6 +30,131 @@ pub const JOB_ID_PREFIX: &str = "sd-";
 /// thousands of reads on every poll tick.
 pub const ACTIVE_DIR: &str = "active";
 
+/// Version of the target-side lifecycle protocol introduced with the
+/// launch-owned controller.
+///
+/// This is separate from [`crate::contract::SCHEMA`].  The latter describes
+/// public JSON and metadata fields; this value gates mutating shell scripts so
+/// an older record is never interpreted as if it carried a safe controller.
+///
+/// It is also separate from [`LIFECYCLE_EVENT_SCHEMA`]: this constant names
+/// the *record* protocol written to the `lifecycle_version` file, and is what
+/// a cancel script checks before it trusts the controller; the event schema
+/// names the shape of one line of `events.jsonl`, the diagnostic journal a
+/// reader tolerates rather than gates on.  The two moved independently
+/// (the record protocol is at v2, the event line still at v1) and neither
+/// implies the other.
+pub const LIFECYCLE_PROTOCOL: &str = "spacedeck/lifecycle-v2";
+
+/// The `schema` value every writer of `events.jsonl` puts on a line today.
+///
+/// A line carrying any other value is kept with its schema string verbatim so
+/// a newer target's journal still reads in order; nothing here refuses
+/// it.
+pub const LIFECYCLE_EVENT_SCHEMA: &str = "spacedeck/lifecycle-v1";
+
+/// Version of the private controller request frame.
+pub const CONTROL_PROTOCOL: &str = "spacedeck/control-v2";
+
+/// Maximum retained lifecycle journal size, in bytes.
+///
+/// Events are a bounded diagnostic trail.  Terminal status and result files
+/// remain authoritative when the journal reaches this limit.
+pub const LIFECYCLE_EVENT_CAP_BYTES: u64 = 64 * 1024;
+
+/// Maximum retained lifecycle journal length, in lines.
+///
+/// The target trims the file to this many lines when it passes
+/// [`LIFECYCLE_EVENT_CAP_BYTES`]; the reader applies the same bound so a
+/// journal that outgrew the trim between two writes still costs a client no
+/// more than this many entries.
+pub const LIFECYCLE_EVENT_CAP_LINES: usize = 256;
+
+/// One line of a job's `events.jsonl`.
+///
+/// A diagnostic trail, never an authority: the terminal `status` file and the
+/// `result_line` remain the truth about a job, and an event never overrides
+/// them.  What this gives a post-mortem is the *order* of what happened —
+/// `cancel_requested` before `term_sent` before `killed` — which the marker
+/// files alone cannot say.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LifecycleEvent {
+    /// The event name, as the writer spelled it (`supervisor_started`,
+    /// `payload_started`, `cancel_requested`, `term_sent`, `killed`, ...).
+    pub event: String,
+    /// The line's own schema tag, usually [`LIFECYCLE_EVENT_SCHEMA`].
+    ///
+    /// Kept verbatim rather than validated: a reader that does not know the
+    /// value still shows the event, and the string says which writer produced
+    /// it.
+    pub schema: String,
+}
+
+/// A job's lifecycle journal as one reader saw it.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LifecycleJournal {
+    /// The events, in file order, bounded to [`LIFECYCLE_EVENT_CAP_LINES`].
+    #[serde(default)]
+    pub events: Vec<LifecycleEvent>,
+    /// Lines nothing could use: not JSON, not an object with a string
+    /// `event`, or written for a different job than the one asked about.
+    ///
+    /// Counted rather than dropped silently, so an agent reading three events
+    /// and a `skipped` of two knows the journal held more than it can see.
+    #[serde(default)]
+    pub skipped: usize,
+}
+
+impl LifecycleJournal {
+    /// Parses the text of one `events.jsonl` for job `id`.
+    ///
+    /// Only the last [`LIFECYCLE_EVENT_CAP_LINES`] non-empty lines are
+    /// considered, so the allocation is bounded whatever the file holds.
+    /// Within that window, file order is kept; each line is one JSON object
+    /// with a string `event`, a string `schema` (missing reads as empty) and
+    /// a `job_id` equal to `id`.  Anything else counts in
+    /// [`Self::skipped`] and is otherwise ignored.
+    #[must_use]
+    pub fn parse(text: &str, id: &JobId) -> Self {
+        let lines: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        let window = lines.len().saturating_sub(LIFECYCLE_EVENT_CAP_LINES);
+        let mut journal = Self::default();
+        for line in &lines[window..] {
+            match parse_lifecycle_line(line, id) {
+                Some(event) => journal.events.push(event),
+                None => journal.skipped += 1,
+            }
+        }
+        journal
+    }
+}
+
+/// One journal line, or `None` for one that is not an event of job `id`.
+fn parse_lifecycle_line(line: &str, id: &JobId) -> Option<LifecycleEvent> {
+    #[derive(Deserialize)]
+    struct Line {
+        event: String,
+        #[serde(default)]
+        schema: String,
+        #[serde(default)]
+        job_id: Option<String>,
+    }
+    let parsed: Line = serde_json::from_str(line).ok()?;
+    if parsed.job_id.as_deref() != Some(id.as_str()) {
+        return None;
+    }
+    Some(LifecycleEvent {
+        event: parsed.event,
+        schema: parsed.schema,
+    })
+}
+
 /// A job identifier: `sd-` followed by a ULID.
 ///
 /// Sortable by construction, and collision-free across clients without any
@@ -334,9 +459,20 @@ impl StartKey {
                 .ok_or_else(|| JobError::MalformedPoll {
                     reason: format!("start_key {text:?} has no start time"),
                 })?;
+        if boot_id.is_empty() || boot_id.chars().any(char::is_control) {
+            return Err(JobError::MalformedPoll {
+                reason: format!("start_key {text:?} has an invalid boot id"),
+            });
+        }
+        let start_time = start_time
+            .trim()
+            .parse()
+            .map_err(|_| JobError::MalformedPoll {
+                reason: format!("start_key {text:?} has an invalid start time"),
+            })?;
         Ok(Self {
             boot_id: boot_id.to_owned(),
-            start_time: start_time.trim().parse().unwrap_or(0),
+            start_time,
         })
     }
 }
@@ -388,6 +524,19 @@ pub struct JobMeta {
     /// The axis values that produced this job, for `--plan` and for requeue.
     #[serde(default)]
     pub axes: BTreeMap<String, String>,
+    /// Target-owned workflow authority attributable to this job, when it is a
+    /// guarded zero-slot stage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<crate::workflow::Context>,
+    /// Stable target workflow stage identity, when [`Self::workflow`] exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_stage: Option<String>,
+    /// Whether the workflow stage delegates completion to an external daemon.
+    ///
+    /// This is optional so ordinary jobs, and metadata written before the
+    /// workflow policy existed, keep their existing JSON shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_external_work: Option<bool>,
 }
 
 /// The target-side state root, host-scoped.
@@ -497,6 +646,54 @@ impl StateRoot {
             sanitise_component(manifest_id)
         )
     }
+
+    /// The private lifecycle protocol marker for one job.
+    #[must_use]
+    pub fn lifecycle_version(&self, id: &JobId) -> String {
+        format!("{}/lifecycle_version", self.job_dir(id))
+    }
+
+    /// The launch-owned controller's process id record for one job.
+    #[must_use]
+    pub fn controller_pid(&self, id: &JobId) -> String {
+        format!("{}/controller_pgid", self.job_dir(id))
+    }
+
+    /// The private controller request path for one job.
+    #[must_use]
+    pub fn control_path(&self, id: &JobId) -> String {
+        format!("{}/control", self.job_dir(id))
+    }
+
+    /// The bounded lifecycle event journal for one job.
+    #[must_use]
+    pub fn events_path(&self, id: &JobId) -> String {
+        format!("{}/events.jsonl", self.job_dir(id))
+    }
+
+    /// The controller readiness marker for one job.
+    #[must_use]
+    pub fn controller_ready(&self, id: &JobId) -> String {
+        format!("{}/controller_ready", self.job_dir(id))
+    }
+
+    /// The controller acknowledgement record for one job.
+    #[must_use]
+    pub fn control_ack(&self, id: &JobId) -> String {
+        format!("{}/control_ack", self.job_dir(id))
+    }
+
+    /// The controller lifecycle state for one job.
+    #[must_use]
+    pub fn controller_state(&self, id: &JobId) -> String {
+        format!("{}/controller_state", self.job_dir(id))
+    }
+
+    /// The marker written after the payload leader exits.
+    #[must_use]
+    pub fn payload_done(&self, id: &JobId) -> String {
+        format!("{}/payload_done", self.job_dir(id))
+    }
 }
 
 /// Reduces a string to something safe to use as one path component.
@@ -522,6 +719,28 @@ fn sanitise_component(text: &str) -> String {
     } else {
         cleaned
     }
+}
+
+/// What a user-authored label (`tag`, `manifest`, `gang`) looks like once it
+/// has been through the poll line, or `None` when nothing is left of it.
+///
+/// The poll script strips tabs, carriage returns and line feeds from each
+/// label so none can forge a field boundary, and the parser trims each field.
+/// Names are not validated, so a manifest called `"sweep "` or `"sweep\t"`
+/// arrives as `sweep`. Anything that compares a poll label with a name it was
+/// given has to put the name through this first, or a job of that manifest
+/// reads as another manifest's — and a resume that skipped it on that
+/// evidence placed its point a second time. Equal labels do not make equal
+/// names: `"sweep "` and `"sweep"` share one, so a match is only a reason to
+/// read `meta.json`, which carries the name verbatim.
+#[must_use]
+pub fn poll_label(raw: &str) -> Option<String> {
+    let stripped: String = raw
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\r' | '\n'))
+        .collect();
+    let trimmed = stripped.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 /// One job as the poll script saw it.
@@ -656,21 +875,83 @@ impl LogSlice {
     /// [`JobError::MalformedPoll`] when the response is not the expected
     /// `key=value` set.
     pub fn parse(stdout: &str, offset: u64) -> Result<Self, JobError> {
-        let mut generation = 0;
-        let mut size = 0;
-        let mut encoded = "";
+        let mut generation = None;
+        let mut size = None;
+        let mut encoded = None;
         for line in stdout.lines() {
+            let line = line.trim_end_matches(['\r', '\n']);
             if let Some(v) = line.strip_prefix("generation=") {
-                generation = v.trim().parse().unwrap_or(0);
+                if generation.is_some() {
+                    return Err(JobError::MalformedPoll {
+                        reason: "log slice repeats generation".to_owned(),
+                    });
+                }
+                let value = v
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|_| JobError::MalformedPoll {
+                        reason: format!("log slice has invalid generation {:?}", v.trim()),
+                    })?;
+                generation = Some(value);
             } else if let Some(v) = line.strip_prefix("size=") {
-                size = v.trim().parse().unwrap_or(0);
+                if size.is_some() {
+                    return Err(JobError::MalformedPoll {
+                        reason: "log slice repeats size".to_owned(),
+                    });
+                }
+                let value = v
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|_| JobError::MalformedPoll {
+                        reason: format!("log slice has invalid size {:?}", v.trim()),
+                    })?;
+                size = Some(value);
             } else if let Some(v) = line.strip_prefix("data=") {
-                encoded = v.trim();
+                if encoded.is_some() {
+                    return Err(JobError::MalformedPoll {
+                        reason: "log slice repeats data".to_owned(),
+                    });
+                }
+                encoded = Some(v.trim());
+            } else {
+                return Err(JobError::MalformedPoll {
+                    reason: format!("log slice has unexpected line {line:?}"),
+                });
             }
         }
+
+        let generation = generation.ok_or_else(|| JobError::MalformedPoll {
+            reason: "log slice is missing generation".to_owned(),
+        })?;
+        let size = size.ok_or_else(|| JobError::MalformedPoll {
+            reason: "log slice is missing size".to_owned(),
+        })?;
+        let encoded = encoded.ok_or_else(|| JobError::MalformedPoll {
+            reason: "log slice is missing data".to_owned(),
+        })?;
         let mut data = base64_decode(encoded).ok_or_else(|| JobError::MalformedPoll {
             reason: "log slice is not valid base64".to_owned(),
         })?;
+        // An offset beyond the current size is a valid caught-up query. The
+        // generation may have advanced between the request and this read, so
+        // keep the caller's saturated cursor even when the synthetic response
+        // cannot be represented as an in-range end. For an in-range offset,
+        // however, the target must never claim bytes beyond its reported size.
+        if offset <= size {
+            let raw_end =
+                offset
+                    .checked_add(data.len() as u64)
+                    .ok_or_else(|| JobError::MalformedPoll {
+                        reason: "log slice offset overflows its reported size".to_owned(),
+                    })?;
+            if raw_end > size {
+                return Err(JobError::MalformedPoll {
+                    reason: format!(
+                        "log slice ends at {raw_end}, past the reported log size {size}"
+                    ),
+                });
+            }
+        }
         let whole = complete_utf8_prefix(&data);
         data.truncate(whole);
         Ok(Self {
@@ -780,12 +1061,7 @@ impl PollReport {
             // Fields 5 onward are all newer than the five before them, so an
             // absent one is an older script rather than a malformed line —
             // the forward-compatibility rule the rest of this parser follows.
-            let optional = |index: usize| {
-                fields
-                    .get(index)
-                    .map(|t| t.trim().to_owned())
-                    .filter(|t| !t.is_empty())
-            };
+            let optional = |index: usize| fields.get(index).and_then(|field| poll_label(field));
             let manifest = optional(5);
             let gang = optional(6);
             let tenant = fields.get(7).is_some_and(|f| f.trim() == "yes");
@@ -835,6 +1111,54 @@ mod tests {
         // never past what the host said the file holds.
         let slice = LogSlice::parse(&stdout, 0).unwrap();
         assert_eq!(slice.next_offset, 3);
+    }
+
+    #[test]
+    fn a_log_slice_requires_each_versioned_wire_field() {
+        use base64::Engine as _;
+
+        let encoded = base64::engine::general_purpose::STANDARD.encode("abc");
+        for (label, stdout) in [
+            ("generation", format!("size=3\ndata={encoded}\n")),
+            ("size", format!("generation=1\ndata={encoded}\n")),
+            ("data", "generation=1\nsize=3\n".to_owned()),
+        ] {
+            let error = LogSlice::parse(&stdout, 0).unwrap_err();
+            assert!(
+                error.to_string().contains(&format!("missing {label}")),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_log_slice_rejects_invalid_or_duplicate_wire_fields() {
+        use base64::Engine as _;
+
+        let encoded = base64::engine::general_purpose::STANDARD.encode("abc");
+        for stdout in [
+            format!("generation=bad\nsize=3\ndata={encoded}\n"),
+            format!("generation=1\nsize=bad\ndata={encoded}\n"),
+            format!("generation=1\ngeneration=2\nsize=3\ndata={encoded}\n"),
+            format!("generation=1\nsize=3\nsize=3\ndata={encoded}\n"),
+            format!("generation=1\nsize=3\ndata={encoded}\ndata={encoded}\n"),
+            format!("generation=1\nsize=3\nextra=yes\ndata={encoded}\n"),
+        ] {
+            assert!(
+                LogSlice::parse(&stdout, 0).is_err(),
+                "accepted malformed log slice: {stdout:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_log_slice_rejects_bytes_past_the_reported_size() {
+        use base64::Engine as _;
+
+        let encoded = base64::engine::general_purpose::STANDARD.encode("abc");
+        let error =
+            LogSlice::parse(&format!("generation=1\nsize=2\ndata={encoded}\n"), 0).unwrap_err();
+        assert!(error.to_string().contains("past the reported log size"));
     }
 
     #[test]
@@ -1134,6 +1458,9 @@ mod tests {
             slots: vec!["/home/a/.local/state/spacedeck/m/slots/0".to_owned()],
             log_cap_bytes: 268_435_456,
             axes: BTreeMap::from([("seed".to_owned(), "0".to_owned())]),
+            workflow: None,
+            workflow_stage: None,
+            workflow_external_work: None,
         };
         let text = serde_json::to_string(&meta).unwrap();
         assert_eq!(serde_json::from_str::<JobMeta>(&text).unwrap(), meta);
@@ -1141,5 +1468,110 @@ mod tests {
             !text.contains("gang_id"),
             "absent fields stay out of the file"
         );
+        assert!(
+            !text.contains("workflow"),
+            "ordinary job metadata stays free of workflow attribution"
+        );
+    }
+
+    fn journal_id() -> JobId {
+        JobId::parse("sd-01JTESTTESTTESTTESTTESTTJA").unwrap()
+    }
+
+    fn journal_line(event: &str, job: &str) -> String {
+        format!(r#"{{"schema":"{LIFECYCLE_EVENT_SCHEMA}","event":"{event}","job_id":"{job}"}}"#)
+    }
+
+    #[test]
+    fn lifecycle_journal_keeps_file_order() {
+        let id = journal_id();
+        let text = [
+            journal_line("supervisor_started", id.as_str()),
+            journal_line("payload_started", id.as_str()),
+            journal_line("status_written", id.as_str()),
+        ]
+        .join("\n");
+        let journal = LifecycleJournal::parse(&text, &id);
+        assert_eq!(journal.skipped, 0);
+        assert_eq!(
+            journal
+                .events
+                .iter()
+                .map(|e| e.event.as_str())
+                .collect::<Vec<_>>(),
+            ["supervisor_started", "payload_started", "status_written"]
+        );
+        assert!(journal
+            .events
+            .iter()
+            .all(|e| e.schema == LIFECYCLE_EVENT_SCHEMA));
+    }
+
+    #[test]
+    fn lifecycle_journal_counts_garbage_and_foreign_lines_as_skipped() {
+        let id = journal_id();
+        let text = format!(
+            "{}\nnot json at all\n{{\"schema\":\"x\"}}\n{}\n\n{}\n",
+            journal_line("supervisor_started", id.as_str()),
+            journal_line("payload_started", "sd-01JTESTTESTTESTTESTTESTTZA"),
+            journal_line("status_written", id.as_str()),
+        );
+        let journal = LifecycleJournal::parse(&text, &id);
+        // One unparsable line, one object without an event, one line for
+        // another job; the blank line is not a line.
+        assert_eq!(journal.skipped, 3, "{journal:?}");
+        assert_eq!(
+            journal
+                .events
+                .iter()
+                .map(|e| e.event.as_str())
+                .collect::<Vec<_>>(),
+            ["supervisor_started", "status_written"]
+        );
+    }
+
+    #[test]
+    fn lifecycle_journal_keeps_an_unknown_schema_verbatim() {
+        let id = journal_id();
+        let text = format!(
+            r#"{{"schema":"spacedeck/lifecycle-v9","event":"warp_engaged","job_id":"{}"}}"#,
+            id.as_str()
+        );
+        let journal = LifecycleJournal::parse(&text, &id);
+        assert_eq!(journal.skipped, 0);
+        assert_eq!(
+            journal.events,
+            vec![LifecycleEvent {
+                event: "warp_engaged".to_owned(),
+                schema: "spacedeck/lifecycle-v9".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn lifecycle_journal_reads_only_the_last_cap_lines() {
+        let id = journal_id();
+        let text = (0..LIFECYCLE_EVENT_CAP_LINES + 10)
+            .map(|n| journal_line(&format!("e{n}"), id.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let journal = LifecycleJournal::parse(&text, &id);
+        assert_eq!(journal.events.len(), LIFECYCLE_EVENT_CAP_LINES);
+        assert_eq!(journal.skipped, 0);
+        assert_eq!(journal.events[0].event, "e10");
+        assert_eq!(
+            journal.events.last().unwrap().event,
+            format!("e{}", LIFECYCLE_EVENT_CAP_LINES + 9)
+        );
+    }
+
+    #[test]
+    fn lifecycle_journal_of_nothing_is_empty() {
+        let journal = LifecycleJournal::parse("", &journal_id());
+        assert_eq!(journal, LifecycleJournal::default());
+        let text = serde_json::to_string(&journal).unwrap();
+        assert_eq!(text, r#"{"events":[],"skipped":0}"#);
+        let back: LifecycleJournal = serde_json::from_str("{}").unwrap();
+        assert_eq!(back, journal);
     }
 }

@@ -33,7 +33,7 @@ const GENERATOR: &str = "configuration";
 /// Each is `(file, type name, the TOML table it parses)`. The table name is
 /// what somebody types, and it is not always the type name — `Defaults` parses
 /// `[defaults]`, and `HostSpec` parses `[hosts.<name>]`.
-const SECTIONS: [(&str, &str, &str); 8] = [
+const SECTIONS: [(&str, &str, &str); 9] = [
     (
         "crates/spacedeck_core/src/inventory.rs",
         "Defaults",
@@ -57,6 +57,11 @@ const SECTIONS: [(&str, &str, &str); 8] = [
     ("crates/spacedeck_core/src/inventory.rs", "Hooks", "[hooks]"),
     ("crates/spacedeck_core/src/inventory.rs", "Tui", "[tui]"),
     ("crates/spacedeck_core/src/usage.rs", "Usage", "[usage]"),
+    (
+        "crates/spacedeck_core/src/token.rs",
+        "TokenAuthority",
+        "[token_authority]",
+    ),
     (
         "crates/spacedeck_core/src/inventory.rs",
         "Config",
@@ -97,8 +102,8 @@ impl GeneratedDoc for ConfigurationReference {
         let _ = writeln!(
             out,
             "`hosts`, `groups` and `sync` are empty above because a default \
-             configuration describes no fleet. Every key below is optional \
-             unless its description says otherwise.\n"
+             configuration describes no fleet. The Required column applies when \
+             the containing table is present.\n"
         );
 
         for (file, name, table) in SECTIONS {
@@ -109,9 +114,11 @@ impl GeneratedDoc for ConfigurationReference {
 }
 
 /// Where a configuration struct can live, for the completeness check.
-const SCANNED: [&str; 2] = [
+const SCANNED: [&str; 4] = [
     "crates/spacedeck_core/src/inventory.rs",
     "crates/spacedeck_core/src/sync.rs",
+    "crates/spacedeck_core/src/token.rs",
+    "crates/spacedeck_core/src/usage.rs",
 ];
 
 /// Fails when a struct reachable from `Config` is not one of the [`SECTIONS`].
@@ -212,8 +219,8 @@ fn render_struct(out: &mut String, file: &str, name: &str, table: &str) -> Resul
         let _ = writeln!(out, "{}\n", delink(&doc));
     }
     let _ = writeln!(out, "Parsed by `{name}` (`{file}`).\n");
-    let _ = writeln!(out, "| Key | Type | What it does |");
-    let _ = writeln!(out, "|-----|------|--------------|");
+    let _ = writeln!(out, "| Key | Type | Required | What it does |");
+    let _ = writeln!(out, "|-----|------|----------|--------------|");
 
     let Fields::Named(fields) = &item.fields else {
         return Err(Error::unclassifiable(
@@ -221,6 +228,7 @@ fn render_struct(out: &mut String, file: &str, name: &str, table: &str) -> Resul
             format!("{name} has no named fields, so it has no keys to document"),
         ));
     };
+    let mut examples = Vec::new();
     for field in &fields.named {
         let Some(ident) = &field.ident else {
             continue;
@@ -234,21 +242,62 @@ fn render_struct(out: &mut String, file: &str, name: &str, table: &str) -> Resul
             },
             |d| delink(&d),
         );
-        if doc.is_empty() {
+        let (mut doc, field_examples) = split_fenced_examples(&doc);
+        if doc.is_empty() && field_examples.is_empty() {
             return Err(Error::unclassifiable(
                 GENERATOR,
                 format!("{name}.{ident} has no doc comment, so this page cannot describe it"),
             ));
         }
+        if !field_examples.is_empty() {
+            if !doc.is_empty() {
+                doc.push_str("\n\n");
+            }
+            doc.push_str("See the example below.");
+            examples.extend(field_examples.into_iter().map(|example| (ident, example)));
+        }
         let _ = writeln!(
             out,
-            "| `{ident}` | `{}` | {} |",
+            "| `{ident}` | `{}` | {} | {} |",
             escape(&type_name(&field.ty)),
+            if field_required(&item.attrs, field)? {
+                "yes"
+            } else {
+                "no"
+            },
             escape(&doc.replace('\n', "<br>"))
         );
     }
     out.push('\n');
+    for (ident, example) in examples {
+        let _ = writeln!(out, "### `{ident}` example\n");
+        out.push_str(example.trim_end());
+        out.push_str("\n\n");
+    }
+    out.push('\n');
     Ok(())
+}
+
+/// Whether serde requires a field when its containing object is present.
+fn field_required(attrs: &[syn::Attribute], field: &syn::Field) -> Result<bool> {
+    let is_option = render_type(&field.ty).starts_with("Option<");
+    Ok(!is_option && !serde_default(attrs)? && !serde_default(&field.attrs)?)
+}
+
+fn serde_default(attrs: &[syn::Attribute]) -> Result<bool> {
+    for attr in attrs.iter().filter(|attr| attr.path().is_ident("serde")) {
+        let items = attr
+            .parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            )
+            .map_err(|error| {
+                Error::unclassifiable(GENERATOR, format!("invalid serde metadata: {error}"))
+            })?;
+        if items.iter().any(|item| item.path().is_ident("default")) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Finds one struct in one file.
@@ -273,9 +322,8 @@ fn find_struct(path: &str, name: &str) -> Result<ItemStruct> {
 
 /// A field's type, as written.
 ///
-/// `Option<T>` is unwrapped to `T`: every key here is optional in the sense
-/// that leaving it out is allowed, so repeating `Option` in every row would
-/// distinguish nothing.
+/// `Option<T>` is unwrapped to `T`; optionality is shown in the Required
+/// column, including serde defaults on non-Option fields.
 ///
 /// Rendered by walking the syntax tree rather than by pulling in `quote` for
 /// one call. The shapes a configuration struct actually uses are few, and an
@@ -338,27 +386,131 @@ fn doc_comment(attrs: &[syn::Attribute]) -> Option<String> {
         return None;
     }
     // Paragraphs, not lines: a doc comment is wrapped for source width and
-    // rewrapping it into a table cell should not preserve those breaks.
-    let mut out = String::new();
+    // rewrapping it into a table cell should not preserve those breaks. Fenced
+    // examples are the exception: their line breaks are part of the syntax.
+    let mut paragraphs = Vec::new();
+    let mut prose = String::new();
+    let mut fence = Vec::new();
+    let mut in_fence = false;
     for line in lines {
-        if line.is_empty() {
-            out.push_str("\n\n");
-        } else {
-            if !out.is_empty() && !out.ends_with('\n') {
-                out.push(' ');
+        if in_fence {
+            let closes = is_fence(&line);
+            fence.push(line);
+            if closes {
+                paragraphs.push(fence.join("\n"));
+                fence.clear();
+                in_fence = false;
             }
-            out.push_str(&line);
+        } else if is_fence(&line) {
+            if !prose.is_empty() {
+                paragraphs.push(std::mem::take(&mut prose));
+            }
+            fence.push(line);
+            in_fence = true;
+        } else if line.is_empty() {
+            if !prose.is_empty() {
+                paragraphs.push(std::mem::take(&mut prose));
+            }
+        } else {
+            if !prose.is_empty() {
+                prose.push(' ');
+            }
+            prose.push_str(&line);
         }
     }
-    Some(out.trim().to_owned())
+    if !fence.is_empty() {
+        paragraphs.push(fence.join("\n"));
+    }
+    if !prose.is_empty() {
+        paragraphs.push(prose);
+    }
+    Some(paragraphs.join("\n\n").trim().to_owned())
+}
+
+/// Removes fenced examples from prose that must fit in one table cell.
+///
+/// The examples are returned separately so they can be emitted as real
+/// Markdown blocks after the table. Keeping them in a cell would make the
+/// fence an inline code span, and replacing its newlines with `<br>` would
+/// leave the TOML source uncopyable.
+fn split_fenced_examples(text: &str) -> (String, Vec<String>) {
+    let mut prose = Vec::new();
+    let mut prose_lines = Vec::new();
+    let mut examples = Vec::new();
+    let mut example_lines = Vec::new();
+    let mut in_example = false;
+
+    for line in text.lines() {
+        if in_example {
+            let closes = is_fence(line);
+            example_lines.push(line);
+            if closes {
+                examples.push(example_lines.join("\n"));
+                example_lines.clear();
+                in_example = false;
+            }
+        } else if is_fence(line) {
+            if !prose_lines.is_empty() {
+                prose.push(prose_lines.join(" "));
+                prose_lines.clear();
+            }
+            example_lines.push(line);
+            in_example = true;
+        } else if line.is_empty() {
+            if !prose_lines.is_empty() {
+                prose.push(prose_lines.join(" "));
+                prose_lines.clear();
+            }
+        } else {
+            prose_lines.push(line);
+        }
+    }
+    if !example_lines.is_empty() {
+        examples.push(example_lines.join("\n"));
+    }
+    if !prose_lines.is_empty() {
+        prose.push(prose_lines.join(" "));
+    }
+    (prose.join("\n\n"), examples)
+}
+
+/// Whether a line starts a or ends a Markdown backtick fence.
+fn is_fence(line: &str) -> bool {
+    line.as_bytes()
+        .iter()
+        .take_while(|byte| **byte == b'`')
+        .count()
+        >= 3
 }
 
 /// Strips rustdoc link syntax, which means nothing in a Markdown table.
+///
+/// Backtick code spans and fenced examples are copied byte-for-byte. TOML
+/// table headers such as `` `[hooks]` `` are syntax, not rustdoc links.
 fn delink(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let chars: Vec<char> = text.chars().collect();
     let mut i = 0;
     while i < chars.len() {
+        if chars[i] == '`' {
+            let run = chars[i..]
+                .iter()
+                .take_while(|character| **character == '`')
+                .count();
+            let close = find_backtick_run(&chars, i + run, run);
+            if let Some(close) = close {
+                out.extend(&chars[i..close + run]);
+                i = close + run;
+                continue;
+            }
+            out.extend(&chars[i..i + run]);
+            i += run;
+            if run >= 3 {
+                out.extend(&chars[i..]);
+                break;
+            }
+            continue;
+        }
         if chars[i] == '[' {
             if let Some(close) = chars[i + 1..].iter().position(|c| *c == ']') {
                 let inner: String = chars[i + 1..=i + close].iter().collect();
@@ -381,6 +533,26 @@ fn delink(text: &str) -> String {
     out
 }
 
+/// Finds the next run of exactly `length` backticks.
+fn find_backtick_run(chars: &[char], start: usize, length: usize) -> Option<usize> {
+    let mut index = start;
+    while index < chars.len() {
+        if chars[index] != '`' {
+            index += 1;
+            continue;
+        }
+        let run = chars[index..]
+            .iter()
+            .take_while(|character| **character == '`')
+            .count();
+        if run == length {
+            return Some(index);
+        }
+        index += run;
+    }
+    None
+}
+
 /// Escapes what a Markdown table cell cannot hold literally.
 fn escape(text: &str) -> String {
     text.replace('|', "\\|")
@@ -390,6 +562,32 @@ fn escape(text: &str) -> String {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn required_fields_follow_serde_defaults_and_option_types() {
+        let item: syn::ItemStruct = syn::parse_quote! {
+            struct Example {
+                required: String,
+                optional: Option<String>,
+                #[serde(default)]
+                defaulted: String,
+                #[serde(default = "some_default")]
+                custom_default: usize,
+            }
+        };
+        let fields: Vec<_> = item.fields.iter().collect();
+        assert!(field_required(&item.attrs, fields[0]).unwrap());
+        for field in &fields[1..] {
+            assert!(!field_required(&item.attrs, field).unwrap());
+        }
+        let defaulted: syn::ItemStruct = syn::parse_quote! {
+            #[serde(default, deny_unknown_fields)]
+            struct Example { required: String }
+        };
+        assert!(
+            !field_required(&defaulted.attrs, defaulted.fields.iter().next().unwrap()).unwrap()
+        );
+    }
 
     #[test]
     fn every_configuration_key_is_documented() {
@@ -450,6 +648,67 @@ mod tests {
         );
         assert_eq!(delink("a [link](http://example.com) here"), "a link here");
         assert_eq!(delink("nothing to do"), "nothing to do");
+    }
+
+    #[test]
+    fn toml_table_headers_survive_delinking_in_inline_and_fenced_code() {
+        assert_eq!(
+            delink("set `[hooks]` and `[usage]` in config.toml"),
+            "set `[hooks]` and `[usage]` in config.toml"
+        );
+
+        let item: syn::ItemStruct = syn::parse_str(
+            r"
+            struct Example {
+                /// A TOML example.
+                ///
+                /// ```toml
+                /// [hooks]
+                /// job_done = []
+                /// ```
+                value: String,
+            }
+            ",
+        )
+        .unwrap();
+        let field = item.fields.iter().next().unwrap();
+        assert_eq!(
+            doc_comment(&field.attrs).unwrap(),
+            "A TOML example.\n\n```toml\n[hooks]\njob_done = []\n```"
+        );
+    }
+
+    #[test]
+    fn fenced_toml_examples_leave_table_cells_and_parse_as_toml() {
+        let rendered = ConfigurationReference.render().unwrap();
+        for (field, heading, expected) in [
+            (
+                "job_done",
+                "### `job_done` example\n\n",
+                "[hooks]\njob_done = [\"notify-send\", \"spacedeck\", \"{job_id} on {host}: {status}\"]",
+            ),
+            (
+                "enabled",
+                "### `enabled` example\n\n",
+                "[usage]\nenabled = true",
+            ),
+        ] {
+            let row = rendered
+                .lines()
+                .find(|line| line.starts_with(&format!("| `{field}` |")))
+                .unwrap_or_else(|| panic!("missing table row for {field}"));
+            assert!(row.contains("See the example below."), "{row}");
+            assert!(!row.contains("```"), "fence remained in table row: {row}");
+
+            let example = rendered
+                .split_once(heading)
+                .and_then(|(_, rest)| rest.strip_prefix("```toml\n"))
+                .and_then(|rest| rest.split_once("\n```").map(|(body, _)| body))
+                .unwrap_or_else(|| panic!("missing fenced example for {field}"));
+            assert_eq!(example, expected);
+            toml::from_str::<toml::Value>(example)
+                .unwrap_or_else(|error| panic!("{field} example is invalid TOML: {error}"));
+        }
     }
 
     #[test]

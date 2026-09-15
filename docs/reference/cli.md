@@ -55,11 +55,12 @@ $ spacedeck [OPTIONS] [COMMAND]
 | [`spacedeck tui`](#spacedeck-tui) | Open the terminal cockpit |
 | [`spacedeck serve`](#spacedeck-serve) | Serve the HTTP API and the web cockpit |
 | [`spacedeck watch`](#spacedeck-watch) | Attach supervision to a running gang |
+| [`spacedeck workflow`](#spacedeck-workflow) | Acquire and use target-owned host workflow leases |
 | [`spacedeck sessions`](#spacedeck-sessions) | List the terminal sessions on each host |
 | [`spacedeck peek`](#spacedeck-peek) | Read a session's visible pane without attaching to it |
 | [`spacedeck watch-session`](#spacedeck-watch-session) | Follow a session's pane, printing it when it changes |
 | [`spacedeck attach`](#spacedeck-attach) | Print the command that attaches a terminal to a session |
-| [`spacedeck shell`](#spacedeck-shell) | Open an interactive shell on one host |
+| [`spacedeck shell`](#spacedeck-shell) | Open an interactive shell on one host, or print its `ssh` argv with `--json` |
 | [`spacedeck history`](#spacedeck-history) | What was run against the fleet, newest first |
 | [`spacedeck usage`](#spacedeck-usage) | Which verbs have been used lately, if counting is enabled |
 | [`spacedeck ledger`](#spacedeck-ledger) | Slot-hours per manifest, actor or host, as the drain client saw them |
@@ -81,20 +82,17 @@ $ spacedeck status [OPTIONS] [SET]
 | Option | Description |
 |--------|-------------|
 | `--on <SET>` | Host-set expression. Defaults to `@all`<br><br>Default: `@all` |
-| `<SET>` | The host set as the first word instead of `--on`: `spacedeck status @work` |
+| `<SET>` | The host set as the first word instead of `--on`, such as `@work` |
 | `--free` | Show only hosts that look like placement candidates<br><br>Default: `false` |
 | `--watch` | Keep sampling, emitting NDJSON until interrupted.<br><br>An interval shorter than `defaults.sampler_ttl` is served from the sampler cache rather than re-probing, and each object carries how old its measurement is.<br><br>Default: `false` |
 | `--interval <DURATION>` | How long to wait between ticks of `--watch`<br><br>Default: `5s` |
-| `--idle <DURATION>` | List the GPUs that stayed idle through this window, e.g. `24h`.<br><br>`gpus` only. Read from the telemetry ring under the state directory, which every `status`, `gpus` and cockpit refresh appends to; no host is contacted. A card is idle when every sample that saw it in the window was at or under `--idle-threshold`, and each row says how many samples that was — there is no daemon, so the window is only as dense as the sweeps that were run. |
-| `--procs` | Name the processes holding each GPU: pid, user, command and memory.<br><br>`gpus` only. Read from the same sweep as the table above — one `nvidia-smi --query-compute-apps` and one `ps` per host, in the probe that was already running — so it costs no extra round trip. Includes processes spacedeck did not start, which is the point: `strict_gpu` refuses a slot when a foreign process holds the card, and this is how to see whose it is. A host with no GPU prints nothing.<br><br>Default: `false` |
-| `--idle-threshold <PCT>` | Utilisation at or under this percentage counts as idle<br><br>Default: `5` |
 | `--last` | Print the last sweep's one-line summary from the ring, without asking the fleet.<br><br>`status` only. For a prompt: `▲16 ▼2 ●3` — hosts up, hosts down, GPUs busy — and nothing at all when the last sweep is older than ten minutes, so a stale number is never shown as a current one.<br><br>Default: `false` |
 | `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
 
-Prints: one result envelope under `--json`, or an NDJSON stream when there is something to report while it works.
+Prints: a JSON result under `--json`, or NDJSON in machine-readable streaming mode; `run --stream` selects NDJSON without requiring `--json`.
 
 ```console
 $ spacedeck status @work --json
@@ -113,20 +111,19 @@ $ spacedeck gpus [OPTIONS] [SET]
 | Option | Description |
 |--------|-------------|
 | `--on <SET>` | Host-set expression. Defaults to `@all`<br><br>Default: `@all` |
-| `<SET>` | The host set as the first word instead of `--on`: `spacedeck status @work` |
+| `<SET>` | The host set as the first word instead of `--on`, such as `@work` |
 | `--free` | Show only hosts that look like placement candidates<br><br>Default: `false` |
 | `--watch` | Keep sampling, emitting NDJSON until interrupted.<br><br>An interval shorter than `defaults.sampler_ttl` is served from the sampler cache rather than re-probing, and each object carries how old its measurement is.<br><br>Default: `false` |
 | `--interval <DURATION>` | How long to wait between ticks of `--watch`<br><br>Default: `5s` |
 | `--idle <DURATION>` | List the GPUs that stayed idle through this window, e.g. `24h`.<br><br>`gpus` only. Read from the telemetry ring under the state directory, which every `status`, `gpus` and cockpit refresh appends to; no host is contacted. A card is idle when every sample that saw it in the window was at or under `--idle-threshold`, and each row says how many samples that was — there is no daemon, so the window is only as dense as the sweeps that were run. |
 | `--procs` | Name the processes holding each GPU: pid, user, command and memory.<br><br>`gpus` only. Read from the same sweep as the table above — one `nvidia-smi --query-compute-apps` and one `ps` per host, in the probe that was already running — so it costs no extra round trip. Includes processes spacedeck did not start, which is the point: `strict_gpu` refuses a slot when a foreign process holds the card, and this is how to see whose it is. A host with no GPU prints nothing.<br><br>Default: `false` |
 | `--idle-threshold <PCT>` | Utilisation at or under this percentage counts as idle<br><br>Default: `5` |
-| `--last` | Print the last sweep's one-line summary from the ring, without asking the fleet.<br><br>`status` only. For a prompt: `▲16 ▼2 ●3` — hosts up, hosts down, GPUs busy — and nothing at all when the last sweep is older than ten minutes, so a stale number is never shown as a current one.<br><br>Default: `false` |
 | `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
 
-Prints: one result envelope under `--json`, or an NDJSON stream when there is something to report while it works.
+Prints: a JSON result under `--json`, or NDJSON in machine-readable streaming mode; `run --stream` selects NDJSON without requiring `--json`.
 
 ```console
 $ spacedeck gpus --free --json
@@ -146,22 +143,22 @@ $ spacedeck run [OPTIONS] [ARGV]...
 | `--stream` | Emit one NDJSON object per line as output arrives, rather than folding at the end<br><br>Default: `false` |
 | `--collect` | Gather all output and fold identical answers together. The default<br><br>Default: `false` |
 | `--no-fold` | Print every host's output separately instead of folding identical ones<br><br>Default: `false` |
-| `--diff` | Show every answer as a diff against the fleet's majority answer.<br><br>The reference is the largest fold, ties going to the one that exited 0; every other fold is a unified diff against it under its rangeset. The drift verb: `run @work --diff -- cat /etc/os-release` prints the host that differs and nothing else. Under `--json` the envelope carries `reference` and `diffs`.<br><br>Default: `false` |
+| `--diff` | Show every answer as a diff against the fleet's majority answer.<br><br>The reference is the largest fold, ties going to the one that exited 0; every other fold is a unified diff against it under its rangeset. The drift verb: `run --diff @work -- cat /etc/os-release` prints the host that differs and nothing else. Under `--json` the envelope carries `reference` and `diffs`.<br><br>Default: `false` |
 | `--timeout <DURATION>` | Give up on a host after this long, e.g. `30s` |
 | `--retries <RETRIES>` | Retry a host that was unreachable this many times<br><br>Default: `0` |
 | `--max-concurrent <N>` | Most hosts to operate on at once |
 | `--plan` | Show what would run, and exit<br><br>Default: `false` |
 | `--plan-token <TOKEN>` | Spend a plan token minted by another face.<br><br>A plan is the confirmation rail the MCP and HTTP faces put in front of a wide call: the first call answers with a summary and a token, and the second executes it. The token names the hosts and the arguments it approved, so it authorises *that* call and no other, and it is spent whether or not it is accepted.<br><br>Not `--token`, which is taken: that is `submit`'s fleet-wide idempotency key, a different thing that must not be overloaded. |
 | `--cwd <DIR>` | Directory to enter on the target before running the command.<br><br>Manifests have had this since the job engine landed; `run` did not, so the everyday case needed an `sh -c 'cd … && …'` wrapper — which is the shell-string form the design exists to make unnecessary, reintroduced by hand.<br><br>The path is quoted, so a `~` is not expanded: an unexpanded tilde fails loudly, whereas an unquoted path containing a space fails silently and strangely. Write `$HOME/...` inside a payload, or an absolute path here. |
-| `--script <FILE>` | A local shell script to run on every host, in place of a command.<br><br>`-` reads it from standard input. The text travels the way a command does — inside the connection, in no argv on either machine — and the script runs under `set -e`, so its first failing line is its exit status. Nothing is copied to the target: a script that needs files there is a `sync` profile followed by a `run`. The same ceiling as a command applies, 64 KiB, because the wire carries the whole rendered script inside one argument.<br><br>With `--script` the line carries the host set and nothing after it. |
+| `--script <FILE>` | A local shell script to run on every host, in place of a command.<br><br>`-` reads it from standard input. The text is embedded in the rendered remote command, so the script body can appear in process arguments. Pass secrets with `--env` rather than embedding them in the script. The script runs under `set -e`, so its first failing line is its exit status. Nothing is copied to the target: a script that needs files there is a `sync` profile followed by a `run`. The same ceiling as a command applies, 64 KiB, because the wire carries the whole rendered script inside one argument.<br><br>With `--script` the line carries the host set and nothing after it. |
 | `--env <NAME>` | Carry a variable from this environment to the job, by name.<br><br>`--env TOKEN` sends the value of `$TOKEN` as it is here. The value travels as channel data on standard input and is exported by a prologue on the target, so it appears in no argv on either machine — the remote command line is world-readable `/proc/<pid>/cmdline`, and this is the flag that stays out of it.<br><br>Repeatable. A name that is not set here is refused rather than sent empty: a job running with a silently absent credential is the failure this flag exists to avoid.<br><br>The payload's own stdin is consumed by the prologue, so a command that reads from stdin should not be combined with this. |
-| `<ARGV>...` | The host set and then the command, or only the command when `--on` named the set. Argv is preserved exactly: everything from the first command word on belongs to the command, so spacedeck's own flags go before the set, as they do for `ssh`. A `--` still separates the two when the command's first word could be mistaken for a flag |
+| `<ARGV>...` | The host set and then the command, or only the command when `--on` named the set. Argv is preserved exactly from the first command word on. `run`'s own flags may come before the set or between the set and the command (`run @work --diff -- cat /etc/os-release`); a command whose first word starts with a dash goes after `--`, as in `run @work -- --version` |
 | `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
 
-Prints: one result envelope under `--json`, or an NDJSON stream when there is something to report while it works.
+Prints: a JSON result under `--json`, or NDJSON in machine-readable streaming mode; `run --stream` selects NDJSON without requiring `--json`.
 
 ```console
 $ spacedeck run @work uptime
@@ -215,7 +212,7 @@ $ spacedeck submit [OPTIONS] <MANIFEST>
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
 
-Prints: one result envelope under `--json`, or an NDJSON stream when there is something to report while it works.
+Prints: a JSON result under `--json`, or NDJSON in machine-readable streaming mode; `run --stream` selects NDJSON without requiring `--json`.
 
 ```console
 $ spacedeck submit sweep.toml --token my-unique-token
@@ -234,6 +231,7 @@ $ spacedeck jobs [OPTIONS] [SET]
 | `--on <SET>` | Host-set expression. Defaults to `@all`<br><br>Default: `@all` |
 | `<SET>` | The host set as the first word instead of `--on`: `spacedeck jobs @work` |
 | `--all` | Include jobs that have already finished.<br><br>Off by default because finished jobs leave the active index, so listing them means reading job directories rather than one index per host.<br><br>Default: `false` |
+| `--no-prune` | Do not prune old finished job directories while listing.<br><br>This is for read-only planning and inspection paths that must not mutate target retention. Ordinary `jobs` keeps the configured retention sweep.<br><br>Default: `false` |
 | `--all-users` | Also list jobs belonging to other UNIX users on each host.<br><br>The slot lease is per user, so on a machine shared under separate accounts two people can hold a lease on the same GPU and both be right. This is the human answer to "who else is on this box"; the mechanical one is `strict_gpu`.<br><br>Default: `false` |
 | `--watch` | Keep listing until interrupted.<br><br>`status` has had this since the sampler landed; `jobs` did not, so following a drain from a second terminal meant a `watch` loop around the verb — which re-resolves the inventory and reopens a connection every tick. Same flag, same interval, same NDJSON-per-tick shape under `--json`.<br><br>Default: `false` |
 | `--interval <DURATION>` | How long to wait between ticks of `--watch`<br><br>Default: `5s` |
@@ -291,7 +289,7 @@ $ spacedeck logs [OPTIONS] <ID>
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
 
-Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
+Prints: an NDJSON stream under `--json`; human-oriented output otherwise.
 
 ```console
 $ spacedeck logs <id> --offset 0 --json
@@ -317,7 +315,7 @@ $ spacedeck tail [OPTIONS] <ID>
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
 
-Prints: an NDJSON stream, with or without `--json`.
+Prints: an NDJSON stream under `--json`; human-oriented output otherwise.
 
 ```console
 $ spacedeck tail <id>
@@ -338,7 +336,7 @@ $ spacedeck cancel [OPTIONS] <ID|--manifest <MANIFEST_ID>|--gang <GANG_ID>|--all
 | `--gang <GANG_ID>` | Every rank of one gang |
 | `--all-mine` | Every job of yours that is still running.<br><br>"Yours" is not a filter but a fact about where the state lives: the job tree is under your own `$HOME` on each host, so another operator's jobs are not reachable from here at all. `jobs --all-users` is what sees theirs, and it cannot stop them either.<br><br>That reasoning holds for the default location and only for it. A configured `state_root` — the escape hatch, whose stated use is pointing the tree at local scratch on an NFS-home fleet — is one path two accounts can share, and then "everything under it is mine" stops being true. This warns when it is about to sweep such a host rather than repeating the claim.<br><br>Default: `false` |
 | `--on <SET>` | Host-set expression to search. Defaults to `@all`<br><br>Default: `@all` |
-| `--grace <SECS>` | Seconds to wait after `SIGTERM` before escalating to `SIGKILL`<br><br>Default: `10` |
+| `--grace <DURATION>` | How long to wait after `SIGTERM` before escalating to `SIGKILL`: a duration such as `10s`, or bare seconds<br><br>Default: `10` |
 | `--plan` | List what would be stopped, and stop nothing<br><br>Default: `false` |
 | `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
@@ -363,14 +361,14 @@ $ spacedeck sync [OPTIONS] <PROFILE>
 |--------|-------------|
 | `<PROFILE>` | Profile name, as declared under `[sync.<name>]`<br><br>Required. |
 | `--on <SET>` | Host-set expression, overriding the profile's own endpoint |
-| `--plan` | Show the `rsync` invocations and what they would move, without moving anything<br><br>Default: `false` |
+| `--plan` | Show the `rsync --dry-run` invocations, without moving anything.<br><br>A local source that does not exist is named, because the real run would fail on it.<br><br>Default: `false` |
 | `--watch` | Re-sync whenever a watched source changes. Push profiles only<br><br>Default: `false` |
 | `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
 
-Prints: one result envelope under `--json`, or an NDJSON stream when there is something to report while it works.
+Prints: a JSON result under `--json`, or NDJSON in machine-readable streaming mode; `run --stream` selects NDJSON without requiring `--json`.
 
 ```console
 $ spacedeck sync checkpoints --plan
@@ -381,21 +379,21 @@ $ spacedeck sync checkpoints --plan
 Send local files to a host set, without a profile
 
 ```console
-$ spacedeck copy [OPTIONS] <SET> <SRC... DEST> <SRC... DEST>...
+$ spacedeck copy [OPTIONS] <[SET] SRC...> <DEST>...
 ```
 
 | Option | Description |
 |--------|-------------|
-| `<SET>` | Host-set expression: where the files go<br><br>Required. |
-| `<SRC... DEST>...` | One or more local sources, then the remote destination directory.<br><br>The last path is the destination, which is `cp` and `scp`'s order and `rsync`'s: a shape nobody has to look up.<br><br>Required. |
+| `--on <SET>` | Host-set expression: where the files go. Or the first word, as in `spacedeck copy @work ./model.bin ~/models` |
+| `<[SET] SRC...> <DEST>...` | The host set unless `--on` named it, then one or more local sources, then the remote destination directory.<br><br>The last path is the destination, which is `cp` and `scp`'s order and `rsync`'s: a shape nobody has to look up. One positional list rather than a set and a list, because the set is optional here: two positionals would have handed the first source to the set whenever `--on` was given.<br><br>Required. |
 | `--exclude <PATTERN>` | Patterns to skip, as `rsync` spells them |
-| `--plan` | Show the `rsync` invocations and what they would move, without moving anything<br><br>Default: `false` |
+| `--plan` | Show the `rsync --dry-run` invocations, without moving anything.<br><br>A local source that does not exist is named, because the real run would fail on it.<br><br>Default: `false` |
 | `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
 
-Prints: one result envelope under `--json`, or an NDJSON stream when there is something to report while it works.
+Prints: a JSON result under `--json`, or NDJSON in machine-readable streaming mode; `run --stream` selects NDJSON without requiring `--json`.
 
 ```console
 $ spacedeck copy @queues ~/models/policy.safetensors ~/models
@@ -406,22 +404,21 @@ $ spacedeck copy @queues ~/models/policy.safetensors ~/models
 Bring a path back from each host, without a profile
 
 ```console
-$ spacedeck fetch [OPTIONS] <SET> <REMOTE> <INTO>
+$ spacedeck fetch [OPTIONS] <[SET] REMOTE> <INTO>...
 ```
 
 | Option | Description |
 |--------|-------------|
-| `<SET>` | Host-set expression: where the files come from<br><br>Required. |
-| `<REMOTE>` | The path on each host<br><br>Required. |
-| `<INTO>` | Local destination. Put `{host}` in it to keep the hosts apart<br><br>Required. |
+| `--on <SET>` | Host-set expression: where the files come from. Or the first word, as in `spacedeck fetch @work ~/runs/log.txt ./logs/{host}` |
+| `<[SET] REMOTE> <INTO>...` | The host set unless `--on` named it, the path on each host, and the local destination. Put `{host}` in the destination to keep the hosts apart<br><br>Required. |
 | `--exclude <PATTERN>` | Patterns to skip, as `rsync` spells them |
-| `--plan` | Show the `rsync` invocations and what they would move, without moving anything<br><br>Default: `false` |
+| `--plan` | Show the `rsync --dry-run` invocations, without moving anything.<br><br>A local source that does not exist is named, because the real run would fail on it.<br><br>Default: `false` |
 | `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
 
-Prints: one result envelope under `--json`, or an NDJSON stream when there is something to report while it works.
+Prints: a JSON result under `--json`, or NDJSON in machine-readable streaming mode; `run --stream` selects NDJSON without requiring `--json`.
 
 ```console
 $ spacedeck fetch @work ~/runs ~/fleet/runs/{host}
@@ -438,7 +435,7 @@ $ spacedeck resume [OPTIONS] <MANIFEST-ID>
 | Option | Description |
 |--------|-------------|
 | `<MANIFEST-ID>` | The manifest's name, as its `[manifest] name` gives it<br><br>Required. |
-| `--on <SET>` | Host-set expression to search and place on. Defaults to `@all`<br><br>Default: `@all` |
+| `--on <SET>` | Narrow where the rest may be placed: only hosts in both SET and the manifest's own `on` (or a job's `on`). Never widens. Also where the stored manifest is searched for; without it, `@all`.<br><br>Hosts that could hold a point are still read. One that does not answer refuses the resume unless SET leaves it out, and then it is named. |
 | `--plan` | Show what would be re-queued, and exit<br><br>Default: `false` |
 | `--allow-degraded` | Place onto hosts probed `degraded`<br><br>Default: `false` |
 | `--max-parallel <N>` | Most jobs from this manifest running at once |
@@ -447,7 +444,7 @@ $ spacedeck resume [OPTIONS] <MANIFEST-ID>
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
 
-Prints: one result envelope under `--json`, or an NDJSON stream when there is something to report while it works.
+Prints: a JSON result under `--json`, or NDJSON in machine-readable streaming mode; `run --stream` selects NDJSON without requiring `--json`.
 
 ```console
 $ spacedeck resume <manifest-id>
@@ -486,7 +483,7 @@ $ spacedeck tui [OPTIONS]
 | Option | Description |
 |--------|-------------|
 | `--remote <URL>` | Drive a remote `spacedeck serve` over HTTP instead of connecting by SSH.<br><br>For a machine that has the token but not the keys — a laptop on the wrong network, a second operator, a phone. |
-| `--token <TOKEN>` | Bearer token for `--remote`. Prefer `SPACEDECK_SERVE_TOKEN` |
+| `--token <TOKEN>` | Bearer token for `--remote`. Prefer `SPACEDECK_SERVE_TOKEN`.<br><br>Given both ways with different values, this is refused rather than guessed: the variable may hold a local server's token. |
 | `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
@@ -509,7 +506,7 @@ $ spacedeck serve [OPTIONS]
 | Option | Description |
 |--------|-------------|
 | `--addr <ADDR>` | Address to listen on. A tailnet address is the intended home<br><br>Default: `127.0.0.1:7878` |
-| `--token <TOKEN>` | Bearer token every request must carry.<br><br>Prefer `SPACEDECK_SERVE_TOKEN`: an argument is visible in `/proc/<pid>/cmdline` to every other user on the machine. |
+| `--token <TOKEN>` | Bearer token every request must carry.<br><br>Prefer `SPACEDECK_SERVE_TOKEN`: an argument is visible in `/proc/<pid>/cmdline` to every other user on the machine. Both given with different values is refused, not resolved. |
 | `--readonly-token <TOKEN>` | A second token that opens the reads and nothing else.<br><br>Prefer `SPACEDECK_SERVE_READONLY_TOKEN`, for the reason above. This is the token to give a phone: it authorises the `GET` routes, `resources/read` and the tools that declare themselves read-only, and every mutating route and tool refuses it with a reason. The audit trail names which token acted, so a record can be told from the operator's. |
 | `--cockpit <DIR>` | Directory holding the browser cockpit bundle.<br><br>Build one with `cargo dev build-cockpit`. Without it the page says so and points at `tui --remote`, which is the same views over the same API. |
 | `--allow-public-bind` | Bind to a public address anyway.<br><br>This listener reaches every host in the inventory, so binding it to the world is a decision that has to be made out loud.<br><br>Default: `false` |
@@ -534,18 +531,223 @@ $ spacedeck watch [OPTIONS] <GANG-ID>
 
 | Option | Description |
 |--------|-------------|
-| `<GANG-ID>` | The gang's name, as its `[manifest] name` gives it<br><br>Required. |
+| `<GANG-ID>` | The stored gang identity returned by submission<br><br>Required. |
 | `--on <SET>` | Host-set expression to search. Defaults to `@all`<br><br>Default: `@all` |
-| `--interval <SECS>` | Seconds between polls<br><br>Default: `2` |
+| `--interval <DURATION>` | Time between polls: a duration such as `2s`, or bare seconds<br><br>Default: `2` |
 | `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
 
-Prints: an NDJSON stream, with or without `--json`.
+Prints: an NDJSON stream under `--json`; human-oriented output otherwise.
 
 ```console
 $ spacedeck watch <gang-id>
+```
+
+### `spacedeck workflow`
+
+Acquire and use target-owned host workflow leases
+
+```console
+$ spacedeck workflow [OPTIONS] <COMMAND>
+```
+
+| Option | Description |
+|--------|-------------|
+| `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
+| `--json` | Emit machine-readable output<br><br>Default: `false` |
+| `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
+| `-h, --help` | Print help (see a summary with '-h') |
+
+| Subcommand | Description |
+|------------|-------------|
+| [`spacedeck workflow query`](#spacedeck-workflow-query) | Read target identity and current ownership without changing state |
+| [`spacedeck workflow acquire`](#spacedeck-workflow-acquire) | Acquire ownership from a bounded private request file |
+| [`spacedeck workflow renew`](#spacedeck-workflow-renew) | Extend the matching ownership lease |
+| [`spacedeck workflow fence`](#spacedeck-workflow-fence) | Revoke the generation and wait for guarded writers to stop |
+| [`spacedeck workflow release`](#spacedeck-workflow-release) | Release ownership after all guarded stages have finished |
+| [`spacedeck workflow submit`](#spacedeck-workflow-submit) | Submit one zero-slot detached job under a workflow lease |
+| [`spacedeck workflow copy`](#spacedeck-workflow-copy) | Push one immutable workflow source directory under a workflow lease |
+
+#### `spacedeck workflow query`
+
+Read target identity and current ownership without changing state
+
+```console
+$ spacedeck workflow query [OPTIONS] --on <HOST>
+```
+
+| Option | Description |
+|--------|-------------|
+| `--on <HOST>` | Exact inventory host name. Host sets and external names are refused<br><br>Required. |
+| `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
+| `--json` | Emit machine-readable output<br><br>Default: `false` |
+| `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
+| `-h, --help` | Print help (see a summary with '-h') |
+
+Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
+
+```console
+$ spacedeck workflow query --on <host>
+```
+
+#### `spacedeck workflow acquire`
+
+Acquire ownership from a bounded private request file
+
+```console
+$ spacedeck workflow acquire [OPTIONS] --on <HOST> --request <FILE>
+```
+
+| Option | Description |
+|--------|-------------|
+| `--on <HOST>` | Exact inventory host name. Host sets and external names are refused<br><br>Required. |
+| `--request <FILE>` | Private JSON acquisition request, capped at 64 KiB<br><br>Required. |
+| `--plan` | Mint a plan token and perform no target mutation<br><br>Default: `false` |
+| `--plan-token <TOKEN>` | Spend a plan token minted for this exact request |
+| `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
+| `--json` | Emit machine-readable output<br><br>Default: `false` |
+| `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
+| `-h, --help` | Print help (see a summary with '-h') |
+
+Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
+
+```console
+$ spacedeck workflow acquire --on <host> --request request.json --plan
+```
+
+#### `spacedeck workflow renew`
+
+Extend the matching ownership lease
+
+```console
+$ spacedeck workflow renew [OPTIONS] --on <HOST> --lease <FILE>
+```
+
+| Option | Description |
+|--------|-------------|
+| `--on <HOST>` | Exact inventory host name. Host sets and external names are refused<br><br>Required. |
+| `--lease <FILE>` | Public JSON `Context`, capped at 64 KiB<br><br>Required. |
+| `--ttl-seconds <SECONDS>` | New idle lease duration in seconds<br><br>Default: `300` |
+| `--plan` | Mint a plan token and perform no target mutation<br><br>Default: `false` |
+| `--plan-token <TOKEN>` | Spend a plan token minted for this exact request |
+| `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
+| `--json` | Emit machine-readable output<br><br>Default: `false` |
+| `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
+| `-h, --help` | Print help (see a summary with '-h') |
+
+Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
+
+```console
+$ spacedeck workflow renew --on <host> --lease lease.json --plan
+```
+
+#### `spacedeck workflow fence`
+
+Revoke the generation and wait for guarded writers to stop
+
+```console
+$ spacedeck workflow fence [OPTIONS] --on <HOST> --lease <FILE>
+```
+
+| Option | Description |
+|--------|-------------|
+| `--on <HOST>` | Exact inventory host name. Host sets and external names are refused<br><br>Required. |
+| `--lease <FILE>` | Public JSON `Context`, capped at 64 KiB<br><br>Required. |
+| `--plan` | Mint a plan token and perform no target mutation<br><br>Default: `false` |
+| `--plan-token <TOKEN>` | Spend a plan token minted for this exact request |
+| `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
+| `--json` | Emit machine-readable output<br><br>Default: `false` |
+| `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
+| `-h, --help` | Print help (see a summary with '-h') |
+
+Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
+
+```console
+$ spacedeck workflow fence --on <host> --lease lease.json --plan
+```
+
+#### `spacedeck workflow release`
+
+Release ownership after all guarded stages have finished
+
+```console
+$ spacedeck workflow release [OPTIONS] --on <HOST> --lease <FILE>
+```
+
+| Option | Description |
+|--------|-------------|
+| `--on <HOST>` | Exact inventory host name. Host sets and external names are refused<br><br>Required. |
+| `--lease <FILE>` | Public JSON `Context`, capped at 64 KiB<br><br>Required. |
+| `--plan` | Mint a plan token and perform no target mutation<br><br>Default: `false` |
+| `--plan-token <TOKEN>` | Spend a plan token minted for this exact request |
+| `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
+| `--json` | Emit machine-readable output<br><br>Default: `false` |
+| `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
+| `-h, --help` | Print help (see a summary with '-h') |
+
+Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
+
+```console
+$ spacedeck workflow release --on <host> --lease lease.json --plan
+```
+
+#### `spacedeck workflow submit`
+
+Submit one zero-slot detached job under a workflow lease
+
+```console
+$ spacedeck workflow submit [OPTIONS] --on <HOST> --lease <FILE> --stage <ID> <ARGV>...
+```
+
+| Option | Description |
+|--------|-------------|
+| `--on <HOST>` | Exact inventory host name. Host sets and external names are refused<br><br>Required. |
+| `--lease <FILE>` | Public JSON `Context`, capped at 64 KiB<br><br>Required. |
+| `--stage <ID>` | Stable stage identity used by target supervision and job attribution<br><br>Required. |
+| `--job-id <JOB_ID>` | Optional preassigned job id for lost-response reconciliation |
+| `--external-work` | Mark this stage as external work. The target proves completion only after a normal exit 0 and descendant-tree quiescence; failure, interruption, controller loss, or reboot stays indeterminate until a daemon-specific terminal proof exists<br><br>Default: `false` |
+| `<ARGV>...` | Command argv. Put `--` before a command whose first word starts `-`<br><br>Required. |
+| `--plan` | Mint a plan token and perform no target mutation<br><br>Default: `false` |
+| `--plan-token <TOKEN>` | Spend a plan token minted for this exact request |
+| `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
+| `--json` | Emit machine-readable output<br><br>Default: `false` |
+| `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
+| `-h, --help` | Print help (see a summary with '-h') |
+
+Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
+
+```console
+$ spacedeck workflow submit --on <host> --lease lease.json --stage verify --plan -- true
+```
+
+#### `spacedeck workflow copy`
+
+Push one immutable workflow source directory under a workflow lease
+
+```console
+$ spacedeck workflow copy [OPTIONS] --on <HOST> --lease <FILE> --stage <ID> --source <DIR> --destination <PATH>
+```
+
+| Option | Description |
+|--------|-------------|
+| `--on <HOST>` | Exact inventory host name. Host sets and external names are refused<br><br>Required. |
+| `--lease <FILE>` | Public JSON `Context`, capped at 64 KiB<br><br>Required. |
+| `--stage <ID>` | Stable stage identity used by target supervision<br><br>Required. |
+| `--source <DIR>` | Immutable local workflow source directory<br><br>Required. |
+| `--destination <PATH>` | Target destination directory<br><br>Required. |
+| `--plan` | Mint a plan token and perform no target mutation<br><br>Default: `false` |
+| `--plan-token <TOKEN>` | Spend a plan token minted for this exact request |
+| `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
+| `--json` | Emit machine-readable output<br><br>Default: `false` |
+| `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
+| `-h, --help` | Print help (see a summary with '-h') |
+
+Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
+
+```console
+$ spacedeck workflow copy --on <host> --lease lease.json --stage source --source ./source --destination /tmp/workflow-source --plan
 ```
 
 ### `spacedeck sessions`
@@ -593,7 +795,7 @@ $ spacedeck peek [OPTIONS] <HOST/SESSION>
 Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
 
 ```console
-$ spacedeck peek <host> --json
+$ spacedeck peek <host>/<session> --json
 ```
 
 ### `spacedeck watch-session`
@@ -614,10 +816,10 @@ $ spacedeck watch-session [OPTIONS] <HOST/SESSION>
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
 
-Prints: an NDJSON stream, with or without `--json`.
+Prints: an NDJSON stream under `--json`; human-oriented output otherwise.
 
 ```console
-$ spacedeck watch-session <host>
+$ spacedeck watch-session <host>/<session>
 ```
 
 ### `spacedeck attach`
@@ -637,15 +839,17 @@ $ spacedeck attach [OPTIONS] <HOST[/SESSION]>
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
 
-Prints: text for a person or a shell; `--json` does not apply.
+Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
 
 ```console
-$ spacedeck attach <host>
+$ spacedeck attach <host> --json
 ```
 
 ### `spacedeck shell`
 
-Open an interactive shell on one host
+Open an interactive shell on one host, or print its `ssh` argv with `--json`.
+
+Without `--json` this process becomes `ssh`, whether or not standard input is a terminal, so the exit code is `ssh`'s own — the remote shell's, or 255 when `ssh` could not connect — and not one of spacedeck's 0–4. Under `--json` nothing runs.
 
 ```console
 $ spacedeck shell [OPTIONS] <HOST>
@@ -659,10 +863,10 @@ $ spacedeck shell [OPTIONS] <HOST>
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
 
-Prints: nothing on stdout; `--json` does not apply.
+Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
 
 ```console
-$ spacedeck shell edge
+$ spacedeck shell edge --json
 ```
 
 ### `spacedeck history`
@@ -770,12 +974,13 @@ $ spacedeck doctor --no-probe
 Send the wake-on-LAN packet to hosts that have a `mac`
 
 ```console
-$ spacedeck wake [OPTIONS] <SET>
+$ spacedeck wake [OPTIONS] [SET]
 ```
 
 | Option | Description |
 |--------|-------------|
-| `<SET>` | Host-set expression naming the hosts to wake. Each needs a `mac`<br><br>Required. |
+| `<SET>` | Host-set expression naming the hosts to wake. Each needs a `mac` |
+| `--on <SET>` | The same host set as a flag, as every other set-taking verb takes it |
 | `--via <SET>` | Hosts to relay the packet through, as a host-set expression, when this machine is not on the targets' LAN.<br><br>Each relay runs a `python3` one-liner that broadcasts the packet on its own network; a relay without `python3` is refused by name. |
 | `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
@@ -834,6 +1039,7 @@ $ spacedeck config [OPTIONS] <COMMAND>
 | [`spacedeck config hosts`](#spacedeck-config-hosts) | List the inventory hosts |
 | [`spacedeck config print`](#spacedeck-config-print) | Print the configuration as spacedeck understands it |
 | [`spacedeck config init`](#spacedeck-config-init) | Propose an inventory from `~/.ssh/config` |
+| [`spacedeck config token-migration-plan`](#spacedeck-config-token-migration-plan) | Scan the complete legacy token authority set and print a read-only migration plan |
 
 #### `spacedeck config check`
 
@@ -895,10 +1101,10 @@ $ spacedeck config profiles [OPTIONS]
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
 
-Prints: text for a person or a shell; `--json` does not apply.
+Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
 
 ```console
-$ spacedeck config profiles
+$ spacedeck config profiles --json
 ```
 
 #### `spacedeck config hosts`
@@ -966,6 +1172,30 @@ Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fiel
 
 ```console
 $ spacedeck config init --write
+```
+
+#### `spacedeck config token-migration-plan`
+
+Scan the complete legacy token authority set and print a read-only migration plan
+
+```console
+$ spacedeck config token-migration-plan [OPTIONS] --legacy-authority <HOST> --namespace <NAMESPACE>
+```
+
+| Option | Description |
+|--------|-------------|
+| `--legacy-authority <HOST>` | Exact inventory name of an old authority; repeat for the complete old authority set<br><br>Required. |
+| `--namespace <NAMESPACE>` | Existing namespace of the legacy claims; must match the configured destination<br><br>Required. |
+| `--writers-fenced` | Attest that every legacy writer has already been fenced by the operator.<br><br>This command does not fence writers or perform cutover. Omission refuses the request before contacting an authority.<br><br>Default: `false` |
+| `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
+| `--json` | Emit machine-readable output<br><br>Default: `false` |
+| `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
+| `-h, --help` | Print help (see a summary with '-h') |
+
+Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
+
+```console
+$ spacedeck config token-migration-plan --legacy-authority old-a --legacy-authority old-b --namespace fleet --writers-fenced --json
 ```
 
 ### `spacedeck plans`

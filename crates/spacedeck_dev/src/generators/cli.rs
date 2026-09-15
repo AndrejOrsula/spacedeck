@@ -22,7 +22,7 @@
 //! are discarded with `let _` rather than unwrapped — the workspace forbids an
 //! `expect` a reader would have to take on trust.
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::generated_doc::GeneratedDoc;
 use spacedeck_cli::schema::{Argument, OutputKind, Schema, Verb};
 use std::fmt::Write as _;
@@ -42,13 +42,40 @@ impl GeneratedDoc for CliReference {
 
     fn render(&self) -> Result<String> {
         let schema = spacedeck_cli::schema::current();
-        let mut out = String::new();
-        render_root(&mut out, &schema);
-        for verb in &schema.verbs {
-            render_verb(&mut out, verb);
-        }
-        Ok(out.trim_end().to_owned())
+        render_schema(&schema)
     }
+}
+
+fn render_schema(schema: &Schema) -> Result<String> {
+    for verb in schema.leaves() {
+        let output = verb.output.as_ref().ok_or_else(|| {
+            Error::unclassifiable("cli", format!("{} has no output metadata", verb.name))
+        })?;
+        if verb
+            .example
+            .as_ref()
+            .is_none_or(|example| example.trim().is_empty())
+        {
+            return Err(Error::unclassifiable(
+                "cli",
+                format!("{} has no command example", verb.name),
+            ));
+        }
+        if let Some(shape) = &output.shape {
+            if !schema.shapes.contains_key(shape) {
+                return Err(Error::unclassifiable(
+                    "cli",
+                    format!("{} names missing output shape {shape:?}", verb.name),
+                ));
+            }
+        }
+    }
+    let mut out = String::new();
+    render_root(&mut out, schema);
+    for verb in &schema.verbs {
+        render_verb(&mut out, verb);
+    }
+    Ok(out.trim_end().to_owned())
 }
 
 /// The binary itself: its global options and the verb index.
@@ -162,10 +189,10 @@ fn render_section(out: &mut String, verb: &Verb, depth: usize) {
 fn describe_output(kind: OutputKind) -> &'static str {
     match kind {
         OutputKind::Envelope => "one result envelope under `--json`",
-        OutputKind::Ndjson => "an NDJSON stream, with or without `--json`",
+        OutputKind::Ndjson => "an NDJSON stream under `--json`; human-oriented output otherwise",
         OutputKind::Either => {
-            "one result envelope under `--json`, or an NDJSON stream when there is \
-             something to report while it works"
+            "a JSON result under `--json`, or NDJSON in machine-readable streaming mode; \
+             `run --stream` selects NDJSON without requiring `--json`"
         }
         OutputKind::Json => {
             "a JSON object under `--json` carrying `schema`, `ok`, `command` and \
@@ -260,6 +287,24 @@ mod tests {
 
     fn page() -> String {
         CliReference.render().unwrap()
+    }
+
+    #[test]
+    fn incomplete_cli_metadata_cannot_generate_a_plausible_page() {
+        for missing in ["output", "example", "shape"] {
+            let mut schema = spacedeck_cli::schema::current();
+            schema.verbs.retain(|verb| verb.name == "run");
+            let verb = &mut schema.verbs[0];
+            match missing {
+                "output" => verb.output = None,
+                "example" => verb.example = None,
+                _ => verb.output.as_mut().unwrap().shape = Some("missing-shape".to_owned()),
+            }
+            assert!(
+                render_schema(&schema).is_err(),
+                "accepted missing {missing}"
+            );
+        }
     }
 
     #[test]

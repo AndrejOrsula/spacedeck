@@ -2,9 +2,236 @@
 //! [`spacedeck::contract`] and are printed verbatim.
 
 use spacedeck::capability::{HostCapabilities, JobSupport};
-use spacedeck::contract::{fold_results, HostResult, HostStatus, StreamEvent, Summary};
+use spacedeck::contract::{
+    fold_results, ErrorCode, HostResult, HostStatus, Stream, StreamEvent, Summary as ResultSummary,
+    SCHEMA,
+};
+use spacedeck::doctor::{worst, Check, Verdict};
 use spacedeck::telemetry::HostSample;
 use spacedeck::{Config, Host, Inventory};
+
+/// One machine-readable record from `logs` or `tail`.
+//
+// These records are deliberately separate from [`StreamEvent`]. A log slice
+// carries byte offsets and a generation, while a streamed `run` line does not;
+// pretending that the two shapes are interchangeable made the old log output
+// undocumented and made an empty finite read indistinguishable from silence.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum LogEvent {
+    /// A chunk of log text. `text` retains the existing byte-offset fields.
+    Line {
+        /// Schema identifier.
+        schema: String,
+        /// Job whose log was read.
+        job_id: String,
+        /// Host holding the job.
+        host: String,
+        /// Stream selected by `--stderr`.
+        stream: Stream,
+        /// UTF-8 text from this slice.
+        text: String,
+        /// Byte offset to use for the next read.
+        next_offset: u64,
+        /// Log generation at this read.
+        generation: u64,
+    },
+    /// The target trimmed or replaced the log between reads.
+    #[serde(rename = "log_rotated")]
+    LogRotated {
+        /// Schema identifier.
+        schema: String,
+        /// Job whose log was read.
+        job_id: String,
+        /// Host holding the job.
+        host: String,
+        /// New log generation.
+        generation: u64,
+    },
+    /// The follow implementation currently serving the log.
+    #[serde(rename = "log_mode")]
+    Mode {
+        /// Schema identifier.
+        schema: String,
+        /// Job whose log is being followed.
+        job_id: String,
+        /// Host holding the job.
+        host: String,
+        /// Active implementation, such as `streaming` or
+        /// `polling_fallback`.
+        mode: String,
+        /// Why the implementation changed, when it fell back.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// The finite read or follow ended, including an empty log.
+    Summary {
+        /// Schema identifier.
+        schema: String,
+        /// Job whose log was read.
+        job_id: String,
+        /// Host holding the job.
+        host: String,
+        /// Stream selected by `--stderr`.
+        stream: Stream,
+        /// Whether the log query itself succeeded.
+        ok: bool,
+        /// True when this record closes a read at the current file end.
+        eof: bool,
+        /// Whether the job had reached a terminal state when this was read.
+        terminal: bool,
+        /// Current job state, retained as text for stable CLI output.
+        status: String,
+        /// Terminal reason, or the reason a reader stopped early.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        termination: Option<String>,
+        /// Byte offset reached by the reader.
+        next_offset: u64,
+        /// Log generation at the final read.
+        generation: u64,
+        /// Counts for the one host queried, matching the result contract.
+        summary: ResultSummary,
+        /// Read error, when the stream had already emitted records.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        /// The read error's class, when the failing operation named one: the
+        /// same `code` the error envelope carries.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<ErrorCode>,
+        /// Whether the same read could succeed later, when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retryable: Option<bool>,
+    },
+}
+
+impl LogEvent {
+    /// Stamp a log event with the current public schema identifier.
+    pub(crate) fn line(
+        job_id: &str,
+        host: &str,
+        stream: Stream,
+        text: String,
+        next_offset: u64,
+        generation: u64,
+    ) -> Self {
+        Self::Line {
+            schema: SCHEMA.to_owned(),
+            job_id: job_id.to_owned(),
+            host: host.to_owned(),
+            stream,
+            text,
+            next_offset,
+            generation,
+        }
+    }
+
+    /// Stamp a rotation notification with the current public schema identifier.
+    pub(crate) fn rotated(job_id: &str, host: &str, generation: u64) -> Self {
+        Self::LogRotated {
+            schema: SCHEMA.to_owned(),
+            job_id: job_id.to_owned(),
+            host: host.to_owned(),
+            generation,
+        }
+    }
+
+    /// Build a record naming the implementation serving a log follow.
+    pub(crate) fn mode(job_id: &str, host: &str, mode: &str, reason: Option<&str>) -> Self {
+        Self::Mode {
+            schema: SCHEMA.to_owned(),
+            job_id: job_id.to_owned(),
+            host: host.to_owned(),
+            mode: mode.to_owned(),
+            reason: reason.map(ToOwned::to_owned),
+        }
+    }
+
+    /// Build a closing record for a finite read, terminal follow, cancellation
+    /// or an error after data was already delivered.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn summary(
+        job_id: &str,
+        host: &str,
+        stream: Stream,
+        ok: bool,
+        eof: bool,
+        status: &JobStatusForOutput,
+        next_offset: u64,
+        generation: u64,
+        termination: Option<String>,
+        error: Option<String>,
+    ) -> Self {
+        let mut counts = status.summary;
+        if termination.as_deref() == Some("cancelled") {
+            // Cancellation stops the query while the job may still be
+            // running. Keep that lifecycle state in `status`, but classify
+            // this one-host CLI operation as cancelled in its result counts.
+            counts.total = counts.total.max(1);
+            counts.ok = 0;
+            counts.failed = 0;
+            counts.unreachable = 0;
+            counts.cancelled = counts.cancelled.max(1);
+        }
+        Self::Summary {
+            schema: SCHEMA.to_owned(),
+            job_id: job_id.to_owned(),
+            host: host.to_owned(),
+            stream,
+            ok,
+            eof,
+            terminal: status.terminal,
+            status: status.value.clone(),
+            termination,
+            next_offset,
+            generation,
+            summary: counts,
+            error,
+            code: None,
+            retryable: None,
+        }
+    }
+
+    /// Puts the class of a read failure on a closing record, so the stream's
+    /// last line says what the error envelope would have.
+    ///
+    /// Only a `Summary` has somewhere to put it; any other record is returned
+    /// unchanged. The job follow attaches this when its read error is a
+    /// classified `CliError`; a summary that closes cleanly never carries it.
+    #[allow(dead_code)]
+    pub(crate) fn with_class(mut self, class: &crate::error::CliError) -> Self {
+        if let Self::Summary {
+            code, retryable, ..
+        } = &mut self
+        {
+            *code = class.code;
+            *retryable = class.retryable;
+        }
+        self
+    }
+}
+
+/// The small status bundle needed while rendering a log close record.
+///
+/// Keeping this presentation type local avoids making the core job status
+/// enum part of the CLI log wire shape; its string form remains additive and
+/// stable even as the core gains richer lifecycle states.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct JobStatusForOutput {
+    /// Display form of the core job status.
+    pub(crate) value: String,
+    /// Whether the status is terminal.
+    pub(crate) terminal: bool,
+    /// The query's one-host result counts.
+    pub(crate) summary: ResultSummary,
+}
+
+/// Print one log record as one NDJSON line.
+pub(crate) fn log_event(event: &LogEvent) {
+    match serde_json::to_string(event) {
+        Ok(text) => println!("{text}"),
+        Err(error) => eprintln!("spacedeck: could not serialise a log event: {error}"),
+    }
+}
 
 /// Prints per-host results, folding identical answers unless told not to.
 pub fn human(results: &[HostResult], no_fold: bool) {
@@ -60,7 +287,7 @@ pub fn human(results: &[HostResult], no_fold: bool) {
         eprintln!("{line}");
     }
 
-    let summary = Summary::of(results);
+    let summary = ResultSummary::of(results);
     eprintln!(
         "{} host(s): {} ok, {} failed, {} unreachable",
         summary.total, summary.ok, summary.failed, summary.unreachable
@@ -142,19 +369,20 @@ pub fn diff(json: bool, results: &[HostResult]) {
     for line in silent_failures(results) {
         eprintln!("{line}");
     }
-    let summary = Summary::of(results);
+    let summary = ResultSummary::of(results);
     eprintln!(
         "{} host(s): {} ok, {} failed, {} unreachable",
         summary.total, summary.ok, summary.failed, summary.unreachable
     );
 }
 
-/// `gpus --idle`.
-pub fn idle(
+/// `gpus --idle`, including malformed ring records in machine output.
+pub fn idle_counted(
     json: bool,
     rows: &[spacedeck::ring::IdleHost],
     window: std::time::Duration,
     threshold: u32,
+    skipped: usize,
 ) {
     if json {
         envelope(&serde_json::json!({
@@ -163,6 +391,7 @@ pub fn idle(
             "command": "gpus",
             "window_s": window.as_secs(),
             "idle_threshold_pct": threshold,
+            "skipped": skipped,
             "results": rows.iter().map(|row| serde_json::json!({
                 "host": row.host,
                 "samples": row.samples,
@@ -214,14 +443,15 @@ pub fn last(json: bool, summary: Option<&spacedeck::ring::SweepSummary>) {
     }
 }
 
-/// `spacedeck ledger`.
-pub fn ledger(
+/// `spacedeck ledger`, including malformed records in machine output.
+pub fn ledger_counted(
     json: bool,
     entries: &[spacedeck::ledger::LedgerEntry],
     by: spacedeck::ledger::By,
     days: u32,
     jobs: bool,
     path: &std::path::Path,
+    skipped: usize,
 ) {
     let rows = spacedeck::ledger::tally(entries, by);
     if json {
@@ -230,6 +460,7 @@ pub fn ledger(
             "ok": true,
             "command": "ledger",
             "days": days,
+            "skipped": skipped,
             "by": match by {
                 spacedeck::ledger::By::Manifest => "manifest",
                 spacedeck::ledger::By::Actor => "actor",
@@ -483,7 +714,22 @@ fn report_env_passthrough(config: &Config) {
 }
 
 /// Reports what the configuration describes and what is doubtful about it.
-pub fn check(json: bool, config: &Config, inventory: &Inventory, probed: &[HostCapabilities]) {
+///
+/// Returns the worst of its findings as a [`Verdict`], which is the exit code:
+/// a cap below the fleet size, an `addr` that drifts from
+/// `~/.ssh/config`, a probe that failed or found the inventory wrong are each
+/// `warn`; a host without `peer_addr` is the note it has always been. The
+/// inventory parsed, or this would not have been reached, so the one `fail`
+/// is an `addr` written as `host:port`, which no network can make reachable as
+/// written. Under `--no-probe` only the local comparisons count, and the
+/// report says so.
+pub fn check(
+    json: bool,
+    config: &Config,
+    inventory: &Inventory,
+    probed: &[HostCapabilities],
+    no_probe: bool,
+) -> Verdict {
     let hosts = inventory.hosts();
     let gpu_hosts = hosts.iter().filter(|h| h.gpus > 0).count();
     let no_exec = hosts.iter().filter(|h| h.is_no_exec()).count();
@@ -495,10 +741,14 @@ pub fn check(json: bool, config: &Config, inventory: &Inventory, probed: &[HostC
         .map(|h| h.name.as_str())
         .collect();
 
+    let checks = check_findings(config, inventory, probed, &missing_peer, no_probe);
+    let verdict = worst(&checks);
+
     if json {
         let body = serde_json::json!({
             "schema": spacedeck::contract::SCHEMA,
-            "ok": true,
+            // As `doctor` scores it: the envelope and the exit code agree.
+            "ok": verdict == Verdict::Ok,
             "command": "config check",
             "inventory": {
                 "hosts": hosts.len(),
@@ -510,9 +760,16 @@ pub fn check(json: bool, config: &Config, inventory: &Inventory, probed: &[HostC
             },
             "limits": config.limits,
             "probed": probed,
+            // Additive: every finding the verdict was scored from, as
+            // `doctor` lists its checks, so a `warn` says why.
+            "checks": checks,
+            // Additive: the same verdict the exit code carries, so a reader
+            // of the envelope does not have to re-derive it from the
+            // findings.
+            "verdict": verdict,
         });
         println!("{body}");
-        return;
+        return verdict;
     }
 
     println!("inventory: {} host(s), {total_slots} slot(s)", hosts.len());
@@ -538,7 +795,14 @@ pub fn check(json: bool, config: &Config, inventory: &Inventory, probed: &[HostC
         println!(
             "\nnote: {} host(s) have no peer_addr, so gang rendezvous would fall back to addr: {}",
             missing_peer.len(),
-            missing_peer.join(", ")
+            // Folded as `run` folds hosts: 150 imported nodes were one
+            // unbroken line in lexicographic order, `node1, node10, node100`.
+            spacedeck::contract::fold_hosts(
+                &missing_peer
+                    .iter()
+                    .map(|h| (*h).to_owned())
+                    .collect::<Vec<_>>()
+            )
         );
         println!(
             "      addr says how this client connects; peers may need a different route entirely."
@@ -550,14 +814,183 @@ pub fn check(json: bool, config: &Config, inventory: &Inventory, probed: &[HostC
     // Before the probe branch, deliberately. This compares two files and needs
     // no host, so it still answers under `--no-probe` — which is the state an
     // inventory is usually in when it is wrong.
+    for (host, note) in addr_port_mistakes(inventory) {
+        println!("\nerror: {host}: {note}");
+    }
+    for note in unreadable_includes() {
+        println!("\nwarning: {note}");
+    }
     report_addr_drift(inventory);
+    if let Some(finding) = telemetry_deadline_finding(config, inventory) {
+        println!("\nwarning: {}", finding.detail);
+    }
 
     if probed.is_empty() {
         println!("\ncapabilities: not probed (--no-probe). Job support is unknown until they are.");
-        return;
+        return verdict;
     }
 
     report_capabilities(inventory, probed);
+    verdict
+}
+
+/// Every finding `check` prints, as a verdict each: the report's exit code
+/// is the worst of them, the way `doctor` scores its lines.
+fn check_findings(
+    config: &Config,
+    inventory: &Inventory,
+    probed: &[HostCapabilities],
+    missing_peer: &[&str],
+    no_probe: bool,
+) -> Vec<Check> {
+    let hosts = inventory.hosts();
+    let mut checks = Vec::new();
+    if hosts.len() > config.limits.max_hosts_per_op {
+        checks.push(Check::warn(
+            "limits",
+            format!(
+                "max_hosts_per_op = {} is below the fleet size of {}",
+                config.limits.max_hosts_per_op,
+                hosts.len()
+            ),
+        ));
+    }
+    if !missing_peer.is_empty() {
+        // A note, not a warning, as the text has always said: `peer_addr` is
+        // optional and the fallback to `addr` is the documented behaviour, so
+        // an ordinary inventory must not exit 1 for lacking it.
+        checks.push(Check::ok(
+            "peer_addr",
+            format!(
+                "{} host(s) have no peer_addr; gang rendezvous falls back to addr",
+                missing_peer.len()
+            ),
+        ));
+    }
+    for (host, note) in addr_port_mistakes(inventory) {
+        checks.push(Check::fail(&format!("addr {host}"), note));
+    }
+    for note in unreadable_includes() {
+        checks.push(Check::warn("ssh include", note));
+    }
+    for (host, note) in addr_drifts(inventory) {
+        checks.push(Check::warn(&format!("addr {host}"), note));
+    }
+    checks.extend(telemetry_deadline_finding(config, inventory));
+    if no_probe {
+        checks.push(Check::ok("hosts", "not probed (`--no-probe`)"));
+    }
+    for entry in probed {
+        // The core's own line for the host — `warn` when it could not be
+        // reached or lacks something — plus what the inventory gets wrong.
+        checks.push(spacedeck::doctor::host_check(entry));
+        for drift in inventory
+            .get(&entry.host)
+            .zip(entry.capabilities.as_ref())
+            .map(|(host, caps)| inventory_drift(host, caps))
+            .unwrap_or_default()
+        {
+            checks.push(Check::warn(&format!("inventory {}", entry.host), drift));
+        }
+    }
+    checks
+}
+
+/// Whether `defaults.telemetry_timeout` can hold a cold connection, with
+/// the hosts `~/.ssh/config` sends through a `ProxyJump` doubling the floor.
+///
+/// An unreadable SSH configuration names no jump, as for `addr_drifts`: the
+/// direct floor still applies.
+fn telemetry_deadline_finding(config: &Config, inventory: &Inventory) -> Option<Check> {
+    let path = crate::config_file::default_ssh_config();
+    let ssh = crate::config_file::load_ssh_config(&path).unwrap_or_default();
+    spacedeck::doctor::telemetry_deadline_check(
+        &config.defaults,
+        &jumped_hosts(inventory.hosts(), &ssh),
+    )
+}
+
+/// The inventory names of hosts whose SSH configuration names a `ProxyJump`.
+fn jumped_hosts(hosts: &[spacedeck::Host], ssh: &spacedeck::ssh::SshConfigFile) -> Vec<String> {
+    hosts
+        .iter()
+        .filter(|host| ssh.resolve(&host.addr, "").proxy_jump.is_some())
+        .map(|host| host.name.clone())
+        .collect()
+}
+
+/// Where an inventory `addr` and `~/.ssh/config` disagree, per host.
+fn addr_drifts(inventory: &Inventory) -> Vec<(String, String)> {
+    let path = crate::config_file::default_ssh_config();
+    let Some(ssh) = crate::config_file::load_ssh_config(&path) else {
+        return Vec::new();
+    };
+    inventory
+        .hosts()
+        .iter()
+        .filter(|host| addr_port(&host.addr).is_none())
+        .filter_map(|host| addr_drift(host, &ssh).map(|note| (host.name.clone(), note)))
+        .collect()
+}
+
+/// One sentence per `Include` in `~/.ssh/config` that could not be followed.
+///
+/// The check reads the file leniently so every other alias is still known,
+/// but the transport loads it strictly and refuses every host while any
+/// include is unreadable. Without this line `config check --no-probe` was
+/// clean over a configuration on which every `ping` then failed.
+fn unreadable_includes() -> Vec<String> {
+    spacedeck::doctor::ssh_include_checks(&crate::config_file::default_ssh_config())
+        .into_iter()
+        .map(|check| check.detail)
+        .collect()
+}
+
+/// Hosts whose `addr` carries a `:port`, which the inventory cannot express.
+///
+/// `addr` is handed to SSH as a name, and there is no `port` key: the port is
+/// `~/.ssh/config`'s to say. So `addr = "192.0.2.1:2222"` passed every check and
+/// then failed at connect time as an address lookup for the whole string on
+/// port 22. Scored `fail`: the host cannot be reached as written, whatever the
+/// network does.
+fn addr_port_mistakes(inventory: &Inventory) -> Vec<(String, String)> {
+    inventory
+        .hosts()
+        .iter()
+        .filter_map(|host| {
+            let (name, port) = addr_port(&host.addr)?;
+            Some((
+                host.name.clone(),
+                format!(
+                    "addr = {:?} carries a port, and addr is only a host name or alias; \
+                     spacedeck would dial it on port 22. Put the port in ~/.ssh/config \
+                     (`Host {}` / `HostName {name}` / `Port {port}`) and set addr = {:?}",
+                    host.addr, host.name, host.name
+                ),
+            ))
+        })
+        .collect()
+}
+
+/// The host and port of an `addr` written as `host:port` or `[v6]:port`.
+///
+/// A bare IPv6 literal has colons and no port, and is not one.
+fn addr_port(addr: &str) -> Option<(&str, &str)> {
+    let unzoned = addr.split_once('%').map_or(addr, |(ip, _)| ip);
+    if unzoned.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    let (host, port) = if let Some(inner) = addr.strip_prefix('[') {
+        let (host, rest) = inner.split_once(']')?;
+        (host, rest.strip_prefix(':')?)
+    } else {
+        if addr.matches(':').count() != 1 {
+            return None;
+        }
+        addr.split_once(':')?
+    };
+    (!host.is_empty() && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+        .then_some((host, port))
 }
 
 /// Says where an inventory `addr` and `~/.ssh/config` disagree.
@@ -566,20 +999,14 @@ pub fn check(json: bool, config: &Config, inventory: &Inventory, probed: &[HostC
 /// files, so it works on a fleet that cannot be reached at all — which is the
 /// state an inventory is usually in when it is wrong.
 fn report_addr_drift(inventory: &Inventory) {
-    let path = crate::config_file::default_ssh_config();
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return;
-    };
-    let ssh = spacedeck::ssh::SshConfigFile::parse(&text);
-    let drift: Vec<(String, String)> = inventory
-        .hosts()
-        .iter()
-        .filter_map(|host| addr_drift(host, &ssh).map(|note| (host.name.clone(), note)))
-        .collect();
+    let drift = addr_drifts(inventory);
     if drift.is_empty() {
         return;
     }
-    println!("\nagainst {}:", path.display());
+    println!(
+        "\nagainst {}:",
+        crate::config_file::default_ssh_config().display()
+    );
     for (host, note) in drift {
         println!("  ! {host}: {note}");
     }
@@ -675,7 +1102,10 @@ fn addr_drift(host: &spacedeck::Host, ssh: &spacedeck::ssh::SshConfigFile) -> Op
 
     // A dotted name or an address is something a resolver can be asked about.
     // A bare word is not, unless ssh_config knows it.
-    let resolvable = addr.contains('.') || addr.parse::<std::net::IpAddr>().is_ok();
+    // An IPv6 link-local address carries its interface as a zone,
+    // `fe80::1%eth0`, which `IpAddr` does not parse and ssh accepts.
+    let unzoned = addr.split_once('%').map_or(addr, |(ip, _)| ip);
+    let resolvable = addr.contains('.') || unzoned.parse::<std::net::IpAddr>().is_ok();
     if resolvable {
         return None;
     }
@@ -1059,6 +1489,12 @@ pub fn host_sets(json: bool, inventory: &Inventory) {
     names.sort_unstable();
     let mut groups: Vec<&str> = inventory.group_names().collect();
     groups.sort_unstable();
+    // `@all` is accepted everywhere a set is, and is the set a first contact
+    // uses, but it is implicit rather than written under `[groups]`, so the
+    // listing and the completions built on it never offered it.
+    if !groups.contains(&"all") {
+        groups.insert(0, "all");
+    }
     let mut tags: Vec<&str> = inventory
         .hosts()
         .iter()
@@ -1096,8 +1532,8 @@ pub fn host_sets(json: bool, inventory: &Inventory) {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use super::{inventory_drift, one_host_lines};
-    use spacedeck::contract::{HostResult, HostStatus};
+    use super::{inventory_drift, one_host_lines, JobStatusForOutput, LogEvent};
+    use spacedeck::contract::{HostResult, HostStatus, Stream, Summary};
 
     fn result(stdout: &str, stderr: &str, error: Option<&str>) -> HostResult {
         HostResult {
@@ -1112,6 +1548,7 @@ mod tests {
             stderr: stderr.to_owned(),
             error: error.map(ToOwned::to_owned),
             duration_ms: 0,
+            retryable: None,
         }
     }
 
@@ -1150,6 +1587,168 @@ mod tests {
         let (out, err) = one_host_lines("h", &result("", "", None));
         assert_eq!(out, vec!["h:".to_owned()]);
         assert!(err.is_empty(), "{err:?}");
+    }
+
+    #[test]
+    fn log_line_is_ndjson_shaped_and_keeps_offset_fields() {
+        let event = LogEvent::line(
+            "sd-01TEST",
+            "edge",
+            Stream::Stdout,
+            "héllo".to_owned(),
+            7,
+            3,
+        );
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(value["schema"], spacedeck::contract::SCHEMA);
+        assert_eq!(value["type"], "line");
+        assert_eq!(value["job_id"], "sd-01TEST");
+        assert_eq!(value["host"], "edge");
+        assert_eq!(value["stream"], "stdout");
+        assert_eq!(value["text"], "héllo");
+        assert_eq!(value["next_offset"], 7);
+        assert_eq!(value["generation"], 3);
+        let wire = serde_json::to_string(&event).unwrap();
+        assert!(!wire.contains('\n'));
+        let _: LogEvent = serde_json::from_str(&wire).unwrap();
+    }
+
+    #[test]
+    fn log_mode_is_part_of_the_declared_ndjson_shape() {
+        let event = LogEvent::mode(
+            "sd-01TEST",
+            "edge",
+            "polling_fallback",
+            Some("stream disconnected"),
+        );
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(value["type"], "log_mode");
+        assert_eq!(value["mode"], "polling_fallback");
+        assert_eq!(value["reason"], "stream disconnected");
+        let _: LogEvent = serde_json::from_value(value).unwrap();
+
+        let value =
+            serde_json::to_value(LogEvent::mode("sd-01TEST", "edge", "streaming", None)).unwrap();
+        assert!(value.get("reason").is_none());
+    }
+
+    #[test]
+    fn log_summary_makes_empty_eof_and_termination_observable() {
+        let status = JobStatusForOutput {
+            value: "exited:0".to_owned(),
+            terminal: true,
+            summary: Summary {
+                total: 1,
+                ok: 1,
+                ..Summary::default()
+            },
+        };
+        let event = LogEvent::summary(
+            "sd-01TEST",
+            "edge",
+            Stream::Stdout,
+            true,
+            true,
+            &status,
+            0,
+            3,
+            Some("exited:0".to_owned()),
+            None,
+        );
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(value["type"], "summary");
+        assert_eq!(value["host"], "edge");
+        assert_eq!(value["eof"], true);
+        assert_eq!(value["terminal"], true);
+        assert_eq!(value["status"], "exited:0");
+        assert_eq!(value["termination"], "exited:0");
+        assert_eq!(value["next_offset"], 0);
+        assert_eq!(value["summary"]["total"], 1);
+        assert_eq!(value["summary"]["ok"], 1);
+        assert!(value.get("error").is_none());
+    }
+
+    #[test]
+    fn log_summary_cancellation_is_not_a_terminal_job_status() {
+        let status = JobStatusForOutput {
+            value: "running".to_owned(),
+            terminal: false,
+            summary: Summary {
+                total: 1,
+                ..Summary::default()
+            },
+        };
+        let event = LogEvent::summary(
+            "sd-01TEST",
+            "edge",
+            Stream::Stderr,
+            false,
+            false,
+            &status,
+            12,
+            3,
+            Some("cancelled".to_owned()),
+            None,
+        );
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["eof"], false);
+        assert_eq!(value["terminal"], false);
+        assert_eq!(value["status"], "running");
+        assert_eq!(value["termination"], "cancelled");
+        assert_eq!(value["stream"], "stderr");
+        assert_eq!(value["summary"]["cancelled"], 1);
+    }
+
+    #[test]
+    fn log_summary_carries_the_class_of_its_read_error_when_it_has_one() {
+        let status = JobStatusForOutput {
+            value: "running".to_owned(),
+            terminal: false,
+            summary: Summary {
+                total: 1,
+                unreachable: 1,
+                ..Summary::default()
+            },
+        };
+        let clean = LogEvent::summary(
+            "sd-01TEST",
+            "edge",
+            Stream::Stdout,
+            true,
+            true,
+            &status,
+            0,
+            1,
+            None,
+            None,
+        );
+        let value = serde_json::to_value(&clean).unwrap();
+        assert!(value.get("code").is_none(), "{value}");
+        assert!(value.get("retryable").is_none(), "{value}");
+
+        let error = crate::error::CliError::from(spacedeck::transport::TransportError::TimedOut {
+            host: "edge".into(),
+            timeout_ms: 1000,
+        });
+        let failed = LogEvent::summary(
+            "sd-01TEST",
+            "edge",
+            Stream::Stdout,
+            false,
+            false,
+            &status,
+            0,
+            1,
+            Some("read failed".to_owned()),
+            Some(error.message.clone()),
+        )
+        .with_class(&error);
+        let value = serde_json::to_value(&failed).unwrap();
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["host"], "edge");
+        assert_eq!(value["code"], "unreachable");
+        assert_eq!(value["retryable"], false);
     }
 
     #[test]
@@ -1217,6 +1816,17 @@ Host *-cluster
         // whether or not ssh_config has heard of it.
         assert!(super::addr_drift(&with_addr("nas.example.invalid"), &ssh).is_none());
         assert!(super::addr_drift(&with_addr("192.0.2.1"), &ssh).is_none());
+    }
+
+    #[test]
+    fn only_hosts_whose_ssh_configuration_names_a_jump_are_jumped() {
+        let ssh = spacedeck::ssh::SshConfigFile::parse(
+            "Host gpu-*\n    ProxyJump bastion\n\nHost bastion\n    HostName 10.254.0.2\n",
+        );
+        let mut behind = with_addr("gpu-1");
+        behind.name = "gpu1".to_owned();
+        let direct = with_addr("edge");
+        assert_eq!(super::jumped_hosts(&[behind, direct], &ssh), vec!["gpu1"]);
     }
 
     #[test]

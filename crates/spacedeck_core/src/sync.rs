@@ -226,6 +226,61 @@ pub enum SyncError {
         /// The operating system's message.
         message: String,
     },
+    /// The local destination for a pull could not be prepared.
+    ///
+    /// This is reported before `rsync` starts. Otherwise an inaccessible
+    /// parent is misreported as a generic transfer failure, which leaves the
+    /// operator guessing whether the remote host, `rsync`, or the local
+    /// filesystem was at fault.
+    #[error(
+        "could not create local sync destination {path:?}: {message}; create the parent directory first or check its permissions"
+    )]
+    DestinationCreate {
+        /// The destination path that could not be created.
+        path: String,
+        /// The operating system's message.
+        message: String,
+    },
+    /// A process command was empty and therefore could not be started.
+    #[error("could not run {command}: command argv is empty")]
+    EmptyCommand {
+        /// The operation that supplied the command.
+        command: &'static str,
+    },
+    /// A running local process was cancelled and reaped.
+    ///
+    /// The local `rsync` process is owned by this operation and is killed and
+    /// waited for before this error is returned. A remote `ssh`/`rsync`
+    /// descendant may nevertheless have outlived it, so that fact remains
+    /// explicit rather than being inferred from the local wait.
+    #[error("sync cancelled (remote state unknown: {remote_state_unknown})")]
+    Cancelled {
+        /// Whether the remote side may still be running.
+        remote_state_unknown: bool,
+    },
+    /// The watch callback failed.
+    ///
+    /// A callback is part of the watch's operation, so swallowing its error and
+    /// continuing to report a healthy watch would turn a failed transfer into
+    /// a successful one.
+    #[error("sync watch callback failed: {message}")]
+    CallbackFailed {
+        /// The callback's typed error text.
+        message: String,
+    },
+}
+
+impl SyncError {
+    /// Whether cancellation leaves the remote transfer state unconfirmed.
+    #[must_use]
+    pub fn remote_state_unknown(&self) -> bool {
+        matches!(
+            self,
+            Self::Cancelled {
+                remote_state_unknown: true
+            }
+        )
+    }
 }
 
 /// A remote endpoint, split into the host set and the path on those hosts.
@@ -454,7 +509,9 @@ impl SyncProfile {
     /// deliberate: `rsync` runs the system `ssh`, which reads `~/.ssh/config`,
     /// and that file is authoritative for *how* to connect. Prefixing a
     /// user here would override an alias's own `User` and break exactly the
-    /// hosts that were configured most carefully.
+    /// hosts that were configured most carefully. The one exception is an
+    /// IPv6 literal, which is bracketed so rsync does not split `host:path`
+    /// at the address's first colon.
     ///
     /// # Errors
     ///
@@ -515,15 +572,15 @@ impl SyncProfile {
         // than only at the file that supplied them.
         argv.push("--".to_owned());
 
+        let remote = format!("{}:{}", bracket_ipv6(addr), endpoint.path);
         let (destination, destination_is_remote) = match self.direction {
             Direction::Push => {
                 argv.extend(self.sources.iter().map(|source| expand_home(source)));
-                let remote = format!("{addr}:{}", endpoint.path);
                 argv.push(remote);
                 (endpoint.path, true)
             }
             Direction::Pull => {
-                argv.push(format!("{addr}:{}", endpoint.path));
+                argv.push(remote);
                 let into = self
                     .into
                     .as_ref()
@@ -540,6 +597,36 @@ impl SyncProfile {
             destination,
             destination_is_remote,
         })
+    }
+}
+
+/// A host name or address with any IPv6 brackets removed.
+///
+/// The inventory accepts `[2001:db8::1]` as an address; the dial, the
+/// `known_hosts` lookup and a bastion's `direct-tcpip` request all want the
+/// literal itself.
+pub(crate) fn strip_brackets(hostname: &str) -> &str {
+    hostname
+        .strip_prefix('[')
+        .and_then(|v| v.strip_suffix(']'))
+        .unwrap_or(hostname)
+}
+
+/// A host spelled so that a `:` after it is read as a separator, not as one
+/// more hextet: an IPv6 literal gets exactly one pair of brackets, with any
+/// `%zone` inside them; anything else is returned as written.
+///
+/// The one rule for every place that follows a host with a colon — an
+/// `ssh-keygen -R "[host]:port"` hint, a `host:port` in a message, and the
+/// `host:path` rsync reads. It lives here rather than in `ssh`
+/// because this module is compiled on every target and `ssh` is not. rsync strips its own brackets before the
+/// spelling reaches `ssh`, so the zone travels inside them.
+pub(crate) fn bracket_ipv6(hostname: &str) -> String {
+    let host = strip_brackets(hostname);
+    if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
     }
 }
 
@@ -679,8 +766,111 @@ pub fn alias_resolution_hint(
 }
 
 #[cfg(feature = "system")]
+/// Cooperative cancellation shared by a sync watch and its active transfers.
+///
+/// The token is deliberately small and local to the sync layer. It does not
+/// detach a process: a transfer observes it, kills its owned child, waits for
+/// that child, and drains the bounded output readers before returning.
+#[derive(Clone, Debug, Default)]
+pub struct SyncCancellation {
+    inner: std::sync::Arc<SyncCancellationState>,
+}
+
+#[cfg(feature = "system")]
+#[derive(Debug)]
+struct SyncCancellationState {
+    cancelled: std::sync::atomic::AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+#[cfg(feature = "system")]
+impl Default for SyncCancellationState {
+    fn default() -> Self {
+        Self {
+            cancelled: std::sync::atomic::AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+}
+
+#[cfg(feature = "system")]
+impl SyncCancellation {
+    /// Creates a token in the active state.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Requests cancellation. Repeated requests are harmless.
+    pub fn cancel(&self) {
+        if !self
+            .inner
+            .cancelled
+            .swap(true, std::sync::atomic::Ordering::Release)
+        {
+            self.inner.notify.notify_waiters();
+        }
+    }
+
+    /// Whether cancellation has been requested.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.inner
+            .cancelled
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    async fn cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let notified = self.inner.notify.notified();
+        tokio::pin!(notified);
+        // Register before checking the flag again. Without this, a cancel
+        // between constructing and first polling `notified` could be consumed
+        // by `notify_waiters` while this future was still unregistered.
+        let _ = notified.as_mut().enable();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
+    }
+}
+
+#[cfg(feature = "system")]
 mod run {
-    use super::{SyncError, Transfer};
+    use std::path::Path;
+    use std::process::{ExitStatus, Stdio};
+    use std::time::Duration;
+
+    use futures::stream::StreamExt as _;
+
+    use super::{SyncCancellation, SyncError, Transfer};
+
+    /// Maximum output retained for either stream of one local process.
+    pub const OUTPUT_CEILING_BYTES: usize = crate::transport::OUTPUT_CEILING_BYTES;
+
+    const OUTPUT_STREAMS_PER_TRANSFER: usize = 2;
+    const OUTPUT_STREAMS_PER_TRANSFER_WITH_VERIFY: usize = 4;
+
+    /// How often a running child is checked between cancellation notifications.
+    const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+    /// How long a reader is allowed to drain after the owned child has exited.
+    ///
+    /// A direct child can inherit the output descriptors through an ssh or
+    /// rsync descendant. Such a descriptor may stay open after the direct
+    /// child is reaped; bounded waiting keeps cancellation from becoming a
+    /// second unbounded lifetime while still giving ordinary readers time to
+    /// reach EOF.
+    const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+
+    /// How long cancellation waits for the owned child to be reaped.
+    ///
+    /// A failed kill must not turn cancellation into an unbounded wait. A
+    /// caller can still observe the typed process error and decide whether a
+    /// remote reconciliation is needed.
+    const CHILD_REAP_TIMEOUT: Duration = Duration::from_secs(1);
 
     /// What one transfer did.
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -695,6 +885,8 @@ mod run {
         pub stderr: String,
         /// The verify hook's exit code, when the profile has one.
         pub verify_exit: Option<i32>,
+        /// Whether either process output or the aggregate result was shortened.
+        pub truncated: bool,
     }
 
     impl TransferOutcome {
@@ -702,6 +894,13 @@ mod run {
         #[must_use]
         pub fn ok(&self) -> bool {
             self.exit == 0 && self.verify_exit.is_none_or(|code| code == 0)
+        }
+
+        /// Whether retained output does not contain the complete process
+        /// output.
+        #[must_use]
+        pub fn output_truncated(&self) -> bool {
+            self.truncated
         }
 
         /// Whether the transfer failed only because its source is not there.
@@ -825,6 +1024,321 @@ mod run {
         })
     }
 
+    struct ProcessOutput {
+        status: ExitStatus,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+        truncated: bool,
+    }
+
+    /// A pull destination and the directories this operation created while
+    /// preparing it.
+    ///
+    /// `create_dir_all` does not say which path components it created. That
+    /// makes a later cleanup either leave parents behind or guess at
+    /// ownership. Creating one component at a time gives this operation an
+    /// exact rollback set. A successful `create_dir` is the ownership proof;
+    /// an `AlreadyExists` result is never added to that set.
+    struct DestinationGuard {
+        created: Vec<CreatedDirectory>,
+    }
+
+    struct CreatedDirectory {
+        path: std::path::PathBuf,
+        #[cfg(unix)]
+        identity: DirectoryIdentity,
+    }
+
+    #[cfg(unix)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct DirectoryIdentity {
+        device: u64,
+        inode: u64,
+    }
+
+    #[cfg(unix)]
+    fn directory_identity(path: &Path) -> Result<DirectoryIdentity, std::io::Error> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let metadata = std::fs::symlink_metadata(path)?;
+        Ok(DirectoryIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
+
+    impl DestinationGuard {
+        fn prepare(path: &Path) -> Result<Self, std::io::Error> {
+            let mut current = std::path::PathBuf::new();
+            let mut guard = Self {
+                created: Vec::new(),
+            };
+            for component in path.components() {
+                current.push(component.as_os_str());
+                match std::fs::create_dir(&current) {
+                    Ok(()) => {
+                        #[cfg(unix)]
+                        let identity = directory_identity(&current)?;
+                        guard.created.push(CreatedDirectory {
+                            path: current.clone(),
+                            #[cfg(unix)]
+                            identity,
+                        });
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        // `create_dir` is the ownership decision. This check
+                        // only validates that a pre-existing component is a
+                        // directory; it never turns it into an owned path.
+                        if !std::fs::metadata(&current)?.is_dir() {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::NotADirectory,
+                                format!("{} is not a directory", current.display()),
+                            ));
+                        }
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(guard)
+        }
+
+        fn commit(&mut self) {
+            self.created.clear();
+        }
+
+        fn cleanup(&mut self) {
+            for created in self.created.iter().rev() {
+                #[cfg(unix)]
+                if directory_identity(&created.path).ok() != Some(created.identity) {
+                    continue;
+                }
+                // Empty-only removal preserves partial transfers and a path
+                // that another operation populated after this one created it.
+                let _ = std::fs::remove_dir(&created.path);
+            }
+            self.created.clear();
+        }
+    }
+
+    impl Drop for DestinationGuard {
+        fn drop(&mut self) {
+            self.cleanup();
+        }
+    }
+
+    /// Whether the exact rsync invocation is read-only.
+    fn is_dry_run(argv: &[String]) -> bool {
+        for argument in argv.iter().skip(1) {
+            if argument == "--" {
+                break;
+            }
+            if argument == "--dry-run"
+                || argument.starts_with("--dry-run=")
+                || argument == "-n"
+                || (argument.starts_with('-')
+                    && !argument.starts_with("--")
+                    && argument[1..].contains('n'))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Starts one local process with pipes owned by this operation.
+    fn spawn_process(
+        argv: &[String],
+        cwd: Option<&Path>,
+        command: &'static str,
+    ) -> Result<tokio::process::Child, SyncError> {
+        let Some(program) = argv.first() else {
+            return Err(SyncError::EmptyCommand { command });
+        };
+        let mut command_line = tokio::process::Command::new(program);
+        command_line
+            .args(&argv[1..])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            // This is only the fallback for an externally aborted future. The
+            // cooperative cancellation path below still kills and waits
+            // explicitly, because Tokio can only best-effort reap in Drop.
+            .kill_on_drop(true);
+        if let Some(cwd) = cwd {
+            command_line.current_dir(cwd);
+        }
+        command_line
+            .spawn()
+            .map_err(|error| SyncError::NotRunnable {
+                message: format!("{command}: {error}"),
+            })
+    }
+
+    /// Joins bounded stream readers, aborting them if an inherited descriptor
+    /// stays open after the direct child is gone.
+    async fn drain_readers(
+        stdout: &mut tokio::task::JoinHandle<Result<(Vec<u8>, bool), std::io::Error>>,
+        stderr: &mut tokio::task::JoinHandle<Result<(Vec<u8>, bool), std::io::Error>>,
+        command: &'static str,
+    ) -> Result<(Vec<u8>, Vec<u8>, bool), SyncError> {
+        let joined = tokio::time::timeout(OUTPUT_DRAIN_TIMEOUT, async {
+            tokio::join!((&mut *stdout), (&mut *stderr))
+        })
+        .await;
+        let Ok(joined) = joined else {
+            stdout.abort();
+            stderr.abort();
+            let _ = stdout.await;
+            let _ = stderr.await;
+            return Ok((Vec::new(), Vec::new(), true));
+        };
+        let (stdout, stderr) = joined;
+        let stdout = stdout.map_err(|error| SyncError::NotRunnable {
+            message: format!("{command} stdout reader failed: {error}"),
+        })?;
+        let stderr = stderr.map_err(|error| SyncError::NotRunnable {
+            message: format!("{command} stderr reader failed: {error}"),
+        })?;
+        let stdout = stdout.map_err(|error| SyncError::NotRunnable {
+            message: format!("could not read {command} stdout: {error}"),
+        })?;
+        let stderr = stderr.map_err(|error| SyncError::NotRunnable {
+            message: format!("could not read {command} stderr: {error}"),
+        })?;
+        Ok((stdout.0, stderr.0, stdout.1 || stderr.1))
+    }
+
+    /// Runs a process while retaining bounded output and owning cancellation.
+    async fn run_process(
+        argv: &[String],
+        cwd: Option<&Path>,
+        cancellation: &SyncCancellation,
+        remote_state_unknown: bool,
+        command: &'static str,
+        output_ceiling: usize,
+    ) -> Result<ProcessOutput, SyncError> {
+        if cancellation.is_cancelled() {
+            return Err(SyncError::Cancelled {
+                remote_state_unknown: false,
+            });
+        }
+        let mut child = spawn_process(argv, cwd, command)?;
+        let stdout = child.stdout.take().ok_or_else(|| SyncError::NotRunnable {
+            message: format!("{command} stdout pipe was not available"),
+        })?;
+        let stderr = child.stderr.take().ok_or_else(|| SyncError::NotRunnable {
+            message: format!("{command} stderr pipe was not available"),
+        })?;
+        // Both streams are consumed independently. Reading one to EOF first
+        // can deadlock a child that fills the other pipe, while `output()` also
+        // retained both streams without a bound.
+        let mut stdout_reader =
+            tokio::spawn(crate::transport::read_bounded(stdout, output_ceiling));
+        let mut stderr_reader =
+            tokio::spawn(crate::transport::read_bounded(stderr, output_ceiling));
+
+        let status = loop {
+            if cancellation.is_cancelled() {
+                // `start_kill` is synchronous; the bounded wait below keeps
+                // this path finite even when a kill races with natural exit
+                // or the operating system refuses the signal.
+                let kill_error = child.start_kill().err();
+                let wait = tokio::time::timeout(CHILD_REAP_TIMEOUT, child.wait()).await;
+                let drained = drain_readers(&mut stdout_reader, &mut stderr_reader, command).await;
+                let wait_error = match wait {
+                    Ok(Ok(_)) => None,
+                    Ok(Err(error)) => Some(format!("could not reap cancelled {command}: {error}")),
+                    Err(_) => Some(format!(
+                        "could not reap cancelled {command} within {} second(s)",
+                        CHILD_REAP_TIMEOUT.as_secs()
+                    )),
+                };
+                if let Some(message) = wait_error {
+                    let message = match kill_error {
+                        Some(error) => format!("{message}; could not request kill: {error}"),
+                        None => message,
+                    };
+                    return Err(SyncError::NotRunnable { message });
+                }
+                drained?;
+                return Err(SyncError::Cancelled {
+                    remote_state_unknown,
+                });
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    tokio::select! {
+                        () = cancellation.cancelled() => {}
+                        () = tokio::time::sleep(CHILD_POLL_INTERVAL) => {}
+                    }
+                }
+                Err(error) => {
+                    let _ = child.start_kill();
+                    let _ = tokio::time::timeout(CHILD_REAP_TIMEOUT, child.wait()).await;
+                    let _ = drain_readers(&mut stdout_reader, &mut stderr_reader, command).await;
+                    return Err(SyncError::NotRunnable {
+                        message: format!("could not poll {command}: {error}"),
+                    });
+                }
+            }
+        };
+
+        let (stdout, stderr, truncated) =
+            drain_readers(&mut stdout_reader, &mut stderr_reader, command).await?;
+        // Once `try_wait` observed a terminal status, completion owns this
+        // transfer. Cancellation can race the reader drain, but it cannot turn
+        // a process that already exited into a cancellation after the fact.
+        // Cancellation observed before that status takes the branch above.
+        Ok(ProcessOutput {
+            status,
+            stdout,
+            stderr,
+            truncated,
+        })
+    }
+
+    fn truncate_to(text: &mut String, max_bytes: usize) -> bool {
+        let length = crate::contract::utf8_prefix_len(text, max_bytes);
+        let truncated = length < text.len();
+        text.truncate(length);
+        truncated
+    }
+
+    /// Applies the remaining aggregate response budget to one outcome.
+    fn cap_one_output(outcome: &mut TransferOutcome, remaining: &mut usize) {
+        outcome.truncated |= truncate_to(&mut outcome.stdout, *remaining);
+        *remaining = remaining.saturating_sub(outcome.stdout.len());
+        outcome.truncated |= truncate_to(&mut outcome.stderr, *remaining);
+        *remaining = remaining.saturating_sub(outcome.stderr.len());
+    }
+
+    fn decode_output(bytes: Vec<u8>) -> String {
+        match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+        }
+    }
+
+    /// Per-stream ceiling used by a bounded fan-out.
+    ///
+    /// At most four process streams can be live for one transfer: rsync's
+    /// stdout/stderr and, while verification runs, the verifier's
+    /// stdout/stderr. `decode_output` moves valid bytes into the outcome
+    /// without a second allocation, so giving each transfer an equal share
+    /// bounds completed outcomes plus active readers by the aggregate ceiling,
+    /// regardless of completion order or configured concurrency.
+    fn aggregate_stream_ceiling(transfer_count: usize, verify: bool) -> usize {
+        let count = transfer_count.max(1);
+        let streams = if verify {
+            OUTPUT_STREAMS_PER_TRANSFER_WITH_VERIFY
+        } else {
+            OUTPUT_STREAMS_PER_TRANSFER
+        };
+        (crate::contract::AGGREGATE_OUTPUT_CEILING_BYTES / count / streams)
+            .min(OUTPUT_CEILING_BYTES)
+    }
+
     /// Runs every transfer, concurrently when that is safe.
     ///
     /// Serially, a fleet-wide sync paid each unreachable host's ssh timeout
@@ -840,18 +1354,77 @@ mod run {
         verify: &[String],
         concurrency: usize,
     ) -> Result<Vec<TransferOutcome>, SyncError> {
+        let cancellation = SyncCancellation::new();
+        execute_all_with_cancel(transfers, verify, concurrency, &cancellation).await
+    }
+
+    /// Runs every transfer with cooperative cancellation.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first transfer's [`SyncError`], including cancellation,
+    /// process-start, output-reader, and local-destination failures.
+    pub async fn execute_all_with_cancel(
+        transfers: &[Transfer],
+        verify: &[String],
+        concurrency: usize,
+        cancellation: &SyncCancellation,
+    ) -> Result<Vec<TransferOutcome>, SyncError> {
+        if cancellation.is_cancelled() {
+            return Err(SyncError::Cancelled {
+                remote_state_unknown: false,
+            });
+        }
         if !can_run_concurrently(transfers) {
             let mut outcomes = Vec::with_capacity(transfers.len());
+            let mut remaining = crate::contract::AGGREGATE_OUTPUT_CEILING_BYTES;
+            let output_ceiling = aggregate_stream_ceiling(transfers.len(), !verify.is_empty());
             for transfer in transfers {
-                outcomes.push(execute(transfer, verify).await?);
+                let mut outcome =
+                    execute_with_cancel_limited(transfer, verify, cancellation, output_ceiling)
+                        .await?;
+                cap_one_output(&mut outcome, &mut remaining);
+                outcomes.push(outcome);
             }
-            return outcomes.into_iter().map(Ok).collect();
+            return Ok(outcomes);
         }
-        let pending: Vec<_> = transfers.iter().map(|t| execute(t, verify)).collect();
-        crate::fanout::buffered(pending, concurrency)
-            .await
-            .into_iter()
-            .collect()
+        // `buffered` starts at most `concurrency` processes and yields in
+        // transfer order. Consuming it incrementally applies the aggregate
+        // budget before the next result is retained, instead of collecting an
+        // unbounded number of per-host outputs and trimming them afterwards.
+        let output_ceiling = aggregate_stream_ceiling(transfers.len(), !verify.is_empty());
+        let mut pending = Vec::with_capacity(transfers.len());
+        for transfer in transfers {
+            pending.push(execute_with_cancel_limited(
+                transfer,
+                verify,
+                cancellation,
+                output_ceiling,
+            ));
+        }
+        let mut stream = futures::stream::iter(pending).buffered(concurrency.max(1));
+        let mut outcomes = Vec::with_capacity(transfers.len());
+        let mut remaining = crate::contract::AGGREGATE_OUTPUT_CEILING_BYTES;
+        let mut first_error = None;
+        while let Some(result) = stream.next().await {
+            match result {
+                Ok(mut outcome) => {
+                    cap_one_output(&mut outcome, &mut remaining);
+                    outcomes.push(outcome);
+                }
+                Err(error) => {
+                    // `buffered` owns other active transfer futures. Request
+                    // their explicit cleanup, then keep polling the stream so
+                    // each child is killed, reaped, and drained before this
+                    // batch returns the first failure.
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                        cancellation.cancel();
+                    }
+                }
+            }
+        }
+        first_error.map_or(Ok(outcomes), Err)
     }
 
     /// Runs one transfer, and its verify hook if it has one.
@@ -860,11 +1433,41 @@ mod run {
     ///
     /// [`SyncError::NotRunnable`] when `rsync` is not on this machine — which is
     /// worth naming, because the alternative is a fleet-wide sync that reports
-    /// every host as failed.
+    /// every host as failed. [`SyncError::DestinationCreate`] when a local pull
+    /// destination cannot be prepared before the process starts.
     pub async fn execute(
         transfer: &Transfer,
         verify: &[String],
     ) -> Result<TransferOutcome, SyncError> {
+        let cancellation = SyncCancellation::new();
+        execute_with_cancel(transfer, verify, &cancellation).await
+    }
+
+    /// Runs one transfer and its verify hook with cooperative cancellation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SyncError::Cancelled`] when cancellation is requested, or a
+    /// process, output-reader, or local-destination error from the transfer.
+    pub async fn execute_with_cancel(
+        transfer: &Transfer,
+        verify: &[String],
+        cancellation: &SyncCancellation,
+    ) -> Result<TransferOutcome, SyncError> {
+        execute_with_cancel_limited(transfer, verify, cancellation, OUTPUT_CEILING_BYTES).await
+    }
+
+    async fn execute_with_cancel_limited(
+        transfer: &Transfer,
+        verify: &[String],
+        cancellation: &SyncCancellation,
+        output_ceiling: usize,
+    ) -> Result<TransferOutcome, SyncError> {
+        if cancellation.is_cancelled() {
+            return Err(SyncError::Cancelled {
+                remote_state_unknown: false,
+            });
+        }
         // rsync creates the last component of a destination but not its
         // parents, so a pull into `~/fleet/logs/{host}` fails with a bare
         // "No such file or directory" the first time each host is seen — which
@@ -872,53 +1475,80 @@ mod run {
         // rsync 3.2.3 and later; creating the directory here works everywhere
         // and needs no version test. A push's remote root is the operator's own
         // declared destination and is left alone.
-        // Whether the destination is ours to clean up again. A directory that
-        // was already there belongs to the operator whatever happens next.
-        let mut created = false;
-        if !transfer.destination_is_remote && !transfer.destination.is_empty() {
+        let dry_run = is_dry_run(&transfer.argv);
+        let mut destination = None;
+        if !dry_run && !transfer.destination_is_remote && !transfer.destination.is_empty() {
             // `std::fs` rather than `tokio::fs`: one `mkdir -p` before spawning a
             // process is not worth a filesystem feature on the tokio dependency.
-            created = !std::path::Path::new(&transfer.destination).exists();
-            let _ = std::fs::create_dir_all(&transfer.destination);
+            destination = Some(
+                DestinationGuard::prepare(Path::new(&transfer.destination)).map_err(|error| {
+                    SyncError::DestinationCreate {
+                        path: transfer.destination.clone(),
+                        message: error.to_string(),
+                    }
+                })?,
+            );
         }
-        let output = tokio::process::Command::new(&transfer.argv[0])
-            .args(&transfer.argv[1..])
-            .output()
-            .await
-            .map_err(|e| SyncError::NotRunnable {
-                message: e.to_string(),
-            })?;
+        let ProcessOutput {
+            status,
+            stdout,
+            stderr,
+            truncated,
+        } = run_process(
+            &transfer.argv,
+            None,
+            cancellation,
+            true,
+            "rsync",
+            output_ceiling,
+        )
+        .await?;
 
         let mut outcome = TransferOutcome {
             host: transfer.host.clone(),
-            exit: output.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            exit: status.code().unwrap_or(-1),
+            stdout: decode_output(stdout),
+            stderr: decode_output(stderr),
             verify_exit: None,
+            truncated,
         };
-
-        // A host that never answered leaves `~/screencap/nova/` behind
-        // otherwise — an empty directory that reads as "this machine has no
-        // recordings" rather than "this machine was not reachable", which is
-        // the more misleading of the two by a distance. `remove_dir` refuses a
-        // directory with anything in it, so a partial transfer keeps whatever
-        // it managed to fetch.
-        if created && !outcome.ok() {
-            let _ = std::fs::remove_dir(&transfer.destination);
-        }
 
         // A verify hook on a failed transfer would check a tree that is
         // knowingly incomplete, and report a second failure for the same cause.
-        if !verify.is_empty() && outcome.exit == 0 && !transfer.destination_is_remote {
-            let verified = tokio::process::Command::new(&verify[0])
-                .args(&verify[1..])
-                .current_dir(&transfer.destination)
-                .output()
-                .await;
-            outcome.verify_exit = Some(match verified {
-                Ok(out) => out.status.code().unwrap_or(-1),
-                Err(_) => -1,
-            });
+        if !dry_run && !verify.is_empty() && outcome.exit == 0 && !transfer.destination_is_remote {
+            if cancellation.is_cancelled() {
+                return Err(SyncError::Cancelled {
+                    remote_state_unknown: false,
+                });
+            }
+            match run_process(
+                verify,
+                Some(Path::new(&transfer.destination)),
+                cancellation,
+                false,
+                "verify",
+                output_ceiling,
+            )
+            .await
+            {
+                Ok(verified) => {
+                    outcome.verify_exit = Some(verified.status.code().unwrap_or(-1));
+                    outcome.truncated |= verified.truncated;
+                }
+                Err(SyncError::Cancelled {
+                    remote_state_unknown,
+                }) => {
+                    return Err(SyncError::Cancelled {
+                        remote_state_unknown,
+                    });
+                }
+                Err(_) => outcome.verify_exit = Some(-1),
+            }
+        }
+        if outcome.ok() {
+            if let Some(destination) = destination.as_mut() {
+                destination.commit();
+            }
         }
         Ok(outcome)
     }
@@ -931,7 +1561,7 @@ mod watch {
 
     use notify::{RecursiveMode, Watcher as _};
 
-    use super::SyncError;
+    use super::{SyncCancellation, SyncError};
 
     /// Whether an event describes a change worth syncing.
     ///
@@ -968,6 +1598,63 @@ mod watch {
     /// what turns that into one transfer instead of one per event.
     pub const DEBOUNCE: Duration = Duration::from_millis(400);
 
+    /// Marks the watch dirty when an event can affect the source tree.
+    ///
+    /// The event itself is intentionally not retained. A resync reads the
+    /// current tree, and a watcher error is treated as dirty so a dropped
+    /// backend queue cannot turn into a silent missed update.
+    fn signal(tx: &tokio::sync::watch::Sender<()>, event: &notify::Result<notify::Event>) {
+        if is_real_change(event) {
+            let _ = tx.send(());
+        }
+    }
+
+    /// Runs the dirty loop behind [`watch`].
+    ///
+    /// A watch channel keeps only its latest value, so an arbitrary number of
+    /// filesystem events retains one unit value and schedules one follow-up
+    /// pass. The receiver marks the value seen before the callback starts; an
+    /// event racing the callback's completion therefore advances the version
+    /// again and is observed by the next `changed` call.
+    async fn run_until_stopped<F, Fut>(
+        receiver: &mut tokio::sync::watch::Receiver<()>,
+        on_change: &mut F,
+        cancellation: &SyncCancellation,
+        debounce: Duration,
+    ) -> Result<(), SyncError>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<(), SyncError>>,
+    {
+        if cancellation.is_cancelled() {
+            return Ok(());
+        }
+        on_change().await?;
+        while !cancellation.is_cancelled() && receiver.changed().await.is_ok() {
+            // Keep waiting for a quiet period. `changed` already marked the
+            // first dirty version as seen, and `borrow_and_update` marks any
+            // versions that arrived during this quiet period. A closed
+            // sender still leaves the current dirty pass useful, so closure
+            // means "no further debounce" rather than dropping this pass.
+            loop {
+                tokio::select! {
+                    () = cancellation.cancelled() => return Ok(()),
+                    () = tokio::time::sleep(debounce) => {}
+                }
+                let changed = receiver.has_changed().is_ok_and(|changed| changed);
+                if !changed {
+                    break;
+                }
+                receiver.borrow_and_update();
+            }
+            if cancellation.is_cancelled() {
+                return Ok(());
+            }
+            on_change().await?;
+        }
+        Ok(())
+    }
+
     /// Watches `paths` and calls `on_change` after each quiet period.
     ///
     /// Runs until the future is dropped or a watch cannot be established. The
@@ -985,12 +1672,73 @@ mod watch {
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancellation = SyncCancellation::new();
+        let (tx, mut rx) = tokio::sync::watch::channel(());
+        let mut watcher = notify::recommended_watcher(move |event| {
+            signal(&tx, &event);
+        })
+        .map_err(|e| SyncError::NotRunnable {
+            message: e.to_string(),
+        })?;
+        for path in paths {
+            watcher
+                .watch(Path::new(path), RecursiveMode::Recursive)
+                .map_err(|e| SyncError::NotRunnable {
+                    message: format!("cannot watch {}: {e}", path.display()),
+                })?;
+        }
+        if cancellation.is_cancelled() {
+            return Ok(());
+        }
+        on_change().await;
+        while !cancellation.is_cancelled() && rx.changed().await.is_ok() {
+            loop {
+                tokio::select! {
+                    () = cancellation.cancelled() => return Ok(()),
+                    () = tokio::time::sleep(DEBOUNCE) => {}
+                }
+                let changed = rx.has_changed().is_ok_and(|changed| changed);
+                if !changed {
+                    break;
+                }
+                rx.borrow_and_update();
+            }
+            if cancellation.is_cancelled() {
+                return Ok(());
+            }
+            on_change().await;
+        }
+        Ok(())
+    }
+
+    /// Watches `paths`, propagating cancellation through an active callback.
+    ///
+    /// The callback owns the same [`SyncCancellation`] value supplied by the
+    /// caller (usually by cloning it into its closure). A callback error ends
+    /// the watch and is returned to the caller; it is never converted into a
+    /// successful idle watch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SyncError::NotRunnable`] when the platform watcher cannot be
+    /// created or a path cannot be watched, or the callback's own
+    /// [`SyncError`] when it fails.
+    pub async fn watch_with_cancel<F, Fut>(
+        paths: &[PathBuf],
+        cancellation: &SyncCancellation,
+        mut on_change: F,
+    ) -> Result<(), SyncError>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<(), SyncError>>,
+    {
+        // The callback runs on notify's thread. A watch channel gives it a
+        // nonblocking, one-value dirty signal instead of retaining one heap
+        // event for every write in a build or editor save storm.
+        let (tx, mut rx) = tokio::sync::watch::channel(());
         let mut watcher = notify::recommended_watcher(move |event| {
             // A send failure means the receiver is gone, i.e. the watch is over.
-            if is_real_change(&event) {
-                let _ = tx.send(event);
-            }
+            signal(&tx, &event);
         })
         .map_err(|e| SyncError::NotRunnable {
             message: e.to_string(),
@@ -1004,23 +1752,119 @@ mod watch {
                 })?;
         }
 
-        on_change().await;
-        while let Some(_event) = rx.recv().await {
-            // Drain whatever else arrives during the quiet period; a build
-            // emits thousands of events and they all describe one sync.
-            loop {
-                tokio::time::sleep(DEBOUNCE).await;
-                let mut drained = false;
-                while rx.try_recv().is_ok() {
-                    drained = true;
-                }
-                if !drained {
-                    break;
-                }
-            }
-            on_change().await;
+        run_until_stopped(&mut rx, &mut on_change, cancellation, DEBOUNCE).await
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    mod tests {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use super::{run_until_stopped, signal};
+
+        async fn wait_for(signal: tokio::sync::oneshot::Receiver<()>) {
+            tokio::time::timeout(Duration::from_secs(1), signal)
+                .await
+                .unwrap()
+                .unwrap();
         }
-        Ok(())
+
+        #[test]
+        fn access_events_are_filtered_but_watcher_errors_mark_dirty() {
+            let (tx, receiver) = tokio::sync::watch::channel(());
+            let access = Ok(notify::Event::new(notify::event::EventKind::Access(
+                notify::event::AccessKind::Any,
+            )));
+            signal(&tx, &access);
+            assert!(!receiver.has_changed().unwrap());
+
+            let error = Err(notify::Error::generic("event queue overflow"));
+            signal(&tx, &error);
+            assert!(receiver.has_changed().unwrap());
+        }
+
+        #[tokio::test]
+        async fn a_flood_during_a_blocked_callback_keeps_one_follow_up_and_the_final_race() {
+            let (tx, mut receiver) = tokio::sync::watch::channel(());
+            let calls = Arc::new(AtomicUsize::new(0));
+            let loop_calls = Arc::clone(&calls);
+            let completion_signal = tx.clone();
+
+            let (first_started_tx, first_started_rx) = tokio::sync::oneshot::channel();
+            let (second_started_tx, second_started_rx) = tokio::sync::oneshot::channel();
+            let (third_started_tx, third_started_rx) = tokio::sync::oneshot::channel();
+            let (release_first_tx, release_first_rx) = tokio::sync::oneshot::channel();
+            let (release_second_tx, release_second_rx) = tokio::sync::oneshot::channel();
+
+            let task = tokio::spawn(async move {
+                let mut first_started = Some(first_started_tx);
+                let mut second_started = Some(second_started_tx);
+                let mut third_started = Some(third_started_tx);
+                let mut release_first = Some(release_first_rx);
+                let mut release_second = Some(release_second_rx);
+                let mut completion_signal = Some(completion_signal);
+                let mut callback = || {
+                    let call = loop_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    let started = match call {
+                        1 => first_started.take(),
+                        2 => second_started.take(),
+                        3 => third_started.take(),
+                        _ => None,
+                    };
+                    let release = match call {
+                        1 => release_first.take(),
+                        2 => release_second.take(),
+                        _ => None,
+                    };
+                    let completion_signal = if call == 2 {
+                        completion_signal.take()
+                    } else {
+                        None
+                    };
+                    async move {
+                        if let Some(started) = started {
+                            let _ = started.send(());
+                        }
+                        if let Some(release) = release {
+                            let _ = release.await;
+                        }
+                        if let Some(signal) = completion_signal {
+                            let _ = signal.send(());
+                        }
+                        Ok(())
+                    }
+                };
+
+                let cancellation = super::SyncCancellation::new();
+                run_until_stopped(&mut receiver, &mut callback, &cancellation, Duration::ZERO)
+                    .await
+                    .unwrap();
+            });
+
+            wait_for(first_started_rx).await;
+            // A blocked callback must retain one dirty indication regardless
+            // of how many events the backend reports while it is busy.
+            for _ in 0..16_384 {
+                tx.send(()).unwrap();
+            }
+            release_first_tx.send(()).unwrap();
+
+            wait_for(second_started_rx).await;
+            // This signal is emitted after the second callback's awaited work
+            // and immediately before it returns. It must remain visible as a
+            // third pass rather than being cleared with the second one.
+            release_second_tx.send(()).unwrap();
+
+            wait_for(third_started_rx).await;
+            drop(tx);
+            tokio::time::timeout(Duration::from_secs(1), task)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
+        }
     }
 }
 
@@ -1083,9 +1927,12 @@ mod watch_tests {
 }
 
 #[cfg(feature = "system")]
-pub use run::{can_run_concurrently, execute, execute_all, TransferOutcome};
+pub use run::{
+    can_run_concurrently, execute, execute_all, execute_all_with_cancel, execute_with_cancel,
+    TransferOutcome,
+};
 #[cfg(feature = "system")]
-pub use watch::{watch, DEBOUNCE};
+pub use watch::{watch, watch_with_cancel, DEBOUNCE};
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -1099,6 +1946,7 @@ mod tests {
             stdout: String::new(),
             stderr: stderr.to_owned(),
             verify_exit: None,
+            truncated: false,
         }
     }
 
@@ -1365,6 +2213,49 @@ rsync error: unexplained error (code 255) at io.c(232) [sender=3.2.7]\n";
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// A local destination setup failure is returned before the mocked rsync
+    /// process starts, with enough guidance to fix the parent rather than a
+    /// generic transfer failure.
+    #[cfg(feature = "system")]
+    #[tokio::test]
+    async fn a_pull_reports_local_destination_creation_failure_truthfully() {
+        let dir = scratch("destination-error");
+        let blocker = dir.join("parent-file");
+        std::fs::write(&blocker, "not a directory").unwrap();
+        let destination = blocker.join("logs").join("edge");
+        let marker = dir.join("rsync-started");
+        let transfer = Transfer {
+            host: "edge".to_owned(),
+            argv: vec![
+                "/bin/sh".to_owned(),
+                "-c".to_owned(),
+                "touch \"$1\"".to_owned(),
+                "stub-rsync".to_owned(),
+                marker.display().to_string(),
+            ],
+            destination: destination.display().to_string(),
+            destination_is_remote: false,
+        };
+
+        let error = execute(&transfer, &[]).await.unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                SyncError::DestinationCreate { path, .. }
+                    if path == &destination.display().to_string()
+            ),
+            "{error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("create the parent directory first"),
+            "{error}"
+        );
+        assert!(!marker.exists(), "rsync must not start after setup fails");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn an_unreachable_host_is_not_reported_as_an_absent_source() {
         let down = outcome(
@@ -1435,6 +2326,33 @@ prune_empty_dirs = true
             transfer.argv
         );
         assert!(transfer.destination_is_remote);
+    }
+
+    #[test]
+    fn an_ipv6_address_is_bracketed_in_the_rsync_remote_spec() {
+        // The inventory accepts a bare `2001:db8::1`, and rsync splits
+        // `2001:db8::1:/path` at the first colon. A literal is bracketed once,
+        // zone included, because rsync strips its own brackets before the
+        // spelling reaches ssh.
+        let last = |addr: &str| {
+            push()
+                .transfer("push-code", "h", addr, false)
+                .unwrap()
+                .argv
+                .last()
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(last("2001:db8::1"), "[2001:db8::1]:~/ws");
+        assert_eq!(last("fe80::1%eth0"), "[fe80::1%eth0]:~/ws");
+        assert_eq!(last("[2001:db8::1]"), "[2001:db8::1]:~/ws");
+        assert_eq!(last("10.254.0.2"), "10.254.0.2:~/ws");
+        assert_eq!(last("queue1.ts.net"), "queue1.ts.net:~/ws");
+
+        // The pull side is the same spelling, at the source position.
+        let transfer = pull().transfer("pull-logs", "h", "::1", false).unwrap();
+        let source = transfer.argv.iter().find(|a| a.ends_with("/logs")).unwrap();
+        assert_eq!(source, "[::1]:~/ws/my_project/logs");
     }
 
     #[cfg(feature = "system")]

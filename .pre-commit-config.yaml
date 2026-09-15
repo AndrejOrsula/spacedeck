@@ -1,16 +1,17 @@
-# The local half of the baseline: the same gates CI runs, before a commit
-# rather than after a push.
+# The local half of the baseline.  The Rust hooks run before a commit;
+# `.github/scripts/ci-gates.sh` is the complete native/WASM gate CI runs after a
+# push.  The local hook set includes rustdoc so its documentation claim is
+# true, while the expensive deny and browser checks stay in CI.
 #
-# Nothing here is unique to pre-commit. Every hook is a command a person can run
-# by hand, and CI runs the same ones — a hook that only exists locally is a gate
-# that a `--no-verify` silently removes, and a gate CI does not also enforce is
-# not a gate.
+# Every hook is a command a person can run by hand.  CI repeats the important
+# checks through the shared script, so a local `--no-verify` does not remove a
+# check that CI never enforces.
 #
 #     pip install pre-commit && pre-commit install
 
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
-    rev: v6.0.0
+    rev: 3e8a8703264a2f4a69428a0aa4dcb512790b2c8c # v6.0.0
     hooks:
       - id: trailing-whitespace
       - id: end-of-file-fixer
@@ -23,7 +24,7 @@ repos:
   - repo: local
     hooks:
       - id: cargo-fmt
-        name: cargo fmt
+        name: cargo fmt (write)
         entry: cargo fmt --all --
         language: system
         types: [rust]
@@ -31,14 +32,21 @@ repos:
 
       - id: cargo-clippy
         name: cargo clippy
-        entry: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        entry: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
         language: system
         types: [rust]
         pass_filenames: false
 
       - id: cargo-test
         name: cargo test
-        entry: cargo test --workspace --all-features
+        entry: cargo test --workspace --all-features --locked
+        language: system
+        types: [rust]
+        pass_filenames: false
+
+      - id: cargo-doc
+        name: rustdoc (warnings denied)
+        entry: bash .github/scripts/ci-gates.sh rustdoc
         language: system
         types: [rust]
         pass_filenames: false

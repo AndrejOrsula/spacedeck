@@ -18,6 +18,7 @@ use spacedeck::inventory::Host;
 use spacedeck::jobs::JobClient;
 use spacedeck::session::{self, Backend, Session};
 
+use crate::error::CliError;
 use crate::ExitCode;
 
 /// How much of a pane one peek returns, in lines.
@@ -25,6 +26,103 @@ const DEFAULT_PEEK_LINES: u32 = 200;
 
 /// How often `watch-session` re-reads a pane.
 const WATCH_INTERVAL: Duration = Duration::from_secs(1);
+
+/// One machine-readable record from `watch-session`.
+//
+// This stream is deliberately separate from the executor's
+// [`spacedeck::contract::StreamEvent`]: a
+// pane is a snapshot that is rewritten in place, not a line from a process
+// stream. The two summary forms retain the existing wire shape: a read error
+// carries `error`, while cancellation carries the small `total`/`cancelled`
+// summary that the command has always emitted.
+#[derive(
+    Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum WatchSessionEvent {
+    /// The current contents of the focused pane.
+    Pane {
+        /// Schema identifier.
+        schema: String,
+        /// Host that owns the session.
+        host: String,
+        /// Session whose pane was read.
+        session: String,
+        /// Multiplexer that supplied the pane.
+        backend: String,
+        /// Pane contents, decoded with replacement characters when needed.
+        text: String,
+    },
+    /// The watch ended, either because the read failed or because the caller
+    /// cancelled it.
+    Summary {
+        /// Schema identifier.
+        schema: String,
+        /// Whether the watch ended successfully.
+        ok: bool,
+        /// Error that ended the watch, when one was reported.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        /// Cancellation counts, when Ctrl-C ended the watch.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<WatchSessionSummary>,
+    },
+}
+
+/// The cancellation summary retained by `watch-session`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+pub(crate) struct WatchSessionSummary {
+    /// One watched session was cancelled.
+    total: usize,
+    /// Number of watched sessions cancelled by the caller.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    cancelled: usize,
+}
+
+// `serde`'s `skip_serializing_if` callback takes a borrow, even for `Copy`
+// fields; keep that required signature local to this predicate.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+impl WatchSessionEvent {
+    /// Builds a pane record with the public schema identifier.
+    fn pane(host: &str, session: &str, backend: Backend, pane: &[u8]) -> Self {
+        Self::Pane {
+            schema: spacedeck::contract::SCHEMA.to_owned(),
+            host: host.to_owned(),
+            session: session.to_owned(),
+            backend: backend.as_str().to_owned(),
+            text: String::from_utf8_lossy(pane).into_owned(),
+        }
+    }
+
+    /// Builds the read-error close record.
+    fn error(error: impl Into<String>) -> Self {
+        Self::Summary {
+            schema: spacedeck::contract::SCHEMA.to_owned(),
+            ok: false,
+            error: Some(error.into()),
+            summary: None,
+        }
+    }
+
+    /// Builds the Ctrl-C close record.
+    fn cancelled() -> Self {
+        Self::Summary {
+            schema: spacedeck::contract::SCHEMA.to_owned(),
+            ok: false,
+            error: None,
+            summary: Some(WatchSessionSummary {
+                total: 1,
+                cancelled: 1,
+            }),
+        }
+    }
+}
 
 /// Arguments for `sessions`.
 #[derive(Debug, Args)]
@@ -132,13 +230,11 @@ pub struct ShellArgs {
 /// # Errors
 ///
 /// A host that is not in the inventory, or an `ssh` that could not be started.
-pub fn shell(cli: &crate::Cli, args: &ShellArgs, hosts: &[Host]) -> Result<ExitCode, String> {
-    let host = hosts.iter().find(|h| h.name == args.host).ok_or_else(|| {
-        format!(
-            "{} is not in the host set; `spacedeck config hosts` lists what is",
-            args.host
-        )
-    })?;
+pub fn shell(cli: &crate::Cli, args: &ShellArgs, hosts: &[Host]) -> Result<ExitCode, CliError> {
+    let host = hosts
+        .iter()
+        .find(|h| h.name == args.host)
+        .ok_or_else(|| not_in_host_set(&args.host))?;
     let transport = crate::transport_for(cli)?;
     let line = transport.shell_argv(host);
 
@@ -161,7 +257,27 @@ pub fn shell(cli: &crate::Cli, args: &ShellArgs, hosts: &[Host]) -> Result<ExitC
     // less — a child, a pipe — is how an interactive session ends up with a
     // mangled TTY on exit.
     let error = exec_replacing(&line);
-    Err(format!("could not run {}: {error}", line.join(" ")))
+    Err(CliError::total_failure(format!(
+        "could not run {}: {error}",
+        line.join(" ")
+    )))
+}
+
+/// The exit code of a `sessions` listing over `hosts` hosts, `unreachable` of
+/// which could not be asked.
+///
+/// Exit 3 only when the listing reached no host, the rule `jobs` uses and the CLI spec
+/// and `automation.md` state. A host that answered "no sessions" is an answer:
+/// this used to exit 3 whenever any host was down and nothing was listed, so
+/// one idle host beside one switched-off host read as a listing that failed
+/// outright, while `jobs` over the same fleet exited 0 and counted the down
+/// host in `summary.unreachable`.
+const fn sessions_exit_code(hosts: usize, unreachable: usize) -> ExitCode {
+    if hosts > 0 && unreachable >= hosts {
+        ExitCode::TotalFailure
+    } else {
+        ExitCode::Success
+    }
 }
 
 /// `spacedeck sessions`.
@@ -173,8 +289,9 @@ pub async fn list(
     cli: &crate::Cli,
     args: &SessionsArgs,
     hosts: &[Host],
-) -> Result<ExitCode, String> {
-    let transport = crate::transport_for(cli)?;
+) -> Result<ExitCode, CliError> {
+    let (config, _) = crate::load(cli)?;
+    let transport = crate::transport(&config, false);
     let client = JobClient::new(&transport);
 
     // The sweep is the core's, and it fans out there: one host at a time made
@@ -183,7 +300,7 @@ pub async fn list(
     // with one down took 3.8s. The order of the results is unchanged, because
     // the fan-out keeps the hosts' order.
     let sweep =
-        spacedeck::ops::sessions(&client, hosts, crate::job_cmds::DEFAULT_PROBE_CONCURRENCY).await;
+        spacedeck::ops::sessions(&client, hosts, config.defaults.max_concurrent.max(1)).await;
     let rows: Vec<(String, Session)> = sweep
         .sightings
         .into_iter()
@@ -194,13 +311,17 @@ pub async fn list(
     // Counted whether or not they are shown, so the footer can say what was
     // left out rather than letting a filtered view read as an empty fleet.
     let hidden = sweep.exited;
+    let code = sessions_exit_code(hosts.len(), unreachable);
 
     if cli.json {
         println!(
             "{}",
             serde_json::json!({
                 "schema": spacedeck::contract::SCHEMA,
-                "ok": true,
+                // The body agrees with the exit code, as `jobs` and the
+                // `Envelope` verbs do: no host answered is not an
+                // empty, complete listing.
+                "ok": code == ExitCode::Success,
                 "command": "sessions",
                 "results": rows.iter().map(|(host, s)| serde_json::json!({
                     "host": host,
@@ -219,7 +340,9 @@ pub async fn list(
             })
         );
     } else {
-        if rows.is_empty() {
+        // As for `jobs`: when no host answered there is no empty listing to
+        // report, only the unreachable line below.
+        if rows.is_empty() && code == ExitCode::Success {
             // Saying a bare "no sessions" to somebody who has just left a
             // zellij session behind is telling them the wrong thing: the
             // sessions are there, they have exited, and the flag that shows
@@ -257,14 +380,20 @@ pub async fn list(
             println!("{unreachable} host(s) unreachable; their sessions are not listed");
         }
     }
-    // `hidden` counts here as something found. Otherwise a fleet where the one
-    // reachable host holds only exited sessions would newly report total
-    // failure purely because the default view filtered its rows away.
-    Ok(if unreachable > 0 && rows.is_empty() && hidden == 0 {
-        ExitCode::TotalFailure
-    } else {
-        ExitCode::Success
-    })
+    Ok(code)
+}
+
+/// The refusal for a session target whose host half names no host here.
+///
+/// Classified as `unknown_host` with the host, as `shell` and the host-set
+/// resolver already answered for the same mistake: the session verbs
+/// used to say it with no code at all.
+fn not_in_host_set(host: &str) -> CliError {
+    CliError::usage(format!(
+        "{host} is not in the host set; `spacedeck config hosts` lists what is"
+    ))
+    .with_code(spacedeck::contract::ErrorCode::UnknownHost)
+    .with_host(host)
 }
 
 /// Finds the host and backend a named session lives on.
@@ -278,14 +407,14 @@ async fn locate(
     host_name: &str,
     session_name: &str,
     hint: Option<Backend>,
-) -> Result<(Host, Backend), String> {
+) -> Result<(Host, Backend), CliError> {
     let host = hosts
         .iter()
         .find(|h| h.name == host_name)
-        .ok_or_else(|| format!("{host_name} is not in the host set"))?;
-    let backend = spacedeck::ops::locate_session(client, host, session_name, hint)
-        .await
-        .map_err(|e| e.message)?;
+        .ok_or_else(|| not_in_host_set(host_name))?;
+    // The seam's own class, not its sentence: a session that is not there
+    // is `not_found` on that host — the caller's error, exit 2.
+    let backend = spacedeck::ops::locate_session(client, host, session_name, hint).await?;
     Ok((host.clone(), backend))
 }
 
@@ -303,9 +432,8 @@ fn backend_hint(raw: Option<&str>) -> Result<Option<Backend>, String> {
 /// # Errors
 ///
 /// A malformed target, an unknown session, or a transport failure.
-pub async fn peek(cli: &crate::Cli, args: &PeekArgs, hosts: &[Host]) -> Result<ExitCode, String> {
-    let (host_name, session_name) =
-        session::split_target(&args.target).map_err(|e| e.to_string())?;
+pub async fn peek(cli: &crate::Cli, args: &PeekArgs, hosts: &[Host]) -> Result<ExitCode, CliError> {
+    let (host_name, session_name) = session::split_target(&args.target)?;
     let hint = backend_hint(args.backend.as_deref())?;
     let transport = crate::transport_for(cli)?;
     let client = JobClient::new(&transport);
@@ -313,8 +441,7 @@ pub async fn peek(cli: &crate::Cli, args: &PeekArgs, hosts: &[Host]) -> Result<E
 
     let pane = client
         .peek(&host, backend, session_name, args.lines)
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
     emit(cli, host_name, session_name, backend, &pane);
     Ok(ExitCode::Success)
 }
@@ -333,9 +460,8 @@ pub async fn watch_session(
     cli: &crate::Cli,
     args: &WatchSessionArgs,
     hosts: &[Host],
-) -> Result<ExitCode, String> {
-    let (host_name, session_name) =
-        session::split_target(&args.target).map_err(|e| e.to_string())?;
+) -> Result<ExitCode, CliError> {
+    let (host_name, session_name) = session::split_target(&args.target)?;
     let hint = backend_hint(args.backend.as_deref())?;
     let transport = crate::transport_for(cli)?;
     let client = JobClient::new(&transport);
@@ -355,15 +481,7 @@ pub async fn watch_session(
             // nothing left to read.
             Err(error) => {
                 if cli.json {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "schema": spacedeck::contract::SCHEMA,
-                            "type": "summary",
-                            "ok": false,
-                            "error": error.to_string(),
-                        })
-                    );
+                    emit_json(&WatchSessionEvent::error(error.to_string()));
                 } else {
                     eprintln!("spacedeck: {error}");
                 }
@@ -379,15 +497,7 @@ pub async fn watch_session(
             () = tokio::time::sleep(WATCH_INTERVAL) => {}
             _ = tokio::signal::ctrl_c() => {
                 if cli.json {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "schema": spacedeck::contract::SCHEMA,
-                            "type": "summary",
-                            "ok": false,
-                            "summary": { "total": 1, "cancelled": 1 },
-                        })
-                    );
+                    emit_json(&WatchSessionEvent::cancelled());
                 }
                 return Ok(ExitCode::Cancelled);
             }
@@ -402,17 +512,7 @@ pub async fn watch_session(
 /// replacement characters turns a readable screen into rubble.
 fn emit(cli: &crate::Cli, host: &str, name: &str, backend: Backend, pane: &[u8]) {
     if cli.json {
-        println!(
-            "{}",
-            serde_json::json!({
-                "schema": spacedeck::contract::SCHEMA,
-                "type": "pane",
-                "host": host,
-                "session": name,
-                "backend": backend.as_str(),
-                "text": String::from_utf8_lossy(pane),
-            })
-        );
+        emit_json(&WatchSessionEvent::pane(host, name, backend, pane));
     } else if pane.is_empty() {
         // A pane can genuinely be blank — a fresh shell that has printed
         // nothing dumps zero bytes, and zellij says so too. Printing nothing at
@@ -425,6 +525,14 @@ fn emit(cli: &crate::Cli, host: &str, name: &str, backend: Backend, pane: &[u8])
         let _ = out.write_all(pane);
         let _ = out.write_all(b"\n");
         let _ = out.flush();
+    }
+}
+
+/// Prints one watch-session event as one NDJSON record.
+fn emit_json(event: &WatchSessionEvent) {
+    match serde_json::to_string(&event) {
+        Ok(text) => println!("{text}"),
+        Err(error) => eprintln!("spacedeck: could not serialise a watch-session event: {error}"),
     }
 }
 
@@ -444,7 +552,7 @@ pub async fn attach(
     cli: &crate::Cli,
     args: &AttachArgs,
     hosts: &[Host],
-) -> Result<ExitCode, String> {
+) -> Result<ExitCode, CliError> {
     let transport = crate::transport_for(cli)?;
     let client = JobClient::new(&transport);
 
@@ -457,9 +565,9 @@ pub async fn attach(
     let host = hosts
         .iter()
         .find(|h| h.name == host_name)
-        .ok_or_else(|| format!("{host_name} is not in the host set"))?;
+        .ok_or_else(|| not_in_host_set(host_name))?;
 
-    let sessions = client.sessions(host).await.map_err(|e| e.to_string())?;
+    let sessions = client.sessions(host).await?;
     // An exited session is not somewhere to attach; offering it would produce a
     // command that fails for a reason the listing already knew.
     let attachable: Vec<&Session> = sessions.iter().filter(|s| !s.exited).collect();
@@ -468,13 +576,16 @@ pub async fn attach(
         None => attachable.first().copied(),
     };
     let Some(target) = chosen else {
+        // The host answered and has no such session: `not_found`, naming the
+        // host. Nothing ran, so it is the caller's error — exit 2.
         return Err(match wanted {
-            Some(name) => session::SessionError::NoSuchSession {
+            Some(name) => CliError::from(session::SessionError::NoSuchSession {
                 name: name.to_owned(),
                 host: host_name.to_owned(),
+            }),
+            None => {
+                CliError::not_found(format!("no live session on {host_name}")).with_host(host_name)
             }
-            .to_string(),
-            None => format!("no live session on {host_name}"),
         });
     };
 
@@ -500,9 +611,10 @@ pub async fn attach(
             })
         );
     } else if !args.exec {
-        // Rendered so it can be pasted: a session or host name with a space in
-        // it would otherwise print as two arguments.
-        println!("{}", spacedeck::render::sh_display(&line));
+        // Rendered so it can be pasted into the person's own shell, which may
+        // be fish rather than sh: the remote element carries quotes and, for
+        // some names, backslashes, exactly where the two grammars differ.
+        println!("{}", session::attach_display(&line));
     }
 
     if args.exec {
@@ -510,7 +622,10 @@ pub async fn attach(
         // outright. Anything less — a child, a pipe — is how an attach ends up
         // with a mangled TTY on exit.
         let error = exec_replacing(&line);
-        return Err(format!("could not run {}: {error}", line.join(" ")));
+        return Err(CliError::total_failure(format!(
+            "could not run {}: {error}",
+            session::attach_display(&line)
+        )));
     }
     Ok(ExitCode::Success)
 }
@@ -536,8 +651,23 @@ fn exec_replacing(argv: &[String]) -> std::io::Error {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use super::backend_hint;
+    use super::{backend_hint, sessions_exit_code, WatchSessionEvent};
+    use crate::ExitCode;
     use spacedeck::session::Backend;
+
+    /// And the `jobs` rule: only a listing that reached no host failed.
+    /// A host that answered with nothing is an answer, even beside one that
+    /// could not be asked.
+    #[test]
+    fn a_sessions_listing_fails_only_when_it_reached_no_host() {
+        assert_eq!(sessions_exit_code(2, 2), ExitCode::TotalFailure);
+        assert_eq!(sessions_exit_code(1, 1), ExitCode::TotalFailure);
+        // One host answered "no sessions", one was down: partial, still 0,
+        // with the down host counted in `summary.unreachable`.
+        assert_eq!(sessions_exit_code(2, 1), ExitCode::Success);
+        assert_eq!(sessions_exit_code(2, 0), ExitCode::Success);
+        assert_eq!(sessions_exit_code(0, 0), ExitCode::Success);
+    }
 
     /// The hint is optional, and a name that is not a backend is refused rather
     /// than ignored: a typo that silently meant "look everywhere" would peek at
@@ -550,5 +680,79 @@ mod tests {
         let error = backend_hint(Some("screeen")).unwrap_err();
         assert!(error.contains("screeen"), "{error}");
         assert!(error.contains("not a known session backend"), "{error}");
+    }
+
+    #[test]
+    fn pane_event_preserves_the_existing_wire_fields_and_bytes_as_text() {
+        let event = WatchSessionEvent::pane("edge", "dev", Backend::Zellij, b"ok\n\xff");
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "schema": spacedeck::contract::SCHEMA,
+                "type": "pane",
+                "host": "edge",
+                "session": "dev",
+                "backend": "zellij",
+                "text": "ok\n�",
+            })
+        );
+
+        let wire = serde_json::to_string(&event).unwrap();
+        assert!(!wire.contains('\n'), "pane events are one NDJSON record");
+        assert_eq!(
+            serde_json::from_str::<WatchSessionEvent>(&wire).unwrap(),
+            event
+        );
+    }
+
+    #[test]
+    fn read_error_summary_preserves_error_without_a_synthetic_counts_object() {
+        let event = WatchSessionEvent::error("session ended");
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "schema": spacedeck::contract::SCHEMA,
+                "type": "summary",
+                "ok": false,
+                "error": "session ended",
+            })
+        );
+        assert!(value.get("summary").is_none());
+        let wire = serde_json::to_string(&event).unwrap();
+        assert!(
+            !wire.contains('\n'),
+            "error summaries are one NDJSON record"
+        );
+        assert_eq!(
+            serde_json::from_str::<WatchSessionEvent>(&wire).unwrap(),
+            event
+        );
+    }
+
+    #[test]
+    fn cancellation_summary_preserves_the_existing_counts_object() {
+        let event = WatchSessionEvent::cancelled();
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "schema": spacedeck::contract::SCHEMA,
+                "type": "summary",
+                "ok": false,
+                "summary": { "total": 1, "cancelled": 1 },
+            })
+        );
+        assert!(value.get("error").is_none());
+        let wire = serde_json::to_string(&event).unwrap();
+        assert!(
+            !wire.contains('\n'),
+            "cancellation summaries are one NDJSON record"
+        );
+        assert_eq!(
+            serde_json::from_str::<WatchSessionEvent>(&wire).unwrap(),
+            event
+        );
     }
 }

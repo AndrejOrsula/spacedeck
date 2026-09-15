@@ -79,6 +79,14 @@ pub enum Allowlist {
     Bypassed,
 }
 
+/// What the command line appends to a [`HostSetError::UnknownHost`] refusal.
+///
+/// Kept beside the error rather than in its message: the override exists on
+/// one face only, and the faces that have none must not advertise it.
+/// A constant rather than a copy in the CLI, so the flag's name is spelled in
+/// one place.
+pub const UNKNOWN_HOST_OVERRIDE_HINT: &str = "pass --unsafe-any-host to override";
+
 /// Errors produced while resolving a host-set expression.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum HostSetError {
@@ -128,10 +136,14 @@ pub enum HostSetError {
     },
     /// A host resolved by the expression is not in the inventory allowlist.
     ///
-    /// Two different mistakes end here and the message serves both: a typo,
-    /// which the hint answers, and a host that is deliberately outside the
-    /// inventory, which the override answers.
-    #[error("host {host:?} is not in the inventory{hint}; pass --unsafe-any-host to override")]
+    /// Two different mistakes end here: a typo, which the hint answers, and a
+    /// host that is deliberately outside the inventory. Only the command line
+    /// has an answer to the second — `--unsafe-any-host` — so the message
+    /// does not name it: the MCP and HTTP faces have no override, and an agent
+    /// told to pass a flag its face does not have retries in a loop or asks a
+    /// person to relaunch with a flag that changes nothing. The
+    /// command line appends [`UNKNOWN_HOST_OVERRIDE_HINT`] itself.
+    #[error("host {host:?} is not in the inventory{hint}")]
     UnknownHost {
         /// The host that is not in the inventory.
         host: String,
@@ -1105,7 +1117,7 @@ mod tests {
             .to_string();
         assert_eq!(
             message,
-            "host \"qeuue1\" is not in the inventory (did you mean \"queue1\"?); pass --unsafe-any-host to override"
+            "host \"qeuue1\" is not in the inventory (did you mean \"queue1\"?)"
         );
     }
 
@@ -1114,10 +1126,7 @@ mod tests {
         let message = HostSet::resolve("stranger", &FakeCatalog, Allowlist::Enforced)
             .expect_err("stranger is not a host")
             .to_string();
-        assert_eq!(
-            message,
-            "host \"stranger\" is not in the inventory; pass --unsafe-any-host to override"
-        );
+        assert_eq!(message, "host \"stranger\" is not in the inventory");
     }
 
     #[test]

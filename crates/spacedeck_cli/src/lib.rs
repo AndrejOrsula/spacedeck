@@ -12,22 +12,29 @@
 //! written to be read, not parsed. The library target is what buys the page its
 //! source of truth; `src/main.rs` is the thin shim that calls [`run`].
 //!
-//! Nothing else here is public. [`Cli`]'s fields are private, so the argument
+//! Besides [`run`], [`Cli`] and the [`schema`], [`parse_from`] is public, so the
+//! documentation tests read an example exactly as the binary does. [`Cli`]'s fields are private, so the argument
 //! structs stay crate-internal even though clap builds a `Command` from them.
 
 mod completions;
 mod config_file;
 mod doctor;
+#[cfg(test)]
+mod documented_examples;
+mod error;
 mod job_cmds;
+mod migration_cmds;
 mod output;
 mod qr;
 pub mod schema;
 mod session_cmds;
+mod workflow_cmds;
 
 use std::process::ExitCode as ProcessExitCode;
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
+use error::CliError;
 use spacedeck::audit::{AuditEntry, AuditLog, Face};
 use spacedeck::capability;
 use spacedeck::contract::{Envelope, ExitCode, HostResult, Summary};
@@ -97,12 +104,21 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Fleet snapshot: reachability, load, capacity.
+    // The two verbs share one argument struct, so each hides the flags that
+    // belong to the other: `status --help` listed `--idle`, `--procs` and
+    // `--idle-threshold`, each of which it then refused.
+    #[command(
+        mut_arg("idle", |a| a.hide(true)),
+        mut_arg("procs", |a| a.hide(true)),
+        mut_arg("idle_threshold", |a| a.hide(true))
+    )]
     Status(StatusArgs),
     /// GPU-focused view of the same data. GPU-less hosts are simply absent.
     ///
     /// A host that could not be reached is not one of them: the probe
     /// established nothing about it, so it is listed as unreachable and counted
     /// in the exit code rather than quietly dropped.
+    #[command(mut_arg("last", |a| a.hide(true)))]
     Gpus(StatusArgs),
     /// Run a command on a set of hosts.
     Run(RunArgs),
@@ -136,6 +152,9 @@ enum Command {
     Serve(ServeArgs),
     /// Attach supervision to a running gang.
     Watch(job_cmds::WatchArgs),
+    /// Acquire and use target-owned host workflow leases.
+    #[command(subcommand)]
+    Workflow(workflow_cmds::WorkflowCommand),
     /// List the terminal sessions on each host.
     Sessions(session_cmds::SessionsArgs),
     /// Read a session's visible pane without attaching to it.
@@ -145,7 +164,12 @@ enum Command {
     WatchSession(session_cmds::WatchSessionArgs),
     /// Print the command that attaches a terminal to a session.
     Attach(session_cmds::AttachArgs),
-    /// Open an interactive shell on one host.
+    /// Open an interactive shell on one host, or print its `ssh` argv with `--json`.
+    ///
+    /// Without `--json` this process becomes `ssh`, whether or not standard
+    /// input is a terminal, so the exit code is `ssh`'s own — the remote
+    /// shell's, or 255 when `ssh` could not connect — and not one of
+    /// spacedeck's 0–4. Under `--json` nothing runs.
     Shell(session_cmds::ShellArgs),
     /// What was run against the fleet, newest first.
     History(HistoryArgs),
@@ -301,6 +325,15 @@ impl Command {
             Self::Tui(_) => "tui",
             Self::Serve(_) => "serve",
             Self::Watch(_) => "watch",
+            Self::Workflow(sub) => match sub {
+                workflow_cmds::WorkflowCommand::Query(_) => "workflow query",
+                workflow_cmds::WorkflowCommand::Acquire(_) => "workflow acquire",
+                workflow_cmds::WorkflowCommand::Renew(_) => "workflow renew",
+                workflow_cmds::WorkflowCommand::Fence(_) => "workflow fence",
+                workflow_cmds::WorkflowCommand::Release(_) => "workflow release",
+                workflow_cmds::WorkflowCommand::Submit(_) => "workflow submit",
+                workflow_cmds::WorkflowCommand::Copy(_) => "workflow copy",
+            },
             Self::Sessions(_) => "sessions",
             Self::Peek(_) => "peek",
             Self::WatchSession(_) => "watch-session",
@@ -319,6 +352,7 @@ impl Command {
                 ConfigCommand::Hosts { .. } => "config hosts",
                 ConfigCommand::Print => "config print",
                 ConfigCommand::Init { .. } => "config init",
+                ConfigCommand::TokenMigrationPlan(_) => "config token-migration-plan",
             },
             Self::Plans(sub) => match sub {
                 PlansCommand::List => "plans list",
@@ -376,7 +410,7 @@ struct RunArgs {
     ///
     /// The reference is the largest fold, ties going to the one that exited 0;
     /// every other fold is a unified diff against it under its rangeset. The
-    /// drift verb: `run @work --diff -- cat /etc/os-release` prints the host
+    /// drift verb: `run --diff @work -- cat /etc/os-release` prints the host
     /// that differs and nothing else. Under `--json` the envelope carries
     /// `reference` and `diffs`.
     #[arg(long, conflicts_with = "stream")]
@@ -426,9 +460,10 @@ struct RunArgs {
 
     /// A local shell script to run on every host, in place of a command.
     ///
-    /// `-` reads it from standard input. The text travels the way a command
-    /// does — inside the connection, in no argv on either machine — and the
-    /// script runs under `set -e`, so its first failing line is its exit
+    /// `-` reads it from standard input. The text is embedded in the rendered
+    /// remote command, so the script body can appear in process arguments.
+    /// Pass secrets with `--env` rather than embedding them in the script.
+    /// The script runs under `set -e`, so its first failing line is its exit
     /// status. Nothing is copied to the target: a script that needs files
     /// there is a `sync` profile followed by a `run`. The same ceiling as a
     /// command applies, 64 KiB, because the wire carries the whole rendered
@@ -456,10 +491,11 @@ struct RunArgs {
     env: Vec<String>,
 
     /// The host set and then the command, or only the command when `--on`
-    /// named the set. Argv is preserved exactly: everything from the first
-    /// command word on belongs to the command, so spacedeck's own flags go
-    /// before the set, as they do for `ssh`. A `--` still separates the two
-    /// when the command's first word could be mistaken for a flag.
+    /// named the set. Argv is preserved exactly from the first command word
+    /// on. `run`'s own flags may come before the set or between the set and
+    /// the command (`run @work --diff -- cat /etc/os-release`); a command whose
+    /// first word starts with a dash goes after `--`, as in
+    /// `run @work -- --version`.
     #[arg(
         value_name = "ARGV",
         trailing_var_arg = true,
@@ -473,11 +509,24 @@ struct RunArgs {
     /// on the command line.
     #[arg(skip)]
     replay_of: Option<String>,
+
+    /// Why the words of this line cannot be a `run`, when only the raw line
+    /// could tell: set by [`parse_from`], never by clap.
+    #[arg(skip)]
+    line_refusal: Option<String>,
+
+    /// Whether a `--` came before the command on a `--on` line, where clap
+    /// swallows it: set by [`parse_from`], never by clap.
+    #[arg(skip)]
+    separated: bool,
 }
 
 impl RunArgs {
     /// The host set and the command, however the line spelled them.
     fn target(&self) -> Result<(&str, &[String]), String> {
+        if let Some(refusal) = &self.line_refusal {
+            return Err(refusal.clone());
+        }
         if let Some(on) = &self.on {
             return Ok((on, &self.argv));
         }
@@ -486,16 +535,42 @@ impl RunArgs {
         let Some((set, argv)) = self.argv.split_first() else {
             return Err("nothing to run".to_owned());
         };
+        // A set that starts with a dash is a flag `run` does not have — most
+        // often a typo such as `--stram`. Taken as a host name it was refused
+        // with advice to pass `--unsafe-any-host`, and with that flag it was
+        // dialled as `--stram:22`.
+        if set.starts_with('-') {
+            return Err(format!(
+                "{set:?} is not a flag `run` knows, and a host set cannot start with a dash; \
+                 see `spacedeck run --help` for the flags"
+            ));
+        }
         // clap swallows a `--` only when it comes before the first word; after
         // the set it is one more word, and here it means what it always means.
         let argv = match argv.first() {
             Some(word) if word == "--" => &argv[1..],
+            // `parse_from` has already lifted every `run` flag that followed
+            // the set, so a dash here is a word spacedeck does not know. Sent
+            // on, a misspelt `--dif` would reach the remote shell, which is
+            // exactly what closes: a command that starts with a
+            // dash says so with `--`.
+            Some(word) if word.starts_with('-') => {
+                return Err(dash_command_refusal(word, set));
+            }
             _ => argv,
         };
         if argv.is_empty() && self.script.is_none() {
+            let example = if set.starts_with(['@', '%']) || set.contains('[') {
+                set
+            } else {
+                // A bare word may itself have been meant as the command
+                // (`run uptime`), and echoing it back as both halves read as
+                // `spacedeck run uptime uptime`.
+                "<set>"
+            };
             return Err(format!(
                 "nothing to run: `{set}` names the hosts, and the command comes after it, \
-                 as in `spacedeck run {set} uptime`"
+                 as in `spacedeck run {example} uptime`"
             ));
         }
         Ok((set, argv))
@@ -554,6 +629,9 @@ struct TuiArgs {
     remote: Option<String>,
 
     /// Bearer token for `--remote`. Prefer `SPACEDECK_SERVE_TOKEN`.
+    ///
+    /// Given both ways with different values, this is refused rather than
+    /// guessed: the variable may hold a local server's token.
     #[arg(long, value_name = "TOKEN")]
     token: Option<String>,
 }
@@ -568,7 +646,8 @@ struct ServeArgs {
     /// Bearer token every request must carry.
     ///
     /// Prefer `SPACEDECK_SERVE_TOKEN`: an argument is visible in
-    /// `/proc/<pid>/cmdline` to every other user on the machine.
+    /// `/proc/<pid>/cmdline` to every other user on the machine. Both
+    /// given with different values is refused, not resolved.
     #[arg(long, value_name = "TOKEN")]
     token: Option<String>,
 
@@ -617,7 +696,7 @@ struct StatusArgs {
     #[arg(long = "on", value_name = "SET", default_value = "@all")]
     on_flag: String,
 
-    /// The host set as the first word instead of `--on`: `spacedeck status @work`.
+    /// The host set as the first word instead of `--on`, such as `@work`.
     #[arg(value_name = "SET", conflicts_with = "on_flag")]
     set: Option<String>,
 
@@ -690,8 +769,12 @@ struct StatusArgs {
 #[derive(Debug, Args)]
 struct WakeArgs {
     /// Host-set expression naming the hosts to wake. Each needs a `mac`.
-    #[arg(value_name = "SET")]
-    set: String,
+    #[arg(value_name = "SET", required_unless_present = "on")]
+    set: Option<String>,
+
+    /// The same host set as a flag, as every other set-taking verb takes it.
+    #[arg(long, value_name = "SET", conflicts_with = "set")]
+    on: Option<String>,
 
     /// Hosts to relay the packet through, as a host-set expression, when
     /// this machine is not on the targets' LAN.
@@ -815,6 +898,8 @@ enum ConfigCommand {
         #[arg(long)]
         write: bool,
     },
+    /// Scan the complete legacy token authority set and print a read-only migration plan.
+    TokenMigrationPlan(migration_cmds::MigrationArgs),
 }
 
 /// Parses the command line, runs the command, and returns the process's exit
@@ -824,7 +909,10 @@ enum ConfigCommand {
 /// mapping so that `src/main.rs` can be a single call.
 #[must_use]
 pub fn run() -> ProcessExitCode {
-    let mut cli = Cli::parse();
+    let mut cli = match parse_from(std::env::args_os()) {
+        Ok(cli) => cli,
+        Err(error) => error.exit(),
+    };
     if cli.command.is_none() {
         // Both ends: a cockpit whose keys arrive from a pipe reads nothing and
         // never quits, and `echo | spacedeck` is a script asking for help.
@@ -854,12 +942,273 @@ pub fn run() -> ProcessExitCode {
     ProcessExitCode::from(u8::try_from(i32::from(code)).unwrap_or(2))
 }
 
+/// Parses a command line, reading `run`'s own flags wherever the design lets them be.
+///
+/// `run` takes its host set as the first word, and the command as the words
+/// after it, with `trailing_var_arg` so the command's argv is preserved
+/// exactly. That made every spacedeck flag written after the set part of the
+/// remote command: the documented drift example `run @work --diff -- cat …`
+/// sent `--diff --` to the hosts, and `run nas --json uptime` gave an agent
+/// prose while the fleet ran `--json uptime`. Every other verb accepts a
+/// trailing `--json`, so the placement was a trap rather than a convention.
+///
+/// The design is the rule: the words between the set and the command that
+/// are `run`'s own flags (with their values) are spacedeck's, and the command
+/// starts at the first word that is not one of them, or after `--`. The
+/// line is re-parsed with those flags moved before the set, so clap applies
+/// every conflict, value parser and error exactly as it would have there.
+/// A word that starts with a dash and is not a `run` flag is left in place,
+/// where `RunArgs::target` refuses it, because a command beginning with a
+/// dash is written after `--`.
+///
+/// `--on` is not lifted: with a set already given it would name a second one.
+///
+/// # Errors
+///
+/// clap's own error for the line, which the caller prints and exits with.
+pub fn parse_from<I, T>(raw: I) -> Result<Cli, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let raw: Vec<std::ffi::OsString> = raw.into_iter().map(Into::into).collect();
+    let cli = Cli::try_parse_from(&raw)?;
+    let Some(Command::Run(args)) = &cli.command else {
+        return Ok(cli);
+    };
+    let refusal = unseparated_dash_after_on(&raw, args);
+    let separated_on = args.on.is_some() && word_before_command(&raw, args) == Some("--");
+    let mut cli = match hoisted_run_line(&raw, args) {
+        Some(Hoisted {
+            line,
+            value_took_command,
+        }) => {
+            let mut cli = Cli::try_parse_from(line)?;
+            if let Some(Command::Run(args)) = &cli.command {
+                // Only a refusal when that value left nothing to run: `run nas
+                // --timeout uptime` read `uptime` as the timeout.
+                let empty = args.argv.len() <= 1 && args.script.is_none();
+                if let (true, Some((flag, value))) = (empty, value_took_command) {
+                    let refusal = format!(
+                        "{flag} took {value:?} as its value, so nothing is left to run; give \
+                         {flag} its value first, as in `spacedeck run {} {flag} 30s {value}`",
+                        args.argv.first().map_or("<set>", String::as_str)
+                    );
+                    if let Some(Command::Run(args)) = &mut cli.command {
+                        args.line_refusal = Some(refusal);
+                    }
+                }
+            }
+            cli
+        }
+        None => cli,
+    };
+    if let Some(Command::Run(args)) = &mut cli.command {
+        if let Some(refusal) = refusal {
+            args.line_refusal = Some(refusal);
+        }
+        args.separated |= separated_on;
+    }
+    Ok(cli)
+}
+
+/// For a `run` line, the command it would send, or why it is refused.
+///
+/// `None` for every other verb. Public, and hidden from the API docs, so the
+/// documentation test can check an example the way the binary reads it —
+/// flags lifted and a dash command refused — instead of re-deriving the rule.
+///
+/// # Errors
+///
+/// The refusal [`RunArgs::target`] would give.
+#[doc(hidden)]
+#[must_use]
+pub fn run_payload(cli: &Cli) -> Option<Result<Vec<String>, String>> {
+    match &cli.command {
+        Some(Command::Run(args)) => Some(args.target().map(|(_, command)| command.to_vec())),
+        _ => None,
+    }
+}
+
+/// `run --on <set> --dif uptime`: the refusal for a dash command with no `--`.
+///
+/// clap swallows the `--` in `run --on nas -- --dif`, so after parsing the two
+/// lines have the same `argv` and only the raw line can tell them apart: the
+/// word just before the command is `--` or it is not. Without this, the `--on`
+/// spelling sent a misspelt flag to the hosts that the first-word spelling
+/// refuses.
+fn unseparated_dash_after_on(raw: &[std::ffi::OsString], args: &RunArgs) -> Option<String> {
+    let on = args.on.as_deref()?;
+    let first = args.argv.first().filter(|word| word.starts_with('-'))?;
+    if word_before_command(raw, args) == Some("--") {
+        return None;
+    }
+    Some(dash_command_refusal(first, on))
+}
+
+/// The raw word just before `run`'s trailing words, when it is text.
+fn word_before_command<'a>(raw: &'a [std::ffi::OsString], args: &RunArgs) -> Option<&'a str> {
+    raw.len()
+        .checked_sub(args.argv.len() + 1)
+        .and_then(|index| raw.get(index))
+        .and_then(|word| word.to_str())
+}
+
+/// The sentence for a word that starts with a dash where the command begins.
+fn dash_command_refusal(word: &str, set: &str) -> String {
+    if word == "--on" || word.starts_with("--on=") {
+        return format!("--on names the host set, and `{set}` already did; drop one of them");
+    }
+    format!(
+        "{word:?} is not a flag `run` knows; a command that starts with a dash goes \
+         after `--`, as in `spacedeck run {set} -- {word}`"
+    )
+}
+
+/// A `run` line with its flags lifted in front of the set.
+struct Hoisted {
+    /// The rewritten command line.
+    line: Vec<std::ffi::OsString>,
+    /// The value-taking flag, and the value, when that value was the last word.
+    value_took_command: Option<(String, String)>,
+}
+
+/// The command line with `run`'s flags moved from after the set to before it,
+/// or `None` when there are none there to move.
+fn hoisted_run_line(raw: &[std::ffi::OsString], args: &RunArgs) -> Option<Hoisted> {
+    if args.on.is_some() {
+        return None;
+    }
+    let (set, rest) = args.argv.split_first()?;
+    if set.starts_with('-') {
+        return None;
+    }
+    let flags = run_flag_words(rest);
+    let taken = flags.last().map_or(0, |flag| flag.end);
+    if taken == 0 {
+        return None;
+    }
+    // `argv` is the tail of the raw line: `trailing_var_arg` takes every word
+    // to the end. Anything else — a word that did not survive as UTF-8, say —
+    // is left for the original parse to answer.
+    let prefix_len = raw.len().checked_sub(args.argv.len())?;
+    let (prefix, tail) = raw.split_at(prefix_len);
+    if tail
+        .iter()
+        .zip(&args.argv)
+        .any(|(raw, word)| raw.to_str() != Some(word.as_str()))
+    {
+        return None;
+    }
+    let mut line = prefix.to_vec();
+    // `run -- nas --json uptime`: clap swallowed the `--` before the set, and
+    // the lifted flags must not land after it.
+    if line.last().is_some_and(|word| word == "--") {
+        line.pop();
+    }
+    for flag in &flags {
+        let words = &rest[flag.start..flag.end];
+        // A switch given on both sides (`run --json nas --json uptime`) is
+        // one request, and clap would refuse the second copy.
+        if !flag.takes_value && words.len() == 1 && line.iter().any(|w| w == words[0].as_str()) {
+            continue;
+        }
+        line.extend(words.iter().map(Into::into));
+    }
+    line.push(set.into());
+    line.extend(rest[taken..].iter().map(Into::into));
+    let value_took_command = flags
+        .last()
+        .filter(|flag| flag.takes_value && flag.end - flag.start == 2 && flag.end == rest.len())
+        .map(|flag| (rest[flag.start].clone(), rest[flag.start + 1].clone()));
+    Some(Hoisted {
+        line,
+        value_took_command,
+    })
+}
+
+/// One `run` flag found after the set: the words it spans in the slice.
+struct FlagWords {
+    start: usize,
+    end: usize,
+    takes_value: bool,
+}
+
+/// The leading words of `words` that are `run`'s own flags and their values.
+///
+/// Read from clap's own description of `run` and of the global flags, so a flag
+/// added to [`RunArgs`] is recognised here without a second list to forget.
+fn run_flag_words(words: &[String]) -> Vec<FlagWords> {
+    use clap::CommandFactory as _;
+
+    let mut root = Cli::command();
+    root.build();
+    let Some(run) = root.find_subcommand("run") else {
+        return Vec::new();
+    };
+    // (long name, short name, takes a value), for every flag but `--on`.
+    let flags: Vec<(Option<&str>, Option<char>, bool)> = run
+        .get_arguments()
+        .chain(root.get_arguments().filter(|arg| arg.is_global_set()))
+        .filter(|arg| !arg.is_positional() && arg.get_id() != "on")
+        .map(|arg| {
+            (
+                arg.get_long(),
+                arg.get_short(),
+                arg.get_action().takes_values(),
+            )
+        })
+        .collect();
+    let mut found = Vec::new();
+    let mut index = 0;
+    while let Some(word) = words.get(index) {
+        let takes_value = if let Some(long) = word.strip_prefix("--") {
+            let (name, inline) = match long.split_once('=') {
+                Some((name, _)) => (name, true),
+                None => (long, false),
+            };
+            match flags
+                .iter()
+                .find(|(l, _, _)| !name.is_empty() && *l == Some(name))
+            {
+                Some((_, _, takes)) => *takes && !inline,
+                None => break,
+            }
+        } else if let Some(short) = word.strip_prefix('-') {
+            let mut chars = short.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) => match flags.iter().find(|(_, s, _)| *s == Some(c)) {
+                    Some((_, _, takes)) => *takes,
+                    None => break,
+                },
+                _ => break,
+            }
+        } else {
+            break;
+        };
+        let end = (index + if takes_value { 2 } else { 1 }).min(words.len());
+        found.push(FlagWords {
+            start: index,
+            end,
+            takes_value,
+        });
+        index = end;
+    }
+    found
+}
+
+/// Runs the command and turns its failure into the process's answer.
+///
+/// The exit code is the error's own class, and the `--json` envelope carries
+/// the classification the MCP and HTTP faces already send — `code`, `host`,
+/// `retryable` — each omitted when the failing operation did not name one.
+/// The sentence is unchanged either way.
 async fn dispatch(cli: Cli) -> ExitCode {
     match run_command(&cli).await {
         Ok(code) => code,
-        Err(message) => {
+        Err(error) => {
             if cli.json {
-                let body = serde_json::json!({
+                let mut body = serde_json::json!({
                     "schema": spacedeck::contract::SCHEMA,
                     "ok": false,
                     // Named here as well as on the success envelope. An agent
@@ -867,13 +1216,22 @@ async fn dispatch(cli: Cli) -> ExitCode {
                     // right and lost it exactly when they did not, which is
                     // the case worth being able to attribute.
                     "command": cli.command.as_ref().map_or("spacedeck", Command::name),
-                    "error": message,
+                    "error": error.message,
                 });
+                if let Some(code) = error.code {
+                    body["code"] = serde_json::json!(code);
+                }
+                if let Some(host) = error.host {
+                    body["host"] = serde_json::json!(host);
+                }
+                if let Some(retryable) = error.retryable {
+                    body["retryable"] = serde_json::json!(retryable);
+                }
                 println!("{body}");
             } else {
-                eprintln!("spacedeck: {message}");
+                eprintln!("spacedeck: {}", error.message);
             }
-            ExitCode::Usage
+            error.exit
         }
     }
 }
@@ -898,11 +1256,11 @@ fn counted_verb<'a>(cli: &'a Cli, command: &'a Command) -> Option<&'a str> {
     })
 }
 
-async fn run_command(cli: &Cli) -> Result<ExitCode, String> {
+async fn run_command(cli: &Cli) -> Result<ExitCode, CliError> {
     // `run()` fills this in before dispatch, so `None` here means the caller
     // built a `Cli` by hand and left it out.
     let Some(command) = &cli.command else {
-        return Err("no command".to_owned());
+        return Err("no command".to_owned().into());
     };
     if let Some(verb) = counted_verb(cli, command) {
         note_usage(cli, verb);
@@ -912,24 +1270,27 @@ async fn run_command(cli: &Cli) -> Result<ExitCode, String> {
         Command::Gpus(args) => cmd_status(cli, args, true).await,
         Command::Run(args) => cmd_run(cli, args).await,
         Command::Ping(args) => cmd_ping(cli, args).await,
-        Command::Submit(args) => cmd_submit(cli, args).await,
+        Command::Submit(args) => Box::pin(cmd_submit(cli, args)).await,
         Command::Jobs(args) => {
             let (config, _) = load(cli)?;
             let hosts = hosts_matching(cli, args.on())?;
             cmd_jobs(cli, args, &hosts, &config).await
         }
         Command::Job(args) => {
+            let (config, _) = load(cli)?;
             let hosts = hosts_matching(cli, &args.on)?;
-            job_cmds::show(cli, args, &hosts).await
+            job_cmds::show(cli, args, &hosts, config.defaults.max_concurrent).await
         }
         Command::Logs(args) => {
+            let (config, _) = load(cli)?;
             let hosts = hosts_matching(cli, &args.on)?;
-            job_cmds::logs(cli, args, &hosts).await
+            job_cmds::logs(cli, args, &hosts, config.defaults.max_concurrent).await
         }
         Command::Tail(args) => cmd_tail(cli, args).await,
         Command::Cancel(args) => {
+            let (config, _) = load(cli)?;
             let hosts = hosts_matching(cli, &args.on)?;
-            let code = job_cmds::cancel(cli, args, &hosts).await?;
+            let code = job_cmds::cancel(cli, args, &hosts, config.defaults.max_concurrent).await?;
             record_action(
                 "cancel",
                 &args.on,
@@ -940,13 +1301,14 @@ async fn run_command(cli: &Cli) -> Result<ExitCode, String> {
             Ok(code)
         }
         Command::Resume(args) => {
-            let (config, _) = load(cli)?;
-            let hosts = exec_hosts_matching(cli, &args.on)?;
-            let resolve = |expression: &str| exec_hosts_matching(cli, expression);
-            let code = job_cmds::resume(cli, args, &hosts, &config, &resolve).await?;
+            let (config, inventory) = load(cli)?;
+            let hosts = exec_hosts_matching(cli, args.search_expression())?;
+            let resolve = exec_resolver(cli);
+            let code =
+                job_cmds::resume(cli, args, &hosts, &config, inventory.hosts(), &resolve).await?;
             record_action(
                 "resume",
-                &args.on,
+                args.search_expression(),
                 &hosts,
                 vec![args.manifest_id.clone()],
                 args.plan,
@@ -962,12 +1324,13 @@ async fn run_command(cli: &Cli) -> Result<ExitCode, String> {
             record_action("watch", &args.on, &hosts, vec![args.gang_id.clone()], false);
             Ok(code)
         }
+        Command::Workflow(command) => workflow_cmds::run(cli, command).await,
         Command::Sessions(_) | Command::Peek(_) | Command::WatchSession(_) | Command::Attach(_) => {
             run_session_command(cli).await
         }
         Command::Sync(args) => {
             let (config, _) = load(cli)?;
-            let resolve = |expression: &str| hosts_matching(cli, expression);
+            let resolve = read_resolver(cli);
             let (code, placement) = job_cmds::sync(cli, args, &config, &resolve).await?;
             // The profile's own endpoint when no `--on` narrowed it, which is
             // what actually received the transfer. Recording `<profile>` and no
@@ -986,13 +1349,13 @@ async fn run_command(cli: &Cli) -> Result<ExitCode, String> {
         Command::Fetch(args) => cmd_fetch(cli, args).await,
         Command::Shell(_) => run_session_command(cli).await,
         Command::History(args) => cmd_history_or_replay(cli, args).await,
-        Command::Usage(args) => cmd_usage(cli, args),
-        Command::Ledger(args) => cmd_ledger(cli, args),
+        Command::Usage(args) => cmd_usage(cli, args).await,
+        Command::Ledger(args) => cmd_ledger(cli, args).await,
         Command::Doctor(args) => doctor::run(cli, args).await,
         Command::Wake(args) => cmd_wake(cli, args).await,
         Command::Schema => cmd_schema(),
         Command::Config(sub) => cmd_config(cli, sub).await,
-        Command::Plans(sub) => cmd_plans(cli, sub),
+        Command::Plans(sub) => cmd_plans(cli, sub).await,
         // Deliberately does not load the inventory: a shell sources this at
         // startup, and a login must not fail because a config file is being
         // edited.
@@ -1003,11 +1366,30 @@ async fn run_command(cli: &Cli) -> Result<ExitCode, String> {
     }
 }
 
-async fn cmd_mcp(cli: &Cli, args: &McpArgs) -> Result<ExitCode, String> {
+/// Refuses `--unsafe-any-host` on a verb that serves another face.
+///
+/// The flag is global, so clap accepted it on `mcp` and `serve`, where it did
+/// nothing: the served faces have no allowlist override, by design, and a
+/// server started with it looked as if it had one. Refused as a usage error
+/// before anything is bound.
+fn refuse_unsafe_any_host(cli: &Cli, verb: &str) -> Result<(), CliError> {
+    if cli.unsafe_any_host {
+        return Err(CliError::usage(format!(
+            "--unsafe-any-host does not apply to `{verb}`: the faces it serves have no \
+             allowlist override, so every host they touch must be in the inventory"
+        ))
+        .with_code(spacedeck::contract::ErrorCode::InvalidArguments));
+    }
+    Ok(())
+}
+
+async fn cmd_mcp(cli: &Cli, args: &McpArgs) -> Result<ExitCode, CliError> {
+    refuse_unsafe_any_host(cli, "mcp")?;
     if !args.stdio {
         return Err(
             "pass --stdio; it is currently the only transport, and HTTP lives in `serve`"
-                .to_owned(),
+                .to_owned()
+                .into(),
         );
     }
     let (config, inventory) = load(cli)?;
@@ -1026,9 +1408,11 @@ async fn cmd_mcp(cli: &Cli, args: &McpArgs) -> Result<ExitCode, String> {
     .with_schema(schema_value()?);
     // stdout is the protocol channel from here on, so nothing else may print to
     // it — a stray line makes the transport unparseable to the client.
+    // The server was running by the time this fails, so it is not a usage
+    // error: exit 3, never 2.
     spacedeck_server::serve_stdio(server)
         .await
-        .map_err(|e| format!("the MCP server stopped: {e}"))?;
+        .map_err(|e| CliError::total_failure(format!("the MCP server stopped: {e}")))?;
     Ok(ExitCode::Success)
 }
 
@@ -1036,7 +1420,7 @@ async fn cmd_mcp(cli: &Cli, args: &McpArgs) -> Result<ExitCode, String> {
 ///
 /// Loads nothing: the document describes the binary, not a fleet, and it must
 /// answer on a machine that has no inventory yet.
-fn cmd_schema() -> Result<ExitCode, String> {
+fn cmd_schema() -> Result<ExitCode, CliError> {
     let text = serde_json::to_string_pretty(&schema::current())
         .map_err(|e| format!("could not render the schema: {e}"))?;
     println!("{text}");
@@ -1052,13 +1436,28 @@ fn schema_value() -> Result<serde_json::Value, String> {
     serde_json::to_value(schema::current()).map_err(|e| format!("could not render the schema: {e}"))
 }
 
-async fn cmd_tui(cli: &Cli, args: &TuiArgs) -> Result<ExitCode, String> {
+async fn cmd_tui(cli: &Cli, args: &TuiArgs) -> Result<ExitCode, CliError> {
     use std::io::IsTerminal as _;
+
+    // Settled before anything else, the terminal check included: two different
+    // tokens are a usage error whatever else is wrong, and nothing may be sent
+    // with either of them until the caller says which one was meant.
+    let remote_token = match &args.remote {
+        Some(_) => resolve_secret(
+            "SPACEDECK_SERVE_TOKEN",
+            std::env::var("SPACEDECK_SERVE_TOKEN").ok(),
+            "--token",
+            args.token.as_deref(),
+        )?,
+        None => None,
+    };
 
     if !std::io::stdout().is_terminal() {
         // A cockpit needs a terminal, and the alternative is writing escape
         // sequences into somebody's pipe.
-        return Err("the cockpit needs a terminal; stdout is not one".to_owned());
+        return Err("the cockpit needs a terminal; stdout is not one"
+            .to_owned()
+            .into());
     }
 
     // The same view code either way: only where the data comes from changes,
@@ -1070,13 +1469,9 @@ async fn cmd_tui(cli: &Cli, args: &TuiArgs) -> Result<ExitCode, String> {
     // includes `--remote`: it is a statement about this terminal.
     let mut theme = spacedeck_tui::resolve_theme(spacedeck::inventory::Theme::default());
     let ops: Box<dyn spacedeck_tui::FleetOps> = if let Some(url) = &args.remote {
-        let token = std::env::var("SPACEDECK_SERVE_TOKEN")
-            .ok()
-            .filter(|t| !t.is_empty())
-            .or_else(|| args.token.clone())
-            .ok_or_else(|| {
-                "a bearer token is required for --remote: set SPACEDECK_SERVE_TOKEN".to_owned()
-            })?;
+        let token = remote_token.ok_or_else(|| {
+            "a bearer token is required for --remote: set SPACEDECK_SERVE_TOKEN".to_owned()
+        })?;
         // The profiles come from the *server*, which is the machine whose
         // fleet this is driving. Reading the local configuration instead —
         // which is what this did — showed a laptop its own profiles while it
@@ -1103,36 +1498,43 @@ async fn cmd_tui(cli: &Cli, args: &TuiArgs) -> Result<ExitCode, String> {
 
     spacedeck_tui::run(ops, placement, theme)
         .await
-        .map_err(|e| format!("the cockpit stopped: {e}"))?;
+        .map_err(|e| CliError::total_failure(format!("the cockpit stopped: {e}")))?;
     Ok(ExitCode::Success)
 }
 
-async fn cmd_serve(cli: &Cli, args: &ServeArgs) -> Result<ExitCode, String> {
+async fn cmd_serve(cli: &Cli, args: &ServeArgs) -> Result<ExitCode, CliError> {
+    refuse_unsafe_any_host(cli, "serve")?;
     let addr: std::net::SocketAddr = args
         .addr
         .parse()
         .map_err(|e| format!("could not read {:?} as an address: {e}", args.addr))?;
-    // The environment first, the flag as a fallback: an argument is visible in
+    // The environment is the preferred way in: an argument is visible in
     // `/proc/<pid>/cmdline` to every other user on the machine, which is the
-    // same failure class the design keeps secrets out of argv for.
-    let token = std::env::var("SPACEDECK_SERVE_TOKEN")
-        .ok()
-        .filter(|t| !t.is_empty())
-        .or_else(|| args.token.clone())
-        .unwrap_or_default();
+    // same failure class the design keeps secrets out of argv for. Both given and
+    // different is refused rather than resolved.
+    let token = resolve_secret(
+        "SPACEDECK_SERVE_TOKEN",
+        std::env::var("SPACEDECK_SERVE_TOKEN").ok(),
+        "--token",
+        args.token.as_deref(),
+    )?
+    .unwrap_or_default();
     // The second token, which opens the reads and nothing else. The same
     // string for both would be a read-only token that authorises everything,
     // which is the one configuration nobody means.
-    let readonly_token = std::env::var("SPACEDECK_SERVE_READONLY_TOKEN")
-        .ok()
-        .filter(|t| !t.is_empty())
-        .or_else(|| args.readonly_token.clone())
-        .filter(|t| !t.is_empty());
+    let readonly_token = resolve_secret(
+        "SPACEDECK_SERVE_READONLY_TOKEN",
+        std::env::var("SPACEDECK_SERVE_READONLY_TOKEN").ok(),
+        "--readonly-token",
+        args.readonly_token.as_deref(),
+    )?
+    .filter(|t| !t.is_empty());
     if readonly_token.as_deref() == Some(token.as_str()) {
         return Err(
             "the read-only token is the same string as the full one, so it would authorise \
              everything; use a different value or drop it"
-                .to_owned(),
+                .to_owned()
+                .into(),
         );
     }
     let (config, inventory) = load(cli)?;
@@ -1170,6 +1572,32 @@ async fn cmd_serve(cli: &Cli, args: &ServeArgs) -> Result<ExitCode, String> {
         // know that rather than infer it from "every request".
         println!("           every API request needs `Authorization: Bearer <token>`");
         println!("           the cockpit bundle and /health are served without one");
+        // Where the browser cockpit is and how a token gets into it, without
+        // the token: this banner lands in terminal scrollback and unit logs.
+        // Nothing else said the page takes `?token=` or has a token field.
+        //
+        // Only a URL that opens the cockpit: a directory without `cockpit.js`
+        // serves the fallback page, and a wildcard address is not one a phone
+        // can open — both used to be printed as the cockpit's address.
+        if let Some(dir) = &options.cockpit_dir {
+            if !dir.join("cockpit.js").is_file() {
+                println!(
+                    "           no cockpit.js in {}: the page will say the bundle did not load",
+                    dir.display()
+                );
+            } else if addr.ip().is_unspecified() {
+                println!(
+                    "           cockpit: http://<this machine's address>:{}/ (paste the token \
+                     under Browser controls, or add ?token=<token> once)",
+                    addr.port()
+                );
+            } else {
+                println!(
+                    "           cockpit: http://{addr}/ (paste the token under Browser controls, \
+                     or open http://{addr}/?token=<token> once)"
+                );
+            }
+        }
         if options.readonly_token.is_some() {
             println!(
                 "           a second token is configured: it reads the fleet and cannot run \
@@ -1184,10 +1612,39 @@ async fn cmd_serve(cli: &Cli, args: &ServeArgs) -> Result<ExitCode, String> {
             }
         }
     }
+    // Every `ServeError` is refused before the listener is up — no token, a
+    // public bind, a port that cannot be bound — so this stays a usage error:
+    // nothing was served.
     spacedeck_server::serve_http(deck, options)
         .await
         .map_err(|e| e.to_string())?;
     Ok(ExitCode::Success)
+}
+
+/// Resolves a secret that can come from an environment variable or a flag.
+///
+/// An empty variable counts as unset, so `SPACEDECK_SERVE_TOKEN=` in a shell
+/// profile does not shadow the flag. Given both ways with the same value, that
+/// value; given both ways with different values, a usage error that names the
+/// variable and the flag and prints neither value. The environment
+/// used to win silently, and `tui --remote URL --token T` then sent the local
+/// server's mutating token to the server `T` was meant for. Refusing is the
+/// only answer that is right in both directions: whichever one the caller
+/// meant, the other was not a mistake this program can see.
+fn resolve_secret(
+    env_name: &str,
+    env: Option<String>,
+    flag_name: &str,
+    flag: Option<&str>,
+) -> Result<Option<String>, CliError> {
+    match (env.filter(|value| !value.is_empty()), flag) {
+        (Some(env), Some(flag)) if env != flag => Err(CliError::usage(format!(
+            "{env_name} and {flag_name} are both set and differ; unset {env_name} or drop \
+             {flag_name} so it is clear which one is meant"
+        ))),
+        (Some(env), _) => Ok(Some(env)),
+        (None, flag) => Ok(flag.map(str::to_owned)),
+    }
 }
 
 /// Resolves a host-set expression against the configured inventory.
@@ -1195,7 +1652,7 @@ async fn cmd_serve(cli: &Cli, args: &ServeArgs) -> Result<ExitCode, String> {
 /// Read-only: the caller is describing or querying these hosts, so a host
 /// tagged `no-exec` comes back like any other. [`exec_hosts_matching`] is the
 /// one for verbs that run something.
-fn hosts_matching(cli: &Cli, expression: &str) -> Result<Vec<spacedeck::Host>, String> {
+fn hosts_matching(cli: &Cli, expression: &str) -> Result<Vec<spacedeck::Host>, CliError> {
     let (config, inventory) = load(cli)?;
     resolved_hosts(cli, expression, &inventory, &config, Usage::ReadOnly)
 }
@@ -1211,9 +1668,11 @@ fn resolved_hosts(
     inventory: &Inventory,
     config: &spacedeck::Config,
     usage: Usage,
-) -> Result<Vec<spacedeck::Host>, String> {
+) -> Result<Vec<spacedeck::Host>, CliError> {
+    // The typed refusal, not its sentence: `unknown_host` and
+    // `matched_nothing` call for different actions.
     spacedeck::hostset::resolve_hosts(expression, inventory, allowlist(cli), &config.limits, usage)
-        .map_err(|e| e.to_string())
+        .map_err(CliError::from)
 }
 
 /// Resolves a host set for a verb that will run something on every host in it.
@@ -1221,16 +1680,28 @@ fn resolved_hosts(
 /// The extra step over [`hosts_matching`] is the `no-exec` refusal. Queries
 /// about jobs, telemetry and sync keep seeing tagged hosts — the tag says
 /// "do not run things here", not "pretend this machine does not exist".
-fn exec_hosts_matching(cli: &Cli, expression: &str) -> Result<Vec<spacedeck::Host>, String> {
+fn exec_hosts_matching(cli: &Cli, expression: &str) -> Result<Vec<spacedeck::Host>, CliError> {
     let (config, inventory) = load(cli)?;
     resolved_hosts(cli, expression, &inventory, &config, Usage::Exec)
+}
+
+/// [`hosts_matching`] as the job verbs take it: a resolver whose failure
+/// keeps its class, so a host-set refusal reached through the job module
+/// still carries its `code` and host into the envelope.
+fn read_resolver(cli: &Cli) -> impl Fn(&str) -> Result<Vec<spacedeck::Host>, CliError> + '_ {
+    move |expression| hosts_matching(cli, expression)
+}
+
+/// [`exec_hosts_matching`] as the job verbs take it; see [`read_resolver`].
+fn exec_resolver(cli: &Cli) -> impl Fn(&str) -> Result<Vec<spacedeck::Host>, CliError> + '_ {
+    move |expression| exec_hosts_matching(cli, expression)
 }
 
 /// The transport the job verbs use.
 ///
 /// A free function rather than a method because the job module has no reason to
 /// know about the configuration file, only about how to reach a host.
-fn transport_for(cli: &Cli) -> Result<SshTransport, String> {
+fn transport_for(cli: &Cli) -> Result<SshTransport, CliError> {
     let (config, _) = load(cli)?;
     Ok(transport(&config, false))
 }
@@ -1241,7 +1712,7 @@ async fn cmd_jobs(
     args: &job_cmds::JobsArgs,
     hosts: &[spacedeck::Host],
     config: &spacedeck::Config,
-) -> Result<ExitCode, String> {
+) -> Result<ExitCode, CliError> {
     job_cmds::list(
         cli,
         args,
@@ -1252,10 +1723,17 @@ async fn cmd_jobs(
     .await
 }
 
-async fn cmd_submit(cli: &Cli, args: &job_cmds::SubmitArgs) -> Result<ExitCode, String> {
-    let (config, _) = load(cli)?;
-    let resolve = |expression: &str| exec_hosts_matching(cli, expression);
-    let (code, placement) = job_cmds::submit(cli, args, &resolve, &config).await?;
+async fn cmd_submit(cli: &Cli, args: &job_cmds::SubmitArgs) -> Result<ExitCode, CliError> {
+    let (config, inventory) = load(cli)?;
+    let resolve = exec_resolver(cli);
+    let (code, placement) = Box::pin(job_cmds::submit(
+        cli,
+        args,
+        &resolve,
+        &config,
+        inventory.hosts(),
+    ))
+    .await?;
     // The resolved host set, not `<manifest>` and an empty list. `submit` is
     // the most consequential mutating action there is — it places long-running
     // work on machines — and the trail could not say which machines.
@@ -1284,10 +1762,10 @@ async fn cmd_submit(cli: &Cli, args: &job_cmds::SubmitArgs) -> Result<ExitCode, 
 /// `config init`, so this is the second thing they see and the first that can
 /// strand them: a bare `No such file or directory` says nothing about there
 /// being another way to get an inventory.
-fn read_ssh_config(cli: &Cli, path: &std::path::Path) -> Result<String, String> {
+fn read_ssh_config(cli: &Cli, path: &std::path::Path) -> Result<String, CliError> {
     std::fs::read_to_string(path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
-            format!(
+            CliError::not_found(format!(
                 "no {} to import from\n\n\
                  `config init` proposes an inventory by reading ~/.ssh/config, \
                  and there is not one here.\n\n\
@@ -1301,9 +1779,10 @@ fn read_ssh_config(cli: &Cli, path: &std::path::Path) -> Result<String, String> 
                 config_file::path(cli.config.as_deref())
                     .unwrap_or_default()
                     .display(),
-            )
+            ))
         } else {
-            format!("could not read {}: {e}", path.display())
+            CliError::usage(format!("could not read {}: {e}", path.display()))
+                .with_code(spacedeck::contract::ErrorCode::InvalidArguments)
         }
     })
 }
@@ -1317,26 +1796,64 @@ fn read_ssh_config(cli: &Cli, path: &std::path::Path) -> Result<String, String> 
 /// has no way to learn from it that `config init` exists, let alone that
 /// `--write` is the flag that puts the proposal where the next command will
 /// look for it.
-fn load(cli: &Cli) -> Result<(spacedeck::Config, Inventory), String> {
-    let path = config_file::path(cli.config.as_deref())?;
+///
+/// Classified: a missing inventory is `not_found`, and a file that
+/// cannot be read or does not parse is `invalid_arguments` — the configuration
+/// is the operator's input, and nothing ran. Both are exit 2, as before.
+fn load(cli: &Cli) -> Result<(spacedeck::Config, Inventory), CliError> {
+    use spacedeck::contract::ErrorCode;
+
+    let path = config_file::path(cli.config.as_deref())
+        .map_err(|e| CliError::usage(e).with_code(ErrorCode::InvalidArguments))?;
     let text = read_config_once(&path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
-            format!(
-                "no inventory at {}\n\n\
-                 spacedeck needs one before it can do anything: it is also the allowlist, \
-                 so a host that is not named there is a host spacedeck refuses to touch.\n\n\
-                 To propose one from ~/.ssh/config and read it before it takes effect:\n\
-                 \x20   spacedeck config init\n\n\
-                 To write that proposal straight to {}:\n\
-                 \x20   spacedeck config init --write",
-                path.display(),
-                path.display(),
-            )
+            CliError::not_found(missing_inventory_hint(cli.config.as_deref(), &path))
         } else {
-            format!("could not read {}: {e}", path.display())
+            CliError::usage(format!("could not read {}: {e}", path.display()))
+                .with_code(ErrorCode::InvalidArguments)
         }
     })?;
-    Inventory::from_toml(&text).map_err(|e| format!("{}: {e}", path.display()))
+    Inventory::from_toml(&text).map_err(|e| {
+        CliError::usage(format!("{}: {e}", path.display())).with_code(ErrorCode::InvalidArguments)
+    })
+}
+
+/// What a missing inventory says, with commands that act on the same file.
+///
+/// The `--config` the failing command was given is repeated in both suggested
+/// commands. Without it, `config init --write` writes the *default* path — a
+/// second, unintended inventory that then becomes the allowlist for every
+/// invocation without `--config`, while the file the user asked about stays
+/// missing.
+fn missing_inventory_hint(explicit: Option<&std::path::Path>, path: &std::path::Path) -> String {
+    let config_flag = explicit
+        .map(|p| format!(" --config {}", shell_word(&p.display().to_string())))
+        .unwrap_or_default();
+    format!(
+        "no inventory at {}\n\n\
+         spacedeck needs one before it can do anything: it is also the allowlist, \
+         so a host that is not named there is a host spacedeck refuses to touch.\n\n\
+         To propose one from ~/.ssh/config and read it before it takes effect:\n\
+         \x20   spacedeck{config_flag} config init\n\n\
+         To write that proposal straight to {}:\n\
+         \x20   spacedeck{config_flag} config init --write",
+        path.display(),
+        path.display(),
+    )
+}
+
+/// A word quoted for a POSIX shell only when it needs to be, so the common
+/// path stays readable in a hint and an odd one still pastes correctly.
+fn shell_word(word: &str) -> String {
+    if !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+:@%,=".contains(c))
+    {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
 }
 
 /// Reads the configuration file once per process, whatever asks.
@@ -1377,9 +1894,70 @@ fn allowlist(cli: &Cli) -> Allowlist {
     }
 }
 
+/// Reads a duration flag: `30s`, `500ms`, `2m`, `1h`, or a bare number of
+/// seconds.
+///
+/// Bare seconds as well as a unit, because the command line used to
+/// spell durations two ways: `watch --interval` and `cancel --grace` took `2`
+/// and refused `2s`, while `jobs --interval`, `run --timeout` and `ping --wait`
+/// took `2s` and refused `2`. Accepting both is only a widening. The
+/// configuration file keeps the core's stricter reading.
 pub(crate) fn parse_duration(raw: &str) -> Result<Duration, String> {
+    if let Ok(secs) = raw.trim().parse::<u64>() {
+        return Ok(Duration::from_secs(secs));
+    }
     config_file::parse_duration(raw)
         .ok_or_else(|| format!("could not read {raw:?} as a duration; try \"30s\" or \"500ms\""))
+}
+
+/// A malformed flag value, classified as the design asks of every refusal.
+pub(crate) fn invalid_arguments(message: String) -> CliError {
+    CliError::usage(message).with_code(spacedeck::contract::ErrorCode::InvalidArguments)
+}
+
+/// Refuses a bare number for a duration flag that is not written in seconds.
+///
+/// [`parse_duration`] reads `90` as ninety seconds, which is right for a
+/// timeout and a grace period and wrong for a flag whose default and examples
+/// are days or hours: there, a missing unit is a mistake, and guessing seconds
+/// turns it into a much smaller window than was meant. `0` has no unit to get
+/// wrong and is left to the parser.
+fn refuse_bare_number(flag: &str, raw: &str, suggested_unit: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    match trimmed.parse::<u64>() {
+        Ok(n) if n > 0 => Err(format!(
+            "{flag} {trimmed} has no unit; write {trimmed}{suggested_unit}, or another unit \
+             such as 12h or 30m"
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// A span said with its unit spelt out, for a sentence about deleting things.
+fn spoken_span(duration: Duration) -> String {
+    let secs = duration.as_secs();
+    let (n, unit) = match secs {
+        s if s != 0 && s % 86_400 == 0 => (s / 86_400, "day"),
+        s if s != 0 && s % 3_600 == 0 => (s / 3_600, "hour"),
+        s if s != 0 && s % 60 == 0 => (s / 60, "minute"),
+        s => (s, "second"),
+    };
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
+}
+
+/// A duration flag stored as whole seconds, such as `cancel --grace`.
+///
+/// A fraction rounds up: a grace or an interval shorter than asked for is the
+/// surprising direction.
+pub(crate) fn parse_whole_seconds(raw: &str) -> Result<u64, String> {
+    let duration = parse_duration(raw)?;
+    Ok(duration.as_secs() + u64::from(duration.subsec_nanos() > 0))
+}
+
+/// [`parse_whole_seconds`], for a flag held as `u32`.
+pub(crate) fn parse_whole_seconds_u32(raw: &str) -> Result<u32, String> {
+    let secs = parse_whole_seconds(raw)?;
+    u32::try_from(secs).map_err(|_| format!("{raw:?} is longer than {} seconds", u32::MAX))
 }
 
 fn transport(config: &spacedeck::Config, accept_new: bool) -> SshTransport {
@@ -1410,7 +1988,7 @@ fn plan_run(
     script: &Script,
     wire: &WireCommand,
     recorded: &[String],
-) -> Result<ExitCode, String> {
+) -> Result<ExitCode, CliError> {
     let rendered = wire
         .render_script(script)
         .map_err(|e| format!("could not render the command: {e}"))?;
@@ -1421,55 +1999,50 @@ fn plan_run(
 
 /// Spends a plan token against this `run`, or says why it cannot be spent.
 ///
-/// The payload is the shape the other faces mint: the expression as written,
-/// the command as an argv array, and the script *body* when one was sent — a
-/// token minted for a script body is therefore spendable here only by passing
-/// the same file, which is the point. The audit record the gate produced is
-/// appended, so the trail shows the confirmed call rather than a second
-/// unexplained execution.
-fn spend_plan_token(
-    args: &RunArgs,
+/// The exact script and effective options are shared with execution. No file or
+/// environment input is read again while spending an approval.
+async fn spend_plan_token(
     token: &str,
     expression: &str,
     hosts: &[spacedeck::Host],
     config: &spacedeck::Config,
-    command: &[String],
-) -> Result<(), String> {
+    script: &Script,
+    options: &RunOptions,
+    transport: &SshTransport,
+) -> Result<(), CliError> {
     let Some(store) = spacedeck::plan::PlanStore::discover() else {
-        return Err(
-            "there is no plan store on this machine, so there is no token to spend".to_owned(),
-        );
+        return Err(CliError::usage(
+            "there is no plan store on this machine, so there is no token to spend",
+        ));
     };
     let names: Vec<String> = hosts.iter().map(|h| h.name.clone()).collect();
-    let script = match &args.script {
-        Some(path) if path.as_os_str() != "-" => Some(
-            std::fs::read_to_string(path)
-                .map_err(|e| format!("could not read {}: {e}", path.display()))?,
-        ),
-        _ => None,
-    };
-    let request = spacedeck::plan::Gate {
-        face: Face::Cli,
-        action: "run",
-        token: Some(token),
-        summary: "",
-        on: expression,
-        argv: command.to_vec(),
-        hosts: &names,
-        payload: serde_json::json!({
-            "hosts": expression,
-            "command": command,
-            "script": script,
-        }),
-    };
-    match spacedeck::plan::check(
-        &store,
-        &request,
-        config.limits.autoconfirm_max_hosts,
-        spacedeck::plan::now_secs(),
-    )
-    .map_err(|e| e.to_string())?
-    {
+    let identities = hosts
+        .iter()
+        .map(|host| spacedeck::transport::Transport::approval_identity(transport, host))
+        .collect::<Result<Vec<_>, _>>()?;
+    let payload =
+        spacedeck::plan::RunApproval::new(script, options, &config.limits, &identities).payload();
+    let argv = script.argv.clone();
+    let approved_token = token.to_owned();
+    let expression = expression.to_owned();
+    let autoconfirm = config.limits.autoconfirm_max_hosts;
+    let gated = blocking_reads()
+        .run(move || {
+            let request = spacedeck::plan::Gate {
+                face: Face::Cli,
+                action: "run",
+                token: Some(&approved_token),
+                summary: "",
+                on: &expression,
+                argv,
+                hosts: &names,
+                payload,
+                plan_only: false,
+            };
+            spacedeck::plan::check(&store, &request, autoconfirm, spacedeck::plan::now_secs())
+        })
+        .await??;
+    match gated {
         spacedeck::plan::Gated::Proceed { entry } => {
             if let Some(entry) = entry {
                 record(&entry);
@@ -1478,9 +2051,10 @@ fn spend_plan_token(
         }
         // Unreachable with a token in hand — `check` only mints when none was
         // given — and a refusal rather than a silent execution if it ever is.
-        spacedeck::plan::Gated::Confirm { .. } => {
-            Err(format!("plan token {token:?} was not accepted"))
-        }
+        spacedeck::plan::Gated::Confirm { .. } => Err(CliError::classified(
+            format!("plan token {token:?} was not accepted"),
+            spacedeck::contract::ErrorCode::PlanRefused,
+        )),
     }
 }
 
@@ -1510,44 +2084,38 @@ fn run_entry(
     })
 }
 
-async fn cmd_run(cli: &Cli, args: &RunArgs) -> Result<ExitCode, String> {
-    let (config, inventory) = load(cli)?;
-    let (expression, command) = args.target()?;
-    let hosts = resolved_hosts(cli, expression, &inventory, &config, Usage::Exec)?;
-
-    let mut script = args.payload(command)?;
-    let recorded = args.recorded_argv(command);
-    if let Some(cwd) = &args.cwd {
-        script = script.with_cwd(cwd);
-    }
-    // Refused rather than sent empty. A job that runs with a credential
-    // silently absent produces a failure several minutes away from its cause,
-    // which is the whole thing this flag is for. The lookup is the core's, so
-    // the reading and the refusal cannot drift apart between faces — and it is
-    // also where the generated environment reference stops looking, since a
-    // name that comes from the operator is not part of the documented
-    // interface.
-    let carried = spacedeck::env::carried(&args.env).map_err(|missing| {
-        format!(
-            "--env {}: not set in this environment, so there is nothing to carry",
-            missing.join(", ")
-        )
+async fn cmd_run(cli: &Cli, args: &RunArgs) -> Result<ExitCode, CliError> {
+    // Before the inventory: a misplaced flag is a mistake in the line, and
+    // it should be named even where no inventory exists yet.
+    let (expression, command) = args.target().map_err(|message| {
+        CliError::usage(message).with_code(spacedeck::contract::ErrorCode::InvalidArguments)
     })?;
-    for (name, value) in carried {
-        script = script.with_secret_env(&name, value);
+    // On stderr in both modes: `--json` callers are exactly the ones automation
+    // tells about it, and stderr cannot corrupt the one document on stdout.
+    // Not after an explicit `--`: that line already said the words are the
+    // command's, and "put it before the command" would be wrong advice.
+    let separated =
+        args.separated || (args.on.is_none() && args.argv.get(1).is_some_and(|w| w == "--"));
+    if !separated {
+        note_trailing_spacedeck_flags(command);
     }
+    let (config, inventory) = load(cli)?;
+    let hosts = resolved_hosts(cli, expression, &inventory, &config, Usage::Exec)?;
+    // Read before `--plan` returns, so a plan does not approve a timeout the
+    // real run would refuse.
+    let timeout = args
+        .timeout
+        .as_deref()
+        .map(parse_duration)
+        .transpose()
+        .map_err(invalid_arguments)?;
+
+    let script = run_script(args, command)?;
+    let recorded = args.recorded_argv(command);
     let wire = WireCommand::default();
 
     if args.plan {
         return plan_run(cli, args, expression, &hosts, &script, &wire, &recorded);
-    }
-
-    // A token minted by another face, spent here. The gate is
-    // core's, so the token is checked against the same rules the server
-    // applies: right verb, not expired, one shot, and bound to these hosts and
-    // these arguments.
-    if let Some(token) = &args.plan_token {
-        spend_plan_token(args, token, expression, &hosts, &config, command)?;
     }
 
     // The face's own overrides on top of the shared defaults, which is the
@@ -1556,15 +2124,18 @@ async fn cmd_run(cli: &Cli, args: &RunArgs) -> Result<ExitCode, String> {
         max_concurrent: args
             .max_concurrent
             .unwrap_or(config.defaults.max_concurrent),
-        timeout: match &args.timeout {
-            Some(raw) => parse_duration(raw)?,
-            None => config.defaults.command_timeout,
-        },
+        timeout: timeout.unwrap_or(config.defaults.command_timeout),
         retries: args.retries,
         ..RunOptions::for_commands(&config.defaults)
     };
 
     let transport = transport(&config, false);
+    if let Some(token) = &args.plan_token {
+        spend_plan_token(
+            token, expression, &hosts, &config, &script, &options, &transport,
+        )
+        .await?;
+    }
 
     // `--stream` is defined as the NDJSON shape: a single envelope
     // cannot express a stream without buffering until completion, which is the
@@ -1596,7 +2167,7 @@ async fn cmd_run(cli: &Cli, args: &RunArgs) -> Result<ExitCode, String> {
         }
 
         let (summary, code) = if let Some(result) = streamed {
-            let results = result.map_err(|e| e.to_string())?;
+            let results = result?;
             let summary = Summary::of(&results);
             (summary, summary.exit_code())
         } else {
@@ -1631,7 +2202,7 @@ async fn cmd_run(cli: &Cli, args: &RunArgs) -> Result<ExitCode, String> {
             record(&run_entry(args, expression, &hosts, &recorded).summary(summary));
             return Ok(ExitCode::Cancelled);
         };
-        result.map_err(|e| e.to_string())?
+        result?
     };
 
     let summary = Summary::of(&results);
@@ -1643,6 +2214,57 @@ async fn cmd_run(cli: &Cli, args: &RunArgs) -> Result<ExitCode, String> {
         report(cli, "run", results, args.no_fold);
     }
     Ok(code)
+}
+
+/// The payload `run` sends: the command or script, its `--cwd`, and the
+/// `--env` values carried beside it. Every refusal is `invalid_arguments`.
+fn run_script(args: &RunArgs, command: &[String]) -> Result<Script, CliError> {
+    let mut script = args.payload(command).map_err(invalid_arguments)?;
+    if let Some(cwd) = &args.cwd {
+        script = script.with_cwd(cwd);
+    }
+    // Refused rather than sent empty. A job that runs with a credential
+    // silently absent produces a failure several minutes away from its cause,
+    // which is the whole thing this flag is for. The lookup is the core's, so
+    // the reading and the refusal cannot drift apart between faces — and it is
+    // also where the generated environment reference stops looking, since a
+    // name that comes from the operator is not part of the documented
+    // interface.
+    let carried = spacedeck::env::carried(&args.env)
+        .map_err(|missing| {
+            format!(
+                "--env {}: not set in this environment, so there is nothing to carry",
+                missing.join(", ")
+            )
+        })
+        .map_err(invalid_arguments)?;
+    for (name, value) in carried {
+        script = script.with_secret_env(&name, value);
+    }
+    Ok(script)
+}
+
+/// Says on stderr when a spacedeck flag was written after the command word.
+///
+/// Those words belong to the remote command — that is the contract, and
+/// `run nas grep --json x` must stay exactly what it says — but since that change
+/// lifts flags written between the set and the command, `run nas uptime
+/// --plan` is easy to read as a plan, and it runs. Only `--plan`, `--json` and
+/// `--stream` are named: the three whose absence changes what happens here
+/// rather than what the output looks like. The first word is the command
+/// itself, which the line chose on purpose.
+fn note_trailing_spacedeck_flags(command: &[String]) {
+    let Some((first, rest)) = command.split_first() else {
+        return;
+    };
+    for word in rest {
+        if matches!(word.as_str(), "--plan" | "--json" | "--stream") {
+            eprintln!(
+                "note: {word} after the command word {first:?} is part of the remote command; \
+                 to make it spacedeck's, put it before the command"
+            );
+        }
+    }
 }
 
 /// Stops what a cancelled fan-out started, and says what happened.
@@ -1676,30 +2298,47 @@ async fn cancel_remote_payloads(
     cmd_run_cancel_note(killed.len(), hosts.len());
 }
 
-async fn cmd_status(cli: &Cli, args: &StatusArgs, gpus_only: bool) -> Result<ExitCode, String> {
+/// One gate for CLI state scans and sampler persistence, including concurrent
+/// library invocations in the same process.
+fn blocking_reads() -> &'static spacedeck::telemetry::BlockingAdmission {
+    static ADMISSION: std::sync::OnceLock<spacedeck::telemetry::BlockingAdmission> =
+        std::sync::OnceLock::new();
+    ADMISSION.get_or_init(|| {
+        spacedeck::telemetry::BlockingAdmission::new(spacedeck::telemetry::DEFAULT_BLOCKING_READS)
+    })
+}
+
+async fn cmd_status(cli: &Cli, args: &StatusArgs, gpus_only: bool) -> Result<ExitCode, CliError> {
     let (config, inventory) = load(cli)?;
     if args.last {
         if gpus_only {
             return Err(
-                "--last belongs to `status`; `gpus --idle` is the ring's other reader".to_owned(),
+                "--last belongs to `status`; `gpus --idle` is the ring's other reader"
+                    .to_owned()
+                    .into(),
             );
         }
-        return Ok(status_last(cli, &config));
+        return status_last(cli, &config).await;
     }
     let hosts = resolved_hosts(cli, args.on(), &inventory, &config, Usage::ReadOnly)?;
     if let Some(window) = &args.idle {
         if !gpus_only {
             return Err(
-                "--idle belongs to `gpus`; `status --last` is the ring's other reader".to_owned(),
+                "--idle belongs to `gpus`; `status --last` is the ring's other reader"
+                    .to_owned()
+                    .into(),
             );
         }
-        return gpus_idle(cli, args, &hosts, &config, window);
+        return gpus_idle(cli, args, &hosts, &config, window).await;
     }
 
     let transport = transport(&config, false);
-    let sampler = Sampler::new(config.defaults.sampler_ttl).with_ring(
-        spacedeck::ring::Ring::discover(config.defaults.ring_samples),
-    );
+    let sampler = Sampler::new(config.defaults.sampler_ttl)
+        .with_deadline(config.defaults.telemetry_timeout)
+        .with_ring(spacedeck::ring::Ring::discover(
+            config.defaults.ring_samples,
+        ))
+        .with_blocking_admission(blocking_reads().clone());
 
     if args.watch {
         return watch_status(&sampler, &transport, &hosts, &config, args, gpus_only).await;
@@ -1715,7 +2354,8 @@ async fn cmd_status(cli: &Cli, args: &StatusArgs, gpus_only: bool) -> Result<Exi
     if args.procs && !gpus_only {
         return Err(
             "--procs belongs to `gpus`: it is a table of the processes holding each card"
-                .to_owned(),
+                .to_owned()
+                .into(),
         );
     }
     let view = output::View {
@@ -1756,7 +2396,13 @@ async fn cmd_status(cli: &Cli, args: &StatusArgs, gpus_only: bool) -> Result<Exi
         taken.retain(|s| !s.reachable || !s.gpus.is_empty());
     }
     if args.free {
-        retain_placement_candidates(&transport, &hosts, &mut taken).await;
+        retain_placement_candidates(
+            &transport,
+            &hosts,
+            &mut taken,
+            config.defaults.max_concurrent,
+        )
+        .await;
     }
 
     if streaming {
@@ -1776,43 +2422,78 @@ async fn cmd_status(cli: &Cli, args: &StatusArgs, gpus_only: bool) -> Result<Exi
 /// Ten minutes is the freshness rule, applied here rather than by the reader:
 /// a prompt that printed a two-day-old `▲16` would be lying in the place a
 /// person looks most.
-fn status_last(cli: &Cli, config: &spacedeck::Config) -> ExitCode {
+async fn status_last(cli: &Cli, config: &spacedeck::Config) -> Result<ExitCode, CliError> {
     const FRESH_MS: u64 = 10 * 60 * 1000;
-    let summary = spacedeck::ring::Ring::discover(config.defaults.ring_samples)
-        .and_then(|ring| ring.read_summary())
-        .filter(|s| spacedeck::ring::now_unix_ms().saturating_sub(s.at) <= FRESH_MS);
+    let summary = match spacedeck::ring::Ring::discover(config.defaults.ring_samples) {
+        Some(ring) => {
+            blocking_reads()
+                .run(move || {
+                    ring.read_summary_result().map_err(|error| {
+                        format!(
+                            "could not read telemetry summary in {}: {error}",
+                            ring.dir().display()
+                        )
+                    })
+                })
+                .await??
+        }
+        None => None,
+    }
+    .filter(|s| spacedeck::ring::now_unix_ms().saturating_sub(s.at) <= FRESH_MS);
     output::last(cli.json, summary.as_ref());
-    ExitCode::Success
+    Ok(ExitCode::Success)
 }
 
 /// `gpus --idle`: the cards the ring saw idle through the window.
-fn gpus_idle(
+async fn gpus_idle(
     cli: &Cli,
     args: &StatusArgs,
     hosts: &[spacedeck::Host],
     config: &spacedeck::Config,
     window: &str,
-) -> Result<ExitCode, String> {
-    let window = parse_duration(window)?;
+) -> Result<ExitCode, CliError> {
+    // Written in hours or days (`24h`), so a bare number is a missing unit,
+    // not twenty-four seconds.
+    refuse_bare_number("--idle", window, "h").map_err(invalid_arguments)?;
+    let window = parse_duration(window).map_err(invalid_arguments)?;
     let Some(ring) = spacedeck::ring::Ring::discover(config.defaults.ring_samples) else {
         return Err(
             "the telemetry ring is off (`defaults.ring_samples = 0`) or there is no state \
              directory, so there is nothing to judge idleness from"
-                .to_owned(),
+                .to_owned()
+                .into(),
         );
     };
     let names: Vec<String> = hosts.iter().map(|h| h.name.clone()).collect();
-    let report = spacedeck::ring::idle_over(
-        &ring,
-        &names,
-        u64::try_from(window.as_millis()).unwrap_or(u64::MAX),
-        args.idle_threshold,
-        spacedeck::ring::now_unix_ms(),
-    );
+    let threshold = args.idle_threshold;
+    let (ring, report) = blocking_reads()
+        .run(move || {
+            let report = spacedeck::ring::idle_over_result(
+                &ring,
+                &names,
+                u64::try_from(window.as_millis()).unwrap_or(u64::MAX),
+                threshold,
+                spacedeck::ring::now_unix_ms(),
+            )
+            .map_err(|error| {
+                format!(
+                    "could not read telemetry in {}: {error}",
+                    ring.dir().display()
+                )
+            })?;
+            Ok::<_, String>((ring, report))
+        })
+        .await??;
     // Idleness is a claim about what the ring saw. A host whose file has lost
     // lines saw less than it says, and the reader is told which file.
     note_skipped_lines(report.skipped, ring.dir());
-    output::idle(cli.json, &report.hosts, window, args.idle_threshold);
+    output::idle_counted(
+        cli.json,
+        &report.hosts,
+        window,
+        args.idle_threshold,
+        report.skipped,
+    );
     Ok(ExitCode::Success)
 }
 
@@ -1834,13 +2515,19 @@ fn note_skipped_lines(skipped: usize, path: &std::path::Path) {
 }
 
 /// `spacedeck ledger`.
-fn cmd_ledger(cli: &Cli, args: &LedgerArgs) -> Result<ExitCode, String> {
+async fn cmd_ledger(cli: &Cli, args: &LedgerArgs) -> Result<ExitCode, CliError> {
     let ledger = spacedeck::ledger::Ledger::discover()
         .ok_or_else(|| "no state directory: $HOME and $XDG_STATE_HOME are both unset".to_owned())?;
     let now = spacedeck::ring::now_unix_ms();
-    let read = ledger
-        .read_counted(now, args.days)
-        .map_err(|e| format!("could not read {}: {e}", ledger.path().display()))?;
+    let days = args.days;
+    let (ledger, read) = blocking_reads()
+        .run(move || {
+            let read = ledger
+                .read_counted(now, days)
+                .map_err(|e| format!("could not read {}: {e}", ledger.path().display()))?;
+            Ok::<_, String>((ledger, read))
+        })
+        .await??;
     // A dropped line makes every total below quietly smaller, so it is said
     // out loud rather than absorbed. On stderr, so the `--json` envelope keeps
     // its shape and a pipeline is unaffected.
@@ -1851,7 +2538,15 @@ fn cmd_ledger(cli: &Cli, args: &LedgerArgs) -> Result<ExitCode, String> {
         LedgerBy::Actor => spacedeck::ledger::By::Actor,
         LedgerBy::Host => spacedeck::ledger::By::Host,
     };
-    output::ledger(cli.json, &entries, by, args.days, args.jobs, ledger.path());
+    output::ledger_counted(
+        cli.json,
+        &entries,
+        by,
+        args.days,
+        args.jobs,
+        ledger.path(),
+        read.skipped,
+    );
     Ok(ExitCode::Success)
 }
 
@@ -1876,6 +2571,7 @@ async fn retain_placement_candidates(
     transport: &dyn spacedeck::transport::Transport,
     hosts: &[spacedeck::Host],
     taken: &mut Vec<spacedeck::telemetry::HostSample>,
+    max_concurrent: usize,
 ) {
     use std::collections::BTreeMap;
 
@@ -1884,7 +2580,7 @@ async fn retain_placement_candidates(
     // per host on top of the sweep it filters, which is the one place a filter
     // should not be the slowest part of the command.
     let free: BTreeMap<String, u32> =
-        spacedeck::ops::capacity(&client, hosts, job_cmds::DEFAULT_PROBE_CONCURRENCY)
+        spacedeck::ops::capacity(&client, hosts, max_concurrent.max(1))
             .await
             .iter()
             .map(|host| (host.host.clone(), host.free()))
@@ -1913,8 +2609,8 @@ async fn watch_status(
     config: &spacedeck::Config,
     args: &StatusArgs,
     gpus_only: bool,
-) -> Result<ExitCode, String> {
-    let interval = parse_duration(&args.interval)?;
+) -> Result<ExitCode, CliError> {
+    let interval = parse_duration(&args.interval).map_err(invalid_arguments)?;
     // The loop has exactly one exit, and it is Ctrl-C. Nothing else ends a
     // watch, which is why there is no "how did the last tick score" to return:
     // the answer is always "you stopped it", and the tick's own numbers go in
@@ -1964,7 +2660,13 @@ async fn watch_status(
                 taken.retain(|s| !s.reachable || !s.gpus.is_empty());
             }
             if args.free {
-                retain_placement_candidates(transport, hosts, &mut taken).await;
+                retain_placement_candidates(
+                    transport,
+                    hosts,
+                    &mut taken,
+                    config.defaults.max_concurrent,
+                )
+                .await;
                 for sample in &taken {
                     output::stream_event(&spacedeck::contract::StreamEvent::sample(sample.clone()));
                 }
@@ -2014,45 +2716,98 @@ async fn watch_status(
     Ok(ExitCode::Cancelled)
 }
 
-async fn cmd_ping(cli: &Cli, args: &PingArgs) -> Result<ExitCode, String> {
+async fn cmd_ping(cli: &Cli, args: &PingArgs) -> Result<ExitCode, CliError> {
     let (config, inventory) = load(cli)?;
     let hosts = resolved_hosts(cli, args.on(), &inventory, &config, Usage::ReadOnly)?;
 
     let transport = transport(&config, args.accept_new);
-    let options = RunOptions::for_contact(&config.defaults);
-    // `true` is the cheapest thing that proves a session opened and a command
-    // ran; ping is deliberately transport-level only.
     let deadline = match &args.wait {
-        Some(raw) => Some(std::time::Instant::now() + parse_duration(raw)?),
+        Some(raw) => Some(
+            std::time::Instant::now()
+                .checked_add(parse_duration(raw).map_err(invalid_arguments)?)
+                .ok_or_else(|| {
+                    format!("wait duration {raw:?} exceeds the supported deadline range")
+                })?,
+        ),
         None => None,
     };
+    // One handler for the whole wait, pinned before the first probe, as
+    // `watch_status` does. `tokio::signal::ctrl_c` registers a fresh stream
+    // each time it is called, and a signal delivered while no stream is being
+    // polled is dropped — so a handler created per round inside the sleep
+    // left every probe uncovered: Ctrl-C during the first round's probe took
+    // the signal's default disposition (dead by signal, no envelope), and in
+    // later rounds the earlier-installed handler swallowed it and the wait
+    // ran on. Only `--wait` listens: a one-shot `ping` keeps the default
+    // disposition like every other one-shot verb.
+    let interrupted = async {
+        // A handler that could not be installed leaves the default
+        // disposition in place rather than cancelling the wait at once.
+        if deadline.is_some() && tokio::signal::ctrl_c().await.is_ok() {
+            return;
+        }
+        std::future::pending::<()>().await;
+    };
+    tokio::pin!(interrupted);
+    // What the last completed round saw, for an interrupt during a probe:
+    // empty when the first round never finished.
+    let mut last: Vec<HostResult> = Vec::new();
     let results = loop {
-        let results = exec::run(
-            &transport,
-            &hosts,
-            &Script::new(["true"]),
-            &WireCommand::default(),
-            &options,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+        // One probe for every face. The CLI renders the core's rows
+        // into its own envelope and nothing else.
+        let round = async {
+            spacedeck::ops::ping_all(
+                &transport,
+                &hosts,
+                config.defaults.max_concurrent.max(1),
+                config.defaults.connect_timeout,
+            )
+            .await
+            .into_iter()
+            .map(ping_row)
+            .collect::<Vec<HostResult>>()
+        };
+        let results = tokio::select! {
+            results = round => results,
+            () = &mut interrupted => {
+                // Stopped looking: report what the last round saw, and say so
+                // in the exit code rather than pretending the round was final.
+                report(cli, "ping", last, true);
+                return Ok(ExitCode::Cancelled);
+            }
+        };
         let all_up = results
             .iter()
             .all(|r| r.status == spacedeck::contract::HostStatus::Ok);
-        match deadline {
-            Some(until) if !all_up && std::time::Instant::now() < until => {
-                let down: Vec<&str> = results
-                    .iter()
-                    .filter(|r| r.status != spacedeck::contract::HostStatus::Ok)
-                    .map(|r| r.host.as_str())
-                    .collect();
-                if !cli.json {
-                    eprintln!("waiting for {}", down.join(", "));
-                }
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-            }
-            _ => break results,
+        let Some(until) = deadline.filter(|_| !all_up) else {
+            break results;
+        };
+        // The pause never reaches past the deadline, so the wait overshoots
+        // by at most the last probe, never by a whole round.
+        let now = std::time::Instant::now();
+        if now >= until {
+            break results;
         }
+        let pause = until.saturating_duration_since(now).min(PING_WAIT_ROUND);
+        if !cli.json {
+            let down: Vec<&str> = results
+                .iter()
+                .filter(|r| r.status != spacedeck::contract::HostStatus::Ok)
+                .map(|r| r.host.as_str())
+                .collect();
+            eprintln!("waiting for {}", down.join(", "));
+        }
+        tokio::select! {
+            () = tokio::time::sleep(pause) => {}
+            () = &mut interrupted => {
+                report(cli, "ping", results, true);
+                return Ok(ExitCode::Cancelled);
+            }
+        }
+        if std::time::Instant::now() >= until {
+            break results;
+        }
+        last = results;
     };
 
     // ping's whole purpose is to answer "can I reach these", so the exit code
@@ -2064,9 +2819,38 @@ async fn cmd_ping(cli: &Cli, args: &PingArgs) -> Result<ExitCode, String> {
     Ok(code)
 }
 
+/// How long `ping --wait` pauses between rounds, at most.
+const PING_WAIT_ROUND: Duration = Duration::from_secs(5);
+
+/// One core ping row as the CLI's `results[]` row.
+///
+/// A host that answered is `ok` with the exit its probe returned. One that did
+/// not is sorted the way `exec::transport_error_result` sorts a `run` row: on
+/// whether the command ran, never on `retryable`. A probe that ran and
+/// returned a failure is `failed`; every transport failure — never reached,
+/// authentication refused, no channel, no answer within the bound — is
+/// `unreachable`, whatever the transport says about a retry. Sorting on
+/// `retryable` made the same host `unreachable` (exit 3) to `run` and `failed`
+/// (exit 1) to `ping` when its authentication was refused. The row carries
+/// the transport's verdict as `retryable` and its sentence as `error`.
+fn ping_row(report: spacedeck::ops::PingReport) -> HostResult {
+    let duration_ms = u64::try_from(report.elapsed_ms).unwrap_or(u64::MAX);
+    if report.ok {
+        return HostResult::ok(report.host, 0, String::new(), duration_ms);
+    }
+    let mut row =
+        HostResult::unreachable(report.host, report.error.unwrap_or_default(), duration_ms);
+    if report.ran {
+        row.status = spacedeck::contract::HostStatus::Failed;
+    }
+    row.retryable = report.retryable;
+    row
+}
+
 /// `tail` is `logs --follow` with the flag implied, which is the distinction
 /// the CLI tree draws between them.
-async fn cmd_tail(cli: &Cli, args: &job_cmds::LogArgs) -> Result<ExitCode, String> {
+async fn cmd_tail(cli: &Cli, args: &job_cmds::LogArgs) -> Result<ExitCode, CliError> {
+    let (config, _) = load(cli)?;
     let hosts = hosts_matching(cli, &args.on)?;
     let followed = job_cmds::LogArgs {
         id: args.id.clone(),
@@ -2075,36 +2859,48 @@ async fn cmd_tail(cli: &Cli, args: &job_cmds::LogArgs) -> Result<ExitCode, Strin
         offset: args.offset,
         follow: true,
     };
-    job_cmds::logs(cli, &followed, &hosts).await
+    job_cmds::logs(cli, &followed, &hosts, config.defaults.max_concurrent).await
 }
 
 /// `spacedeck wake`.
-async fn cmd_wake(cli: &Cli, args: &WakeArgs) -> Result<ExitCode, String> {
+async fn cmd_wake(cli: &Cli, args: &WakeArgs) -> Result<ExitCode, CliError> {
+    // clap requires one of the two, and refuses both.
+    let set = args
+        .on
+        .as_deref()
+        .or(args.set.as_deref())
+        .ok_or_else(|| "wake needs a host set, as `--on <SET>` or the first word".to_owned())?;
     let (config, _) = load(cli)?;
-    let hosts = hosts_matching(cli, &args.set)?;
+    let hosts = hosts_matching(cli, set)?;
     // Every target is checked before anything is sent: half a fleet woken is a
     // surprise, not a result, so the refusal names the hosts it could not do.
-    let packets = spacedeck::wake::packets_for(&hosts).map_err(|e| e.to_string())?;
+    let packets = spacedeck::wake::packets_for(&hosts)?;
+    // And so is `--via`: a relay set that does not resolve is refused while
+    // exit 2 is still true, before a single packet has left this machine.
+    let peers = match &args.via {
+        Some(via) => Some(exec_hosts_matching(cli, via)?),
+        None => None,
+    };
 
     // From here, always: the packet is harmless where it cannot reach.
     let local = spacedeck::wake::send_locally(&packets);
 
     // And through the relays, when named.
-    let relayed = match &args.via {
-        Some(via) => {
-            let peers = exec_hosts_matching(cli, via)?;
+    let relayed = match peers {
+        Some(peers) => {
             let transport = transport(&config, false);
             let options = RunOptions::for_contact(&config.defaults);
-            spacedeck::wake::through_relays(&transport, &peers, &packets, &options)
-                .await
-                .map_err(|e| e.to_string())?
+            // The local broadcast has already gone out, so a relay that
+            // could not be used is never exit 2; `WakeError` knows
+            // which of its variants come after that point.
+            spacedeck::wake::through_relays(&transport, &peers, &packets, &options).await?
         }
         None => Vec::new(),
     };
 
     record(
         &AuditEntry::new(Face::Cli, "wake")
-            .on(&args.set)
+            .on(set)
             .hosts(hosts.iter().map(|h| h.name.clone()))
             .argv(
                 args.via
@@ -2113,27 +2909,22 @@ async fn cmd_wake(cli: &Cli, args: &WakeArgs) -> Result<ExitCode, String> {
             ),
     );
 
-    let relay_summary = Summary::of(&relayed);
-    let code = if args.via.is_some() && relay_summary.ok == 0 && !relayed.is_empty() {
-        ExitCode::TotalFailure
-    } else {
+    // The relays are a fan-out and score like one: 3 when none could relay,
+    // 1 when some could not, 0 otherwise. Without `--via` there is no fan-out
+    // to score, and an empty summary would read as "matched nothing".
+    let code = if relayed.is_empty() {
         ExitCode::Success
+    } else {
+        Summary::of(&relayed).exit_code()
     };
-    output::wake(
-        cli.json,
-        &args.set,
-        &local,
-        &relayed,
-        code == ExitCode::Success,
-    );
+    output::wake(cli.json, set, &local, &relayed, code == ExitCode::Success);
     Ok(code)
 }
 
 /// `spacedeck plans`.
 ///
-/// Not async: the store is a directory of small files on this machine, and
-/// nothing here contacts a host.
-fn cmd_plans(cli: &Cli, sub: &PlansCommand) -> Result<ExitCode, String> {
+/// Local plan scans use the same bounded blocking gate as other state reads.
+async fn cmd_plans(cli: &Cli, sub: &PlansCommand) -> Result<ExitCode, CliError> {
     use spacedeck::plan::{now_secs, PlanStore};
 
     let store = PlanStore::discover()
@@ -2143,12 +2934,20 @@ fn cmd_plans(cli: &Cli, sub: &PlansCommand) -> Result<ExitCode, String> {
         PlansCommand::List => {
             // `pending` drops expired tokens as it reads, so listing is also
             // the garbage collection — there is no daemon to run a timer in.
-            let plans = store.pending(now_secs()).map_err(|e| e.to_string())?;
+            let (store, plans) = blocking_reads()
+                .run(move || {
+                    let plans = store.pending(now_secs())?;
+                    Ok::<_, spacedeck::plan::PlanError>((store, plans))
+                })
+                .await??;
             output::plans(cli.json, &plans, store.path());
             Ok(ExitCode::Success)
         }
         PlansCommand::Revoke { token } => {
-            store.revoke(token).map_err(|e| e.to_string())?;
+            let revoked_token = token.clone();
+            blocking_reads()
+                .run(move || store.revoke(&revoked_token))
+                .await??;
             // Revoking is a mutating action — it changes what an agent holding
             // that token is able to do — and the architecture says every one of those leaves
             // a record. It touches no host, so there is no host set to name.
@@ -2169,8 +2968,9 @@ fn cmd_plans(cli: &Cli, sub: &PlansCommand) -> Result<ExitCode, String> {
     }
 }
 
-async fn cmd_config(cli: &Cli, sub: &ConfigCommand) -> Result<ExitCode, String> {
+async fn cmd_config(cli: &Cli, sub: &ConfigCommand) -> Result<ExitCode, CliError> {
     match sub {
+        ConfigCommand::TokenMigrationPlan(args) => migration_cmds::run(cli, args).await,
         ConfigCommand::Check { no_probe } => {
             let (config, inventory) = load(cli)?;
             let probed = if *no_probe {
@@ -2185,21 +2985,17 @@ async fn cmd_config(cli: &Cli, sub: &ConfigCommand) -> Result<ExitCode, String> 
                 let transport = transport(&config, false);
                 capability::probe_all(&transport, &hosts, config.defaults.max_concurrent).await
             };
-            output::check(cli.json, &config, &inventory, &probed);
-            Ok(ExitCode::Success)
+            // The worst finding is the exit code, as `doctor` does: a check
+            // that exits 0 over an unreachable fleet is a listing, not a check.
+            let verdict = output::check(cli.json, &config, &inventory, &probed, *no_probe);
+            Ok(verdict.exit_code())
         }
         ConfigCommand::Sets => {
             let (_, inventory) = load(cli)?;
             output::host_sets(cli.json, &inventory);
             Ok(ExitCode::Success)
         }
-        ConfigCommand::Profiles => {
-            let (config, _) = load(cli)?;
-            for name in config.sync.keys() {
-                println!("{name}");
-            }
-            Ok(ExitCode::Success)
-        }
+        ConfigCommand::Profiles => config_profiles(cli),
         ConfigCommand::Hosts { on, set } => {
             let (config, inventory) = load(cli)?;
             let on = set.as_deref().unwrap_or(on);
@@ -2207,27 +3003,16 @@ async fn cmd_config(cli: &Cli, sub: &ConfigCommand) -> Result<ExitCode, String> 
             output::hosts(cli.json, &hosts);
             Ok(ExitCode::Success)
         }
-        ConfigCommand::Print => {
-            let (config, _) = load(cli)?;
-            let text = toml::to_string_pretty(&config)
-                .map_err(|e| format!("could not render the configuration: {e}"))?;
-            if cli.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&config)
-                        .map_err(|e| format!("could not render the configuration: {e}"))?
-                );
-            } else {
-                print!("{text}");
-            }
-            Ok(ExitCode::Success)
-        }
+        ConfigCommand::Print => config_print(cli),
         ConfigCommand::Init { ssh_config, write } => {
             let path = ssh_config
                 .clone()
                 .unwrap_or_else(config_file::default_ssh_config);
-            let text = read_ssh_config(cli, &path)?;
-            let proposal = config_file::propose_inventory(&text);
+            // Read once for the friendly missing-file message, then loaded as
+            // the transport loads it, so `Include` is followed.
+            read_ssh_config(cli, &path)?;
+            let loaded = config_file::load_ssh_config(&path).unwrap_or_default();
+            let proposal = spacedeck::propose::propose_from_config(&loaded);
 
             let written = if *write {
                 Some(write_proposal(cli, &proposal.rendered)?)
@@ -2273,6 +3058,59 @@ async fn cmd_config(cli: &Cli, sub: &ConfigCommand) -> Result<ExitCode, String> 
     }
 }
 
+/// `spacedeck config profiles`.
+fn config_profiles(cli: &Cli) -> Result<ExitCode, CliError> {
+    let (config, _) = load(cli)?;
+    if cli.json {
+        // The envelope every other `config` listing answers with. Bare
+        // names under `--json` were not JSON, and no profiles at all
+        // was zero bytes — which a parser reads as an error.
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema": spacedeck::contract::SCHEMA,
+                "ok": true,
+                "command": "config profiles",
+                "profiles": config.sync.keys().collect::<Vec<_>>(),
+            })
+        );
+        return Ok(ExitCode::Success);
+    }
+    for name in config.sync.keys() {
+        println!("{name}");
+    }
+    Ok(ExitCode::Success)
+}
+
+/// `spacedeck config print`.
+fn config_print(cli: &Cli) -> Result<ExitCode, CliError> {
+    let (config, _) = load(cli)?;
+    let text = toml::to_string_pretty(&config)
+        .map_err(|e| format!("could not render the configuration: {e}"))?;
+    if cli.json {
+        // Wrapped in the envelope the schema and `docs/reference/cli.md`
+        // always described (`schema`, `ok`, `command`), with the
+        // configuration under `config`. It used to be the bare object,
+        // the one `config` verb an agent could not read by the rule
+        // that every `--json` answer carries those three keys.
+        let body = serde_json::json!({
+            "schema": spacedeck::contract::SCHEMA,
+            "ok": true,
+            "command": "config print",
+            "config": serde_json::to_value(&config)
+                .map_err(|e| format!("could not render the configuration: {e}"))?,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&body)
+                .map_err(|e| format!("could not render the configuration: {e}"))?
+        );
+    } else {
+        print!("{text}");
+    }
+    Ok(ExitCode::Success)
+}
+
 /// Writes a proposed inventory, refusing to overwrite one that exists.
 ///
 /// A curated inventory is the product of reading every entry and deciding what
@@ -2282,28 +3120,24 @@ async fn cmd_config(cli: &Cli, sub: &ConfigCommand) -> Result<ExitCode, String> 
 /// # Errors
 ///
 /// When the path is taken, or the write fails.
-fn write_proposal(cli: &Cli, rendered: &str) -> Result<std::path::PathBuf, String> {
-    use std::io::Write as _;
-
+fn write_proposal(cli: &Cli, rendered: &str) -> Result<std::path::PathBuf, CliError> {
     let path = config_file::path(cli.config.as_deref())?;
-    if path.exists() {
-        return Err(format!(
-            "{} already exists; `config init` will not overwrite a curated inventory. \
-             Print it instead and merge what you want: `spacedeck config init`",
-            path.display()
-        ));
-    }
-    if let Some(parent) = path.parent() {
-        spacedeck::statedir::create_private_dir(parent)
-            .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
-    }
-    let mut file = std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&path)
-        .map_err(|e| format!("could not write {}: {e}", path.display()))?;
-    file.write_all(rendered.as_bytes())
-        .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+    let _lock = spacedeck::statedir::StateLock::acquire(&path)
+        .map_err(|error| format!("could not lock {}: {error}", path.display()))?;
+    spacedeck::statedir::publish_private_noclobber(&path, rendered.as_bytes()).map_err(
+        |error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                CliError::usage(format!(
+                    "{} already exists; `config init` will not overwrite a curated inventory. \
+                     Print it instead and merge what you want: `spacedeck config init`",
+                    path.display()
+                ))
+                .with_code(spacedeck::contract::ErrorCode::InvalidArguments)
+            } else {
+                CliError::usage(format!("could not write {}: {error}", path.display()))
+            }
+        },
+    )?;
     Ok(path)
 }
 
@@ -2312,9 +3146,9 @@ fn write_proposal(cli: &Cli, rendered: &str) -> Result<std::path::PathBuf, Strin
 ///
 /// A host tagged `no-exec` is somewhere not to *run* things, not somewhere to
 /// pretend nobody is working.
-async fn run_session_command(cli: &Cli) -> Result<ExitCode, String> {
+async fn run_session_command(cli: &Cli) -> Result<ExitCode, CliError> {
     let Some(command) = &cli.command else {
-        return Err("no command".to_owned());
+        return Err("no command".to_owned().into());
     };
     match command {
         Command::Sessions(args) => {
@@ -2348,8 +3182,9 @@ async fn run_session_command(cli: &Cli) -> Result<ExitCode, String> {
         // Total rather than `unreachable!`: the dispatch above is the only
         // caller today, and a panic reached by editing one match arm is a
         // worse way to find that out than a message.
-        other => Err(format!(
-            "internal: {other:?} is not a session verb; this is a dispatch bug"
+        other => Err(CliError::classified(
+            format!("internal: {other:?} is not a session verb; this is a dispatch bug"),
+            spacedeck::contract::ErrorCode::Internal,
         )),
     }
 }
@@ -2372,9 +3207,9 @@ fn record_action(action: &str, on: &str, hosts: &[spacedeck::Host], argv: Vec<St
 
 /// The same, for a caller that already resolved names rather than hosts.
 /// `spacedeck copy`: a one-off push.
-async fn cmd_copy(cli: &Cli, args: &job_cmds::CopyArgs) -> Result<ExitCode, String> {
+async fn cmd_copy(cli: &Cli, args: &job_cmds::CopyArgs) -> Result<ExitCode, CliError> {
     let (config, _) = load(cli)?;
-    let resolve = |expression: &str| hosts_matching(cli, expression);
+    let resolve = read_resolver(cli);
     let (code, placement) = job_cmds::copy(cli, args, &config, &resolve).await?;
     // The paths, because that is the whole of what a one-off was: a record
     // naming only the host set would leave the trail unable to say what moved
@@ -2383,22 +3218,26 @@ async fn cmd_copy(cli: &Cli, args: &job_cmds::CopyArgs) -> Result<ExitCode, Stri
         "copy",
         &placement.on,
         &placement.hosts,
-        args.paths.clone(),
+        args.target()
+            .map(|(_, paths)| paths.to_vec())
+            .unwrap_or_default(),
         args.plan,
     );
     Ok(code)
 }
 
 /// `spacedeck fetch`: a one-off pull.
-async fn cmd_fetch(cli: &Cli, args: &job_cmds::FetchArgs) -> Result<ExitCode, String> {
+async fn cmd_fetch(cli: &Cli, args: &job_cmds::FetchArgs) -> Result<ExitCode, CliError> {
     let (config, _) = load(cli)?;
-    let resolve = |expression: &str| hosts_matching(cli, expression);
+    let resolve = read_resolver(cli);
     let (code, placement) = job_cmds::fetch(cli, args, &config, &resolve).await?;
     record_names(
         "fetch",
         &placement.on,
         &placement.hosts,
-        vec![args.remote.clone(), args.into.clone()],
+        args.target()
+            .map(|(_, remote, into)| vec![remote.to_owned(), into.to_owned()])
+            .unwrap_or_default(),
         args.plan,
     );
     Ok(code)
@@ -2446,13 +3285,13 @@ fn cancel_selector(args: &job_cmds::CancelArgs) -> String {
 /// An audit log that exists and cannot be read. A log that does not exist is an
 /// empty history, not a failure: a fleet nobody has mutated yet has none.
 /// `history`, or `history --replay`.
-async fn cmd_history_or_replay(cli: &Cli, args: &HistoryArgs) -> Result<ExitCode, String> {
+async fn cmd_history_or_replay(cli: &Cli, args: &HistoryArgs) -> Result<ExitCode, CliError> {
     if args.prune {
-        return cmd_prune(cli, args);
+        return cmd_prune(cli, args).await;
     }
     match &args.replay {
         Some(id) => cmd_replay(cli, args, id).await,
-        None => cmd_history(cli, args),
+        None => cmd_history(cli, args).await,
     }
 }
 
@@ -2463,36 +3302,42 @@ async fn cmd_history_or_replay(cli: &Cli, args: &HistoryArgs) -> Result<ExitCode
 /// gains a line per action and none of them ever lost one — and because an
 /// operator who has decided to forget the last quarter has decided it about
 /// the machine rather than about one file.
-fn cmd_prune(cli: &Cli, args: &HistoryArgs) -> Result<ExitCode, String> {
-    let window = parse_prune_window(&args.older_than)?;
+async fn cmd_prune(cli: &Cli, args: &HistoryArgs) -> Result<ExitCode, CliError> {
+    let window = parse_prune_window(&args.older_than).map_err(invalid_arguments)?;
     let now_ms = spacedeck::ring::now_unix_ms();
     let older_than_ms = u64::try_from(window.as_millis()).unwrap_or(u64::MAX);
     let dry_run = !args.yes;
 
-    let mut files = Vec::new();
-    if let Some(log) = AuditLog::discover() {
-        let report = log
-            .prune(older_than_ms, now_ms, dry_run)
-            .map_err(|e| format!("could not prune {}: {e}", log.path().display()))?;
-        files.push(("audit", log.path().to_path_buf(), report));
-    }
-    if let Some(ledger) = spacedeck::ledger::Ledger::discover() {
-        let report = ledger
-            .prune(older_than_ms, now_ms, dry_run)
-            .map_err(|e| format!("could not prune {}: {e}", ledger.path().display()))?;
-        files.push(("ledger", ledger.path().to_path_buf(), report));
-    }
-    if let Some(counter) = spacedeck::usage::UsageCounter::discover() {
-        // Dated to the day, so the window is a date rather than an instant.
-        let since = spacedeck::audit::rfc3339_utc(now_ms.saturating_sub(older_than_ms) / 1000)
-            [..10]
-            .to_owned();
-        let report = counter
-            .prune(&since, dry_run)
-            .map_err(|e| format!("could not prune {}: {e}", counter.path().display()))?;
-        files.push(("usage", counter.path().to_path_buf(), report));
-    }
+    let files = blocking_reads()
+        .run(move || {
+            let mut files = Vec::new();
+            if let Some(log) = AuditLog::discover() {
+                let report = log
+                    .prune(older_than_ms, now_ms, dry_run)
+                    .map_err(|e| format!("could not prune {}: {e}", log.path().display()))?;
+                files.push(("audit", log.path().to_path_buf(), report));
+            }
+            if let Some(ledger) = spacedeck::ledger::Ledger::discover() {
+                let report = ledger
+                    .prune(older_than_ms, now_ms, dry_run)
+                    .map_err(|e| format!("could not prune {}: {e}", ledger.path().display()))?;
+                files.push(("ledger", ledger.path().to_path_buf(), report));
+            }
+            if let Some(counter) = spacedeck::usage::UsageCounter::discover() {
+                // Dated to the day, so the window is a date rather than an instant.
+                let since =
+                    spacedeck::audit::rfc3339_utc(now_ms.saturating_sub(older_than_ms) / 1000)
+                        [..10]
+                        .to_owned();
+                let report = counter
+                    .prune(&since, dry_run)
+                    .map_err(|e| format!("could not prune {}: {e}", counter.path().display()))?;
+                files.push(("usage", counter.path().to_path_buf(), report));
+            }
 
+            Ok::<_, String>(files)
+        })
+        .await??;
     let removed: usize = files.iter().map(|(_, _, r)| r.removed).sum();
     if cli.json {
         println!(
@@ -2532,13 +3377,13 @@ fn cmd_prune(cli: &Cli, args: &HistoryArgs) -> Result<ExitCode, String> {
             );
         }
     }
+    // The window with its unit spelt out, whatever was typed: this sentence
+    // is the only thing between a dry run and `--yes`.
+    let span = spoken_span(window);
     if args.yes {
-        println!("removed {removed} record(s) older than {}", args.older_than);
+        println!("removed {removed} record(s) older than {span}");
     } else {
-        println!(
-            "nothing was deleted: {removed} record(s) older than {} would be. Add --yes.",
-            args.older_than
-        );
+        println!("nothing was deleted: {removed} record(s) older than {span} would be. Add --yes.");
     }
     Ok(ExitCode::Success)
 }
@@ -2549,7 +3394,13 @@ fn cmd_prune(cli: &Cli, args: &HistoryArgs) -> Result<ExitCode, String> {
 /// timeout is written in. A retention window is written in days, and refusing
 /// `90d` here because the timeout parser has never needed it would be the
 /// tool's problem showing through.
+///
+/// A bare number is refused, never read as seconds. The flag's
+/// default is `90d`, so `--older-than 90 --yes` reads as ninety days and, once
+/// the command line took bare seconds, deleted every record older than a
+/// minute and a half.
 fn parse_prune_window(raw: &str) -> Result<Duration, String> {
+    refuse_bare_number("--older-than", raw, "d")?;
     if let Some(days) = raw.trim().strip_suffix('d') {
         let days: u64 = days
             .parse()
@@ -2563,16 +3414,32 @@ fn parse_prune_window(raw: &str) -> Result<Duration, String> {
 }
 
 /// `history --replay <id>`: the record, through the same verb it came from.
-async fn cmd_replay(cli: &Cli, args: &HistoryArgs, id: &str) -> Result<ExitCode, String> {
+async fn cmd_replay(cli: &Cli, args: &HistoryArgs, id: &str) -> Result<ExitCode, CliError> {
     let Some(log) = AuditLog::discover() else {
-        return Err("no home directory, so there is no audit log to read".to_owned());
+        return Err("no home directory, so there is no audit log to read"
+            .to_owned()
+            .into());
     };
     let actor = if args.all_actors {
         String::new()
     } else {
         std::env::var("USER").unwrap_or_default()
     };
-    let entry = &spacedeck::audit::find_record(&log, id, &actor)?;
+    let record_id = id.to_owned();
+    let entry = &blocking_reads()
+        .run(move || spacedeck::audit::find_record(&log, &record_id, &actor))
+        .await?
+        .map_err(|message| {
+            // The seam answers in prose; a record that is not there is
+            // `not_found` (exit 2), while an ambiguous prefix or an
+            // unreadable log stay usage errors, now with the
+            // `invalid_arguments` code every refusal carries.
+            if message.starts_with("no record with id ") {
+                CliError::not_found(message)
+            } else {
+                CliError::usage(message).with_code(spacedeck::contract::ErrorCode::InvalidArguments)
+            }
+        })?;
     match spacedeck::audit::replay_of(entry)? {
         spacedeck::audit::Replay::Run {
             on,
@@ -2599,6 +3466,11 @@ async fn cmd_replay(cli: &Cli, args: &HistoryArgs, id: &str) -> Result<ExitCode,
                 env,
                 argv,
                 replay_of: Some(entry.id.clone()),
+                // The record holds argv, not a line: a recorded command that
+                // starts with a dash was separated when it was typed.
+                line_refusal: None,
+                // A replay runs recorded argv; there is no line to advise on.
+                separated: true,
             };
             cmd_run(cli, &run).await
         }
@@ -2615,7 +3487,8 @@ async fn cmd_replay(cli: &Cli, args: &HistoryArgs, id: &str) -> Result<ExitCode,
                      replaying a record of a different file",
                     manifest.display(),
                     entry.id
-                ));
+                )
+                .into());
             }
             let submit = job_cmds::SubmitArgs {
                 manifest,
@@ -2630,37 +3503,51 @@ async fn cmd_replay(cli: &Cli, args: &HistoryArgs, id: &str) -> Result<ExitCode,
                 token: None,
                 replay_of: Some(entry.id.clone()),
             };
-            cmd_submit(cli, &submit).await
+            Box::pin(cmd_submit(cli, &submit)).await
         }
     }
 }
 
-fn cmd_history(cli: &Cli, args: &HistoryArgs) -> Result<ExitCode, String> {
+async fn cmd_history(cli: &Cli, args: &HistoryArgs) -> Result<ExitCode, CliError> {
     let Some(log) = AuditLog::discover() else {
-        return Err("no home directory, so there is no audit log to read".to_owned());
+        return Err("no home directory, so there is no audit log to read"
+            .to_owned()
+            .into());
     };
     let actor = std::env::var("USER").unwrap_or_default();
-    let entries = log
-        .read(args.limit, &|entry| {
-            if !args.plans && entry.plan_only {
-                return false;
-            }
-            if !args.all_actors && !actor.is_empty() && entry.actor != actor {
-                return false;
-            }
-            if let Some(action) = &args.action {
-                if &entry.action != action {
-                    return false;
-                }
-            }
-            if let Some(host) = &args.host {
-                if !entry.hosts.iter().any(|h| h == host) {
-                    return false;
-                }
-            }
-            true
+    let limit = args.limit;
+    let plans = args.plans;
+    let all_actors = args.all_actors;
+    let action = args.action.clone();
+    let host = args.host.clone();
+    let (log, read) = blocking_reads()
+        .run(move || {
+            let read = log
+                .read_counted(limit, &|entry| {
+                    if !plans && entry.plan_only {
+                        return false;
+                    }
+                    if !all_actors && !actor.is_empty() && entry.actor != actor {
+                        return false;
+                    }
+                    if let Some(action) = &action {
+                        if &entry.action != action {
+                            return false;
+                        }
+                    }
+                    if let Some(host) = &host {
+                        if !entry.hosts.iter().any(|h| h == host) {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .map_err(|e| format!("could not read {}: {e}", log.path().display()))?;
+            Ok::<_, String>((log, read))
         })
-        .map_err(|e| format!("could not read {}: {e}", log.path().display()))?;
+        .await??;
+    note_skipped_lines(read.skipped, log.path());
+    let entries = read.entries;
 
     if cli.json {
         println!(
@@ -2670,6 +3557,7 @@ fn cmd_history(cli: &Cli, args: &HistoryArgs) -> Result<ExitCode, String> {
                 "ok": true,
                 "command": "history",
                 "records": entries,
+                "skipped": read.skipped,
             })
         );
         return Ok(ExitCode::Success);
@@ -2723,14 +3611,22 @@ fn note_usage(cli: &Cli, verb: &str) {
 ///
 /// A counter file that exists and cannot be read. A file that does not exist
 /// is an empty answer, and the answer says whether counting is on.
-fn cmd_usage(cli: &Cli, args: &UsageArgs) -> Result<ExitCode, String> {
+async fn cmd_usage(cli: &Cli, args: &UsageArgs) -> Result<ExitCode, CliError> {
     let Some(counter) = spacedeck::usage::UsageCounter::discover() else {
-        return Err("no home directory, so there is no usage file to read".to_owned());
+        return Err("no home directory, so there is no usage file to read"
+            .to_owned()
+            .into());
     };
     let enabled = load(cli).is_ok_and(|(config, _)| config.usage.enabled);
-    let tally = counter
-        .tally(args.days)
-        .map_err(|e| format!("could not read {}: {e}", counter.path().display()))?;
+    let days = args.days;
+    let (counter, tally) = blocking_reads()
+        .run(move || {
+            let tally = counter
+                .tally(days)
+                .map_err(|e| format!("could not read {}: {e}", counter.path().display()))?;
+            Ok::<_, String>((counter, tally))
+        })
+        .await??;
 
     if cli.json {
         println!(
@@ -2822,6 +3718,164 @@ fn report(cli: &Cli, command: &str, results: Vec<HostResult>, no_fold: bool) {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::{cancel_selector, parse_duration, parse_prune_window, transport, HostKeyPolicy};
+
+    /// A secret given two ways is resolved only when both agree, and a
+    /// refusal never repeats either value.
+    #[test]
+    fn a_secret_given_by_environment_and_flag_resolves_only_when_they_agree() {
+        use super::resolve_secret;
+        use spacedeck::contract::ExitCode;
+        let resolve = |env: Option<&str>, flag: Option<&str>| {
+            resolve_secret(
+                "SPACEDECK_SERVE_TOKEN",
+                env.map(str::to_owned),
+                "--token",
+                flag,
+            )
+        };
+
+        assert_eq!(resolve(None, None).unwrap(), None);
+        assert_eq!(resolve(Some(""), None).unwrap(), None);
+        assert_eq!(resolve(Some("env"), None).unwrap().as_deref(), Some("env"));
+        assert_eq!(
+            resolve(None, Some("flag")).unwrap().as_deref(),
+            Some("flag")
+        );
+        // An empty variable is unset, so it neither wins nor conflicts.
+        assert_eq!(
+            resolve(Some(""), Some("flag")).unwrap().as_deref(),
+            Some("flag")
+        );
+        assert_eq!(
+            resolve(Some("same"), Some("same")).unwrap().as_deref(),
+            Some("same")
+        );
+
+        let error = resolve(Some("ENV-SECRET"), Some("FLAG-SECRET")).unwrap_err();
+        assert_eq!(error.exit, ExitCode::Usage, "{error:?}");
+        assert!(error.message.contains("SPACEDECK_SERVE_TOKEN"), "{error:?}");
+        assert!(error.message.contains("--token"), "{error:?}");
+        assert!(error.message.contains("differ"), "{error:?}");
+        assert!(!error.message.contains("ENV-SECRET"), "{error:?}");
+        assert!(!error.message.contains("FLAG-SECRET"), "{error:?}");
+    }
+
+    /// A `ping` row is sorted on whether the probe ran, as a `run` row
+    /// is, and `retryable` stays data on the row.
+    #[test]
+    fn a_ping_row_is_sorted_on_whether_the_probe_ran_not_on_retryable() {
+        use spacedeck::contract::HostStatus;
+        use spacedeck::ops::{FleetErrorKind, PingReport};
+        let failed = |ran: bool, retryable: bool| PingReport {
+            host: "h".to_owned(),
+            ok: false,
+            ran,
+            elapsed_ms: 7,
+            kind: Some(FleetErrorKind::Transport),
+            retryable: Some(retryable),
+            error: Some("why".to_owned()),
+        };
+
+        // Authentication refused: not retryable, never ran — `unreachable`,
+        // as `run` says of the same host (exit 3, not exit 1).
+        let row = super::ping_row(failed(false, false));
+        assert_eq!(row.status, HostStatus::Unreachable, "{row:?}");
+        assert_eq!(row.retryable, Some(false), "{row:?}");
+        assert_eq!(row.error.as_deref(), Some("why"), "{row:?}");
+        assert_eq!(row.duration_ms, 7, "{row:?}");
+
+        // Never reached, or no answer within the bound: retryable, never ran.
+        let row = super::ping_row(failed(false, true));
+        assert_eq!(row.status, HostStatus::Unreachable, "{row:?}");
+        assert_eq!(row.retryable, Some(true), "{row:?}");
+
+        // The probe ran and returned a failure: `failed`, whatever the
+        // transport would say about a retry.
+        for retryable in [false, true] {
+            let row = super::ping_row(failed(true, retryable));
+            assert_eq!(row.status, HostStatus::Failed, "{row:?}");
+            assert_eq!(row.retryable, Some(retryable), "{row:?}");
+        }
+
+        let row = super::ping_row(PingReport {
+            host: "h".to_owned(),
+            ok: true,
+            ran: true,
+            elapsed_ms: u128::MAX,
+            kind: None,
+            retryable: None,
+            error: None,
+        });
+        assert_eq!(row.status, HostStatus::Ok, "{row:?}");
+        assert_eq!(row.exit, Some(0), "{row:?}");
+        assert_eq!(row.retryable, None, "{row:?}");
+        assert_eq!(row.duration_ms, u64::MAX, "{row:?}");
+    }
+
+    #[test]
+    fn inventory_creation_is_private_complete_and_never_overwrites() {
+        use clap::Parser as _;
+        let dir = std::env::temp_dir().join(format!(
+            "spacedeck-config-publication-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let cli = super::Cli::parse_from([
+            "spacedeck",
+            "--config",
+            path.to_str().unwrap(),
+            "config",
+            "check",
+        ]);
+        let original = "[hosts.original]\naddr = \"10.254.0.2\"\n";
+        super::write_proposal(&cli, original).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert!(super::write_proposal(&cli, "replacement")
+            .unwrap_err()
+            .message
+            .contains("already exists"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn inventory_creation_reports_persistence_failure_without_a_partial_file() {
+        use clap::Parser as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "spacedeck-config-publication-failure-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let parent = dir.join("parent-file");
+        std::fs::write(&parent, b"this is not a directory").unwrap();
+        let path = parent.join("config.toml");
+        let cli = super::Cli::parse_from([
+            "spacedeck",
+            "--config",
+            path.to_str().unwrap(),
+            "config",
+            "check",
+        ]);
+
+        let error = super::write_proposal(&cli, "[hosts.h1]\naddr = \"h1\"\n").unwrap_err();
+        assert!(error.message.contains("could not lock"), "{error}");
+        assert!(
+            !path.exists(),
+            "a failed persistence attempt created a file"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn cancel_args() -> crate::job_cmds::CancelArgs {
         crate::job_cmds::CancelArgs {

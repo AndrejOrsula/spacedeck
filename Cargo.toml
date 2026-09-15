@@ -50,6 +50,8 @@ clap_complete = "4.6"
 critical-section = { version = "1.2", features = ["std"] }
 crossterm = "0.29"
 futures = "0.3"
+hmac = "0.13"
+sha2 = "0.11"
 sigpipe = "0.1"
 # Watch mode for sync profiles. Replaces the fswatch/inotifywait pair the
 # current shell scripts use — two tools, two spellings, neither portable.
@@ -78,6 +80,12 @@ wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 wasm-bindgen-test = "0.3"
 web-sys = "0.3"
+# `serve` drives hyper's HTTP/1 connection itself rather than through
+# `axum::serve`, which sets no header-read timer and has no per-connection
+# shutdown hook. Both are already in the graph through axum with these
+# features; naming them directly is what lets the listener set the timer.
+hyper = { version = "1.11", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1.20", default-features = false, features = ["tokio", "service"] }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.7", features = ["fs", "set-header", "trace"] }
 tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "time", "io-util", "sync", "process", "signal"] }

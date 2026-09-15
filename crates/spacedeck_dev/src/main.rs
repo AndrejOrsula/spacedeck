@@ -16,6 +16,8 @@ mod error;
 mod generate_all;
 mod generated_doc;
 mod generators;
+#[cfg(test)]
+mod release_layout;
 
 use clap::{Parser, Subcommand};
 use generated_doc::Mode;

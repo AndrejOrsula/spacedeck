@@ -19,10 +19,18 @@ default = ["mcp", "http", "mcp-http"]
 # it is needed wherever this crate is.
 mcp = ["dep:rmcp"]
 # The REST/WebSocket API and the cockpit bundle.
-# `tower` is not named here: nothing in `src/` uses it. The one apparent hit is
-# a module path *inside* rmcp, and the test that drives the router as a service
-# declares `tower` for itself under `[dev-dependencies]`.
-http = ["dep:axum", "dep:futures", "dep:tower-http"]
+# `hyper`, `hyper-util` and `tower` serve the router one connection at a time,
+# so the listener can set a header-read deadline, bound connections per peer,
+# tell each connection its peer address and drain on SIGINT/SIGTERM.
+http = [
+    "dep:axum",
+    "dep:futures",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:tower",
+    "dep:tower-http",
+    "dep:rustix",
+]
 # MCP over streamable HTTP at `/mcp`, so a remote agent gets the same tool
 # catalog a local one gets over stdio.
 mcp-http = ["mcp", "http", "rmcp/transport-streamable-http-server"]
@@ -34,13 +42,22 @@ axum = { workspace = true, optional = true }
 # subscription that never reads is a subscription that cannot be closed, and
 # cannot take the token a browser has no other way to send.
 futures = { workspace = true, optional = true }
+hyper = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
 rmcp = { workspace = true, optional = true, features = ["server", "transport-io", "macros"] }
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tower = { workspace = true, optional = true }
 tower-http = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+# `serve` raises its open-file soft limit and fits its connection cap under it;
+# a safe `getrlimit`/`setrlimit` is what `unsafe_code = "forbid"`
+# allows. Already locked through crossterm, so this adds no crate to the build.
+rustix = { version = "1.1", optional = true, default-features = false, features = ["std", "process"] }
 
 [dev-dependencies]
 http-body-util = "0.1"
@@ -57,7 +74,12 @@ rmcp = { workspace = true, features = [
     "transport-streamable-http-client-reqwest",
     "macros",
 ] }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }
+tokio = { workspace = true, features = [
+    "macros",
+    "rt-multi-thread",
+    "net",
+    "test-util",
+] }
 # The event stream is a WebSocket, and its token check is the one thing on that
 # route that must not be taken on trust: a client is needed to test it.
 tokio-tungstenite = "0.30"

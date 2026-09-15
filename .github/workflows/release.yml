@@ -1,7 +1,8 @@
 name: Release
 
-# Tag-triggered, and manually runnable so a release can be rehearsed against a
-# branch before a tag exists. The tag is the only thing that publishes.
+# Tag pushes build and create a draft release.  A manual run is a harmless
+# rehearsal: it packages the same archives and uploads only workflow artifacts;
+# the publish job is restricted to a tag push below.
 on:
   push:
     tags:
@@ -9,103 +10,52 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag to build (a dry run leaves the release as a draft)"
+        description: "Version to rehearse, for example 0.1.0 (no release is created)"
         required: false
+        default: "0.1.0"
+        type: string
 
 concurrency:
   group: "${{ github.workflow }} @ ${{ github.ref }}"
   cancel-in-progress: false
 
+# Build and artifact jobs only need to read the repository.  Write access exists
+# on the publish job alone, and that job cannot run from workflow_dispatch.
 permissions:
-  contents: write
+  contents: read
 
 env:
+  MSRV: "1.90"
+  # Release packaging reads target/<triple>/release; do not inherit a runner
+  # user's shared target directory.
+  CARGO_TARGET_DIR: target
   CARGO_TERM_COLOR: always
 
 jobs:
-  # The gate runs again here rather than trusting that it ran on the commit the
-  # tag points at. A tag can be moved, and a release built from an unverified
-  # tree is the one nobody re-checks.
-  # This is `rust.yml`'s gate, step for step. It was three steps — fmt, clippy,
-  # test — while the push workflow ran seven, which made a release the one
-  # build that skipped the doc build, the generated-page drift check, the
-  # advisory scan and the wasm assertions. A weaker gate at the one moment
-  # nothing downstream re-checks is the wrong way round.
   gate:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
+
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
       - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master @ 2026-09-03
         with:
-          toolchain: "1.90"
+          toolchain: ${{ env.MSRV }}
           components: clippy, rustfmt
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-      # Same reason as in `rust.yml`: the suite must never reach the operator's
-      # own audit log or usage file, and the way to know is to plant empty ones
-      # where it would write and fail if anything lands in them.
-      - name: plant files where a test would write if it reached the operator's state
-        run: |
-          set -euo pipefail
-          state="$RUNNER_TEMP/xdg-state"
-          mkdir -p "$state/spacedeck"
-          : > "$state/spacedeck/audit.jsonl"
-          : > "$state/spacedeck/usage.tsv"
-          echo "XDG_STATE_HOME=$state" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
 
-      - run: cargo test --workspace --all-features
-
-      - name: the test suite did not write to the operator's state
-        run: |
-          set -euo pipefail
-          status=0
-          for file in "$XDG_STATE_HOME"/spacedeck/audit.jsonl "$XDG_STATE_HOME"/spacedeck/usage.tsv; do
-            if [ -s "$file" ]; then
-              echo "::error::the test suite wrote to $file:"
-              cat "$file"
-              status=1
-            fi
-          done
-          [ "$status" -eq 0 ] && echo "audit log and usage file untouched by the test suite"
-          exit "$status"
-
-      - name: doc
-        run: cargo doc --workspace --all-features --no-deps
-        env:
-          RUSTDOCFLAGS: -D warnings
-
-      - name: reference pages are current
-        run: cargo dev generate-all --mode check
-
-      - name: the core is wasm-clean without the system feature
-        run: cargo check -p spacedeck_core --target wasm32-unknown-unknown --no-default-features
-
-      - name: the cockpit builds for the web target
-        run: cargo check -p spacedeck_tui --target wasm32-unknown-unknown --no-default-features
-
-      - name: the cockpit's HTTP data source builds for the web target
-        run: cargo check -p spacedeck_tui --target wasm32-unknown-unknown --no-default-features --features http
-
-  # Advisories, licences, bans and sources — the same check `rust.yml` runs on
-  # every push, run again against the tree the tag actually points at.
-  deny:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master @ 2026-09-03
-        with:
-          toolchain: "1.90"
-      - uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          command: check
+      # Keep release acceptance identical to push/PR acceptance.  This also
+      # installs and checks the exact wasm-bindgen CLI selected by Cargo.lock.
+      - name: run the common gate
+        run: bash .github/scripts/ci-gates.sh all
 
   build:
-    needs: [gate, deny]
+    needs: gate
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -114,81 +64,145 @@ jobs:
         target:
           - x86_64-unknown-linux-musl
           - aarch64-unknown-linux-musl
-    steps:
-      - uses: actions/checkout@v5
+    env:
+      # workflow_dispatch supplies a version for rehearsal; a tag push uses
+      # the pushed tag.  The packaging step validates the resulting value.
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
-      # `wasm32` is here because every archive carries the browser cockpit, not
-      # only the archives for browsers: the bundle is one pair of files and is
-      # architecture-independent, and a release that ships `serve` without it
-      # ships a web cockpit that says it is missing.
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
       - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master @ 2026-09-03
         with:
-          toolchain: "1.90"
+          toolchain: ${{ env.MSRV }}
           targets: wasm32-unknown-unknown
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
         with:
           key: ${{ matrix.target }}
 
-      - name: install cross
-        run: cargo install cross --locked --version 0.2.5
-
-      - name: install wasm-bindgen
-        run: cargo install wasm-bindgen-cli --locked
-
-      - name: build the cockpit
-        run: cargo run -p spacedeck_dev -- build-cockpit --out cockpit
-
-      - name: build
-        run: cross build --release --locked -p spacedeck_cli --target ${{ matrix.target }}
-
-      # Named by target so the two archives cannot be confused on a machine
-      # where both would run.
-      - name: package
+      - name: install cross at its pinned version
         run: |
           set -euo pipefail
-          version="${GITHUB_REF_NAME#v}"
-          staging="spacedeck-${version}-${{ matrix.target }}"
-          mkdir -p "$staging"
-          cp "target/${{ matrix.target }}/release/spacedeck" "$staging/"
-          cp README.md CHANGELOG.md LICENSE-APACHE LICENSE-MIT "$staging/"
-          cp -r cockpit "$staging/cockpit"
-          tar czf "${staging}.tar.gz" "$staging"
-          sha256sum "${staging}.tar.gz" > "${staging}.tar.gz.sha256"
+          expected=0.2.5
+          tool_root="${RUNNER_TEMP:-$PWD/target}/spacedeck-tools"
+          mkdir -p "$tool_root/bin"
+          if "$tool_root/bin/cross" --version 2>/dev/null | awk 'NR == 1 { print; exit }' | grep -Fqx "cross $expected"; then
+            echo "cross $expected"
+          else
+            cargo install cross --root "$tool_root" --locked --version "$expected" --force
+          fi
+          printf '%s\n' "$tool_root/bin" >> "$GITHUB_PATH"
 
-      - uses: actions/upload-artifact@v4
+      - name: install wasm-bindgen at the lockfile version
+        run: bash .github/scripts/ci-gates.sh wasm-bindgen
+
+      - name: build the cockpit
+        run: cargo run --locked -p spacedeck_dev -- build-cockpit --out cockpit
+
+      - name: build the release binary
+        # The self-host's Cargo config names its native sccache and clang.
+        # Neither is present in cross's pinned image, so override host-only
+        # build settings at the command boundary.  The target linker comes
+        # from the image's target environment.
+        run: >-
+          cross build --config 'build.rustc-wrapper=""'
+          --config 'target.x86_64-unknown-linux-gnu.linker="cc"'
+          --config 'target.x86_64-unknown-linux-gnu.rustflags=[]'
+          --release --locked -p spacedeck_cli --target ${{ matrix.target }}
+
+      - name: package and verify the rehearsal artifact
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "invalid release version: $version" >&2
+            exit 2
+          fi
+          staging="spacedeck-${version}-${TARGET}"
+          archive="${staging}.tar.gz"
+          test -x "target/${TARGET}/release/spacedeck"
+          test -s cockpit/cockpit.js
+          test -s cockpit/cockpit_bg.wasm
+          webpki_license="$(
+            cargo metadata --locked --format-version 1 |
+              python3 -c 'import json, pathlib, sys; packages = [p for p in json.load(sys.stdin)["packages"] if p["name"] == "webpki-root-certs"]; assert len(packages) == 1, f"expected one webpki-root-certs package, found {len(packages)}"; print(pathlib.Path(packages[0]["manifest_path"]).with_name("LICENSE"))'
+          )"
+          test -s "$webpki_license"
+          mkdir -p "$staging"
+          cp "target/${TARGET}/release/spacedeck" "$staging/"
+          cp README.md CHANGELOG.md LICENSE-APACHE LICENSE-MIT "$staging/"
+          cp "$webpki_license" "$staging/LICENSE-CDLA-Permissive-2.0"
+          cp -r cockpit "$staging/cockpit"
+          tar czf "$archive" "$staging"
+          sha256sum "$archive" > "${archive}.sha256"
+
+          sha256sum --check --strict "${archive}.sha256"
+          contents="$(mktemp)"
+          trap 'rm -f -- "$contents"' EXIT
+          tar -tzf "$archive" > "$contents"
+          for path in "$staging/spacedeck" "$staging/README.md" "$staging/CHANGELOG.md" \
+            "$staging/LICENSE-APACHE" "$staging/LICENSE-MIT" \
+            "$staging/LICENSE-CDLA-Permissive-2.0" "$staging/cockpit/cockpit.js" \
+            "$staging/cockpit/cockpit_bg.wasm"; do
+            grep -Fqx "$path" "$contents"
+          done
+          test "$(wc -l < "${archive}.sha256")" -eq 1
+          echo "verified $archive"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.target }}
+          if-no-files-found: error
           path: |
             spacedeck-*.tar.gz
             spacedeck-*.tar.gz.sha256
 
   publish:
     needs: build
+    # A release is created only by a pushed version tag.  Manual dispatch is
+    # intentionally unable to reach this job, even when run on a tag ref.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    # Only a tag publishes. A `workflow_dispatch` run builds and uploads
-    # artifacts so the pipeline can be rehearsed, and stops here.
-    if: startsWith(github.ref, 'refs/tags/v')
-    steps:
-      - uses: actions/checkout@v5
+    permissions:
+      contents: write
 
-      - uses: actions/download-artifact@v4
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: artifacts
           merge-multiple: true
 
-      # The release is a draft: the notes come from CHANGELOG.md, which is
-      # hand-written, and a draft is the last chance to notice it says the wrong
-      # thing. Publishing is one click and is deliberately not automatic.
-      - name: draft release
+      - name: verify downloaded archives before release creation
+        run: |
+          set -euo pipefail
+          mapfile -t archives < <(find artifacts -maxdepth 1 -type f -name 'spacedeck-*.tar.gz' -print)
+          test "${#archives[@]}" -eq 2
+          mapfile -t checksums < <(find artifacts -maxdepth 1 -type f -name 'spacedeck-*.tar.gz.sha256' -print)
+          test "${#checksums[@]}" -eq 2
+          for checksum in "${checksums[@]}"; do
+            (cd artifacts && sha256sum --check --strict "$(basename "$checksum")")
+          done
+
+      # The notes come from the hand-written changelog.  A draft is the last
+      # review point before an operator publishes it.
+      - name: create the draft release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
           notes="$(mktemp)"
-          # The section for this version, up to the next `## ` heading.
+          trap 'rm -f -- "$notes"' EXIT
           awk -v v="## [$version]" '
             index($0, v) == 1 { inside = 1; next }
             inside && /^## / { exit }

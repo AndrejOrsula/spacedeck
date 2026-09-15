@@ -12,10 +12,15 @@
 //! doc comment stops the run, so a new endpoint cannot be added without saying
 //! what it is for.
 //!
-//! What this page deliberately does not generate: the request and response
-//! bodies. Those are the envelope and the stream, they are described
-//! once in the CLI spec and in `docs/automation.md`, and a second machine-made copy of
-//! them would be a second thing to keep true.
+//! The catalog intentionally covers only API routes with literal path strings
+//! and named function handlers. Closure handlers, static-file mounts, and the
+//! nested MCP service are separate surfaces; literal named routes inside loops
+//! still belong to this table.
+//!
+//! This collector does not generate request or response bodies. Routes use
+//! their typed server answers; the CLI schema endpoint describes CLI contracts,
+//! not a complete HTTP schema. Protocol behavior is documented in the CLI spec and
+//! `docs/automation.md`.
 
 use crate::error::{Error, Result};
 use crate::generated_doc::{repo_root, GeneratedDoc};
@@ -27,6 +32,39 @@ const GENERATOR: &str = "http";
 
 /// The file whose router is the contract.
 const ROUTER: &str = "crates/spacedeck_server/src/http.rs";
+
+/// The scope printed with the generated table, so the page does not imply that
+/// AST collection covers closures, static files or the nested MCP service.
+const CATALOG_SCOPE: &str = "This table covers API routes registered with a literal path and a named function handler. Literal named routes inside loops are included. Closure handlers, static-file mounts, and the nested `/mcp` service are documented separately because they are outside this collector's boundary.";
+
+/// How every refusal on `/api/v1` is shaped, and the listener's own codes.
+///
+/// Prose in the generator rather than in the page's hand-written half: the page
+/// outside the markers is not edited, and this is a contract the router
+/// enforces (`json_refusals`, `authorised`, the body deadline), so it lives
+/// beside the collector that reads that router.
+const ERRORS: &str = "### Refusals\n\n\
+Every refusal under `/api/v1` is a JSON body `{\"schema\", \"ok\": false, \"code\", \"error\"}`, \
+whatever refused it — a handler, an extractor that could not read the body or query, or the router \
+itself. `code` is one of the refusal codes in `errors.md`: `not_found` with 404 for a path \
+that is not a route or a job, profile or record that is not there; `invalid_arguments` with 400, \
+405, 413, 415 or 422 for a request this API cannot read, including an unknown query key and any \
+query string at all on a route that is not a `GET` — a mutation's arguments are its JSON body, and \
+`POST /api/v1/run?plan=true` is refused rather than run; `unreachable` with 503 for a read no host \
+answered or a ping that never ran, with `retryable` when the transport could classify the \
+failure. A failed ping keeps its row beside the `code`. Three codes belong to the listener rather than the operation: `unauthorized` (401, no \
+valid bearer token), `refused` (403, the read-only token on a route that changes something) and \
+`timeout` (408, the body did not arrive within the body deadline). `GET /api/v1/jobs` and \
+`GET /api/v1/sessions` answer 503 with `ok: false` and `code: unreachable` when no host answered, \
+keeping the listing's own fields; one host answering with nothing is a 200.";
+
+/// How the event stream authenticates, which a route table cannot show.
+const EVENTS: &str = "### The event stream's token\n\n\
+`/api/v1/events` accepts the bearer token in the `Authorization` header of the upgrade, as every \
+other route does. A browser's `WebSocket` cannot send a header, so a client without one upgrades \
+without it and sends the raw token — not `Bearer <token>` — as its first text frame, within five \
+seconds. Nothing is streamed until the token is accepted; a missing, wrong or late token closes the \
+socket with code 1008 and a readable reason.";
 
 /// Generates the HTTP reference page.
 #[derive(Debug)]
@@ -48,15 +86,8 @@ impl GeneratedDoc for HttpReference {
             Error::unclassifiable(GENERATOR, format!("{ROUTER} does not parse: {error}"))
         })?;
 
-        let mut routes = RouteCollector::default();
-        routes.visit_file(&parsed);
-        // By path, because a method chain is visited outermost-first and the
-        // order that produces is neither the declaration order nor anything a
-        // reader would predict. Sorted, it is stable across a refactor of the
-        // chain, which is what makes `--mode check` a check of the routes
-        // rather than of how they happen to be written.
-        routes.routes.sort_by(|a, b| a.path.cmp(&b.path));
-        if routes.routes.is_empty() {
+        let routes = collect_routes(&parsed);
+        if routes.is_empty() {
             return Err(Error::unclassifiable(
                 GENERATOR,
                 format!("{ROUTER} declares no routes; the router moved and this generator did not"),
@@ -64,9 +95,10 @@ impl GeneratedDoc for HttpReference {
         }
 
         let mut out = String::new();
+        let _ = writeln!(out, "{CATALOG_SCOPE}\n");
         let _ = writeln!(out, "| Method | Path | Handler | What it is for |");
         let _ = writeln!(out, "|--------|------|---------|----------------|");
-        for route in &routes.routes {
+        for route in &routes {
             let summary = summary_of(&parsed, &route.handler)?;
             let _ = writeln!(
                 out,
@@ -76,12 +108,170 @@ impl GeneratedDoc for HttpReference {
                 route.handler
             );
         }
+
+        let _ = writeln!(out, "\n### Query parameters\n");
+        let _ = writeln!(
+            out,
+            "A route reads only the keys listed for it and refuses any other with 400 and \
+             `invalid_arguments`; a route with no rows here takes no query at all. `on` \
+             is accepted wherever `hosts` is listed below; request bodies take only `hosts`.\n"
+        );
+        let _ = writeln!(out, "| Method | Path | Key | Required | Meaning |");
+        let _ = writeln!(out, "|--------|------|-----|----------|---------|");
+        for route in &routes {
+            for key in query_keys(&parsed, &route.handler)? {
+                let name = match &key.alias {
+                    Some(alias) => format!("`{}` (or `{alias}`)", key.name),
+                    None => format!("`{}`", key.name),
+                };
+                let _ = writeln!(
+                    out,
+                    "| `{}` | `{}` | {name} | {} | {} |",
+                    route.method.to_uppercase(),
+                    route.path,
+                    if key.required { "yes" } else { "no" },
+                    key.meaning
+                );
+            }
+        }
+        let _ = writeln!(out, "\n{ERRORS}\n\n{EVENTS}");
         Ok(out)
     }
 }
 
+/// One query-string key a route reads.
+#[derive(Debug, PartialEq, Eq)]
+struct QueryKey {
+    /// The key, as the struct field spells it.
+    name: String,
+    /// A `#[serde(alias = "...")]` the key also answers to.
+    alias: Option<String>,
+    /// Whether the field is not an `Option`.
+    required: bool,
+    /// The first paragraph of the field's doc comment.
+    meaning: String,
+}
+
+/// The query keys a handler reads, from the `Query<T>` in its signature.
+///
+/// Fail-closed like [`summary_of`]: a query struct field without a doc comment
+/// stops the run, so a key cannot be added to a route without the page saying
+/// what it means — the drift a review found, where no query key
+/// was documented anywhere and a misspelled one was silently ignored.
+fn query_keys(file: &syn::File, handler: &str) -> Result<Vec<QueryKey>> {
+    let Some(function) = file.items.iter().find_map(|item| match item {
+        syn::Item::Fn(function) if function.sig.ident == handler => Some(function),
+        _ => None,
+    }) else {
+        return Ok(Vec::new());
+    };
+    let mut keys = Vec::new();
+    for input in &function.sig.inputs {
+        let syn::FnArg::Typed(typed) = input else {
+            continue;
+        };
+        let Some(query) = query_type(&typed.ty) else {
+            continue;
+        };
+        let Some(structure) = file.items.iter().find_map(|item| match item {
+            syn::Item::Struct(structure) if structure.ident == query => Some(structure),
+            _ => None,
+        }) else {
+            return Err(Error::unclassifiable(
+                GENERATOR,
+                format!("`{handler}` reads `Query<{query}>`, which is not a struct in {ROUTER}"),
+            ));
+        };
+        for field in &structure.fields {
+            let Some(ident) = &field.ident else {
+                continue;
+            };
+            let meaning = doc_comment(&field.attrs)
+                .split("\n\n")
+                .next()
+                .unwrap_or_default()
+                .replace('\n', " ")
+                .replace('|', "\\|")
+                .trim()
+                .to_owned();
+            if meaning.is_empty() {
+                return Err(Error::unclassifiable(
+                    GENERATOR,
+                    format!(
+                        "the query key `{ident}` of `{query}` has no doc comment to describe it"
+                    ),
+                ));
+            }
+            keys.push(QueryKey {
+                name: ident.to_string(),
+                alias: serde_alias(&field.attrs),
+                required: !is_option(&field.ty),
+                meaning,
+            });
+        }
+    }
+    Ok(keys)
+}
+
+/// `T` when a type is `Query<T>`, whatever path prefix names `Query`.
+fn query_type(ty: &syn::Type) -> Option<String> {
+    let syn::Type::Path(path) = ty else {
+        return None;
+    };
+    let last = path.path.segments.last()?;
+    if last.ident != "Query" {
+        return None;
+    }
+    let syn::PathArguments::AngleBracketed(arguments) = &last.arguments else {
+        return None;
+    };
+    match arguments.args.first()? {
+        syn::GenericArgument::Type(syn::Type::Path(inner)) => {
+            Some(inner.path.segments.last()?.ident.to_string())
+        }
+        _ => None,
+    }
+}
+
+/// Whether a field's type is `Option<...>`.
+fn is_option(ty: &syn::Type) -> bool {
+    matches!(ty, syn::Type::Path(path)
+        if path.path.segments.last().is_some_and(|segment| segment.ident == "Option"))
+}
+
+/// The value of a field's `#[serde(alias = "...")]`, when it has one.
+fn serde_alias(attrs: &[syn::Attribute]) -> Option<String> {
+    let mut alias = None;
+    for attr in attrs {
+        if !attr.path().is_ident("serde") {
+            continue;
+        }
+        let _ = attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("alias") {
+                let value: syn::LitStr = meta.value()?.parse()?;
+                alias = Some(value.value());
+            } else if meta.input.peek(syn::Token![=]) {
+                let _: syn::Expr = meta.value()?.parse()?;
+            }
+            Ok(())
+        });
+    }
+    alias
+}
+
+/// Collects the documented route set in the order used by the reference page.
+fn collect_routes(parsed: &syn::File) -> Vec<Route> {
+    let mut collector = RouteCollector::default();
+    collector.visit_file(parsed);
+    // Method chains are visited outermost-first. Sorting by path makes the
+    // output independent of that traversal order while preserving each
+    // path's method order.
+    collector.routes.sort_by(|a, b| a.path.cmp(&b.path));
+    collector.routes
+}
+
 /// One route as the router declares it.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 struct Route {
     /// The path, exactly as axum matches it — `{id}` braces included.
     path: String,
@@ -231,4 +421,136 @@ fn doc_comment(attrs: &[syn::Attribute]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn routes(source: &str) -> Vec<Route> {
+        let file = syn::parse_file(source).unwrap();
+        collect_routes(&file)
+    }
+
+    #[test]
+    fn collector_keeps_literal_named_routes_and_chained_methods() {
+        let found = routes(
+            r#"
+                fn fleet() {}
+                fn sync_profiles() {}
+                fn run_sync() {}
+                fn build() {
+                    Router::new()
+                        .route("/fleet", get(fleet))
+                        .route("/sync", get(sync_profiles).post(run_sync));
+                }
+            "#,
+        );
+        assert_eq!(
+            found,
+            vec![
+                Route {
+                    path: "/fleet".to_owned(),
+                    method: "get".to_owned(),
+                    handler: "fleet".to_owned(),
+                },
+                Route {
+                    path: "/sync".to_owned(),
+                    method: "get".to_owned(),
+                    handler: "sync_profiles".to_owned(),
+                },
+                Route {
+                    path: "/sync".to_owned(),
+                    method: "post".to_owned(),
+                    handler: "run_sync".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn collector_boundary_skips_dynamic_paths_closures_and_mounts() {
+        let found = routes(
+            r#"
+                fn fleet() {}
+                fn build(path: &str, service: Service) {
+                    for _ in 0..1 {
+                        Router::new().route("/loop", get(fleet));
+                    }
+                    Router::new()
+                        .route(path, get(fleet))
+                        .route("/closure", get(|| async {}))
+                        .nest_service("/static", service)
+                        .nest_service("/mcp", service);
+                }
+            "#,
+        );
+        assert_eq!(
+            found,
+            vec![Route {
+                path: "/loop".to_owned(),
+                method: "get".to_owned(),
+                handler: "fleet".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn query_keys_come_from_the_handler_s_query_struct_and_need_a_doc_comment() {
+        let file = syn::parse_file(
+            r#"
+                /// Query.
+                #[serde(deny_unknown_fields)]
+                struct JobsQuery {
+                    /// Host set.
+                    #[serde(alias = "on")]
+                    hosts: Option<String>,
+                    /// The watch identity.
+                    control_id: String,
+                }
+                async fn jobs(Query(query): Query<JobsQuery>) {}
+                struct Bare { hosts: Option<String> }
+                async fn bare(Query(query): axum::extract::Query<Bare>) {}
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            query_keys(&file, "jobs").unwrap(),
+            vec![
+                QueryKey {
+                    name: "hosts".to_owned(),
+                    alias: Some("on".to_owned()),
+                    required: false,
+                    meaning: "Host set.".to_owned(),
+                },
+                QueryKey {
+                    name: "control_id".to_owned(),
+                    alias: None,
+                    required: true,
+                    meaning: "The watch identity.".to_owned(),
+                },
+            ]
+        );
+        assert!(query_keys(&file, "bare").is_err());
+    }
+
+    #[test]
+    fn generated_page_documents_queries_refusals_and_the_event_token() {
+        let rendered = HttpReference.render().unwrap();
+        assert!(
+            rendered.contains("| `GET` | `/api/v1/jobs` | `hosts` (or `on`) |"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("`invalid_arguments`"), "{rendered}");
+        assert!(rendered.contains("first text frame"), "{rendered}");
+    }
+
+    #[test]
+    fn generated_scope_names_unsupported_surfaces() {
+        let rendered = HttpReference.render().unwrap();
+        assert!(rendered.contains("Closure handlers"), "{rendered}");
+        assert!(rendered.contains("static-file mounts"), "{rendered}");
+        assert!(rendered.contains("nested `/mcp` service"), "{rendered}");
+    }
 }

@@ -5,15 +5,18 @@
 //! abort because one machine is down, and the process exit code classifies the
 //! fan-out rather than any single payload.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::sync::{mpsc, Semaphore};
+use futures::stream::{FuturesUnordered, StreamExt as _};
+use tokio::sync::mpsc;
 
 use crate::contract::{HostResult, HostStatus, Stream, StreamEvent, Summary};
 use crate::inventory::Host;
 use crate::render::{RenderError, Script, WireCommand};
-use crate::transport::{Transport, TransportError};
+use crate::transport::{Transport, TransportError, OUTPUT_CEILING_BYTES};
 
 /// Knobs for one fan-out.
 #[derive(Debug, Clone)]
@@ -40,6 +43,12 @@ pub struct RunOptions {
     /// to leave the payload as the shell's own process — the wrapper costs one
     /// extra `sh` per host, and a caller measuring that is entitled to it.
     pub supervision: Option<String>,
+    /// Maximum output retained across all hosts in the returned response.
+    ///
+    /// Per-stream transport retention and streamed line fragments have their
+    /// own bounds. This budget prevents a large fan-out from multiplying those
+    /// limits without end; allocation follows the canonical host order.
+    pub aggregate_output_bytes: usize,
 }
 
 impl RunOptions {
@@ -74,10 +83,12 @@ impl RunOptions {
 
 /// A fresh supervision token.
 ///
-/// A ULID rather than a counter: two clients on one shared host must not pick
-/// the same path in the same temporary directory, and the token is the whole
-/// of what keeps them apart. Its alphabet is Crockford base32, which is inside
-/// what [`crate::render::supervision_path`] accepts.
+/// A ULID rather than a counter: two clients of one account on one host share
+/// that account's supervision directory and must not pick the same marker
+/// path, and the token is what keeps them apart. It is not a secret — it
+/// travels in the target's argv — and other accounts are kept out by the
+/// per-account directory, not by the token. Its alphabet is Crockford
+/// base32, which is inside what [`crate::render::supervision_path`] accepts.
 #[must_use]
 pub fn mint_supervision_token() -> String {
     ulid::Ulid::generate().to_string()
@@ -91,6 +102,7 @@ impl Default for RunOptions {
             retries: 0,
             retry_backoff: Duration::from_millis(250),
             supervision: Some(mint_supervision_token()),
+            aggregate_output_bytes: DEFAULT_AGGREGATE_OUTPUT_BYTES,
         }
     }
 }
@@ -110,7 +122,9 @@ pub enum ExecError {
     #[error("no hosts matched")]
     NoHosts,
     /// The host set is larger than the configured blast-radius cap.
-    #[error("{count} hosts exceeds the configured limit of {cap}; lower the host set or raise limits.max_hosts_per_op")]
+    #[error(
+        "{count} hosts exceeds the configured limit of {cap}; lower the host set or raise limits.max_hosts_per_op"
+    )]
     TooManyHosts {
         /// How many hosts the expression resolved to.
         count: usize,
@@ -119,12 +133,206 @@ pub enum ExecError {
     },
 }
 
+/// Delivery facts for a streamed run.
+///
+/// A caller that drops or stops draining its event receiver does not cancel the
+/// remote command. The command remains under the supervision policy, while
+/// this value records that its observation channel could not carry everything.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StreamStats {
+    /// Whether the event receiver was closed or its bounded queue filled.
+    pub observer_lost: bool,
+    /// Events rejected after the observer became unable to keep up.
+    pub events_dropped: usize,
+    /// Whether the aggregate result budget shortened one or more host results.
+    pub output_truncated: bool,
+}
+
+#[derive(Clone)]
+struct EventSink {
+    sender: mpsc::Sender<StreamEvent>,
+    send_lock: Arc<Mutex<()>>,
+    observer_lost: Arc<AtomicBool>,
+    events_dropped: Arc<AtomicUsize>,
+}
+
+impl EventSink {
+    fn new(sender: mpsc::Sender<StreamEvent>) -> Self {
+        Self {
+            sender,
+            send_lock: Arc::new(Mutex::new(())),
+            observer_lost: Arc::new(AtomicBool::new(false)),
+            events_dropped: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn dropped(&self) {
+        self.observer_lost.store(true, Ordering::Release);
+        self.events_dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Queues a non-terminal event while leaving one slot for the summary.
+    fn send(&self, event: StreamEvent) {
+        let _guard = self
+            .send_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.observer_lost.load(Ordering::Acquire) {
+            self.events_dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        // A terminal summary must remain deliverable even when the caller only
+        // gave us a one-element queue. Reserve one slot for it instead of
+        // allowing a line or HostDone event to occupy the whole queue.
+        if self.sender.capacity() <= 1 {
+            self.dropped();
+            return;
+        }
+        match self.sender.try_send(event) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_) | mpsc::error::TrySendError::Closed(_)) => {
+                self.dropped();
+            }
+        }
+    }
+
+    /// Queues the terminal summary without applying the reserved-slot rule.
+    fn send_terminal(&self, event: StreamEvent) {
+        let _guard = self
+            .send_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match self.sender.try_send(event) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_) | mpsc::error::TrySendError::Closed(_)) => {
+                self.dropped();
+            }
+        }
+    }
+
+    fn stats(&self) -> StreamStats {
+        StreamStats {
+            observer_lost: self.observer_lost.load(Ordering::Acquire),
+            events_dropped: self.events_dropped.load(Ordering::Relaxed),
+            output_truncated: false,
+        }
+    }
+}
+
 /// How long a signalled payload has to exit before it is killed outright.
 ///
 /// The same grace the job engine gives a cancel, for the same reason: a
 /// payload that installed a handler should get to use it, and a caller who has
 /// already stopped waiting should not wait much longer.
 pub const DEFAULT_KILL_GRACE: Duration = Duration::from_secs(3);
+
+/// Default aggregate output budget for one fan-out response.
+pub const DEFAULT_AGGREGATE_OUTPUT_BYTES: usize = crate::contract::AGGREGATE_OUTPUT_CEILING_BYTES;
+
+const HOST_OUTPUT_CEILING_BYTES: usize = OUTPUT_CEILING_BYTES.saturating_mul(2);
+
+/// Admission state for output retained by one fan-out.
+///
+/// `remaining` includes both unassigned budget and the unused part of active
+/// host reservations. A completed result consumes its actual retained bytes;
+/// only that result's unused reservation returns to the pool. This makes the
+/// sum of completed output and every active reader's allowance a hard bound.
+struct OutputBudget {
+    state: Mutex<OutputBudgetState>,
+}
+
+struct OutputBudgetState {
+    remaining: usize,
+    /// Finished reservations waiting for earlier hosts to finish. Releasing
+    /// in this order makes a later host's allowance independent of completion
+    /// timing while still admitting work incrementally.
+    pending: BTreeMap<usize, (usize, usize)>,
+    frontier: usize,
+}
+
+impl OutputBudget {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            state: Mutex::new(OutputBudgetState {
+                remaining: max_bytes,
+                pending: BTreeMap::new(),
+                frontier: 0,
+            }),
+        }
+    }
+
+    fn reserve(self: &Arc<Self>, index: usize) -> OutputLease {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let reserved = state.remaining.min(HOST_OUTPUT_CEILING_BYTES);
+        state.remaining -= reserved;
+        OutputLease {
+            budget: Arc::clone(self),
+            index,
+            reserved,
+            finished: false,
+        }
+    }
+
+    fn complete(&self, index: usize, reserved: usize, retained: usize) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state
+            .pending
+            .insert(index, (reserved, retained.min(reserved)));
+        loop {
+            let frontier = state.frontier;
+            let Some((reserved, retained)) = state.pending.remove(&frontier) else {
+                break;
+            };
+            let unused = reserved.saturating_sub(retained);
+            state.remaining = state.remaining.saturating_add(unused);
+            state.frontier = frontier + 1;
+        }
+    }
+
+    fn has_remaining(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remaining
+            > 0
+    }
+}
+
+struct OutputLease {
+    budget: Arc<OutputBudget>,
+    index: usize,
+    reserved: usize,
+    finished: bool,
+}
+
+impl OutputLease {
+    fn finish(mut self, retained: usize) {
+        self.budget.complete(self.index, self.reserved, retained);
+        self.finished = true;
+    }
+}
+
+impl Drop for OutputLease {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.budget.complete(self.index, self.reserved, 0);
+        }
+    }
+}
+
+struct HostRun {
+    result: HostResult,
+    output_truncated: bool,
+    /// The supervision wrapper refused before the payload started, so
+    /// its stdout was the refusal line and not the payload's output.
+    supervision_refused: bool,
+}
 
 /// The script as it will actually be sent: wrapped so it can be stopped, when
 /// the caller asked for that.
@@ -138,13 +346,50 @@ fn supervised(script: &Script, options: &RunOptions) -> Script {
     }
 }
 
+/// Keeps aliases of one physical target from sharing controller state.
+fn host_supervision_token(token: &str, host: &Host) -> String {
+    use sha2::Digest as _;
+    use std::fmt::Write as _;
+
+    let mut digest = sha2::Sha256::new();
+    digest.update(b"spacedeck-run-alias-v1\0");
+    digest.update(token.as_bytes());
+    digest.update([0]);
+    digest.update(host.name.as_bytes());
+    let mut scoped = String::with_capacity(64);
+    for byte in digest.finalize() {
+        let _ = write!(scoped, "{byte:02x}");
+    }
+    scoped
+}
+
+fn supervised_for_host(script: &Script, options: &RunOptions, host: &Host) -> Script {
+    match row_supervision_token(options, host) {
+        Some(token) => script.clone().supervised(token),
+        None => script.clone(),
+    }
+}
+
+/// The token one host's supervised launch runs under, or `None` unsupervised.
+///
+/// The same token the wrapper prints in its refusal line, which is how a row
+/// tells its own wrapper's refusal from a payload's output.
+fn row_supervision_token(options: &RunOptions, host: &Host) -> Option<String> {
+    match &options.supervision {
+        Some(token) if crate::render::supervision_path(token).is_some() => {
+            Some(host_supervision_token(token, host))
+        }
+        // Hashing must not turn a malformed caller token into an accepted request.
+        Some(token) => Some(token.clone()),
+        None => None,
+    }
+}
+
 /// Stops whatever this fan-out started on these hosts.
 ///
-/// The counterpart to [`RunOptions::supervision`]: the token names a file on
-/// each target holding the payload's process group, and this kills the group
-/// and removes the file. Best effort per host and never an error — a host that
-/// has gone away has also stopped running the payload, and a cancel that fails
-/// loudly on the way out is a cancel that hides the reason for cancelling.
+/// The counterpart to [`RunOptions::supervision`]: the operation token and
+/// host alias identify each launch-owned controller. Best effort per host;
+/// missing confirmation does not prove that an unreachable payload stopped.
 ///
 /// Returns the hosts where something was actually killed, which is what lets
 /// the caller say "signalled" instead of guessing.
@@ -162,20 +407,24 @@ pub async fn cancel_supervised(
     /// short enough that a fleet of dead hosts does not hold the terminal.
     const KILL_TIMEOUT: Duration = Duration::from_secs(10);
 
-    let Some(script) = crate::render::kill_script(
-        token,
-        u32::try_from(grace.as_secs()).unwrap_or(u32::MAX).max(1),
-    ) else {
+    if crate::render::supervision_path(token).is_none() {
         return Vec::new();
-    };
-    let Ok(command) = WireCommand::default().render_script(&Script::from_body(script)) else {
-        return Vec::new();
-    };
+    }
+    let grace_secs = u32::try_from(grace.as_secs()).unwrap_or(u32::MAX).max(1);
+    let fallback = WireCommand::default();
     let killed = futures::future::join_all(hosts.iter().map(|host| {
-        let command = command.clone();
+        let fallback = &fallback;
         async move {
+            let token = host_supervision_token(token, host);
+            let script = Script::from_body(crate::render::kill_script(&token, grace_secs)?);
+            let Ok(wire) = transport.wire_command_for(host, fallback).await else {
+                return None;
+            };
+            let Ok(command) = wire.render_script(&script) else {
+                return None;
+            };
             let attempt = transport.exec(host, &command, None);
-            match tokio::time::timeout(KILL_TIMEOUT + grace, attempt).await {
+            match tokio::time::timeout(KILL_TIMEOUT.saturating_add(grace), attempt).await {
                 Ok(Ok(out)) if out.stdout.contains("killed=yes") => Some(host.name.clone()),
                 _ => None,
             }
@@ -205,24 +454,69 @@ pub async fn run(
     if hosts.is_empty() {
         return Err(ExecError::NoHosts);
     }
-    let command = wire.render_script(&supervised(script, options))?;
+    let prepared = Arc::new(supervised(script, options));
+    // Render once with the caller's decoder so a malformed script still fails
+    // before any capability probes or host work. Each host then gets its own
+    // checked decoder through `Transport::wire_command_for`.
+    wire.render_script(&supervised_for_host(&prepared, options, &hosts[0]))?;
     // The channel-data half of values the script must not carry in its
     // own text, because the text becomes the target's `/proc/<pid>/cmdline`.
     let stdin = script.stdin_payload()?;
-    let permits = Arc::new(Semaphore::new(options.max_concurrent.max(1)));
+    let budget = Arc::new(OutputBudget::new(options.aggregate_output_bytes));
+    let concurrency = options.max_concurrent.max(1);
+    let mut running = FuturesUnordered::new();
+    let mut next = 0usize;
+    let mut results: Vec<Option<HostResult>> = (0..hosts.len()).map(|_| None).collect();
 
-    let mut tasks = Vec::with_capacity(hosts.len());
-    for host in hosts {
-        let permits = Arc::clone(&permits);
-        let command = command.clone();
+    let start = |index: usize, running: &mut FuturesUnordered<_>, budget: &Arc<OutputBudget>| {
+        let host = &hosts[index];
+        let lease = budget.reserve(index);
+        let prepared = Arc::clone(&prepared);
+        let wire = wire.clone();
         let stdin = stdin.clone();
-        tasks.push(async move {
-            let _permit = permits.acquire().await;
-            run_one(transport, host, &command, options, None, stdin.as_deref()).await
+        running.push(async move {
+            let prepared = supervised_for_host(&prepared, options, host);
+            let limit = lease.reserved;
+            let host_run = run_one_for_host(
+                transport,
+                host,
+                &prepared,
+                &wire,
+                options,
+                None,
+                stdin.as_deref(),
+                limit,
+            )
+            .await;
+            let retained = host_run.result.stdout.len() + host_run.result.stderr.len();
+            lease.finish(retained);
+            (index, host_run)
         });
+    };
+
+    while next < hosts.len()
+        && running.len() < concurrency
+        && (budget.has_remaining() || running.is_empty() || options.aggregate_output_bytes == 0)
+    {
+        start(next, &mut running, &budget);
+        next += 1;
+    }
+    while let Some((index, host_run)) = running.next().await {
+        results[index] = Some(host_run.result);
+        while next < hosts.len()
+            && running.len() < concurrency
+            && (budget.has_remaining() || running.is_empty() || options.aggregate_output_bytes == 0)
+        {
+            start(next, &mut running, &budget);
+            next += 1;
+        }
     }
 
-    Ok(futures::future::join_all(tasks).await)
+    debug_assert_eq!(
+        results.iter().filter(|result| result.is_some()).count(),
+        hosts.len()
+    );
+    Ok(results.into_iter().flatten().collect::<Vec<_>>())
 }
 
 /// Runs a command on every host, emitting NDJSON-shaped events as they happen.
@@ -241,49 +535,133 @@ pub async fn run_streamed(
     options: &RunOptions,
     events: mpsc::Sender<StreamEvent>,
 ) -> Result<Vec<HostResult>, ExecError> {
+    run_streamed_with_stats(transport, hosts, script, wire, options, events)
+        .await
+        .map(|(results, _)| results)
+}
+
+/// Runs a streamed fan-out and returns observer/backpressure facts alongside
+/// the host results.
+///
+/// This is the explicit outcome path for adapters that need to distinguish a
+/// user's cancellation from a reader that disappeared. The legacy
+/// [`run_streamed`] wrapper keeps its original return type for existing faces.
+///
+/// # Errors
+///
+/// As [`run`].
+pub async fn run_streamed_with_stats(
+    transport: &dyn Transport,
+    hosts: &[Host],
+    script: &Script,
+    wire: &WireCommand,
+    options: &RunOptions,
+    events: mpsc::Sender<StreamEvent>,
+) -> Result<(Vec<HostResult>, StreamStats), ExecError> {
     if hosts.is_empty() {
         return Err(ExecError::NoHosts);
     }
-    let command = wire.render_script(&supervised(script, options))?;
+    let prepared = Arc::new(supervised(script, options));
+    // As in `run`, validate the caller-provided rendering before starting the
+    // fan-out; actual hosts still resolve their own decoder below.
+    wire.render_script(&supervised_for_host(&prepared, options, &hosts[0]))?;
     let stdin = script.stdin_payload()?;
-    let permits = Arc::new(Semaphore::new(options.max_concurrent.max(1)));
+    let event_sink = EventSink::new(events);
+    let budget = Arc::new(OutputBudget::new(options.aggregate_output_bytes));
+    let concurrency = options.max_concurrent.max(1);
+    let mut running = FuturesUnordered::new();
+    let mut next = 0usize;
+    let mut results: Vec<Option<HostResult>> = (0..hosts.len()).map(|_| None).collect();
+    let mut output_truncated = false;
 
-    let mut tasks = Vec::with_capacity(hosts.len());
-    for host in hosts {
-        let permits = Arc::clone(&permits);
-        let command = command.clone();
+    let start = |index: usize, running: &mut FuturesUnordered<_>, budget: &Arc<OutputBudget>| {
+        let host = &hosts[index];
+        let lease = budget.reserve(index);
+        let prepared = Arc::clone(&prepared);
+        let wire = wire.clone();
         let stdin = stdin.clone();
-        let events = events.clone();
-        tasks.push(async move {
-            let _permit = permits.acquire().await;
+        let events = event_sink.clone();
+        running.push(async move {
+            let prepared = supervised_for_host(&prepared, options, host);
             // Output is turned into line events *while* the command runs, by a
             // pump reading whatever the transport hands over. This used to
             // split a finished command's collected output instead, so
             // `--stream` produced nothing for an hour and then an hour of lines
             // at once — a rendering of a buffered result rather than a stream.
-            let (chunks, sink) = mpsc::channel(64);
-            let pump = pump_lines(sink, &host.name, events.clone());
-            let (result, ()) = tokio::join!(
-                run_one(
-                    transport,
-                    host,
-                    &command,
-                    options,
-                    Some(chunks),
-                    stdin.as_deref()
-                ),
-                pump
-            );
-            let _ = events.send(StreamEvent::host_done(&result)).await;
-            result
+            //
+            // A supervised row's stdout passes through `forward_chunks`, which
+            // holds it back only while it could still be the wrapper's refusal
+            // line, so a launch that was refused does not show that line
+            // to a stream reader as output from a command that never ran.
+            let (chunks, raw) = mpsc::channel(64);
+            let (forward, sink) = mpsc::channel(64);
+            let pump = pump_lines_with_sink(sink, &host.name, events.clone());
+            let limit = lease.reserved;
+            let run_and_forward = async {
+                let (host_run, (held, forward)) = tokio::join!(
+                    run_one_for_host(
+                        transport,
+                        host,
+                        &prepared,
+                        &wire,
+                        options,
+                        Some(chunks),
+                        stdin.as_deref(),
+                        limit,
+                    ),
+                    forward_chunks(raw, forward, row_supervision_token(options, host))
+                );
+                if !host_run.supervision_refused {
+                    for chunk in held {
+                        let _ = forward.send(chunk).await;
+                    }
+                }
+                drop(forward);
+                host_run
+            };
+            let (host_run, ()) = tokio::join!(run_and_forward, pump);
+            events.send(StreamEvent::host_done(&host_run.result));
+            let retained = host_run.result.stdout.len() + host_run.result.stderr.len();
+            let output_truncated = host_run.output_truncated;
+            lease.finish(retained);
+            (index, host_run, output_truncated)
         });
-    }
+    };
 
-    let results = futures::future::join_all(tasks).await;
-    let _ = events
-        .send(StreamEvent::summary(Summary::of(&results)))
-        .await;
-    Ok(results)
+    while next < hosts.len()
+        && running.len() < concurrency
+        && (budget.has_remaining() || running.is_empty() || options.aggregate_output_bytes == 0)
+    {
+        start(next, &mut running, &budget);
+        next += 1;
+    }
+    while let Some((index, host_run, truncated)) = running.next().await {
+        results[index] = Some(host_run.result);
+        output_truncated |= truncated;
+        while next < hosts.len()
+            && running.len() < concurrency
+            && (budget.has_remaining() || running.is_empty() || options.aggregate_output_bytes == 0)
+        {
+            start(next, &mut running, &budget);
+            next += 1;
+        }
+    }
+    debug_assert_eq!(
+        results.iter().filter(|result| result.is_some()).count(),
+        hosts.len()
+    );
+    let results = results.into_iter().flatten().collect::<Vec<_>>();
+    let mut stats = event_sink.stats();
+    stats.output_truncated = output_truncated;
+    event_sink.send_terminal(StreamEvent::summary_with_details(
+        Summary::of(&results),
+        stats.output_truncated,
+        stats.observer_lost,
+        stats.events_dropped,
+    ));
+    stats = event_sink.stats();
+    stats.output_truncated = output_truncated;
+    Ok((results, stats))
 }
 
 /// Turns chunks into line events until the command is done.
@@ -293,34 +671,224 @@ pub async fn run_streamed(
 /// line when the channel closes: a command whose last write had no newline
 /// still said something, and dropping it would lose the answer of every program
 /// that prints a bare prompt or a progress bar.
+#[cfg(test)]
 async fn pump_lines(
-    mut sink: mpsc::Receiver<crate::transport::Chunk>,
+    sink: mpsc::Receiver<crate::transport::Chunk>,
     host: &str,
     events: mpsc::Sender<StreamEvent>,
 ) {
-    let mut rest = [String::new(), String::new()];
+    pump_lines_with_sink(sink, host, EventSink::new(events)).await;
+}
+
+struct LineRemainder {
+    text: String,
+    continuation: bool,
+}
+
+impl LineRemainder {
+    fn new() -> Self {
+        Self {
+            text: String::new(),
+            continuation: false,
+        }
+    }
+}
+
+/// Turns chunks into line events without allowing a single unterminated line
+/// to grow without bound.
+async fn pump_lines_with_sink(
+    mut sink: mpsc::Receiver<crate::transport::Chunk>,
+    host: &str,
+    events: EventSink,
+) {
+    let mut rest = [LineRemainder::new(), LineRemainder::new()];
     let index = |stream: Stream| usize::from(stream == Stream::Stderr);
 
     while let Some(chunk) = sink.recv().await {
-        let buffer = &mut rest[index(chunk.stream)];
-        buffer.push_str(&chunk.text);
-        while let Some(end) = buffer.find('\n') {
-            let line: String = buffer.drain(..=end).collect();
-            let _ = events
-                .send(StreamEvent::line(
-                    host,
-                    chunk.stream,
-                    line.trim_end_matches(['\n', '\r']),
-                ))
-                .await;
-        }
+        consume_chunk(
+            &mut rest[index(chunk.stream)],
+            chunk.stream,
+            host,
+            &chunk.text,
+            &events,
+        );
     }
 
-    for (stream, buffer) in [(Stream::Stdout, &rest[0]), (Stream::Stderr, &rest[1])] {
-        if !buffer.is_empty() {
-            let _ = events.send(StreamEvent::line(host, stream, buffer)).await;
+    let [stdout, stderr] = &mut rest;
+    for (stream, buffer) in [(Stream::Stdout, stdout), (Stream::Stderr, stderr)] {
+        if !buffer.text.is_empty() {
+            let text = std::mem::take(&mut buffer.text);
+            events.send(StreamEvent::line_fragment(
+                host,
+                stream,
+                text,
+                buffer.continuation,
+                buffer.continuation,
+                true,
+            ));
         }
     }
+}
+
+/// Adds one transport chunk in bounded UTF-8 pieces and emits complete or
+/// bounded-fragment lines.
+fn consume_chunk(
+    buffer: &mut LineRemainder,
+    stream: Stream,
+    host: &str,
+    text: &str,
+    events: &EventSink,
+) {
+    let mut pending = text;
+    while !pending.is_empty() {
+        if buffer.text.len() >= crate::transport::LINE_REMAINDER_CEILING_BYTES {
+            if pending.starts_with('\n') {
+                // The line ended exactly at the ceiling. Keep the newline long
+                // enough to establish that the retained prefix was complete.
+                buffer.text.push('\n');
+                pending = &pending['\n'.len_utf8()..];
+                emit_complete_line(buffer, stream, host, events);
+            } else {
+                emit_fragment(buffer, stream, host, events);
+            }
+            continue;
+        }
+
+        let room = crate::transport::LINE_REMAINDER_CEILING_BYTES - buffer.text.len();
+        let count = crate::contract::utf8_prefix_len(pending, room);
+        if count == 0 {
+            // `room` can be smaller than the next scalar value. Flush the
+            // bounded prefix and retry the same scalar on the next iteration.
+            emit_fragment(buffer, stream, host, events);
+            continue;
+        }
+        buffer.text.push_str(&pending[..count]);
+        pending = &pending[count..];
+
+        while let Some(end) = buffer.text.find('\n') {
+            let line = buffer.text[..=end]
+                .trim_end_matches(['\n', '\r'])
+                .to_owned();
+            buffer.text.drain(..=end);
+            events.send(StreamEvent::line_fragment(
+                host,
+                stream,
+                line,
+                buffer.continuation,
+                false,
+                false,
+            ));
+            buffer.continuation = false;
+        }
+    }
+}
+
+fn emit_fragment(buffer: &mut LineRemainder, stream: Stream, host: &str, events: &EventSink) {
+    let count = crate::contract::utf8_prefix_len(
+        &buffer.text,
+        crate::transport::LINE_REMAINDER_CEILING_BYTES,
+    );
+    if count == 0 {
+        return;
+    }
+    let fragment = buffer.text[..count].to_owned();
+    buffer.text.drain(..count);
+    events.send(StreamEvent::line_fragment(
+        host,
+        stream,
+        fragment,
+        buffer.continuation,
+        true,
+        false,
+    ));
+    buffer.continuation = true;
+}
+
+fn emit_complete_line(buffer: &mut LineRemainder, stream: Stream, host: &str, events: &EventSink) {
+    let Some(end) = buffer.text.find('\n') else {
+        return;
+    };
+    let line = buffer.text[..=end]
+        .trim_end_matches(['\n', '\r'])
+        .to_owned();
+    buffer.text.drain(..=end);
+    events.send(StreamEvent::line_fragment(
+        host,
+        stream,
+        line,
+        buffer.continuation,
+        false,
+        false,
+    ));
+    buffer.continuation = false;
+}
+
+/// Resolves a host's decoder, renders its command, and runs it.
+///
+/// Direct fan-out callers do not have a capability record to pass alongside
+/// the command. The transport owns that lookup so native SSH can probe once
+/// and cache by resolved target, while test transports keep the supplied wire
+/// command through the trait's compatibility default.
+#[allow(clippy::too_many_arguments)]
+async fn run_one_for_host(
+    transport: &dyn Transport,
+    host: &Host,
+    script: &Script,
+    wire: &WireCommand,
+    options: &RunOptions,
+    chunks: Option<mpsc::Sender<crate::transport::Chunk>>,
+    stdin: Option<&[u8]>,
+    output_limit: usize,
+) -> HostRun {
+    let started = Instant::now();
+    let wire = match transport.wire_command_for(host, wire).await {
+        Ok(wire) => wire,
+        Err(error) => {
+            return HostRun {
+                result: transport_error_result(host, &error, started),
+                output_truncated: false,
+                supervision_refused: false,
+            };
+        }
+    };
+    let command = match wire.render_script(script) {
+        Ok(command) => command,
+        Err(error) => {
+            let mut result =
+                HostResult::unreachable(&host.name, error.to_string(), elapsed_ms(started));
+            result.status = HostStatus::Failed;
+            return HostRun {
+                result,
+                output_truncated: false,
+                supervision_refused: false,
+            };
+        }
+    };
+    run_one(
+        transport,
+        host,
+        &command,
+        options,
+        chunks,
+        stdin,
+        started,
+        output_limit,
+    )
+    .await
+}
+
+fn transport_error_result(host: &Host, error: &TransportError, started: Instant) -> HostResult {
+    let mut result = HostResult::unreachable(&host.name, error.to_string(), elapsed_ms(started));
+    // The row carries the transport's own verdict on a retry, so every
+    // face reads the same answer for the same host.
+    result.retryable = Some(error.is_retryable());
+    if matches!(
+        error,
+        &TransportError::ExecFailed { .. } | &TransportError::PostSpawnFailed { .. }
+    ) {
+        result.status = HostStatus::Failed;
+    }
+    result
 }
 
 /// Runs one host's command, applying the timeout and the retry policy.
@@ -328,6 +896,7 @@ async fn pump_lines(
 /// `chunks`, when given, receives output as it arrives rather than at the end.
 /// A retry cannot replay what a reader already saw: the only retryable error is
 /// `Unreachable`, which is raised before the remote command starts.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn run_one(
     transport: &dyn Transport,
     host: &Host,
@@ -335,8 +904,9 @@ async fn run_one(
     options: &RunOptions,
     chunks: Option<mpsc::Sender<crate::transport::Chunk>>,
     stdin: Option<&[u8]>,
-) -> HostResult {
-    let started = Instant::now();
+    started: Instant,
+    output_limit: usize,
+) -> HostRun {
     let mut backoff = options.retry_backoff;
     let mut attempt = 0;
 
@@ -348,10 +918,29 @@ async fn run_one(
             options.timeout,
             chunks.as_ref(),
             stdin,
+            output_limit / 2,
         )
         .await;
         match outcome {
-            Ok(out) => {
+            Ok(mut out) => {
+                // Find the wrapper's refusal before any cap below can
+                // cut the last line off. A refusal is removed from stdout here,
+                // so whatever preceded it (a login banner, a `cd` echo) stays
+                // in the row as the output it is.
+                let refusal = match row_supervision_token(options, host) {
+                    Some(token) if out.exit == Some(125) => {
+                        supervision_refusal(&out.stdout, &token)
+                            .map(|(start, reason)| (start, reason.to_owned()))
+                    }
+                    _ => None,
+                };
+                if let Some((start, _)) = &refusal {
+                    out.stdout.truncate(*start);
+                }
+                // The transport normally enforces this while reading. Keep a
+                // second boundary here for custom implementations and for old
+                // backends that still return an oversized outcome.
+                let output_truncated = out.cap_output(output_limit / 2);
                 let mut result = HostResult::ok(
                     &host.name,
                     out.exit.unwrap_or(-1),
@@ -359,29 +948,89 @@ async fn run_one(
                     elapsed_ms(started),
                 );
                 result.stderr = out.stderr;
-                if out.truncated {
-                    use std::fmt::Write as _;
-
+                let mut truncation_error = None;
+                if out.truncated || output_truncated {
                     // Said in the stream a person reads, not only in a flag a
                     // caller may not look at. Output that stops at a round
                     // number with nothing said reads as a command that stopped.
-                    if !result.stderr.is_empty() && !result.stderr.ends_with('\n') {
+                    let marker = format!(
+                        "{}{} bytes and was truncated",
+                        crate::contract::OUTPUT_TRUNCATION_MARKER,
+                        output_limit / 2
+                    );
+                    // The marker is part of the retained output, so reserve
+                    // its bytes before appending. Otherwise a full stderr
+                    // prefix would quietly exceed the transport ceiling just
+                    // because it was made human-readable.
+                    if output_limit < marker.len().saturating_add(1) {
+                        // A tiny share cannot carry the full explanatory
+                        // marker without evicting the command's useful prefix.
+                        // Keep the prefix and put the typed explanation in the
+                        // result metadata; envelopes recognize this note too.
+                        truncation_error = Some(marker.clone());
+                        result.error.clone_from(&truncation_error);
+                    } else {
+                        let reserve = marker
+                            .len()
+                            .saturating_add(1)
+                            .saturating_add(usize::from(!result.stderr.is_empty()));
+                        let allowed = output_limit.saturating_sub(reserve);
+                        crate::contract::truncate_utf8(&mut result.stderr, allowed);
+                        if !result.stderr.is_empty() && !result.stderr.ends_with('\n') {
+                            result.stderr.push('\n');
+                        }
+                        result.stderr.push_str(&marker);
                         result.stderr.push('\n');
                     }
-                    let _ = writeln!(
-                        result.stderr,
-                        "spacedeck: output passed {} bytes and was truncated",
-                        crate::transport::OUTPUT_CEILING_BYTES
-                    );
+                }
+                let host_truncated = result.stdout.len() + result.stderr.len() > output_limit;
+                if host_truncated {
+                    // A very small aggregate share cannot carry the normal
+                    // explanatory marker. The scheduler still records the
+                    // typed truncation in its stream summary, while this
+                    // bounded result keeps its declared host allowance.
+                    crate::contract::truncate_utf8(&mut result.stdout, output_limit);
+                    let remaining = output_limit.saturating_sub(result.stdout.len());
+                    crate::contract::truncate_utf8(&mut result.stderr, remaining);
                 }
                 if out.exit.is_none() {
                     // No status usually means the process was signalled. Say so
                     // rather than inventing a code.
                     result.status = HostStatus::Failed;
                     result.exit = None;
-                    result.error = Some("remote command exited without a status".to_owned());
+                    let status_error = "remote command exited without a status";
+                    result.error = match truncation_error.take() {
+                        Some(marker) => Some(format!("{marker}; {status_error}")),
+                        None => Some(status_error.to_owned()),
+                    };
                 }
-                return result;
+                let mut supervision_refused = false;
+                if let Some((_, reason)) = refusal {
+                    // The wrapper refused before the payload started,
+                    // so this is a command that was not started —
+                    // `failed` with no exit and no retry, the same row
+                    // `ExecFailed` produces — and not a payload that exited
+                    // 125. The refusal line was taken out of stdout above; it
+                    // is restated in `error`, where every face shows it.
+                    let refused = format!(
+                        "supervision refused on {} (reason={reason}): {}; the command was not started",
+                        host.name,
+                        refusal_explanation(&reason)
+                    );
+                    result.error = Some(match truncation_error {
+                        Some(marker) => format!("{marker}; {refused}"),
+                        None => refused,
+                    });
+                    result.status = HostStatus::Failed;
+                    result.exit = None;
+                    result.retryable = Some(false);
+                    supervision_refused = true;
+                }
+                return HostRun {
+                    result,
+                    output_truncated: out.truncated || output_truncated || host_truncated,
+                    supervision_refused,
+                };
             }
             Err(err) => {
                 if err.is_retryable() && attempt < options.retries {
@@ -419,11 +1068,22 @@ async fn run_one(
                     format!("{err}{}", note.unwrap_or_default()),
                     elapsed_ms(started),
                 );
-                if matches!(err, TransportError::ExecFailed { .. }) {
-                    // The host answered; the command is what failed to start.
+                // Retryability is data on the row, from the transport.
+                result.retryable = Some(err.is_retryable());
+                if matches!(
+                    err,
+                    TransportError::ExecFailed { .. } | TransportError::PostSpawnFailed { .. }
+                ) {
+                    // The host answered; the command is what failed to start,
+                    // or it started and the transport failed after —
+                    // reported as `failed`, never replayed.
                     result.status = HostStatus::Failed;
                 }
-                return result;
+                return HostRun {
+                    result,
+                    output_truncated: false,
+                    supervision_refused: false,
+                };
             }
         }
     }
@@ -436,15 +1096,20 @@ async fn attempt_once(
     timeout: Duration,
     chunks: Option<&mpsc::Sender<crate::transport::Chunk>>,
     stdin: Option<&[u8]>,
+    output_limit: usize,
 ) -> Result<crate::transport::ExecOutcome, TransportError> {
     let attempt = async {
         match chunks {
             Some(sink) => {
                 transport
-                    .exec_streaming(host, command, stdin, sink.clone())
+                    .exec_streaming_with_limit(host, command, stdin, sink.clone(), output_limit)
                     .await
             }
-            None => transport.exec(host, command, stdin).await,
+            None => {
+                transport
+                    .exec_with_limit(host, command, stdin, output_limit)
+                    .await
+            }
         }
     };
     if timeout.is_zero() {
@@ -456,6 +1121,148 @@ async fn attempt_once(
             host: host.name.clone(),
             timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
         }),
+    }
+}
+
+/// The start of the supervision wrapper's refusal line for one row.
+///
+/// The wrapper prints `control=unsupported token=<token> reason=<why>`, with
+/// the row's own per-host token. The token is not a secret — it is in the
+/// script and in the target's argv — but a payload does not print it by
+/// accident, so the line tells this row's wrapper apart from a payload that
+/// printed refusal-shaped text and exited 125.
+fn refusal_prefix(token: &str) -> String {
+    format!("control=unsupported token={token} reason=")
+}
+
+/// The longest refusal line, newline included, that is recognised or held back.
+///
+/// A refusal line is the prefix, a reason word and at most one path, so a
+/// `PATH_MAX` path fits with room to spare; past this, a line is a payload's
+/// output, and delaying it further would be withholding it. The same bound
+/// applies to recognition in [`supervision_refusal`] and to the hold-back in
+/// [`forward_chunks`], so a line is never held back and then delivered as a
+/// refusal's leftovers, nor recognised after it was already streamed.
+const REFUSAL_HOLD_BYTES: usize = 8 * 1024;
+
+/// The byte offset where the last line of `stdout` starts: the whole text
+/// after the last newline that is not its final character.
+fn last_line_start(stdout: &str) -> usize {
+    let body = stdout.strip_suffix('\n').unwrap_or(stdout);
+    body.rfind('\n').map_or(0, |at| at + 1)
+}
+
+/// Whether `line`, one line of stdout with at most a trailing newline, could
+/// still turn out to be the row's refusal line once more output arrives.
+fn could_still_be_refusal(line: &str, prefix: &str) -> bool {
+    if line.len() > REFUSAL_HOLD_BYTES {
+        return false;
+    }
+    if prefix.starts_with(line) {
+        return true;
+    }
+    line.strip_prefix(prefix)
+        .is_some_and(|rest| rest.find('\n').is_none_or(|end| end + 1 == rest.len()))
+}
+
+/// Forwards a row's chunks to its line pump, holding back the last stdout
+/// line while it could still be the row's refusal line.
+///
+/// The wrapper's refusal is the last thing it prints, and a login banner or a
+/// `cd` echo may come before it, so the hold is on the trailing line rather
+/// than on the start of stdout: everything before the last line is forwarded
+/// at once, and the last line is held only while it matches the refusal's own
+/// words with this row's token. A line that stops matching, or is followed by
+/// more output, is forwarded in order. Stderr is never held: the two streams
+/// have separate remainders anyway. What is still held when the transport
+/// closes is returned with the sender, for the caller to deliver unless the
+/// row turned out to be a refusal — in which case the held text is exactly
+/// the refusal line, because recognition uses the same line and bound.
+async fn forward_chunks(
+    mut raw: mpsc::Receiver<crate::transport::Chunk>,
+    forward: mpsc::Sender<crate::transport::Chunk>,
+    token: Option<String>,
+) -> (
+    Vec<crate::transport::Chunk>,
+    mpsc::Sender<crate::transport::Chunk>,
+) {
+    let Some(prefix) = token.as_deref().map(refusal_prefix) else {
+        while let Some(chunk) = raw.recv().await {
+            let _ = forward.send(chunk).await;
+        }
+        return (Vec::new(), forward);
+    };
+    let mut held = String::new();
+    while let Some(chunk) = raw.recv().await {
+        if chunk.stream != Stream::Stdout {
+            let _ = forward.send(chunk).await;
+            continue;
+        }
+        held.push_str(&chunk.text);
+        let start = last_line_start(&held);
+        let keep_from = if could_still_be_refusal(&held[start..], &prefix) {
+            start
+        } else {
+            held.len()
+        };
+        if keep_from > 0 {
+            let rest = held.split_off(keep_from);
+            let text = std::mem::replace(&mut held, rest);
+            let _ = forward
+                .send(crate::transport::Chunk {
+                    stream: Stream::Stdout,
+                    text,
+                })
+                .await;
+        }
+    }
+    let held = if held.is_empty() {
+        Vec::new()
+    } else {
+        vec![crate::transport::Chunk {
+            stream: Stream::Stdout,
+            text: held,
+        }]
+    };
+    (held, forward)
+}
+
+/// Where the row's refusal line starts in `stdout`, and its reason, when the
+/// last line of `stdout` is the wrapper's refusal line carrying `token`.
+///
+/// The wrapper prints the line and exits 125 before the payload starts, so it
+/// is the last stdout of a refused row; what comes before it is not the
+/// wrapper's (a login-shell banner, a `cd` echoing a `CDPATH` match) and stays
+/// the row's output. The caller also requires exit 125. A payload that prints
+/// refusal-shaped text without this row's token is a payload that ran.
+fn supervision_refusal<'a>(stdout: &'a str, token: &str) -> Option<(usize, &'a str)> {
+    if !stdout.ends_with('\n') {
+        return None;
+    }
+    let start = last_line_start(stdout);
+    let line = &stdout[start..];
+    if line.len() > REFUSAL_HOLD_BYTES {
+        return None;
+    }
+    line.strip_suffix('\n')?
+        .strip_prefix(&refusal_prefix(token))
+        .filter(|reason| !reason.is_empty())
+        .map(|reason| (start, reason))
+}
+
+/// What a refusal reason means, for the person reading the row.
+fn refusal_explanation(reason: &str) -> &'static str {
+    match reason.split(' ').next().unwrap_or_default() {
+        "no_setsid" => "the target has no `setsid`, which a supervised run needs",
+        "no_uid" => "`id -u` on the target did not print a numeric uid",
+        "unsafe_parent" => {
+            "the target's temporary directory is other-writable and not sticky, so no supervision directory in it can be kept private"
+        }
+        "account_directory" => {
+            "no private per-account supervision directory could be created or proved on the target"
+        }
+        "marker_exists" => "a supervision marker for this run's token already exists on the target",
+        _ => "the target refused supervision",
     }
 }
 
@@ -728,6 +1535,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_long_valid_operation_token_keeps_target_paths_bounded() {
+        let options = RunOptions {
+            supervision: Some("x".repeat(200)),
+            timeout: Duration::from_secs(3),
+            ..RunOptions::default()
+        };
+        let results = run(
+            &LocalTransport::new(),
+            &hosts(&["long-token"]),
+            &Script::new(["printf", "%s", "ok"]),
+            &WireCommand::default(),
+            &options,
+        )
+        .await
+        .unwrap();
+        assert_eq!(results[0].status, HostStatus::Ok, "{results:?}");
+        assert_eq!(results[0].stdout, "ok");
+    }
+
+    #[tokio::test]
     async fn one_unreachable_host_does_not_abort_the_others() {
         let t = LocalTransport::new().with_unreachable("b");
         let hs = hosts(&["a", "b", "c"]);
@@ -741,10 +1568,158 @@ mod tests {
         .await
         .unwrap();
         let summary = Summary::of(&results);
-        assert_eq!(summary.ok, 2);
+        assert_eq!(summary.ok, 2, "{results:?}");
         assert_eq!(summary.unreachable, 1);
         assert_eq!(summary.exit_code(), ExitCode::PartialFailure);
         assert_eq!(results[1].status, HostStatus::Unreachable);
+    }
+
+    /// A streaming face learns *why* a host failed from its
+    /// `host_done` event, not only that it did. Without the reason the
+    /// cockpit drew an unreachable host as a finished run that printed
+    /// nothing.
+    #[tokio::test]
+    async fn a_streamed_host_done_carries_the_reason_a_host_failed() {
+        let t = LocalTransport::new().with_unreachable("b");
+        let (tx, mut rx) = mpsc::channel(64);
+        run_streamed(
+            &t,
+            &hosts(&["a", "b"]),
+            &Script::new(["printf", "%s", "ok"]),
+            &WireCommand::default(),
+            &RunOptions::default(),
+            tx,
+        )
+        .await
+        .unwrap();
+        let mut done = std::collections::BTreeMap::new();
+        while let Some(event) = rx.recv().await {
+            if let StreamEvent::HostDone {
+                host,
+                status,
+                error,
+                ..
+            } = event
+            {
+                done.insert(host, (status, error));
+            }
+        }
+        let (status, error) = done.get("b").cloned().unwrap();
+        assert_eq!(status, HostStatus::Unreachable);
+        assert!(error.is_some_and(|text| !text.is_empty()), "{done:?}");
+        assert_eq!(done.get("a").cloned().unwrap(), (HostStatus::Ok, None));
+    }
+
+    /// A transport that fails with a fixed error after the command was
+    /// started, and counts how many times it was asked.
+    struct PostSpawnFailing(std::sync::atomic::AtomicUsize);
+
+    impl Transport for PostSpawnFailing {
+        fn exec<'a>(
+            &'a self,
+            host: &'a Host,
+            _command: &'a str,
+            _stdin: Option<&'a [u8]>,
+        ) -> crate::transport::BoxFuture<'a, Result<crate::transport::ExecOutcome, TransportError>>
+        {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                Err(TransportError::PostSpawnFailed {
+                    host: host.name.clone(),
+                    message: "wait failed".to_owned(),
+                })
+            })
+        }
+    }
+
+    /// A failure after the child exists is `failed`, not `unreachable`,
+    /// and `--retries` never replays it — the command may still be running.
+    #[tokio::test]
+    async fn a_post_spawn_failure_is_failed_and_never_retried() {
+        let t = PostSpawnFailing(std::sync::atomic::AtomicUsize::new(0));
+        let hs = hosts(&["a"]);
+        let results = run(
+            &t,
+            &hs,
+            &Script::new(["true"]),
+            &WireCommand::default(),
+            &RunOptions {
+                retries: 3,
+                retry_backoff: Duration::from_millis(1),
+                ..RunOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(results[0].status, HostStatus::Failed, "{results:?}");
+        assert_eq!(results[0].exit, None);
+        assert!(
+            results[0]
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("command started but the transport failed afterwards")),
+            "{results:?}"
+        );
+        assert_eq!(
+            t.0.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a post-spawn failure must not be retried"
+        );
+    }
+
+    /// A transport whose command never starts: `ExecFailed`, which the
+    /// transport itself classifies as not worth a retry.
+    struct ExecFailing;
+
+    impl Transport for ExecFailing {
+        fn exec<'a>(
+            &'a self,
+            host: &'a Host,
+            _command: &'a str,
+            _stdin: Option<&'a [u8]>,
+        ) -> crate::transport::BoxFuture<'a, Result<crate::transport::ExecOutcome, TransportError>>
+        {
+            Box::pin(async move {
+                Err(TransportError::ExecFailed {
+                    host: host.name.clone(),
+                    message: "spawn failed".to_owned(),
+                })
+            })
+        }
+    }
+
+    /// A row that did not run carries the transport's own verdict on a
+    /// retry; a row that ran carries none, because its exit code is the answer.
+    #[tokio::test]
+    async fn rows_that_did_not_run_carry_the_transports_retry_verdict() {
+        let script = Script::new(["true"]);
+        let wire = WireCommand::default();
+        let options = RunOptions::default();
+
+        let t = LocalTransport::new().with_unreachable("down");
+        let results = run(&t, &hosts(&["up", "down"]), &script, &wire, &options)
+            .await
+            .unwrap();
+        assert_eq!(results[0].status, HostStatus::Ok, "{results:?}");
+        assert_eq!(results[0].retryable, None, "{results:?}");
+        assert_eq!(results[1].status, HostStatus::Unreachable, "{results:?}");
+        assert_eq!(results[1].retryable, Some(true), "{results:?}");
+        let json = serde_json::to_value(&results).unwrap();
+        assert!(json[0].get("retryable").is_none(), "{json}");
+        assert_eq!(json[1]["retryable"], true, "{json}");
+
+        let t = PostSpawnFailing(std::sync::atomic::AtomicUsize::new(0));
+        let results = run(&t, &hosts(&["a"]), &script, &wire, &options)
+            .await
+            .unwrap();
+        assert_eq!(results[0].status, HostStatus::Failed, "{results:?}");
+        assert_eq!(results[0].retryable, Some(false), "{results:?}");
+
+        let results = run(&ExecFailing, &hosts(&["a"]), &script, &wire, &options)
+            .await
+            .unwrap();
+        assert_eq!(results[0].status, HostStatus::Failed, "{results:?}");
+        assert_eq!(results[0].retryable, Some(false), "{results:?}");
     }
 
     #[tokio::test]
@@ -761,8 +1736,372 @@ mod tests {
         .await
         .unwrap();
         let folds = fold_results(&results);
-        assert_eq!(folds.len(), 1);
+        assert_eq!(folds.len(), 1, "{results:?}");
         assert_eq!(folds[0].label(), "queue[1-3]");
+    }
+
+    #[tokio::test]
+    async fn a_refused_supervision_is_a_stated_error_and_not_a_payload_exit() {
+        // A launch that refuses supervision exits 125 before the
+        // payload starts. Reported as a bare remote exit 125 with no error,
+        // that was indistinguishable from a payload that exited 125.
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "spacedeck-exec-refusal-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&tmp).unwrap();
+        // Other-writable without the sticky bit: no directory under it can be
+        // kept private, so the launch refuses.
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let ran = tmp.join("ran");
+        let transport = LocalTransport::new().with_tmpdir(&tmp);
+        let script = Script::new(["touch", ran.to_str().unwrap()]);
+        let results = run(
+            &transport,
+            &hosts(&["shared"]),
+            &script,
+            &WireCommand::default(),
+            &RunOptions::default(),
+        )
+        .await
+        .unwrap();
+        let ran_exists = ran.exists();
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        assert!(!ran_exists, "the payload ran");
+        let row = &results[0];
+        assert_eq!(row.status, HostStatus::Failed, "{row:?}");
+        assert_eq!(
+            row.exit, None,
+            "no payload ran, so there is no exit: {row:?}"
+        );
+        assert_eq!(row.retryable, Some(false), "{row:?}");
+        assert!(row.stdout.is_empty(), "{row:?}");
+        let error = row.error.as_deref().expect("the refusal is stated");
+        assert!(error.contains("supervision refused on shared"), "{error}");
+        assert!(error.contains("reason=unsafe_parent"), "{error}");
+        assert!(error.contains("was not started"), "{error}");
+
+        // Only the wrapper's refusal is read that way. A payload of an
+        // unsupervised run that prints the same line and exits 125 is data.
+        let results = run(
+            &LocalTransport::new(),
+            &hosts(&["plain"]),
+            &Script::new([
+                "sh",
+                "-c",
+                "echo control=unsupported reason=unsafe_parent; exit 125",
+            ]),
+            &WireCommand::default(),
+            &RunOptions {
+                supervision: None,
+                ..RunOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(results[0].exit, Some(125), "{results:?}");
+        assert_eq!(results[0].error, None, "{results:?}");
+    }
+
+    /// A transport that streams a fixed list of chunks and then reports a
+    /// fixed exit, for asserting what a stream reader was shown.
+    struct Canned {
+        chunks: Vec<(Stream, &'static str)>,
+        exit: Option<i32>,
+    }
+
+    impl Canned {
+        fn outcome(&self) -> crate::transport::ExecOutcome {
+            let join = |wanted: Stream| {
+                self.chunks
+                    .iter()
+                    .filter(|(stream, _)| *stream == wanted)
+                    .map(|(_, text)| *text)
+                    .collect::<String>()
+            };
+            crate::transport::ExecOutcome {
+                exit: self.exit,
+                stdout: join(Stream::Stdout),
+                stderr: join(Stream::Stderr),
+                truncated: false,
+            }
+        }
+    }
+
+    impl Transport for Canned {
+        fn exec<'a>(
+            &'a self,
+            _host: &'a Host,
+            _command: &'a str,
+            _stdin: Option<&'a [u8]>,
+        ) -> crate::transport::BoxFuture<'a, Result<crate::transport::ExecOutcome, TransportError>>
+        {
+            Box::pin(async { Ok(self.outcome()) })
+        }
+
+        fn exec_streaming<'a>(
+            &'a self,
+            _host: &'a Host,
+            _command: &'a str,
+            _stdin: Option<&'a [u8]>,
+            chunks: mpsc::Sender<crate::transport::Chunk>,
+        ) -> crate::transport::BoxFuture<'a, Result<crate::transport::ExecOutcome, TransportError>>
+        {
+            Box::pin(async move {
+                for (stream, text) in &self.chunks {
+                    let _ = chunks
+                        .send(crate::transport::Chunk {
+                            stream: *stream,
+                            text: (*text).to_owned(),
+                        })
+                        .await;
+                }
+                Ok(self.outcome())
+            })
+        }
+    }
+
+    /// Runs `transport` streamed and supervised, returning the lines a reader
+    /// saw and the rows.
+    async fn streamed_lines(transport: &dyn Transport) -> (Vec<(Stream, String)>, Vec<HostResult>) {
+        let (events, mut sink) = mpsc::channel(64);
+        let results = run_streamed(
+            transport,
+            &hosts(&["here"]),
+            &Script::new(["true"]),
+            &WireCommand::default(),
+            &canned_options(),
+            events,
+        )
+        .await
+        .unwrap();
+        let mut lines = Vec::new();
+        while let Ok(event) = sink.try_recv() {
+            if let StreamEvent::Line { stream, text, .. } = event {
+                lines.push((stream, text));
+            }
+        }
+        (lines, results)
+    }
+
+    /// The fixed operation token the canned transports' rows run under.
+    const CANNED_TOKEN: &str = "01JCANNEDTOKENCANNEDTOKEN0";
+
+    fn canned_options() -> RunOptions {
+        RunOptions {
+            supervision: Some(CANNED_TOKEN.to_owned()),
+            ..RunOptions::default()
+        }
+    }
+
+    /// The refusal line the wrapper prints on the canned host `here`, whose
+    /// per-host token is derived from [`CANNED_TOKEN`].
+    fn canned_refusal(reason: &str) -> String {
+        let token = host_supervision_token(CANNED_TOKEN, &hosts(&["here"])[0]);
+        format!("control=unsupported token={token} reason={reason}\n")
+    }
+
+    fn leak(text: String) -> &'static str {
+        Box::leak(text.into_boxed_str())
+    }
+
+    #[tokio::test]
+    async fn a_refusal_after_a_login_banner_is_recognised_and_the_banner_kept() {
+        // A login-shell banner or a `cd` that echoes a CDPATH match writes to
+        // stdout before the wrapper runs. Recognising a refusal only when it
+        // was the whole of stdout turned such a refusal into a bare exit 125.
+        let refusal = canned_refusal("no_setsid");
+        let (head, tail) = refusal.split_at(30);
+        let chunks = vec![
+            (Stream::Stdout, "Welcome to here\n/wo"),
+            (Stream::Stdout, "rk\n"),
+            (Stream::Stdout, leak(head.to_owned())),
+            (Stream::Stdout, leak(tail.to_owned())),
+        ];
+        let transport = Canned {
+            chunks: chunks.clone(),
+            exit: Some(125),
+        };
+        let (lines, results) = streamed_lines(&transport).await;
+        assert_eq!(
+            lines,
+            vec![
+                (Stream::Stdout, "Welcome to here".to_owned()),
+                (Stream::Stdout, "/work".to_owned()),
+            ],
+            "{results:?}"
+        );
+        for row in [
+            &results[0],
+            &run(
+                &Canned {
+                    chunks,
+                    exit: Some(125),
+                },
+                &hosts(&["here"]),
+                &Script::new(["true"]),
+                &WireCommand::default(),
+                &canned_options(),
+            )
+            .await
+            .unwrap()[0],
+        ] {
+            assert_eq!(row.exit, None, "{row:?}");
+            assert_eq!(row.status, HostStatus::Failed, "{row:?}");
+            assert_eq!(row.stdout, "Welcome to here\n/work\n", "{row:?}");
+            assert!(
+                row.error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("reason=no_setsid")),
+                "{row:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_shaped_line_without_the_rows_token_is_a_plain_exit() {
+        // A supervised payload that prints a refusal-shaped line and exits 125
+        // ran; only the wrapper knows this row's token.
+        let other = "control=unsupported token=someone-else reason=no_setsid\n";
+        for line in ["control=unsupported reason=no_setsid\n", other] {
+            let chunks = vec![(Stream::Stdout, line)];
+            let transport = Canned {
+                chunks: chunks.clone(),
+                exit: Some(125),
+            };
+            let (lines, results) = streamed_lines(&transport).await;
+            assert_eq!(
+                lines,
+                vec![(Stream::Stdout, line.trim_end().to_owned())],
+                "{results:?}"
+            );
+            let rows = run(
+                &Canned {
+                    chunks,
+                    exit: Some(125),
+                },
+                &hosts(&["here"]),
+                &Script::new(["true"]),
+                &WireCommand::default(),
+                &canned_options(),
+            )
+            .await
+            .unwrap();
+            for row in [&results[0], &rows[0]] {
+                assert_eq!(row.exit, Some(125), "{row:?}");
+                assert_eq!(row.error, None, "{row:?}");
+                assert_eq!(row.stdout, line, "{row:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn refusal_recognition_and_hold_back_share_one_line_bound() {
+        // The bound is on the refusal line, not on all of stdout: a banner of
+        // any size before it does not hide it, and a line past the bound is
+        // neither held back nor recognised, so the two never disagree.
+        let token = "tok";
+        let line = format!("{}no_setsid\n", refusal_prefix(token));
+        let stdout = format!("{}\n{line}", "b".repeat(REFUSAL_HOLD_BYTES * 2));
+        assert_eq!(
+            supervision_refusal(&stdout, token),
+            Some((stdout.len() - line.len(), "no_setsid"))
+        );
+        assert!(could_still_be_refusal(&line, &refusal_prefix(token)));
+
+        let long = format!(
+            "{}{}\n",
+            refusal_prefix(token),
+            "x".repeat(REFUSAL_HOLD_BYTES)
+        );
+        assert_eq!(supervision_refusal(&long, token), None);
+        assert!(!could_still_be_refusal(&long, &refusal_prefix(token)));
+        // A missing final newline is not the wrapper's `printf`.
+        assert_eq!(supervision_refusal(line.trim_end(), token), None);
+    }
+
+    #[tokio::test]
+    async fn a_streamed_refusal_is_not_shown_as_payload_output() {
+        // The refusal line used to reach the stream as a stdout line from the
+        // payload, before the row was reclassified as a command that was not
+        // started — so a stream reader saw output from a command that never
+        // ran. The network may split the line anywhere.
+        let refusal = canned_refusal("no_setsid");
+        let (head, tail) = refusal.split_at(13);
+        let transport = Canned {
+            chunks: vec![
+                (Stream::Stderr, "prologue note\n"),
+                (Stream::Stdout, leak(head.to_owned())),
+                (Stream::Stdout, leak(tail.to_owned())),
+            ],
+            exit: Some(125),
+        };
+        let (lines, results) = streamed_lines(&transport).await;
+        assert_eq!(
+            lines,
+            vec![(Stream::Stderr, "prologue note".to_owned())],
+            "{results:?}"
+        );
+        assert_eq!(results[0].exit, None, "{results:?}");
+        assert!(results[0]
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("reason=no_setsid")));
+    }
+
+    #[tokio::test]
+    async fn held_back_stdout_that_is_not_a_refusal_is_still_streamed() {
+        // Holding back is only for output that could still be the refusal.
+        // Anything that turns out not to be one is delivered, in order.
+        for (chunks, exit) in [
+            // Refusal-shaped but the command exited 0: the payload's own words.
+            (
+                vec![(Stream::Stdout, leak(canned_refusal("no_setsid")))],
+                Some(0),
+            ),
+            // Refusal-shaped, then more: a payload that ran.
+            (
+                vec![
+                    (Stream::Stdout, leak(canned_refusal("x"))),
+                    (Stream::Stdout, "more\n"),
+                ],
+                Some(125),
+            ),
+            // Refusal-shaped after a banner, then a partial line.
+            (
+                vec![
+                    (Stream::Stdout, "banner\n"),
+                    (Stream::Stdout, leak(canned_refusal("x"))),
+                    (Stream::Stdout, "control="),
+                ],
+                Some(125),
+            ),
+            // A strict prefix, then the command ended.
+            (vec![(Stream::Stdout, "control=")], Some(125)),
+            // Diverges from the prefix.
+            (
+                vec![(Stream::Stdout, "contr"), (Stream::Stdout, "ol-plane up\n")],
+                Some(0),
+            ),
+        ] {
+            let expected: String = chunks.iter().map(|(_, text)| *text).collect();
+            let transport = Canned { chunks, exit };
+            let (lines, results) = streamed_lines(&transport).await;
+            let seen = lines
+                .iter()
+                .map(|(_, text)| text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(seen, expected.trim_end_matches('\n'), "{results:?}");
+        }
     }
 
     #[tokio::test]

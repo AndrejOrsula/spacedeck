@@ -350,6 +350,34 @@ pub struct AuditLog {
     path: PathBuf,
 }
 
+/// What one audit read found.
+#[cfg(feature = "system")]
+#[derive(Debug, Clone, Default)]
+pub struct AuditRead {
+    /// Records that parsed and matched the caller's filter, newest first.
+    pub entries: Vec<AuditEntry>,
+    /// Non-empty lines that were malformed or used an unsupported schema.
+    pub skipped: usize,
+}
+
+/// Counts every valid record in one bounded audit snapshot.
+#[cfg(feature = "system")]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AuditCount {
+    /// Records accepted by the caller's filter.
+    pub records: usize,
+    /// Non-empty lines that were malformed or used an unsupported schema.
+    pub skipped: usize,
+}
+
+/// Maximum records retained by one history result.
+///
+/// Callers may ask for a smaller page; this hard ceiling keeps compatibility
+/// helpers that historically passed `usize::MAX` from turning the append-only
+/// trail into an unbounded response.
+#[cfg(feature = "system")]
+pub const MAX_AUDIT_RESULTS: usize = 256;
+
 #[cfg(feature = "system")]
 impl AuditLog {
     /// Opens the log at an explicit path.
@@ -391,9 +419,9 @@ impl AuditLog {
     /// would drift from it.
     ///
     /// `filter` decides which records are wanted; `limit` bounds the answer.
-    /// The whole file is read: it is one line per mutating action and grows at
-    /// human speed, so streaming it backwards would be complexity bought for a
-    /// case that does not exist yet.
+    /// A bounded snapshot is taken before parsing, and only the newest
+    /// matching records are retained. An oversized trail returns a typed I/O
+    /// budget error instead of silently shortening history.
     ///
     /// A malformed line is skipped rather than fatal. A truncated final write,
     /// or a record from a future schema, must not make history unreadable — the
@@ -410,23 +438,108 @@ impl AuditLog {
         limit: usize,
         filter: &dyn Fn(&AuditEntry) -> bool,
     ) -> std::io::Result<Vec<AuditEntry>> {
-        let text = match std::fs::read_to_string(&self.path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e),
+        self.read_counted(limit, filter).map(|read| read.entries)
+    }
+
+    /// Reads records and counts malformed or unsupported lines.
+    ///
+    /// A missing file is an empty trail. Other I/O failures are returned so a
+    /// diagnostic cannot call a denied or unreadable trail healthy. A
+    /// malformed line remains in place; this method only observes it.
+    ///
+    /// # Errors
+    ///
+    /// The underlying lock or read error.
+    pub fn read_counted(
+        &self,
+        limit: usize,
+        filter: &dyn Fn(&AuditEntry) -> bool,
+    ) -> std::io::Result<AuditRead> {
+        if limit > MAX_AUDIT_RESULTS {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "history requests {limit} records, but the maximum retained result is \
+                     {MAX_AUDIT_RESULTS}"
+                ),
+            ));
+        }
+        let Some(text) = self.snapshot()? else {
+            return Ok(AuditRead::default());
         };
-        let mut out = Vec::new();
+        let mut entries = std::collections::VecDeque::new();
+        let retained_limit = limit;
+        let mut skipped = 0usize;
         for line in text.lines().rev() {
-            if out.len() >= limit {
-                break;
+            if line.trim().is_empty() {
+                continue;
             }
-            if let Ok(entry) = serde_json::from_str::<AuditEntry>(line) {
-                if filter(&entry) {
-                    out.push(entry);
-                }
+            let Ok(entry) = serde_json::from_str::<AuditEntry>(line) else {
+                skipped = skipped.saturating_add(1);
+                continue;
+            };
+            if entry.schema != crate::contract::SCHEMA {
+                skipped = skipped.saturating_add(1);
+                continue;
+            }
+            if retained_limit == 0 || !filter(&entry) {
+                continue;
+            }
+            if entries.len() < retained_limit {
+                entries.push_back(entry);
             }
         }
-        Ok(out)
+        Ok(AuditRead {
+            entries: entries.into_iter().collect(),
+            skipped,
+        })
+    }
+
+    /// Counts valid records without retaining them.
+    ///
+    /// This is for diagnostics that need the true record count while result
+    /// reads retain only their explicit bounded page. The snapshot and scan
+    /// remain bounded by [`crate::statedir::MAX_STATE_READ_BYTES`].
+    ///
+    /// # Errors
+    ///
+    /// The underlying lock, read or state-read budget error.
+    pub fn count(&self, filter: &dyn Fn(&AuditEntry) -> bool) -> std::io::Result<AuditCount> {
+        let Some(text) = self.snapshot()? else {
+            return Ok(AuditCount::default());
+        };
+        let mut count = AuditCount::default();
+        for line in text.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Ok(entry) = serde_json::from_str::<AuditEntry>(line) else {
+                count.skipped = count.skipped.saturating_add(1);
+                continue;
+            };
+            if entry.schema != crate::contract::SCHEMA {
+                count.skipped = count.skipped.saturating_add(1);
+                continue;
+            }
+            if filter(&entry) {
+                count.records = count.records.saturating_add(1);
+            }
+        }
+        Ok(count)
+    }
+
+    /// Takes a bounded, lock-consistent snapshot of the trail.
+    #[cfg(feature = "system")]
+    fn snapshot(&self) -> std::io::Result<Option<String>> {
+        let _lock = crate::statedir::StateLock::acquire(&self.path)?;
+        match crate::statedir::read_to_string_bounded(
+            &self.path,
+            crate::statedir::MAX_STATE_READ_BYTES,
+        ) {
+            Ok(text) => Ok(Some(text)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// Removes records older than `older_than_ms` before `now_unix_ms`.
@@ -452,6 +565,7 @@ impl AuditLog {
             &|line| {
                 serde_json::from_str::<AuditEntry>(line)
                     .ok()
+                    .filter(|entry| entry.schema == crate::contract::SCHEMA)
                     .map(|entry| entry.at_unix_ms >= floor)
             },
             dry_run,
@@ -486,13 +600,23 @@ impl AuditLog {
         let mut line = serde_json::to_string(entry)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         line.push('\n');
+        let _lock = crate::statedir::StateLock::acquire(&self.path)?;
         // One write of one line, opened O_APPEND, so concurrent clients
         // interleave records rather than corrupting each other's. Owner-only,
         // for the same reason the target-side recipe sets `umask 077`: this
         // file is a record of every command run against the fleet, and a
         // shared `$HOME` is a case the inventory already contains.
         let mut file = crate::statedir::open_private(&self.path, true)?;
-        file.write_all(line.as_bytes())
+        file.write_all(line.as_bytes())?;
+        // Audit records are the security trail, so an acknowledged append is
+        // synchronously durable on the local filesystem. Telemetry accepts a
+        // crash-loss window; this record does not.
+        file.sync_all()?;
+        drop(file);
+        if let Some(parent) = self.path.parent() {
+            crate::statedir::sync_parent_dir(parent)?;
+        }
+        Ok(())
     }
 }
 
@@ -702,24 +826,39 @@ pub fn replay_of(entry: &AuditEntry) -> Result<Replay, String> {
 /// id rather than to guess.
 #[cfg(feature = "system")]
 pub fn find_record(log: &AuditLog, id: &str, actor: &str) -> Result<AuditEntry, String> {
-    let matches = log
-        .read(usize::MAX, &|entry| {
-            (actor.is_empty() || entry.actor == actor)
-                && !entry.id.is_empty()
-                && entry.id.starts_with(id)
-        })
-        .map_err(|e| format!("could not read {}: {e}", log.path().display()))?;
-    match matches.as_slice() {
-        [one] => Ok(one.clone()),
-        [] => Err(format!(
+    let text = log
+        .snapshot()
+        .map_err(|e| format!("could not read {}: {e}", log.path().display()))?
+        .unwrap_or_default();
+    let mut matches = Vec::new();
+    let mut count = 0usize;
+    for line in text.lines() {
+        let Ok(entry) = serde_json::from_str::<AuditEntry>(line) else {
+            continue;
+        };
+        if entry.schema != crate::contract::SCHEMA {
+            continue;
+        }
+        if (actor.is_empty() || entry.actor == actor)
+            && !entry.id.is_empty()
+            && entry.id.starts_with(id)
+        {
+            count = count.saturating_add(1);
+            if matches.len() < 5 {
+                matches.push(entry);
+            }
+        }
+    }
+    match count {
+        0 => Err(format!(
             "no record with id {id} in {}",
             log.path().display()
         )),
-        many => {
-            let ids: Vec<&str> = many.iter().map(|e| e.id.as_str()).take(5).collect();
+        1 => Ok(matches.remove(0)),
+        count => {
+            let ids: Vec<&str> = matches.iter().map(|e| e.id.as_str()).collect();
             Err(format!(
-                "{id} names {} records; give more of the id: {}",
-                many.len(),
+                "{id} names {count} records; give more of the id: {}",
                 ids.join(", ")
             ))
         }

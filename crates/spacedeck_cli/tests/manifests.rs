@@ -200,3 +200,44 @@ fn the_hpo_gang_places_the_tuner_on_one_host_and_a_trial_worker_on_each_other() 
     // how the other targets reach it, not how this client does.
     assert_eq!(admission.coord_addr, "edge.example");
 }
+
+#[test]
+fn every_documented_manifest_parses_and_expands() {
+    // `distributed-service.toml` used `{IMAGE}` from `env` in its command, which
+    // is not a template variable, and was refused before any inventory
+    // lookup: the flagship example did not parse. Every file is planned here,
+    // occupancy, and these `.example` hosts answer nothing, so a gang is
+    let dir =
+        std::env::temp_dir().join(format!("spacedeck-manifests-state-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/manifests");
+    let mut checked = 0;
+    for entry in std::fs::read_dir(docs).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|e| e != "toml") {
+            continue;
+        }
+        let out: Output = Command::new(env!("CARGO_BIN_EXE_spacedeck"))
+            .env("SPACEDECK_CONFIG", config_path())
+            .env("XDG_STATE_HOME", &dir)
+            .args([
+                "--json",
+                "submit",
+                "--plan",
+                path.to_str().unwrap(),
+                "--on",
+                "edge,queue[1-4],archive[1-3]",
+            ])
+            .output()
+            .expect("failed to run the spacedeck binary");
+        let body: serde_json::Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("{}: not JSON ({e}): {out:?}", path.display()));
+        match out.status.code() {
+            Some(0) => {}
+            Some(3) => assert_eq!(body["code"], "unreachable", "{}: {body}", path.display()),
+            other => panic!("{}: exit {other:?}: {body}", path.display()),
+        }
+        checked += 1;
+    }
+    assert!(checked >= 6, "only {checked} manifests found");
+}

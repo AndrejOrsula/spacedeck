@@ -26,6 +26,8 @@ use clap::{Arg, Command, CommandFactory as _};
 use serde::{Deserialize, Serialize};
 use spacedeck::contract::{Envelope, ExitCode, StreamEvent, SCHEMA};
 
+use crate::output::LogEvent;
+
 /// The synthesised subcommand clap adds, which is not one of spacedeck's.
 const SYNTHETIC_SUBCOMMAND: &str = "help";
 
@@ -45,8 +47,37 @@ pub struct Schema {
     /// The process exit codes, which classify spacedeck's outcome and never
     /// the payload's.
     pub exit_codes: Vec<ExitCodeEntry>,
+    /// How parse-time and dispatch-time failures are written.
+    pub errors: ErrorContract,
     /// JSON Schema for each shape a verb's `output.shape` names.
     pub shapes: BTreeMap<String, serde_json::Value>,
+}
+
+/// Failure output that applies before a verb can run and after it dispatches.
+///
+/// Clap owns parse-time failures, so `--json` cannot change them: clap writes
+/// its diagnostic to stderr before `run_command` sees a [`crate::Cli`]. Once a
+/// command has dispatched, the CLI uses its normal text diagnostic or JSON
+/// error object. Keeping both cases here prevents the schema from promising a
+/// JSON object for a malformed invocation that can never reach dispatch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorContract {
+    /// Output from clap for malformed arguments and unknown commands.
+    pub before_dispatch: ErrorOutputKind,
+    /// Output for a dispatched error without `--json`.
+    pub text: ErrorOutputKind,
+    /// Output for a dispatched error with `--json`.
+    pub json: ErrorOutputKind,
+}
+
+/// The stream on which a failure is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorOutputKind {
+    /// Human-readable clap or CLI text on stderr.
+    TextStderr,
+    /// The v1 error object on stdout.
+    JsonEnvelope,
 }
 
 /// One verb, or one subcommand of one.
@@ -121,6 +152,17 @@ pub struct Output {
     /// describes the whole of what is printed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shape: Option<String>,
+    /// A truthful qualification for an otherwise generic output kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exception: Option<OutputException>,
+}
+
+/// Explicit output exceptions that keep compatibility with existing readers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputException {
+    /// `schema` emits the schema document itself, without an envelope.
+    RawSchema,
 }
 
 /// The kinds of stdout a verb has.
@@ -129,16 +171,17 @@ pub struct Output {
 pub enum OutputKind {
     /// One result envelope under `--json`.
     Envelope,
-    /// One NDJSON stream of events, whether or not `--json` was passed.
+    /// One NDJSON stream under `--json`; human-oriented output otherwise.
     Ndjson,
-    /// The envelope, or the stream when the verb has something to report while
-    /// it works: `run --stream`, `status --watch`, a `submit` that places jobs.
+    /// A JSON result under `--json`, or NDJSON in the command's machine-readable
+    /// streaming mode. `run --stream` selects NDJSON without requiring `--json`;
+    /// other streaming verbs retain human-oriented output unless it is passed.
     Either,
     /// A JSON object under `--json` that always carries `schema`, `ok` and
     /// `command` and otherwise has fields of its own; a failure is the same
     /// object with `error` in place of the findings.
     Json,
-    /// Text that is not for a machine: a completion script, an attach line.
+    /// Text that is not for a machine: a completion script.
     Text,
     /// Nothing on stdout: the verb opens a terminal, a protocol channel or a
     /// listener, and `--json` does not apply.
@@ -162,6 +205,11 @@ pub struct ExitCodeEntry {
 /// [`current`]'s tests, which is how a new verb is made to say what it prints.
 const LEAVES: &[(&str, OutputKind, &str)] = &[
     (
+        "config token-migration-plan",
+        OutputKind::Json,
+        "spacedeck config token-migration-plan --legacy-authority old-a --legacy-authority old-b --namespace fleet --writers-fenced --json",
+    ),
+    (
         "status",
         OutputKind::Either,
         "spacedeck status @work --json",
@@ -182,7 +230,7 @@ const LEAVES: &[(&str, OutputKind, &str)] = &[
     ("job", OutputKind::Json, "spacedeck job <id> --json"),
     (
         "logs",
-        OutputKind::Json,
+        OutputKind::Ndjson,
         "spacedeck logs <id> --offset 0 --json",
     ),
     ("tail", OutputKind::Ndjson, "spacedeck tail <id>"),
@@ -220,14 +268,27 @@ const LEAVES: &[(&str, OutputKind, &str)] = &[
         OutputKind::Json,
         "spacedeck sessions @work --json",
     ),
-    ("peek", OutputKind::Json, "spacedeck peek <host> --json"),
+    (
+        "peek",
+        OutputKind::Json,
+        "spacedeck peek <host>/<session> --json",
+    ),
     (
         "watch-session",
         OutputKind::Ndjson,
-        "spacedeck watch-session <host>",
+        "spacedeck watch-session <host>/<session>",
     ),
-    ("attach", OutputKind::Text, "spacedeck attach <host>"),
-    ("shell", OutputKind::None, "spacedeck shell edge"),
+    // The attach line is text without `--json` and an object carrying `argv`
+    // with it (docs/automation.md); `Text` said `--json` did not apply.
+    (
+        "attach",
+        OutputKind::Json,
+        "spacedeck attach <host> --json",
+    ),
+    // On a terminal it hands the terminal to `ssh`; under `--json` it prints
+    // an object carrying the `argv` and runs nothing, so `None` ("--json does
+    // not apply") was wrong.
+    ("shell", OutputKind::Json, "spacedeck shell edge --json"),
     (
         "history",
         OutputKind::Json,
@@ -262,8 +323,8 @@ const LEAVES: &[(&str, OutputKind, &str)] = &[
     ),
     (
         "config profiles",
-        OutputKind::Text,
-        "spacedeck config profiles",
+        OutputKind::Json,
+        "spacedeck config profiles --json",
     ),
     (
         "config hosts",
@@ -289,6 +350,41 @@ const LEAVES: &[(&str, OutputKind, &str)] = &[
         "plans revoke",
         OutputKind::Json,
         "spacedeck plans revoke <token>",
+    ),
+    (
+        "workflow query",
+        OutputKind::Json,
+        "spacedeck workflow query --on <host>",
+    ),
+    (
+        "workflow acquire",
+        OutputKind::Json,
+        "spacedeck workflow acquire --on <host> --request request.json --plan",
+    ),
+    (
+        "workflow renew",
+        OutputKind::Json,
+        "spacedeck workflow renew --on <host> --lease lease.json --plan",
+    ),
+    (
+        "workflow fence",
+        OutputKind::Json,
+        "spacedeck workflow fence --on <host> --lease lease.json --plan",
+    ),
+    (
+        "workflow release",
+        OutputKind::Json,
+        "spacedeck workflow release --on <host> --lease lease.json --plan",
+    ),
+    (
+        "workflow submit",
+        OutputKind::Json,
+        "spacedeck workflow submit --on <host> --lease lease.json --stage verify --plan -- true",
+    ),
+    (
+        "workflow copy",
+        OutputKind::Json,
+        "spacedeck workflow copy --on <host> --lease lease.json --stage source --source ./source --destination /tmp/workflow-source --plan",
     ),
     (
         "completions",
@@ -337,6 +433,18 @@ pub fn current() -> Schema {
         "stream_event".to_owned(),
         schemars::schema_for!(StreamEvent).to_value(),
     );
+    shapes.insert(
+        "log_event".to_owned(),
+        schemars::schema_for!(LogEvent).to_value(),
+    );
+    shapes.insert(
+        "gang_watch_event".to_owned(),
+        schemars::schema_for!(crate::job_cmds::GangWatchEvent).to_value(),
+    );
+    shapes.insert(
+        "watch_session_event".to_owned(),
+        schemars::schema_for!(crate::session_cmds::WatchSessionEvent).to_value(),
+    );
     shapes.insert("error".to_owned(), error_shape());
 
     Schema {
@@ -353,6 +461,11 @@ pub fn current() -> Schema {
                 meaning: code.meaning().to_owned(),
             })
             .collect(),
+        errors: ErrorContract {
+            before_dispatch: ErrorOutputKind::TextStderr,
+            text: ErrorOutputKind::TextStderr,
+            json: ErrorOutputKind::JsonEnvelope,
+        },
         shapes,
     }
 }
@@ -433,7 +546,13 @@ fn verb(command: &mut Command, ancestry: &str) -> Verb {
     Verb {
         output: leaf.map(|(_, kind, _)| Output {
             kind: *kind,
-            shape: kind.shape(),
+            shape: match full_name.as_str() {
+                "logs" | "tail" => Some("log_event".to_owned()),
+                "watch" => Some("gang_watch_event".to_owned()),
+                "watch-session" => Some("watch_session_event".to_owned()),
+                _ => kind.shape(),
+            },
+            exception: (full_name == "schema").then_some(OutputException::RawSchema),
         }),
         example: leaf.map(|(_, _, example)| (*example).to_owned()),
         name: full_name,
@@ -579,6 +698,131 @@ mod tests {
         }
         assert!(schema.shapes["envelope"]["properties"]["results"].is_object());
         assert!(schema.shapes["stream_event"]["oneOf"].is_array());
+        assert!(schema.shapes["log_event"]["oneOf"].is_array());
+    }
+
+    #[test]
+    fn logs_and_tail_name_their_offset_stream_shape() {
+        let schema = current();
+        for name in ["logs", "tail"] {
+            let verb = schema
+                .leaves()
+                .into_iter()
+                .find(|v| v.name == name)
+                .unwrap();
+            let output = verb.output.as_ref().unwrap();
+            assert_eq!(output.kind, OutputKind::Ndjson, "{name}");
+            assert_eq!(output.shape.as_deref(), Some("log_event"), "{name}");
+        }
+        let log = &schema.shapes["log_event"];
+        let line = log["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|shape| shape["properties"]["type"]["const"] == "line")
+            .unwrap();
+        for field in [
+            "schema",
+            "job_id",
+            "host",
+            "stream",
+            "text",
+            "next_offset",
+            "generation",
+        ] {
+            assert!(
+                line["required"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v == field),
+                "{field}"
+            );
+        }
+        let mode = log["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|shape| shape["properties"]["type"]["const"] == "log_mode")
+            .expect("log follow mode must be declared in the log event shape");
+        for field in ["schema", "job_id", "host", "mode"] {
+            assert!(
+                mode["properties"].get(field).is_some(),
+                "log_mode is missing {field}"
+            );
+        }
+    }
+
+    #[test]
+    fn gang_watch_schema_describes_its_worker_and_summary_records() {
+        let schema = current();
+        let watch = schema
+            .leaves()
+            .into_iter()
+            .find(|v| v.name == "watch")
+            .unwrap();
+        assert_eq!(
+            watch.output.as_ref().unwrap().shape.as_deref(),
+            Some("gang_watch_event")
+        );
+        let records = schema.shapes["gang_watch_event"]["oneOf"]
+            .as_array()
+            .unwrap();
+        let worker = records
+            .iter()
+            .find(|record| record["properties"]["type"]["const"] == "worker_exited")
+            .unwrap();
+        for field in ["gang_id", "job_id", "host", "rank", "status", "policy"] {
+            assert!(worker["properties"].get(field).is_some(), "{field}");
+        }
+        assert!(records.iter().any(|record| {
+            record["properties"]["type"]["const"] == "summary"
+                && record["properties"].get("outcome").is_some()
+        }));
+    }
+
+    #[test]
+    fn session_watch_schema_describes_pane_snapshots() {
+        let schema = current();
+        let watch = schema
+            .leaves()
+            .into_iter()
+            .find(|v| v.name == "watch-session")
+            .unwrap();
+        assert_eq!(
+            watch.output.as_ref().unwrap().shape.as_deref(),
+            Some("watch_session_event")
+        );
+        let records = schema.shapes["watch_session_event"]["oneOf"]
+            .as_array()
+            .unwrap();
+        let pane = records
+            .iter()
+            .find(|record| record["properties"]["type"]["const"] == "pane")
+            .unwrap();
+        for field in ["host", "session", "backend", "text"] {
+            assert!(pane["properties"].get(field).is_some(), "{field}");
+        }
+        assert!(records
+            .iter()
+            .any(|record| { record["properties"]["type"]["const"] == "summary" }));
+    }
+
+    #[test]
+    fn raw_schema_and_parse_error_exceptions_are_declared() {
+        let schema = current();
+        let schema_verb = schema
+            .leaves()
+            .into_iter()
+            .find(|v| v.name == "schema")
+            .unwrap();
+        assert_eq!(
+            schema_verb.output.as_ref().unwrap().exception,
+            Some(OutputException::RawSchema)
+        );
+        assert_eq!(schema.errors.before_dispatch, ErrorOutputKind::TextStderr);
+        assert_eq!(schema.errors.text, ErrorOutputKind::TextStderr);
+        assert_eq!(schema.errors.json, ErrorOutputKind::JsonEnvelope);
     }
 
     #[test]

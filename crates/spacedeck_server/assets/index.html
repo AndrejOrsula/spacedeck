@@ -7,37 +7,99 @@
     <title>spacedeck</title>
     <link rel="manifest" href="manifest.webmanifest" />
     <link rel="icon" href="icon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="apple-touch-icon.png" />
     <style>
       /* Monospace, high contrast, no animation: the same qualities that make a
          terminal readable make this readable on an e-ink screen, which is a
          stated target rather than an accident. */
-      :root { color-scheme: dark; }
+      :root { color-scheme: dark; --page-bg: #101014; --page-fg: #d8d8e0; --accent: #5ad1c4; }
+      @media (prefers-color-scheme: light) {
+        :root { color-scheme: light; --page-bg: #fdfdfb; --page-fg: #23232a; --accent: #1f6f67; }
+      }
+      /* The page is one screen, not a document. The terminal grid is sized from
+         the box it is drawn in, so that box has to be what is left of the
+         viewport after the title line and the keypad — never taller. A page
+         that scrolled put the status line, which carries the token hint, every
+         refusal and every error, below the fold at every size. */
+      html, body { height: 100%; }
       body {
         margin: 0;
-        padding: 2rem 1.25rem;
+        display: flex;
+        flex-direction: column;
+        height: 100vh;
+        height: 100dvh;
+        overflow: hidden;
+        background: var(--page-bg);
+        color: var(--page-fg);
+        font: 15px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      }
+      #top {
+        flex: none;
+        position: relative;
+        display: flex;
+        align-items: center;
+        gap: 1rem;
+        padding: 0.25rem 0.5rem;
+        padding-top: max(0.25rem, env(safe-area-inset-top));
+      }
+      h1 { margin: 0; font-size: 0.85rem; letter-spacing: 0.12em; text-transform: uppercase; color: var(--accent); }
+      code { color: var(--accent); }
+      .note { border-left: 3px solid var(--accent); padding-left: 1rem; }
+
+      /* The terminal surface keeps its own dark palette whatever the page's
+         scheme. The view draws its default text white with no cell background;
+         a light system theme used to put that on a near-white page, and the
+         whole cockpit was invisible. */
+      #cockpit {
+        flex: 1 1 auto;
+        min-height: 0;
+        overflow: hidden;
+        color-scheme: dark;
         background: #101014;
         color: #d8d8e0;
-        font: 15px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        line-height: normal;
       }
-      main { max-width: 46rem; margin: 0 auto; }
-      h1 { font-size: 1.1rem; letter-spacing: 0.12em; text-transform: uppercase; color: #5ad1c4; }
-      code { color: #5ad1c4; }
-      .note { border-left: 3px solid #5ad1c4; padding-left: 1rem; }
-      @media (prefers-color-scheme: light) {
-        :root { color-scheme: light; }
-        body { background: #fdfdfb; color: #23232a; }
-      }
+      /* A browser's default `pre` margin made every row half as tall again as
+         the cell the backend measured. */
+      #cockpit pre { margin: 0; }
+      /* ratzilla draws the dim ANSI colours (red #800000, green #008000,
+         yellow #808000, blue #000080, cyan #008080) as they are, which on this
+         surface is 1.2:1 to 4.5:1 — an unreachable host's row in dark red was
+         close to invisible. Lifted to the light variants, each above 6:1 on
+         #101014. Anchored on the start of the style, where the backend writes
+         the foreground, so a background of the same colour is left alone. */
+      #cockpit span[style^="color: rgb(128, 0, 0);"] { color: #ff6b6b !important; }
+      #cockpit span[style^="color: rgb(0, 128, 0);"] { color: #4cd964 !important; }
+      #cockpit span[style^="color: rgb(128, 128, 0);"] { color: #e5c07b !important; }
+      #cockpit span[style^="color: rgb(0, 0, 128);"] { color: #7aa2f7 !important; }
+      #cockpit span[style^="color: rgb(128, 0, 128);"] { color: #d19ad1 !important; }
+      #cockpit span[style^="color: rgb(0, 128, 128);"] { color: #5ad1c4 !important; }
+      /* A reversed cell with no colour of its own is white on white. */
+      #cockpit span[style*="background-color: rgb(255, 255, 255)"] { color: #101014 !important; }
+
       /* `?theme=eink`, which the design documents both ask for. Pure black on pure white
          and no accent colour at all: an electrophoretic panel renders greys by
          dithering, so a mid-tone that looks subtle on a backlit screen becomes
          a noisy stipple on paper. The bundle also drops to a low repaint rate
          in this mode — the flashing, not the palette, is what makes a cockpit
-         unreadable on one of these. */
-      :root[data-theme="eink"] { color-scheme: light; }
+         unreadable on one of these. The grid cells are recoloured too: the
+         page alone going white left white text on it. */
+      :root[data-theme="eink"] { color-scheme: light; --page-bg: #fff; --page-fg: #000; --accent: #000; }
       :root[data-theme="eink"] body { background: #fff; color: #000; }
       :root[data-theme="eink"] h1,
       :root[data-theme="eink"] code { color: #000; }
       :root[data-theme="eink"] .note { border-left-color: #000; }
+      :root[data-theme="eink"] #cockpit { color-scheme: light; background: #fff; color: #000; }
+      :root[data-theme="eink"] #cockpit span {
+        color: #000 !important;
+        background-color: transparent !important;
+        opacity: 1 !important;
+      }
+      /* The selected row: the one cell style that carries a background. */
+      :root[data-theme="eink"] #cockpit span[style*="background-color: rgb"] {
+        color: #fff !important;
+        background-color: #000 !important;
+      }
 
       /* The touch keypad. The frontend spec records the web cockpit as view-only on a touch
          device — no touch handling, no soft keyboard — which makes a phone a
@@ -52,14 +114,14 @@
       #keypad { display: none; }
       @media (hover: none) and (pointer: coarse) {
         #keypad {
+          flex: none;
           display: flex;
           flex-wrap: wrap;
           gap: 0.4rem;
-          margin-top: 1rem;
-          position: sticky;
-          bottom: 0;
-          padding: 0.5rem 0;
-          background: inherit;
+          padding: 0.5rem;
+          padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+          /* Solid: the grid showed through between the buttons. */
+          background: var(--page-bg);
         }
         #keypad button {
           flex: 1 1 3rem;
@@ -70,7 +132,7 @@
           border: 1px solid currentColor;
           border-radius: 0.3rem;
         }
-        #keypad button:active { background: currentColor; color: #101014; }
+        #keypad button:active { background: currentColor; color: var(--page-bg); }
       }
       /* The input a tap focuses to raise the soft keyboard. Off-screen rather
          than `display: none`, because a hidden element cannot take focus and a
@@ -82,70 +144,309 @@
         height: 1px;
         opacity: 0;
       }
+      #browser-controls summary { cursor: pointer; }
+      /* Over the grid rather than above it, so opening the panel does not
+         shrink the terminal to a sliver on a phone. */
+      #browser-controls .panel {
+        position: absolute;
+        z-index: 2;
+        top: 100%;
+        left: 0.5rem;
+        right: 0.5rem;
+        max-width: 46rem;
+        max-height: calc(100dvh - 4rem);
+        overflow: auto;
+        display: grid;
+        gap: 0.5rem;
+        padding: 0.75rem;
+        border: 1px solid currentColor;
+        background: var(--page-bg);
+      }
+      #browser-controls label { display: grid; gap: 0.25rem; }
+      #token-form { display: grid; gap: 0.25rem; }
+      #token-form label { display: block; }
+      #token-form div { display: flex; gap: 0.5rem; }
+      #token-input { flex: 1 1 auto; min-width: 0; font: inherit; }
+      #manifest-text {
+        width: 100%;
+        min-height: 7rem;
+        box-sizing: border-box;
+        font: inherit;
+        color: inherit;
+        background: transparent;
+        border: 1px solid currentColor;
+      }
+      #forget-token { justify-self: start; }
+      #browser-storage-status { min-height: 1.5em; margin: 0; }
+      /* Over the grid's place, until the bundle has started or failed to. */
+      #fallback {
+        position: fixed;
+        inset: 3rem 0 0 0;
+        overflow: auto;
+        margin: 0 1rem;
+        max-width: 46rem;
+      }
     </style>
   </head>
   <body>
-    <main>
+    <header id="top">
       <h1>spacedeck</h1>
-      <div id="cockpit"></div>
-      <input id="softkey" autocapitalize="off" autocorrect="off" autocomplete="off"
-             spellcheck="false" aria-hidden="true" tabindex="-1" />
-      <nav id="keypad" aria-label="cockpit keys"></nav>
-      <noscript><p>The cockpit needs JavaScript. The CLI does not.</p></noscript>
-      <div class="note" id="fallback">
-        <p>
-          The cockpit bundle is not installed on this server. The API it would
-          use is running: <code>/api/v1/fleet</code>, <code>/api/v1/jobs</code>,
-          <code>/api/v1/run</code>, and <code>/mcp</code> for agents. Every one
-          needs <code>Authorization: Bearer &lt;token&gt;</code>.
-        </p>
-        <p>
-          Until the bundle ships, the same views run in a terminal:
-          <code>spacedeck tui --remote &lt;this url&gt;</code> — which is the
-          same code, drawing from the same API.
-        </p>
-      </div>
-    </main>
+      <!-- Hidden until the bundle has started: with no bundle there is
+           nothing for these controls to control. -->
+      <details id="browser-controls" hidden>
+        <summary aria-keyshortcuts="Alt+K">Browser controls <kbd>Alt+K</kbd></summary>
+        <div class="panel">
+          <form id="token-form" autocomplete="off">
+            <label for="token-input">
+              Token (the one <code>spacedeck serve</code> was started with; kept
+              in this browser once the server accepts it)
+            </label>
+            <div>
+              <input id="token-input" type="password" autocomplete="off"
+                     autocapitalize="off" spellcheck="false" />
+              <button type="submit">Use token</button>
+            </div>
+          </form>
+          <button id="forget-token" type="button">Forget token</button>
+          <label for="manifest-text">
+            Manifest TOML (explicit text sent to the server)
+            <textarea id="manifest-text" rows="8" autocomplete="off"
+                      spellcheck="false"></textarea>
+          </label>
+          <label for="manifest-file">
+            Choose a local manifest file
+            <input id="manifest-file" type="file" accept=".toml,text/plain" />
+          </label>
+          <p id="browser-storage-status" aria-live="polite"></p>
+        </div>
+      </details>
+    </header>
+    <div id="cockpit"></div>
+    <input id="softkey" autocapitalize="off" autocorrect="off" autocomplete="off"
+           spellcheck="false" aria-hidden="true" tabindex="-1" />
+    <nav id="keypad" aria-label="cockpit keys"></nav>
+    <noscript><p>The cockpit needs JavaScript. The CLI does not.</p></noscript>
+    <div class="note" id="fallback">
+      <p>
+        The cockpit bundle did not load from this server. The API it would use
+        is running: <code>/api/v1/fleet</code>, <code>/api/v1/jobs</code>,
+        <code>/api/v1/run</code>, and <code>/mcp</code> for agents. Every one
+        needs <code>Authorization: Bearer &lt;token&gt;</code>.
+      </p>
+      <p>
+        To serve it, start the server with
+        <code>spacedeck serve --cockpit &lt;dir&gt;</code>: release tarballs
+        ship the bundle as <code>./cockpit</code>, and a source checkout builds
+        it with <code>cargo dev build-cockpit</code>. If it is already started
+        that way, the browser console says why the bundle failed to load.
+      </p>
+      <p>
+        Meanwhile the same views run in a terminal:
+        <code>spacedeck tui --remote &lt;this url&gt;</code> — the same code,
+        drawing from the same API.
+      </p>
+    </div>
     <script>
       // A soft keyboard and a keypad, so a phone is a cockpit rather than a
-      // monitor. Both dispatch ordinary `keydown` events on the document, which
-      // is what the WASM build already listens to — so there is one input path
+      // monitor. Both dispatch ordinary `keydown` events on the terminal grid,
+      // which is where the WASM backend listens — so there is one input path
       // and the shared view layer never learns which device it is on.
       (function () {
-        const send = (key) =>
-          document.dispatchEvent(
+        const send = (key) => {
+          const target = document.getElementById('grid')
+            || document.getElementById('cockpit_ratzilla_grid')
+            || document;
+          target.dispatchEvent(
             new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })
           );
+        };
 
         // Tapping the cockpit focuses an off-screen input, which is what makes
         // the on-screen keyboard appear at all. Its own keystrokes are turned
         // back into events and the field is emptied, so nothing accumulates in
         // it and nothing is read from it.
         //
-        // One key, one event. The cockpit listens for `keydown` on the
-        // document, and a keydown inside this input bubbles there — so a
-        // physical key typed into it already arrives once. The `input` event
-        // is only for keyboards that report no key: Android's soft keyboard
-        // sends `keydown` with `Unidentified` and the character in `input`.
-        // Re-sending from both paths doubled every keystroke.
+        // One key, one event. A named key is sent to the terminal grid here;
+        // the `input` event is only for keyboards that report no key:
+        // Android's soft keyboard sends `keydown` with `Unidentified` and the
+        // character in `input`. Re-sending from both paths doubled every
+        // keystroke.
         const soft = document.getElementById('softkey');
         const cockpit = document.getElementById('cockpit');
         const touch = window.matchMedia('(hover: none) and (pointer: coarse)').matches;
-        if (cockpit && soft && touch) {
+
+        // Watch control ids are caller credentials. Generate one per page in
+        // the browser's secure random source before the WASM module imports;
+        // keeping it on the root element lets the Rust side retain the same
+        // value across plan, confirm, and retry without putting it in a URL or
+        // browser storage. A missing WebCrypto implementation leaves watch
+        // unavailable instead of falling back to a predictable id.
+        const root = document.documentElement;
+
+        // The token hand-off, done here rather than in the bundle so it holds
+        // when the bundle never starts (absent, mismatched, offline on a first
+        // visit): a `?token=` left in the address bar reaches history and
+        // screenshots, and a typed token left in `sessionStorage` outlives the
+        // load it was meant for. Either is moved into an attribute on the root
+        // element, which the bundle reads and removes, and which the module
+        // script removes if the bundle fails. Nothing here stores it.
+        try {
+          const params = new URLSearchParams(location.search);
+          let pending = null;
+          try {
+            pending = sessionStorage.getItem('spacedeck.pending-token');
+            sessionStorage.removeItem('spacedeck.pending-token');
+          } catch {
+            // No session storage: there is no typed token to hand over.
+          }
+          if (params.has('token')) {
+            pending = params.get('token');
+            params.delete('token');
+            const rest = params.toString();
+            history.replaceState(null, '', location.pathname + (rest ? `?${rest}` : '') + location.hash);
+          }
+          if (pending) root.setAttribute('data-spacedeck-pending-token', pending);
+        } catch {
+          // A page without `history` keeps the URL; the worker still never
+          // caches a URL carrying a token.
+        }
+
+        if (root && !root.dataset.spacedeckWatchControl) {
+          try {
+            const bytes = new Uint8Array(32);
+            if (!globalThis.crypto || typeof globalThis.crypto.getRandomValues !== 'function') {
+              throw new Error('WebCrypto is unavailable');
+            }
+            globalThis.crypto.getRandomValues(bytes);
+            root.dataset.spacedeckWatchControl = Array.from(bytes, (byte) =>
+              byte.toString(16).padStart(2, '0')
+            ).join('');
+          } catch {
+            // The Rust executor reports the same boundary in its status line.
+            // Do not create a weak substitute credential here.
+          }
+        }
+
+        if (cockpit && soft) {
           let named = false;
-          cockpit.addEventListener('click', () => soft.focus());
+          if (touch) cockpit.addEventListener('click', () => soft.focus());
           soft.addEventListener('keydown', (event) => {
             named = event.key !== 'Unidentified' && event.key !== 'Process';
-            if (['Enter', 'Backspace', 'Escape', 'Tab'].includes(event.key)) {
-              // The document already has it; only the field's own reaction —
-              // a newline, a caret move, a focus change — is unwanted.
+            if (named) {
+              send(event.key);
+              // The grid has it; only the field's own reaction — a newline,
+              // a caret move, or a focus change — is unwanted.
               event.preventDefault();
+              event.stopPropagation();
             }
           });
           soft.addEventListener('input', () => {
             if (!named) for (const ch of soft.value) send(ch);
             named = false;
             soft.value = '';
+          });
+        }
+
+        // A browser never sends a server path for a manifest. The selected
+        // file is read locally and its text is placed in the explicit field;
+        // Rust then sends only that text through the authenticated operation.
+        const file = document.getElementById('manifest-file');
+        const manifest = document.getElementById('manifest-text');
+        const fileStatus = document.getElementById('browser-storage-status');
+        const controls = document.getElementById('browser-controls');
+        const tokenForm = document.getElementById('token-form');
+        const tokenInput = document.getElementById('token-input');
+        const clearPrivateControls = () => {
+          // The browser has no filesystem path to clear. These are the only
+          // page-owned fields that can retain manifest or keyboard text.
+          if (manifest) manifest.value = '';
+          if (file) file.value = '';
+          if (soft) soft.value = '';
+          if (tokenInput) tokenInput.value = '';
+          if (fileStatus) fileStatus.textContent = '';
+        };
+        document.addEventListener('spacedeck-clear-private', clearPrivateControls);
+        // The WASM terminal listens on `#grid`. Text typed into the explicit
+        // manifest control must stay in that control; bubbling a `j`, `q` or
+        // `:` into the cockpit while somebody edits TOML changes the view or
+        // opens a command line beside the text they are writing.
+        //
+        // Only for the fields, and for the keys the `summary` itself acts on.
+        // The summary once stopped every key, so after Shift-Tab had moved
+        // focus onto it each key was swallowed and the cockpit looked dead;
+        // letting every key through instead made Enter on it both open the
+        // panel and act on the cockpit's selected row, and Tab both walk the
+        // page and change the cockpit's view.
+        //
+        // Esc anywhere in the panel, summary included, leaves it and does
+        // nothing else: the panel closes and the focus goes back to the grid,
+        // so the panel is never a trap for a keyboard. It is not the cockpit's
+        // Esc too — that closed an open submit modal and wiped the manifest
+        // text the person had just typed here.
+        if (controls) {
+          controls.addEventListener('keydown', (event) => {
+            if (!(event.target instanceof Element)) return;
+            if (event.key === 'Escape') {
+              event.preventDefault();
+              event.stopPropagation();
+              controls.open = false;
+              if (event.target instanceof HTMLElement) event.target.blur();
+              const grid = document.getElementById('cockpit_ratzilla_grid');
+              if (grid) grid.focus({ preventScroll: true });
+              return;
+            }
+            const field = event.target.closest('input, textarea, select, button');
+            const summary = event.target.closest('summary');
+            if (field || (summary && ['Tab', 'Enter', ' '].includes(event.key))) {
+              event.stopPropagation();
+            }
+          });
+        }
+        // Alt+K reaches the token field from the grid without a pointer: the
+        // cockpit ignores Alt with a letter, so the chord is free. It is
+        // caught before the bundle's listeners and kept from them.
+        document.addEventListener('keydown', (event) => {
+          if (!controls || controls.hidden || !tokenInput) return;
+          if (event.code !== 'KeyK' || !event.altKey || event.ctrlKey || event.metaKey) return;
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          controls.open = true;
+          tokenInput.focus();
+        }, true);
+        // The token field. A phone has no developer tools, so this is the only
+        // way to give the page a token without putting it in a URL. The value
+        // is handed to the next load of this tab through `sessionStorage` and
+        // the page reloads; the hand-off above takes it out of storage at once,
+        // and the bundle keeps it in `localStorage` only after the server has
+        // accepted it.
+        if (tokenForm && tokenInput) {
+          tokenForm.addEventListener('submit', (event) => {
+            event.preventDefault();
+            const value = tokenInput.value.trim();
+            tokenInput.value = '';
+            if (!value) return;
+            try {
+              sessionStorage.setItem('spacedeck.pending-token', value);
+            } catch {
+              if (fileStatus) {
+                fileStatus.textContent = 'browser storage refused the token; open this page once with ?token=… instead';
+              }
+              return;
+            }
+            location.reload();
+          });
+        }
+        if (file && manifest) {
+          file.addEventListener('change', async () => {
+            const selected = file.files && file.files[0];
+            if (!selected) return;
+            try {
+              manifest.value = await selected.text();
+              manifest.dispatchEvent(new Event('input', { bubbles: true }));
+              if (fileStatus) fileStatus.textContent = `${selected.name} loaded locally`;
+            } catch {
+              if (fileStatus) fileStatus.textContent = 'could not read that local manifest file';
+            }
           });
         }
 
@@ -157,6 +458,9 @@
           ['5', 'Sync'], ['6', 'Sess'], ['7', 'Conf'],
           ['k', '↑'], ['j', '↓'], ['Enter', '⏎'], ['Escape', 'esc'],
           ['?', '?'], ['/', '/'], [':', ':'], ['r', 'r'], ['y', 'y'],
+          // The view letters (`d`, `c`, `W`, …) are on the soft keyboard; this
+          // key raises it, where tapping the grid is not an obvious gesture.
+          ['Tab', 'tab'], ['Backspace', '⌫'], ['softkey', '⌨'],
         ];
         const pad = document.getElementById('keypad');
         if (pad) {
@@ -169,6 +473,10 @@
             // double-tap delay, which makes every key feel broken.
             button.addEventListener('pointerdown', (event) => {
               event.preventDefault();
+              if (key === 'softkey') {
+                if (soft) soft.focus();
+                return;
+              }
               send(key);
             });
             pad.appendChild(button);
@@ -183,8 +491,12 @@
         const init = (await import('./cockpit.js')).default;
         await init();
         document.getElementById('fallback').remove();
-      } catch {
-        /* The fallback text above is already correct. */
+        document.getElementById('browser-controls').hidden = false;
+      } catch (error) {
+        // The fallback text stays. It cannot tell an absent bundle from one
+        // that failed to start, so the reason goes where it can be read.
+        document.documentElement.removeAttribute('data-spacedeck-pending-token');
+        console.error('spacedeck: the cockpit bundle did not start', error);
       }
       if ('serviceWorker' in navigator) {
         navigator.serviceWorker.register('./sw.js').catch(() => {});

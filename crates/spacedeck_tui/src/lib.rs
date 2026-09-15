@@ -33,7 +33,10 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 
-pub use app::{App, Effect, ExecTarget, Key, Placement, View};
+pub use app::{
+    App, ConfirmationMeta, Effect, ExecTarget, Key, OverlayKind, PendingPlan, Placement,
+    RequestKind, RequestState, RequestTicket, SelectionIdentity, View,
+};
 pub use ops::{FleetOps, JobRow, Listing, LogChunk, RunAnswer, RunRow, SyncRow};
 
 #[cfg(feature = "native")]
@@ -184,6 +187,14 @@ pub async fn run(
     app.autoconfirm_max_hosts = ops.autoconfirm_max_hosts();
     app.inventory_is_readable = ops.reads_inventory();
     app.manifests = ops.manifests();
+    app.config_sets = ops.config_sets();
+    // The names the first sweep will answer for, so the first frame lists
+    // the fleet as probing instead of as nothing for a whole connect timeout.
+    app.expected_hosts = ops
+        .config_hosts()
+        .into_iter()
+        .map(|host| host.name)
+        .collect();
     // One nonce per cockpit, so a retry after a dropped connection within this
     // session is the same submission and a new cockpit is a new one.
     app.session_nonce = format!(
@@ -219,8 +230,20 @@ pub async fn run(
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
+    if app.quit_abandoned {
+        // Said again where it survives the closed screen: the operator
+        // confirmed the quit, but the terminal they return to should still
+        // record that something may be running.
+        eprintln!("{ABANDONED}");
+    }
     result
 }
+
+/// What leaving a mutation mid-flight means, in the one sentence every way out
+/// (ctrl-c, a confirmed `q`) uses.
+#[cfg(feature = "native")]
+const ABANDONED: &str = "spacedeck: abandoned an action in flight: whatever was started may \
+                         still be running, and the audit log has no entry for it";
 
 #[cfg(feature = "native")]
 /// What an effect came back with, once its wait is over.
@@ -264,45 +287,196 @@ enum Answer {
         host_set: String,
         /// The command, echoed for the same reason.
         command: Vec<String>,
+        /// The original working directory, independent of current form edits.
+        cwd: Option<String>,
+        /// The original client environment names.
+        env: Vec<String>,
+        /// The hosts that did not run, as the source handed them over with
+        /// the rows ([`FleetOps::take_run_outcomes`]); empty for a held run.
+        outcomes: Vec<spacedeck::contract::HostResult>,
     },
     Cancel {
-        message: String,
+        result: Result<crate::ops::CancelAnswer, ops::OpsError>,
         jobs: Option<Listing<JobRow>>,
     },
-    Ping(String),
+    Ping(Result<String, ops::OpsError>),
     FreeSlots(Result<std::collections::BTreeMap<String, u32>, ops::OpsError>),
     IdleGpus(Result<std::collections::BTreeMap<String, usize>, ops::OpsError>),
-    Wake(String),
-    Ledger(Result<Vec<ops::LedgerRow>, ops::OpsError>),
+    Wake {
+        result: Result<crate::ops::WakeAnswer, ops::OpsError>,
+    },
+    Ledger(Result<ops::Counted<ops::LedgerRow>, ops::OpsError>),
     Checks(Result<Vec<ops::CheckRow>, ops::OpsError>),
     HostDetail {
         host: String,
         result: Result<Vec<(String, String)>, ops::OpsError>,
     },
     JobDetail(Result<ops::JobDetail, ops::OpsError>),
-    History(Result<Vec<ops::HistoryRow>, ops::OpsError>),
+    History(Result<ops::Counted<ops::HistoryRow>, ops::OpsError>),
     Sync {
-        profile: String,
-        on: Option<String>,
-        plan: bool,
-        result: Result<Vec<String>, ops::OpsError>,
+        result: Result<
+            crate::ops::Gated<crate::ops::SyncAnswer, crate::ops::SyncRequest>,
+            ops::OpsError,
+        >,
     },
-    Submit(String),
-    Resume(String),
+    WatchStart {
+        result: Result<crate::ops::WatchStartAnswer, ops::OpsError>,
+    },
+    WatchHeartbeat(Result<crate::ops::WatchHeartbeat, ops::OpsError>),
+    WatchStatus(Result<crate::ops::WatchStatus, ops::OpsError>),
+    WatchStop(Result<crate::ops::WatchStopped, ops::OpsError>),
+    Submit {
+        result: Result<
+            crate::ops::Gated<crate::ops::SubmitAnswer, crate::ops::SubmitRequest>,
+            ops::OpsError,
+        >,
+    },
+    Resume {
+        result: Result<
+            crate::ops::Gated<crate::ops::ResumeAnswer, crate::ops::ResumeRequest>,
+            ops::OpsError,
+        >,
+    },
     Plans(Result<Vec<ops::PlanRow>, ops::OpsError>),
     RevokePlan {
-        message: String,
+        result: Result<String, ops::OpsError>,
         plans: Option<Vec<ops::PlanRow>>,
     },
     ProposeHost {
         alias: String,
         result: Result<String, ops::OpsError>,
     },
-    WriteHost(String),
+    WriteHost(Result<String, ops::OpsError>),
 }
 
 #[cfg(feature = "native")]
 type AnswerFuture<'a> = ops::OpsFuture<'a, Answer>;
+
+#[cfg(feature = "native")]
+/// A future plus the selection and mutation fence captured at start.
+///
+/// Keeping the ticket beside the future makes it impossible for one slot to
+/// clear another slot's busy state or for a late answer to be mistaken for the
+/// current row merely because its job id happens to match.
+struct InFlight<'a> {
+    ticket: RequestTicket,
+    future: AnswerFuture<'a>,
+}
+
+#[cfg(feature = "native")]
+fn request_spec(effect: &Effect) -> (RequestKind, bool) {
+    match effect {
+        Effect::RefreshFleet => (RequestKind::Fleet, false),
+        Effect::RefreshJobs => (RequestKind::Jobs, false),
+        Effect::RefreshSessions | Effect::Peek { .. } => (RequestKind::Sessions, false),
+        Effect::FetchLogs => (RequestKind::Logs, false),
+        Effect::HostDetail { .. }
+        | Effect::JobDetail { .. }
+        | Effect::History
+        | Effect::Plans
+        | Effect::FreeSlots
+        | Effect::IdleGpus
+        | Effect::Ledger
+        | Effect::Checks
+        | Effect::Ping { .. }
+        | Effect::WatchHeartbeat
+        | Effect::WatchStatus
+        | Effect::ProposeHost { .. } => (RequestKind::Detail, false),
+        Effect::Sync { plan, .. }
+        | Effect::Submit { plan, .. }
+        | Effect::WatchStart { plan, .. }
+        | Effect::WatchGangStart { plan, .. } => (RequestKind::Action, !*plan),
+        Effect::WatchStop
+        | Effect::Run { .. }
+        | Effect::ConfirmRun { .. }
+        | Effect::Cancel { .. }
+        | Effect::Wake { .. }
+        | Effect::Resume { .. }
+        | Effect::RevokePlan { .. }
+        | Effect::WriteHost { .. } => (RequestKind::Action, true),
+        Effect::None
+        | Effect::Quit
+        | Effect::Exec { .. }
+        | Effect::Confirm { .. }
+        | Effect::Yank(_) => (RequestKind::Action, false),
+    }
+}
+
+#[cfg(feature = "native")]
+fn attach_ticket<'a>(app: &mut App, effect: &Effect, future: AnswerFuture<'a>) -> InFlight<'a> {
+    let (kind, mutating) = request_spec(effect);
+    let ticket = app.begin_request(kind, mutating);
+    InFlight { ticket, future }
+}
+
+#[cfg(feature = "native")]
+/// Builds the typed, plan-first request for either kind of backend watch.
+///
+/// A gang's concrete snapshot stays in [`PendingPlan::Watch`] through cursor
+/// movement and confirmation. The effect fields only choose the initial spec;
+/// an approved request always wins, so `y` cannot retarget a gang.
+fn watch_start_future<'a>(
+    app: &mut App,
+    ops: &'a dyn FleetOps,
+    spec: crate::ops::WatchSpec,
+    plan: bool,
+) -> Option<AnswerFuture<'a>> {
+    let nonce = if app.session_nonce.is_empty() {
+        "0000000000000000"
+    } else {
+        app.session_nonce.as_str()
+    };
+    let fallback_control = crate::ops::WatchControlId::new(format!("tui-watch-{nonce}"))
+        .map_err(|error| format!("could not create watch control identity: {error}"));
+    let mut request = if plan {
+        app.pending_plan = None;
+        let control_id = match fallback_control {
+            Ok(control_id) => control_id,
+            Err(error) => {
+                app.fail(error);
+                return None;
+            }
+        };
+        crate::ops::WatchStartRequest {
+            control_id,
+            spec,
+            plan_only: true,
+            plan_token: None,
+            snapshot: None,
+        }
+    } else if let Some(pending) = app.take_pending_watch() {
+        pending
+    } else {
+        // A watch always goes through a typed preview. This fallback protects
+        // callers that construct the effect directly instead of reaching it
+        // through the key flow.
+        let control_id = match fallback_control {
+            Ok(control_id) => control_id,
+            Err(error) => {
+                app.fail(error);
+                return None;
+            }
+        };
+        crate::ops::WatchStartRequest {
+            control_id,
+            spec,
+            plan_only: true,
+            plan_token: None,
+            snapshot: None,
+        }
+    };
+    if !plan && request.plan_token.is_none() {
+        // The local `y` confirmation is not the backend plan. Do not let a
+        // direct or stale effect start a watcher without the typed preview and
+        // its one-shot token.
+        request.plan_only = true;
+    }
+    app.watch_control_id = Some(request.control_id.clone());
+    Some(Box::pin(async move {
+        let result = ops.watch_start(&request).await;
+        Answer::WatchStart { result }
+    }))
+}
 
 #[cfg(feature = "native")]
 /// Starts the periodic refresh for the view being looked at, if it has one.
@@ -313,11 +487,15 @@ type AnswerFuture<'a> = ops::OpsFuture<'a, Answer>;
 /// on the Jobs and Sessions views, and only the Fleet view had been given the
 /// treatment. A cockpit that freezes for fifteen seconds because one machine
 /// rebooted is a cockpit that looks broken exactly when it is needed.
-fn start_sweep<'a>(app: &App, ops: &'a dyn FleetOps, repeek: bool) -> Option<AnswerFuture<'a>> {
+fn start_sweep<'a>(app: &mut App, ops: &'a dyn FleetOps, repeek: bool) -> Option<InFlight<'a>> {
     match app.view {
         View::Sessions if repeek => {
             let (host, session) = app.last_peek.clone()?;
-            Some(Box::pin(async move {
+            let effect = Effect::Peek {
+                host: host.clone(),
+                session: session.clone(),
+            };
+            let future = Box::pin(async move {
                 let result = ops.peek(&host, &session).await;
                 Answer::Peek {
                     host,
@@ -325,27 +503,34 @@ fn start_sweep<'a>(app: &App, ops: &'a dyn FleetOps, repeek: bool) -> Option<Ans
                     refresh: true,
                     result,
                 }
-            }))
+            });
+            Some(attach_ticket(app, &effect, future))
         }
-        View::Fleet => Some(Box::pin(async move {
-            let fleet = ops.fleet().await;
-            Answer::Fleet(fleet, ops.trends().await.unwrap_or_default())
-        })),
+        View::Fleet => {
+            let future = Box::pin(async move {
+                let fleet = ops.fleet().await;
+                Answer::Fleet(fleet, ops.trends().await.unwrap_or_default())
+            });
+            Some(attach_ticket(app, &Effect::RefreshFleet, future))
+        }
         View::Jobs => {
             let all = app.jobs_all;
-            Some(Box::pin(async move { Answer::Jobs(ops.jobs(all).await) }))
+            let future = Box::pin(async move { Answer::Jobs(ops.jobs(all).await) });
+            Some(attach_ticket(app, &Effect::RefreshJobs, future))
         }
         View::Logs if app.follow && app.log_job.is_some() => {
             let job = app.log_job.clone()?;
             let (offset, stderr) = (app.log_offset, app.log_stderr);
-            Some(Box::pin(async move {
+            let future = Box::pin(async move {
                 let result = ops.logs(&job, offset, stderr).await;
                 Answer::Logs { job, result }
-            }))
+            });
+            Some(attach_ticket(app, &Effect::FetchLogs, future))
         }
-        View::Sessions => Some(Box::pin(
-            async move { Answer::Sessions(ops.sessions().await) },
-        )),
+        View::Sessions => {
+            let future = Box::pin(async move { Answer::Sessions(ops.sessions().await) });
+            Some(attach_ticket(app, &Effect::RefreshSessions, future))
+        }
         _ => None,
     }
 }
@@ -455,6 +640,7 @@ fn start<'a>(app: &mut App, ops: &'a dyn FleetOps, effect: Effect) -> Option<Ans
             match ops.run_live(&host_set, &command, cwd.as_deref(), &env) {
                 Ok(Some(events)) => {
                     app.begin_live_run(events);
+                    app.live_hosts = ops.resolve(&host_set).map(|hosts| hosts.len());
                     return None;
                 }
                 Ok(None) => {}
@@ -465,50 +651,79 @@ fn start<'a>(app: &mut App, ops: &'a dyn FleetOps, effect: Effect) -> Option<Ans
             }
             Box::pin(async move {
                 let result = ops.run(&host_set, &command, cwd.as_deref(), &env).await;
+                // Taken straight after the call it belongs to, so a later
+                // run's outcomes can never be read against these rows.
+                let outcomes = ops.take_run_outcomes();
                 Answer::Run {
                     result,
                     host_set,
                     command,
+                    cwd,
+                    env,
+                    outcomes,
                 }
             })
         }
         Effect::ConfirmRun {
             host_set,
             command,
+            cwd,
+            env,
             plan_token,
         } => {
             app.status = format!("confirming on {host_set}");
             Box::pin(async move {
-                let result = ops.confirm_run(&host_set, &command, &plan_token).await;
+                let result = ops
+                    .confirm_run_with_context(
+                        &host_set,
+                        &command,
+                        cwd.as_deref(),
+                        &env,
+                        &plan_token,
+                    )
+                    .await;
+                let outcomes = ops.take_run_outcomes();
                 Answer::Run {
                     result,
                     host_set,
                     command,
+                    cwd,
+                    env,
+                    outcomes,
                 }
             })
         }
-        Effect::Cancel { job } => Box::pin(async move {
-            let message = match ops.cancel(&job).await {
-                Ok(message) => message,
-                Err(error) => error.message,
-            };
-            let jobs = ops.jobs(all).await.ok();
-            Answer::Cancel { message, jobs }
-        }),
-        Effect::Ping { host } => Box::pin(async move {
-            Answer::Ping(match ops.ping(&host).await {
-                Ok(message) => message,
-                Err(error) => error.message,
+        Effect::Cancel { job } => {
+            let request = app
+                .take_pending_cancel()
+                .unwrap_or_else(|| crate::ops::CancelRequest::new(job));
+            Box::pin(async move {
+                let result = ops.cancel(&request).await;
+                let jobs = if matches!(&result, Ok(crate::ops::Gated::Completed(_))) {
+                    ops.jobs(all).await.ok()
+                } else {
+                    None
+                };
+                Answer::Cancel { result, jobs }
             })
-        }),
+        }
+        Effect::Ping { host } => Box::pin(async move { Answer::Ping(ops.ping(&host).await) }),
         Effect::FreeSlots => Box::pin(async move { Answer::FreeSlots(ops.free_slots().await) }),
         Effect::IdleGpus => Box::pin(async move { Answer::IdleGpus(ops.idle_gpus().await) }),
-        Effect::Wake { host } => Box::pin(async move {
-            Answer::Wake(match ops.wake(&host).await {
-                Ok(message) => message,
-                Err(error) => error.message,
+        Effect::Wake { host } => {
+            // Without an approved plan this is the plan request: `W` asks the
+            // backend first, so the confirmation is its plan (and a host that
+            // cannot be woken is refused before anything asks "wake it?").
+            let request = app.take_pending_wake().unwrap_or_else(|| {
+                let mut request = crate::ops::WakeRequest::new(host);
+                request.plan_only = true;
+                request
+            });
+            Box::pin(async move {
+                let result = ops.wake(&request).await;
+                Answer::Wake { result }
             })
-        }),
+        }
         Effect::Ledger => Box::pin(async move { Answer::Ledger(ops.ledger().await) }),
         Effect::Checks => Box::pin(async move { Answer::Checks(ops.checks().await) }),
         Effect::HostDetail { host } => Box::pin(async move {
@@ -528,54 +743,233 @@ fn start<'a>(app: &mut App, ops: &'a dyn FleetOps, effect: Effect) -> Option<Ans
                 result,
             }
         }),
-        Effect::Sync { profile, on, plan } => Box::pin(async move {
-            let result = ops.sync(&profile, on.as_deref(), plan).await;
-            Answer::Sync {
-                profile,
-                on,
-                plan,
-                result,
+        Effect::Sync { profile, on, plan } => {
+            let mut request = crate::ops::SyncRequest::new(profile);
+            request.on = on;
+            request.plan_only = plan;
+            if plan {
+                app.pending_plan = None;
+            } else if let Some(pending) = app.take_pending_sync() {
+                request = pending;
             }
-        }),
+            Box::pin(async move {
+                let result = ops.sync(&request).await;
+                Answer::Sync { result }
+            })
+        }
+        Effect::WatchStart { profile, on, plan } => watch_start_future(
+            app,
+            ops,
+            crate::ops::WatchSpec::Sync(crate::ops::SyncWatchSpec { profile, on }),
+            plan,
+        )?,
+        Effect::WatchGangStart { gang_id, on, plan } => watch_start_future(
+            app,
+            ops,
+            crate::ops::WatchSpec::Gang(crate::ops::GangWatchSpec {
+                gang_id,
+                on,
+                interval_secs: 2,
+                grace_secs: spacedeck::launch::DEFAULT_KILL_GRACE_SECS,
+            }),
+            plan,
+        )?,
+        Effect::WatchHeartbeat => {
+            let operation_id = app.watch_operation.clone().or_else(|| {
+                app.fail("no backend watch is active");
+                None
+            })?;
+            let Some(control_id) = app.watch_control_id.clone() else {
+                app.fail("backend watch control identity is unavailable");
+                return None;
+            };
+            let request = crate::ops::WatchControlRequest::new(operation_id, control_id)
+                .map_err(|error| error.to_string())
+                .ok()?;
+            Box::pin(async move {
+                match ops.watch_heartbeat(&request).await {
+                    Ok(_) => Answer::WatchStatus(ops.watch_status(&request).await),
+                    Err(error) => {
+                        // Native expiry records the lifecycle before refusing
+                        // renewal. Read it back so a gang becomes visibly
+                        // unsupervised; a transport/refusal error remains an
+                        // error if no authoritative status can be read.
+                        match ops.watch_status(&request).await {
+                            Ok(status) => Answer::WatchStatus(Ok(status)),
+                            Err(_) => Answer::WatchHeartbeat(Err(error)),
+                        }
+                    }
+                }
+            })
+        }
+        Effect::WatchStatus => {
+            let operation_id = app.watch_operation.clone()?;
+            let Some(control_id) = app.watch_control_id.clone() else {
+                app.fail("backend watch control identity is unavailable");
+                return None;
+            };
+            let request = crate::ops::WatchControlRequest::new(operation_id, control_id)
+                .map_err(|error| error.to_string())
+                .ok()?;
+            Box::pin(async move { Answer::WatchStatus(ops.watch_status(&request).await) })
+        }
+        Effect::WatchStop => {
+            let operation_id = app.watch_operation.clone().or_else(|| {
+                app.fail("no backend watch is active");
+                None
+            })?;
+            let Some(control_id) = app.watch_control_id.clone() else {
+                app.fail("backend watch control identity is unavailable");
+                return None;
+            };
+            let request = crate::ops::WatchControlRequest::new(operation_id, control_id)
+                .map_err(|error| error.to_string())
+                .ok()?;
+            Box::pin(async move { Answer::WatchStop(ops.watch_stop(&request).await) })
+        }
         Effect::Submit {
             manifest,
             token,
             on,
             plan,
-        } => Box::pin(async move {
-            Answer::Submit(
-                match ops.submit(&manifest, &token, on.as_deref(), plan).await {
-                    Ok(message) => message,
-                    Err(error) => error.message,
-                },
-            )
-        }),
-        Effect::Resume { manifest } => Box::pin(async move {
-            Answer::Resume(match ops.resume(&manifest).await {
-                Ok(message) => message,
-                Err(error) => error.message,
+        } => {
+            let input = if app.submit_text_mode || !ops.reads_inventory() {
+                crate::ops::ManifestInput::Text(manifest.clone())
+            } else {
+                crate::ops::ManifestInput::File(manifest.clone())
+            };
+            let has_pending_plan = matches!(
+                app.pending_plan.as_ref(),
+                Some(crate::app::PendingPlan::Submit(_))
+            );
+            let mut request = crate::ops::SubmitRequest {
+                manifest: input,
+                idempotency_token: token,
+                on,
+                drain: app.submit_drain,
+                // A modal's local confirmation is not the typed backend plan.
+                // If the operator pressed Enter without first asking for a
+                // preview, make this call the preview and keep the mutation
+                // behind the server's canonical token.
+                plan_only: plan || !has_pending_plan,
+                plan_token: None,
+                content_identity: None,
+            };
+            if plan || !has_pending_plan {
+                app.pending_plan = None;
+            } else if let Some(pending) = app.take_pending_submit() {
+                request = pending;
+            }
+            Box::pin(async move {
+                let result = ops.submit(&request).await;
+                Answer::Submit { result }
             })
-        }),
+        }
+        Effect::Resume { manifest } => {
+            let mut request = crate::ops::ResumeRequest::new(manifest);
+            if let Some(pending) = app.take_pending_resume() {
+                request = pending;
+            } else {
+                // The local Jobs confirmation only protects the keystroke. A
+                // resume still needs the backend's typed preview and one shot
+                // token before it can place anything.
+                request.plan_only = true;
+            }
+            Box::pin(async move {
+                let result = ops.resume(&request).await;
+                Answer::Resume { result }
+            })
+        }
         Effect::Plans => Box::pin(async move { Answer::Plans(ops.plans().await) }),
         Effect::RevokePlan { token } => Box::pin(async move {
-            let message = match ops.revoke_plan(&token).await {
-                Ok(message) => message,
-                Err(error) => error.message,
-            };
+            let result = ops.revoke_plan(&token).await;
             let plans = ops.plans().await.ok();
-            Answer::RevokePlan { message, plans }
+            Answer::RevokePlan { result, plans }
         }),
         Effect::ProposeHost { alias } => Box::pin(async move {
             let result = ops.propose_host(&alias).await;
             Answer::ProposeHost { alias, result }
         }),
-        Effect::WriteHost { alias } => Box::pin(async move {
-            Answer::WriteHost(match ops.write_host(&alias).await {
-                Ok(message) => message,
-                Err(error) => error.message,
-            })
-        }),
+        Effect::WriteHost { alias } => {
+            Box::pin(async move { Answer::WriteHost(ops.write_host(&alias).await) })
+        }
     })
+}
+
+#[cfg(feature = "native")]
+/// Starts an effect and attaches its request fence when it actually yielded a
+/// future. Local confirmations and terminal actions therefore never occupy a
+/// request slot.
+fn start_fenced<'a>(app: &mut App, ops: &'a dyn FleetOps, effect: &Effect) -> Option<InFlight<'a>> {
+    let future = start(app, ops, effect.clone())?;
+    Some(attach_ticket(app, effect, future))
+}
+
+#[cfg(feature = "native")]
+/// Finishes one request, applying its answer only when its fence still owns the
+/// current selection and no mutation has completed since it started.
+fn finish_request(
+    app: &mut App,
+    fresh: &mut Freshness,
+    ops: &dyn FleetOps,
+    in_flight: &InFlight<'_>,
+    answer: Answer,
+) {
+    // A face can change selection without starting another request (including
+    // moving away and back before this answer is polled). Observe that change
+    // before checking the ticket, so an old answer cannot regain ownership by
+    // matching the same row again.
+    app.observe_selection();
+    let current = app.accepts_request(&in_flight.ticket);
+    let mutation_completed = mutation_completed(&in_flight.ticket, &answer);
+    let owned = app.finish_request(&in_flight.ticket, mutation_completed);
+    if !owned {
+        return;
+    }
+    // A completed mutation carries its target and canonical request in its own
+    // effect. Moving the cursor while it runs must not erase its successful
+    // result; a plan or failure still belongs to the selection that requested
+    // it and must not raise a stale confirmation on a different row. The
+    // mutation generation still invalidates older reads.
+    if current || (in_flight.ticket.mutating && mutation_completed) {
+        absorb(app, fresh, ops, answer);
+    }
+}
+
+#[cfg(feature = "native")]
+/// Whether an answer actually performed the mutation its ticket represented.
+///
+/// Typed plan responses and failures leave the fleet unchanged. Treating them
+/// as completed mutations would invalidate every read in flight and make a
+/// preview look like a write; the fence advances only for a completed answer.
+fn mutation_completed(ticket: &RequestTicket, answer: &Answer) -> bool {
+    if !ticket.mutating {
+        return false;
+    }
+    match answer {
+        Answer::Run { result, .. } => matches!(result, Ok(crate::ops::RunAnswer::Rows(_))),
+        Answer::Sync { result, .. } => {
+            matches!(result, Ok(crate::ops::Gated::Completed(_)))
+        }
+        Answer::Submit { result, .. } => {
+            matches!(result, Ok(crate::ops::Gated::Completed(_)))
+        }
+        Answer::Resume { result, .. } => {
+            matches!(result, Ok(crate::ops::Gated::Completed(_)))
+        }
+        Answer::WatchStart { result } => {
+            matches!(result, Ok(crate::ops::WatchStartAnswer::Started(_)))
+        }
+        Answer::WatchStop(result) => result.is_ok(),
+        Answer::Cancel { result, .. } => {
+            matches!(result, Ok(crate::ops::Gated::Completed(_)))
+        }
+        Answer::Wake { result, .. } => {
+            matches!(result, Ok(crate::ops::Gated::Completed(_)))
+        }
+        Answer::RevokePlan { result, .. } | Answer::WriteHost(result) => result.is_ok(),
+        _ => true,
+    }
 }
 
 #[cfg(feature = "native")]
@@ -610,6 +1004,179 @@ impl Freshness {
 }
 
 #[cfg(feature = "native")]
+/// Lines retained by the submit modal after its plan response.
+///
+/// The summary and hosts only: the plan's `next_step` is an agent's
+/// instruction, and the modal says which key goes ahead.
+fn plan_lines(summary: &str, hosts: &[String]) -> Vec<String> {
+    let host_line = if hosts.is_empty() {
+        "hosts: (none)".to_owned()
+    } else {
+        format!("hosts: {}", hosts.join(", "))
+    };
+    vec![summary.to_owned(), host_line]
+}
+
+/// A status line for rows read from a state file, naming what did not parse.
+///
+/// Silence here would let a half-damaged audit trail read as a short one.
+#[must_use]
+pub fn counted_status(summary: String, skipped: usize) -> String {
+    if skipped == 0 {
+        summary
+    } else {
+        format!("{summary}; {skipped} unreadable line(s) skipped")
+    }
+}
+
+/// Orders the submit picker with recent audit entries first, while accepting
+/// only paths the native backend currently exposes. Audit rows can name inline
+/// manifests or stale files, so neither is allowed to become a picker choice
+/// merely because it appeared in history.
+#[cfg(feature = "native")]
+fn recent_manifests(history: &[ops::HistoryRow], available: Vec<String>) -> Vec<String> {
+    let mut ordered = Vec::with_capacity(available.len());
+    for row in history.iter().filter(|row| row.action == "submit") {
+        for argument in &row.argv {
+            if available.iter().any(|path| path == argument)
+                && !ordered.iter().any(|path| path == argument)
+            {
+                ordered.push(argument.clone());
+            }
+        }
+    }
+    let remaining: Vec<String> = available
+        .into_iter()
+        .filter(|path| !ordered.iter().any(|recent| recent == path))
+        .collect();
+    ordered.extend(remaining);
+    ordered
+}
+
+#[cfg(feature = "native")]
+fn submit_status(answer: &crate::ops::SubmitAnswer) -> String {
+    match answer {
+        crate::ops::SubmitAnswer::Already(answer) => {
+            format!(
+                "submit {} already applied: {}",
+                answer.manifest_id, answer.note
+            )
+        }
+        crate::ops::SubmitAnswer::Placed(answer) => format!(
+            "submit {}: {} job(s), {} running, {} unplaced{}",
+            answer.manifest_id,
+            answer.total,
+            answer.running.len(),
+            answer.unplaced.len(),
+            if answer.note.is_empty() {
+                String::new()
+            } else {
+                format!(" — {}", answer.note)
+            }
+        ),
+    }
+}
+
+#[cfg(feature = "native")]
+fn resume_status(answer: &crate::ops::ResumeAnswer) -> String {
+    match answer {
+        crate::ops::ResumeAnswer::Preview(answer) => format!(
+            "resume {}: {} remaining, {} already placed",
+            answer.manifest_id, answer.remaining, answer.already_placed
+        ),
+        crate::ops::ResumeAnswer::Placed(answer) => format!(
+            "resume {}: {} remaining, {} running, {} unplaced{}",
+            answer.manifest_id,
+            answer.remaining,
+            answer.running.len(),
+            answer.unplaced.len(),
+            if answer.note.is_empty() {
+                String::new()
+            } else {
+                format!(" — {}", answer.note)
+            }
+        ),
+    }
+}
+
+#[cfg(feature = "native")]
+fn watch_lifecycle_text(lifecycle: crate::ops::WatchLifecycle) -> &'static str {
+    match lifecycle {
+        crate::ops::WatchLifecycle::Starting => "starting",
+        crate::ops::WatchLifecycle::Running => "running",
+        crate::ops::WatchLifecycle::Detached => "detached",
+        crate::ops::WatchLifecycle::Unsupervised => "unsupervised",
+        crate::ops::WatchLifecycle::Stopping => "stopping",
+        crate::ops::WatchLifecycle::Completed => "completed",
+        crate::ops::WatchLifecycle::Failed => "failed",
+        crate::ops::WatchLifecycle::Cancelled => "cancelled",
+        crate::ops::WatchLifecycle::Expired => "expired",
+    }
+}
+
+#[cfg(feature = "native")]
+fn cancel_status(answer: &crate::ops::Cancelled) -> String {
+    use std::fmt::Write as _;
+    let summary = &answer.summary;
+    // Stopped out of asked, not "signalled": every row was counted as
+    // signalled, the failed and indeterminate ones included.
+    let mut status = format!(
+        "cancel: {}/{} job(s) stopped",
+        summary.total.saturating_sub(summary.not_stopped),
+        summary.total
+    );
+    if summary.not_stopped > 0 {
+        let _ = write!(
+            status,
+            "; {} job(s) not confirmed stopped",
+            summary.not_stopped
+        );
+    }
+    if !answer.unreachable.is_empty() {
+        // A partial cancel must not read as a complete one. The hosts
+        // that could not be asked are named, because the jobs there are the
+        // ones still running.
+        let hosts: Vec<&str> = answer
+            .unreachable
+            .iter()
+            .map(|row| row.host.as_str())
+            .collect();
+        let _ = write!(
+            status,
+            "; {} host(s) could not be asked ({}), job(s) there may still be running",
+            hosts.len(),
+            hosts.join(", ")
+        );
+    }
+    if !answer.ok && summary.not_stopped == 0 && answer.unreachable.is_empty() {
+        // A server from before `not_stopped` says only `ok: false`; its
+        // verdict is still shown rather than a clean-looking count.
+        status.push_str("; some jobs were not confirmed stopped");
+    }
+    status
+}
+
+#[cfg(feature = "native")]
+fn wake_status(answer: &crate::ops::Woken) -> String {
+    let local_total = answer.sent.len();
+    let local_sent = answer.sent.iter().filter(|packet| packet.sent).count();
+    // The server's summary counts relay outcomes; with no relay it is empty,
+    // so using it as the packet denominator renders the impossible "1/0".
+    // Keep local packets and relay outcomes visible in one bounded count.
+    let sent = local_sent + answer.summary.ok;
+    let total = local_total + answer.summary.total;
+    let failed = answer.sent.iter().filter(|packet| !packet.sent).count()
+        + answer.summary.failed
+        + answer.summary.unreachable
+        + answer.summary.cancelled;
+    if answer.ok && failed == 0 {
+        format!("wake: {sent}/{total} packet(s) sent")
+    } else {
+        format!("wake: {sent}/{total} packet(s) sent; some failed")
+    }
+}
+
+#[cfg(feature = "native")]
 /// Folds an answer into the state.
 ///
 /// Every failure becomes a status line. The cockpit's job is to keep
@@ -624,19 +1191,25 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
             app.trends = trends;
             absorb_fleet(app, Ok(hosts));
         }
-        Answer::Fleet(Err(error), _) => app.fail(fresh.stale(View::Fleet, error.message)),
+        Answer::Fleet(Err(error), _) => {
+            app.load_failed(View::Fleet, fresh.stale(View::Fleet, error.message));
+        }
         Answer::Jobs(Ok(listing)) => {
             fresh.mark(View::Jobs);
             app.status = crate::app::jobs_summary(&listing);
-            app.absorb_jobs(listing.rows);
+            app.absorb_jobs_listing(listing);
         }
-        Answer::Jobs(Err(error)) => app.fail(fresh.stale(View::Jobs, error.message)),
+        Answer::Jobs(Err(error)) => {
+            app.load_failed(View::Jobs, fresh.stale(View::Jobs, error.message));
+        }
         Answer::Sessions(Ok(listing)) => {
             fresh.mark(View::Sessions);
             app.status = crate::app::sessions_summary(&listing);
-            app.absorb_sessions(listing.rows);
+            app.absorb_sessions_listing(listing);
         }
-        Answer::Sessions(Err(error)) => app.fail(fresh.stale(View::Sessions, error.message)),
+        Answer::Sessions(Err(error)) => {
+            app.load_failed(View::Sessions, fresh.stale(View::Sessions, error.message));
+        }
         Answer::Logs { job, result } => {
             // Only if it is still the log being looked at: the operator may
             // have opened another job's log while this chunk was in flight.
@@ -673,48 +1246,288 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
         }
         Answer::Run {
             result: Ok(crate::ops::RunAnswer::Rows(results)),
+            outcomes,
             ..
-        } => {
-            app.status = format!("{} distinct answer(s)", results.len());
-            app.run_results = results;
-            app.diff_marks.clear();
-            app.result_cursor = 0;
-        }
+        } => app.absorb_run_rows(results, &outcomes),
         // The remote face's gate held it. The summary is what the rail exists
         // for, so it is read here and confirmed here — the reply used to be a
         // refusal telling a phone to go and find a shell.
         Answer::Run {
-            result: Ok(crate::ops::RunAnswer::NeedsConfirmation { token, summary }),
+            result:
+                Ok(crate::ops::RunAnswer::NeedsConfirmation {
+                    token,
+                    expires_at,
+                    summary,
+                }),
             host_set,
             command,
+            cwd,
+            env,
+            ..
         } => {
-            app.overlay = crate::app::Overlay::Confirm {
-                plan: format!("{summary}\n\nplan token {token}"),
-                then: Box::new(crate::app::Effect::ConfirmRun {
+            app.show_confirmation(
+                format!("{summary}\n\nplan token {token}"),
+                crate::app::Effect::ConfirmRun {
                     host_set,
                     command,
-                    plan_token: token,
-                }),
-            };
+                    cwd,
+                    env,
+                    plan_token: token.clone(),
+                },
+                Some(token),
+                (expires_at != 0).then_some(expires_at),
+                Some("run".to_owned()),
+            );
         }
-        Answer::Cancel { message, jobs } => {
-            app.status = message;
-            if let Some(listing) = jobs {
-                app.absorb_jobs(listing.rows);
+        Answer::Cancel { result, jobs } => match result {
+            Err(error) => app.fail(error.message),
+            Ok(crate::ops::Gated::Plan(plan)) => {
+                let token = (!plan.token.is_empty()).then(|| plan.token.clone());
+                let expires_at = (plan.expires_at != 0).then_some(plan.expires_at);
+                let mut request = plan.request;
+                request.plan_only = false;
+                request.plan_token.clone_from(&token);
+                let job = request.job.clone();
+                app.set_pending_plan(crate::app::PendingPlan::Cancel(request));
+                app.show_confirmation(
+                    crate::app::plan_text(&plan.summary, &plan.hosts),
+                    crate::app::Effect::Cancel { job },
+                    token,
+                    expires_at,
+                    Some(plan.action),
+                );
             }
-        }
-        Answer::Ping(message) | Answer::Resume(message) | Answer::Wake(message) => {
+            Ok(crate::ops::Gated::Completed(answer)) => {
+                app.overlay = crate::app::Overlay::None;
+                if answer.ok {
+                    app.status = cancel_status(&answer);
+                } else {
+                    // Partial is a failed outcome: raise the alarm so the
+                    // status line does not look like a clean success.
+                    app.fail(cancel_status(&answer));
+                }
+                if let Some(listing) = jobs {
+                    app.absorb_jobs(listing.rows);
+                }
+            }
+        },
+        Answer::Wake { result } => match result {
+            Err(error) => app.fail(error.message),
+            Ok(crate::ops::Gated::Plan(plan)) => {
+                let token = (!plan.token.is_empty()).then(|| plan.token.clone());
+                let expires_at = (plan.expires_at != 0).then_some(plan.expires_at);
+                let mut request = plan.request;
+                request.plan_only = false;
+                request.plan_token.clone_from(&token);
+                let host = request.host.clone();
+                app.set_pending_plan(crate::app::PendingPlan::Wake(request));
+                app.show_confirmation(
+                    crate::app::plan_text(&plan.summary, &plan.hosts),
+                    crate::app::Effect::Wake { host },
+                    token,
+                    expires_at,
+                    Some(plan.action),
+                );
+            }
+            Ok(crate::ops::Gated::Completed(answer)) => {
+                app.overlay = crate::app::Overlay::None;
+                app.status = wake_status(&answer);
+            }
+        },
+        Answer::WatchStart { result } => match result {
+            Err(error) => app.fail(error.message),
+            Ok(crate::ops::WatchStartAnswer::Planned {
+                plan_token,
+                expires_at,
+                summary,
+                mut request,
+            }) => {
+                request.plan_only = false;
+                request.plan_token = Some(plan_token.clone());
+                let effect = match &request.spec {
+                    crate::ops::WatchSpec::Sync(spec) => Effect::WatchStart {
+                        profile: spec.profile.clone(),
+                        on: spec.on.clone(),
+                        plan: false,
+                    },
+                    crate::ops::WatchSpec::Gang(spec) => Effect::WatchGangStart {
+                        gang_id: spec.gang_id.clone(),
+                        on: spec.on.clone(),
+                        plan: false,
+                    },
+                };
+                app.set_pending_plan(crate::app::PendingPlan::Watch(request));
+                app.show_confirmation(
+                    format!("{summary}\n\nplan token {plan_token}\n\npress y to attach the watch"),
+                    effect,
+                    Some(plan_token),
+                    (expires_at != 0).then_some(expires_at),
+                    Some("watch".to_owned()),
+                );
+            }
+            Ok(crate::ops::WatchStartAnswer::Started(started)) => {
+                app.watch_operation = Some(started.operation_id);
+                app.watch_kind = Some(started.kind);
+                app.watch_gang_id = started
+                    .snapshot
+                    .as_ref()
+                    .map(|snapshot| snapshot.manifest_id.clone());
+                app.watch_lifecycle = Some(started.lifecycle);
+                app.watch_summary = Some(started.summary.clone());
+                app.watch_events.clear();
+                app.watch_dropped_events = 0;
+                if started.kind == crate::ops::WatchKind::Sync {
+                    if let Some(profile) =
+                        app.selected_profile().map(|profile| profile.name.clone())
+                    {
+                        app.sync_state.insert(
+                            profile,
+                            format!("watch {}", watch_lifecycle_text(started.lifecycle)),
+                        );
+                    }
+                }
+                app.status = format!("watch started: {}", watch_lifecycle_text(started.lifecycle));
+            }
+        },
+        Answer::WatchHeartbeat(result) => match result {
+            Ok(answer) => {
+                if app.watch_operation.as_deref() != Some(answer.operation_id.as_str()) {
+                    return;
+                }
+                app.watch_lifecycle = Some(answer.lifecycle);
+                app.status = format!(
+                    "watch heartbeat: {} ({}s lease)",
+                    watch_lifecycle_text(answer.lifecycle),
+                    answer.lease_secs
+                );
+            }
+            Err(error) => app.fail(error.message),
+        },
+        Answer::WatchStatus(result) => match result {
+            Ok(answer) => {
+                if app.watch_operation.as_deref() != Some(answer.operation_id.as_str()) {
+                    return;
+                }
+                app.watch_kind = Some(answer.kind);
+                app.watch_gang_id = answer
+                    .snapshot
+                    .as_ref()
+                    .map(|snapshot| snapshot.manifest_id.clone());
+                app.watch_lifecycle = Some(answer.lifecycle);
+                app.watch_events = answer.events;
+                app.watch_dropped_events = answer.dropped_events;
+                if answer.kind == crate::ops::WatchKind::Sync {
+                    if let Some(profile) =
+                        app.selected_profile().map(|profile| profile.name.clone())
+                    {
+                        app.sync_state.insert(
+                            profile,
+                            format!("watch {}", watch_lifecycle_text(answer.lifecycle)),
+                        );
+                    }
+                }
+                let event = app.watch_events.last().map(|event| event.text.as_str());
+                app.status = event.map_or_else(
+                    || format!("watch {}", watch_lifecycle_text(answer.lifecycle)),
+                    |text| format!("watch {}: {text}", watch_lifecycle_text(answer.lifecycle)),
+                );
+            }
+            Err(error) => app.fail(error.message),
+        },
+        Answer::WatchStop(result) => match result {
+            Ok(answer) => {
+                if app.watch_operation.as_deref() != Some(answer.operation_id.as_str()) {
+                    return;
+                }
+                app.watch_lifecycle = Some(answer.lifecycle);
+                app.watch_operation = None;
+                app.watch_control_id = None;
+                app.watch_kind = None;
+                app.watch_gang_id = None;
+                app.status = answer.summary;
+            }
+            Err(error) => app.fail(error.message),
+        },
+        Answer::Ping(Ok(message)) => {
             app.status = message;
         }
-        Answer::Submit(message) => {
-            app.status = message;
-            app.overlay = crate::app::Overlay::None;
-        }
-        Answer::WriteHost(message) => {
-            app.status = message;
-            app.candidates = ops.candidate_hosts();
-            app.config_hosts = ops.config_hosts();
-        }
+        Answer::Ping(Err(error)) => app.fail(error.message),
+        Answer::Submit { result, .. } => match result {
+            Err(error) => app.fail(error.message),
+            Ok(crate::ops::Gated::Plan(plan)) => {
+                let token = (!plan.token.is_empty()).then(|| plan.token.clone());
+                let expires_at = (plan.expires_at != 0).then_some(plan.expires_at);
+                let mut request = plan.request;
+                request.plan_only = false;
+                request.plan_token.clone_from(&token);
+                let manifest = match &request.manifest {
+                    crate::ops::ManifestInput::File(path) => {
+                        app.submit_text_mode = false;
+                        path.clone()
+                    }
+                    crate::ops::ManifestInput::Text(text) => {
+                        app.submit_text_mode = true;
+                        app.submit_text.clone_from(text);
+                        text.clone()
+                    }
+                };
+                let plan_text = crate::app::plan_text(&plan.summary, &plan.hosts);
+                app.submit_plan_lines = plan_lines(&plan.summary, &plan.hosts);
+                app.submit_plan_token.clone_from(&token);
+                app.submit_plan_expires_at = expires_at;
+                app.set_pending_plan(crate::app::PendingPlan::Submit(request.clone()));
+                app.show_confirmation(
+                    plan_text,
+                    Effect::Submit {
+                        manifest,
+                        token: request.idempotency_token.clone(),
+                        on: request.on.clone(),
+                        plan: false,
+                    },
+                    token,
+                    expires_at,
+                    Some(plan.action),
+                );
+            }
+            Ok(crate::ops::Gated::Completed(answer)) => {
+                app.submit_plan_lines.clear();
+                app.submit_plan_token = None;
+                app.submit_plan_expires_at = None;
+                app.overlay = crate::app::Overlay::None;
+                app.status = submit_status(&answer);
+            }
+        },
+        Answer::Resume { result, .. } => match result {
+            Err(error) => app.fail(error.message),
+            Ok(crate::ops::Gated::Plan(plan)) => {
+                let token = (!plan.token.is_empty()).then(|| plan.token.clone());
+                let expires_at = (plan.expires_at != 0).then_some(plan.expires_at);
+                let mut request = plan.request;
+                request.plan_only = false;
+                request.plan_token.clone_from(&token);
+                let manifest = request.manifest_id.clone();
+                app.set_pending_plan(crate::app::PendingPlan::Resume(request.clone()));
+                app.show_confirmation(
+                    crate::app::plan_text(&plan.summary, &plan.hosts),
+                    Effect::Resume { manifest },
+                    token,
+                    expires_at,
+                    Some(plan.action),
+                );
+            }
+            Ok(crate::ops::Gated::Completed(answer)) => {
+                app.overlay = crate::app::Overlay::None;
+                app.status = resume_status(&answer);
+            }
+        },
+        Answer::WriteHost(result) => match result {
+            Ok(message) => {
+                app.status = message;
+                app.candidates = ops.candidate_hosts();
+                app.config_hosts = ops.config_hosts();
+            }
+            Err(error) => app.fail(error.message),
+        },
         Answer::IdleGpus(Ok(idle)) => {
             let cards: usize = idle.values().sum();
             app.status = if idle.is_empty() {
@@ -724,9 +1537,12 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
             };
             app.idle_gpus = idle;
         }
-        Answer::Ledger(Ok(rows)) => {
-            app.status = format!("{} manifest(s) in the ledger", rows.len());
-            app.ledger = rows;
+        Answer::Ledger(Ok(read)) => {
+            app.status = counted_status(
+                format!("{} manifest(s) in the ledger", read.rows.len()),
+                read.skipped,
+            );
+            app.ledger = read.rows;
         }
         Answer::Checks(Ok(rows)) => {
             let bad = rows.iter().filter(|c| c.verdict != "ok").count();
@@ -753,32 +1569,42 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
             Err(error) => app.fail(error),
         },
         Answer::JobDetail(Ok(detail)) => app.show_job_detail(&detail),
-        Answer::History(Ok(rows)) => {
-            app.status = format!("{} record(s) of history", rows.len());
-            app.history = rows;
-            app.manifests = ops.manifests();
+        Answer::History(Ok(read)) => {
+            app.status = counted_status(
+                format!("{} record(s) of history", read.rows.len()),
+                read.skipped,
+            );
+            app.history = read.rows;
+            app.manifests = recent_manifests(&app.history, ops.manifests());
+            app.config_sets = ops.config_sets();
         }
-        Answer::Sync {
-            profile,
-            on,
-            plan,
-            result,
-        } => match result {
-            Ok(lines) if plan => {
-                // Plan is not optional here: a push profile with a typo in
-                // `exclude` is how a `.git/` lands on five hosts, and the dry
-                // run is the only thing between the two.
-                app.overlay = crate::app::Overlay::Confirm {
-                    plan: format!("sync {profile}\n\n{}", lines.join("\n")),
-                    then: Box::new(Effect::Sync {
+        Answer::Sync { result, .. } => match result {
+            Err(error) => app.fail(error.message),
+            Ok(crate::ops::Gated::Plan(plan)) => {
+                let token = (!plan.token.is_empty()).then(|| plan.token.clone());
+                let expires_at = (plan.expires_at != 0).then_some(plan.expires_at);
+                let mut request = plan.request;
+                request.plan_only = false;
+                request.plan_token.clone_from(&token);
+                let profile = request.profile.clone();
+                let on = request.on.clone();
+                app.set_pending_plan(crate::app::PendingPlan::Sync(request));
+                app.show_confirmation(
+                    crate::app::plan_text(&plan.summary, &plan.hosts),
+                    Effect::Sync {
                         profile,
                         on,
                         plan: false,
-                    }),
-                };
+                    },
+                    token,
+                    expires_at,
+                    Some(plan.action),
+                );
             }
-            Ok(lines) => app.status = lines.first().cloned().unwrap_or(profile),
-            Err(error) => app.fail(error),
+            Ok(crate::ops::Gated::Completed(answer)) => {
+                app.overlay = crate::app::Overlay::None;
+                app.absorb_sync_result(answer);
+            }
         },
         Answer::Plans(result) => {
             match result {
@@ -789,8 +1615,11 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
             app.config_sets = ops.config_sets();
             app.candidates = ops.candidate_hosts();
         }
-        Answer::RevokePlan { message, plans } => {
-            app.status = message;
+        Answer::RevokePlan { result, plans } => {
+            match result {
+                Ok(message) => app.status = message,
+                Err(error) => app.fail(error.message),
+            }
             if let Some(plans) = plans {
                 app.config_plans = plans;
             }
@@ -841,22 +1670,26 @@ async fn event_loop(
     // cockpit draws its frame immediately instead of showing nothing until
     // the slowest host answers — which on a fleet with a machine switched off
     // is the whole of `connect_timeout`.
-    let mut sweep: Option<AnswerFuture<'_>> = Some(Box::pin(async move {
-        let fleet = ops.fleet().await;
-        Answer::Fleet(fleet, ops.trends().await.unwrap_or_default())
-    }));
-    let mut action: Option<AnswerFuture<'_>> = None;
+    let mut sweep = start_sweep(app, ops, false);
+    let mut action: Option<InFlight<'_>> = None;
     let mut fresh = Freshness::default();
     let mut last_refresh = Instant::now();
+    let mut watch_heartbeat_due =
+        Instant::now() + std::time::Duration::from_secs(spacedeck::ops::WATCH_HEARTBEAT_SECS);
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
 
     loop {
         app.drain_live();
-        app.busy = sweep.is_some() || action.is_some() || app.live.is_some();
+        app.busy = app.request_state.busy() || app.live.is_some();
         // Per frame rather than once: the cockpit stays open for hours, and a
         // clock read at start-up would have the job table ageing backwards
         // relative to the wall.
         app.now_ms = wall_clock_ms();
+        if app.refresh_deadline_ms.is_none() {
+            if let Some(now) = app.now_ms {
+                app.schedule_refresh(now, ops.refresh_interval());
+            }
+        }
         terminal.draw(|frame| view::draw(frame, app))?;
 
         // Whatever is in flight is polled between frames instead of being
@@ -868,15 +1701,41 @@ async fn event_loop(
             tokio::select! {
                 biased;
                 answer = poll_slot(&mut action) => {
-                    absorb(app, &mut fresh, ops, answer);
-                    action = None;
+                    if let Some(in_flight) = action.take() {
+                        finish_request(app, &mut fresh, ops, &in_flight, answer);
+                    }
                 }
                 answer = poll_slot(&mut sweep) => {
-                    absorb(app, &mut fresh, ops, answer);
-                    sweep = None;
+                    if let Some(in_flight) = sweep.take() {
+                        finish_request(app, &mut fresh, ops, &in_flight, answer);
+                    }
                 }
                 () = tokio::time::sleep(std::time::Duration::from_millis(30)) => {}
             }
+        }
+
+        // Keep an attached watch alive without making the operator remember a
+        // lease protocol. The heartbeat also fetches the bounded status/event
+        // snapshot, so progress and a transition to unsupervised are visible
+        // on the Sync view even while no key is pressed.
+        if action.is_none()
+            && app.watch_operation.is_some()
+            && app.watch_lifecycle.is_some_and(|lifecycle| {
+                matches!(
+                    lifecycle,
+                    crate::ops::WatchLifecycle::Starting
+                        | crate::ops::WatchLifecycle::Running
+                        | crate::ops::WatchLifecycle::Stopping
+                )
+            })
+            && Instant::now() >= watch_heartbeat_due
+        {
+            let started = start_fenced(app, ops, &Effect::WatchHeartbeat);
+            if started.is_some() {
+                watch_heartbeat_due = Instant::now()
+                    + std::time::Duration::from_secs(spacedeck::ops::WATCH_HEARTBEAT_SECS);
+            }
+            action = started;
         }
 
         // Poll briefly while something is running so the frame rate stays
@@ -889,49 +1748,8 @@ async fn event_loop(
         };
         if event::poll(std::time::Duration::from_millis(poll_for))? {
             if let Event::Key(key) = event::read()? {
-                if key.kind != KeyEventKind::Release {
-                    let control = key.modifiers.contains(KeyModifiers::CONTROL);
-                    if control && key.code == KeyCode::Char('c') {
-                        // In raw mode Ctrl-C is a keystroke, not a signal, and
-                        // before this it was a keystroke nobody read: a `run`
-                        // against a command that hung had no way out but a
-                        // `kill` from another terminal. Dropping the future
-                        // closes the SSH channel; whether the remote side
-                        // noticed is not knowable from here, and the status
-                        // line says so.
-                        if action.take().is_some() {
-                            app.fail(
-                                "abandoned on ctrl-c: whatever was started may still be \
-                                 running, and the audit log has no entry for it",
-                            );
-                        }
-                    } else if control && key.code == KeyCode::Char('t') {
-                        // Ctrl-T switches field in the run view; it is the one
-                        // binding that cannot be a printable character, because
-                        // the run view swallows those on purpose.
-                        app.toggle_run_field();
-                    } else if let Some(mapped) = map_key(key.code) {
-                        let before = app.view;
-                        let effect = app.on_key(mapped);
-                        if app.quit {
-                            return Ok(());
-                        }
-                        note_usage(ops, before, app.view, &effect);
-                        // The one effect the event loop performs itself: it
-                        // needs the terminal, which `start` does not hold.
-                        if let Effect::Exec { what, how } = &effect {
-                            hand_over(terminal, app, ops, what, *how)?;
-                        } else if action.is_some() && !matches!(effect, Effect::None) {
-                            // One action at a time. A second fan-out stacked
-                            // behind a slow one would land on a screen the
-                            // operator is no longer looking at, and two
-                            // answers racing for the same status line is how
-                            // one of them is never seen.
-                            app.fail("still waiting on the last action; ctrl-c abandons it");
-                        } else {
-                            action = start(app, ops, effect);
-                        }
-                    }
+                if handle_key_event(terminal, app, ops, &mut action, &mut sweep, key)? {
+                    return Ok(());
                 }
             }
         }
@@ -952,16 +1770,115 @@ async fn event_loop(
         // (`w` on the Sessions view), which is a detail pane by construction
         // and asks to be re-read.
         let repeek = app.view == View::Sessions
-            && app.follow
+            && app.repeek
             && matches!(app.overlay, crate::app::Overlay::Detail { .. })
             && app.last_peek.is_some();
         let idle =
             app.input.is_none() && (matches!(app.overlay, crate::app::Overlay::None) || repeek);
         if last_refresh.elapsed() >= ops.refresh_interval() && sweep.is_none() && idle {
             last_refresh = Instant::now();
+            if let Some(now) = app.now_ms {
+                app.schedule_refresh(now, ops.refresh_interval());
+            }
             sweep = start_sweep(app, ops, repeek);
         }
     }
+}
+
+#[cfg(feature = "native")]
+fn handle_key_event<'a>(
+    terminal: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
+    app: &mut App,
+    ops: &'a dyn FleetOps,
+    action: &mut Option<InFlight<'a>>,
+    sweep: &mut Option<InFlight<'a>>,
+    key: crossterm::event::KeyEvent,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    if key.kind == KeyEventKind::Release {
+        return Ok(false);
+    }
+    let control = key.modifiers.contains(KeyModifiers::CONTROL);
+    if control && key.code == KeyCode::Char('c') {
+        // In raw mode Ctrl-C is a keystroke, not a signal, and before this it
+        // was a keystroke nobody read. Dropping the future closes the SSH
+        // channel; the remote outcome is unknown, so say so. With nothing in
+        // flight it is the conventional way out, and quits.
+        if ctrl_c_quits(
+            action.as_ref().map(|in_flight| &in_flight.ticket),
+            app.live.is_some(),
+        ) {
+            // A read in the action slot is dropped as a sweep would be: its
+            // answer changes nothing, so there is nothing to warn about.
+            app.quit = true;
+            return Ok(true);
+        }
+        if let Some(in_flight) = action.take() {
+            app.finish_request(&in_flight.ticket, false);
+            app.fail(
+                "abandoned on ctrl-c: whatever was started may still be \
+                 running, and the audit log has no entry for it",
+            );
+        } else if app.live.is_some() {
+            // Dropping the receiver asks the streaming worker to stop sending.
+            app.abandon_live_run();
+            app.fail(
+                "abandoned on ctrl-c: whatever was started may still be \
+                 running, and the audit log has no entry for it",
+            );
+        }
+    } else if control && key.code == KeyCode::Char('t') {
+        // Ctrl-T switches field in the run view.
+        app.toggle_run_field();
+    } else if let Some(mapped) = map_key(&key) {
+        let before = app.view;
+        let effect = app.on_key(mapped);
+        if app.quit {
+            return Ok(true);
+        }
+        note_usage(ops, before, app.view, &effect);
+        // The one effect the event loop performs itself: it needs the
+        // terminal, which `start` does not hold.
+        if let Effect::Exec { what, how } = &effect {
+            hand_over(terminal, app, ops, what, *how)?;
+        } else if (action.is_some() || app.live.is_some())
+            && !matches!(effect, Effect::None)
+            && request_spec(&effect).0 != RequestKind::Action
+        {
+            // A read asked for while an action is out — the refresh of a view
+            // just switched to — goes to the sweep slot instead of being
+            // refused. Refusing it left the new view unread until the next
+            // timer, with "still waiting on the last action" as its only text.
+            *sweep = start_fenced(app, ops, &effect);
+        } else if (action.is_some() || app.live.is_some()) && !matches!(effect, Effect::None) {
+            // One action at a time. A second fan-out stacked behind a slow one
+            // would land on a screen the operator is no longer looking at.
+            app.fail("still waiting on the last action; ctrl-c abandons it");
+        } else {
+            let started = start_fenced(app, ops, &effect);
+            // A manual refresh of the same view supersedes an automatic sweep
+            // already waiting in the other slot. Dropping that future lets
+            // later automatic refreshes start.
+            if started.as_ref().is_some_and(|next| {
+                sweep
+                    .as_ref()
+                    .is_some_and(|current| current.ticket.kind == next.ticket.kind)
+            }) {
+                *sweep = None;
+            }
+            *action = started;
+        }
+    }
+    Ok(false)
+}
+
+/// Whether Ctrl-C quits: yes, unless a mutation or a live run is out.
+///
+/// A read in the action slot (the refresh of a view just switched to) used to
+/// block the quit and draw the mutation's "may still be running, no audit
+/// entry" sentence, while `q` in the same state quit at once.
+#[cfg(feature = "native")]
+fn ctrl_c_quits(action: Option<&RequestTicket>, live: bool) -> bool {
+    !live && !action.is_some_and(|ticket| ticket.mutating)
 }
 
 /// The wall clock, in milliseconds since the Unix epoch.
@@ -982,9 +1899,9 @@ fn wall_clock_ms() -> Option<u64> {
 ///
 /// So that a `select!` over two slots needs no arms for the four ways they
 /// can be empty.
-async fn poll_slot(slot: &mut Option<AnswerFuture<'_>>) -> Answer {
+async fn poll_slot(slot: &mut Option<InFlight<'_>>) -> Answer {
     match slot {
-        Some(future) => future.await,
+        Some(in_flight) => in_flight.future.as_mut().await,
         None => std::future::pending().await,
     }
 }
@@ -1077,10 +1994,14 @@ fn resolve_exec(
                 .ok_or_else(|| format!("cannot open a shell on {host} from this backend"))?;
             Ok((vec!["ssh".to_owned(), target], host.clone()))
         }
-        ExecTarget::Attach { host, session } => {
-            let argv = ops
-                .attach_argv(host, session)
-                .ok_or_else(|| format!("cannot attach to {host}/{session} from this backend"))?;
+        ExecTarget::Attach {
+            host,
+            session,
+            backend,
+        } => {
+            let argv = ops.attach_argv(host, session, backend).ok_or_else(|| {
+                format!("cannot attach to {backend} session {host}/{session} from this backend")
+            })?;
             Ok((argv, format!("{host}/{session}")))
         }
         ExecTarget::EditConfig => {
@@ -1107,7 +2028,22 @@ fn resolve_exec(
                 .join("logs");
             spacedeck::statedir::create_private_dir(&dir)
                 .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
-            let path = dir.join(format!("{job}.log"));
+            let safe_job = job
+                .chars()
+                .map(|character| {
+                    if character.is_ascii_alphanumeric() {
+                        character
+                    } else {
+                        '_'
+                    }
+                })
+                .collect::<String>();
+            let safe_job = if safe_job.is_empty() {
+                "job"
+            } else {
+                safe_job.as_str()
+            };
+            let path = dir.join(format!("{safe_job}.log"));
             {
                 use std::io::Write as _;
                 let mut file = spacedeck::statedir::open_private(&path, false)
@@ -1121,13 +2057,51 @@ fn resolve_exec(
                 format!("log {job}"),
             ))
         }
+        ExecTarget::EditOutput { hosts, text } => {
+            let dir = spacedeck::audit::AuditLog::default_path()
+                .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
+                .ok_or_else(|| "no state directory to write the output into".to_owned())?
+                .join("outputs");
+            spacedeck::statedir::create_private_dir(&dir)
+                .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+            let safe_hosts = hosts
+                .chars()
+                .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
+                .collect::<String>();
+            let path = dir.join(format!("run-{safe_hosts}.out"));
+            {
+                use std::io::Write as _;
+                let mut file = spacedeck::statedir::open_private(&path, false)
+                    .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+                file.write_all(text.as_bytes())
+                    .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+            }
+            let _ = app;
+            Ok((
+                vec![editor(), path.display().to_string()],
+                format!("run output {hosts}"),
+            ))
+        }
     }
 }
 
 #[cfg(feature = "native")]
 /// Maps a crossterm key onto the cockpit's own small vocabulary.
-fn map_key(code: KeyCode) -> Option<Key> {
-    Some(match code {
+///
+/// A Ctrl- or Alt-modified character maps to nothing. It used to map to the
+/// bare letter, so terminal and multiplexer habits — Ctrl-P, Ctrl-W, or an Esc
+/// that tmux merged with the next key into Alt — ran ping, a watch, or
+/// whatever that letter does. The chords the cockpit does bind (Ctrl-C,
+/// Ctrl-T) are matched before this is reached.
+fn map_key(key: &crossterm::event::KeyEvent) -> Option<Key> {
+    if matches!(key.code, KeyCode::Char(_))
+        && key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+    {
+        return None;
+    }
+    Some(match key.code {
         KeyCode::Char(c) => Key::Char(c),
         KeyCode::Enter => Key::Enter,
         KeyCode::Esc => Key::Esc,
@@ -1274,6 +2248,55 @@ mod placement_tests {
 }
 
 #[cfg(all(test, feature = "native"))]
+mod key_tests {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    use crate::app::Key;
+
+    /// Ctrl- and Alt-letters are not the bare letter: Ctrl-P used to
+    /// ping and Ctrl-G to toggle the GPU filter.
+    #[test]
+    fn a_modified_letter_is_not_the_bare_letter() {
+        let key = |code, modifiers| super::map_key(&KeyEvent::new(code, modifiers));
+        assert_eq!(
+            key(KeyCode::Char('p'), KeyModifiers::NONE),
+            Some(Key::Char('p'))
+        );
+        assert_eq!(
+            key(KeyCode::Char('P'), KeyModifiers::SHIFT),
+            Some(Key::Char('P'))
+        );
+        assert_eq!(key(KeyCode::Char('p'), KeyModifiers::CONTROL), None);
+        assert_eq!(key(KeyCode::Char('g'), KeyModifiers::ALT), None);
+        assert_eq!(key(KeyCode::Char('j'), KeyModifiers::CONTROL), None);
+        assert_eq!(key(KeyCode::Enter, KeyModifiers::NONE), Some(Key::Enter));
+        assert_eq!(
+            key(KeyCode::BackTab, KeyModifiers::SHIFT),
+            Some(Key::BackTab)
+        );
+    }
+}
+
+#[cfg(all(test, feature = "native"))]
+mod ctrl_c_tests {
+    use crate::app::{App, RequestKind};
+
+    /// Ctrl-C quits unless something that changes the fleet is out: a read
+    /// in the action slot is dropped like a sweep, with no "may still be
+    /// running" sentence.
+    #[test]
+    fn ctrl_c_quits_over_a_read_and_abandons_only_a_mutation() {
+        let mut app = App::new(Vec::new());
+        let read = app.begin_request(RequestKind::Jobs, false);
+        assert!(super::ctrl_c_quits(Some(&read), false));
+        assert!(super::ctrl_c_quits(None, false));
+        let mutation = app.begin_request(RequestKind::Action, true);
+        assert!(!super::ctrl_c_quits(Some(&mutation), false));
+        assert!(!super::ctrl_c_quits(None, true), "a live run is a mutation");
+    }
+}
+
+#[cfg(all(test, feature = "native"))]
 mod theme_tests {
     use spacedeck::inventory::Theme;
 
@@ -1305,6 +2328,7 @@ mod sweep_tests {
             host: "edge".to_owned(),
             tag: None,
             manifest: None,
+            gang: None,
             status: spacedeck::job::JobStatus::Running,
         }
     }
@@ -1377,6 +2401,42 @@ mod sweep_tests {
         assert_eq!(app.status, "down");
     }
 
+    #[test]
+    fn an_authoritative_expired_gang_watch_is_shown_as_unsupervised() {
+        let mut app = App::new(Vec::new());
+        app.watch_operation = Some("watch-1".to_owned());
+        app.watch_kind = Some(crate::ops::WatchKind::Gang);
+        app.watch_gang_id = Some("study-42".to_owned());
+        let mut fresh = Freshness::default();
+        absorb(
+            &mut app,
+            &mut fresh,
+            &CannedOps::default(),
+            Answer::WatchStatus(Ok(crate::ops::WatchStatus {
+                operation_id: "watch-1".to_owned(),
+                kind: crate::ops::WatchKind::Gang,
+                lifecycle: crate::ops::WatchLifecycle::Unsupervised,
+                lease_secs: None,
+                error: None,
+                snapshot: Some(crate::ops::GangWatchSnapshot {
+                    manifest_id: "study-42".to_owned(),
+                    found_on: "edge".to_owned(),
+                    members: Vec::new(),
+                    policy: crate::ops::WatchPolicy::Notify,
+                    grace_secs: 1,
+                }),
+                events: Vec::new(),
+                dropped_events: 0,
+            })),
+        );
+        assert_eq!(
+            app.watch_lifecycle,
+            Some(crate::ops::WatchLifecycle::Unsupervised)
+        );
+        assert_eq!(app.watch_gang_id.as_deref(), Some("study-42"));
+        assert!(app.status.contains("unsupervised"), "{}", app.status);
+    }
+
     /// Hosts that could not be asked are said, not swallowed.
     #[test]
     fn an_unreachable_host_is_announced_next_to_the_count() {
@@ -1396,6 +2456,34 @@ mod sweep_tests {
             "1 job(s), 1 active — 2 host(s) unreachable, not counted"
         );
         assert!(!app.alarm);
+    }
+
+    #[test]
+    fn recent_submit_history_reorders_only_available_native_files() {
+        let history = vec![crate::ops::HistoryRow {
+            at: "now".to_owned(),
+            action: "submit".to_owned(),
+            on: "@all".to_owned(),
+            argv: vec!["/manifests/recent.toml".to_owned()],
+            plan_only: false,
+        }];
+        let ordered = super::recent_manifests(
+            &history,
+            vec![
+                "/manifests/old.toml".to_owned(),
+                "/manifests/recent.toml".to_owned(),
+            ],
+        );
+        assert_eq!(
+            ordered,
+            vec![
+                "/manifests/recent.toml".to_owned(),
+                "/manifests/old.toml".to_owned()
+            ]
+        );
+
+        let stale = super::recent_manifests(&history, vec!["/manifests/old.toml".to_owned()]);
+        assert_eq!(stale, vec!["/manifests/old.toml".to_owned()]);
     }
 
     /// An action the operator asked for is a future that borrows no state.
@@ -1432,8 +2520,190 @@ mod sweep_tests {
         let answer = work.await;
         absorb(&mut app, &mut fresh, &ops, answer);
         assert_eq!(app.run_results.len(), 1);
-        assert_eq!(app.status, "1 distinct answer(s)");
+        assert_eq!(
+            app.status,
+            "1 host(s): 1 ok, 0 failed, 0 unreachable — 1 distinct answer(s)"
+        );
         assert_eq!(app.view, View::Jobs, "moving view meanwhile is allowed");
+    }
+
+    /// `tui --remote` runs come back whole, with the hosts that did not run
+    /// handed over beside the rows; those hosts must read `unreachable`, not
+    /// as empty rows under "N distinct answer(s)".
+    #[tokio::test]
+    async fn a_whole_run_from_a_remote_source_shows_the_hosts_that_did_not_run() {
+        let mut down = spacedeck::contract::HostResult::ok("node1", 0, String::new(), 5);
+        down.status = spacedeck::contract::HostStatus::Unreachable;
+        down.exit = None;
+        down.error = Some("could not reach node1: No route to host".to_owned());
+        let ops = CannedOps {
+            run: vec![crate::ops::RunRow {
+                hosts: "node1".to_owned(),
+                exit: None,
+                output: String::new(),
+            }],
+            run_outcomes: std::sync::Arc::new(std::sync::Mutex::new(vec![down])),
+            ..CannedOps::default()
+        };
+        let mut app = App::new(Vec::new());
+        let mut fresh = Freshness::default();
+        let work = super::start(
+            &mut app,
+            &ops,
+            crate::Effect::Run {
+                host_set: "node1".to_owned(),
+                command: vec!["true".to_owned()],
+                cwd: None,
+                env: Vec::new(),
+            },
+        )
+        .expect("a run is a wait");
+        let answer = work.await;
+        absorb(&mut app, &mut fresh, &ops, answer);
+        let outcome = app.row_outcome(&app.run_results[0]).expect("an outcome");
+        assert_eq!(outcome.status, spacedeck::contract::HostStatus::Unreachable);
+        assert!(app.status.contains("1 unreachable"), "{}", app.status);
+        assert!(app.alarm);
+        assert!(
+            crate::ops::FleetOps::take_run_outcomes(&ops).is_empty(),
+            "outcomes are taken once"
+        );
+    }
+
+    /// The native executor sends an unapproved wake as a plan request, so
+    /// `W` alone can never put a packet on the wire.
+    #[tokio::test]
+    async fn the_first_wake_is_a_plan_request() {
+        let ops = CannedOps {
+            plans_wakes: true,
+            ..CannedOps::default()
+        };
+        let mut app = App::new(Vec::new());
+        let mut fresh = Freshness::default();
+        let work = super::start(
+            &mut app,
+            &ops,
+            crate::Effect::Wake {
+                host: "edge".to_owned(),
+            },
+        )
+        .expect("a wake is a wait");
+        let answer = work.await;
+        absorb(&mut app, &mut fresh, &ops, answer);
+        let wakes = ops.wakes.lock().unwrap().clone();
+        assert_eq!(wakes.len(), 1);
+        assert!(wakes[0].plan_only, "{wakes:?}");
+        assert!(wakes[0].plan_token.is_none(), "{wakes:?}");
+        assert!(matches!(app.overlay, crate::app::Overlay::Confirm { .. }));
+
+        // Only `y` on that plan sends the request that consumes it.
+        let effect = app.on_key(crate::Key::Char('y'));
+        let work = super::start(&mut app, &ops, effect).expect("the approved wake");
+        let _ = work.await;
+        let wakes = ops.wakes.lock().unwrap().clone();
+        assert!(!wakes[1].plan_only, "{wakes:?}");
+        assert_eq!(wakes[1].plan_token.as_deref(), Some("canned-wake-plan"));
+    }
+
+    #[test]
+    fn a_delayed_run_plan_preserves_context_after_form_edits() {
+        let ops = CannedOps::default();
+        let mut app = App::new(Vec::new());
+        let mut fresh = Freshness::default();
+        app.run_cwd = "/tmp/edited".to_owned();
+        app.run_env = "OTHER".to_owned();
+        absorb(
+            &mut app,
+            &mut fresh,
+            &ops,
+            super::Answer::Run {
+                result: Ok(crate::ops::RunAnswer::NeedsConfirmation {
+                    token: "held-token".to_owned(),
+                    expires_at: 4_000_000_000,
+                    summary: "held run".to_owned(),
+                }),
+                host_set: "h1,h2,h3".to_owned(),
+                command: vec!["true".to_owned()],
+                cwd: Some("/tmp/original".to_owned()),
+                env: vec!["PATH".to_owned()],
+                outcomes: Vec::new(),
+            },
+        );
+        assert_eq!(
+            app.on_key(crate::Key::Char('y')),
+            crate::Effect::ConfirmRun {
+                host_set: "h1,h2,h3".to_owned(),
+                command: vec!["true".to_owned()],
+                cwd: Some("/tmp/original".to_owned()),
+                env: vec!["PATH".to_owned()],
+                plan_token: "held-token".to_owned(),
+            }
+        );
+    }
+
+    /// A completed mutation remains visible even when the operator moved the
+    /// result cursor while it was running. Its target is carried by the
+    /// mutation itself; only a read snapshot needs the old selection.
+    #[tokio::test]
+    async fn a_completed_mutation_is_not_lost_after_cursor_move() {
+        let ops = CannedOps {
+            run: vec![crate::ops::RunRow {
+                hosts: "edge".to_owned(),
+                exit: Some(0),
+                output: "ok".to_owned(),
+            }],
+            ..CannedOps::default()
+        };
+        let mut app = App::new(Vec::new());
+        app.view = View::Run;
+        let Some(mut in_flight) = super::start_fenced(
+            &mut app,
+            &ops,
+            &crate::Effect::Run {
+                host_set: "edge".to_owned(),
+                command: vec!["true".to_owned()],
+                cwd: None,
+                env: Vec::new(),
+            },
+        ) else {
+            panic!("run should yield a future")
+        };
+        app.result_cursor = 1;
+        let answer = in_flight.future.as_mut().await;
+        super::finish_request(
+            &mut app,
+            &mut Freshness::default(),
+            &ops,
+            &in_flight,
+            answer,
+        );
+        assert_eq!(app.run_results.len(), 1);
+        assert_eq!(
+            app.status,
+            "1 host(s): 1 ok, 0 failed, 0 unreachable — 1 distinct answer(s)"
+        );
+    }
+
+    #[test]
+    fn failed_string_mutations_do_not_advance_the_generation() {
+        let mut app = App::new(Vec::new());
+        let revoke = app.begin_request(crate::RequestKind::Action, true);
+        assert!(!super::mutation_completed(
+            &revoke,
+            &super::Answer::RevokePlan {
+                result: Err("revoke refused".into()),
+                plans: None,
+            }
+        ));
+        assert!(app.finish_request(&revoke, false));
+
+        let write = app.begin_request(crate::RequestKind::Action, true);
+        assert!(!super::mutation_completed(
+            &write,
+            &super::Answer::WriteHost(Err("write refused".into()))
+        ));
+        assert!(app.finish_request(&write, false));
+        assert_eq!(app.request_state.mutation_generation(), 0);
     }
 
     /// A yank and a confirmation are over when `start` returns.

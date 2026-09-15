@@ -16,207 +16,38 @@ permissions:
   contents: read
 
 env:
-  # Dependency-driven, not a promise: ratzilla reaches beamterm 1.0, which
-  # requires 1.90, and ratatui 0.30 and the icu crates require 1.88. This said
-  # 1.85 until 2026-09-01, when CI ran for the first time and refused to
-  # resolve — nothing in the tree has ever built on 1.85.
-  # The toolchain is also pinned in `rust-toolchain.toml`, which is what a
-  # contributor's local `cargo` and the pre-commit hooks use. The two numbers
-  # must match; this one exists so the jobs below can install it explicitly.
+  # Must agree with rust-toolchain.toml.  The shared gate uses that file for
+  # Cargo, while this value lets the action install the same toolchain first.
   MSRV: "1.90"
+  CARGO_TARGET_DIR: target
   CARGO_TERM_COLOR: always
 
 jobs:
   gate:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
-    # A bound, because the default is GitHub's six hours: a hung job holds a
-    # runner and reports nothing until then. Generous against the observed cost,
-    # so it fires on a hang rather than on a slow runner.
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
-      # Pinned to a commit rather than to `master`: the action runs in the job
-      # with the tree checked out, so a moving reference is a third party with
-      # write access to every build here. The pin is `master` at 2026-09-03.
       - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master @ 2026-09-03
         with:
           toolchain: ${{ env.MSRV }}
           components: clippy, rustfmt
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.event_name == 'push' }}
-
-      - name: format
-        run: cargo fmt --all --check
-
-      - name: clippy
-        run: cargo clippy --workspace --all-features --all-targets -- -D warnings
-
-      - name: plant files where a test would write if it reached the operator's state
-        run: |
-          set -euo pipefail
-          state="$RUNNER_TEMP/xdg-state"
-          mkdir -p "$state/spacedeck"
-          : > "$state/spacedeck/audit.jsonl"
-          : > "$state/spacedeck/usage.tsv"
-          echo "XDG_STATE_HOME=$state" >> "$GITHUB_ENV"
-
-      - name: test
-        run: cargo test --workspace --all-features
-
-      - name: the test suite did not write to the operator's state
-        run: |
-          set -euo pipefail
-          status=0
-          for file in "$XDG_STATE_HOME"/spacedeck/audit.jsonl "$XDG_STATE_HOME"/spacedeck/usage.tsv; do
-            if [ -s "$file" ]; then
-              echo "::error::the test suite wrote to $file:"
-              cat "$file"
-              status=1
-            fi
-          done
-          [ "$status" -eq 0 ] && echo "audit log and usage file untouched by the test suite"
-          exit "$status"
-
-      - name: doc
-        run: cargo doc --workspace --all-features --no-deps
-        env:
-          RUSTDOCFLAGS: -D warnings
-
-      # The reference pages are generated, never hand-maintained. This
-      # step is what makes that true: a page that has drifted from the code it
-      # describes fails the build, naming the page and the first differing line.
-      - name: reference pages are current
-        run: cargo dev generate-all --mode check
-
-  deny:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-
-    steps:
-      - uses: actions/checkout@v5
-
-      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master @ 2026-09-03
-        with:
-          toolchain: ${{ env.MSRV }}
-
-      # Advisories, licences, bans and sources, on every push rather than at
-      # release time: a licence problem found the week before publishing is a
-      # problem with no cheap answer left.
-      #
-      # Run natively rather than through `EmbarkStudios/cargo-deny-action`. That
-      # action runs in a musl container whose rustup carries 1.85, so
-      # `rust-toolchain.toml` made it download the pinned 1.90 on every single
-      # run — and that download timed out three pushes in a row on this runner,
-      # failing a gate that had nothing to say about the change. The runner
-      # already has the toolchain; installing the tool once and keeping it is
-      # the version of this that does not depend on the network being kind.
-      - name: cargo-deny, installed once and kept
-        run: command -v cargo-deny >/dev/null || cargo install cargo-deny --locked
-
-      - run: cargo deny --all-features check
-
-  wasm:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-
-    steps:
-      - uses: actions/checkout@v5
-
-      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master @ 2026-09-03
-        with:
-          toolchain: ${{ env.MSRV }}
           targets: wasm32-unknown-unknown
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
         with:
           save-if: ${{ github.event_name == 'push' }}
 
-      # The `system`-gated split exists so a browser frontend can render the
-      # same model types it receives over HTTP. Being precise about what this
-      # buys: under WASM the core provides *types, not transport*. The assertion
-      # is only worth having if it builds the exact feature set the WASM
-      # frontend selects, which today is the default — no `system`.
-      #
-      # This job has already earned its place once: `capability` and `telemetry`
-      # were behind the feature in their entirety, so `Capabilities`,
-      # `HostSample` and `GpuSample` did not exist in precisely the build the
-      # split was for.
-      - name: the core is wasm-clean without the system feature
-        run: cargo check -p spacedeck_core --target wasm32-unknown-unknown --no-default-features
-
-      # The frontend spec's "one UI codebase, two targets" promise, made checkable. The cockpit
-      # without `native` is exactly what the web build compiles: types-only core,
-      # no crossterm, no tokio. Both defaults had to be turned off at the
-      # *workspace* level to get here — Cargo ignores `default-features = false`
-      # on an inherited dependency — and without this job that would silently
-      # regress the first time somebody added a convenient import.
-      - name: the cockpit builds for the web target
-        run: cargo check -p spacedeck_tui --target wasm32-unknown-unknown --no-default-features
-
-      # The cockpit's *remote* data source, which is what the browser build
-      # actually uses. Worth a second check rather than folding into the one
-      # above: `Send` is the difference between the targets — a browser is
-      # single-threaded and its fetch futures hold `Rc` handles — so this is the
-      # build that catches a `Send` bound creeping back into the trait.
-      - name: the cockpit's HTTP data source builds for the web target
-        run: cargo check -p spacedeck_tui --target wasm32-unknown-unknown --no-default-features --features http
-
-      - name: the browser test runner, at the version the lockfile pins
-        run: |
-          set -euo pipefail
-          version="$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock \
-            | sed -n 's/^version = "\(.*\)"/\1/p' | head -1)"
-          echo "wasm-bindgen $version"
-          if wasm-bindgen-test-runner --version 2>/dev/null | grep -qx "wasm-bindgen-test-runner $version"; then
-            echo "already installed"
-          else
-            cargo install wasm-bindgen-cli --version "$version" --locked
-          fi
-
-      - name: a browser to run them in
-        env:
-          FIREFOX_VERSION: "155.0.1"
-          GECKODRIVER_VERSION: v0.37.1
-        run: |
-          set -euo pipefail
-          dir="$RUNNER_TEMP/browser"
-          mkdir -p "$dir"
-          if [ ! -x "$dir/firefox/firefox" ]; then
-            curl -sSfL "https://ftp.mozilla.org/pub/firefox/releases/$FIREFOX_VERSION/linux-x86_64/en-US/firefox-$FIREFOX_VERSION.tar.xz" \
-              | tar -xJ -C "$dir"
-          fi
-          if [ ! -x "$dir/geckodriver" ]; then
-            curl -sSfL "https://github.com/mozilla/geckodriver/releases/download/$GECKODRIVER_VERSION/geckodriver-$GECKODRIVER_VERSION-linux64.tar.gz" \
-              | tar -xz -C "$dir"
-          fi
-          # Started here, so a browser that cannot run says which library it is
-          # missing rather than arriving as a WebDriver 500 inside the harness.
-          "$dir/firefox/firefox" --version
-          "$dir/geckodriver" --version | head -1
-          # `wasm-bindgen-test-runner` merges this file into `alwaysMatch` and
-          # adds `-headless` to the arguments itself, so the binary is all this
-          # has to say. Without it geckodriver launches whatever `firefox` on
-          # PATH is, which is the snap this step exists to avoid.
-          printf '{"moz:firefoxOptions":{"binary":"%s"}}\n' "$dir/firefox/firefox" \
-            > "$dir/webdriver.json"
-          {
-            echo "GECKODRIVER=$dir/geckodriver"
-            echo "WASM_BINDGEN_TEST_WEBDRIVER_JSON=$dir/webdriver.json"
-          } >> "$GITHUB_ENV"
-
-      # The gate job's clippy never sees this target, and the lints that differ
-      # are real: off unix `File` has no `Drop` and a permission closure is a
-      # constant, so code that is correct where it runs looked wrong here and
-      # nobody could see it.
-      - name: clippy for the web target
-        run: cargo clippy -p spacedeck_cockpit --target wasm32-unknown-unknown --all-targets -- -D warnings
-
-      - name: the cockpit's tests run in a headless browser
-        run: cargo test -p spacedeck_cockpit --target wasm32-unknown-unknown
+      # The same script is called from release.yml.  It owns the complete
+      # quality gate: native checks, isolated state sentinels, docs and deny,
+      # all three WASM feature checks, WASM clippy and browser tests.
+      - name: run the common gate
+        run: bash .github/scripts/ci-gates.sh all
 
   macos:
     runs-on: macos-latest
@@ -224,92 +55,76 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master @ 2026-09-03
         with:
           toolchain: ${{ env.MSRV }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
         with:
           save-if: ${{ github.event_name == 'push' }}
 
-      # The client is the piece that has to run everywhere — a Linux fleet is
-      # very commonly driven from a Mac — and until this job it was the least
-      # tested piece in the project: never built, never run (the release checks).
-      # A build rather than a check, because the crypto backend's C and the
-      # link are the steps a check never reaches; and then the binary is
-      # started, because "it linked" and "it runs" have differed before.
-      #
-      # Only the client. The target-side recipe is POSIX sh over SSH and a Mac
-      # as a *target* is not a claim anybody has made.
       - name: the client builds on macOS
-        run: cargo build --release -p spacedeck_cli --locked
+        run: cargo build --release --locked -p spacedeck_cli
 
-      - name: and starts
+      - name: the client starts
         run: |
           ./target/release/spacedeck --version
           ./target/release/spacedeck --help >/dev/null
 
-      # The parts of the suite that need no fleet and nothing Linux-specific:
-      # the model, the scheduler, the rendering. A test that opens a listener
-      # opens it on the loopback, which a macOS runner has.
       - name: the fleet-free tests pass on macOS
-        run: cargo test -p spacedeck_core --all-features --locked
+        run: cargo test --locked -p spacedeck_core --all-features
 
   termux:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
-    # Seven of the ten minutes a push to `dev` used to bill, most of it
-    # installing `cross` and `wasm-bindgen-cli` and pulling a container —
-    # against an allowance the whole organization shares, and which ran out
-    # on 2026-09-04. The evidence it produces changes when the lock file or
-    # the crypto backend does, not on every push; so, like `macos`: on demand,
-    # and on `main`.
+    # The aarch64 and cockpit evidence changes when their inputs change, not
+    # on every development push.  Keep the expensive lane on demand and main.
     if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master @ 2026-09-03
         with:
           toolchain: ${{ env.MSRV }}
-          # Both, because this job builds both: `cross` runs the compiler in
-          # a container but uses the *host's* rustup, and the cockpit step
-          # below needs wasm. A missing target stops the build at `cfg-if`
-          # with `can't find crate for core`, which reads like a broken
-          # container image and is neither that nor anything to do with the
-          # crate it names.
           targets: aarch64-unknown-linux-musl, wasm32-unknown-unknown
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
         with:
           save-if: ${{ github.event_name == 'push' }}
 
-      # Tier 1 is "an aarch64-musl static binary runs natively on Termux",
-      # and the design costs it at "only a build target". That is optimistic and
-      # this job is why: russh's crypto backend contains C whichever backend is
-      # selected — aws-lc-sys builds through CMake, `ring` through cc — so the
-      # target also needs an aarch64 cross toolchain. `cross` supplies one in a
-      # container rather than asking every contributor to install one.
-      #
-      # It is a build, not a check: the point of this tier is a binary that
-      # runs, and a `cargo check` would pass without ever invoking a linker,
-      # which is precisely the step that fails.
-      - name: install cross
-        run: cargo install cross --locked --version 0.2.5
+      - name: install cross at its pinned version
+        run: |
+          set -euo pipefail
+          expected=0.2.5
+          tool_root="${RUNNER_TEMP:-$PWD/target}/spacedeck-tools"
+          mkdir -p "$tool_root/bin"
+          if "$tool_root/bin/cross" --version 2>/dev/null | awk 'NR == 1 { print; exit }' | grep -Fqx "cross $expected"; then
+            echo "cross $expected"
+          else
+            cargo install cross --root "$tool_root" --locked --version "$expected" --force
+          fi
+          printf '%s\n' "$tool_root/bin" >> "$GITHUB_PATH"
 
       - name: the phone target builds a real binary
-        run: cross build --release -p spacedeck_cli --target aarch64-unknown-linux-musl
+        # The self-host's Cargo config names its native sccache and clang.
+        # Neither is present in cross's pinned image, so override host-only
+        # build settings at the command boundary.  The target linker comes
+        # from the image's target environment.
+        run: >-
+          cross build --config 'build.rustc-wrapper=""'
+          --config 'target.x86_64-unknown-linux-gnu.linker="cc"'
+          --config 'target.x86_64-unknown-linux-gnu.rustflags=[]'
+          --release --locked -p spacedeck_cli --target aarch64-unknown-linux-musl
 
-      # The frontend spec's web cockpit: the same `spacedeck_tui` views compiled through
-      # Ratzilla. Built rather than checked, because the two steps that can
-      # disagree are the link and the `wasm-bindgen` pass over its output —
-      # `cargo check` reaches neither. The link is also where a missing
-      # `critical-section` implementation shows up, as three undefined symbols
-      # with no hint about where they came from.
-      - name: install wasm-bindgen
-        run: cargo install wasm-bindgen-cli --locked
+      - name: install wasm-bindgen at the lockfile version
+        run: bash .github/scripts/ci-gates.sh wasm-bindgen
 
       - name: the browser cockpit bundles
-        run: cargo dev build-cockpit
+        run: cargo run --locked -p spacedeck_dev -- build-cockpit

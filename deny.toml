@@ -54,12 +54,11 @@ ignore = [
     # a note that claimed otherwise would be the kind of inherited decision the
     # paragraph at the top of this list exists to prevent.
     #
-    # Also unchecked and worth checking before this is re-judged: the lockfile
-    # carries `rsa 0.10.0-rc.18`, a release candidate rather than the 0.9 line
-    # the advisory was filed against. If the advisory's range does not cover it,
-    # this entry is silencing nothing and should be deleted rather than kept.
+    # `cargo audit` 0.22.2 reported this exact `rsa 0.10.0-rc.18` on 2026-09-08,
+    # so its release-candidate version is affected despite the advisory's older
+    # 0.9-era wording. This entry is still needed until a patched version exists.
     #
-    # Recorded 2026-08-21. Re-judge when the `rsa` crate ships a constant-time
+    # Recorded 2026-09-08. Re-judge when the `rsa` crate ships a constant-time
     # implementation, or when the fleet is known to be ed25519-only.
     { id = "RUSTSEC-2023-0071", reason = "no patched version exists; ed25519 is tried first but not required — see the note above" },
 
@@ -71,17 +70,17 @@ ignore = [
     #
     # Two further narrowings, both checked rather than assumed: the cockpit
     # never calls `pop` itself, and a wasm build has no unwinding to be unsafe
-    # under — a panic there aborts. No release of ratzilla has moved to a fixed
-    # `lru` yet, so the alternative to this entry is pinning a transitive
-    # dependency of a dependency, which is a worse thing to carry.
+    # under — a panic there aborts. The fix is `lru >= 0.18.2`, but ratzilla has
+    # not released against it yet, so pinning a transitive dependency of a
+    # dependency would be the alternative.
     #
     # `cargo deny` currently prints `advisory-not-detected` for this id, because
     # its own copy of the database does not carry it yet while `cargo audit`'s
     # does. The entry stays: it is the judgement, written down before the gate
     # needs it, and it will start applying the day the databases agree.
     #
-    # Recorded 2026-09-06. Re-judge when ratzilla releases against `lru` 0.17
-    # or later; the fix is then a lock-file line and this entry goes.
+    # Recorded 2026-09-08. Re-judge when ratzilla releases against `lru >= 0.18.2`;
+    # the fix is then a lock-file line and this entry goes.
     { id = "RUSTSEC-2026-0253", reason = "unsound `pop` on the wasm-only ratzilla path; the cockpit does not call it and wasm does not unwind — see the note above" },
 ]
 
@@ -104,6 +103,14 @@ allow = [
     "Zlib",
 ]
 confidence-threshold = 0.9
+
+# `webpki-root-certs` embeds full CCADB certificate data. CDLA-Permissive-2.0
+# permits sharing that data only with the agreement text (section 2.1), which
+# the release workflow copies from this exact locked package into each archive.
+# Keep this exception crate-scoped; the general policy remains permissive-only.
+exceptions = [
+    { name = "webpki-root-certs", allow = ["CDLA-Permissive-2.0"] },
+]
 
 [[licenses.clarify]]
 name = "ring"

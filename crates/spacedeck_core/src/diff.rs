@@ -27,6 +27,23 @@ use crate::contract::Fold;
 /// comparison rather than searching for the best alignment.
 pub const MAX_LINES: usize = 4000;
 
+/// Maximum bytes retained by one unified diff report.
+///
+/// This budget is shared by all non-reference folds in a report. It is
+/// separate from the aggregate response budget because a diff contains both
+/// sides' context and can be much larger than the folded answer itself.
+pub const DIFF_OUTPUT_CEILING_BYTES: usize = 8 << 20;
+
+/// Compatibility alias for callers that name limits as maxima.
+pub const MAX_DIFF_OUTPUT_BYTES: usize = DIFF_OUTPUT_CEILING_BYTES;
+
+/// Maximum dynamic-programming cells used by the LCS aligner.
+///
+/// The line bound alone still permits a 64 MiB `u32` table. This smaller cell
+/// budget makes the computational search explicit; larger inputs use the
+/// bounded positional fallback.
+pub const MAX_LCS_CELLS: usize = 4_000_000;
+
 /// Lines of context around each change, as `diff -u` prints.
 pub const CONTEXT: usize = 3;
 
@@ -48,6 +65,12 @@ pub struct FoldDiff {
     pub hunks: usize,
     /// The unified diff, headers included.
     pub unified: String,
+    /// Whether the shared diff budget shortened this report.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+    /// Bytes retained in `unified` and `stderr`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub retained_bytes: usize,
 }
 
 /// The fold the others are compared against.
@@ -69,6 +92,35 @@ pub struct DiffReport {
     pub reference: Reference,
     /// Every other answer, as a diff against it, in first-seen order.
     pub diffs: Vec<FoldDiff>,
+    /// Whether the shared diff budget shortened one or more entries.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+    /// Bytes retained across all diff entries.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub retained_bytes: usize,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+/// The bounded result of rendering one unified diff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundedDiff {
+    /// The unified diff, headers included where the budget permits.
+    pub text: String,
+    /// Number of generated hunks.
+    pub hunks: usize,
+    /// Whether the input or output was shortened.
+    pub truncated: bool,
+    /// Bytes retained in `text`.
+    pub retained_bytes: usize,
 }
 
 /// Picks the reference and diffs the rest against it.
@@ -77,6 +129,17 @@ pub struct DiffReport {
 /// summary to report, not this function's.
 #[must_use]
 pub fn diff_folds(folds: &[Fold]) -> Option<DiffReport> {
+    diff_folds_with_budget(folds, DIFF_OUTPUT_CEILING_BYTES)
+}
+
+/// Picks the reference and diffs the rest under one shared byte budget.
+///
+/// The folds are traversed in their supplied order for the returned report,
+/// while budget admission is based on each fold's first host name. The latter
+/// keeps a fast or slow transport from changing which diff consumes the report
+/// budget.
+#[must_use]
+pub fn diff_folds_with_budget(folds: &[Fold], max_bytes: usize) -> Option<DiffReport> {
     let reference = folds
         .iter()
         .enumerate()
@@ -92,23 +155,53 @@ pub fn diff_folds(folds: &[Fold]) -> Option<DiffReport> {
         .map(|(index, _)| index)?;
     let base = &folds[reference];
     let base_label = base.label();
-    let diffs = folds
+    let mut order: Vec<usize> = folds
         .iter()
         .enumerate()
-        .filter(|(index, _)| *index != reference)
-        .map(|(_, fold)| {
-            let label = fold.label();
-            let (unified, hunks) = unified(&base.output, &fold.output, &base_label, &label);
-            FoldDiff {
-                label,
-                hosts: fold.hosts.clone(),
-                exit: fold.exit,
-                stderr: fold.stderr.clone(),
-                hunks,
-                unified,
-            }
-        })
+        .filter_map(|(index, _)| (index != reference).then_some(index))
         .collect();
+    order.sort_by(|&left, &right| {
+        folds[left]
+            .hosts
+            .iter()
+            .min()
+            .cmp(&folds[right].hosts.iter().min())
+            .then_with(|| left.cmp(&right))
+    });
+
+    let mut remaining = max_bytes;
+    let mut by_index: Vec<Option<FoldDiff>> = (0..folds.len()).map(|_| None).collect();
+    let mut truncated = base.truncated;
+    for index in order {
+        let fold = &folds[index];
+        let label = fold.label();
+        let rendered =
+            unified_with_budget(&base.output, &fold.output, &base_label, &label, remaining);
+        remaining = remaining.saturating_sub(rendered.retained_bytes);
+
+        let stderr_limit = remaining.min(fold.stderr.len());
+        let stderr_len = crate::contract::utf8_prefix_len(&fold.stderr, stderr_limit);
+        let stderr = fold.stderr[..stderr_len].to_owned();
+        let stderr_truncated = stderr_len < fold.stderr.len();
+        remaining = remaining.saturating_sub(stderr.len());
+        let retained_stderr_bytes = stderr.len();
+
+        let entry_truncated = rendered.truncated || stderr_truncated || fold.truncated;
+        truncated |= entry_truncated;
+        by_index[index] = Some(FoldDiff {
+            label,
+            hosts: fold.hosts.clone(),
+            exit: fold.exit,
+            stderr,
+            hunks: rendered.hunks,
+            unified: rendered.text,
+            truncated: entry_truncated,
+            retained_bytes: rendered
+                .retained_bytes
+                .saturating_add(retained_stderr_bytes),
+        });
+    }
+    let diffs = by_index.into_iter().flatten().collect();
     Some(DiffReport {
         reference: Reference {
             label: base_label,
@@ -116,6 +209,8 @@ pub fn diff_folds(folds: &[Fold]) -> Option<DiffReport> {
             exit: base.exit,
         },
         diffs,
+        truncated,
+        retained_bytes: max_bytes.saturating_sub(remaining),
     })
 }
 
@@ -132,11 +227,34 @@ enum Op {
 /// the headers alone and zero hunks.
 #[must_use]
 pub fn unified(from: &str, to: &str, from_name: &str, to_name: &str) -> (String, usize) {
-    let a: Vec<&str> = from.lines().collect();
-    let b: Vec<&str> = to.lines().collect();
+    let bounded = unified_with_budget(from, to, from_name, to_name, DIFF_OUTPUT_CEILING_BYTES);
+    (bounded.text, bounded.hunks)
+}
+
+/// Renders a unified diff under an explicit byte budget.
+///
+/// Inputs with more than [`MAX_LINES`] lines are sampled through a bounded
+/// positional comparison. The omitted input is reported in the returned text
+/// and by `truncated`; callers never have to infer from a short diff that the
+/// comparison stopped early.
+#[must_use]
+pub fn unified_with_budget(
+    from: &str,
+    to: &str,
+    from_name: &str,
+    to_name: &str,
+    max_bytes: usize,
+) -> BoundedDiff {
+    let (a, omitted_a) = bounded_lines(from);
+    let (b, omitted_b) = bounded_lines(to);
     let ops = edit_script(&a, &b);
 
-    let mut out = format!("--- {from_name}\n+++ {to_name}\n");
+    let mut writer = BoundedWriter::new(max_bytes);
+    writer.push("--- ");
+    writer.push(from_name);
+    writer.push("\n+++ ");
+    writer.push(to_name);
+    writer.push("\n");
     let mut hunks = 0;
 
     // Walk the script, cutting hunks where a run of unchanged lines is longer
@@ -158,7 +276,6 @@ pub fn unified(from: &str, to: &str, from_name: &str, to_name: &str) -> (String,
         let start = index - lead;
         let (mut ha, mut hb) = (ai - lead, bi - lead);
         let (hunk_a, hunk_b) = (ha, hb);
-        let mut body = String::new();
         let mut cursor = start;
         // Unchanged lines taken into the hunk since the last change.
         let mut same_run = 0;
@@ -181,43 +298,159 @@ pub fn unified(from: &str, to: &str, from_name: &str, to_name: &str) -> (String,
         for op in &ops[start..end] {
             match op {
                 Op::Same => {
-                    body.push(' ');
-                    body.push_str(a[ha]);
                     ha += 1;
                     hb += 1;
                 }
                 Op::Del => {
-                    body.push('-');
-                    body.push_str(a[ha]);
                     ha += 1;
                 }
                 Op::Add => {
-                    body.push('+');
-                    body.push_str(b[hb]);
                     hb += 1;
                 }
             }
-            body.push('\n');
         }
         let (la, lb) = (ha - hunk_a, hb - hunk_b);
+        let mut header = String::new();
         let _ = writeln!(
-            out,
+            header,
             "@@ -{},{la} +{},{lb} @@",
             if la == 0 { hunk_a } else { hunk_a + 1 },
             if lb == 0 { hunk_b } else { hunk_b + 1 },
         );
-        out.push_str(&body);
+        writer.push(&header);
+        if !writer.truncated {
+            let (mut ha, mut hb) = (hunk_a, hunk_b);
+            for op in &ops[start..end] {
+                match op {
+                    Op::Same => {
+                        writer.push_prefixed_line(' ', a[ha]);
+                        ha += 1;
+                        hb += 1;
+                    }
+                    Op::Del => {
+                        writer.push_prefixed_line('-', a[ha]);
+                        ha += 1;
+                    }
+                    Op::Add => {
+                        writer.push_prefixed_line('+', b[hb]);
+                        hb += 1;
+                    }
+                }
+            }
+        }
         hunks += 1;
         index = end;
         ai = ha;
         bi = hb;
     }
-    (out, hunks)
+
+    if omitted_a || omitted_b {
+        writer.mark_truncated();
+    }
+    writer.finish(hunks)
+}
+
+/// Collects at most `MAX_LINES` line references, retaining a bounded amount of
+/// metadata even for a stream of millions of tiny lines.
+fn bounded_lines(text: &str) -> (Vec<&str>, bool) {
+    let mut lines = Vec::with_capacity(MAX_LINES.min(text.len().saturating_add(1)));
+    let mut iter = text.lines();
+    for line in iter.by_ref().take(MAX_LINES) {
+        lines.push(line);
+    }
+    (lines, iter.next().is_some())
+}
+
+/// Appends UTF-8 text while reserving room for a visible truncation marker.
+struct BoundedWriter {
+    text: String,
+    limit: usize,
+    truncated: bool,
+}
+
+impl BoundedWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            text: String::new(),
+            limit,
+            truncated: false,
+        }
+    }
+
+    fn push(&mut self, text: &str) {
+        if self.truncated || text.is_empty() {
+            return;
+        }
+        let Some(end) = self.limit.checked_sub(self.text.len()) else {
+            self.mark_truncated();
+            return;
+        };
+        if text.len() <= end {
+            self.text.push_str(text);
+            return;
+        }
+        self.truncated = true;
+        self.push_marker(end);
+    }
+
+    fn push_prefixed_line(&mut self, prefix: char, line: &str) {
+        if self.truncated {
+            return;
+        }
+        let available = self.limit.saturating_sub(self.text.len());
+        let required = line.len().saturating_add(2);
+        if required > available {
+            self.mark_truncated();
+            return;
+        }
+        self.text.push(prefix);
+        self.text.push_str(line);
+        self.text.push('\n');
+    }
+
+    fn mark_truncated(&mut self) {
+        if self.truncated {
+            return;
+        }
+        self.truncated = true;
+        let available = self.limit.saturating_sub(self.text.len());
+        self.push_marker(available);
+    }
+
+    fn push_marker(&mut self, available: usize) {
+        const MARKER_PREFIX: &str = "\n[spacedeck: diff output truncated]\n";
+        if available == 0 {
+            return;
+        }
+        if MARKER_PREFIX.len() <= available {
+            self.text.push_str(MARKER_PREFIX);
+            return;
+        }
+        // Keep the hard byte bound even when a caller deliberately supplies a
+        // tiny budget. The `truncated` flag remains available in that case.
+        let end = crate::contract::utf8_prefix_len(MARKER_PREFIX, available);
+        self.text.push_str(&MARKER_PREFIX[..end]);
+    }
+
+    fn finish(self, hunks: usize) -> BoundedDiff {
+        BoundedDiff {
+            retained_bytes: self.text.len(),
+            text: self.text,
+            hunks,
+            truncated: self.truncated,
+        }
+    }
 }
 
 /// The edit script from `old` to `new`, as a longest common subsequence.
 fn edit_script(old: &[&str], new: &[&str]) -> Vec<Op> {
-    if old.len() > MAX_LINES || new.len() > MAX_LINES {
+    if old.len() > MAX_LINES
+        || new.len() > MAX_LINES
+        || old
+            .len()
+            .checked_mul(new.len())
+            .is_none_or(|cells| cells > MAX_LCS_CELLS)
+    {
         return positional(old, new);
     }
     // `table[row][col]` is the LCS length of `old[row..]` and `new[col..]`.
@@ -255,7 +488,7 @@ fn edit_script(old: &[&str], new: &[&str]) -> Vec<Op> {
 
 /// Line for line, for inputs too long to align properly.
 fn positional(a: &[&str], b: &[&str]) -> Vec<Op> {
-    let mut ops = Vec::with_capacity(a.len().max(b.len()) * 2);
+    let mut ops = Vec::with_capacity(a.len().max(b.len()).saturating_mul(2));
     for (x, y) in a.iter().zip(b.iter()) {
         if x == y {
             ops.push(Op::Same);

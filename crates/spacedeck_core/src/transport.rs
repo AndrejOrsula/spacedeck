@@ -9,7 +9,7 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use tokio::io::AsyncWriteExt as _;
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::Command;
 
 use crate::inventory::Host;
@@ -33,6 +33,26 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// exceeds it keeps its first eight mebibytes and says so, rather than being
 /// silently shortened.
 pub const OUTPUT_CEILING_BYTES: usize = 8 << 20;
+
+/// Maximum text carried by one streaming transport chunk.
+///
+/// Chunk size is a separate bound from retained command output and from the
+/// line remainder. A consumer can therefore make progress even when a target
+/// writes one very long line, and a transport implementation cannot hand one
+/// arbitrarily large allocation to the fan-out pump.
+pub const STREAM_CHUNK_CEILING_BYTES: usize = 64 << 10;
+
+/// Maximum bytes retained for one no-newline line remainder.
+///
+/// This is deliberately independent from [`OUTPUT_CEILING_BYTES`]. A command
+/// may retain eight mebibytes for its final envelope while a streaming consumer
+/// only needs a small bounded fragment to preserve line structure.
+pub const LINE_REMAINDER_CEILING_BYTES: usize = 64 << 10;
+
+/// Compatibility aliases used by callers that name limits as maxima.
+pub const MAX_STREAM_CHUNK_BYTES: usize = STREAM_CHUNK_CEILING_BYTES;
+/// Compatibility alias for the per-line remainder ceiling.
+pub const MAX_LINE_REMAINDER_BYTES: usize = LINE_REMAINDER_CEILING_BYTES;
 
 /// What a remote command left behind.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -97,11 +117,34 @@ pub enum TransportError {
         message: String,
     },
     /// The session was established but the command could not be started.
+    ///
+    /// This means the command was *not* started: the exec request
+    /// could not be sent on the channel, the command could not be rendered
+    /// (no supported decoder, an unusable SSH configuration or `ProxyJump`), or
+    /// a local `spawn` failed. A launch path may treat it as proof of a
+    /// non-launch and return capacity. Anything that goes wrong once the
+    /// request has been handed to the session or the child exists is
+    /// [`Self::PostSpawnFailed`], never this.
     #[error("could not execute on {host}: {message}")]
     ExecFailed {
         /// The host.
         host: String,
         /// What went wrong.
+        message: String,
+    },
+    /// The command was started, and the transport failed afterwards.
+    ///
+    /// Pipe capture, a bounded read, `wait`, or an SSH channel write after the
+    /// exec request was accepted. The child exists — it may be running right
+    /// now — so no launch path may treat this as proof of a non-launch, and
+    /// `run` reports it as `failed` without a replay. `ExecFailed` used to
+    /// cover these too, and a post-spawn plumbing fault could therefore let a
+    /// job launch be retried and start a second copy.
+    #[error("{host}: command started but the transport failed afterwards: {message}")]
+    PostSpawnFailed {
+        /// The host.
+        host: String,
+        /// What went wrong after the command started.
         message: String,
     },
     /// The command exceeded its timeout and was abandoned.
@@ -123,6 +166,7 @@ impl TransportError {
             | Self::AuthFailed { host, .. }
             | Self::ChannelOpenFailed { host, .. }
             | Self::ExecFailed { host, .. }
+            | Self::PostSpawnFailed { host, .. }
             | Self::TimedOut { host, .. } => host,
         }
     }
@@ -148,9 +192,28 @@ impl TransportError {
     /// Authentication failures are not retryable either: repeating them
     /// achieves nothing and, on hosts with lockout policies, achieves something
     /// worse than nothing.
+    ///
+    /// A [`Self::PostSpawnFailed`] is the timeout's case made explicit: the
+    /// child exists, so a retry is a second copy.
     #[must_use]
     pub fn is_retryable(&self) -> bool {
         matches!(self, Self::Unreachable { .. })
+    }
+}
+
+impl ExecOutcome {
+    /// Truncates both output streams to `max_bytes` and reports whether either
+    /// stream was shortened.
+    ///
+    /// Transport implementations should enforce their cap while reading so a
+    /// producer cannot exhaust memory first. This method is also used at the
+    /// executor boundary as a defense against a custom transport that returns
+    /// an oversized outcome.
+    pub fn cap_output(&mut self, max_bytes: usize) -> bool {
+        let stdout_truncated = crate::contract::truncate_utf8(&mut self.stdout, max_bytes);
+        let stderr_truncated = crate::contract::truncate_utf8(&mut self.stderr, max_bytes);
+        self.truncated |= stdout_truncated || stderr_truncated;
+        stdout_truncated || stderr_truncated
     }
 }
 
@@ -161,6 +224,43 @@ impl TransportError {
 /// the escaping problem is solved once, above this seam, and re-solving it here
 /// is how it gets solved differently.
 pub trait Transport: Send + Sync {
+    /// Returns the effective target identity used when binding an approval.
+    ///
+    /// The default is the typed inventory host projection, which gives local
+    /// and test transports a stable identity without asking them to duplicate
+    /// the inventory model. A native transport that resolves aliases or
+    /// applies connection policy overrides this with the values that actually
+    /// select a target. This lookup is synchronous: it must happen before the
+    /// approval gate and must not open a connection or probe a host.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] when the transport cannot produce an
+    /// identity for the host.
+    fn approval_identity(&self, host: &Host) -> Result<serde_json::Value, TransportError> {
+        serde_json::to_value(host).map_err(|error| TransportError::ExecFailed {
+            host: host.name.clone(),
+            message: format!("could not serialize transport identity: {error}"),
+        })
+    }
+
+    /// Selects the wire decoder for the actual target behind `host`.
+    ///
+    /// The default keeps test and non-SSH transports compatible with callers
+    /// that already supplied a decoder. Native SSH overrides this hook to use
+    /// its cached, capability-probed spelling; the cache key belongs to the
+    /// resolved target rather than the inventory alias. Resolving here, before
+    /// a [`crate::render::Script`] is rendered, is what keeps stdin environment
+    /// frames decodable on BSD hosts as well as GNU hosts.
+    fn wire_command_for<'a>(
+        &'a self,
+        _host: &'a Host,
+        wire: &'a crate::render::WireCommand,
+    ) -> BoxFuture<'a, Result<crate::render::WireCommand, TransportError>> {
+        let wire = wire.clone();
+        Box::pin(async move { Ok(wire) })
+    }
+
     /// Runs `command` on `host`.
     ///
     /// `stdin` is written to the remote command's standard input and the
@@ -172,6 +272,28 @@ pub trait Transport: Send + Sync {
         command: &'a str,
         stdin: Option<&'a [u8]>,
     ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>>;
+
+    /// Runs `command` while retaining at most `max_bytes` per output stream.
+    ///
+    /// The default is a compatibility fallback for transports implemented
+    /// outside this crate: it applies the limit after their existing `exec`
+    /// future returns. It bounds the returned outcome, but cannot constrain
+    /// allocations made by a custom implementation before that future returns;
+    /// native transports override it so their reader itself never allocates
+    /// beyond the operation's aggregate budget.
+    fn exec_with_limit<'a>(
+        &'a self,
+        host: &'a Host,
+        command: &'a str,
+        stdin: Option<&'a [u8]>,
+        max_bytes: usize,
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        Box::pin(async move {
+            let mut outcome = self.exec(host, command, stdin).await?;
+            outcome.cap_output(max_bytes);
+            Ok(outcome)
+        })
+    }
 
     /// Runs `command`, handing output to `chunks` as it arrives.
     ///
@@ -197,20 +319,44 @@ pub trait Transport: Send + Sync {
         chunks: tokio::sync::mpsc::Sender<Chunk>,
     ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         Box::pin(async move {
-            let outcome = self.exec(host, command, stdin).await?;
+            let mut outcome = self.exec(host, command, stdin).await?;
+            // Keep the fallback transport contract identical to native
+            // streaming implementations. A custom `exec` implementation may
+            // still return an old, unbounded outcome; cap it before exposing
+            // any chunks to the stream pump.
+            outcome.cap_output(OUTPUT_CEILING_BYTES);
             for (stream, text) in [
                 (crate::contract::Stream::Stdout, &outcome.stdout),
                 (crate::contract::Stream::Stderr, &outcome.stderr),
             ] {
                 if !text.is_empty() {
-                    let _ = chunks
-                        .send(Chunk {
-                            stream,
-                            text: text.clone(),
-                        })
-                        .await;
+                    send_bounded_chunks(&chunks, stream, text).await;
                 }
             }
+            Ok(outcome)
+        })
+    }
+
+    /// Runs `command` as a stream while retaining at most `max_bytes` per
+    /// output stream.
+    ///
+    /// This has the same compatibility fallback as [`Self::exec_with_limit`].
+    /// The fallback applies the cap only after the custom streaming future
+    /// returns, so it cannot bound allocations or chunks that implementation
+    /// makes before then. A native transport can override both methods to apply
+    /// the limit while reading and while forwarding chunks to the bounded event
+    /// pump.
+    fn exec_streaming_with_limit<'a>(
+        &'a self,
+        host: &'a Host,
+        command: &'a str,
+        stdin: Option<&'a [u8]>,
+        chunks: tokio::sync::mpsc::Sender<Chunk>,
+        max_bytes: usize,
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        Box::pin(async move {
+            let mut outcome = self.exec_streaming(host, command, stdin, chunks).await?;
+            outcome.cap_output(max_bytes);
             Ok(outcome)
         })
     }
@@ -229,6 +375,110 @@ pub struct Chunk {
     pub text: String,
 }
 
+/// Sends text as UTF-8-safe, independently bounded chunks.
+///
+/// The function is public so native transports can use the same worker
+/// contract. It never splits a Unicode scalar value; a chunk boundary may
+/// still split a logical line, which is why [`crate::exec`] owns line assembly.
+pub async fn send_bounded_chunks(
+    chunks: &tokio::sync::mpsc::Sender<Chunk>,
+    stream: crate::contract::Stream,
+    text: &str,
+) {
+    let mut start = 0;
+    while start < text.len() {
+        let mut end = start
+            .saturating_add(STREAM_CHUNK_CEILING_BYTES)
+            .min(text.len());
+        while end > start && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == start {
+            // The ceiling is non-zero, so this can only occur if a future
+            // constant is changed to an impossible value. Advance one scalar
+            // defensively rather than looping forever.
+            end = text[start..]
+                .char_indices()
+                .nth(1)
+                .map_or(text.len(), |(offset, _)| start + offset);
+        }
+        if chunks
+            .send(Chunk {
+                stream,
+                text: text[start..end].to_owned(),
+            })
+            .await
+            .is_err()
+        {
+            return;
+        }
+        start = end;
+    }
+}
+
+/// Appends bytes to a bounded raw-output buffer without cutting a valid UTF-8
+/// prefix. Returns whether input was discarded.
+///
+/// A target may split a multi-byte sequence across channel packets. Incomplete
+/// bytes are retained below the cap and become valid when the next packet
+/// arrives; once the cap is full the incomplete suffix is dropped rather than
+/// decoded as a replacement character.
+pub fn retain_bounded_bytes(buffer: &mut Vec<u8>, data: &[u8], max_bytes: usize) -> bool {
+    if buffer.len() >= max_bytes {
+        return !data.is_empty();
+    }
+    let room = max_bytes - buffer.len();
+    let count = data.len().min(room);
+    buffer.extend_from_slice(&data[..count]);
+    let mut truncated = count < data.len();
+    if buffer.len() == max_bytes {
+        if let Err(error) = std::str::from_utf8(buffer) {
+            let valid = error.valid_up_to();
+            buffer.truncate(valid);
+            truncated = true;
+        }
+    }
+    truncated
+}
+
+/// Drops an incomplete or invalid UTF-8 suffix after the source reaches EOF.
+///
+/// [`retain_bounded_bytes`] deliberately keeps an incomplete scalar while more
+/// channel data may still arrive. At EOF there is no continuation left to join
+/// it with, so decoding it with `from_utf8_lossy` would manufacture a
+/// replacement character and make the retained output look complete.
+pub fn finalize_bounded_bytes(buffer: &mut Vec<u8>) -> bool {
+    match std::str::from_utf8(buffer) {
+        Ok(_) => false,
+        Err(error) => {
+            buffer.truncate(error.valid_up_to());
+            true
+        }
+    }
+}
+
+/// Reads a process stream while retaining at most `max_bytes`.
+pub(crate) async fn read_bounded<R>(
+    mut reader: R,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, bool), std::io::Error>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut output = Vec::new();
+    let mut scratch = vec![0u8; STREAM_CHUNK_CEILING_BYTES];
+    let mut truncated = false;
+    loop {
+        let count = reader.read(&mut scratch).await?;
+        if count == 0 {
+            break;
+        }
+        truncated |= retain_bounded_bytes(&mut output, &scratch[..count], max_bytes);
+    }
+    truncated |= finalize_bounded_bytes(&mut output);
+    Ok((output, truncated))
+}
+
 /// An in-process transport that runs commands through the local shell.
 ///
 /// This is the conformance suite's fast path, and it is genuinely useful beyond
@@ -238,6 +488,16 @@ pub struct Chunk {
 /// It is not a substitute for the real thing. It cannot produce a partition, a
 /// reboot, or an authentication failure, which is exactly why the design
 /// insists a containerized sshd passes the same suite.
+///
+/// Every command runs with its own `TMPDIR` rather than the one this process
+/// inherited. A supervised run keeps its markers in
+/// `${TMPDIR:-/tmp}/spacedeck-<uid>/`, and a stand-in "host" that is
+/// really this account on this machine would otherwise create, write and
+/// race over the operator's own supervision directory every time a test
+/// suite ran — and a test that plants a hostile directory there would plant
+/// it for the operator. The directory is made on first use, shared by clones,
+/// and removed when the last clone is dropped; [`Self::with_tmpdir`] names one
+/// explicitly instead.
 #[derive(Debug, Clone, Default)]
 pub struct LocalTransport {
     /// Hosts that should behave as though unreachable, by inventory name.
@@ -245,6 +505,46 @@ pub struct LocalTransport {
     /// Lets a test exercise partial failure — the case the CLI's exit-code
     /// contract exists for — without unplugging anything.
     pub unreachable: Vec<String>,
+    /// The `TMPDIR` every command runs with, when the caller chose one.
+    ///
+    /// `None` uses a private directory this transport creates and removes. A
+    /// chosen directory is the caller's and is never removed.
+    pub tmpdir: Option<std::path::PathBuf>,
+    /// The private directory used when [`Self::tmpdir`] is `None`.
+    scratch: std::sync::Arc<std::sync::OnceLock<Option<ScratchTmp>>>,
+}
+
+/// A private temporary directory removed when its last owner is dropped.
+#[derive(Debug)]
+struct ScratchTmp(std::path::PathBuf);
+
+impl ScratchTmp {
+    /// Creates a fresh mode-0700 directory under the process's temporary
+    /// directory, or `None` when that is impossible.
+    fn create() -> Option<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        let path = std::env::temp_dir().join(format!(
+            "spacedeck-local-transport-{}-{nanos}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&path).ok()?;
+        Some(Self(path))
+    }
+}
+
+impl Drop for ScratchTmp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 impl LocalTransport {
@@ -260,6 +560,29 @@ impl LocalTransport {
         self.unreachable.push(host.into());
         self
     }
+
+    /// Runs every command with `TMPDIR` set to `path`.
+    ///
+    /// For a test that shapes the temporary directory a target sees — a
+    /// planted or loose supervision directory, say. The directory is not
+    /// created or removed here.
+    #[must_use]
+    pub fn with_tmpdir(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.tmpdir = Some(path.into());
+        self
+    }
+
+    /// The `TMPDIR` a command runs with, when one could be arranged.
+    fn command_tmpdir(&self) -> Option<&std::path::Path> {
+        match &self.tmpdir {
+            Some(path) => Some(path),
+            None => self
+                .scratch
+                .get_or_init(ScratchTmp::create)
+                .as_ref()
+                .map(|scratch| scratch.0.as_path()),
+        }
+    }
 }
 
 impl Transport for LocalTransport {
@@ -268,6 +591,50 @@ impl Transport for LocalTransport {
         host: &'a Host,
         command: &'a str,
         stdin: Option<&'a [u8]>,
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        self.exec_limited(host, command, stdin, OUTPUT_CEILING_BYTES)
+    }
+
+    fn exec_with_limit<'a>(
+        &'a self,
+        host: &'a Host,
+        command: &'a str,
+        stdin: Option<&'a [u8]>,
+        max_bytes: usize,
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        self.exec_limited(host, command, stdin, max_bytes)
+    }
+
+    fn exec_streaming_with_limit<'a>(
+        &'a self,
+        host: &'a Host,
+        command: &'a str,
+        stdin: Option<&'a [u8]>,
+        chunks: tokio::sync::mpsc::Sender<Chunk>,
+        max_bytes: usize,
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        Box::pin(async move {
+            let outcome = self.exec_limited(host, command, stdin, max_bytes).await?;
+            for (stream, text) in [
+                (crate::contract::Stream::Stdout, &outcome.stdout),
+                (crate::contract::Stream::Stderr, &outcome.stderr),
+            ] {
+                if !text.is_empty() {
+                    send_bounded_chunks(&chunks, stream, text).await;
+                }
+            }
+            Ok(outcome)
+        })
+    }
+}
+
+impl LocalTransport {
+    fn exec_limited<'a>(
+        &'a self,
+        host: &'a Host,
+        command: &'a str,
+        stdin: Option<&'a [u8]>,
+        max_bytes: usize,
     ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         Box::pin(async move {
             if self.unreachable.iter().any(|h| h == &host.name) {
@@ -280,9 +647,12 @@ impl Transport for LocalTransport {
             // `sh -c` here stands in for the login shell an SSH exec would go
             // through, so the wire command is parsed by a shell exactly as it
             // would be on a target.
-            let mut child = Command::new("/bin/sh")
-                .arg("-c")
-                .arg(command)
+            let mut child = Command::new("/bin/sh");
+            child.arg("-c").arg(command);
+            if let Some(tmpdir) = self.command_tmpdir() {
+                child.env("TMPDIR", tmpdir);
+            }
+            let mut child = child
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
@@ -294,25 +664,64 @@ impl Transport for LocalTransport {
 
             if let Some(mut pipe) = child.stdin.take() {
                 if let Some(bytes) = stdin {
-                    let _ = pipe.write_all(bytes).await;
+                    // The environment payload, including any secrets, travels
+                    // here and nowhere else. A failed or partial write
+                    // leaves the child's read loop at EOF before its
+                    // terminator, so it would run with some or none of its
+                    // secrets and exit 0. The child already exists, so this
+                    // is `PostSpawnFailed`: never a silent success and
+                    // never a retry that starts a second copy.
+                    pipe.write_all(bytes)
+                        .await
+                        .map_err(|e| TransportError::PostSpawnFailed {
+                            host: host.name.clone(),
+                            message: format!("could not send the environment payload: {e}"),
+                        })?;
                 }
                 drop(pipe);
             }
 
-            let output =
-                child
-                    .wait_with_output()
-                    .await
-                    .map_err(|e| TransportError::ExecFailed {
-                        host: host.name.clone(),
-                        message: e.to_string(),
-                    })?;
+            // From here on the child exists. A failure is `PostSpawnFailed`,
+            // never `ExecFailed`: the command may be running, and a caller
+            // that read this as "never started" would retry it.
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| TransportError::PostSpawnFailed {
+                    host: host.name.clone(),
+                    message: "local stdout pipe was not available".to_owned(),
+                })?;
+            let stderr = child
+                .stderr
+                .take()
+                .ok_or_else(|| TransportError::PostSpawnFailed {
+                    host: host.name.clone(),
+                    message: "local stderr pipe was not available".to_owned(),
+                })?;
+            // Read both pipes together. Reading one to EOF first can deadlock
+            // when the child fills the other pipe, while `wait_with_output`
+            // would retain an unbounded copy of both streams.
+            let (stdout, stderr) = tokio::try_join!(
+                read_bounded(stdout, max_bytes),
+                read_bounded(stderr, max_bytes),
+            )
+            .map_err(|error| TransportError::PostSpawnFailed {
+                host: host.name.clone(),
+                message: error.to_string(),
+            })?;
+            let status = child
+                .wait()
+                .await
+                .map_err(|e| TransportError::PostSpawnFailed {
+                    host: host.name.clone(),
+                    message: e.to_string(),
+                })?;
 
             Ok(ExecOutcome {
-                exit: output.status.code(),
-                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-                truncated: false,
+                exit: status.code(),
+                stdout: String::from_utf8_lossy(&stdout.0).into_owned(),
+                stderr: String::from_utf8_lossy(&stderr.0).into_owned(),
+                truncated: stdout.1 || stderr.1,
             })
         })
     }
@@ -376,6 +785,22 @@ mod retry_tests {
             message: "no channel".to_owned(),
         }
         .is_retryable());
+    }
+
+    /// A failure after the child exists says so, names its host and is
+    /// never retried, because the command may be running right now.
+    #[test]
+    fn a_post_spawn_failure_is_named_and_never_retried() {
+        let error = TransportError::PostSpawnFailed {
+            host: "nova".to_owned(),
+            message: "local stdout pipe was not available".to_owned(),
+        };
+        assert!(!error.is_retryable());
+        assert_eq!(error.host(), "nova");
+        assert_eq!(
+            error.to_string(),
+            "nova: command started but the transport failed afterwards: local stdout pipe was not available"
+        );
     }
 }
 
@@ -478,6 +903,28 @@ mod tests {
 
     conformance_suite!(local_transport, LocalTransport::new());
 
+    /// On the local transport: a command that closes its
+    /// stdin before the environment payload has been written makes the write
+    /// fail with `EPIPE`. That must surface as `PostSpawnFailed`, not as a
+    /// command that ran with a truncated environment and reported success.
+    #[tokio::test]
+    async fn a_failed_environment_write_is_a_post_spawn_failure() {
+        let t = LocalTransport::new();
+        // Larger than any pipe buffer, so the write cannot complete before
+        // the reader is gone.
+        let payload = vec![b'x'; 8 * 1024 * 1024];
+        let err = t
+            .exec(&host("h"), "exec 0<&-; exit 0", Some(&payload))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, TransportError::PostSpawnFailed { host, message }
+                if host == "h" && message.contains("environment payload")),
+            "{err}"
+        );
+        assert!(!err.is_retryable());
+    }
+
     #[tokio::test]
     async fn an_unreachable_host_is_a_transport_error_not_a_failed_command() {
         let t = LocalTransport::new().with_unreachable("down");
@@ -493,5 +940,15 @@ mod tests {
             message: "no key".to_owned(),
         };
         assert!(!err.is_retryable());
+    }
+
+    #[test]
+    fn default_approval_identity_is_the_typed_host_projection() {
+        let host = host("h");
+        let expected = serde_json::to_value(&host).unwrap();
+        assert_eq!(
+            LocalTransport::new().approval_identity(&host).unwrap(),
+            expected
+        );
     }
 }

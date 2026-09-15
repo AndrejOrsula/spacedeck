@@ -12,6 +12,8 @@ use clap::Args;
 use spacedeck::contract::ExitCode;
 use spacedeck::doctor::{Check, Verdict};
 
+use crate::error::CliError;
+
 /// Arguments for `doctor`.
 #[derive(Debug, Args)]
 pub struct DoctorArgs {
@@ -22,7 +24,7 @@ pub struct DoctorArgs {
     no_probe: bool,
 }
 
-type Loaded = Result<(spacedeck::Config, spacedeck::Inventory), String>;
+type Loaded = Result<(spacedeck::Config, spacedeck::Inventory), CliError>;
 
 /// Runs every check and prints the report.
 ///
@@ -30,7 +32,7 @@ type Loaded = Result<(spacedeck::Config, spacedeck::Inventory), String>;
 ///
 /// Never for a finding — a finding is a line — and only when the report
 /// itself cannot be rendered.
-pub(crate) async fn run(cli: &crate::Cli, args: &DoctorArgs) -> Result<ExitCode, String> {
+pub(crate) async fn run(cli: &crate::Cli, args: &DoctorArgs) -> Result<ExitCode, CliError> {
     let loaded = crate::load(cli);
     let config = loaded.as_ref().ok().map(|(config, _)| config);
     let mut checks = vec![config_check(cli, &loaded)];
@@ -101,8 +103,29 @@ fn config_check(cli: &crate::Cli, loaded: &Loaded) -> Check {
                 config.sync.len()
             ),
         ),
-        Err(message) => {
-            let first = message.lines().next().unwrap_or_default();
+        // No inventory yet is the first-run state, not a broken machine: a
+        // warning, with the command that makes one. `doctor` is the verb a
+        // newcomer runs to find out what is missing, and scoring the absence
+        // as `fail` gave it exit 3 — the code 04 reserves for work that
+        // started and failed everywhere — while every other check on the
+        // screen still answered. A file that exists and does not parse stays
+        // `fail`: nothing that needs the inventory can work with it.
+        Err(error) if error.code == Some(spacedeck::contract::ErrorCode::NotFound) => {
+            let config_flag = cli
+                .config
+                .as_ref()
+                .map(|p| format!(" --config {}", p.display()))
+                .unwrap_or_default();
+            Check::warn(
+                "config",
+                format!(
+                    "{path}: no inventory yet; `spacedeck{config_flag} config init` proposes \
+                     one from ~/.ssh/config"
+                ),
+            )
+        }
+        Err(error) => {
+            let first = error.message.lines().next().unwrap_or_default();
             Check::fail("config", format!("{path}: {first}"))
         }
     }

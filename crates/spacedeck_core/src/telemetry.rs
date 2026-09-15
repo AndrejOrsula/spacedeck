@@ -26,8 +26,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::inventory::Host;
 #[cfg(feature = "system")]
-use crate::render::WireCommand;
-#[cfg(feature = "system")]
 use crate::transport::Transport;
 
 /// The telemetry probe, as POSIX `sh`.
@@ -45,13 +43,39 @@ df -P -k "$HOME" 2>/dev/null | tail -1 | awk '{print "disk_total="$2; print "dis
 # lines here, not a change to the sampler or the parser. Both emit the same
 # `gpu=index, name, total, used, util, temp` shape, so the parser never learns
 # what made a line.
+# A GPU tool is the one read here that can block for ever — a faulted driver
+# hangs `nvidia-smi` in the kernel — so it runs under `timeout` when a deadline
+# was set (`sample_script`; unset, it is 0) and the target's `timeout` takes
+# the plain `timeout N cmd` spelling. That is probed by running it once, not by
+# `command -v`: BusyBox before 1.30 only accepts `timeout -t N`, and the
+# numeric spelling there exits without running the tool, which read as a host
+# with no GPUs. `-k` adds a KILL after a grace for a tool that ignores TERM,
+# only where it is understood. Probed here, at top level, because `gpu_tool`
+# runs in pipelines and command substitutions whose assignments do not survive.
+gpu_timeout=
+if [ "${gpu_deadline:-0}" -gt 0 ] && command -v nvidia-smi >/dev/null 2>&1; then
+  if timeout 1 true >/dev/null 2>&1; then
+    if timeout -k 1 1 true >/dev/null 2>&1; then
+      gpu_timeout=kill
+    else
+      gpu_timeout=plain
+    fi
+  fi
+fi
+gpu_tool() {
+  case "$gpu_timeout" in
+    kill) timeout -k 5 "$gpu_deadline" "$@" ;;
+    plain) timeout "$gpu_deadline" "$@" ;;
+    *) "$@" ;;
+  esac
+}
 if command -v nvidia-smi >/dev/null 2>&1; then
-  nvidia-smi --query-gpu=index,name,memory.total,memory.used,utilization.gpu,temperature.gpu,uuid --format=csv,noheader,nounits 2>/dev/null | sed 's/^/gpu=/'
+  gpu_tool nvidia-smi --query-gpu=index,name,memory.total,memory.used,utilization.gpu,temperature.gpu,uuid --format=csv,noheader,nounits 2>/dev/null | sed 's/^/gpu=/'
   # The compute processes, and then one `ps` for every pid at once. Who holds a
   # card is the question `strict_gpu` answers mechanically and nobody could ask
   # by name; the driver knows the pid and the memory, and only the host
   # knows whose process it is.
-  apps=$(nvidia-smi --query-compute-apps=gpu_uuid,pid,used_gpu_memory,process_name --format=csv,noheader,nounits 2>/dev/null)
+  apps=$(gpu_tool nvidia-smi --query-compute-apps=gpu_uuid,pid,used_gpu_memory,process_name --format=csv,noheader,nounits 2>/dev/null)
   echo "gpu_procs=$(printf '%s' "$apps" | grep -c .)"
   pids=$(printf '%s\n' "$apps" | awk -F, 'NF>1 {gsub(/ /,"",$2); if ($2 != "") print $2}' | tr '\n' ',' | sed 's/,$//')
   if [ -n "$pids" ]; then
@@ -82,6 +106,78 @@ pub fn gpu_tool_is_readable(tool: &str) -> bool {
         .iter()
         .find(|(name, _)| *name == tool)
         .is_some_and(|(_, readable)| *readable)
+}
+
+/// How long a telemetry probe may take by default before its host is reported
+/// unreachable. The source of `defaults.telemetry_timeout`'s default.
+///
+/// Sixty seconds so that the dial and key exchange of a cold connection
+/// through a `ProxyJump` bastion with the default connect and handshake bounds
+/// (50 s) fit, and a default configuration with a jump host is not warned
+/// about by `config check`; a wedged probe is still reported within a minute.
+pub const DEFAULT_PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Maximum number of synchronous filesystem operations admitted to the
+/// blocking pool by default.
+#[cfg(feature = "system")]
+pub const DEFAULT_BLOCKING_READS: usize = 32;
+
+/// Shared admission for synchronous filesystem work started from async code.
+///
+/// `spawn_blocking` moves a closure off the runtime worker, but its submission
+/// queue is otherwise unbounded. Every owner of a sampler or a local state
+/// reader should share one of these so ring writes, history reads and plan
+/// scans consume the same finite budget. The permit lives in the blocking
+/// closure after dispatch; dropping the caller future therefore cannot return
+/// a slot while detached work still uses it.
+#[cfg(feature = "system")]
+#[derive(Debug, Clone)]
+pub struct BlockingAdmission {
+    permits: Arc<tokio::sync::Semaphore>,
+}
+
+#[cfg(feature = "system")]
+impl BlockingAdmission {
+    /// Creates an admission gate with `limit` permits. Zero is treated as one
+    /// so a malformed configuration cannot make all progress impossible.
+    #[must_use]
+    pub fn new(limit: usize) -> Self {
+        Self {
+            permits: Arc::new(tokio::sync::Semaphore::new(limit.max(1))),
+        }
+    }
+
+    /// Runs synchronous work on Tokio's blocking pool when a permit is free.
+    ///
+    /// A full gate is reported immediately rather than queued. Once a closure
+    /// is dispatched, its permit is owned by that closure until it returns,
+    /// including when the async caller is cancelled and drops its join handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns an admission message when the finite budget is full, or the
+    /// join error when the blocking task panics or the runtime shuts down.
+    pub async fn run<T, F>(&self, operation: F) -> Result<T, String>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let permit = Arc::clone(&self.permits)
+            .try_acquire_owned()
+            .map_err(|_| "blocking read admission is full".to_owned())?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            operation()
+        })
+        .await
+        .map_err(|error| error.to_string())
+    }
+
+    /// Returns the number of permits not held by dispatched blocking work.
+    #[must_use]
+    pub fn available(&self) -> usize {
+        self.permits.available_permits()
+    }
 }
 
 /// One GPU's state.
@@ -385,7 +481,7 @@ impl HostSample {
 #[derive(Debug)]
 pub struct Sampler {
     ttl: Duration,
-    cache: Mutex<HashMap<String, (Instant, HostSample)>>,
+    cache: Mutex<HashMap<String, (Host, Instant, HostSample)>>,
     /// Where fresh samples are kept after they have been served, when a ring
     /// was attached. A cached answer is not recorded again: the ring is a
     /// record of probes, not of reads.
@@ -401,6 +497,12 @@ pub struct Sampler {
     /// sentence true). The waiter re-reads the cache after its turn, so it
     /// takes the first probe's answer instead of taking its own.
     in_flight: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Shared admission for synchronous ring writes. Owners that also read
+    /// local state can provide the same gate to keep one process-wide budget.
+    blocking: BlockingAdmission,
+    /// How long one host's probe may take before it is reported unreachable;
+    /// zero waits for ever. See [`Sampler::with_deadline`].
+    deadline: Duration,
 }
 
 #[cfg(feature = "system")]
@@ -413,7 +515,16 @@ impl Sampler {
             cache: Mutex::new(HashMap::new()),
             ring: None,
             in_flight: Mutex::new(HashMap::new()),
+            blocking: BlockingAdmission::new(DEFAULT_BLOCKING_READS),
+            deadline: DEFAULT_PROBE_DEADLINE,
         }
+    }
+
+    /// Bounds how long one host's probe may take; zero means unbounded.
+    #[must_use]
+    pub fn with_deadline(mut self, deadline: Duration) -> Self {
+        self.deadline = deadline;
+        self
     }
 
     /// Keeps every fresh sample in `ring`, and the sweep summary beside it.
@@ -424,6 +535,13 @@ impl Sampler {
     #[must_use]
     pub fn with_ring(mut self, ring: Option<crate::ring::Ring>) -> Self {
         self.ring = ring;
+        self
+    }
+
+    /// Shares a bounded blocking-work gate with the sampler owner.
+    #[must_use]
+    pub fn with_blocking_admission(mut self, blocking: BlockingAdmission) -> Self {
+        self.blocking = blocking;
         self
     }
 
@@ -474,14 +592,13 @@ impl Sampler {
         use tokio::sync::Semaphore;
 
         let permits = Arc::new(Semaphore::new(max_concurrent.max(1)));
-        let wire = WireCommand::default();
-        let command = wire.render(SAMPLE_SCRIPT);
+        let command = crate::capability::bootstrap_wire_command(&sample_script(self.deadline));
 
         let tasks = hosts.iter().enumerate().map(|(index, host)| {
             let permits = Arc::clone(&permits);
             let command = command.clone();
             async move {
-                if let Some(cached) = self.cached(&host.name) {
+                if let Some(cached) = self.cached(host) {
                     return (index, cached);
                 }
                 // The turnstile is taken before the permit, so a second asker
@@ -489,22 +606,59 @@ impl Sampler {
                 // would only use to repeat it.
                 let turnstile = self.turnstile(&host.name);
                 let _turn = turnstile.lock().await;
-                if let Some(cached) = self.cached(&host.name) {
+                if let Some(cached) = self.cached(host) {
                     return (index, cached);
                 }
                 let _permit = permits.acquire().await;
-                let sample = match transport.exec(host, &command, None).await {
-                    Ok(out) => HostSample::parse(host, &out.stdout),
-                    Err(e) => HostSample::unreachable(host, e.to_string()),
+                // The deadline bounds the exec alone — not the wait for the
+                // turnstile or the permit, each of which is held only by a
+                // probe under the same deadline. When it elapses the exec future is
+                // dropped here, and with it the turnstile and the permit, so
+                // the stalled host costs later callers nothing beyond the one
+                // verdict cached below.
+                let probe = transport.exec(host, &command, None);
+                let answered = if self.deadline.is_zero() {
+                    Some(probe.await)
+                } else {
+                    tokio::time::timeout(self.deadline, probe).await.ok()
                 };
-                self.store(&sample);
+                let sample = match answered {
+                    // Stored for the TTL and kept in the ring like any other
+                    // unreachable verdict. Not caching it would make every
+                    // refresh of every face pay the whole deadline again
+                    // against a host that has just shown it will not answer,
+                    // which is the stampede the cache exists to prevent; the
+                    // TTL is seconds, so a host that recovers is seen on the
+                    // next sweep after it.
+                    None => HostSample::unreachable(
+                        host,
+                        format!(
+                            "telemetry probe did not answer within {}",
+                            display_duration(self.deadline)
+                        ),
+                    ),
+                    Some(Ok(out)) if out.exit == Some(0) && !out.truncated => {
+                        HostSample::parse(host, &out.stdout)
+                    }
+                    Some(Ok(out)) => HostSample::unreachable(
+                        host,
+                        format!(
+                            "telemetry probe did not complete: exit={}, truncated={}",
+                            out.exit
+                                .map_or_else(|| "missing".to_owned(), |exit| exit.to_string()),
+                            out.truncated
+                        ),
+                    ),
+                    Some(Err(e)) => HostSample::unreachable(host, e.to_string()),
+                };
+                self.store(host, &sample);
                 if let Some(ring) = self.ring.clone() {
                     // Off the async worker: the append may compact, and the
                     // state root can be a slow or networked `$HOME` —
                     // which is a stalled runtime thread rather than a slow
                     // write.
                     let recorded = sample.clone();
-                    let _ = tokio::task::spawn_blocking(move || ring.record(&recorded)).await;
+                    let _ = self.blocking.run(move || ring.record(&recorded)).await;
                 }
                 (index, sample)
             }
@@ -523,7 +677,10 @@ impl Sampler {
         let samples: Vec<HostSample> = done.into_iter().flatten().collect();
         if let Some(ring) = self.ring.clone() {
             let summary = crate::ring::SweepSummary::of(&samples, crate::ring::now_unix_ms());
-            let _ = tokio::task::spawn_blocking(move || ring.write_summary(&summary)).await;
+            let _ = self
+                .blocking
+                .run(move || ring.write_summary(&summary))
+                .await;
         }
         samples
     }
@@ -542,11 +699,11 @@ impl Sampler {
         Arc::clone(in_flight.entry(host.to_owned()).or_default())
     }
 
-    fn cached(&self, host: &str) -> Option<HostSample> {
+    fn cached(&self, host: &Host) -> Option<HostSample> {
         let cache = self.cache.lock().ok()?;
-        let (at, sample) = cache.get(host)?;
+        let (sampled_host, at, sample) = cache.get(&host.name)?;
         let age = at.elapsed();
-        if age > self.ttl {
+        if sampled_host != host || age > self.ttl {
             return None;
         }
         let mut sample = sample.clone();
@@ -554,9 +711,12 @@ impl Sampler {
         Some(sample)
     }
 
-    fn store(&self, sample: &HostSample) {
+    fn store(&self, host: &Host, sample: &HostSample) {
         if let Ok(mut cache) = self.cache.lock() {
-            cache.insert(sample.host.clone(), (Instant::now(), sample.clone()));
+            cache.insert(
+                sample.host.clone(),
+                (host.clone(), Instant::now(), sample.clone()),
+            );
         }
     }
 
@@ -566,6 +726,50 @@ impl Sampler {
             cache.clear();
         }
     }
+}
+
+/// A probe deadline as the configuration spells it: `30s`, `250ms`.
+#[cfg(feature = "system")]
+pub(crate) fn display_duration(deadline: Duration) -> String {
+    let ms = deadline.as_millis();
+    if ms.is_multiple_of(1000) {
+        format!("{}s", ms / 1000)
+    } else {
+        format!("{ms}ms")
+    }
+}
+
+/// The probe script with its GPU tools bounded on the target by `deadline`.
+///
+/// The client's deadline ends the wait, and that is what keeps every face
+/// responsive; a wedged `nvidia-smi` may still be running on the target after
+/// it, because nothing on a channel without a terminal sends it a hangup.
+/// `timeout(1)` sends it TERM at the same bound, and KILL a grace later where
+/// the target's `timeout` understands `-k`, so a tool that is merely slow or
+/// ignores TERM does not pile up one process per sweep. It cannot promise
+/// more than that: a driver fault that leaves the tool in uninterruptible
+/// kernel sleep survives TERM and KILL alike, and such a process stays until
+/// the driver lets go whatever the target-side bound says.
+///
+/// The target's `timeout` is used only after it has been seen to run the
+/// plain `timeout N cmd` spelling — GNU coreutils, `BusyBox` 1.30 and later
+/// and `FreeBSD` do; `BusyBox` before 1.30 wants `-t N`, and stock macOS has
+/// none — and a host where it does not runs the tool unbounded, as before,
+/// rather than not at all.
+///
+/// The target's clock starts after the connection is up, so its bound fires
+/// after the client has already reported the host; it is cleanup, not the
+/// verdict. Whole seconds, rounded up, because `BusyBox` `timeout` takes no
+/// fraction. A zero deadline sets no bound on either side, and the script's
+/// output is the same in every case.
+#[must_use]
+pub fn sample_script(deadline: std::time::Duration) -> String {
+    let secs = if deadline.is_zero() {
+        0
+    } else {
+        deadline.as_secs() + u64::from(deadline.subsec_nanos() > 0)
+    };
+    format!("gpu_deadline={secs}{SAMPLE_SCRIPT}")
 }
 
 #[cfg(test)]
@@ -800,6 +1004,132 @@ gpu_procs=0
         }
     }
 
+    /// A transport whose probe of the host named `stalled` never answers, the
+    /// way `nvidia-smi` does on a GPU whose driver has faulted, while every
+    /// other host answers at once.
+    #[cfg(feature = "system")]
+    #[derive(Debug, Default)]
+    struct StallingTransport {
+        probes: std::sync::atomic::AtomicUsize,
+    }
+
+    #[cfg(feature = "system")]
+    impl crate::transport::Transport for StallingTransport {
+        fn exec<'a>(
+            &'a self,
+            host: &'a Host,
+            _command: &'a str,
+            _stdin: Option<&'a [u8]>,
+        ) -> futures::future::BoxFuture<
+            'a,
+            Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
+        > {
+            Box::pin(async move {
+                self.probes
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if host.name == "stalled" {
+                    futures::future::pending::<()>().await;
+                }
+                Ok(crate::transport::ExecOutcome {
+                    exit: Some(0),
+                    stdout: "uptime=1\n".to_owned(),
+                    stderr: String::new(),
+                    truncated: false,
+                })
+            })
+        }
+    }
+
+    #[cfg(feature = "system")]
+    #[tokio::test]
+    async fn a_probe_that_never_answers_is_unreachable_at_its_deadline() {
+        // A wedged driver used to hang the whole sweep, and every row
+        // with it, for as long as the driver stayed wedged.
+        let sampler =
+            Sampler::new(Duration::from_secs(60)).with_deadline(Duration::from_millis(200));
+        let transport = StallingTransport::default();
+        let hosts = [host("stalled", 1, 1), host("healthy", 1, 0)];
+        let started = std::time::Instant::now();
+        let taken = tokio::time::timeout(
+            Duration::from_secs(5),
+            sampler.sample(&transport, &hosts, 4),
+        )
+        .await
+        .expect("the sweep must end at the probe deadline, not wait for the host");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(taken[0].host, "stalled");
+        assert!(!taken[0].reachable);
+        let reason = taken[0].error.as_deref().unwrap();
+        assert!(reason.contains("did not answer within 200ms"), "{reason}");
+        assert_eq!(taken[1].host, "healthy");
+        assert!(taken[1].reachable, "{:?}", taken[1].error);
+        assert_eq!(taken[1].uptime_s, Some(1));
+    }
+
+    #[cfg(feature = "system")]
+    #[tokio::test]
+    async fn a_second_caller_is_not_held_behind_a_stalled_probe() {
+        // The turnstile is held for the probe, so a probe with no end queued
+        // every later caller behind it. Both callers finish at the deadline,
+        // and the second takes the first's verdict rather than repeating it.
+        let sampler =
+            Sampler::new(Duration::from_secs(60)).with_deadline(Duration::from_millis(200));
+        let transport = StallingTransport::default();
+        let hosts = [host("stalled", 1, 1), host("healthy", 1, 0)];
+        let started = std::time::Instant::now();
+        let (first, second) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                sampler.sample(&transport, &hosts, 4),
+                sampler.sample(&transport, &hosts, 4)
+            )
+        })
+        .await
+        .expect("a concurrent caller must not queue behind a stalled probe");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        for taken in [&first, &second] {
+            assert!(!taken[0].reachable);
+            assert!(taken[1].reachable);
+        }
+        assert_eq!(
+            transport.probes.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the timed-out verdict is cached like any other unreachable sample"
+        );
+        // And a later caller inside the TTL is answered at once from cache.
+        let again = tokio::time::timeout(
+            Duration::from_millis(100),
+            sampler.sample(&transport, &hosts, 4),
+        )
+        .await
+        .expect("a cached timeout is served without probing again");
+        assert!(!again[0].reachable);
+    }
+
+    #[cfg(feature = "system")]
+    #[tokio::test]
+    async fn a_zero_deadline_waits_for_the_probe_as_before() {
+        let sampler = Sampler::new(Duration::ZERO).with_deadline(Duration::ZERO);
+        let transport = StallingTransport::default();
+        let hosts = [host("stalled", 1, 1)];
+        let outcome = tokio::time::timeout(
+            Duration::from_millis(300),
+            sampler.sample(&transport, &hosts, 4),
+        )
+        .await;
+        assert!(
+            outcome.is_err(),
+            "zero is unbounded, so the probe is still pending"
+        );
+    }
+
     #[cfg(feature = "system")]
     #[tokio::test]
     async fn two_sweeps_that_overlap_cost_one_probe_per_host() {
@@ -822,6 +1152,83 @@ gpu_procs=0
             2,
             "two hosts, two probes, however many faces asked"
         );
+    }
+
+    #[cfg(feature = "system")]
+    #[tokio::test]
+    async fn changing_a_hosts_destination_invalidates_its_sample() {
+        let sampler = Sampler::new(Duration::from_secs(60));
+        let transport = CountingTransport::default();
+        let mut target = host("alpha", 1, 0);
+        let first = sampler
+            .sample(&transport, std::slice::from_ref(&target), 1)
+            .await;
+        assert_eq!(first[0].slots, 1);
+        target.addr = "replacement.example".to_owned();
+        target.slots = 3;
+        let second = sampler
+            .sample(&transport, std::slice::from_ref(&target), 1)
+            .await;
+        assert_eq!(second[0].slots, 3);
+        assert_eq!(
+            transport.probes.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "a reused inventory alias must query its new destination"
+        );
+    }
+
+    #[cfg(feature = "system")]
+    #[tokio::test]
+    async fn blocking_admission_rejects_full_work_and_holds_permit_after_cancel() {
+        let admission = BlockingAdmission::new(1);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let finished = Arc::new(tokio::sync::Notify::new());
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let first = tokio::spawn({
+            let admission = admission.clone();
+            let started = Arc::clone(&started);
+            let finished = Arc::clone(&finished);
+            async move {
+                admission
+                    .run(move || {
+                        started.notify_one();
+                        release_rx.recv().expect("test release");
+                        finished.notify_one();
+                    })
+                    .await
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(1), started.notified())
+            .await
+            .expect("blocking operation started");
+        assert_eq!(admission.available(), 0);
+        assert_eq!(
+            admission.run(|| 7_u8).await.unwrap_err(),
+            "blocking read admission is full"
+        );
+
+        first.abort();
+        tokio::task::yield_now().await;
+        assert_eq!(
+            admission.available(),
+            0,
+            "cancelling the caller cannot release a permit held by detached work"
+        );
+
+        release_tx.send(()).expect("test release receiver");
+        tokio::time::timeout(Duration::from_secs(1), finished.notified())
+            .await
+            .expect("blocking operation finished");
+        // The operation notifies before its enclosing blocking closure drops
+        // the permit. Wait for that release rather than racing its destructor.
+        let permit = tokio::time::timeout(Duration::from_secs(1), admission.permits.acquire())
+            .await
+            .expect("blocking closure released its permit")
+            .expect("admission remains open");
+        drop(permit);
+        assert_eq!(admission.available(), 1);
     }
 
     #[cfg(feature = "system")]

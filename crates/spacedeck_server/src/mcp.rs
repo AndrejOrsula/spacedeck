@@ -19,26 +19,14 @@
 //! do is show an agent that somebody is already working on a host before it
 //! asks for that host's GPUs.
 //!
-//! # `watch`, which is named in the MCP spec and is not here
+//! # Interactive watches
 //!
-//! Absent rather than stubbed, and the reason is a real one rather than
-//! unfinished work. Supervision is a property of a live client: the
-//! thing that enforces `on_worker_exit` is a process watching the ranks, and
-//! over `mcp --stdio` that process is this one — it ends when the conversation
-//! does. A `watch` tool could return immediately having attached nothing, which
-//! would be a lie, or block the tool call for the gang's lifetime, which is not
-//! a shape a tool call has.
-//!
-//! What is here instead is honesty at the point of asking: `job_status` with a
-//! `gang_id` reports `supervision: "unsupervised"`, because that is what a gang
-//! launched from here is. `spacedeck watch <gang-id>` from a shell — inside a
-//! session on an always-on host — is the thing that supervises one, and it is
-//! the same core underneath.
-//!
-//! The gang lifecycle events 05 sketches (`gang_up`, `worker_exited`,
-//! `gang_failed`) belong to that same missing subscription and are absent for
-//! the same reason. A tool that exists and does nothing is worse for an agent
-//! than one that is missing, because absence is discoverable and a lie is not.
+//! `watch_start` admits a client-owned sync or gang operation after the shared
+//! plan/confirm rail captures its effective inputs. `watch_status` returns a
+//! bounded event cursor, while `watch_heartbeat` and `watch_stop` require the
+//! same private control identity. A disconnected client can let its lease
+//! expire; gang ranks remain target-owned and become `unsupervised` rather than
+//! being killed because the MCP conversation ended.
 
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::model::{
@@ -58,6 +46,33 @@ use spacedeck::schedule::{self};
 use crate::answers;
 use crate::state::{FaceError, Spacedeck};
 
+const MAX_PENDING_PLANS: usize = 32;
+const SAFETY_CAPABILITY: &str = "spacedeck/safety";
+
+/// The machine-readable safety contract carried by the MCP initialize result.
+///
+/// Keep this object byte-for-byte equivalent in meaning to the REST
+/// `/api/v1/capabilities` answer. Instructions are useful to a human, but an
+/// agent must be able to reject an old server from the handshake alone.
+fn safety_capability() -> rmcp::model::JsonObject {
+    let mut features = serde_json::Map::new();
+    features.insert("plan_only".to_owned(), Value::Bool(true));
+    features.insert("narrowed_sync".to_owned(), Value::Bool(true));
+    features.insert("safe_plan_summaries".to_owned(), Value::Bool(true));
+    features.insert("typed_mutations".to_owned(), Value::Bool(true));
+    features.insert("interactive_watches".to_owned(), Value::Bool(true));
+
+    let mut capability = serde_json::Map::new();
+    capability.insert("schema".to_owned(), json!(answers::schema()));
+    capability.insert("api_version".to_owned(), json!(answers::API_VERSION));
+    capability.insert(
+        "approval_version".to_owned(),
+        json!(answers::APPROVAL_VERSION),
+    );
+    capability.insert("features".to_owned(), Value::Object(features));
+    capability
+}
+
 impl From<FaceError> for ErrorData {
     fn from(error: FaceError) -> Self {
         // The code travels in the error's `data`, which is the only field of a
@@ -70,18 +85,54 @@ impl From<FaceError> for ErrorData {
     }
 }
 
+/// Lists `on` beside `hosts` in a read tool's published input schema.
+///
+/// `on` is the command line's spelling and REST's query alias, and the read
+/// tools accept it through `#[serde(alias)]` — which `schemars` does not
+/// publish, so an agent reading `tools/list` could not know it was accepted.
+/// Listed rather than hidden: an argument a tool accepts is one
+/// its schema names. Giving both is refused as a duplicate field.
+fn list_on_alias(schema: &mut schemars::Schema) {
+    if let Some(properties) = schema
+        .get_mut("properties")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        if properties.contains_key("hosts") {
+            properties.insert(
+                "on".to_owned(),
+                json!({
+                    "type": ["string", "null"],
+                    "description": "The same as `hosts`, as the command line spells it. Give one or the other.",
+                }),
+            );
+        }
+    }
+}
+
 /// `hosts` for the read-only tools.
+///
+/// Every read tool's arguments refuse a field they do not declare, as the
+/// mutating ones always have. A read that ignored one answered a
+/// different question: `job_status {"job": ...}`, a slip for `job_id`, came
+/// back as the active listing — an empty one reads as "my job is not
+/// running". The refusal names the fields that do exist.
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = list_on_alias)]
 pub struct HostsArgs {
     /// Host-set expression such as `@queues`, `queue[1-10]` or `%gpu!edge`.
     /// Defaults to every inventory host that is not tagged `no-exec`.
+    #[serde(alias = "on")]
     pub hosts: Option<String>,
 }
 
 /// Arguments for `gpus_idle`.
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = list_on_alias)]
 pub struct GpusIdleArgs {
     /// Host-set expression. Defaults to `@all`.
+    #[serde(alias = "on")]
     pub hosts: Option<String>,
     /// How far back to look, as a duration such as `30m`, `2h` or `1d`.
     /// Defaults to `1h`.
@@ -93,26 +144,74 @@ pub struct GpusIdleArgs {
 
 /// Arguments for `doctor`.
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct DoctorArgs {
     /// Probe every host as well, which costs one connection each. Defaults to
     /// true; false reports this machine only.
     pub probe: Option<bool>,
 }
 
+/// What the ledger totals by.
+///
+/// An enum in the schema rather than a string checked in the tool body: a value
+/// outside the set is then refused as input validation, the `isError` result a
+/// model reads and corrects, and the schema lists the three it may use.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum LedgerBy {
+    /// By manifest name.
+    #[default]
+    Manifest,
+    /// By the actor that placed the work.
+    Actor,
+    /// By host.
+    Host,
+}
+
+impl LedgerBy {
+    /// The wire word, as the answer's `by` echoes it.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Manifest => "manifest",
+            Self::Actor => "actor",
+            Self::Host => "host",
+        }
+    }
+}
+
+/// Which multiplexer a session peek asks, when a name exists in both.
+///
+/// An enum in the schema for the reason [`LedgerBy`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PeekBackend {
+    /// tmux.
+    Tmux,
+    /// zellij.
+    Zellij,
+}
+
 /// Arguments for `ledger`.
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct LedgerArgs {
     /// How many days back to total. Defaults to 30.
     pub days: Option<u32>,
     /// What to total by: `manifest`, `actor` or `host`. Defaults to
     /// `manifest`.
-    pub by: Option<String>,
+    pub by: Option<LedgerBy>,
 }
 
 /// Arguments for `free_slots`.
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = list_on_alias)]
 pub struct FreeSlotsArgs {
     /// Host-set expression. Defaults to `@all`.
+    #[serde(alias = "on")]
     pub hosts: Option<String>,
     /// Tags every candidate must carry, as bare names.
     pub require: Option<Vec<String>>,
@@ -127,6 +226,8 @@ pub struct FreeSlotsArgs {
 
 /// Arguments for `job_status`.
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = list_on_alias)]
 pub struct JobStatusArgs {
     /// One job. Omit to list what is active.
     pub job_id: Option<String>,
@@ -135,13 +236,17 @@ pub struct JobStatusArgs {
     /// Every rank of one gang, with its supervision state.
     pub gang_id: Option<String>,
     /// Host-set expression to search. Defaults to `@all`.
+    #[serde(alias = "on")]
     pub hosts: Option<String>,
 }
 
 /// Arguments for `list_sessions`.
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = list_on_alias)]
 pub struct ListSessionsArgs {
     /// Host-set expression to search. Defaults to `@all`.
+    #[serde(alias = "on")]
     pub hosts: Option<String>,
     /// Include sessions that have already exited. Defaults to false.
     ///
@@ -154,6 +259,7 @@ pub struct ListSessionsArgs {
 
 /// Arguments for `peek_session`.
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct PeekSessionArgs {
     /// The host the session is on.
     pub host: String,
@@ -161,12 +267,15 @@ pub struct PeekSessionArgs {
     pub session: String,
     /// How many lines of the pane to return. Defaults to 200.
     pub lines: Option<u32>,
-    /// Which multiplexer, when one name exists in both. Usually unnecessary.
-    pub backend: Option<String>,
+    /// Which multiplexer, `tmux` or `zellij`, when one name exists in both.
+    /// Usually unnecessary.
+    pub backend: Option<PeekBackend>,
 }
 
 /// Arguments for `job_logs`.
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = list_on_alias)]
 pub struct JobLogsArgs {
     /// The job.
     pub job_id: String,
@@ -178,11 +287,13 @@ pub struct JobLogsArgs {
     /// Read the error stream instead of the output stream.
     pub stderr: Option<bool>,
     /// Host-set expression to search. Defaults to `@all`.
+    #[serde(alias = "on")]
     pub hosts: Option<String>,
 }
 
 /// Arguments for `run`.
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RunArgs {
     /// Host-set expression.
     pub hosts: String,
@@ -199,12 +310,22 @@ pub struct RunArgs {
     pub timeout_secs: Option<u64>,
     /// Hosts to operate on at once. May lower the configured cap, never raise.
     pub max_concurrent: Option<usize>,
+    /// Working directory on the target. A leading `~` is not expanded.
+    pub cwd: Option<String>,
+    /// Explicit secret environment values delivered on stdin. The server does
+    /// not look up these names in its own environment.
+    #[serde(default)]
+    pub env: spacedeck::env::SecretEnvironment,
+    /// Preview and mint a confirmation token without running anything.
+    #[serde(alias = "plan_only")]
+    pub plan: Option<bool>,
     /// A token from a previous call's plan.
     pub plan_token: Option<String>,
 }
 
 /// Arguments for `submit`.
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SubmitArgs {
     /// The manifest, as inline TOML.
     pub manifest: String,
@@ -214,12 +335,17 @@ pub struct SubmitArgs {
     pub idempotency_token: String,
     /// Host-set expression, overriding the manifest's own.
     pub hosts: Option<String>,
+    /// Preview and mint a confirmation token without storing or launching the
+    /// manifest.
+    #[serde(alias = "plan_only")]
+    pub plan: Option<bool>,
     /// A token from a previous call's plan.
     pub plan_token: Option<String>,
 }
 
 /// Arguments for `wake`.
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct WakeArgs {
     /// Host-set expression naming what to wake. Every host in it needs a
     /// `mac` in the inventory.
@@ -228,12 +354,16 @@ pub struct WakeArgs {
     /// has no broadcast route to — a tailnet carries none. Each relay needs
     /// `python3`.
     pub via: Option<String>,
+    /// Preview and mint a confirmation token without sending packets.
+    #[serde(alias = "plan_only")]
+    pub plan: Option<bool>,
     /// A token from a previous call's plan.
     pub plan_token: Option<String>,
 }
 
 /// Arguments for `replay`.
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ReplayArgs {
     /// The record's id, or enough of its start to name one record.
     pub record_id: String,
@@ -242,12 +372,16 @@ pub struct ReplayArgs {
     /// Required when the record is a `submit`: submitting twice with the same
     /// token submits once, and the token is the caller's to choose.
     pub idempotency_token: Option<String>,
+    /// Preview and mint a confirmation token without replaying the record.
+    #[serde(alias = "plan_only")]
+    pub plan: Option<bool>,
     /// A token from a previous call's plan.
     pub plan_token: Option<String>,
 }
 
 /// Arguments for `job_cancel`.
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct JobCancelArgs {
     /// One job to stop. Give exactly one of this, `manifest_id` or `gang_id`.
     pub job_id: Option<String>,
@@ -259,21 +393,49 @@ pub struct JobCancelArgs {
     pub hosts: Option<String>,
     /// Seconds between `SIGTERM` and `SIGKILL`.
     pub grace_secs: Option<u32>,
+    /// Preview and mint a confirmation token without signalling jobs.
+    #[serde(alias = "plan_only")]
+    pub plan: Option<bool>,
     /// A token from a previous call's plan.
     pub plan_token: Option<String>,
 }
 
 /// Arguments for the sync tools.
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SyncArgs {
     /// Profile name, as declared under `[sync.<name>]`.
     pub profile: String,
+    /// Optional host set narrowed from the profile's endpoint.
+    #[serde(alias = "hosts")]
+    pub on: Option<String>,
+    /// Preview and mint a confirmation token without running rsync.
+    #[serde(alias = "plan_only")]
+    pub plan: Option<bool>,
     /// A token from a previous call's plan.
     pub plan_token: Option<String>,
 }
 
+/// Arguments for the read-only `sync_plan` preview.
+///
+/// This is intentionally a separate schema from [`SyncArgs`]. A preview is
+/// already dry-run and has no confirmation token; reusing the mutating input
+/// advertised fields that the handler then rejected, which made the published
+/// tool contract claim to accept arguments it could never use.
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = list_on_alias)]
+pub struct SyncPlanArgs {
+    /// Profile name, as declared under `[sync.<name>]`.
+    pub profile: String,
+    /// Optional host set narrowed from the profile's endpoint.
+    #[serde(alias = "on")]
+    pub hosts: Option<String>,
+}
+
 /// Arguments for `copy`: a push with no profile behind it.
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CopyArgs {
     /// Host-set expression: where the files go.
     pub hosts: String,
@@ -283,12 +445,16 @@ pub struct CopyArgs {
     pub destination: String,
     /// Patterns to skip, as `rsync` spells them.
     pub exclude: Option<Vec<String>>,
+    /// Preview and mint a confirmation token without transferring files.
+    #[serde(alias = "plan_only")]
+    pub plan: Option<bool>,
     /// A token from a previous call's plan.
     pub plan_token: Option<String>,
 }
 
 /// Arguments for `fetch`: a pull with no profile behind it.
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct FetchArgs {
     /// Host-set expression: where the files come from.
     pub hosts: String,
@@ -299,19 +465,26 @@ pub struct FetchArgs {
     pub into: String,
     /// Patterns to skip, as `rsync` spells them.
     pub exclude: Option<Vec<String>>,
+    /// Preview and mint a confirmation token without transferring files.
+    #[serde(alias = "plan_only")]
+    pub plan: Option<bool>,
     /// A token from a previous call's plan.
     pub plan_token: Option<String>,
 }
 
 /// Arguments for `config_check`.
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = list_on_alias)]
 pub struct ConfigCheckArgs {
     /// Host-set expression. Defaults to `@all`.
+    #[serde(alias = "on")]
     pub hosts: Option<String>,
 }
 
 /// Arguments for `history`.
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct HistoryArgs {
     /// How many records to return. Defaults to 20, capped at 200.
     pub limit: Option<usize>,
@@ -326,8 +499,18 @@ pub struct HistoryArgs {
     pub all_actors: Option<bool>,
 }
 
+/// The arguments of a tool that takes none.
+///
+/// A struct rather than no parameter at all, so the published schema says
+/// `additionalProperties: false` like every other tool's and an argument sent
+/// by mistake is refused rather than ignored.
+#[derive(Debug, Default, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NoArgs {}
+
 /// Arguments for `plans_revoke`.
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct PlansRevokeArgs {
     /// The token to revoke.
     pub plan_token: String,
@@ -335,19 +518,115 @@ pub struct PlansRevokeArgs {
 
 /// Arguments for `resume`.
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ResumeArgs {
     /// The manifest's name, as its `[manifest] name` gives it.
     pub manifest_id: String,
-    /// Host-set expression to search and place on. Defaults to `@all`.
+    /// Host-set expression narrowing a matrix resume: the rest is placed only
+    /// on hosts in both this set and each job's own `on`, never outside it.
+    /// Also where the manifest is searched for without a token authority;
+    /// defaults to `@all`. Hosts it leaves out are still read, and one that
+    /// does not answer is named in `unread_excluded` rather than refused.
     pub hosts: Option<String>,
     /// Report what is left and place nothing.
+    #[serde(alias = "plan_only")]
     pub plan: Option<bool>,
     /// A token from a previous `resume` answer, to confirm it.
     pub plan_token: Option<String>,
 }
 
+/// The target-side facts needed to inspect a stored gang during resume.
+///
+/// Matrix resumption lives in `schedule::find_resumption`. That API quite
+/// deliberately rejects gang manifests because a gang is not a matrix. Keep
+/// the server adapter's gang path explicit so a partial stored gang cannot be
+/// accidentally expanded and launched with a different admission.
+struct GangResume {
+    found_on: String,
+    prepared: schedule::PreparedGang,
+    existing: Vec<(String, spacedeck::job::JobMeta, spacedeck::job::JobStatus)>,
+    remaining: Vec<spacedeck::gang::RankRequirement>,
+}
+
+/// What `resume` found stored under a manifest id, before it takes the
+/// kind-specific path.
+enum StoredResume {
+    /// Not stored on any host that answered, with every host answering, or a
+    /// matrix manifest: both are `find_resumption`'s to answer, from the
+    /// manifest it loads itself.
+    NotGang,
+    /// A gang, inspected completely.
+    Gang(Box<GangResume>),
+}
+
+struct TransferRequest<'a> {
+    verb: &'static str,
+    profile: &'a spacedeck::sync::SyncProfile,
+    expression: &'a str,
+    plan_token: Option<&'a str>,
+    plan_only: bool,
+    argv: Vec<String>,
+    payload: Value,
+}
+
+struct ReplayRunRequest<'a> {
+    args: &'a ReplayArgs,
+    entry: &'a AuditEntry,
+    expression: &'a str,
+    command: &'a [String],
+    cwd: Option<String>,
+    env: &'a [String],
+    script: Option<std::path::PathBuf>,
+}
+
+struct PreparedReplayRun {
+    hosts: Vec<spacedeck::Host>,
+    names: Vec<String>,
+    script_argv: Vec<String>,
+    script_body: Option<String>,
+    rendered: spacedeck::render::Script,
+    options: spacedeck::exec::RunOptions,
+}
+
 #[rmcp::tool_router]
 impl Spacedeck {
+    /// Query one exact host's target-owned workflow capability and lease.
+    #[rmcp::tool(annotations(read_only_hint = true))]
+    pub(crate) async fn workflow_query(
+        &self,
+        Parameters(args): Parameters<crate::workflow::QueryArgs>,
+    ) -> Result<Json<crate::workflow::QueryAnswer>, ErrorData> {
+        crate::workflow::query(self, args).await
+    }
+
+    /// Acquire, renew, fence or release one target-owned workflow lease.
+    #[rmcp::tool(annotations(read_only_hint = false, destructive_hint = true))]
+    pub(crate) async fn workflow_control(
+        &self,
+        Parameters(args): Parameters<crate::workflow::ControlArgs>,
+    ) -> Result<Json<answers::Gated<crate::workflow::ControlAnswer>>, ErrorData> {
+        crate::workflow::control(self, args).await
+    }
+
+    /// Launch one zero-slot detached job under a target-owned workflow guard.
+    #[rmcp::tool(annotations(read_only_hint = false, destructive_hint = true))]
+    pub(crate) async fn workflow_submit(
+        &self,
+        Parameters(args): Parameters<crate::workflow::SubmitArgs>,
+    ) -> Result<Json<answers::Gated<crate::workflow::SubmitAnswer>>, ErrorData> {
+        crate::workflow::submit(self, args).await
+    }
+
+    /// Push one prepared source through a configured, non-deleting workflow
+    /// sync profile and a guarded rsync server.
+    #[rmcp::tool(annotations(read_only_hint = false, destructive_hint = true))]
+    pub(crate) async fn workflow_copy(
+        &self,
+        Parameters(args): Parameters<crate::workflow::CopyArgs>,
+    ) -> Result<Json<answers::Gated<crate::workflow::CopyAnswer>>, ErrorData> {
+        crate::workflow::copy(self, args).await
+    }
+
     /// Per-host reachability, load, memory, disk and GPU snapshot.
     #[rmcp::tool(annotations(read_only_hint = true))]
     pub(crate) async fn fleet_status(
@@ -360,17 +639,57 @@ impl Spacedeck {
             .sample(
                 self.transport(),
                 &hosts,
-                self.config().defaults.max_concurrent,
+                self.config().defaults.max_concurrent.max(1),
             )
             .await;
         // The trend series beside the sample, as `GET /api/v1/fleet` already
         // answers it: the operator's cockpit shows a host's last few points
         // and the agent's `fleet_status` did not, so the two faces described
         // the same fleet differently.
+        let trends = self
+            .trends_bounded(&hosts)
+            .await
+            .map_err(|error| ErrorData::internal_error(error, None))?;
         Ok(Json(answers::FleetStatus {
             schema: answers::schema(),
             hosts: samples,
-            trends: self.trends(&hosts),
+            trends,
+        }))
+    }
+
+    /// A fresh round trip to every host of a set, and whether to try again.
+    ///
+    /// Cheap: one literal `true` per host over the fleet's contact
+    /// concurrency, nothing cached, no telemetry, no job supervisor. The
+    /// answer an agent wants after a launch fails or a host goes quiet,
+    /// without paying for a full `fleet_status`. Each row carries `host`,
+    /// `ok`, `ran` and `elapsed_ms`; a row that did not answer carries
+    /// `kind`, `error` and `retryable`, which is the transport's own
+    /// classification — `true` means the host was never reached, or gave no
+    /// answer within the contact `connect_timeout`, and asking again could
+    /// plausibly succeed; `false` means a repeat would say the same thing (a
+    /// refused authentication, a probe that ran and failed). `ran` is whether
+    /// the literal probe executed at all: false for every transport failure,
+    /// true for a probe that ran and returned a failure, which is how the CLI
+    /// tells `unreachable` from `failed`. `elapsed_ms` on a row that did not
+    /// answer is how long it took to find out. `hosts` defaults to `@all`.
+    #[rmcp::tool(annotations(read_only_hint = true))]
+    pub(crate) async fn ping(
+        &self,
+        Parameters(args): Parameters<HostsArgs>,
+    ) -> Result<Json<answers::PingFleet>, ErrorData> {
+        let hosts = self.hosts(args.hosts.as_deref().unwrap_or("@all"))?;
+        let defaults = &self.config().defaults;
+        let reports = spacedeck::ops::ping_all(
+            self.transport(),
+            &hosts,
+            defaults.max_concurrent.max(1),
+            defaults.connect_timeout,
+        )
+        .await;
+        Ok(Json(answers::PingFleet {
+            schema: answers::schema(),
+            hosts: reports.into_iter().map(answers::Ping::from).collect(),
         }))
     }
 
@@ -397,22 +716,27 @@ impl Spacedeck {
         let threshold = args
             .threshold
             .unwrap_or(spacedeck::ring::DEFAULT_IDLE_THRESHOLD);
-        let ring = spacedeck::ring::Ring::discover(self.config().defaults.ring_samples)
-            .ok_or_else(|| {
-                ErrorData::invalid_params(
-                    "the telemetry ring is off (`defaults.ring_samples = 0`) or there is no \
-                     state directory, so there is nothing to judge idleness from",
-                    None,
-                )
-            })?;
+        // Read the same ring the process's sampler writes. Re-discovering it
+        // here made an injected/test ring invisible and, in production, let a
+        // server answer from a different state root than its fleet sweep.
+        let sampler = self.sampler();
+        let ring = sampler.ring().cloned().ok_or_else(|| {
+            ErrorData::invalid_params(
+                "the telemetry ring is off (`defaults.ring_samples = 0`) or there is no \
+                 state directory, so there is nothing to judge idleness from",
+                None,
+            )
+        })?;
         let names: Vec<String> = hosts.iter().map(|h| h.name.clone()).collect();
-        let report = spacedeck::ring::idle_over(
-            &ring,
-            &names,
-            u64::try_from(window.as_millis()).unwrap_or(u64::MAX),
-            threshold,
-            spacedeck::ring::now_unix_ms(),
-        );
+        let window_ms = u64::try_from(window.as_millis()).unwrap_or(u64::MAX);
+        let now = spacedeck::ring::now_unix_ms();
+        let report = self
+            .run_blocking(move || {
+                spacedeck::ring::idle_over_result(&ring, &names, window_ms, threshold, now)
+            })
+            .await
+            .map_err(|error| ErrorData::internal_error(error, None))?
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
         Ok(Json(answers::GpusIdle {
             schema: answers::schema(),
             window_s: window.as_secs(),
@@ -440,23 +764,33 @@ impl Spacedeck {
     ) -> Result<Json<answers::Doctor>, ErrorData> {
         // This face's own first line: a server was handed its configuration,
         // so "where it came from" is not a path it can name.
-        let mut checks = vec![spacedeck::doctor::Check::ok(
-            "config",
-            format!(
-                "as given to this server: {} host(s), {} group(s), {} sync profile(s)",
-                self.inventory().hosts().len(),
-                self.config().groups.len(),
-                self.config().sync.len()
-            ),
-        )];
-        checks.extend(spacedeck::doctor::local_checks(Some(self.config())));
+        let config = self.config().clone();
+        let inventory_summary = format!(
+            "as given to this server: {} host(s), {} group(s), {} sync profile(s)",
+            self.inventory().hosts().len(),
+            config.groups.len(),
+            config.sync.len()
+        );
+        // The server owns the selected state handles. Keep those synchronous
+        // reads away from the async worker and admit them through the same
+        // bounded seam as the other state views; do not rediscover `$HOME`
+        // from inside the blocking worker.
+        let stores = self.doctor_stores();
+        let mut checks = vec![spacedeck::doctor::Check::ok("config", inventory_summary)];
+        let local = self
+            .run_blocking(move || {
+                spacedeck::doctor::local_checks_with_stores(Some(&config), &stores)
+            })
+            .await
+            .map_err(|error| ErrorData::internal_error(error, None))?;
+        checks.extend(local);
         if args.probe.unwrap_or(true) {
             let hosts = self.hosts("@all")?;
             checks.extend(
                 spacedeck::doctor::host_checks(
                     self.transport(),
                     &hosts,
-                    self.config().defaults.max_concurrent,
+                    self.config().defaults.max_concurrent.max(1),
                 )
                 .await,
             );
@@ -493,37 +827,32 @@ impl Spacedeck {
         &self,
         Parameters(args): Parameters<LedgerArgs>,
     ) -> Result<Json<answers::LedgerAnswer>, ErrorData> {
-        let by = match args.by.as_deref().unwrap_or("manifest") {
-            "manifest" => spacedeck::ledger::By::Manifest,
-            "actor" => spacedeck::ledger::By::Actor,
-            "host" => spacedeck::ledger::By::Host,
-            other => {
-                return Err(ErrorData::invalid_params(
-                    format!("{other:?} is not one of `manifest`, `actor` or `host`"),
-                    None,
-                ))
-            }
+        let chosen = args.by.unwrap_or_default();
+        let by = match chosen {
+            LedgerBy::Manifest => spacedeck::ledger::By::Manifest,
+            LedgerBy::Actor => spacedeck::ledger::By::Actor,
+            LedgerBy::Host => spacedeck::ledger::By::Host,
         };
         let days = args.days.unwrap_or(spacedeck::ledger::DEFAULT_DAYS);
-        let ledger = spacedeck::ledger::Ledger::discover().ok_or_else(|| {
+        let ledger = self.ledger_store().cloned().ok_or_else(|| {
             ErrorData::invalid_params(
-                "no state directory: $HOME and $XDG_STATE_HOME are both unset, so there is no \
-                 ledger to read",
+                "this server has no selected ledger state, so there is no ledger to read",
                 None,
             )
         })?;
-        let read = ledger
-            .read_counted(spacedeck::ring::now_unix_ms(), days)
-            .map_err(|e| {
-                ErrorData::internal_error(
-                    format!("could not read {}: {e}", ledger.path().display()),
-                    None,
-                )
+        let ledger_path = ledger.path().display().to_string();
+        let now = spacedeck::ring::now_unix_ms();
+        let read = self
+            .run_blocking(move || ledger.read_counted(now, days))
+            .await
+            .map_err(|error| ErrorData::internal_error(error, None))?
+            .map_err(|error| {
+                ErrorData::internal_error(format!("could not read {ledger_path}: {error}"), None)
             })?;
         Ok(Json(answers::LedgerAnswer {
             schema: answers::schema(),
             days,
-            by: args.by.as_deref().unwrap_or("manifest").to_owned(),
+            by: chosen.as_str().to_owned(),
             totals: spacedeck::ledger::tally(&read.entries, by),
             jobs: read.entries.len(),
             skipped_lines: read.skipped,
@@ -553,7 +882,7 @@ impl Spacedeck {
                 .sample(
                     self.transport(),
                     &hosts,
-                    self.config().defaults.max_concurrent,
+                    self.config().defaults.max_concurrent.max(1),
                 )
                 .await
                 .into_iter()
@@ -592,7 +921,7 @@ impl Spacedeck {
         let read = spacedeck::ops::capacity(
             &client,
             &eligible,
-            spacedeck::fanout::DEFAULT_PROBE_CONCURRENCY,
+            self.config().defaults.max_concurrent.max(1),
         )
         .await;
 
@@ -647,7 +976,7 @@ impl Spacedeck {
         let sweep = spacedeck::ops::sessions(
             &client,
             &hosts,
-            spacedeck::fanout::DEFAULT_PROBE_CONCURRENCY,
+            self.config().defaults.max_concurrent.max(1),
         )
         .await;
 
@@ -676,8 +1005,12 @@ impl Spacedeck {
             // mean different things to whoever asked.
             unreachable: sweep.unreachable,
         };
+        let (ok, code, error) = listing_verdict("session", hosts.len(), sweep.unreachable);
         Ok(Json(answers::Sessions {
             schema: answers::schema(),
+            ok,
+            code,
+            error,
             sessions,
             summary,
         }))
@@ -700,14 +1033,15 @@ impl Spacedeck {
     ) -> Result<Json<answers::Peek>, ErrorData> {
         let hosts = self.hosts(&args.host)?;
         let host = hosts.first().ok_or_else(|| {
-            ErrorData::invalid_params(format!("{} matched no host", args.host), None)
+            FaceError::coded(
+                spacedeck::contract::ErrorCode::MatchedNothing,
+                format!("{} matched no host", args.host),
+            )
         })?;
-        let hint = match args.backend.as_deref() {
-            None => None,
-            Some(text) => Some(spacedeck::session::Backend::parse(text).ok_or_else(|| {
-                ErrorData::invalid_params(format!("{text:?} is not a known backend"), None)
-            })?),
-        };
+        let hint = args.backend.map(|backend| match backend {
+            PeekBackend::Tmux => spacedeck::session::Backend::Tmux,
+            PeekBackend::Zellij => spacedeck::session::Backend::Zellij,
+        });
 
         let client = self.job_client();
         // Resolved by listing rather than by making the caller name a
@@ -722,10 +1056,7 @@ impl Spacedeck {
             args.lines.unwrap_or(spacedeck::ops::DEFAULT_PEEK_LINES),
         )
         .await
-        .map_err(|e| match e.kind {
-            spacedeck::ops::FleetErrorKind::NotFound => ErrorData::invalid_params(e.message, None),
-            _ => ErrorData::internal_error(e.message, None),
-        })?;
+        .map_err(fleet_error)?;
         Ok(Json(answers::Peek {
             schema: answers::schema(),
             host: peek.host,
@@ -753,12 +1084,16 @@ impl Spacedeck {
                 pending.push(client.poll_scoped(host, &[], spacedeck::launch::PollScope::All));
             }
             let polled =
-                spacedeck::fanout::buffered(pending, spacedeck::fanout::DEFAULT_PROBE_CONCURRENCY)
+                spacedeck::fanout::buffered(pending, self.config().defaults.max_concurrent.max(1))
                     .await;
 
             let mut ranks = Vec::new();
+            let mut unreachable_hosts = Vec::new();
             for (host, result) in hosts.iter().zip(polled) {
+                // Counted, not skipped: a rank list with the down host's ranks
+                // silently missing read as the whole gang.
                 let Ok(report) = result else {
+                    unreachable_hosts.push(host.name.clone());
                     continue;
                 };
                 for observation in &report.jobs {
@@ -778,10 +1113,13 @@ impl Spacedeck {
                 }
             }
             ranks.sort_by_key(|r| r.rank);
+            unreachable_hosts.sort();
             return Ok(Json(answers::JobStatus::Gang(answers::GangStatus {
                 schema: answers::schema(),
                 gang_id: gang_id.clone(),
                 ranks,
+                unreachable: unreachable_hosts.len(),
+                unreachable_hosts,
                 // Supervision is a property of a live client, not of the gang.
                 // Nothing here is attached, so saying anything else
                 // would be a promise this face cannot keep — a gang submitted
@@ -792,15 +1130,37 @@ impl Spacedeck {
         }
 
         if let Some(manifest_id) = &args.manifest_id {
-            let jobs = client
-                .jobs_of_manifest(&hosts, manifest_id)
-                .await
-                .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+            // Counted, so a host that could not be read is said rather than
+            // skipped: the lenient read answered an empty list that looked
+            // complete while the only host running the manifest was down.
+            // Still an answer, not a refusal — this is a listing, and
+            // the jobs that were read are worth having.
+            let read = client
+                .jobs_of_manifest_counted(
+                    &hosts,
+                    manifest_id,
+                    self.config().defaults.max_concurrent.max(1),
+                )
+                .await;
+            let unreachable_hosts = read.unreachable_hosts();
             return Ok(Json(answers::JobStatus::Manifest(
                 answers::ManifestStatus {
                     schema: answers::schema(),
                     manifest_id: manifest_id.clone(),
-                    jobs: jobs
+                    unreachable: unreachable_hosts.len(),
+                    unreachable_hosts,
+                    unreadable: read.unreadable.len(),
+                    unreadable_records: read
+                        .unreadable
+                        .iter()
+                        .map(|record| answers::UnreadableRecord {
+                            host: record.host.clone(),
+                            job_id: record.job_id.clone(),
+                            path: record.path.clone(),
+                        })
+                        .collect(),
+                    jobs: read
+                        .jobs
                         .iter()
                         .map(|(host, meta, status)| answers::ManifestJobRow {
                             host: host.clone(),
@@ -817,44 +1177,58 @@ impl Spacedeck {
         if let Some(raw) = &args.job_id {
             let id =
                 JobId::parse(raw).map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
-            let mut pending = Vec::with_capacity(hosts.len());
-            for host in &hosts {
-                pending.push(client.poll(host, std::slice::from_ref(&id)));
+            match spacedeck::ops::lookup_job(
+                &client,
+                &hosts,
+                &id,
+                self.config().defaults.max_concurrent.max(1),
+            )
+            .await
+            {
+                spacedeck::ops::JobLookup::Found { location, .. } => {
+                    let host = location.host;
+                    let meta = client.meta(host, &id).await.ok();
+                    // The result line and the timings the supervisor wrote at
+                    // exit. This tool's own doc comment has always promised
+                    // them, and the architecture names this return alongside `job --json`
+                    // as where the result line is surfaced.
+                    let outcome = client.outcome(host, &id).await.unwrap_or_default();
+                    return Ok(Json(answers::JobStatus::One(Box::new(
+                        answers::JobDetail {
+                            schema: answers::schema(),
+                            job_id: id.clone(),
+                            host: host.name.clone(),
+                            status: location.status.to_string(),
+                            result_line: outcome.result_line,
+                            started_at: outcome.started_at,
+                            ended_at: outcome.ended_at,
+                            meta,
+                            events: outcome.events.events,
+                            events_skipped: outcome.events.skipped,
+                        },
+                    ))));
+                }
+                spacedeck::ops::JobLookup::NotFound { .. } => {
+                    return Err(FaceError::coded(
+                        spacedeck::contract::ErrorCode::NotFound,
+                        format!("no job {id} on any host in that set"),
+                    )
+                    .into());
+                }
+                spacedeck::ops::JobLookup::Unavailable { evidence } => {
+                    let error = evidence.unavailable_error(id.as_str());
+                    return Err(ErrorData::internal_error(
+                        error.message,
+                        Some(serde_json::json!({
+                            "code": spacedeck::contract::ErrorCode::Unreachable,
+                            "kind": error.kind,
+                            "host": error.host,
+                            "retryable": error.retryable,
+                            "lookup": evidence,
+                        })),
+                    ));
+                }
             }
-            let polled =
-                spacedeck::fanout::buffered(pending, spacedeck::fanout::DEFAULT_PROBE_CONCURRENCY)
-                    .await;
-
-            for (host, result) in hosts.iter().zip(polled) {
-                let Ok(report) = result else {
-                    continue;
-                };
-                let Some(observation) = report.jobs.iter().find(|j| j.id == id) else {
-                    continue;
-                };
-                let meta = client.meta(host, &id).await.ok();
-                // The result line and the timings the supervisor wrote at exit.
-                // This tool's own doc comment has always promised them, and the architecture
-                // names this return alongside `job --json` as where the result
-                // line is surfaced — it was surfaced in neither.
-                let outcome = client.outcome(host, &id).await.unwrap_or_default();
-                return Ok(Json(answers::JobStatus::One(Box::new(
-                    answers::JobDetail {
-                        schema: answers::schema(),
-                        job_id: id.clone(),
-                        host: host.name.clone(),
-                        status: observation.reconcile(&report.boot_id).to_string(),
-                        result_line: outcome.result_line,
-                        started_at: outcome.started_at,
-                        ended_at: outcome.ended_at,
-                        meta,
-                    },
-                ))));
-            }
-            return Err(ErrorData::invalid_params(
-                format!("no job {id} on any host in that set"),
-                None,
-            ));
         }
 
         // The core listing, like every other face (§15 S2). This branch asked
@@ -867,7 +1241,7 @@ impl Spacedeck {
             &client,
             &hosts,
             spacedeck::launch::PollScope::Active,
-            spacedeck::fanout::DEFAULT_PROBE_CONCURRENCY,
+            self.config().defaults.max_concurrent.max(1),
             spacedeck::listing::Retention::Days(self.config().defaults.job_retention_days),
         )
         .await;
@@ -880,9 +1254,17 @@ impl Spacedeck {
                 status: row.status.to_string(),
             })
             .collect();
+        let (ok, code, error) = listing_verdict("job", hosts.len(), listing.unreachable);
         Ok(Json(answers::JobStatus::Active(answers::ActiveJobs {
             schema: answers::schema(),
+            ok,
+            code,
+            error,
             active,
+            // What `GET /api/v1/jobs` has always carried and this dropped, so
+            // an agent saw an empty list that looked complete.
+            unreachable: listing.unreachable,
+            prune_failed: listing.prune_failed,
         })))
     }
 
@@ -906,14 +1288,31 @@ impl Spacedeck {
         // The search is the core's, fanned out there and keeping the hosts'
         // order so the same host answers as before. Serially, an agent tailing
         // a log paid every switched-off machine's `connect_timeout` per poll.
-        if let Some(found) = spacedeck::ops::locate_job(
+        let found = match spacedeck::ops::lookup_job(
             &client,
             &hosts,
             &id,
-            spacedeck::fanout::DEFAULT_PROBE_CONCURRENCY,
+            self.config().defaults.max_concurrent.max(1),
         )
         .await
         {
+            spacedeck::ops::JobLookup::Found { location, .. } => Some(location),
+            spacedeck::ops::JobLookup::NotFound { .. } => None,
+            spacedeck::ops::JobLookup::Unavailable { evidence } => {
+                let error = evidence.unavailable_error(id.as_str());
+                return Err(ErrorData::internal_error(
+                    error.message,
+                    Some(serde_json::json!({
+                        "code": spacedeck::contract::ErrorCode::Unreachable,
+                        "kind": error.kind,
+                        "host": error.host,
+                        "retryable": error.retryable,
+                        "lookup": evidence,
+                    })),
+                ));
+            }
+        };
+        if let Some(found) = found {
             let host = found.host;
             let slice = client
                 .log(host, &id, args.stderr.unwrap_or(false), offset, max_bytes)
@@ -929,24 +1328,25 @@ impl Spacedeck {
                 generation: slice.generation,
             }));
         }
-        Err(ErrorData::invalid_params(
+        Err(FaceError::coded(
+            spacedeck::contract::ErrorCode::NotFound,
             format!("no job {id} on any host in that set"),
-            None,
-        ))
+        )
+        .into())
     }
 
     /// What a sync profile would transfer, without transferring it.
     #[rmcp::tool(annotations(read_only_hint = true))]
     pub(crate) async fn sync_plan(
         &self,
-        Parameters(args): Parameters<SyncArgs>,
+        Parameters(args): Parameters<SyncPlanArgs>,
     ) -> Result<Json<answers::SyncPlan>, ErrorData> {
         let profile = spacedeck::sync::lookup(&self.config().sync, &args.profile)
-            .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
+            .map_err(|error| profile_lookup_error(&error))?;
         let expression = profile
             .host_set(&args.profile)
             .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
-        let hosts = self.hosts(&expression)?;
+        let (_expression, hosts) = self.sync_hosts(&expression, args.hosts.as_deref())?;
         let mut planned = Vec::with_capacity(hosts.len());
         for host in &hosts {
             planned.push(
@@ -958,10 +1358,13 @@ impl Spacedeck {
         // `execute_all` decides for itself whether these can overlap: a pull
         // whose `into` has no `{host}` writes every machine into one directory,
         // and running those at once would interleave them.
-        let outcomes =
-            spacedeck::sync::execute_all(&planned, &[], self.config().defaults.max_concurrent)
-                .await
-                .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        let outcomes = spacedeck::sync::execute_all(
+            &planned,
+            &[],
+            self.config().defaults.max_concurrent.max(1),
+        )
+        .await
+        .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
 
         let mut transfers = Vec::with_capacity(planned.len());
         for ((host, transfer), outcome) in hosts.iter().zip(&planned).zip(outcomes) {
@@ -969,6 +1372,7 @@ impl Spacedeck {
                 host: host.name.clone(),
                 destination: transfer.destination.clone(),
                 would_transfer: outcome.files_transferred(),
+                truncated: outcome.truncated,
                 argv: transfer.argv.clone(),
             });
         }
@@ -976,6 +1380,7 @@ impl Spacedeck {
             schema: answers::schema(),
             profile: args.profile.clone(),
             direction: profile.direction.to_string(),
+            hosts: hosts.iter().map(|host| host.name.clone()).collect(),
             transfers,
         }))
     }
@@ -987,30 +1392,16 @@ impl Spacedeck {
         Parameters(args): Parameters<RunArgs>,
     ) -> Result<Json<answers::Gated<answers::Run>>, ErrorData> {
         let (script, recorded) = crate::state::run_payload(&args.command, args.script.as_deref())?;
+        let mut script = script;
+        if let Some(cwd) = &args.cwd {
+            script = script.with_cwd(cwd);
+        }
+        for (name, value) in args.env.iter() {
+            script = script.with_secret_env(name, value);
+        }
         let hosts = self.exec_hosts(&args.hosts)?;
         let names: Vec<String> = hosts.iter().map(|h| h.name.clone()).collect();
-        let summary = format!(
-            "run {} on {} host(s): {}",
-            spacedeck::render::sh_display(&recorded),
-            names.len(),
-            names.join(", ")
-        );
-        if let Some(plan) = self.gate(&crate::state::Gate {
-            face: self.face(),
-            action: "run",
-            token: args.plan_token.as_deref(),
-            summary: &summary,
-            on: &args.hosts,
-            argv: recorded.clone(),
-            hosts: &names,
-            payload: json!({"hosts": args.hosts, "command": args.command, "script": args.script}),
-        })? {
-            return Ok(Json(answers::Gated::Plan(plan)));
-        }
-
         let options = spacedeck::exec::RunOptions {
-            // Lower, never raise: the configured cap is a ceiling that a tool
-            // call may choose to stay under.
             max_concurrent: args
                 .max_concurrent
                 .unwrap_or(self.config().defaults.max_concurrent)
@@ -1023,6 +1414,34 @@ impl Spacedeck {
                 }),
             ..spacedeck::exec::RunOptions::for_commands(&self.config().defaults)
         };
+        let identities = hosts
+            .iter()
+            .map(|host| spacedeck::transport::Transport::approval_identity(self.transport(), host))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        let approval = spacedeck::plan::RunApproval::new(
+            &script,
+            &options,
+            &self.config().limits,
+            &identities,
+        );
+        let summary = approval.summary(&recorded, &names);
+        if let Some(plan) = self.gate_with_plan(
+            &crate::state::Gate {
+                face: self.face(),
+                action: "run",
+                token: args.plan_token.as_deref(),
+                summary: &summary,
+                on: &args.hosts,
+                argv: script.argv.clone(),
+                hosts: &names,
+                payload: approval.payload(),
+                plan_only: false,
+            },
+            args.plan.unwrap_or(false),
+        )? {
+            return Ok(Json(answers::Gated::Plan(plan)));
+        }
         let results = spacedeck::exec::run(
             self.transport(),
             &hosts,
@@ -1035,16 +1454,13 @@ impl Spacedeck {
 
         let summary_counts = Summary::of(&results);
         self.record(
-            // This face has no working directory and forwards no environment:
-            // a script arrives as a body rather than a path, so there is
-            // nothing local to name. Said here rather than left out.
             &AuditEntry::for_run(spacedeck::audit::RunRecord {
                 face: self.face(),
                 on: &args.hosts,
                 hosts: &names,
                 argv: &recorded,
-                cwd: None,
-                env: &[],
+                cwd: args.cwd.as_deref(),
+                env: &args.env.names().map(str::to_owned).collect::<Vec<_>>(),
                 script: None,
                 replay_of: None,
             })
@@ -1056,9 +1472,60 @@ impl Spacedeck {
         Ok(Json(answers::Gated::Done(answers::Run {
             schema: answers::schema(),
             ok: summary_counts.failed == 0 && summary_counts.unreachable == 0,
-            folded: folded(&folds),
+            folded: folded(&results, folds),
             summary: summary_counts,
         })))
+    }
+
+    /// Start an owned, bounded sync or gang watch.
+    #[rmcp::tool(annotations(read_only_hint = false, destructive_hint = true))]
+    pub(crate) async fn watch_start(
+        &self,
+        Parameters(args): Parameters<crate::watch::WatchStartRequest>,
+    ) -> Result<Json<crate::watch::WatchStartAnswer>, ErrorData> {
+        crate::watch::start(self, args)
+            .await
+            .map(Json)
+            .map_err(ErrorData::from)
+    }
+
+    /// Renew an attached watch lease.
+    #[rmcp::tool(annotations(read_only_hint = false, destructive_hint = false))]
+    pub(crate) async fn watch_heartbeat(
+        &self,
+        Parameters(args): Parameters<crate::watch::WatchControlRequest>,
+    ) -> Result<Json<crate::watch::WatchStatus>, ErrorData> {
+        self.watch_registry()
+            .heartbeat(&args.operation_id, &args.control_id)
+            .map(Json)
+            .map_err(crate::watch::registry_error)
+            .map_err(ErrorData::from)
+    }
+
+    /// Read an owned watch's lifecycle and bounded event history.
+    #[rmcp::tool(annotations(read_only_hint = true))]
+    pub(crate) async fn watch_status(
+        &self,
+        Parameters(args): Parameters<crate::watch::WatchStatusRequest>,
+    ) -> Result<Json<crate::watch::WatchStatus>, ErrorData> {
+        self.watch_registry()
+            .status(&args.operation_id, &args.control_id, args.after)
+            .map(Json)
+            .map_err(crate::watch::registry_error)
+            .map_err(ErrorData::from)
+    }
+
+    /// Stop an owned watch, detaching gang supervision when applicable.
+    #[rmcp::tool(annotations(read_only_hint = false, destructive_hint = true))]
+    pub(crate) async fn watch_stop(
+        &self,
+        Parameters(args): Parameters<crate::watch::WatchControlRequest>,
+    ) -> Result<Json<crate::watch::WatchStatus>, ErrorData> {
+        self.watch_registry()
+            .stop(&args.operation_id, &args.control_id)
+            .map(Json)
+            .map_err(crate::watch::registry_error)
+            .map_err(ErrorData::from)
     }
 
     /// Send local files to a host set, without a profile.
@@ -1080,19 +1547,20 @@ impl Spacedeck {
         profile.exclude = args.exclude.clone().unwrap_or_default();
         let mut argv = args.sources.clone();
         argv.push(args.destination.clone());
-        self.transfer_once(
-            "copy",
-            &profile,
-            &args.hosts,
-            args.plan_token.as_deref(),
+        self.transfer_once(TransferRequest {
+            verb: "copy",
+            profile: &profile,
+            expression: &args.hosts,
+            plan_token: args.plan_token.as_deref(),
+            plan_only: args.plan.unwrap_or(false),
             argv,
-            json!({
+            payload: json!({
                 "hosts": args.hosts,
                 "sources": args.sources,
                 "destination": args.destination,
                 "exclude": args.exclude,
             }),
-        )
+        })
         .await
     }
 
@@ -1110,19 +1578,20 @@ impl Spacedeck {
         let mut profile =
             spacedeck::sync::SyncProfile::fetch(&args.hosts, &args.remote, &args.into);
         profile.exclude = args.exclude.clone().unwrap_or_default();
-        self.transfer_once(
-            "fetch",
-            &profile,
-            &args.hosts,
-            args.plan_token.as_deref(),
-            vec![args.remote.clone(), args.into.clone()],
-            json!({
+        self.transfer_once(TransferRequest {
+            verb: "fetch",
+            profile: &profile,
+            expression: &args.hosts,
+            plan_token: args.plan_token.as_deref(),
+            plan_only: args.plan.unwrap_or(false),
+            argv: vec![args.remote.clone(), args.into.clone()],
+            payload: json!({
                 "hosts": args.hosts,
                 "remote": args.remote,
                 "into": args.into,
                 "exclude": args.exclude,
             }),
-        )
+        })
         .await
     }
 
@@ -1142,6 +1611,11 @@ impl Spacedeck {
         let packets = spacedeck::wake::packets_for(&hosts)
             .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
         let names: Vec<String> = hosts.iter().map(|h| h.name.clone()).collect();
+        let relays = match &args.via {
+            Some(via) => self.exec_hosts(via)?,
+            None => Vec::new(),
+        };
+        let relay_options = spacedeck::exec::RunOptions::for_contact(&self.config().defaults);
 
         let summary = format!(
             "wake {} host(s): {}{}",
@@ -1151,29 +1625,37 @@ impl Spacedeck {
                 .as_deref()
                 .map_or(String::new(), |via| format!(" (through {via})"))
         );
-        if let Some(plan) = self.gate(&crate::state::Gate {
-            face: self.face(),
-            action: "wake",
-            token: args.plan_token.as_deref(),
-            summary: &summary,
-            on: &args.hosts,
-            argv: args
-                .via
-                .iter()
-                .flat_map(|v| ["--via".to_owned(), v.clone()])
-                .collect(),
-            hosts: &names,
-            payload: json!({"hosts": args.hosts, "via": args.via}),
-        })? {
+        if let Some(plan) = self.gate_with_plan(
+            &crate::state::Gate {
+                face: self.face(),
+                action: "wake",
+                token: args.plan_token.as_deref(),
+                summary: &summary,
+                on: &args.hosts,
+                argv: args
+                    .via
+                    .iter()
+                    .flat_map(|v| ["--via".to_owned(), v.clone()])
+                    .collect(),
+                hosts: &names,
+                payload: json!({
+                    "hosts": args.hosts,
+                    "via": args.via,
+                    "relay_hosts": relays.iter().map(|host| host.name.clone()).collect::<Vec<_>>(),
+                    "relay_connect_timeout_secs": relay_options.timeout.as_secs(),
+                    "relay_max_concurrent": relay_options.max_concurrent,
+                }),
+                plan_only: false,
+            },
+            args.plan.unwrap_or(false),
+        )? {
             return Ok(Json(answers::Gated::Plan(plan)));
         }
 
         let local = spacedeck::wake::send_locally(&packets);
         let relayed = match &args.via {
-            Some(via) => {
-                let peers = self.exec_hosts(via)?;
-                let options = spacedeck::exec::RunOptions::for_contact(&self.config().defaults);
-                spacedeck::wake::through_relays(self.transport(), &peers, &packets, &options)
+            Some(_via) => {
+                spacedeck::wake::through_relays(self.transport(), &relays, &packets, &relay_options)
                     .await
                     .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?
             }
@@ -1221,17 +1703,24 @@ impl Spacedeck {
         &self,
         Parameters(args): Parameters<ReplayArgs>,
     ) -> Result<Json<answers::Gated<answers::Replay>>, ErrorData> {
-        let log = self.audit_log().ok_or_else(|| {
-            ErrorData::invalid_params(
-                "this server keeps no audit log, so there is no record to replay",
-                None,
-            )
-        })?;
+        let log = self
+            .audit_log()
+            .ok_or_else(|| {
+                ErrorData::invalid_params(
+                    "this server keeps no audit log, so there is no record to replay",
+                    None,
+                )
+            })?
+            .clone();
         // Every actor's records: a server is driven by agents that do not
         // share the operator's user name, and a record made through this face
         // must be replayable through it.
-        let entry = spacedeck::audit::find_record(log, &args.record_id, "")
-            .map_err(|e| ErrorData::invalid_params(e, None))?;
+        let record_id = args.record_id.clone();
+        let entry = self
+            .run_blocking(move || spacedeck::audit::find_record(&log, &record_id, ""))
+            .await
+            .map_err(|error| ErrorData::internal_error(error, None))?
+            .map_err(replay_lookup_error)?;
         let replay =
             spacedeck::audit::replay_of(&entry).map_err(|e| ErrorData::invalid_params(e, None))?;
 
@@ -1245,7 +1734,15 @@ impl Spacedeck {
             } => {
                 let expression = args.hosts.clone().unwrap_or(on);
                 let Json(answer) = self
-                    .replay_run(&args, &entry, &expression, &argv, cwd, &env, script)
+                    .replay_run(ReplayRunRequest {
+                        args: &args,
+                        entry: &entry,
+                        expression: &expression,
+                        command: &argv,
+                        cwd,
+                        env: &env,
+                        script,
+                    })
                     .await?;
                 Ok(Json(match answer {
                     answers::Gated::Plan(plan) => answers::Gated::Plan(plan),
@@ -1268,12 +1765,22 @@ impl Spacedeck {
                         None,
                     )
                 })?;
-                let text = std::fs::read_to_string(&manifest).map_err(|e| {
-                    ErrorData::invalid_params(
-                        format!("could not read {}: {e}", manifest.display()),
-                        None,
-                    )
-                })?;
+                let manifest_path = manifest.clone();
+                let text = self
+                    .run_blocking(move || {
+                        spacedeck::statedir::read_to_string_bounded(
+                            &manifest_path,
+                            spacedeck::statedir::MAX_STATE_READ_BYTES,
+                        )
+                    })
+                    .await
+                    .map_err(|error| ErrorData::internal_error(error, None))?
+                    .map_err(|error| {
+                        ErrorData::invalid_params(
+                            format!("could not read {}: {error}", manifest.display()),
+                            None,
+                        )
+                    })?;
                 if spacedeck::token::digest(&text) != digest {
                     return Err(ErrorData::invalid_params(
                         format!(
@@ -1291,6 +1798,7 @@ impl Spacedeck {
                         drain: Some(false),
                         idempotency_token: token,
                         hosts: args.hosts.clone().or(on),
+                        plan: args.plan,
                         plan_token: args.plan_token.clone(),
                     }))
                     .await?;
@@ -1311,13 +1819,17 @@ impl Spacedeck {
     /// command line.
     async fn transfer_once(
         &self,
-        verb: &'static str,
-        profile: &spacedeck::sync::SyncProfile,
-        expression: &str,
-        plan_token: Option<&str>,
-        argv: Vec<String>,
-        payload: Value,
+        request: TransferRequest<'_>,
     ) -> Result<Json<answers::Gated<answers::Transfers>>, ErrorData> {
+        let TransferRequest {
+            verb,
+            profile,
+            expression,
+            plan_token,
+            plan_only,
+            argv,
+            payload: request_payload,
+        } = request;
         profile
             .validate(verb)
             .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
@@ -1333,16 +1845,40 @@ impl Spacedeck {
             names.len(),
             names.join(", ")
         );
-        if let Some(plan) = self.gate(&crate::state::Gate {
-            face: self.face(),
-            action: verb,
-            token: plan_token,
-            summary: &summary,
-            on: expression,
-            argv: argv.clone(),
-            hosts: &names,
-            payload,
-        })? {
+        // Bind the complete normalized transfer request. This value is used
+        // only by the private approval fingerprint; public plan and audit
+        // answers carry the safe host and argv projections.
+        let payload = json!({
+            "request": request_payload,
+            "direction": profile.direction,
+            "sources": profile.sources.clone(),
+            "to": profile.to.clone(),
+            "from": profile.from.clone(),
+            "into": profile.into.clone(),
+            "include": profile.include.clone(),
+            "exclude": profile.exclude.clone(),
+            "prune_empty_dirs": profile.prune_empty_dirs,
+            "delete": profile.delete,
+            "verify": profile.verify.clone(),
+            "rsync_args": profile.rsync_args.clone(),
+            "hosts": names.clone(),
+            "argv": argv.clone(),
+            "max_concurrent": self.config().defaults.max_concurrent,
+        });
+        if let Some(plan) = self.gate_with_plan(
+            &crate::state::Gate {
+                face: self.face(),
+                action: verb,
+                token: plan_token,
+                summary: &summary,
+                on: expression,
+                argv: argv.clone(),
+                hosts: &names,
+                payload,
+                plan_only: false,
+            },
+            plan_only,
+        )? {
             return Ok(Json(answers::Gated::Plan(plan)));
         }
 
@@ -1357,25 +1893,30 @@ impl Spacedeck {
         let outcomes = spacedeck::sync::execute_all(
             &transfers,
             &profile.verify,
-            self.config().defaults.max_concurrent,
+            self.config().defaults.max_concurrent.max(1),
         )
         .await
         .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
 
         let mut results = Vec::with_capacity(outcomes.len());
         for ((host, transfer), outcome) in hosts.iter().zip(&transfers).zip(outcomes) {
+            let (status, error, retryable) = transfer_verdict(&outcome);
             results.push(answers::TransferResult {
                 host: host.name.clone(),
                 ok: outcome.ok(),
+                status,
+                error,
+                retryable,
                 exit: outcome.exit,
                 files: outcome.files_transferred(),
+                truncated: outcome.truncated,
                 destination: transfer.destination.clone(),
             });
         }
         self.record(
             &AuditEntry::new(self.face(), verb)
                 .on(expression)
-                .hosts(names)
+                .hosts(names.clone())
                 .argv(argv),
         );
         Ok(Json(answers::Gated::Done(answers::Transfers {
@@ -1386,38 +1927,37 @@ impl Spacedeck {
         })))
     }
 
-    /// The `run` half of a replay: the gate, the run, and a record that says
-    /// which record it came from.
-    ///
-    /// Not `run`'s own body, because a replay carries a working directory and
-    /// an environment that a `run` call over this face cannot: they came from
-    /// wherever the original ran, and dropping them would replay something
-    /// else.
-    #[allow(clippy::too_many_arguments)]
-    async fn replay_run(
+    async fn prepare_replay_run(
         &self,
-        args: &ReplayArgs,
-        entry: &AuditEntry,
-        expression: &str,
-        command: &[String],
-        cwd: Option<String>,
-        env: &[String],
-        script: Option<std::path::PathBuf>,
-    ) -> Result<Json<answers::Gated<answers::ReplayRun>>, ErrorData> {
-        let hosts = self.exec_hosts(expression)?;
+        request: &ReplayRunRequest<'_>,
+    ) -> Result<PreparedReplayRun, ErrorData> {
+        let hosts = self.exec_hosts(request.expression)?;
         let names: Vec<String> = hosts.iter().map(|h| h.name.clone()).collect();
         let script_argv;
-        let mut rendered = if let Some(path) = &script {
-            let body = std::fs::read_to_string(path).map_err(|e| {
-                ErrorData::invalid_params(format!("could not read {}: {e}", path.display()), None)
-            })?;
-            script_argv = vec!["--script".to_owned(), path.display().to_string()];
+        let mut script_body = None;
+        let mut rendered = if let Some(path) = &request.script {
+            let display = path.display().to_string();
+            let read_path = path.clone();
+            let body = self
+                .run_blocking(move || {
+                    spacedeck::statedir::read_to_string_bounded(
+                        &read_path,
+                        spacedeck::statedir::MAX_STATE_READ_BYTES,
+                    )
+                })
+                .await
+                .map_err(|error| ErrorData::internal_error(error, None))?
+                .map_err(|error| {
+                    ErrorData::invalid_params(format!("could not read {display}: {error}"), None)
+                })?;
+            script_body = Some(body.clone());
+            script_argv = vec!["--script".to_owned(), display];
             spacedeck::render::Script::from_body(body)
         } else {
-            script_argv = command.to_vec();
-            spacedeck::render::Script::new(command.to_vec())
+            script_argv = request.command.to_vec();
+            spacedeck::render::Script::new(request.command.to_vec())
         };
-        if let Some(cwd) = &cwd {
+        if let Some(cwd) = &request.cwd {
             rendered = rendered.with_cwd(cwd);
         }
         // The record names the variables it carried, not their values: a
@@ -1425,13 +1965,13 @@ impl Spacedeck {
         // So a replay lifts them from *this* process's environment, and a name
         // that is not set here is refused rather than sent empty — the failure
         // a silently absent credential produces is minutes away from its cause.
-        let missing = spacedeck::env::missing(env);
+        let missing = spacedeck::env::missing(request.env);
         if !missing.is_empty() {
             return Err(ErrorData::invalid_params(
                 format!(
                     "record {} carried {}, which {} not set for this server, so a replay would \
                      run without {}",
-                    entry.id,
+                    request.entry.id,
                     missing.join(", "),
                     if missing.len() == 1 { "is" } else { "are" },
                     if missing.len() == 1 { "it" } else { "them" }
@@ -1439,45 +1979,94 @@ impl Spacedeck {
                 None,
             ));
         }
-        for (name, value) in spacedeck::env::lift(env) {
+        for (name, value) in spacedeck::env::lift(request.env) {
             rendered = rendered.with_secret_env(name, value);
         }
+        let options = spacedeck::exec::RunOptions::for_commands(&self.config().defaults);
+        Ok(PreparedReplayRun {
+            hosts,
+            names,
+            script_argv,
+            script_body,
+            rendered,
+            options,
+        })
+    }
+
+    /// The `run` half of a replay: the gate, the run, and a record that says
+    /// which record it came from.
+    ///
+    /// Not `run`'s own body, because a replay carries a working directory and
+    /// an environment that a `run` call over this face cannot: they came from
+    /// wherever the original ran, and dropping them would replay something
+    /// else.
+    async fn replay_run(
+        &self,
+        request: ReplayRunRequest<'_>,
+    ) -> Result<Json<answers::Gated<answers::ReplayRun>>, ErrorData> {
+        let PreparedReplayRun {
+            hosts,
+            names,
+            script_argv,
+            script_body,
+            rendered,
+            options,
+        } = self.prepare_replay_run(&request).await?;
         let summary = format!(
             "replay {} on {} host(s): {}",
-            entry.id,
+            request.entry.id,
             names.len(),
             names.join(", ")
         );
-        if let Some(plan) = self.gate(&crate::state::Gate {
-            face: self.face(),
-            action: "replay",
-            token: args.plan_token.as_deref(),
-            summary: &summary,
-            on: expression,
-            argv: script_argv.clone(),
-            hosts: &names,
-            payload: json!({"record_id": entry.id, "hosts": expression}),
-        })? {
+        if let Some(plan) = self.gate_with_plan(
+            &crate::state::Gate {
+                face: self.face(),
+                action: "replay",
+                token: request.args.plan_token.as_deref(),
+                summary: &summary,
+                on: request.expression,
+                argv: script_argv.clone(),
+                hosts: &names,
+                payload: json!({
+                    "record_id": request.entry.id,
+                    "hosts": request.expression,
+                    "argv": script_argv.clone(),
+                    "cwd": request.cwd.clone(),
+                    "env_names": request.env.to_vec(),
+                    "script": request.script.as_ref().map(|path| path.display().to_string()),
+                    "script_body": script_body,
+                    "timeout_secs": options.timeout.as_secs(),
+                    "max_concurrent": options.max_concurrent,
+                    "retries": options.retries,
+                    "retry_backoff_ms": options.retry_backoff.as_millis(),
+                    "aggregate_output_bytes": options.aggregate_output_bytes,
+                }),
+                plan_only: false,
+            },
+            request.args.plan.unwrap_or(false),
+        )? {
             return Ok(Json(answers::Gated::Plan(plan)));
         }
 
         let wire = spacedeck::WireCommand::default();
-        let options = spacedeck::exec::RunOptions::for_commands(&self.config().defaults);
         let results = spacedeck::exec::run(self.transport(), &hosts, &rendered, &wire, &options)
             .await
             .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-
         let summary_counts = Summary::of(&results);
         self.record(
             &AuditEntry::for_run(spacedeck::audit::RunRecord {
                 face: self.face(),
-                on: expression,
+                on: request.expression,
                 hosts: &names,
                 argv: &script_argv,
-                cwd: cwd.as_deref(),
-                env,
-                script: script.as_ref().map(|p| p.display().to_string()).as_deref(),
-                replay_of: Some(&entry.id),
+                cwd: request.cwd.as_deref(),
+                env: request.env,
+                script: request
+                    .script
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+                    .as_deref(),
+                replay_of: Some(&request.entry.id),
             })
             .summary(summary_counts),
         );
@@ -1485,8 +2074,8 @@ impl Spacedeck {
         Ok(Json(answers::Gated::Done(answers::ReplayRun {
             schema: answers::schema(),
             ok: summary_counts.failed == 0 && summary_counts.unreachable == 0,
-            replay_of: entry.id.clone(),
-            folded: folded(&folds),
+            replay_of: request.entry.id.clone(),
+            folded: folded(&results, folds),
             summary: summary_counts,
         })))
     }
@@ -1501,11 +2090,17 @@ impl Spacedeck {
         &self,
         Parameters(args): Parameters<SubmitArgs>,
     ) -> Result<Json<answers::Gated<answers::Submit>>, ErrorData> {
-        // Read, override, expand, resolve — in core, so this face cannot
-        // drift from the command line about where a manifest's jobs may land.
-        // The candidate pool is the union of what every planned job can reach,
-        // and `host_sets` is what confines each job to its own `on`.
-        let prepared = schedule::prepare_submit(
+        if args.idempotency_token.is_empty() {
+            return Err(ErrorData::invalid_params(
+                "idempotency_token is required and may not be empty",
+                None,
+            ));
+        }
+        // Read, override, expand, resolve and dispatch by manifest kind — in
+        // core, so this face cannot drift from the command line about
+        // where a manifest's jobs may land. A gang stays a gang all the way to
+        // target-side admission; it never passes through matrix expansion.
+        let prepared = schedule::prepare_submission(
             &args.manifest,
             args.hosts.as_deref(),
             None,
@@ -1513,48 +2108,100 @@ impl Spacedeck {
             &|on| self.exec_hosts(on).map_err(|e| e.to_string()),
         )
         .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
-        let names: Vec<String> = prepared.hosts.iter().map(|h| h.name.clone()).collect();
-        let expression = prepared.expression.clone();
+        let names: Vec<String> = prepared.hosts().iter().map(|h| h.name.clone()).collect();
+        let expression = prepared.manifest().manifest.on.clone();
+        let total = match &prepared {
+            schedule::PreparedSubmission::Matrix(matrix) => matrix.planned.len(),
+            schedule::PreparedSubmission::Gang(gang) => gang.plan.workers as usize,
+        };
+        let drain_all = args.drain.unwrap_or(false);
+        let submit_options = self.submit_options(Some(args.idempotency_token.clone()), drain_all);
+        let effective_manifest_fingerprint = prepared
+            .manifest()
+            .effective_fingerprint()
+            .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
+        let approval_config = self.approval_config();
+        let approval_targets = self.approval_targets(prepared.hosts());
+
+        // A token claim is the only submit step that needs the configured
+        // authority. A wide first call is still allowed to mint a local
+        // approval plan; the authority is required before the confirming call
+        // (or an automatically confirmed small call), before that plan token
+        // can be consumed or any target-side state is touched.
+        if !args.plan.unwrap_or(false)
+            && (args.plan_token.is_some()
+                || prepared.hosts().len() <= self.config().limits.autoconfirm_max_hosts)
+        {
+            let _ = self.require_token_authority()?;
+        }
 
         // The plan names the job set, not the placement: placement is
         // recomputed at drain time by design, and implying host-level approval
         // would be a promise this cannot keep.
         let summary = format!(
-            "submit manifest {:?}: {} job(s), placed among {} candidate host(s) ({}). \
+            "submit {} manifest {:?}: {} job(s), placed among {} candidate host(s) ({}). \
              Placement is chosen at drain time, so this approves the job set rather \
              than a host assignment.",
-            prepared.manifest.manifest.name,
-            prepared.planned.len(),
+            match prepared.kind() {
+                spacedeck::manifest::ManifestKind::Matrix => "matrix",
+                spacedeck::manifest::ManifestKind::Gang => "gang",
+            },
+            prepared.manifest().manifest.name,
+            total,
             names.len(),
             names.join(", ")
         );
-        if let Some(plan) = self.gate(&crate::state::Gate {
-            face: self.face(),
-            action: "submit",
-            token: args.plan_token.as_deref(),
-            summary: &summary,
-            on: &expression,
-            argv: vec![args.manifest.clone()],
-            hosts: &names,
-            payload: json!({"manifest": args.manifest, "hosts": expression}),
-        })? {
+        if let Some(plan) = self.gate_with_plan(
+            &crate::state::Gate {
+                face: self.face(),
+                action: "submit",
+                token: args.plan_token.as_deref(),
+                summary: &summary,
+                on: &expression,
+                argv: vec![prepared.manifest().manifest.name.clone()],
+                hosts: &names,
+                payload: json!({
+                    "manifest_id": prepared.manifest().manifest.name.clone(),
+                    "manifest_digest": effective_manifest_fingerprint,
+                    "kind": match prepared.kind() {
+                        spacedeck::manifest::ManifestKind::Matrix => "matrix",
+                        spacedeck::manifest::ManifestKind::Gang => "gang",
+                    },
+                    "hosts": expression.clone(),
+                    "drain": drain_all,
+                    "idempotency_token": args.idempotency_token.clone(),
+                    "max_parallel": prepared.max_parallel(),
+                    "allow_degraded": submit_options.allow_degraded,
+                    "retention_days": submit_options.retention_days,
+                    "concurrency": submit_options.concurrency,
+                    "env_passthrough": submit_options.env_passthrough.clone(),
+                    "max_tenants": submit_options.max_tenants,
+                    "config": approval_config,
+                    "targets": approval_targets,
+                }),
+                plan_only: false,
+            },
+            args.plan.unwrap_or(false),
+        )? {
             return Ok(Json(answers::Gated::Plan(plan)));
         }
 
-        let drain_all = args.drain.unwrap_or(false);
         let client = self.job_client();
-        let submitted = schedule::submit_manifest(
+        let (authority, _) = self.require_token_authority()?;
+        let submitted = schedule::submit_prepared_with_authority(
             &client,
             &prepared,
-            &self.submit_options(Some(args.idempotency_token.clone()), drain_all),
-            &schedule::Recorder::for_manifest(&prepared.manifest.manifest.name)
+            &submit_options,
+            &authority,
+            self.inventory().hosts(),
+            &schedule::Recorder::for_manifest(&prepared.manifest().manifest.name)
                 .with_job_done(self.config().hooks.job_done.clone()),
         )
         .await
         .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
 
-        let report = match submitted {
-            schedule::Submitted::AlreadyDone { owner } => {
+        let (finished, running, unplaced, ok, note) = match submitted {
+            schedule::SubmittedSubmission::AlreadyDone { owner } => {
                 return Ok(Json(answers::Gated::Done(answers::Submit::Already(
                     answers::AlreadySubmitted {
                         schema: answers::schema(),
@@ -1564,16 +2211,57 @@ impl Spacedeck {
                         note: "this idempotency token was already used; nothing was submitted"
                             .to_owned(),
                     },
-                ))))
+                ))));
             }
-            schedule::Submitted::Placed(placed) => placed.report,
+            schedule::SubmittedSubmission::Matrix(placed) => {
+                let report = placed.report;
+                let ok = report.failed() == 0 && report.unplaced.is_empty();
+                let note = if drain_all {
+                    "the queue was drained to completion"
+                } else {
+                    "only what fits now was placed; call submit again with drain=true, \
+                     or use the CLI's resume, to run the rest"
+                };
+                (
+                    report
+                        .finished
+                        .iter()
+                        .map(|j| answers::FinishedJob {
+                            job_id: j.id.clone(),
+                            host: j.host.clone(),
+                            tag: j.tag.clone(),
+                            status: j.status.to_string(),
+                        })
+                        .collect(),
+                    running_jobs(&report.running),
+                    unplaced_jobs(&report.unplaced),
+                    ok,
+                    note.to_owned(),
+                )
+            }
+            schedule::SubmittedSubmission::Gang(placed) => {
+                let running = placed
+                    .launched
+                    .iter()
+                    .map(|(_, host, id)| answers::RunningJob {
+                        job_id: id.clone(),
+                        host: host.clone(),
+                        tag: None,
+                    })
+                    .collect();
+                let note = format!(
+                    "gang admitted {} of {} rank(s); supervision is unsupervised over MCP",
+                    placed.admission.world_size, total
+                );
+                (Vec::new(), running, Vec::new(), true, note)
+            }
         };
 
         self.record(
             &AuditEntry::new(self.face(), "submit")
                 .on(&expression)
-                .hosts(names)
-                .argv([prepared.manifest.manifest.name.clone()]),
+                .hosts(names.clone())
+                .argv([prepared.manifest().manifest.name.clone()]),
         );
         Ok(Json(answers::Gated::Done(answers::Submit::Placed(
             Box::new(answers::Submitted {
@@ -1584,28 +2272,13 @@ impl Spacedeck {
                 // the same core and the same report, called it a failure. Two
                 // faces are allowed to say different things; they are not
                 // allowed to disagree about whether the work succeeded.
-                ok: report.failed() == 0 && report.unplaced.is_empty(),
-                manifest_id: prepared.manifest.manifest.name.clone(),
-                total: prepared.planned.len(),
-                finished: report
-                    .finished
-                    .iter()
-                    .map(|j| answers::FinishedJob {
-                        job_id: j.id.clone(),
-                        host: j.host.clone(),
-                        tag: j.tag.clone(),
-                        status: j.status.to_string(),
-                    })
-                    .collect(),
-                running: running_jobs(&report.running),
-                unplaced: unplaced_jobs(&report.unplaced),
-                note: if drain_all {
-                    "the queue was drained to completion"
-                } else {
-                    "only what fits now was placed; call submit again with drain=true, \
-                     or use the CLI's resume, to run the rest"
-                }
-                .to_owned(),
+                ok,
+                manifest_id: prepared.manifest().manifest.name.clone(),
+                total,
+                finished,
+                running,
+                unplaced,
+                note,
             }),
         ))))
     }
@@ -1625,7 +2298,7 @@ impl Spacedeck {
         let reports = spacedeck::capability::probe_all(
             self.transport(),
             &hosts,
-            self.config().defaults.max_concurrent,
+            self.config().defaults.max_concurrent.max(1),
         )
         .await;
         Ok(Json(answers::ConfigCheck {
@@ -1642,7 +2315,7 @@ impl Spacedeck {
     /// The question it answers is "what did I run on that host yesterday",
     /// which an agent otherwise has no way to ask at all.
     #[rmcp::tool(annotations(read_only_hint = true))]
-    pub(crate) fn history(
+    pub(crate) async fn history(
         &self,
         Parameters(args): Parameters<HistoryArgs>,
     ) -> Result<Json<answers::HistoryAnswer>, ErrorData> {
@@ -1653,6 +2326,7 @@ impl Spacedeck {
                 note: "this server records no audit trail, so it has no history".to_owned(),
             })));
         };
+        let log = log.clone();
         let plans = args.plans.unwrap_or(false);
         let limit = args.limit.unwrap_or(20).min(200);
         let actor = if args.all_actors.unwrap_or(false) {
@@ -1660,30 +2334,37 @@ impl Spacedeck {
         } else {
             std::env::var("USER").unwrap_or_default()
         };
-        let records = log
-            .read(limit, &|entry| {
-                if !plans && entry.plan_only {
-                    return false;
-                }
-                if !actor.is_empty() && entry.actor != actor {
-                    return false;
-                }
-                if let Some(action) = &args.action {
-                    if &entry.action != action {
+        let action = args.action;
+        let host = args.host;
+        let read = self
+            .run_blocking(move || {
+                log.read_counted(limit, &|entry| {
+                    if !plans && entry.plan_only {
                         return false;
                     }
-                }
-                if let Some(host) = &args.host {
-                    if !entry.hosts.iter().any(|h| h == host) {
+                    if !actor.is_empty() && entry.actor != actor {
                         return false;
                     }
-                }
-                true
+                    if let Some(action) = &action {
+                        if &entry.action != action {
+                            return false;
+                        }
+                    }
+                    if let Some(host) = &host {
+                        if !entry.hosts.iter().any(|h| h == host) {
+                            return false;
+                        }
+                    }
+                    true
+                })
             })
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+            .await
+            .map_err(|error| ErrorData::internal_error(error, None))?
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
         Ok(Json(answers::HistoryAnswer::Records(answers::History {
             schema: answers::schema(),
-            records,
+            records: read.entries,
+            skipped_lines: read.skipped,
         })))
     }
 
@@ -1693,20 +2374,43 @@ impl Spacedeck {
     /// let alone withdraw it — so the token sat until it expired, still able to
     /// authorise the call.
     #[rmcp::tool(annotations(read_only_hint = true))]
-    pub(crate) async fn plans_list(&self) -> Result<Json<answers::PlansList>, ErrorData> {
+    pub(crate) async fn plans_list(
+        &self,
+        Parameters(NoArgs {}): Parameters<NoArgs>,
+    ) -> Result<Json<answers::PlansList>, ErrorData> {
         // The scan reads and may delete every file in the store, on a state
         // root that allows to be a slow or networked `$HOME`. On the
         // async worker that is a stalled runtime thread rather than a slow
         // listing, and this face serves other calls from the same threads.
         let store = self.plans().clone();
-        let pending =
-            tokio::task::spawn_blocking(move || store.pending(spacedeck::plan::now_secs()))
-                .await
-                .map_err(|e| ErrorData::internal_error(e.to_string(), None))?
-                .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        let pending = self
+            .run_blocking(move || store.pending(spacedeck::plan::now_secs()))
+            .await
+            .map_err(|error| ErrorData::internal_error(error, None))?
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?
+            .into_iter()
+            .take(MAX_PENDING_PLANS)
+            .collect::<Vec<_>>();
         Ok(Json(answers::PlansList {
             schema: answers::schema(),
-            plans: pending,
+            plans: pending
+                .into_iter()
+                .map(|plan| answers::PlanSummary {
+                    schema: plan.schema,
+                    token: if crate::state::Grant::current()
+                        .is_some_and(|grant| grant == crate::state::Grant::ReadOnly)
+                    {
+                        "(redacted: this token needs the full grant)".to_owned()
+                    } else {
+                        plan.token
+                    },
+                    action: plan.action,
+                    summary: plan.summary,
+                    hosts: plan.hosts,
+                    minted_at: plan.minted_at,
+                    expires_at: plan.expires_at,
+                })
+                .collect(),
         }))
     }
 
@@ -1717,17 +2421,30 @@ impl Spacedeck {
     /// not happen. That is the safe direction, and it is why this needs no gate
     /// of its own.
     #[rmcp::tool(annotations(read_only_hint = false, destructive_hint = false))]
-    pub(crate) fn plans_revoke(
+    pub(crate) async fn plans_revoke(
         &self,
         Parameters(args): Parameters<PlansRevokeArgs>,
-    ) -> Json<answers::PlansRevoke> {
+    ) -> Result<Json<answers::PlansRevoke>, ErrorData> {
         // A missing token is not an error: an agent revoking something that
         // has already been used, revoked or expired has got the outcome it
         // wanted, and reporting a failure would invite a retry loop over a
         // token that will never exist again.
-        let revoked = self.plans().revoke(&args.plan_token).is_ok();
-        self.record(&AuditEntry::new(self.face(), "plans revoke").argv([args.plan_token.clone()]));
-        Json(answers::PlansRevoke {
+        let store = self.plans().clone();
+        let token = args.plan_token;
+        let revoked = match self
+            .run_blocking(move || store.revoke(&token))
+            .await
+            .map_err(|error| ErrorData::internal_error(error, None))?
+        {
+            Ok(()) => true,
+            Err(spacedeck::plan::PlanError::Unknown { .. }) => false,
+            Err(error) => return Err(ErrorData::internal_error(error.to_string(), None)),
+        };
+        // The plan token is a bearer credential. Keep it out of the audit
+        // trail even after revocation, where it could otherwise be recovered
+        // from history by a caller who cannot spend it.
+        self.record(&AuditEntry::new(self.face(), "plans revoke").argv(["revoke"]));
+        Ok(Json(answers::PlansRevoke {
             schema: answers::schema(),
             ok: true,
             revoked,
@@ -1737,10 +2454,10 @@ impl Spacedeck {
                 "no such token; it was already used, revoked, or expired"
             }
             .to_owned(),
-        })
+        }))
     }
 
-    /// Re-adopt a half-drained manifest and place what is left.
+    /// Re-adopt a stored manifest and place matrix work that is left.
     ///
     /// The whole point, reachable from an agent: the manifest's text and
     /// every job it produced live on the targets, so this works from a process
@@ -1750,27 +2467,63 @@ impl Spacedeck {
     ///
     /// It places what fits and returns, rather than draining to completion. A
     /// tool call that blocked for the length of a sweep is not a tool an agent
-    /// can use; poll `job_status`, and call this again for the rest.
+    /// can use; poll `job_status`, and call this again for the rest. A partial
+    /// gang restart is refused because its original admission and peer world
+    /// must remain fixed.
     #[rmcp::tool(annotations(read_only_hint = false, destructive_hint = true))]
     pub(crate) async fn resume(
         &self,
         Parameters(args): Parameters<ResumeArgs>,
     ) -> Result<Json<answers::Gated<answers::ResumeAnswer>>, ErrorData> {
         let expression = args.hosts.clone().unwrap_or_else(|| "@all".to_owned());
-        let search = self.exec_hosts(&expression)?;
         let client = self.job_client();
+
+        // A configured authority is the one stable home for a manifest. The
+        // placement set may be narrowed or reordered between calls, so using
+        // the caller's candidates as the search source would make resume
+        // depend on whichever worker happened to be selected first. Keep the
+        // legacy search only for deployments that predate the authority
+        // setting; they retain their hash-derived manifest homes.
+        let search = if self.token_authority().is_some() {
+            let (_, authority_host) = self.require_token_authority()?;
+            vec![authority_host]
+        } else {
+            self.exec_hosts(&expression)?
+        };
+
+        // `Manifest::expand` intentionally rejects gangs. Inspect the stored
+        // kind first so a partial gang resume is refused rather than falling
+        // through the matrix-only resumption API.
+        if let StoredResume::Gang(gang) = self
+            .find_gang_resume(&client, &search, &args.manifest_id)
+            .await?
+        {
+            return Self::resume_gang(&args, *gang);
+        }
 
         // Find, parse, expand, subtract what already ran, resolve — in core.
         // `search` is where the stored manifest is looked for; the
         // candidates come from the manifest's own expression, narrowed by each
-        // job's `on`, exactly as at submit.
+        // job's `on`, exactly as at submit. Retained jobs are read across both,
+        // so a point already on a worker is not placed again when the search
+        // was the token authority alone.
+        //
+        // An explicit `hosts` is the narrowing of the manifest core loads, the
+        // CLI's `--on` exactly: it intersects each remaining job's own
+        // host set and never replaces it, so `hosts: "queue9"` cannot place
+        // outside a stored `on = "@queues"`. Without `hosts` there is no
+        // narrowing, and the stored expressions resolve as they always have.
+        let narrowing = args.hosts.as_deref();
+        let resolve = |on: &str| self.exec_hosts(on);
         let found = schedule::find_resumption(
             &client,
             &search,
             &args.manifest_id,
             None,
             &self.config().limits,
-            &|on| self.exec_hosts(on).map_err(|e| e.to_string()),
+            &|on| resolve(on).map_err(|e| e.to_string()),
+            self.config().defaults.max_concurrent.max(1),
+            narrowing,
         )
         .await
         .map_err(|e| match e {
@@ -1781,10 +2534,23 @@ impl Spacedeck {
                 ),
                 None,
             ),
-            other => ErrorData::internal_error(other.to_string(), None),
+            // The advice names this face's own lever, so it is one an agent
+            // can act on: a `hosts` that leaves a dead host out lets the
+            // resume proceed past it, and names it.
+            unreachable @ schedule::ResumeError::Unreachable { .. } => {
+                let mut error = resume_error(&unreachable);
+                error.message = format!(
+                    "{}; nothing was placed. Bring the hosts back, or narrow `hosts` to leave out \
+                     one you know is gone for good",
+                    error.message
+                )
+                .into();
+                error
+            }
+            other => resume_error(&other),
         })?;
 
-        if args.plan.unwrap_or(false) || found.remaining.is_empty() {
+        if found.remaining.is_empty() && !args.plan.unwrap_or(false) && args.plan_token.is_none() {
             return Ok(Json(answers::Gated::Done(answers::ResumeAnswer::Preview(
                 answers::ResumePreview {
                     schema: answers::schema(),
@@ -1795,16 +2561,57 @@ impl Spacedeck {
                     already_placed: found.existing.len(),
                     remaining: found.remaining.len(),
                     placed_now: 0,
+                    unread_excluded: found.unread_excluded.clone(),
                 },
             ))));
         }
 
-        let names: Vec<String> = found.hosts.iter().map(|h| h.name.clone()).collect();
+        // Bind approval to the candidate pool of the complete stored
+        // manifest, rather than the pool for only the points still left.
+        // Finished points can remove a per-job `on` expression from the
+        // recomputed remainder; that is a safe shrink, not permission to
+        // change the approved placement boundary. A later inventory change
+        // that widens this pool still changes the HMAC-bound payload and is
+        // refused at confirmation.
+        //
+        // The narrowing cuts that pool the way it cuts placement: an
+        // intersection, so the bound candidates never name a host the stored
+        // manifest does not, and a different `hosts` binds different ones.
+        //
+        // A job's `on` resolves leniently here, as it does for core's read: a
+        // finished job whose `on` names a host since removed made the plan
+        // fail with a host-set error although nothing will be placed there.
+        // A *remaining* job's `on` has already resolved strictly in
+        // `find_resumption`, so every host placement may use is still bound;
+        // expressions are walked in sorted order, so the pool is deterministic.
+        let manifest_expression = found.manifest.manifest.on.clone();
+        let mut approval_hosts = resolve(&manifest_expression)?;
+        for job_expression in found
+            .planned
+            .iter()
+            .map(|job| job.on.as_str())
+            .filter(|on| *on != manifest_expression)
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            let Ok(resolved) = resolve(job_expression) else {
+                continue;
+            };
+            for host in resolved {
+                if !approval_hosts.iter().any(|h| h.name == host.name) {
+                    approval_hosts.push(host);
+                }
+            }
+        }
+        if let Some(narrowing) = narrowing {
+            let narrowed = resolve(narrowing)?;
+            approval_hosts.retain(|host| narrowed.iter().any(|h| h.name == host.name));
+        }
+        let names: Vec<String> = approval_hosts.iter().map(|h| h.name.clone()).collect();
 
         // Gated like `submit`, because it is a submit: this places work on
         // machines, and an agent that had a gated `submit` refused must not
         // find the same placement ungated one verb over.
-        let summary = format!(
+        let mut summary = format!(
             "resume manifest {:?}: {} of {} job(s) left, placed among {} candidate host(s) ({}). \
              Placement is chosen at drain time, so this approves the job set rather \
              than a host assignment.",
@@ -1814,16 +2621,38 @@ impl Spacedeck {
             names.len(),
             names.join(", ")
         );
-        if let Some(plan) = self.gate(&crate::state::Gate {
-            face: self.face(),
-            action: "resume",
-            token: args.plan_token.as_deref(),
-            summary: &summary,
-            on: &expression,
-            argv: vec![args.manifest_id.clone()],
-            hosts: &names,
-            payload: json!({"manifest_id": args.manifest_id, "hosts": expression}),
-        })? {
+        if !found.unread_excluded.is_empty() {
+            summary.push_str(&unread_excluded_note(&found.unread_excluded));
+        }
+        let resume_options = self.submit_options(None, false);
+        if let Some(plan) = self.gate_with_plan(
+            &crate::state::Gate {
+                face: self.face(),
+                action: "resume",
+                token: args.plan_token.as_deref(),
+                summary: &summary,
+                on: &expression,
+                argv: vec![args.manifest_id.clone()],
+                hosts: &names,
+                payload: json!({
+                    "manifest_id": args.manifest_id.clone(),
+                    "hosts": expression.clone(),
+                    "remaining": found.remaining.iter().map(|job| job.index).collect::<Vec<_>>(),
+                    "candidates": names.clone(),
+                    "unread_excluded": found.unread_excluded.clone(),
+                    "manifest": found.manifest.clone(),
+                    "max_parallel": found.max_parallel,
+                    "host_sets": found.host_sets.clone(),
+                    "allow_degraded": resume_options.allow_degraded,
+                    "retention_days": resume_options.retention_days,
+                    "concurrency": resume_options.concurrency,
+                    "env_passthrough": resume_options.env_passthrough.clone(),
+                    "max_tenants": resume_options.max_tenants,
+                }),
+                plan_only: false,
+            },
+            args.plan.unwrap_or(false),
+        )? {
             return Ok(Json(answers::Gated::Plan(plan)));
         }
 
@@ -1832,7 +2661,7 @@ impl Spacedeck {
         let report = schedule::resume_manifest(
             &client,
             &found,
-            &self.submit_options(None, false),
+            &resume_options,
             &schedule::Recorder::for_manifest(&found.manifest.manifest.name)
                 .with_job_done(self.config().hooks.job_done.clone()),
         )
@@ -1857,7 +2686,151 @@ impl Spacedeck {
                 running: running_jobs(&report.running),
                 unplaced: unplaced_jobs(&report.unplaced),
                 note: "what fitted now was placed; call resume again for the rest".to_owned(),
+                unread_excluded: found.unread_excluded.clone(),
             }),
+        ))))
+    }
+
+    /// Finds a stored gang and computes whether all ranks are present.
+    ///
+    /// A stored matrix manifest comes back as [`StoredResume::NotGang`]; the
+    /// matrix path loads it again through `find_resumption`, which is where an
+    /// explicit `hosts` narrows it.
+    ///
+    /// The manifest itself comes from the configured authority when one is
+    /// present, while existing rank state is reconciled across the complete
+    /// inventory. A worker set is one unit: every retained job must carry valid
+    /// rank metadata before the server can call the set complete. Status is
+    /// retained for the preview, but does not change rank completeness.
+    async fn find_gang_resume(
+        &self,
+        client: &spacedeck::jobs::JobClient<'_>,
+        search: &[spacedeck::Host],
+        manifest_id: &str,
+    ) -> Result<StoredResume, ErrorData> {
+        // Counted, not lenient: a stored gang whose only copy is on a host that
+        // did not answer was "no gang here", and the matrix path then called it
+        // "not stored". Missing falls through to `find_resumption`,
+        // which gives the caller the not-stored refusal.
+        let (found_on, text) = match client.find_manifest_counted(search, manifest_id).await {
+            spacedeck::jobs::ManifestSearch::Found { host, text } => (host, text),
+            spacedeck::jobs::ManifestSearch::Missing => return Ok(StoredResume::NotGang),
+            spacedeck::jobs::ManifestSearch::Unanswered(unanswered) => {
+                let error = schedule::ResumeError::unreachable(manifest_id, unanswered)
+                    .ok_or_else(|| {
+                        ErrorData::internal_error("an unanswered search named no host", None)
+                    })?;
+                return Err(resume_error(&error));
+            }
+        };
+        let manifest = spacedeck::manifest::Manifest::from_toml(&text)
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        if manifest.manifest.kind != spacedeck::manifest::ManifestKind::Gang {
+            return Ok(StoredResume::NotGang);
+        }
+        let prepared =
+            schedule::prepare_submission(&text, None, None, &self.config().limits, &|on| {
+                self.exec_hosts(on).map_err(|error| error.to_string())
+            })
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        let schedule::PreparedSubmission::Gang(prepared) = prepared else {
+            return Err(ErrorData::internal_error(
+                "stored gang manifest was prepared as a matrix",
+                None,
+            ));
+        };
+
+        // Complete or refused, naming every host. The strict read
+        // stopped at the first failure and named one host, and it treated a
+        // job directory the retention sweep removed mid-read as missing, so a
+        // prune race answered `not_found`. A host that did not answer is
+        // `unreachable` with `hosts`; a record that answered unreadable is its
+        // own refusal naming the directory.
+        let mut read = client
+            .jobs_of_manifest_counted(
+                self.inventory().hosts(),
+                manifest_id,
+                self.config().defaults.max_concurrent.max(1),
+            )
+            .await;
+        if let Some(error) = schedule::ResumeError::incomplete_read(manifest_id, &mut read) {
+            return Err(resume_error(&error));
+        }
+        let existing = read.jobs;
+        let mut by_rank = std::collections::BTreeSet::<u32>::new();
+        for (_host, meta, _status) in &existing {
+            let Some(rank) = meta.rank else {
+                return Err(ErrorData::internal_error(
+                    format!(
+                        "stored gang {manifest_id:?} has job {:?} without rank metadata",
+                        meta.job_id
+                    ),
+                    None,
+                ));
+            };
+            if rank >= prepared.plan.workers {
+                return Err(ErrorData::internal_error(
+                    format!("stored gang {manifest_id:?} has out-of-range rank {rank}"),
+                    None,
+                ));
+            }
+            if !by_rank.insert(rank) {
+                return Err(ErrorData::internal_error(
+                    format!("stored gang {manifest_id:?} has duplicate rank {rank}"),
+                    None,
+                ));
+            }
+        }
+        let remaining = prepared
+            .plan
+            .ranks
+            .iter()
+            .filter(|rank| !by_rank.contains(&rank.rank))
+            .cloned()
+            .collect();
+        Ok(StoredResume::Gang(Box::new(GangResume {
+            found_on,
+            prepared,
+            existing,
+            remaining,
+        })))
+    }
+
+    /// Reports a stored gang, refusing a partial restart.
+    fn resume_gang(
+        args: &ResumeArgs,
+        gang: GangResume,
+    ) -> Result<Json<answers::Gated<answers::ResumeAnswer>>, ErrorData> {
+        let GangResume {
+            found_on,
+            prepared,
+            existing,
+            remaining,
+        } = gang;
+        if !remaining.is_empty() {
+            return Err(ErrorData::invalid_params(
+                format!(
+                    "gang manifest {:?} has {} rank(s) without the original admission; partial gang resume is refused, rerun the complete submission after reconciling its target state",
+                    args.manifest_id,
+                    remaining.len(),
+                ),
+                None,
+            ));
+        }
+        Ok(Json(answers::Gated::Done(answers::ResumeAnswer::Preview(
+            answers::ResumePreview {
+                schema: answers::schema(),
+                ok: true,
+                manifest_id: args.manifest_id.clone(),
+                found_on,
+                total: prepared.plan.workers as usize,
+                already_placed: existing.len(),
+                remaining: 0,
+                placed_now: 0,
+                // A gang's retained ranks are read on the whole inventory with
+                // no narrowing, so nothing is left out unread.
+                unread_excluded: Vec::new(),
+            },
         ))))
     }
 
@@ -1874,8 +2847,20 @@ impl Spacedeck {
         // the first — so an agent that submitted a fifty-point sweep could stop
         // it only one job at a time, while the CLI stopped it in one call. Two
         // faces over one core should not disagree about what a verb can name.
-        let (targets, what) = self.resolve_cancel(&client, &hosts, &args).await?;
+        let crate::state::ResolvedCancel {
+            targets,
+            unreachable,
+            what,
+        } = self.resolve_cancel(&client, &hosts, &args).await?;
+        let unanswered: Vec<String> = unreachable.iter().map(|(h, _)| h.name.clone()).collect();
         if targets.is_empty() {
+            // Nothing found on the hosts that answered is only "nothing to
+            // cancel" when every host answered. With the only host running the
+            // manifest switched off this said "matched no running job", and an
+            // agent took that as done while the jobs kept running.
+            if let Some(error) = unreachable_cancel_error(&what, unreachable) {
+                return Err(error);
+            }
             return Err(ErrorData::invalid_params(
                 format!("{what} matched no running job in that host set"),
                 None,
@@ -1888,64 +2873,115 @@ impl Spacedeck {
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
-        let summary = format!(
+        let mut summary = format!(
             "cancel {} job(s) for {what} on {}",
             targets.len(),
             names.join(", ")
         );
-        if let Some(plan) = self.gate(&crate::state::Gate {
-            face: self.face(),
-            action: "job_cancel",
-            token: args.plan_token.as_deref(),
-            summary: &summary,
-            on: args.hosts.as_deref().unwrap_or("@all"),
-            argv: vec![what.clone()],
-            hosts: &names,
-            payload: json!({
-                "job_id": args.job_id,
-                "manifest_id": args.manifest_id,
-                "gang_id": args.gang_id,
-                "jobs": targets.iter().map(|(h, id)| json!({
-                    "host": h.name,
-                    "job_id": id,
-                })).collect::<Vec<_>>(),
-            }),
-        })? {
-            return Ok(Json(answers::Gated::Plan(plan)));
+        if !unanswered.is_empty() {
+            // Said in the sentence a person approves, not only in the payload:
+            // "cancel 3 jobs" reads as the whole sweep unless it says which
+            // hosts it could not see.
+            summary = format!(
+                "{summary}; {} host(s) could not be asked and may still be running jobs for \
+                 {what}: {}",
+                unanswered.len(),
+                unanswered.join(", ")
+            );
         }
-
         let grace = args
             .grace_secs
             .unwrap_or(spacedeck::launch::DEFAULT_KILL_GRACE_SECS);
-        let mut results = Vec::new();
-        for (host, id) in &targets {
-            let outcome = client
-                .cancel(host, id, grace)
-                .await
-                .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-            results.push(answers::CancelledJob {
-                host: host.name.clone(),
-                job_id: id.clone(),
-                outcome: format!("{outcome:?}"),
-            });
+        if let Some(plan) = self.gate_with_plan(
+            &crate::state::Gate {
+                face: self.face(),
+                action: "job_cancel",
+                token: args.plan_token.as_deref(),
+                summary: &summary,
+                on: args.hosts.as_deref().unwrap_or("@all"),
+                argv: vec![what.clone()],
+                hosts: &names,
+                // `unreachable` is bound with the jobs: the approval
+                // was given for a plan that named these unanswered hosts, and a
+                // confirmation that resolves a different set — a host that came
+                // back, or another that went away — is refused as a different
+                // call rather than executed under a summary nobody read. The
+                // list is sorted by the core, so an unchanged fleet recomputes
+                // the same payload.
+                payload: json!({
+                    "job_id": args.job_id,
+                    "manifest_id": args.manifest_id,
+                    "gang_id": args.gang_id,
+                    "grace_secs": grace,
+                    "jobs": targets.iter().map(|(h, id)| json!({
+                        "host": h.name,
+                        "job_id": id,
+                    })).collect::<Vec<_>>(),
+                    "unreachable": unanswered,
+                }),
+                plan_only: false,
+            },
+            args.plan.unwrap_or(false),
+        )? {
+            return Ok(Json(answers::Gated::Plan(plan)));
         }
+
+        // Every target is asked, whatever the one before it answered: a failure
+        // on the second host used to return an internal error and discard the
+        // rows of jobs already stopped, so a caller could not tell what had
+        // happened.
+        let mut results = Vec::with_capacity(targets.len());
+        for (host, id) in &targets {
+            let row = match client.cancel(host, id, grace).await {
+                Ok(outcome) => answers::CancelledJob {
+                    host: host.name.clone(),
+                    job_id: id.clone(),
+                    outcome: format!("{outcome:?}"),
+                    stopped: cancel_stopped(outcome),
+                    error: None,
+                    retryable: None,
+                },
+                Err(error) => {
+                    let error = spacedeck::ops::FleetError::from(error);
+                    answers::CancelledJob {
+                        host: host.name.clone(),
+                        job_id: id.clone(),
+                        outcome: "failed".to_owned(),
+                        stopped: false,
+                        error: Some(error.message),
+                        retryable: Some(error.retryable),
+                    }
+                }
+            };
+            results.push(row);
+        }
+        // Every host the call asked, the unanswered ones included, as the
+        // command line records its whole resolved host set: a trail naming
+        // only where jobs were found hid the hosts a cancel could not see
+        //
+        let audited: std::collections::BTreeSet<&String> =
+            names.iter().chain(unanswered.iter()).collect();
         self.record(
             &AuditEntry::new(self.face(), "job_cancel")
-                .hosts(names.clone())
+                .on(args.hosts.as_deref().unwrap_or("@all"))
+                .hosts(audited)
                 .argv([what.clone()]),
         );
-        Ok(Json(answers::Gated::Done(answers::Cancel {
-            schema: answers::schema(),
-            // A cancel that matched nothing is refused above, so reaching here
-            // means every named job was signalled. Said in a field rather than
-            // left to be inferred, because that is what the other mutating
-            // tools on this face do.
-            ok: true,
-            summary: answers::CancelCounts {
-                total: results.len(),
-            },
-            cancelled: results,
-        })))
+        let unreachable = unreachable
+            .into_iter()
+            .map(|(host, error)| {
+                let error = spacedeck::ops::FleetError::from(error);
+                answers::CancelUnreachable {
+                    host: host.name,
+                    error: error.message,
+                    retryable: error.retryable,
+                }
+            })
+            .collect();
+        Ok(Json(answers::Gated::Done(cancel_answer(
+            results,
+            unreachable,
+        ))))
     }
 
     /// Execute a named sync profile.
@@ -1955,11 +2991,11 @@ impl Spacedeck {
         Parameters(args): Parameters<SyncArgs>,
     ) -> Result<Json<answers::Gated<answers::Sync>>, ErrorData> {
         let profile = spacedeck::sync::lookup(&self.config().sync, &args.profile)
-            .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
-        let expression = profile
+            .map_err(|error| profile_lookup_error(&error))?;
+        let profile_expression = profile
             .host_set(&args.profile)
             .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
-        let hosts = self.hosts(&expression)?;
+        let (expression, hosts) = self.sync_hosts(&profile_expression, args.on.as_deref())?;
         let names: Vec<String> = hosts.iter().map(|h| h.name.clone()).collect();
 
         let summary = format!(
@@ -1969,16 +3005,41 @@ impl Spacedeck {
             names.len(),
             names.join(", ")
         );
-        if let Some(plan) = self.gate(&crate::state::Gate {
-            face: self.face(),
-            action: "sync",
-            token: args.plan_token.as_deref(),
-            summary: &summary,
-            on: &args.profile,
-            argv: vec![args.profile.clone()],
-            hosts: &names,
-            payload: json!({"profile": args.profile}),
-        })? {
+        if let Some(plan) = self.gate_with_plan(
+            &crate::state::Gate {
+                face: self.face(),
+                action: "sync",
+                token: args.plan_token.as_deref(),
+                summary: &summary,
+                on: &expression,
+                argv: if args.on.is_some() {
+                    vec![args.profile.clone(), "--on".to_owned(), expression.clone()]
+                } else {
+                    vec![args.profile.clone()]
+                },
+                hosts: &names,
+                payload: json!({
+                    "profile": &args.profile,
+                    "profile_hosts": profile_expression.clone(),
+                    "on": expression.clone(),
+                    "hosts": names.clone(),
+                    "direction": profile.direction,
+                    "sources": profile.sources.clone(),
+                    "to": profile.to.clone(),
+                    "from": profile.from.clone(),
+                    "into": profile.into.clone(),
+                    "include": profile.include.clone(),
+                    "exclude": profile.exclude.clone(),
+                    "prune_empty_dirs": profile.prune_empty_dirs,
+                    "delete": profile.delete,
+                    "verify": profile.verify.clone(),
+                    "rsync_args": profile.rsync_args.clone(),
+                    "max_concurrent": self.config().defaults.max_concurrent,
+                }),
+                plan_only: false,
+            },
+            args.plan.unwrap_or(false),
+        )? {
             return Ok(Json(answers::Gated::Plan(plan)));
         }
 
@@ -1993,44 +3054,235 @@ impl Spacedeck {
         let outcomes = spacedeck::sync::execute_all(
             &transfers,
             &profile.verify,
-            self.config().defaults.max_concurrent,
+            self.config().defaults.max_concurrent.max(1),
         )
         .await
         .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
 
         let mut results = Vec::with_capacity(outcomes.len());
         for (host, outcome) in hosts.iter().zip(outcomes) {
+            let (status, error, retryable) = transfer_verdict(&outcome);
             results.push(answers::SyncResult {
                 host: host.name.clone(),
                 ok: outcome.ok(),
+                status,
+                error,
+                retryable,
                 exit: outcome.exit,
                 files: outcome.files_transferred(),
+                truncated: outcome.truncated,
             });
         }
         self.record(
             &AuditEntry::new(self.face(), "sync")
                 .on(&expression)
-                .hosts(names)
+                .hosts(names.clone())
                 .argv([args.profile.clone()]),
         );
-        let failed = results.iter().filter(|row| !row.ok).count();
+        let summary = sync_counts(&results);
         Ok(Json(answers::Gated::Done(answers::Sync {
             schema: answers::schema(),
             // The verdict, which this had only per host. An agent asking
             // whether a sync worked had to fold `results` itself, while the
             // same profile over the CLI answered in one field — and `run` and
             // `submit` on this very face answer in one field too.
-            ok: failed == 0,
+            ok: summary.failed == 0,
             profile: args.profile.clone(),
             direction: profile.direction.to_string(),
-            summary: answers::SyncCounts {
-                total: results.len(),
-                ok: results.len() - failed,
-                failed,
-            },
+            hosts: names.clone(),
+            summary,
             results,
         })))
     }
+}
+
+/// The `unreachable` refusal for a cancel that found nothing because some host
+/// could not be asked, or `None` when every host answered.
+///
+/// Shaped as the job lookup's unavailable read is — `code`, `kind`, `host` when
+/// exactly one, `retryable` — plus every unanswered host by name, so the HTTP
+/// face answers 503 with the same fields. Retryable only when every
+/// host's failure is.
+fn unreachable_cancel_error(
+    what: &str,
+    unreachable: Vec<(spacedeck::Host, spacedeck::jobs::JobClientError)>,
+) -> Option<ErrorData> {
+    let first = unreachable.first()?;
+    let hosts: Vec<String> = unreachable.iter().map(|(h, _)| h.name.clone()).collect();
+    let host = (hosts.len() == 1).then(|| hosts[0].clone());
+    let detail = format!("{}: {}", first.0.name, first.1);
+    let retryable = unreachable
+        .into_iter()
+        .all(|(_, error)| spacedeck::ops::FleetError::from(error).retryable);
+    Some(ErrorData::internal_error(
+        format!(
+            "cannot tell whether {what} has running jobs: {} host(s) could not be asked ({}); {detail}",
+            hosts.len(),
+            hosts.join(", "),
+        ),
+        Some(json!({
+            "code": spacedeck::contract::ErrorCode::Unreachable,
+            "kind": spacedeck::ops::FleetErrorKind::Transport,
+            "host": host,
+            "retryable": retryable,
+            "hosts": hosts,
+        })),
+    ))
+}
+
+/// An unknown sync profile, as every face classifies it: `not_found`.
+///
+/// The core's `lookup` fails only for a name the configuration does not
+/// declare, and that is the documented `not_found` — HTTP 404 — not the
+/// generic `invalid_arguments` it used to reach an agent as, or the bare
+/// JSON-RPC error with no code at all.
+pub(crate) fn profile_lookup_error(error: &spacedeck::sync::SyncError) -> ErrorData {
+    FaceError::coded(spacedeck::contract::ErrorCode::NotFound, error.to_string()).into()
+}
+
+/// A replay whose record could not be picked, classified as the command line
+/// classifies it.
+///
+/// The core's lookup answers in prose. A record that is not there is
+/// `not_found`; an ambiguous prefix stays `invalid_arguments`, because giving
+/// more of the id is the caller's fix; an unreadable log is `internal`.
+fn replay_lookup_error(message: String) -> ErrorData {
+    let code = if message.starts_with("no record with id ") {
+        spacedeck::contract::ErrorCode::NotFound
+    } else if message.starts_with("could not read ") {
+        return FaceError::internal(message).into();
+    } else {
+        spacedeck::contract::ErrorCode::InvalidArguments
+    };
+    FaceError::coded(code, message).into()
+}
+
+/// A failure from the core's fleet seam, in the classification the command
+/// line gives it.
+///
+/// An unanswered host is `unreachable` with the transport's own `retryable`
+/// and the host — 503 over HTTP — where it used to be a bare internal error, so
+/// an agent read "the host is off" as "spacedeck is broken" and gave up.
+/// Something that is not there is `not_found`; a refusal is the caller's
+/// `invalid_arguments`; anything else is `internal`.
+fn fleet_error(error: spacedeck::ops::FleetError) -> ErrorData {
+    use spacedeck::contract::ErrorCode;
+    use spacedeck::ops::FleetErrorKind;
+    let (code, caller) = match error.kind {
+        FleetErrorKind::Transport => (ErrorCode::Unreachable, false),
+        FleetErrorKind::NotFound => (ErrorCode::NotFound, true),
+        FleetErrorKind::Refused => (ErrorCode::InvalidArguments, true),
+        FleetErrorKind::Unsupported | FleetErrorKind::Other => (ErrorCode::Internal, false),
+    };
+    let mut data = json!({"code": code, "kind": error.kind, "host": error.host});
+    if error.kind == FleetErrorKind::Transport {
+        data["retryable"] = json!(error.retryable);
+    }
+    if caller {
+        ErrorData::invalid_params(error.message, Some(data))
+    } else {
+        ErrorData::internal_error(error.message, Some(data))
+    }
+}
+
+/// Whether a cancel outcome means the job is definitely no longer running.
+///
+/// The command line's rule (its row `ok` and exit code): `Terminated`,
+/// `Killed` and `AlreadyGone` only. `Unkillable` still holds its slot,
+/// `Indeterminate` was not confirmed, and `StaleBoot`, `NoProcessGroup` and
+/// `NoSuchJob` signalled nothing, so none of them is a stop this call saw.
+/// This face counted every answered row as success, so an agent read an
+/// `Unkillable` GPU job as cancelled.
+const fn cancel_stopped(outcome: spacedeck::jobs::CancelOutcome) -> bool {
+    matches!(
+        outcome,
+        spacedeck::jobs::CancelOutcome::Terminated
+            | spacedeck::jobs::CancelOutcome::Killed
+            | spacedeck::jobs::CancelOutcome::AlreadyGone
+    )
+}
+
+/// The `job_cancel` answer from the rows collected and the hosts not asked.
+///
+/// `ok` is the verdict an agent branches on: false when a row's job was not
+/// seen to stop or a host could not be polled, since either way a job the
+/// selector names may still be running — the command line's exit code
+/// for the same rows.
+fn cancel_answer(
+    cancelled: Vec<answers::CancelledJob>,
+    unreachable: Vec<answers::CancelUnreachable>,
+) -> answers::Cancel {
+    let failed = cancelled.iter().filter(|row| row.error.is_some()).count();
+    let not_stopped = cancelled.iter().filter(|row| !row.stopped).count();
+    answers::Cancel {
+        schema: answers::schema(),
+        ok: not_stopped == 0 && unreachable.is_empty(),
+        summary: answers::CancelCounts {
+            total: cancelled.len(),
+            failed,
+            not_stopped,
+            unreachable: unreachable.len(),
+        },
+        cancelled,
+        unreachable,
+    }
+}
+
+/// The error a resume failure carries, classified from the core's own error.
+///
+/// Still an internal JSON-RPC error, as every resume failure but "not stored"
+/// was, but no longer a bare one: `data` carries the core's code, the host when
+/// there is exactly one, the retryability and, for `unreachable`, every host
+/// that could not be read. A resume that could not read the fleet is
+/// `unreachable` — 503 over HTTP — never an unclassified internal error.
+/// A retained record that could not be read carries `records`, each
+/// with the host, job id and job directory the message sends the operator to.
+fn resume_error(error: &schedule::ResumeError) -> ErrorData {
+    let mut data = json!({
+        "code": spacedeck::contract::ErrorCode::from(error),
+        "host": error.host(),
+    });
+    // Sent only when it is known: an unreadable record is `false`, a
+    // transport failure says for itself, and a manifest, host-set or
+    // not-stored refusal omits it rather than claiming `false`.
+    if let Some(retryable) = error.retryable() {
+        data["retryable"] = json!(retryable);
+    }
+    match error {
+        schedule::ResumeError::Unreachable {
+            hosts, retryable, ..
+        } => {
+            data["hosts"] = json!(hosts);
+            // Always sent for an unreachable fleet, by the every-host rule: an
+            // unanswered host whose retryability is unknown counts as not
+            // retryable.
+            data["retryable"] = json!(retryable.unwrap_or(false));
+        }
+        schedule::ResumeError::UnreadableRecord { records, .. } => {
+            data["records"] = records
+                .iter()
+                .map(|record| {
+                    json!({
+                        "host": record.host,
+                        "job_id": record.job_id.to_string(),
+                        "path": record.path,
+                    })
+                })
+                .collect();
+        }
+        _ => {}
+    }
+    ErrorData::internal_error(error.to_string(), Some(data))
+}
+
+/// The sentence a resume plan adds for hosts its narrowing left out unread.
+fn unread_excluded_note(hosts: &[String]) -> String {
+    format!(
+        " {} host(s) outside `hosts` did not answer and were not read ({}); any point still on \
+         them was not counted and may be placed again.",
+        hosts.len(),
+        hosts.join(", ")
+    )
 }
 
 /// Which of a listener's tokens authorised this request, if either.
@@ -2057,6 +3309,41 @@ fn grant_of(
     _context: &rmcp::service::RequestContext<rmcp::RoleServer>,
 ) -> Option<crate::state::Grant> {
     None
+}
+
+/// Returns the listener grant, refusing a call whose authorization was lost on
+/// the way into the MCP service. Stdio has no listener and therefore keeps its
+/// existing unrestricted `None` semantics.
+fn require_http_grant(
+    deck: &Spacedeck,
+    context: &rmcp::service::RequestContext<rmcp::RoleServer>,
+) -> Result<Option<crate::state::Grant>, ErrorData> {
+    let grant = grant_of(context);
+    if deck.is_http() && grant.is_none() {
+        return Err(ErrorData::invalid_params(
+            "listener authorization was not carried into the MCP request",
+            Some(serde_json::json!({ "code": "unauthorized" })),
+        ));
+    }
+    Ok(grant)
+}
+
+/// Builds the cache boundary for one watcher.
+///
+/// Host identity is always derived from the complete inventory. A listener
+/// request that lost its grant gets its own scope, rather than falling back to
+/// stdio or sharing a full/read-only answer accidentally.
+fn watch_scope(
+    deck: &Spacedeck,
+    hosts: &[spacedeck::Host],
+    grant: Option<crate::state::Grant>,
+) -> crate::resources::ResourceScope {
+    let grant = match grant {
+        Some(grant) => grant.as_str(),
+        None if deck.is_http() => "http:unattributed",
+        None => "stdio",
+    };
+    crate::resources::ResourceScope::for_hosts(hosts, grant)
 }
 
 /// Whether a tool declares itself read-only.
@@ -2095,20 +3382,136 @@ fn unplaced_jobs(unplaced: &[(usize, String)]) -> Vec<answers::UnplacedJob> {
         .collect()
 }
 
+/// A sync's counts from its rows. `failed` is every row that is not `ok`, as
+/// it always was; `unreachable` says how many of those never reached their
+/// host, as `run`'s summary does.
+fn sync_counts(results: &[answers::SyncResult]) -> answers::SyncCounts {
+    let failed = results.iter().filter(|row| !row.ok).count();
+    answers::SyncCounts {
+        total: results.len(),
+        ok: results.len() - failed,
+        failed,
+        unreachable: results
+            .iter()
+            .filter(|row| row.status == spacedeck::contract::HostStatus::Unreachable)
+            .count(),
+    }
+}
+
+/// What a finished transfer's row says about why.
+///
+/// A failed host was `exit: 255` and nothing else, the failure-without-a-reason
+/// `run` had. The core already classifies an unreachable host from ssh's own
+/// diagnostic; that is `unreachable` and retryable. Any other failure is
+/// `failed`, with rsync's error output, or the verify hook's exit when rsync
+/// itself succeeded.
+fn transfer_verdict(
+    outcome: &spacedeck::sync::TransferOutcome,
+) -> (
+    spacedeck::contract::HostStatus,
+    Option<String>,
+    Option<bool>,
+) {
+    use spacedeck::contract::HostStatus;
+    if outcome.ok() {
+        return (HostStatus::Ok, None, None);
+    }
+    if outcome.unreachable() {
+        return (
+            HostStatus::Unreachable,
+            Some(outcome.unreachable_reason()),
+            Some(true),
+        );
+    }
+    let stderr = outcome.stderr.trim();
+    let error = if outcome.exit != 0 && !stderr.is_empty() {
+        stderr.to_owned()
+    } else if outcome.exit != 0 {
+        format!("rsync exited {}", outcome.exit)
+    } else {
+        format!(
+            "the verify hook exited {}",
+            outcome.verify_exit.unwrap_or_default()
+        )
+    };
+    (HostStatus::Failed, Some(error), None)
+}
+
 /// The folded answers, as the answer type carries them.
 ///
 /// `Fold` keeps the hosts as a list and renders them as a rangeset on demand;
 /// the answer carries the rendered form, because that is what a reader wants
 /// and what this face has always sent.
-fn folded(folds: &[spacedeck::contract::Fold]) -> Vec<answers::Fold> {
-    folds
+///
+/// The core folds on output and exit code. Each of its folds is split again
+/// here by the class of the outcome: `status` and `retryable`, in
+/// first-seen order. Not by the error sentence: a transport error names its
+/// host ("could not reach a: ..."), so splitting on it gave every down host a
+/// row of its own and fifty down hosts fifty rows. The row carries the first
+/// host's `error`, and `errors` by host when the hosts' sentences differ, so
+/// no reason is lost. Status follows the exit code, so a core fold almost never
+/// splits; when it does, the shared text is cloned for the earlier splits and
+/// moved into the last, and for a fold that does not split nothing is cloned.
+fn folded(
+    results: &[spacedeck::contract::HostResult],
+    folds: Vec<spacedeck::contract::Fold>,
+) -> Vec<answers::Fold> {
+    let by_host: std::collections::HashMap<&str, &spacedeck::contract::HostResult> = results
         .iter()
-        .map(|fold| answers::Fold {
-            hosts: fold.label(),
-            exit: fold.exit,
-            stdout: fold.output.clone(),
-        })
-        .collect()
+        .map(|result| (result.host.as_str(), result))
+        .collect();
+    let mut rows = Vec::with_capacity(folds.len());
+    for fold in folds {
+        let mut splits: Vec<(&spacedeck::contract::HostResult, Vec<String>)> = Vec::new();
+        for host in &fold.hosts {
+            let Some(result) = by_host.get(host.as_str()).copied() else {
+                continue;
+            };
+            match splits.iter_mut().find(|(first, _)| {
+                first.status == result.status && first.retryable == result.retryable
+            }) {
+                Some((_, hosts)) => hosts.push(host.clone()),
+                None => splits.push((result, vec![host.clone()])),
+            }
+        }
+        let spacedeck::contract::Fold {
+            output,
+            stderr,
+            exit,
+            ..
+        } = fold;
+        let mut shared = Some((output, stderr));
+        let last = splits.len().saturating_sub(1);
+        for (index, (first, hosts)) in splits.into_iter().enumerate() {
+            let (stdout, stderr) = if index == last {
+                shared.take().unwrap_or_default()
+            } else {
+                shared.clone().unwrap_or_default()
+            };
+            let distinct = hosts
+                .iter()
+                .filter_map(|host| by_host.get(host.as_str()))
+                .any(|result| result.error != first.error);
+            let errors = distinct.then(|| {
+                hosts
+                    .iter()
+                    .filter_map(|host| by_host.get(host.as_str()))
+                    .filter_map(|result| Some((result.host.clone(), result.error.clone()?)))
+                    .collect()
+            });
+            rows.push(answers::Fold {
+                hosts: spacedeck::contract::fold_hosts(&hosts),
+                status: first.status,
+                exit,
+                stdout,
+                stderr,
+                error: first.error.clone(),
+                errors,
+                retryable: first.retryable,
+            });
+        }
+    }
+    rows
 }
 
 /// Every prompt this face advertises, without starting a server.
@@ -2151,22 +3554,20 @@ impl ServerHandler for Spacedeck {
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::CallToolResponse, ErrorData> {
         let router = Self::tool_router();
-        // Only a name the router knows is counted. The name is the client's
-        // text, and the counter's file is line-oriented: a client that named
-        // a tool with a newline in it would otherwise write a line of its own
-        // choosing into a file the operator reads back. Nothing decides
-        // anything on that file, but it should not be writable by the far
-        // end of a socket either.
-        if router.get(&request.name).is_some() {
-            self.note_usage(Face::Mcp, &request.name);
-        }
+        // Only a successful call to a known router entry is counted. The name
+        // is the client's text, and the counter's file is line-oriented: a
+        // client that named a tool with a newline in it would otherwise write
+        // a line of its own choosing into a file the operator reads back.
+        // Parameter decoding happens in the router, so counting before it
+        // would record malformed mutating requests as tool use.
+        let tool_name = request.name.clone();
         // Which token authorised this call, when it arrived over a listener
         // that has two. Read from the request rather than from a
         // task-local: the streamable-HTTP service runs a tool call on a task
         // of its own, so anything scoped around the middleware is gone by the
         // time the tool runs — and a rail that silently stopped applying is
         // the failure mode this whole check exists to prevent.
-        let grant = grant_of(&context);
+        let grant = require_http_grant(self, &context)?;
         // The read-only token opens the tools that declare themselves
         // read-only and no others. Checked here, once, rather than in twenty
         // tool bodies: a tool added later is covered by the annotation it
@@ -2196,12 +3597,25 @@ impl ServerHandler for Spacedeck {
             client.clone(),
             crate::state::CLIENT.scope(client, router.call(tcc)),
         );
-        match grant {
+        let result = match grant {
             // In scope so the record says which token acted, stamped in the
             // one place records are written.
             Some(grant) => crate::state::GRANT.scope(grant, call).await,
             None => call.await,
+        };
+        let result = coded_tool_result(result);
+        if router.get(&tool_name).is_some()
+            && result.as_ref().is_ok_and(|answer| {
+                if let rmcp::model::CallToolResponse::Complete(result) = answer {
+                    !result.is_error.unwrap_or(false)
+                } else {
+                    true
+                }
+            })
+        {
+            self.note_usage(Face::Mcp, &tool_name);
         }
+        result
     }
 
     // The prompts. A client that turns them into typed commands — Claude
@@ -2211,8 +3625,10 @@ impl ServerHandler for Spacedeck {
     async fn list_prompts(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::ListPromptsResult, ErrorData> {
+        require_http_grant(self, &context)?;
+        self.note_usage(Face::Mcp, "prompts/list");
         Ok(rmcp::model::ListPromptsResult::with_all_items(
             crate::prompts::prompt_manifest(),
         ))
@@ -2221,11 +3637,12 @@ impl ServerHandler for Spacedeck {
     async fn get_prompt(
         &self,
         request: rmcp::model::GetPromptRequestParams,
-        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::GetPromptResponse, ErrorData> {
-        // Counted as `resources/read` is: the point of the counter is to say
-        // which parts of this face anyone actually uses, and a prompt nobody
-        // types is a paragraph to delete rather than to maintain.
+        require_http_grant(self, &context)?;
+        // The point of the counter is to say which parts of this face anyone
+        // actually uses, and a prompt nobody types is a paragraph to delete
+        // rather than to maintain.
         self.note_usage(Face::Mcp, "prompt");
         Ok(crate::prompts::render(&request.name, request.arguments.as_ref())?.into())
     }
@@ -2233,8 +3650,10 @@ impl ServerHandler for Spacedeck {
     async fn list_resources(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<ListResourcesResult, ErrorData> {
+        require_http_grant(self, &context)?;
+        self.note_usage(Face::Mcp, "resources/list");
         // The catalogue changes only when the binary does (SEP-2549), and it
         // names the fleet's resources, so it is the client's to cache and
         // nobody else's.
@@ -2249,8 +3668,10 @@ impl ServerHandler for Spacedeck {
     async fn list_resource_templates(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<ListResourceTemplatesResult, ErrorData> {
+        require_http_grant(self, &context)?;
+        self.note_usage(Face::Mcp, "resources/templates");
         Ok(
             ListResourceTemplatesResult::with_all_items(template_manifest())
                 .with_ttl_ms(crate::resources::freshness(
@@ -2264,9 +3685,10 @@ impl ServerHandler for Spacedeck {
     async fn read_resource(
         &self,
         request: ReadResourceRequestParams,
-        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
-        self.note_usage(Face::Mcp, "resource");
+        require_http_grant(self, &context)?;
+        self.note_usage(Face::Mcp, "resources/read");
         let (text, mime) = self.read_resource_text(&request.uri).await?;
         // How long this answer may be treated as fresh, and by whom
         // (SEP-2549): the sampler's own window for the fleet, the watcher's
@@ -2294,30 +3716,65 @@ impl ServerHandler for Spacedeck {
         request: SubscribeRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<(), ErrorData> {
+        let grant = require_http_grant(self, &context)?;
+        self.note_usage(Face::Mcp, "resources/subscribe");
         if !crate::resources::is_known(&request.uri) {
             return Err(ErrorData::resource_not_found(
                 format!("no resource at {}", request.uri),
                 None,
             ));
         }
-        let key = session_key(&context);
+        let hosts = self
+            .hosts("@all")
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        let scope = watch_scope(self, &hosts, grant);
+        let key = session_key(&context)?;
         let deck = self.clone();
         let peer = context.peer.clone();
         let uri = request.uri.clone();
+        let poller = self.resource_poller();
         let handle = tokio::spawn(async move {
-            let mut watch = crate::resources::Watch::over(vec![uri]);
+            let mut watch = crate::resources::Watch::over_with(vec![uri], poller, scope);
             loop {
+                // A cloned peer keeps the request's handle alive, but its
+                // channel reports the owning MCP service's disconnect. Check
+                // before every cadence so an idle subscription is reaped even
+                // when no resource changed to trigger a notification error.
+                if peer.is_transport_closed() {
+                    return;
+                }
                 tokio::time::sleep(crate::resources::WATCH_INTERVAL).await;
+                if peer.is_transport_closed() {
+                    return;
+                }
                 for changed in watch.tick(&deck).await {
                     let param = rmcp::model::ResourceUpdatedNotificationParam::new(changed);
-                    if peer.notify_resource_updated(param).await.is_err() {
-                        return;
+                    // The peer's notification channel is finite. A client
+                    // that stops draining it must not retain a watcher and its
+                    // polling work forever.
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(1),
+                        peer.notify_resource_updated(param),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) | Err(_) => return,
                     }
                 }
             }
         });
-        self.add_watcher(key, request.uri, handle);
-        Ok(())
+        self.try_add_watcher(key, request.uri, handle)
+            .map(|_| ())
+            .ok_or_else(|| {
+                ErrorData::internal_error(
+                    format!(
+                        "resource subscription limit reached ({})",
+                        crate::state::MAX_LEGACY_WATCHERS
+                    ),
+                    None,
+                )
+            })
     }
 
     async fn unsubscribe(
@@ -2325,7 +3782,9 @@ impl ServerHandler for Spacedeck {
         request: UnsubscribeRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<(), ErrorData> {
-        self.remove_watcher(session_key(&context), &request.uri);
+        require_http_grant(self, &context)?;
+        self.note_usage(Face::Mcp, "resources/unsubscribe");
+        self.remove_watcher(session_key(&context)?, &request.uri);
         Ok(())
     }
 
@@ -2335,10 +3794,12 @@ impl ServerHandler for Spacedeck {
     ) -> Option<SubscriptionFilter> {
         let uris: Vec<String> = requested
             .resource_subscriptions
-            .clone()
-            .unwrap_or_default()
+            .as_ref()
             .into_iter()
-            .filter(|u| crate::resources::is_known(u))
+            .flatten()
+            .filter(|uri| crate::resources::is_known(uri))
+            .take(crate::resources::MAX_SUBSCRIPTION_URIS)
+            .cloned()
             .collect();
         Some(
             SubscriptionFilter::builder()
@@ -2348,24 +3809,37 @@ impl ServerHandler for Spacedeck {
     }
 
     async fn listen(&self, context: rmcp::service::SubscriptionContext) -> Result<(), ErrorData> {
+        require_http_grant(self, context.request_context())?;
+        self.note_usage(Face::Mcp, "resources/listen");
+        // A subscription without an initialized peer has no stable session
+        // identity. Refuse it before polling so a reconnect cannot inherit a
+        // prior session's scope or watcher bookkeeping.
+        let _ = session_key(context.request_context())?;
         let uris = context
             .accepted()
             .resource_subscriptions
             .clone()
             .unwrap_or_default();
-        let mut watch = crate::resources::Watch::over(uris);
+        let hosts = self
+            .hosts("@all")
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        let scope = watch_scope(self, &hosts, grant_of(context.request_context()));
+        let mut watch = crate::resources::Watch::over_with(uris, self.resource_poller(), scope);
         loop {
             tokio::select! {
                 () = context.cancelled() => return Ok(()),
                 () = tokio::time::sleep(crate::resources::WATCH_INTERVAL) => {}
             }
             for changed in watch.tick(self).await {
-                if context
-                    .sink()
-                    .notify_resource_updated(changed)
-                    .await
-                    .is_err()
-                {
+                // A subscription sink is client-owned backpressure. Bound a
+                // blocked notification so a peer that stopped draining does
+                // not retain this watcher and its polling work forever.
+                let notified = tokio::time::timeout(
+                    std::time::Duration::from_secs(1),
+                    context.sink().notify_resource_updated(changed),
+                )
+                .await;
+                if !matches!(notified, Ok(Ok(()))) {
                     return Ok(());
                 }
             }
@@ -2378,22 +3852,48 @@ impl ServerHandler for Spacedeck {
         spacedeck::VERSION.clone_into(&mut identity.version);
         let mut info = ServerInfo::default();
         info.protocol_version = ProtocolVersion::LATEST;
-        info.capabilities = ServerCapabilities::builder()
+        let mut capabilities = ServerCapabilities::builder()
             .enable_tools()
             .enable_prompts()
             .enable_resources()
             .enable_resources_subscribe()
             .build();
+        let mut experimental = rmcp::model::ExperimentalCapabilities::new();
+        experimental.insert(SAFETY_CAPABILITY.to_owned(), safety_capability());
+        capabilities.experimental = Some(experimental);
+        info.capabilities = capabilities;
         info.server_info = identity;
         info.instructions = Some(
             "Command deck for a personal compute fleet.\n\n\
-                 Mutating tools (run, submit, resume, job_cancel, sync) answer with a plan and a \
-                 one-shot plan_token instead of acting, whenever they would touch more \
-                 hosts than the configured autoconfirm limit. Read the summary, then call \
-                 the same tool again with plan_token to execute. A token is valid for one \
-                 call, for one verb, and expires.\n\n\
+                 Mutating tools that act on the fleet (run, submit, resume, replay, \
+                 job_cancel, sync, copy, fetch, wake, watch_start, workflow_control, \
+                 workflow_submit and workflow_copy) support explicit plan=true. That mode \
+                 always returns a typed plan and makes no workload claim, store, sync, launch \
+                 or cancellation; call the same tool again with plan_token to execute. \
+                 Host-count confirmation still applies when plan is omitted. A token is valid \
+                 for one call, for one verb, and expires. watch_heartbeat, watch_stop and \
+                 plans_revoke also change state, but only a watch or an approval the caller \
+                 already holds, and take no plan.\n\n\
+                 Safety versions and features are advertised in the machine-readable \
+                 capabilities.experimental[spacedeck/safety] object. REST clients get the \
+                 same object from GET /api/v1/capabilities. Before sending a mutation, a \
+                 client must check that its features include plan_only, narrowed_sync and \
+                 typed_mutations; that check is the negotiation, and no request field or \
+                 method replaces it.\n\n\
+                 An argument that does not parse is a tool result with isError whose text \
+                 begins \"invalid_arguments: \" and names the problem: correct the call. Every \
+                 other refusal is a JSON-RPC error whose data.code is one of the documented \
+                 codes (not_found, unknown_host, unreachable, plan_refused, ...); unreachable \
+                 carries retryable. A listing no host answered is an isError result with \
+                 ok: false and code: unreachable.\n\n\
                  submit requires an idempotency_token: a retry with the same one returns \
                  the original submission rather than launching the work twice.\n\n\
+                 Workflow tools advertise spacedeck/workflow-v1. workflow_query is read-only; \
+                 workflow_control uses acquire, renew, fence and release under the same grant \
+                 and plan rail; workflow_submit launches a zero-slot guarded job; and \
+                 workflow_copy accepts only a prepared source below a configured non-deleting \
+                 push profile root; use a dedicated snapshot profile/root when ordinary sources \
+                 do not contain it.\n\n\
                  job_logs takes an offset and returns next_offset — pass it back to read \
                  only what is new, rather than re-reading a growing log.\n\n\
                  Hosts outside the configured inventory are refused. There is no override."
@@ -2403,13 +3903,140 @@ impl ServerHandler for Spacedeck {
     }
 }
 
+/// Every refusal a tool call ends in carries a code.
+///
+/// Three things reached a client without the code an agent is told to branch
+/// on, and are finished here, once, rather than in forty call sites a later
+/// tool could forget:
+///
+/// - rmcp's router turns an argument that does not deserialize — a missing
+///   `hosts`, a misspelled field, a negative `limit` — into a result with
+///   `isError: true` and a sentence. That channel is kept: the MCP
+///   specification files input validation under tool execution errors, which
+///   clients show to the model so it can correct its call, while a JSON-RPC
+///   error may never reach it. Its text is prefixed with the
+///   code, `invalid_arguments: `. It carries no `structuredContent`: the MCP
+///   specification requires structured content to match the tool's
+///   `outputSchema`, and a client that validates it — the TypeScript SDK does,
+///   `isError` or not — throws the refusal away and shows the model a schema
+///   mismatch instead.
+/// - a listing that reached no host answers with its listing fields and
+///   `ok: false` beside a `code`; that result is marked `isError`, so "no host
+///   answered" is never read as "nothing is running". Its structured content
+///   is the tool's own answer type, so it still matches the schema. Only the
+///   two listings (`job_status` with no selector, `list_sessions`) carry a
+///   top-level `code` beside `ok: false`: a partial answer — a cancel or resume
+///   that reached some hosts — is `ok: false` *without* one and stays a result.
+///   An answer type that adds a top-level `code` becomes an error
+///   here, which is the rule, not an accident; a test pins both sides.
+/// - a JSON-RPC error with no `code` in its `data` gets the code its JSON-RPC
+///   class implies: `invalid_arguments` for `invalid_params`, `internal` for
+///   anything else. A refusal that already names a code keeps it.
+fn coded_tool_result(
+    result: Result<rmcp::model::CallToolResponse, ErrorData>,
+) -> Result<rmcp::model::CallToolResponse, ErrorData> {
+    match result {
+        Ok(rmcp::model::CallToolResponse::Complete(mut answer)) => {
+            if answer.is_error.unwrap_or(false) && answer.structured_content.is_none() {
+                if let Some(message) = argument_refusal(&answer) {
+                    answer.content = vec![rmcp::model::ContentBlock::text(format!(
+                        "{}: {message}",
+                        spacedeck::contract::ErrorCode::InvalidArguments
+                    ))];
+                }
+            } else if answer.structured_content.as_ref().is_some_and(|body| {
+                body.get("ok") == Some(&Value::Bool(false))
+                    && body.get("code").is_some_and(Value::is_string)
+            }) {
+                answer.is_error = Some(true);
+            }
+            Ok(rmcp::model::CallToolResponse::Complete(answer))
+        }
+        Ok(answer) => Ok(answer),
+        Err(error) => Err(with_error_code(error)),
+    }
+}
+
+/// `ok`, `code` and `error` for a listing over `hosts` hosts of which
+/// `unreachable` did not answer.
+///
+/// The CLI rule of only a listing that reached no host at all failed.
+/// One host answering with nothing is an answer.
+fn listing_verdict(
+    what: &str,
+    hosts: usize,
+    unreachable: usize,
+) -> (bool, Option<spacedeck::contract::ErrorCode>, Option<String>) {
+    if hosts == 0 || unreachable < hosts {
+        return (true, None, None);
+    }
+    (
+        false,
+        Some(spacedeck::contract::ErrorCode::Unreachable),
+        Some(format!(
+            "no host answered the {what} listing: {unreachable} of {hosts} host(s) could not be \
+             asked, so an empty list here says nothing about what is running"
+        )),
+    )
+}
+
+/// The sentence of rmcp's argument-deserialization result, when that is what
+/// this is.
+///
+/// Recognised by rmcp's own prefix, which is the only mark the router leaves:
+/// a tool that returns `isError` for a reason of its own is left alone.
+fn argument_refusal(answer: &rmcp::model::CallToolResult) -> Option<String> {
+    let [content] = answer.content.as_slice() else {
+        return None;
+    };
+    let text = content.as_text()?.text.as_str();
+    text.starts_with("failed to deserialize parameters:")
+        .then(|| text.to_owned())
+}
+
+/// A JSON-RPC error with the `data.code` its class implies, when it had none.
+fn with_error_code(mut error: ErrorData) -> ErrorData {
+    let has_code = error
+        .data
+        .as_ref()
+        .and_then(|data| data.get("code"))
+        .is_some_and(Value::is_string);
+    if has_code {
+        return error;
+    }
+    let code = if error.code == rmcp::model::ErrorCode::INVALID_PARAMS {
+        spacedeck::contract::ErrorCode::InvalidArguments
+    } else {
+        spacedeck::contract::ErrorCode::Internal
+    };
+    match &mut error.data {
+        Some(Value::Object(fields)) => {
+            fields.insert("code".to_owned(), json!(code));
+        }
+        Some(other) => {
+            let details = other.take();
+            error.data = Some(json!({"code": code, "details": details}));
+        }
+        None => error.data = Some(json!({"code": code})),
+    }
+    error
+}
+
 /// One connection's key for its watchers: the peer's own initialise record,
 /// which every request of a session shares and no other session does.
-fn session_key(context: &rmcp::service::RequestContext<rmcp::RoleServer>) -> usize {
+fn session_key(
+    context: &rmcp::service::RequestContext<rmcp::RoleServer>,
+) -> Result<usize, ErrorData> {
     context
         .peer
         .peer_info()
-        .map_or(0, |info| std::sync::Arc::as_ptr(&info) as usize)
+        .map(|info| std::sync::Arc::as_ptr(&info) as usize)
+        .ok_or_else(|| {
+            ErrorData::invalid_params(
+                "resource subscriptions require an initialized MCP session",
+                None,
+            )
+        })
 }
 
 /// The audit record's view of a connected client.
@@ -2485,9 +4112,172 @@ pub async fn serve_stdio(server: Spacedeck) -> Result<(), Box<dyn std::error::Er
 }
 
 #[cfg(test)]
+#[path = "../tests/support/schema.rs"]
+mod schema_check;
+
+#[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fmt::Write as _;
+    use std::sync::{Arc, Mutex};
+
+    use rmcp::handler::server::wrapper::Parameters;
+    use spacedeck::job::{JobId, JobMeta};
+    use spacedeck::plan::PlanStore;
+    use spacedeck::transport::{BoxFuture, ExecOutcome, LocalTransport, Transport, TransportError};
+    use spacedeck::{Host, Inventory};
+
     use super::{client_record, declared_capabilities, tool_is_read_only, tool_manifest};
+
+    const GANG_MANIFEST: &str = r#"
+[manifest]
+name = "resume-gang"
+kind = "gang"
+on = "@all"
+workers = 2
+min_workers = 2
+
+[job]
+command = ["true"]
+slots_per_job = 1
+"#;
+
+    /// A local transport with deterministic capability answers and a call log.
+    ///
+    /// `LocalTransport` is still used for the operation itself, so these tests
+    /// exercise the same rendered scripts as a target. The first call for each
+    /// host is the capability probe; pinning its identity keeps the state root
+    /// under the test directory and avoids depending on the machine running
+    /// the test.
+    #[derive(Clone)]
+    struct ResumeTransport {
+        local: LocalTransport,
+        probed: Arc<Mutex<BTreeSet<String>>>,
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl ResumeTransport {
+        fn new(unreachable: &[&str]) -> Self {
+            Self {
+                local: unreachable
+                    .iter()
+                    .fold(LocalTransport::new(), |transport, host| {
+                        transport.with_unreachable(*host)
+                    }),
+                probed: Arc::new(Mutex::new(BTreeSet::new())),
+                calls: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl Transport for ResumeTransport {
+        fn exec<'a>(
+            &'a self,
+            host: &'a Host,
+            command: &'a str,
+            stdin: Option<&'a [u8]>,
+        ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+            let host = host.clone();
+            let command = command.to_owned();
+            let stdin = stdin.map(<[u8]>::to_vec);
+            let local = self.local.clone();
+            let probed = Arc::clone(&self.probed);
+            let calls = Arc::clone(&self.calls);
+            Box::pin(async move {
+                calls.lock().unwrap().push(host.name.clone());
+                if local.unreachable.iter().any(|name| name == &host.name) {
+                    return Err(TransportError::Unreachable {
+                        host: host.name,
+                        message: "synthetic unreachable host".to_owned(),
+                    });
+                }
+                let first = probed.lock().unwrap().insert(host.name.clone());
+                if first {
+                    return Ok(ExecOutcome {
+                        exit: Some(0),
+                        stdout: "uname=Linux x86_64\nhost=resume-test\nsh=yes\nsetsid=yes\n\
+                                  setsid_wait=yes\nbase64=-d\nsha256=sha256sum\nproc=yes\n\
+                                  machine_id=resume-test-machine\nboot_id=\nhome=/tmp\n"
+                            .to_owned(),
+                        stderr: String::new(),
+                        truncated: false,
+                    });
+                }
+                local.exec(&host, &command, stdin.as_deref()).await
+            })
+        }
+    }
+
+    fn resume_deck(
+        base: &std::path::Path,
+        transport: ResumeTransport,
+        hosts: &[&str],
+    ) -> super::Spacedeck {
+        let mut text = format!("[defaults]\nstate_root = {:?}\n\n", base.to_string_lossy());
+        for host in hosts {
+            write!(
+                text,
+                "[hosts.{host}]\naddr = \"{host}\"\nstate_root = {:?}\nslots = 2\n\n",
+                base.join(host).to_string_lossy()
+            )
+            .unwrap();
+        }
+        let (config, inventory) = Inventory::from_toml(&text).unwrap();
+        super::Spacedeck::new_with_transport(
+            config,
+            inventory,
+            Arc::new(transport),
+            PlanStore::at(base.join("plans")),
+            None,
+            None,
+            None,
+        )
+    }
+
+    fn resume_root(base: &std::path::Path, host: &str) -> std::path::PathBuf {
+        base.join(host).join("resume-test-machine")
+    }
+
+    fn write_manifest(base: &std::path::Path, host: &str) {
+        let path = resume_root(base, host).join("manifests/resume-gang/manifest.toml");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, GANG_MANIFEST).unwrap();
+    }
+
+    fn write_rank(base: &std::path::Path, state_host: &str, rank: u32, host: &str) {
+        let id = JobId::parse(if rank == 0 {
+            "sd-01JTESTTESTTESTTESTTESTTES"
+        } else {
+            "sd-01JTESTTESTTESTTESTTESTTEF"
+        })
+        .unwrap();
+        let path = resume_root(base, state_host).join(format!("jobs/{id}"));
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("status"), "exited:0\n").unwrap();
+        let meta = JobMeta {
+            schema: spacedeck::contract::SCHEMA.to_owned(),
+            job_id: id,
+            manifest_id: Some("resume-gang".to_owned()),
+            gang_id: Some("stored-gang".to_owned()),
+            rank: Some(rank),
+            tag: None,
+            host: host.to_owned(),
+            owner: "test".to_owned(),
+            submitted_at: "2026-09-08T00:00:00Z".to_owned(),
+            slots: Vec::new(),
+            log_cap_bytes: 1024,
+            axes: BTreeMap::new(),
+            workflow: None,
+            workflow_stage: None,
+            workflow_external_work: None,
+        };
+        std::fs::write(path.join("meta.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+    }
 
     /// Every tool the read-only token may call.
     ///
@@ -2508,8 +4298,11 @@ mod tests {
         "ledger",
         "list_sessions",
         "peek_session",
+        "ping",
         "plans_list",
         "sync_plan",
+        "watch_status",
+        "workflow_query",
     ];
 
     #[test]
@@ -2534,6 +4327,33 @@ mod tests {
     }
 
     #[test]
+    fn sync_plan_schema_only_advertises_preview_inputs() {
+        let tool = tool_manifest()
+            .into_iter()
+            .find(|tool| tool.name == "sync_plan")
+            .expect("sync_plan is published");
+        let properties = tool
+            .input_schema
+            .get("properties")
+            .and_then(serde_json::Value::as_object)
+            .expect("sync_plan input properties");
+        assert!(properties.contains_key("profile"));
+        assert!(properties.contains_key("hosts"));
+        for rejected in ["plan", "plan_only", "plan_token"] {
+            assert!(
+                !properties.contains_key(rejected),
+                "sync_plan must not advertise {rejected}"
+            );
+        }
+        let required = tool
+            .input_schema
+            .get("required")
+            .and_then(serde_json::Value::as_array)
+            .expect("sync_plan required properties");
+        assert_eq!(required, &[serde_json::json!("profile")]);
+    }
+
+    #[test]
     fn a_client_that_declares_nothing_declares_nothing() {
         let capabilities = rmcp::model::ClientCapabilities::default();
         assert!(declared_capabilities(&capabilities).is_empty());
@@ -2554,6 +4374,248 @@ mod tests {
         assert_eq!(
             declared_capabilities(&capabilities),
             ["elicitation", "elicitation.form", "roots"]
+        );
+    }
+
+    fn assert_unknown_field_is_rejected<T>(mut value: serde_json::Value)
+    where
+        T: serde::de::DeserializeOwned,
+    {
+        let serde_json::Value::Object(object) = &mut value else {
+            panic!("test request must be an object");
+        };
+        object.insert(
+            "unexpected_safety_field".to_owned(),
+            serde_json::Value::Bool(true),
+        );
+        assert!(
+            serde_json::from_value::<T>(value).is_err(),
+            "unknown field was accepted"
+        );
+    }
+
+    #[test]
+    fn mutating_requests_reject_unknown_fields() {
+        assert_unknown_field_is_rejected::<super::RunArgs>(serde_json::json!({
+            "hosts": "@all",
+            "command": ["true"]
+        }));
+        assert_unknown_field_is_rejected::<super::SubmitArgs>(serde_json::json!({
+            "manifest": "manifest",
+            "idempotency_token": "token"
+        }));
+        assert_unknown_field_is_rejected::<super::WakeArgs>(serde_json::json!({
+            "hosts": "@all"
+        }));
+        assert_unknown_field_is_rejected::<super::ReplayArgs>(serde_json::json!({
+            "record_id": "record"
+        }));
+        assert_unknown_field_is_rejected::<super::JobCancelArgs>(serde_json::json!({
+            "job_id": "job"
+        }));
+        assert_unknown_field_is_rejected::<super::SyncArgs>(serde_json::json!({
+            "profile": "profile"
+        }));
+        assert_unknown_field_is_rejected::<super::CopyArgs>(serde_json::json!({
+            "hosts": "@all",
+            "sources": ["source"],
+            "destination": "destination"
+        }));
+        assert_unknown_field_is_rejected::<super::FetchArgs>(serde_json::json!({
+            "hosts": "@all",
+            "remote": "remote",
+            "into": "{host}"
+        }));
+        assert_unknown_field_is_rejected::<super::PlansRevokeArgs>(serde_json::json!({
+            "plan_token": "token"
+        }));
+        assert_unknown_field_is_rejected::<super::ResumeArgs>(serde_json::json!({
+            "manifest_id": "manifest"
+        }));
+    }
+
+    /// A read that ignored a misspelled argument answered a different
+    /// question, so the read tools refuse unknown fields as the mutating ones
+    /// do, and say so in the schema an agent reads first.
+    #[test]
+    fn read_requests_reject_unknown_fields() {
+        let empty = serde_json::json!({});
+        assert_unknown_field_is_rejected::<super::HostsArgs>(empty.clone());
+        assert_unknown_field_is_rejected::<super::GpusIdleArgs>(empty.clone());
+        assert_unknown_field_is_rejected::<super::DoctorArgs>(empty.clone());
+        assert_unknown_field_is_rejected::<super::LedgerArgs>(empty.clone());
+        assert_unknown_field_is_rejected::<super::FreeSlotsArgs>(empty.clone());
+        assert_unknown_field_is_rejected::<super::JobStatusArgs>(empty.clone());
+        assert_unknown_field_is_rejected::<super::ListSessionsArgs>(empty.clone());
+        assert_unknown_field_is_rejected::<super::ConfigCheckArgs>(empty.clone());
+        assert_unknown_field_is_rejected::<super::HistoryArgs>(empty);
+        assert_unknown_field_is_rejected::<super::PeekSessionArgs>(serde_json::json!({
+            "host": "a",
+            "session": "s"
+        }));
+        assert_unknown_field_is_rejected::<super::JobLogsArgs>(serde_json::json!({
+            "job_id": "sd-x"
+        }));
+        let typo = serde_json::from_value::<super::JobStatusArgs>(serde_json::json!({
+            "job": "sd-x"
+        }))
+        .unwrap_err()
+        .to_string();
+        assert!(typo.contains("job_id"), "{typo}");
+        // `on`, the command line's spelling, is the alias of `hosts` on every
+        // read tool, as REST accepts it.
+        let on =
+            serde_json::from_value::<super::JobStatusArgs>(serde_json::json!({"on": "a"})).unwrap();
+        assert_eq!(on.hosts.as_deref(), Some("a"));
+        for tool in super::tool_manifest() {
+            if !super::tool_is_read_only(&tool.name) {
+                continue;
+            }
+            assert_eq!(
+                tool.input_schema.get("additionalProperties"),
+                Some(&serde_json::Value::Bool(false)),
+                "{} accepts fields it does not declare",
+                tool.name
+            );
+        }
+    }
+
+    /// MCP 2025-06-18 declares `outputSchema` as `{type: "object", ...}`. An
+    /// answer that is one of several shapes derives a root of `anyOf` alone,
+    /// which a strict client may reject; every tool's root says `object`.
+    #[test]
+    fn every_output_schema_is_an_object_at_the_root() {
+        for tool in super::tool_manifest() {
+            let Some(schema) = tool.output_schema.as_ref() else {
+                continue;
+            };
+            assert_eq!(
+                schema.get("type"),
+                Some(&serde_json::json!("object")),
+                "{}'s outputSchema root is not an object: {schema:?}",
+                tool.name
+            );
+        }
+    }
+
+    /// An argument that does not deserialize stays a tool execution error, as
+    /// the MCP specification asks, with the code leading its text and no
+    /// `structuredContent`, which would have to match the tool's
+    /// `outputSchema`.
+    #[test]
+    fn argument_failures_become_coded_refusals() {
+        let answer = rmcp::model::CallToolResult::error(vec![rmcp::model::ContentBlock::text(
+            "failed to deserialize parameters: missing field `hosts`",
+        )]);
+        let Ok(rmcp::model::CallToolResponse::Complete(result)) =
+            super::coded_tool_result(Ok(answer.into()))
+        else {
+            panic!("an argument refusal is a tool result");
+        };
+        assert_eq!(result.is_error, Some(true));
+        assert!(result.structured_content.is_none());
+        let text = &result.content[0].as_text().unwrap().text;
+        assert_eq!(
+            text,
+            "invalid_arguments: failed to deserialize parameters: missing field `hosts`"
+        );
+
+        // REV2-S4: a partial answer is `ok: false` without a top-level `code`,
+        // and stays a result rather than an error: a partial cancel,
+        // and a resume that could not read a host it was told to leave out.
+        let partial_cancel = super::cancel_answer(
+            Vec::new(),
+            vec![crate::answers::CancelUnreachable {
+                host: "down".to_owned(),
+                error: "could not reach down".to_owned(),
+                retryable: true,
+            }],
+        );
+        for partial in [
+            serde_json::to_value(&partial_cancel).unwrap(),
+            serde_json::json!({"schema": "spacedeck/v1", "ok": false, "placed": [],
+                               "unread_excluded": ["down"]}),
+        ] {
+            assert_eq!(partial["ok"], false);
+            let Ok(rmcp::model::CallToolResponse::Complete(result)) = super::coded_tool_result(Ok(
+                rmcp::model::CallToolResult::structured(partial.clone()).into(),
+            )) else {
+                panic!("a partial answer is a tool result");
+            };
+            assert_ne!(result.is_error, Some(true), "{partial}");
+        }
+
+        let bare = super::coded_tool_result(Err(rmcp::ErrorData::internal_error("boom", None)))
+            .unwrap_err();
+        assert_eq!(bare.data, Some(serde_json::json!({"code": "internal"})));
+        let kept = super::coded_tool_result(Err(rmcp::ErrorData::invalid_params(
+            "gone",
+            Some(serde_json::json!({"code": "not_found", "host": "a"})),
+        )))
+        .unwrap_err();
+        assert_eq!(
+            kept.data,
+            Some(serde_json::json!({"code": "not_found", "host": "a"}))
+        );
+    }
+
+    /// REV1-S8: a failed transfer row says why, as a `run` row does.
+    #[test]
+    fn a_failed_transfer_row_says_why_and_whether_to_retry() {
+        use spacedeck::contract::HostStatus;
+        let outcome =
+            |exit: i32, stderr: &str, verify_exit: Option<i32>| spacedeck::sync::TransferOutcome {
+                host: "a".to_owned(),
+                exit,
+                stdout: String::new(),
+                stderr: stderr.to_owned(),
+                verify_exit,
+                truncated: false,
+            };
+        assert_eq!(
+            super::transfer_verdict(&outcome(0, "", None)),
+            (HostStatus::Ok, None, None)
+        );
+        let (status, error, retryable) = super::transfer_verdict(&outcome(
+            255,
+            "ssh: connect to host 127.0.0.1 port 1: Connection refused\nrsync: connection unexpectedly closed\n",
+            None,
+        ));
+        assert_eq!(status, HostStatus::Unreachable);
+        assert!(error.unwrap().contains("Connection refused"));
+        assert_eq!(retryable, Some(true));
+        let (status, error, retryable) =
+            super::transfer_verdict(&outcome(23, "rsync: some files vanished", None));
+        assert_eq!(status, HostStatus::Failed);
+        assert_eq!(error.as_deref(), Some("rsync: some files vanished"));
+        assert_eq!(retryable, None);
+        let (status, error, _) = super::transfer_verdict(&outcome(0, "", Some(4)));
+        assert_eq!(status, HostStatus::Failed);
+        assert_eq!(error.as_deref(), Some("the verify hook exited 4"));
+    }
+
+    /// REV2-S6: a sync summary counts its unreachable hosts, as `run`'s does.
+    #[test]
+    fn a_sync_summary_counts_the_hosts_it_could_not_reach() {
+        use spacedeck::contract::HostStatus;
+        let row = |status: HostStatus| crate::answers::SyncResult {
+            host: "h".to_owned(),
+            ok: status == HostStatus::Ok,
+            status,
+            error: None,
+            retryable: None,
+            exit: 0,
+            files: None,
+            truncated: false,
+        };
+        let counts = super::sync_counts(&[
+            row(HostStatus::Ok),
+            row(HostStatus::Failed),
+            row(HostStatus::Unreachable),
+        ]);
+        assert_eq!(
+            (counts.total, counts.ok, counts.failed, counts.unreachable),
+            (3, 1, 2, 1)
         );
     }
 
@@ -2582,5 +4644,1170 @@ mod tests {
             }))
             .expect("a client may send any string here");
         assert_eq!(client_record(&invented).protocol, latest);
+    }
+
+    #[tokio::test]
+    async fn partial_gang_resume_refuses_before_gate_or_workload_calls() {
+        let base = std::env::temp_dir().join(format!(
+            "spacedeck-mcp-resume-partial-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let transport = ResumeTransport::new(&[]);
+        let observed = transport.clone();
+        let deck = resume_deck(&base, transport, &["h1"]);
+        write_manifest(&base, "h1");
+        write_rank(&base, "h1", 0, "h1");
+
+        let Err(error) = deck
+            .resume(Parameters(super::ResumeArgs {
+                manifest_id: "resume-gang".to_owned(),
+                hosts: Some("@all".to_owned()),
+                plan: None,
+                plan_token: None,
+            }))
+            .await
+        else {
+            panic!("a partial gang must be refused");
+        };
+        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert!(error.message.contains("partial gang resume is refused"));
+        assert!(deck
+            .plans()
+            .pending(spacedeck::plan::now_secs())
+            .unwrap()
+            .is_empty());
+        assert_eq!(observed.calls().len(), 4, "{error}");
+        assert!(!resume_root(&base, "h1")
+            .join("jobs/sd-01JTESTTESTTESTTESTTESTTEF")
+            .exists());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn unreachable_inventory_host_refuses_gang_resume() {
+        let base = std::env::temp_dir().join(format!(
+            "spacedeck-mcp-resume-unreachable-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let transport = ResumeTransport::new(&["down"]);
+        let observed = transport.clone();
+        let deck = resume_deck(&base, transport, &["h1", "down"]);
+        write_manifest(&base, "h1");
+
+        let Err(error) = deck
+            .resume(Parameters(super::ResumeArgs {
+                manifest_id: "resume-gang".to_owned(),
+                hosts: Some("@all".to_owned()),
+                plan: None,
+                plan_token: None,
+            }))
+            .await
+        else {
+            panic!("an unreachable inventory host must make the snapshot uncertain");
+        };
+        assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+        assert!(error.message.contains("down"), "{error}");
+        assert!(deck
+            .plans()
+            .pending(spacedeck::plan::now_secs())
+            .unwrap()
+            .is_empty());
+        assert!(observed.calls().len() >= 4, "{error}");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn complete_gang_resume_is_a_zero_mutation_preview() {
+        let base = std::env::temp_dir().join(format!(
+            "spacedeck-mcp-resume-complete-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let transport = ResumeTransport::new(&[]);
+        let observed = transport.clone();
+        let deck = resume_deck(&base, transport, &["h1", "h2"]);
+        write_manifest(&base, "h1");
+        write_manifest(&base, "h2");
+        write_rank(&base, "h1", 0, "h1");
+        write_rank(&base, "h1", 1, "h1");
+
+        let answer = deck
+            .resume(Parameters(super::ResumeArgs {
+                manifest_id: "resume-gang".to_owned(),
+                hosts: Some("@all".to_owned()),
+                plan: None,
+                plan_token: None,
+            }))
+            .await
+            .expect("a complete gang should return its preview")
+            .0;
+        let super::answers::Gated::Done(super::answers::ResumeAnswer::Preview(preview)) = answer
+        else {
+            panic!("complete gang resume was not a preview: {answer:?}");
+        };
+        assert_eq!(preview.manifest_id, "resume-gang");
+        assert_eq!(preview.total, 2);
+        assert_eq!(preview.already_placed, 2);
+        assert_eq!(preview.remaining, 0);
+        assert_eq!(preview.placed_now, 0);
+        assert!(deck
+            .plans()
+            .pending(spacedeck::plan::now_secs())
+            .unwrap()
+            .is_empty());
+        assert_eq!(observed.calls().len(), 7, "{:?}", observed.calls());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    const MATRIX_MANIFEST: &str = r#"
+[manifest]
+name = "resume-matrix"
+on = "@all"
+
+[matrix]
+seed = ["1", "2"]
+
+[job]
+command = ["true"]
+slots_per_job = 1
+"#;
+
+    fn write_named_manifest(base: &std::path::Path, host: &str, name: &str, text: &str) {
+        let path = resume_root(base, host).join(format!("manifests/{name}/manifest.toml"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let base =
+            std::env::temp_dir().join(format!("spacedeck-mcp-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        base
+    }
+
+    fn cancel_args(manifest_id: &str) -> super::JobCancelArgs {
+        super::JobCancelArgs {
+            job_id: None,
+            manifest_id: Some(manifest_id.to_owned()),
+            gang_id: None,
+            hosts: Some("@all".to_owned()),
+            grace_secs: None,
+            plan: None,
+            plan_token: None,
+        }
+    }
+
+    /// The classification the design requires of a read that could not ask a host.
+    fn assert_unreachable(error: &rmcp::ErrorData, hosts: &[&str]) {
+        assert_eq!(
+            error.code,
+            rmcp::model::ErrorCode::INTERNAL_ERROR,
+            "{error}"
+        );
+        let data = error.data.as_ref().expect("structured error data");
+        assert_eq!(data["code"], "unreachable", "{data}");
+        assert_eq!(data["hosts"], serde_json::json!(hosts), "{data}");
+        if hosts.len() == 1 {
+            assert_eq!(data["host"], hosts[0], "{data}");
+        } else {
+            assert!(
+                data.get("host").is_none_or(serde_json::Value::is_null),
+                "{data}"
+            );
+        }
+        // The fixture's hosts refuse the connection, which is worth retrying.
+        assert_eq!(data["retryable"], true, "{data}");
+    }
+
+    /// A manifest whose only host is down is `unreachable`, never
+    /// "matched no running job".
+    #[tokio::test]
+    async fn cancel_with_every_host_unanswered_is_unreachable_not_empty() {
+        let base = scratch("cancel-unreachable");
+        let deck = resume_deck(&base, ResumeTransport::new(&["down"]), &["down"]);
+        let Err(error) = deck
+            .job_cancel(Parameters(cancel_args("resume-matrix")))
+            .await
+        else {
+            panic!("a cancel that asked nobody must not succeed");
+        };
+        assert_unreachable(&error, &["down"]);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// Every host answered and nothing matched: still the caller's error.
+    #[tokio::test]
+    async fn cancel_with_every_host_answering_and_nothing_matched_stays_invalid() {
+        let base = scratch("cancel-nothing");
+        let deck = resume_deck(&base, ResumeTransport::new(&[]), &["h1"]);
+        let Err(error) = deck
+            .job_cancel(Parameters(cancel_args("resume-matrix")))
+            .await
+        else {
+            panic!("a cancel that matched nothing must be refused");
+        };
+        assert_eq!(
+            error.code,
+            rmcp::model::ErrorCode::INVALID_PARAMS,
+            "{error}"
+        );
+        assert!(error.message.contains("matched no running job"), "{error}");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// The Done answer is partial when a row failed or a host was not asked,
+    /// and keeps every row it collected.
+    #[test]
+    fn a_cancel_answer_with_a_failed_row_or_an_unanswered_host_is_partial() {
+        let row = |outcome: &str, error: Option<&str>| super::answers::CancelledJob {
+            host: "h1".to_owned(),
+            job_id: JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap(),
+            outcome: outcome.to_owned(),
+            stopped: outcome == "Terminated",
+            error: error.map(str::to_owned),
+            retryable: error.map(|_| true),
+        };
+        let complete = super::cancel_answer(vec![row("Terminated", None)], Vec::new());
+        assert!(complete.ok);
+        let json = serde_json::to_value(&complete).unwrap();
+        assert!(json.get("unreachable").is_none(), "{json}");
+        assert!(json["cancelled"][0].get("error").is_none(), "{json}");
+        assert_eq!(json["summary"]["failed"], 0, "{json}");
+
+        let failed = super::cancel_answer(
+            vec![
+                row("Terminated", None),
+                row("failed", Some("connection reset")),
+            ],
+            Vec::new(),
+        );
+        assert!(!failed.ok);
+        assert_eq!(
+            failed.cancelled.len(),
+            2,
+            "rows before the failure are kept"
+        );
+        assert_eq!(failed.summary.total, 2);
+        assert_eq!(failed.summary.failed, 1);
+
+        let unanswered = super::cancel_answer(
+            vec![row("Terminated", None)],
+            vec![super::answers::CancelUnreachable {
+                host: "down".to_owned(),
+                error: "synthetic unreachable host".to_owned(),
+                retryable: true,
+            }],
+        );
+        assert!(!unanswered.ok);
+        assert_eq!(unanswered.summary.unreachable, 1);
+        let json = serde_json::to_value(&unanswered).unwrap();
+        assert_eq!(json["unreachable"][0]["host"], "down", "{json}");
+        assert_eq!(json["unreachable"][0]["retryable"], true, "{json}");
+
+        // An answered row that did not stop is partial too, and counted apart
+        // from `failed`, which keeps meaning "could not ask".
+        let unkillable = super::cancel_answer(
+            vec![row("Terminated", None), row("Unkillable", None)],
+            Vec::new(),
+        );
+        assert!(!unkillable.ok);
+        assert_eq!(unkillable.summary.failed, 0);
+        assert_eq!(unkillable.summary.not_stopped, 1);
+        assert_eq!(failed.summary.not_stopped, 1, "a failed row did not stop");
+    }
+
+    /// The command line's rule, outcome by outcome: only a definite end is a
+    /// stop.
+    #[test]
+    fn only_a_definite_end_counts_as_a_stopped_cancel() {
+        use spacedeck::jobs::CancelOutcome as O;
+        for outcome in [O::Terminated, O::Killed, O::AlreadyGone] {
+            assert!(super::cancel_stopped(outcome), "{outcome:?}");
+        }
+        for outcome in [
+            O::Unkillable,
+            O::StaleBoot,
+            O::NoProcessGroup,
+            O::NoSuchJob,
+            O::Indeterminate,
+        ] {
+            assert!(!super::cancel_stopped(outcome), "{outcome:?}");
+        }
+    }
+
+    /// The active listing says how many hosts it could not see.
+    #[tokio::test]
+    async fn job_status_listings_count_the_hosts_they_could_not_read() {
+        let base = scratch("status-unreachable");
+        let deck = resume_deck(&base, ResumeTransport::new(&["down"]), &["h1", "down"]);
+        let status = |manifest_id: Option<&str>| super::JobStatusArgs {
+            job_id: None,
+            manifest_id: manifest_id.map(str::to_owned),
+            gang_id: None,
+            hosts: Some("@all".to_owned()),
+        };
+
+        let active = deck.job_status(Parameters(status(None))).await.unwrap().0;
+        let json = serde_json::to_value(&active).unwrap();
+        assert_eq!(json["unreachable"], 1, "{json}");
+        // The sweep travels with the listing. A host that could not be polled
+        // is counted once, as unreachable, and not again as a failed prune.
+        assert_eq!(json["prune_failed"], serde_json::json!([]), "{json}");
+
+        let manifest = deck
+            .job_status(Parameters(status(Some("resume-matrix"))))
+            .await
+            .unwrap()
+            .0;
+        let json = serde_json::to_value(&manifest).unwrap();
+        assert_eq!(json["manifest_id"], "resume-matrix", "{json}");
+        assert_eq!(json["unreachable"], 1, "{json}");
+        assert_eq!(
+            json["unreachable_hosts"],
+            serde_json::json!(["down"]),
+            "{json}"
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A manifest listing says which retained records it could not
+    /// read. It carried `unreachable` alone, so a record on a host that
+    /// answered but whose `meta.json` does not parse — possibly a job of this
+    /// manifest — vanished from a list that looked complete.
+    #[tokio::test]
+    async fn job_status_for_a_manifest_counts_the_records_it_could_not_read() {
+        let base = scratch("status-unreadable");
+        let deck = resume_deck(&base, ResumeTransport::new(&[]), &["h1"]);
+        let status = || super::JobStatusArgs {
+            job_id: None,
+            manifest_id: Some("resume-matrix".to_owned()),
+            gang_id: None,
+            hosts: Some("@all".to_owned()),
+        };
+
+        // Every record read: the count is there, the list is not.
+        write_launching(&base, "h1", "resume-matrix", None);
+        let json =
+            serde_json::to_value(deck.job_status(Parameters(status())).await.unwrap().0).unwrap();
+        assert_eq!(json["jobs"].as_array().unwrap().len(), 1, "{json}");
+        assert_eq!(json["unreadable"], 0, "{json}");
+        assert!(json.get("unreadable_records").is_none(), "{json}");
+
+        let id = "sd-01JTESTTESTTESTTESTTESTTAB";
+        let dir = resume_root(&base, "h1").join(format!("jobs/{id}"));
+        std::fs::write(dir.join("meta.json"), "{ not json").unwrap();
+        let json =
+            serde_json::to_value(deck.job_status(Parameters(status())).await.unwrap().0).unwrap();
+        assert_eq!(json["jobs"].as_array().unwrap().len(), 0, "{json}");
+        assert_eq!(json["unreachable"], 0, "{json}");
+        assert_eq!(json["unreadable"], 1, "{json}");
+        let records = json["unreadable_records"].as_array().unwrap();
+        assert_eq!(records.len(), 1, "{json}");
+        assert_eq!(records[0]["host"], "h1", "{json}");
+        assert_eq!(records[0]["job_id"], id, "{json}");
+        assert!(
+            records[0]["path"]
+                .as_str()
+                .unwrap()
+                .ends_with(&format!("jobs/{id}")),
+            "{json}"
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A matrix resume that could not read every host refuses as
+    /// `unreachable`, rather than placing points that may still be running.
+    #[tokio::test]
+    async fn matrix_resume_with_an_unanswered_host_is_unreachable() {
+        let base = scratch("resume-matrix-unreachable");
+        let deck = resume_deck(&base, ResumeTransport::new(&["down"]), &["h1", "down"]);
+        write_named_manifest(&base, "h1", "resume-matrix", MATRIX_MANIFEST);
+        let Err(error) = deck
+            .resume(Parameters(super::ResumeArgs {
+                manifest_id: "resume-matrix".to_owned(),
+                hosts: Some("@all".to_owned()),
+                plan: None,
+                plan_token: None,
+            }))
+            .await
+        else {
+            panic!("a resume that could not read every host must refuse");
+        };
+        assert_unreachable(&error, &["down"]);
+        assert!(deck
+            .plans()
+            .pending(spacedeck::plan::now_secs())
+            .unwrap()
+            .is_empty());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// An operator who knows a host is gone for good narrows `hosts`,
+    /// and the narrowing reaches the stored manifest's own expression as the
+    /// CLI's `--on` does. It used to change only the manifest search, so the
+    /// retained-job read still covered the dead host and the resume refused
+    /// however the caller narrowed — while the refusal advised narrowing.
+    #[tokio::test]
+    async fn matrix_resume_narrowed_past_a_dead_host_proceeds() {
+        let base = scratch("resume-matrix-narrowed");
+        let deck = resume_deck(&base, ResumeTransport::new(&["down"]), &["h1", "down"]);
+        write_named_manifest(&base, "h1", "resume-matrix", MATRIX_MANIFEST);
+
+        let answer = deck
+            .resume(Parameters(super::ResumeArgs {
+                manifest_id: "resume-matrix".to_owned(),
+                hosts: Some("h1".to_owned()),
+                plan: Some(true),
+                plan_token: None,
+            }))
+            .await
+            .unwrap_or_else(|error| panic!("a narrowed resume must get past the refusal: {error}"));
+        let crate::answers::Gated::Plan(plan) = answer.0 else {
+            panic!("a plan-only resume answers with a plan");
+        };
+        assert_eq!(plan.hosts, vec!["h1".to_owned()], "{}", plan.summary);
+        // Left out by choice, and named rather than silently skipped.
+        assert!(
+            plan.summary
+                .contains("did not answer and were not read (down)"),
+            "{}",
+            plan.summary
+        );
+
+        // Narrowed to a set that still holds the dead host, it refuses.
+        let Err(error) = deck
+            .resume(Parameters(super::ResumeArgs {
+                manifest_id: "resume-matrix".to_owned(),
+                hosts: Some("h1,down".to_owned()),
+                plan: Some(true),
+                plan_token: None,
+            }))
+            .await
+        else {
+            panic!("a narrowing that keeps the dead host must refuse");
+        };
+        let data = error.data.as_ref().expect("structured error data");
+        assert_eq!(data["code"], "unreachable", "{data}");
+
+        // Unnarrowed, the dead host is still refused, and the refusal says
+        // how to leave it out on this face.
+        let Err(error) = deck
+            .resume(Parameters(super::ResumeArgs {
+                manifest_id: "resume-matrix".to_owned(),
+                hosts: None,
+                plan: Some(true),
+                plan_token: None,
+            }))
+            .await
+        else {
+            panic!("an unnarrowed resume with a dead host must refuse");
+        };
+        assert_unreachable(&error, &["down"]);
+        assert!(error.message.contains("narrow `hosts`"), "{error}");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A matrix whose stored `on` is narrower than the inventory.
+    const CONFINED_MANIFEST: &str = r#"
+[manifest]
+name = "resume-matrix"
+on = "h1,h2"
+
+[matrix]
+seed = ["1", "2"]
+
+[job]
+command = ["true"]
+slots_per_job = 1
+"#;
+
+    /// `hosts` intersects the stored `on` and never widens it. Without
+    /// `hosts` the candidates are the stored set, not the inventory; a `hosts`
+    /// inside it narrows the candidates; one outside it is refused, where it
+    /// used to replace the stored `on` and place entirely outside it.
+    #[tokio::test]
+    async fn matrix_resume_hosts_intersect_the_stored_on_and_never_widen_it() {
+        let base = scratch("resume-matrix-intersect");
+        let deck = resume_deck(&base, ResumeTransport::new(&[]), &["h1", "h2", "h3"]);
+        // Stored everywhere, so each narrowed search finds it: without a token
+        // authority the search follows `hosts`.
+        for host in ["h1", "h2", "h3"] {
+            write_named_manifest(&base, host, "resume-matrix", CONFINED_MANIFEST);
+        }
+        let plan_hosts = |answer: crate::answers::Gated<crate::answers::ResumeAnswer>| {
+            let crate::answers::Gated::Plan(plan) = answer else {
+                panic!("a plan-only resume answers with a plan");
+            };
+            plan.hosts
+        };
+
+        let unnarrowed = deck
+            .resume(Parameters(super::ResumeArgs {
+                manifest_id: "resume-matrix".to_owned(),
+                hosts: None,
+                plan: Some(true),
+                plan_token: None,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(plan_hosts(unnarrowed.0), vec!["h1", "h2"]);
+
+        let narrowed = deck
+            .resume(Parameters(super::ResumeArgs {
+                manifest_id: "resume-matrix".to_owned(),
+                hosts: Some("h2,h3".to_owned()),
+                plan: Some(true),
+                plan_token: None,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(plan_hosts(narrowed.0), vec!["h2"]);
+
+        let Err(error) = deck
+            .resume(Parameters(super::ResumeArgs {
+                manifest_id: "resume-matrix".to_owned(),
+                hosts: Some("h3".to_owned()),
+                plan: Some(true),
+                plan_token: None,
+            }))
+            .await
+        else {
+            panic!("a narrowing outside the stored `on` must refuse");
+        };
+        let data = error.data.as_ref().expect("structured error data");
+        assert_eq!(data["code"], "matched_nothing", "{data}");
+        // Not known, so not sent.
+        assert!(data.get("retryable").is_none(), "{data}");
+        assert!(error.message.contains("h3"), "{error}");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A plan made with an explicit `hosts` is confirmed by the same
+    /// call carrying its token. The narrowing binds the approved candidates,
+    /// so the confirmation must rebuild exactly the payload the plan bound.
+    #[tokio::test]
+    async fn matrix_resume_narrowed_by_hosts_confirms_with_the_same_arguments() {
+        let base = scratch("resume-matrix-confirm-hosts");
+        let deck = resume_deck(&base, ResumeTransport::new(&[]), &["h1", "h2", "h3"]);
+        for host in ["h1", "h2", "h3"] {
+            write_named_manifest(&base, host, "resume-matrix", CONFINED_MANIFEST);
+        }
+        let args = |plan: Option<bool>, plan_token: Option<String>| super::ResumeArgs {
+            manifest_id: "resume-matrix".to_owned(),
+            hosts: Some("h2,h3".to_owned()),
+            plan,
+            plan_token,
+        };
+        let crate::answers::Gated::Plan(plan) = deck
+            .resume(Parameters(args(Some(true), None)))
+            .await
+            .unwrap()
+            .0
+        else {
+            panic!("a plan-only resume answers with a plan");
+        };
+        assert_eq!(plan.hosts, vec!["h2".to_owned()], "{}", plan.summary);
+
+        let answer = deck
+            .resume(Parameters(args(None, Some(plan.plan_token))))
+            .await
+            .unwrap_or_else(|error| panic!("the same arguments must confirm: {error}"));
+        let crate::answers::Gated::Done(crate::answers::ResumeAnswer::Placed(placed)) = answer.0
+        else {
+            panic!("a confirmed resume places");
+        };
+        assert_eq!(placed.remaining, 2);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A finished job whose own `on` names a host no longer in the
+    /// inventory does not fail a resume plan. Core reads past it; the MCP
+    /// approval pool resolved every planned job's `on` strictly, so the plan
+    /// failed with a host-set error although nothing needed that host.
+    #[tokio::test]
+    async fn matrix_resume_plan_survives_a_finished_job_whose_on_names_a_removed_host() {
+        let base = scratch("resume-matrix-removed-on");
+        let deck = resume_deck(&base, ResumeTransport::new(&[]), &["h1"]);
+        write_named_manifest(
+            &base,
+            "h1",
+            "resume-matrix",
+            "[manifest]\nname = \"resume-matrix\"\non = \"h1\"\n\n[matrix]\nseed = [\"1\"]\n\n\
+             [job]\ncommand = [\"true\"]\non = \"gone\"\nslots_per_job = 1\n",
+        );
+        let id = JobId::parse("sd-01JTESTTESTTESTTESTTESTTAB").unwrap();
+        let path = resume_root(&base, "h1").join(format!("jobs/{id}"));
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("status"), "exited:0\n").unwrap();
+        std::fs::write(path.join("manifest"), "resume-matrix\n").unwrap();
+        let meta = JobMeta {
+            schema: spacedeck::contract::SCHEMA.to_owned(),
+            job_id: id,
+            manifest_id: Some("resume-matrix".to_owned()),
+            gang_id: None,
+            rank: None,
+            tag: None,
+            host: "h1".to_owned(),
+            owner: "test".to_owned(),
+            submitted_at: "2026-09-08T00:00:00Z".to_owned(),
+            slots: Vec::new(),
+            log_cap_bytes: 1024,
+            axes: std::iter::once(("seed".to_owned(), "1".to_owned())).collect(),
+            workflow: None,
+            workflow_stage: None,
+            workflow_external_work: None,
+        };
+        std::fs::write(path.join("meta.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+
+        let answer = deck
+            .resume(Parameters(super::ResumeArgs {
+                manifest_id: "resume-matrix".to_owned(),
+                hosts: None,
+                plan: Some(true),
+                plan_token: None,
+            }))
+            .await
+            .unwrap_or_else(|error| panic!("a finished job's removed host must not fail: {error}"));
+        let crate::answers::Gated::Plan(plan) = answer.0 else {
+            panic!("a plan-only resume answers with a plan");
+        };
+        assert_eq!(plan.hosts, vec!["h1".to_owned()], "{}", plan.summary);
+        assert!(
+            plan.summary.contains("0 of 1 job(s) left"),
+            "{}",
+            plan.summary
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A stored manifest not found while a host did not answer is
+    /// `unreachable`, not "no stored manifest".
+    #[tokio::test]
+    async fn resume_of_a_manifest_not_found_while_a_host_was_down_is_unreachable() {
+        let base = scratch("resume-missing-unreachable");
+        let deck = resume_deck(&base, ResumeTransport::new(&["down"]), &["h1", "down"]);
+        let Err(error) = deck
+            .resume(Parameters(super::ResumeArgs {
+                manifest_id: "resume-gang".to_owned(),
+                hosts: Some("@all".to_owned()),
+                plan: None,
+                plan_token: None,
+            }))
+            .await
+        else {
+            panic!("a manifest that may be on the unanswered host is not a resume");
+        };
+        assert_unreachable(&error, &["down"]);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A gang resume whose rank read could not ask every host names
+    /// every one of them as `unreachable`. The strict read stopped at the first
+    /// failure and named only that host.
+    #[tokio::test]
+    async fn gang_resume_with_unanswered_rank_hosts_names_every_one() {
+        let base = scratch("resume-gang-unreachable");
+        let deck = resume_deck(
+            &base,
+            ResumeTransport::new(&["down1", "down2"]),
+            &["h1", "down1", "down2"],
+        );
+        write_manifest(&base, "h1");
+        write_rank(&base, "h1", 0, "h1");
+        let Err(error) = deck
+            .resume(Parameters(super::ResumeArgs {
+                manifest_id: "resume-gang".to_owned(),
+                // The manifest is searched on h1 alone; the ranks are read
+                // across the inventory, where two hosts are down.
+                hosts: Some("h1".to_owned()),
+                plan: None,
+                plan_token: None,
+            }))
+            .await
+        else {
+            panic!("a gang resume that could not read every rank host must refuse");
+        };
+        assert_unreachable(&error, &["down1", "down2"]);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A gang resume over a rank record whose metadata does not parse refuses
+    /// with the record's host, id and directory, not as a host that is down.
+    #[tokio::test]
+    async fn gang_resume_over_an_unreadable_record_names_the_directory() {
+        let base = scratch("resume-gang-unreadable");
+        let deck = resume_deck(&base, ResumeTransport::new(&[]), &["h1"]);
+        write_manifest(&base, "h1");
+        write_rank(&base, "h1", 0, "h1");
+        let id = "sd-01JTESTTESTTESTTESTTESTTES";
+        let dir = resume_root(&base, "h1").join(format!("jobs/{id}"));
+        std::fs::write(dir.join("meta.json"), "{ not json").unwrap();
+        let Err(error) = deck
+            .resume(Parameters(super::ResumeArgs {
+                manifest_id: "resume-gang".to_owned(),
+                hosts: Some("h1".to_owned()),
+                plan: None,
+                plan_token: None,
+            }))
+            .await
+        else {
+            panic!("an unreadable rank record must refuse the resume");
+        };
+        let data = error.data.as_ref().expect("structured error data");
+        assert_eq!(data["code"], "internal", "{data}");
+        assert_eq!(data["retryable"], false, "{data}");
+        assert_eq!(data["host"], "h1", "{data}");
+        assert_eq!(data["records"][0]["job_id"], id, "{data}");
+        assert_eq!(
+            data["records"][0]["path"],
+            dir.to_string_lossy().as_ref(),
+            "{data}"
+        );
+        assert!(error.message.contains("meta.json"), "{error}");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A job still launching on `host`: no process group recorded yet, so a
+    /// poll counts it as live and a cancel has nothing definite to signal.
+    fn write_launching(base: &std::path::Path, host: &str, manifest: &str, gang: Option<&str>) {
+        let id = JobId::parse("sd-01JTESTTESTTESTTESTTESTTAB").unwrap();
+        let path = resume_root(base, host).join(format!("jobs/{id}"));
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("status"), "launching\n").unwrap();
+        // What a poll reads the selector from, as a launch writes them.
+        std::fs::write(path.join("manifest"), format!("{manifest}\n")).unwrap();
+        std::fs::write(path.join("gang"), format!("{}\n", gang.unwrap_or(""))).unwrap();
+        let active = resume_root(base, host).join("active");
+        std::fs::create_dir_all(&active).unwrap();
+        std::fs::write(active.join(id.as_str()), "").unwrap();
+        let meta = JobMeta {
+            schema: spacedeck::contract::SCHEMA.to_owned(),
+            job_id: id,
+            manifest_id: Some(manifest.to_owned()),
+            gang_id: gang.map(str::to_owned),
+            rank: gang.map(|_| 0),
+            tag: None,
+            host: host.to_owned(),
+            owner: "test".to_owned(),
+            submitted_at: "2026-09-08T00:00:00Z".to_owned(),
+            slots: Vec::new(),
+            log_cap_bytes: 1024,
+            axes: BTreeMap::new(),
+            workflow: None,
+            workflow_stage: None,
+            workflow_external_work: None,
+        };
+        std::fs::write(path.join("meta.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+    }
+
+    /// A gang listing says which hosts it could not read, so a short
+    /// rank list is not taken for the whole gang.
+    #[tokio::test]
+    async fn job_status_for_a_gang_counts_the_hosts_it_could_not_read() {
+        let base = scratch("status-gang-unreachable");
+        let deck = resume_deck(&base, ResumeTransport::new(&["down"]), &["h1", "down"]);
+        write_launching(&base, "h1", "resume-gang", Some("stored-gang"));
+        let gang = deck
+            .job_status(Parameters(super::JobStatusArgs {
+                job_id: None,
+                manifest_id: None,
+                gang_id: Some("stored-gang".to_owned()),
+                hosts: Some("@all".to_owned()),
+            }))
+            .await
+            .unwrap()
+            .0;
+        let json = serde_json::to_value(&gang).unwrap();
+        assert_eq!(json["gang_id"], "stored-gang", "{json}");
+        assert_eq!(json["ranks"].as_array().unwrap().len(), 1, "{json}");
+        assert_eq!(json["unreachable"], 1, "{json}");
+        assert_eq!(
+            json["unreachable_hosts"],
+            serde_json::json!(["down"]),
+            "{json}"
+        );
+
+        // Every host read: the count is still there, the list is not.
+        let deck = resume_deck(&base, ResumeTransport::new(&[]), &["h1"]);
+        let gang = deck
+            .job_status(Parameters(super::JobStatusArgs {
+                job_id: None,
+                manifest_id: None,
+                gang_id: Some("stored-gang".to_owned()),
+                hosts: Some("@all".to_owned()),
+            }))
+            .await
+            .unwrap()
+            .0;
+        let json = serde_json::to_value(&gang).unwrap();
+        assert_eq!(json["unreachable"], 0, "{json}");
+        assert!(json.get("unreachable_hosts").is_none(), "{json}");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A partial cancel's plan names the host it could not ask, in the
+    /// sentence approved and in the payload the token is bound to — so the
+    /// token does not confirm a cancel over a different set of unanswered
+    /// hosts.
+    #[tokio::test]
+    async fn a_partial_cancel_plan_binds_and_names_the_unanswered_host() {
+        let base = scratch("cancel-plan-partial");
+        write_launching(&base, "h1", "resume-matrix", None);
+        let plan_args = || {
+            let mut args = cancel_args("resume-matrix");
+            args.plan = Some(true);
+            args
+        };
+        let confirm = |token: String| {
+            let mut args = cancel_args("resume-matrix");
+            args.plan_token = Some(token);
+            args
+        };
+
+        let deck = resume_deck(&base, ResumeTransport::new(&["down"]), &["h1", "down"]);
+        let super::answers::Gated::Plan(plan) =
+            deck.job_cancel(Parameters(plan_args())).await.unwrap().0
+        else {
+            panic!("a plan request answers with a plan");
+        };
+        assert!(plan.summary.contains("down"), "{}", plan.summary);
+        assert_eq!(plan.hosts, vec!["h1".to_owned()], "{plan:?}");
+
+        // The host came back: the fleet the approval described is gone, and
+        // the token was bound to the unanswered list, so it is refused.
+        let back = resume_deck(&base, ResumeTransport::new(&[]), &["h1", "down"]);
+        let refused = back.job_cancel(Parameters(confirm(plan.plan_token))).await;
+        assert!(
+            refused.is_err(),
+            "a token bound to an unanswered host confirmed a call that had none"
+        );
+
+        // Unchanged fleet: the same plan confirms.
+        let super::answers::Gated::Plan(plan) =
+            deck.job_cancel(Parameters(plan_args())).await.unwrap().0
+        else {
+            panic!("a plan request answers with a plan");
+        };
+        let done = deck
+            .job_cancel(Parameters(confirm(plan.plan_token)))
+            .await
+            .unwrap()
+            .0;
+        assert!(matches!(done, super::answers::Gated::Done(_)));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// The partial cancel itself stops what it reached and says which
+    /// host it could not ask; and a target that did not definitely stop is
+    /// not `ok`, as the command line's row and exit code already say.
+    #[tokio::test]
+    async fn a_partial_cancel_is_not_ok_and_counts_what_did_not_stop() {
+        let base = scratch("cancel-partial");
+        let deck = resume_deck(&base, ResumeTransport::new(&["down"]), &["h1", "down"]);
+        write_launching(&base, "h1", "resume-matrix", None);
+        let answer = deck
+            .job_cancel(Parameters(cancel_args("resume-matrix")))
+            .await
+            .unwrap()
+            .0;
+        let json = serde_json::to_value(&answer).unwrap();
+        assert_eq!(json["ok"], false, "{json}");
+        assert_eq!(json["cancelled"].as_array().unwrap().len(), 1, "{json}");
+        assert_eq!(json["unreachable"][0]["host"], "down", "{json}");
+        assert_eq!(json["summary"]["unreachable"], 1, "{json}");
+
+        // The same job with every host answering: a job that recorded no
+        // process group was not signalled, so the answer is still not `ok`.
+        let deck = resume_deck(&base, ResumeTransport::new(&[]), &["h1"]);
+        let answer = deck
+            .job_cancel(Parameters(cancel_args("resume-matrix")))
+            .await
+            .unwrap()
+            .0;
+        let json = serde_json::to_value(&answer).unwrap();
+        let row = &json["cancelled"][0];
+        assert_ne!(row["outcome"], "Terminated", "{json}");
+        assert_eq!(row["stopped"], false, "{json}");
+        assert_eq!(json["ok"], false, "{json}");
+        assert_eq!(json["summary"]["not_stopped"], 1, "{json}");
+        assert!(json.get("unreachable").is_none(), "{json}");
+        let _ = std::fs::remove_dir_all(base);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod answer_schema_tests {
+    //! R3-S1: answers the tools really build — executed, partial, failed —
+    //! are instances of the `outputSchema` their tool publishes. A client that
+    //! validates discards a result that is not, so a field the schema calls
+    //! required and the answer omits is an answer an agent never sees.
+
+    use std::sync::Arc;
+
+    use rmcp::handler::server::wrapper::Parameters;
+    use spacedeck::audit::AuditLog;
+    use spacedeck::plan::PlanStore;
+    use spacedeck::transport::LocalTransport;
+    use spacedeck::Inventory;
+
+    use super::schema_check::mismatch;
+
+    /// Fails with the path of the first mismatch.
+    fn assert_matches(tool: &str, answer: &serde_json::Value) {
+        let schema = super::tool_manifest()
+            .into_iter()
+            .find(|candidate| candidate.name == tool)
+            .and_then(|candidate| candidate.output_schema)
+            .unwrap_or_else(|| panic!("{tool} publishes no outputSchema"));
+        let schema = serde_json::Value::Object((*schema).clone());
+        if let Some(reason) = mismatch(&schema, &schema, answer, "$") {
+            panic!("{tool}: {reason}\n{answer}");
+        }
+    }
+
+    fn args<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> Parameters<T> {
+        Parameters(serde_json::from_value(value).unwrap())
+    }
+
+    /// One host that runs commands on this machine and one that never
+    /// answers, with an audit log so a run can be replayed.
+    fn deck(name: &str) -> (super::Spacedeck, std::path::PathBuf) {
+        let base = std::env::temp_dir().join(format!(
+            "spacedeck-answer-schema-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let text = format!(
+            "[hosts.h1]\naddr = \"h1\"\nstate_root = {:?}\n\n[hosts.down]\naddr = \"down\"\n",
+            base.join("h1").to_string_lossy()
+        );
+        let (config, inventory) = Inventory::from_toml(&text).unwrap();
+        let deck = super::Spacedeck::new_with_transport(
+            config,
+            inventory,
+            Arc::new(LocalTransport::new().with_unreachable("down")),
+            PlanStore::at(base.join("plans")),
+            Some(AuditLog::at(base.join("audit.jsonl"))),
+            None,
+            None,
+        );
+        (deck, base)
+    }
+
+    #[tokio::test]
+    async fn executed_answers_match_the_schema_their_tool_publishes() {
+        let (deck, base) = deck("executed");
+
+        // Executed runs: one that succeeded with nothing on stderr, one that
+        // failed and said why, and one whose host never answered.
+        for (hosts, command) in [
+            ("h1", serde_json::json!(["true"])),
+            (
+                "h1",
+                serde_json::json!(["sh", "-c", "echo oops >&2; exit 3"]),
+            ),
+            ("down", serde_json::json!(["true"])),
+        ] {
+            let answer = deck
+                .run(args(
+                    serde_json::json!({"hosts": hosts, "command": command}),
+                ))
+                .await
+                .unwrap()
+                .0;
+            let json = serde_json::to_value(&answer).unwrap();
+            assert!(json.get("folded").is_some(), "the run executed: {json}");
+            assert_matches("run", &json);
+        }
+
+        // The first run, replayed and executed.
+        let history = deck
+            .history(args(serde_json::json!({"all_actors": true})))
+            .await
+            .unwrap()
+            .0;
+        let history = serde_json::to_value(&history).unwrap();
+        assert_matches("history", &history);
+        let record = history["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|record| record["action"] == "run")
+            .and_then(|record| record["id"].as_str())
+            .expect("a run record")
+            .to_owned();
+        let replay = deck
+            .replay(args(
+                serde_json::json!({"record_id": record, "hosts": "h1"}),
+            ))
+            .await
+            .unwrap()
+            .0;
+        let replay = serde_json::to_value(&replay).unwrap();
+        assert!(
+            replay.get("folded").is_some(),
+            "the replay executed: {replay}"
+        );
+        assert_matches("replay", &replay);
+
+        // Listings: answered, and answered by no host (the `isError` shape).
+        for hosts in ["h1,down", "down"] {
+            let listing = deck
+                .job_status(args(serde_json::json!({"hosts": hosts})))
+                .await
+                .unwrap()
+                .0;
+            assert_matches("job_status", &serde_json::to_value(&listing).unwrap());
+            let sessions = deck
+                .list_sessions(args(serde_json::json!({"hosts": hosts})))
+                .await
+                .unwrap()
+                .0;
+            assert_matches("list_sessions", &serde_json::to_value(&sessions).unwrap());
+        }
+        let ping = deck
+            .ping(args(serde_json::json!({"hosts": "h1,down"})))
+            .await
+            .unwrap()
+            .0;
+        assert_matches("ping", &serde_json::to_value(&ping).unwrap());
+        let plans = deck
+            .plans_list(Parameters(super::NoArgs {}))
+            .await
+            .unwrap()
+            .0;
+        assert_matches("plans_list", &serde_json::to_value(&plans).unwrap());
+        let plan = deck
+            .run(args(
+                serde_json::json!({"hosts": "h1", "command": ["true"], "plan": true}),
+            ))
+            .await
+            .unwrap()
+            .0;
+        assert_matches("run", &serde_json::to_value(&plan).unwrap());
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A partial cancel, as the tool's own answer builder makes it: rows
+    /// collected and a host that could not be asked.
+    #[tokio::test]
+    async fn a_partial_cancel_matches_its_schema() {
+        let (_deck, base) = deck("cancel");
+        let partial = super::cancel_answer(
+            Vec::new(),
+            vec![crate::answers::CancelUnreachable {
+                host: "down".to_owned(),
+                error: "could not reach down".to_owned(),
+                retryable: true,
+            }],
+        );
+        assert_matches("job_cancel", &serde_json::to_value(&partial).unwrap());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// The static half of R3-S1: a field that is omitted when empty must also
+    /// have a `default`, or `schemars` publishes it as required. `Option`
+    /// fields are never required, so only the others are checked.
+    #[test]
+    fn no_answer_field_is_skipped_without_a_default() {
+        for (file, source) in [
+            ("answers.rs", include_str!("answers.rs")),
+            ("watch.rs", include_str!("watch.rs")),
+            ("workflow.rs", include_str!("workflow.rs")),
+        ] {
+            let lines: Vec<&str> = source.lines().collect();
+            for (index, line) in lines.iter().enumerate() {
+                let attribute = line.trim_start().starts_with("#[serde(");
+                if !attribute || !line.contains("skip_serializing_if") || line.contains("default") {
+                    continue;
+                }
+                let field = lines[index + 1..]
+                    .iter()
+                    .map(|line| line.trim())
+                    .find(|line| !line.starts_with('#') && !line.starts_with("//"))
+                    .unwrap_or_default();
+                assert!(
+                    field.contains(": Option<"),
+                    "{file}:{}: `{field}` is skipped when empty but has no default",
+                    index + 1
+                );
+            }
+        }
+    }
+
+    /// Sync and transfer rows for each outcome. The transfers themselves run
+    /// the system `rsync` over `ssh`, which these tests may not reach a host
+    /// with, so the rows are built by the same helpers the tools use.
+    #[test]
+    fn sync_and_transfer_answers_match_their_schemas() {
+        let outcome = |exit: i32, stderr: &str| spacedeck::sync::TransferOutcome {
+            host: "a".to_owned(),
+            exit,
+            stdout: String::new(),
+            stderr: stderr.to_owned(),
+            verify_exit: None,
+            truncated: false,
+        };
+        let outcomes = [
+            outcome(0, ""),
+            outcome(23, "rsync: some files vanished"),
+            outcome(255, "ssh: connect to host a port 22: Connection refused\n"),
+        ];
+        let results: Vec<crate::answers::SyncResult> = outcomes
+            .iter()
+            .map(|outcome| {
+                let (status, error, retryable) = super::transfer_verdict(outcome);
+                crate::answers::SyncResult {
+                    host: outcome.host.clone(),
+                    ok: outcome.ok(),
+                    status,
+                    error,
+                    retryable,
+                    exit: outcome.exit,
+                    files: outcome.files_transferred(),
+                    truncated: outcome.truncated,
+                }
+            })
+            .collect();
+        let summary = super::sync_counts(&results);
+        let sync = crate::answers::Gated::Done(crate::answers::Sync {
+            schema: crate::answers::schema(),
+            ok: summary.failed == 0,
+            profile: "dots".to_owned(),
+            direction: "push".to_owned(),
+            hosts: vec!["a".to_owned()],
+            results,
+            summary,
+        });
+        assert_matches("sync", &serde_json::to_value(&sync).unwrap());
+        let transfers = crate::answers::Gated::Done(crate::answers::Transfers {
+            schema: crate::answers::schema(),
+            ok: false,
+            direction: "push".to_owned(),
+            transfers: outcomes
+                .iter()
+                .map(|outcome| {
+                    let (status, error, retryable) = super::transfer_verdict(outcome);
+                    crate::answers::TransferResult {
+                        host: outcome.host.clone(),
+                        ok: outcome.ok(),
+                        status,
+                        error,
+                        retryable,
+                        exit: outcome.exit,
+                        files: outcome.files_transferred(),
+                        truncated: outcome.truncated,
+                        destination: "/tmp/x".to_owned(),
+                    }
+                })
+                .collect(),
+        });
+        assert_matches("copy", &serde_json::to_value(&transfers).unwrap());
     }
 }

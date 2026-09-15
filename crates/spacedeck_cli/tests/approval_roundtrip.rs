@@ -1,0 +1,425 @@
+//! Approval roundtrips through the actual MCP and CLI processes.
+//!
+//! A held local listener never speaks SSH. An accepted approval reaches a
+//! bounded handshake failure; no payload can execute and no fleet is contacted.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::io::Write as _;
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+
+struct Fixture {
+    root: PathBuf,
+    listener: TcpListener,
+}
+
+impl Fixture {
+    fn new(name: &str) -> Self {
+        Self::new_with_hosts(name, "[hosts.node]\naddr = \"approval-fixture\"\n")
+    }
+
+    fn wide(name: &str) -> Self {
+        Self::new_with_hosts(
+            name,
+            "[hosts.wide1]\naddr = \"approval-fixture\"\n\n[hosts.wide2]\naddr = \"approval-fixture\"\n\n[hosts.wide3]\naddr = \"approval-fixture\"\n",
+        )
+    }
+
+    fn new_with_hosts(name: &str, hosts: &str) -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "spacedeck-approval-roundtrip-{}-{name}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(root.join(".ssh")).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        std::fs::write(
+            root.join(".ssh/config"),
+            format!(
+                "Host approval-fixture\n  HostName 127.0.0.1\n  Port {}\n",
+                listener.local_addr().unwrap().port()
+            ),
+        )
+        .unwrap();
+        listener.set_nonblocking(true).unwrap();
+        std::fs::write(
+            root.join("config.toml"),
+            format!(
+                r#"[defaults]
+user = "fixture"
+connect_timeout = "20ms"
+handshake_timeout = "20ms"
+command_timeout = "50ms"
+{hosts}"#,
+            ),
+        )
+        .unwrap();
+        Self { root, listener }
+    }
+
+    fn pending_connections(&self) -> usize {
+        let mut count = 0;
+        loop {
+            match self.listener.accept() {
+                Ok((stream, _)) => {
+                    drop(stream);
+                    count += 1;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return count,
+                Err(error) => panic!("could not inspect fixture listener: {error}"),
+            }
+        }
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_spacedeck"));
+        command
+            .env("HOME", &self.root)
+            .env("XDG_STATE_HOME", self.root.join("state"))
+            .env("SPACEDECK_CONFIG", self.root.join("config.toml"));
+        command
+    }
+
+    fn mint(&self, script: Option<&str>) -> String {
+        let mut arguments = serde_json::json!({"hosts": "node", "plan": true});
+        if let Some(script) = script {
+            arguments["script"] = script.into();
+        } else {
+            arguments["command"] = serde_json::json!(["true"]);
+        }
+        self.mint_arguments(arguments)
+    }
+
+    fn mint_arguments(&self, arguments: serde_json::Value) -> String {
+        Self::plan_token(&self.call_tool("run", arguments, &[]))
+    }
+
+    fn mint_hosts(&self, hosts: &str) -> String {
+        self.mint_arguments(serde_json::json!({
+            "hosts": hosts,
+            "plan": true,
+            "command": ["true"],
+        }))
+    }
+
+    fn call_tool(
+        &self,
+        tool: &str,
+        arguments: serde_json::Value,
+        environment: &[(&str, &str)],
+    ) -> serde_json::Value {
+        let mut child = self
+            .command()
+            .envs(environment.iter().copied())
+            .args(["mcp", "--stdio"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            let mut input = child.stdin.take().unwrap();
+            let mut params = serde_json::json!({"name": tool});
+            params["arguments"] = arguments;
+            for request in [
+                serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+                    "protocolVersion":"2025-06-18","capabilities":{},
+                    "clientInfo":{"name":"approval-roundtrip","version":"0"}
+                }}),
+                serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+                serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":params}),
+            ] {
+                writeln!(input, "{request}").unwrap();
+            }
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let response: serde_json::Value = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|response| response["id"] == 2)
+            .expect("MCP must answer the run planning request");
+        response
+    }
+
+    fn plan_token(response: &serde_json::Value) -> String {
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        let plan: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(plan["confirmation_required"], true, "{plan}");
+        plan["plan_token"].as_str().unwrap().to_owned()
+    }
+
+    fn confirm(&self, token: &str, options: &[&str], script: Option<&str>) -> Output {
+        self.confirm_with_env(token, options, script, &[])
+    }
+
+    fn confirm_with_env(
+        &self,
+        token: &str,
+        options: &[&str],
+        script: Option<&str>,
+        environment: &[(&str, &str)],
+    ) -> Output {
+        self.confirm_with_env_on(token, "node", options, script, environment)
+    }
+
+    fn confirm_on(&self, token: &str, on: &str, options: &[&str]) -> Output {
+        self.confirm_with_env_on(token, on, options, None, &[])
+    }
+
+    fn confirm_with_env_on(
+        &self,
+        token: &str,
+        on: &str,
+        options: &[&str],
+        script: Option<&str>,
+        environment: &[(&str, &str)],
+    ) -> Output {
+        let mut command = self.command();
+        command.envs(environment.iter().copied());
+        command.args(["--json", "run", "--on", on, "--plan-token", token]);
+        command.args(options);
+        if script.is_some() {
+            command.args(["--script", "-"]);
+        } else {
+            command.args(["--", "true"]);
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        if let Some(script) = script {
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(script.as_bytes())
+                .unwrap();
+        }
+        child.wait_with_output().unwrap()
+    }
+
+    fn expire_plan(&self, token: &str) {
+        let path = self
+            .root
+            .join("state/spacedeck/plans")
+            .join(format!("{token}.json"));
+        let mut stored: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        stored["expires_at"] = 0.into();
+        std::fs::write(path, serde_json::to_vec(&stored).unwrap()).unwrap();
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+#[test]
+fn mcp_run_approval_is_consumed_by_the_cli_with_independent_default_nonces() {
+    let fixture = Fixture::new("command");
+    let token = fixture.mint(None);
+    let output = fixture.confirm(&token, &[], None);
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let retry = fixture.confirm(&token, &[], None);
+    assert_eq!(retry.status.code(), Some(2));
+}
+
+#[test]
+fn mcp_inline_script_approval_accepts_the_same_cli_stdin_body() {
+    let fixture = Fixture::new("stdin");
+    let script = "printf approved\n";
+    let token = fixture.mint(Some(script));
+    let output = fixture.confirm(&token, &[], Some(script));
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn changed_effective_cli_options_cannot_spend_an_mcp_run_approval() {
+    let fixture = Fixture::new("options");
+    for options in [&["--timeout", "60ms"][..], &["--cwd", "/different"][..]] {
+        let token = fixture.mint(None);
+        let output = fixture.confirm(&token, options, None);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["ok"], false);
+        assert!(value["error"].as_str().unwrap().contains("plan"), "{value}");
+    }
+}
+
+#[test]
+fn changing_the_resolved_ssh_target_invalidates_an_mcp_approval() {
+    let fixture = Fixture::new("destination");
+    let token = fixture.mint(None);
+    let path = fixture.root.join(".ssh/config");
+    let config = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, config.replace("127.0.0.1", "127.0.0.2")).unwrap();
+    let output = fixture.confirm(&token, &[], None);
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn changing_cli_stdin_cannot_reuse_an_inline_script_approval() {
+    let fixture = Fixture::new("changed-stdin");
+    let token = fixture.mint(Some("printf approved\n"));
+    let output = fixture.confirm(&token, &[], Some("printf changed\n"));
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn mcp_explicit_environment_and_cwd_match_the_cli_native_context() {
+    let fixture = Fixture::new("private-context");
+    let secret = "synthetic-private-context\n\n";
+    let token = fixture.mint_arguments(serde_json::json!({
+        "hosts": "node", "plan": true, "command": ["true"],
+        "cwd": "/tmp", "env": {"APPROVAL_SECRET": secret},
+    }));
+    let output = fixture.confirm_with_env(
+        &token,
+        &["--cwd", "/tmp", "--env", "APPROVAL_SECRET"],
+        None,
+        &[("APPROVAL_SECRET", secret)],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("synthetic-private-context"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("synthetic-private-context"));
+}
+
+#[test]
+fn changed_native_environment_cannot_reuse_an_explicit_mcp_context_approval() {
+    let fixture = Fixture::new("changed-private-context");
+    let token = fixture.mint_arguments(serde_json::json!({
+        "hosts": "node", "plan": true, "command": ["true"],
+        "env": {"APPROVAL_SECRET": "synthetic-approved-context"},
+    }));
+    let output = fixture.confirm_with_env(
+        &token,
+        &["--env", "APPROVAL_SECRET"],
+        None,
+        &[("APPROVAL_SECRET", "synthetic-changed-context")],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("synthetic-changed-context"));
+}
+
+#[test]
+fn changed_server_passthrough_values_invalidate_a_submit_approval_after_restart() {
+    let fixture = Fixture::new("passthrough-restart");
+    let config_path = fixture.root.join("config.toml");
+    let config = std::fs::read_to_string(&config_path).unwrap();
+    std::fs::write(
+        config_path,
+        format!(
+            "{}\n[token_authority]\nlocator = \"node\"\nmachine_id = \"fixture-machine\"\nnamespace = \"fixture\"\n",
+            config.replace(
+                "[defaults]\n",
+                "[defaults]\nenv_passthrough = [\"SPACEDECK_APPROVAL_PASSTHROUGH\"]\n",
+            ),
+        ),
+    )
+    .unwrap();
+    let mut arguments = serde_json::json!({
+        "manifest": "[manifest]\nname = \"approval-env\"\non = \"node\"\n[job]\ncommand = [\"true\"]\n",
+        "idempotency_token": "approval-context", "plan": true,
+    });
+    let planned = fixture.call_tool(
+        "submit",
+        arguments.clone(),
+        &[(
+            "SPACEDECK_APPROVAL_PASSTHROUGH",
+            "synthetic-passthrough-original",
+        )],
+    );
+    let token = Fixture::plan_token(&planned);
+    assert!(!planned
+        .to_string()
+        .contains("synthetic-passthrough-original"));
+    arguments["plan"] = false.into();
+    arguments["plan_token"] = token.into();
+    let refused = fixture.call_tool(
+        "submit",
+        arguments,
+        &[(
+            "SPACEDECK_APPROVAL_PASSTHROUGH",
+            "synthetic-passthrough-changed",
+        )],
+    );
+    let wire = refused.to_string();
+    assert!(wire.contains("minted for a different submit"), "{wire}");
+    assert!(!wire.contains("synthetic-passthrough-changed"));
+}
+
+#[test]
+fn an_expired_cli_plan_is_refused_without_a_transport_attempt() {
+    let fixture = Fixture::new("expiry");
+    let token = fixture.mint(None);
+    fixture.expire_plan(&token);
+
+    let output = fixture.confirm(&token, &[], None);
+    assert_eq!(output.status.code(), Some(2));
+    let body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["command"], "run");
+    assert!(
+        body["error"].as_str().unwrap().contains("expired"),
+        "{body}"
+    );
+    assert_eq!(fixture.pending_connections(), 0);
+}
+
+#[test]
+fn a_wide_mcp_plan_is_consumed_by_the_cli_and_repeated_confirmation_is_refused() {
+    let fixture = Fixture::wide("wide-confirmation");
+    let token = fixture.mint_hosts("wide[1-3]");
+    let output = fixture.confirm_on(&token, "wide[1-3]", &[]);
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["command"], "run");
+    assert_eq!(body["summary"]["total"], 3);
+    assert_eq!(body["summary"]["unreachable"], 3);
+    assert_eq!(fixture.pending_connections(), 3);
+
+    let retry = fixture.confirm_on(&token, "wide[1-3]", &[]);
+    assert_eq!(retry.status.code(), Some(2));
+    let retry_body: serde_json::Value = serde_json::from_slice(&retry.stdout).unwrap();
+    assert_eq!(retry_body["ok"], false);
+    assert!(retry_body["error"].as_str().unwrap().contains("plan"));
+    assert_eq!(fixture.pending_connections(), 0);
+}

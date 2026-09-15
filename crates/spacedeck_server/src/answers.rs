@@ -31,9 +31,8 @@ use spacedeck::audit::AuditEntry;
 use spacedeck::capability::HostCapabilities;
 use spacedeck::contract::{Summary, SCHEMA};
 use spacedeck::doctor::{Check, Verdict};
-use spacedeck::job::{JobId, JobMeta};
+use spacedeck::job::{JobId, JobMeta, LifecycleEvent};
 use spacedeck::ledger::TallyRow;
-use spacedeck::plan::Plan;
 use spacedeck::ring::IdleHost;
 use spacedeck::telemetry::HostSample;
 
@@ -46,9 +45,122 @@ pub fn schema() -> &'static str {
     SCHEMA
 }
 
-/// What a mutating tool answers: the gate, or the thing itself.
+/// Version advertised by the REST and MCP faces for safety negotiation.
+pub const API_VERSION: &str = "spacedeck/http/v1";
+/// Version of the private approval binding understood by this server.
+pub const APPROVAL_VERSION: &str = "spacedeck/approval/v2";
+
+/// Safety features a caller must negotiate before sending a mutation.
 #[derive(Debug, Serialize, JsonSchema)]
-#[schemars(title = "Gated")]
+#[schemars(title = "CapabilitiesFeatures")]
+#[allow(clippy::struct_excessive_bools)]
+pub struct CapabilitiesFeatures {
+    /// Explicit plan-only requests are supported on every mutating seam.
+    pub plan_only: bool,
+    /// Sync accepts a host set narrowed from the profile endpoint.
+    pub narrowed_sync: bool,
+    /// Pending plans and history expose safe projections only.
+    pub safe_plan_summaries: bool,
+    /// Mutating and read answers have typed DTOs.
+    pub typed_mutations: bool,
+    /// Owned sync and gang watch lifecycles are available.
+    pub interactive_watches: bool,
+}
+
+/// REST/MCP capability and version advertisement.
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(title = "Capabilities")]
+pub struct Capabilities {
+    /// The answer contract version.
+    pub schema: &'static str,
+    /// REST API version used for endpoint negotiation.
+    pub api_version: &'static str,
+    /// Approval binding and public-summary version.
+    pub approval_version: &'static str,
+    /// Safety features implemented by this server.
+    pub features: CapabilitiesFeatures,
+}
+
+/// A fresh reachability round trip to one host.
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(title = "Ping")]
+pub struct Ping {
+    /// The answer contract version.
+    pub schema: &'static str,
+    /// Inventory name that was asked.
+    pub host: String,
+    /// Whether the literal probe completed successfully.
+    pub ok: bool,
+    /// Whether the literal probe executed on the host at all: true on
+    /// success and for a probe that ran and returned a failure, false for
+    /// every transport failure — never reached, authentication refused, no
+    /// channel, or no answer within the contact `connect_timeout`. The CLI
+    /// sorts its `ping` rows into `unreachable` and `failed` on this, as
+    /// `run` does.
+    pub ran: bool,
+    /// Round trip duration in milliseconds. For a host that did not answer,
+    /// how long it took to find out.
+    pub elapsed_ms: u128,
+    /// Which class of failure it was, in the core's coarse vocabulary
+    /// (`transport`, `refused`, `not_found`, `unsupported`, `other`); a probe
+    /// that did not answer is `transport`. Absent on success.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Whether asking again could plausibly succeed, as the transport itself
+    /// classifies the failure. Absent on success.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retryable: Option<bool>,
+    /// Why the host did not answer. Absent on success.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl From<spacedeck::ops::PingReport> for Ping {
+    fn from(report: spacedeck::ops::PingReport) -> Self {
+        Self {
+            schema: schema(),
+            host: report.host,
+            ok: report.ok,
+            ran: report.ran,
+            elapsed_ms: report.elapsed_ms,
+            kind: report.kind.map(|kind| kind_name(kind).to_owned()),
+            retryable: report.retryable,
+            error: report.error,
+        }
+    }
+}
+
+/// A `FleetErrorKind` as its wire word: the `snake_case` name it serialises
+/// to, so the ping row and the error envelope agree on the spelling.
+fn kind_name(kind: spacedeck::ops::FleetErrorKind) -> &'static str {
+    use spacedeck::ops::FleetErrorKind;
+    match kind {
+        FleetErrorKind::Unsupported => "unsupported",
+        FleetErrorKind::Refused => "refused",
+        FleetErrorKind::Transport => "transport",
+        FleetErrorKind::NotFound => "not_found",
+        FleetErrorKind::Other => "other",
+    }
+}
+
+/// A fresh reachability round trip to every host of a set.
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(title = "PingFleet")]
+pub struct PingFleet {
+    /// The answer contract version.
+    pub schema: &'static str,
+    /// One row per host, in the order the host set expanded to.
+    pub hosts: Vec<Ping>,
+}
+
+/// What a mutating tool answers: the gate, or the thing itself.
+///
+/// Every untagged answer enum here says `type: "object"` beside its `anyOf`:
+/// MCP 2025-06-18 declares a tool's `outputSchema` as an object schema, and
+/// the derived root of an untagged enum is `anyOf` alone, which a strict
+/// client may reject. Every variant is an object, so it is true.
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(title = "Gated", extend("type" = "object"))]
 #[serde(untagged)]
 pub enum Gated<T> {
     /// The call was expanded, recorded and not performed. Call again with the
@@ -76,6 +188,31 @@ pub struct PlanRequired {
     pub hosts: Vec<String>,
     /// What to do with the token.
     pub next_step: String,
+}
+
+/// Safe public projection of a pending approval.
+///
+/// Private binding material, raw request payloads and secret-bearing manifest
+/// text never enter this type. The core plan retains the same public fields,
+/// but this DTO keeps the server wire contract structurally independent from
+/// the private store representation.
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(title = "PlanSummary")]
+pub struct PlanSummary {
+    /// The answer contract version of the pending plan.
+    pub schema: String,
+    /// The one-shot token, or a redaction marker for read-only callers.
+    pub token: String,
+    /// The verb this plan authorises.
+    pub action: String,
+    /// Human-readable safe summary.
+    pub summary: String,
+    /// Resolved inventory host names.
+    pub hosts: Vec<String>,
+    /// Unix seconds when it was minted.
+    pub minted_at: u64,
+    /// Unix seconds after which it is refused.
+    pub expires_at: u64,
 }
 
 /// `fleet_status`.
@@ -240,6 +377,17 @@ pub struct SessionCounts {
 pub struct Sessions {
     /// The contract version.
     pub schema: &'static str,
+    /// False when the listing reached no host at all: an empty `sessions`
+    /// then means "could not look", not "nobody is working". One host
+    /// answering with nothing is an answer, and is `true`.
+    pub ok: bool,
+    /// `unreachable` when the listing reached no host; absent otherwise. With
+    /// it the tool result is `isError`, and the listing fields stay beside it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<spacedeck::contract::ErrorCode>,
+    /// Why the listing is not an answer, when `code` is set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     /// Every session found, host by host.
     pub sessions: Vec<SessionRow>,
     /// What was seen and what was not.
@@ -291,6 +439,16 @@ pub struct GangStatus {
     /// Always `unsupervised` from this face: supervision is a property of a
     /// live client, and a conversation ends.
     pub supervision: String,
+    /// How many hosts could not be polled, so `ranks` may be missing some.
+    ///
+    /// Always present, as on the manifest and active answers: a gang of four
+    /// with two ranks listed beside a nonzero count is "could not look", not
+    /// a gang that lost two ranks.
+    pub unreachable: usize,
+    /// The hosts behind `unreachable`, sorted by name. Absent when every host
+    /// was polled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreachable_hosts: Vec<String>,
 }
 
 /// One job of a manifest.
@@ -319,6 +477,40 @@ pub struct ManifestStatus {
     pub manifest_id: String,
     /// Every job of it that any host still knows about.
     pub jobs: Vec<ManifestJobRow>,
+    /// How many hosts could not be read completely, so `jobs` may be missing
+    /// some.
+    ///
+    /// A count, as `GET /api/v1/jobs` carries: an empty `jobs` beside a
+    /// nonzero count is "could not look", not "none".
+    pub unreachable: usize,
+    /// The hosts behind `unreachable`, sorted by name. Absent when every host
+    /// was read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreachable_hosts: Vec<String>,
+    /// How many retained records on hosts that answered could not be read:
+    /// a job directory whose `meta.json` is missing, does not parse, or
+    /// carries another schema, and whose poll line does not name another
+    /// manifest.
+    ///
+    /// Each may be a job of this manifest, so `jobs` may be missing it even
+    /// with `unreachable` at zero. Always present, as `unreachable` is.
+    pub unreadable: usize,
+    /// The records behind `unreadable`, sorted by host and job id, with the
+    /// directory an operator would look at. Absent when every record was read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreadable_records: Vec<UnreadableRecord>,
+}
+
+/// One retained record `job_status` could not read.
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(title = "UnreadableRecord")]
+pub struct UnreadableRecord {
+    /// The host that holds the directory.
+    pub host: String,
+    /// The directory's job id.
+    pub job_id: JobId,
+    /// The job directory on that host.
+    pub path: String,
 }
 
 /// `job_status` for one job.
@@ -341,6 +533,24 @@ pub struct JobDetail {
     pub ended_at: Option<String>,
     /// What the target recorded about it at launch.
     pub meta: Option<JobMeta>,
+    /// The job's lifecycle journal, in file order.
+    ///
+    /// A diagnostic trail, never an authority: `status`, `result_line` and
+    /// the exit code stay the truth, and an event never overrides them.
+    /// Absent when the target wrote none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<LifecycleEvent>,
+    /// Journal lines nothing could read: not JSON, not an event, or written
+    /// for another job. Absent when zero.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub events_skipped: usize,
+}
+
+/// `skip_serializing_if` for a count that is only worth a field when it says
+/// something.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// One running job, as the argument-free `job_status` lists it.
@@ -361,13 +571,30 @@ pub struct ActiveJobRow {
 pub struct ActiveJobs {
     /// The contract version.
     pub schema: &'static str,
+    /// False when the listing reached no host at all.
+    pub ok: bool,
+    /// `unreachable` when the listing reached no host; absent otherwise. With
+    /// it the tool result is `isError`, and the listing fields stay beside it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<spacedeck::contract::ErrorCode>,
+    /// Why the listing is not an answer, when `code` is set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     /// Every job every reachable host is running.
     pub active: Vec<ActiveJobRow>,
+    /// How many hosts could not be polled.
+    ///
+    /// The same count `GET /api/v1/jobs` carries in its summary: without it,
+    /// a fleet with its only busy host down answered an empty list that
+    /// looked complete.
+    pub unreachable: usize,
+    /// Hosts whose retention sweep failed, as `GET /api/v1/jobs` names them.
+    pub prune_failed: Vec<String>,
 }
 
 /// `job_status`, which answers a different shape per selector.
 #[derive(Debug, Serialize, JsonSchema)]
-#[schemars(title = "JobStatus")]
+#[schemars(title = "JobStatus", extend("type" = "object"))]
 #[serde(untagged)]
 pub enum JobStatus {
     /// `gang_id` was given.
@@ -410,6 +637,8 @@ pub struct PlannedTransfer {
     pub destination: String,
     /// How many files `rsync --dry-run` would have moved.
     pub would_transfer: Option<u64>,
+    /// Whether the bounded `rsync` output was shortened.
+    pub truncated: bool,
     /// The exact `rsync` invocation.
     pub argv: Vec<String>,
 }
@@ -424,20 +653,55 @@ pub struct SyncPlan {
     pub profile: String,
     /// `push` or `pull`.
     pub direction: String,
+    /// The resolved selected hosts, after an optional narrowing.
+    pub hosts: Vec<String>,
     /// One planned transfer per host.
     pub transfers: Vec<PlannedTransfer>,
 }
 
 /// Hosts that answered the same thing, folded into one row.
+///
+/// `status`, `error`, `errors`, `retryable` and `stderr` are additive.
+/// Without them an unreachable host folded to `{"exit": null, "stdout": ""}` —
+/// the same row as a command that ran and printed nothing — while the CLI's
+/// `--json` and REST `results[]` rows for the same call said `unreachable`,
+/// why, and whether to retry. Hosts fold together when their output, exit
+/// code, status and retryability agree; their error sentences name the host,
+/// so they are kept by host in `errors` rather than splitting the row.
 #[derive(Debug, Serialize, JsonSchema)]
 #[schemars(title = "Fold")]
 pub struct Fold {
     /// The hosts, as a rangeset.
     pub hosts: String,
-    /// The exit code they shared.
+    /// How the hosts' participation ended: `ok`, `failed`, `unreachable` or
+    /// `cancelled`, the word the CLI and REST rows use.
+    pub status: spacedeck::contract::HostStatus,
+    /// The exit code they shared. Absent (`null`) when the command never ran.
     pub exit: Option<i32>,
     /// The standard output they shared.
     pub stdout: String,
+    /// The standard error they shared, where a failing command says why.
+    /// Omitted when empty.
+    ///
+    /// `default` beside `skip_serializing_if`: without it `schemars` lists the
+    /// field as required, and every fold with an empty stderr — every
+    /// unreachable host, and most successes — failed the published schema, so
+    /// a validating client discarded the whole `run` answer.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stderr: String,
+    /// Why the hosts were not reached, or why the command did not start: the
+    /// first host's sentence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Each host's own sentence, by host, when the hosts in this row gave
+    /// different ones. Absent when `error` speaks for all of them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub errors: Option<BTreeMap<String, String>>,
+    /// Whether asking again could plausibly succeed, as the transport
+    /// classifies the failure. Absent when the command ran: its exit
+    /// code is the answer then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retryable: Option<bool>,
 }
 
 /// `run`.
@@ -478,10 +742,22 @@ pub struct TransferResult {
     pub host: String,
     /// Whether `rsync` and any verification both succeeded.
     pub ok: bool,
+    /// `ok`, `failed` or `unreachable`, the word `run` rows use.
+    pub status: spacedeck::contract::HostStatus,
+    /// Why the transfer failed: ssh's own line for an unreachable host, else
+    /// rsync's error output or the verify hook's exit. Absent on success.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Whether asking again could plausibly succeed: true for an unreachable
+    /// host, absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retryable: Option<bool>,
     /// `rsync`'s exit code.
     pub exit: i32,
     /// How many files moved, where `--stats` said.
     pub files: Option<u64>,
+    /// Whether the bounded `rsync` output was shortened.
+    pub truncated: bool,
     /// Where the bytes landed.
     pub destination: String,
 }
@@ -508,10 +784,22 @@ pub struct SyncResult {
     pub host: String,
     /// Whether `rsync` and any verification both succeeded.
     pub ok: bool,
+    /// `ok`, `failed` or `unreachable`, the word `run` rows use.
+    pub status: spacedeck::contract::HostStatus,
+    /// Why the transfer failed: ssh's own line for an unreachable host, else
+    /// rsync's error output or the verify hook's exit. Absent on success.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Whether asking again could plausibly succeed: true for an unreachable
+    /// host, absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retryable: Option<bool>,
     /// `rsync`'s exit code.
     pub exit: i32,
     /// How many files moved, where `--stats` said.
     pub files: Option<u64>,
+    /// Whether the bounded `rsync` output was shortened.
+    pub truncated: bool,
 }
 
 /// How a profile's transfers ended.
@@ -524,6 +812,8 @@ pub struct SyncCounts {
     pub ok: usize,
     /// Hosts whose transfer did not.
     pub failed: usize,
+    /// How many of the `failed` hosts could not be reached at all.
+    pub unreachable: usize,
 }
 
 /// `sync`.
@@ -538,6 +828,8 @@ pub struct Sync {
     pub profile: String,
     /// `push` or `pull`.
     pub direction: String,
+    /// The resolved selected hosts used by this transfer.
+    pub hosts: Vec<String>,
     /// One row per host.
     pub results: Vec<SyncResult>,
     /// The counts.
@@ -648,7 +940,7 @@ pub struct Submitted {
 
 /// `submit`.
 #[derive(Debug, Serialize, JsonSchema)]
-#[schemars(title = "Submit")]
+#[schemars(title = "Submit", extend("type" = "object"))]
 #[serde(untagged)]
 pub enum Submit {
     /// This token had already been used.
@@ -659,7 +951,7 @@ pub enum Submit {
 
 /// `replay`, which answers whatever the record it repeats answers.
 #[derive(Debug, Serialize, JsonSchema)]
-#[schemars(title = "Replay")]
+#[schemars(title = "Replay", extend("type" = "object"))]
 #[serde(untagged)]
 pub enum Replay {
     /// The record was a `run`.
@@ -686,6 +978,9 @@ pub struct History {
     pub schema: &'static str,
     /// The records, newest first.
     pub records: Vec<AuditEntry>,
+    /// Audit lines nothing could parse. A damaged trail is not an empty one,
+    /// and the reader is told how much of it the records above do not cover.
+    pub skipped_lines: usize,
 }
 
 /// `history`, from a server that keeps none.
@@ -702,7 +997,7 @@ pub struct NoHistory {
 
 /// `history`.
 #[derive(Debug, Serialize, JsonSchema)]
-#[schemars(title = "HistoryAnswer")]
+#[schemars(title = "HistoryAnswer", extend("type" = "object"))]
 #[serde(untagged)]
 pub enum HistoryAnswer {
     /// There is a trail.
@@ -718,7 +1013,7 @@ pub struct PlansList {
     /// The contract version.
     pub schema: &'static str,
     /// Every token minted and not yet used, revoked or expired.
-    pub plans: Vec<Plan>,
+    pub plans: Vec<PlanSummary>,
 }
 
 /// `plans_revoke`.
@@ -755,11 +1050,15 @@ pub struct ResumePreview {
     pub remaining: usize,
     /// Always zero, because this call placed nothing.
     pub placed_now: usize,
+    /// Hosts that could hold a point, did not answer, and were left out by the
+    /// caller's `hosts` narrowing, so their points were not counted. Empty
+    /// without a narrowing: then an unanswered host refuses the resume.
+    pub unread_excluded: Vec<String>,
 }
 
 /// `resume`, which either shows the queue or places from it.
 #[derive(Debug, Serialize, JsonSchema)]
-#[schemars(title = "ResumeAnswer")]
+#[schemars(title = "ResumeAnswer", extend("type" = "object"))]
 #[serde(untagged)]
 pub enum ResumeAnswer {
     /// `plan` was asked for, or there was nothing left.
@@ -792,6 +1091,9 @@ pub struct Resume {
     pub unplaced: Vec<UnplacedJob>,
     /// What to do next.
     pub note: String,
+    /// Hosts that could hold a point, did not answer, and were left out by the
+    /// caller's `hosts` narrowing, so their points were not counted.
+    pub unread_excluded: Vec<String>,
 }
 
 /// One job this call signalled.
@@ -802,16 +1104,56 @@ pub struct CancelledJob {
     pub host: String,
     /// Its job id.
     pub job_id: JobId,
-    /// What the cancel found: a live process, or one already gone.
+    /// What the cancel found: a live process, or one already gone. `failed`
+    /// when the host could not be asked to cancel, so the job may still be
+    /// running.
     pub outcome: String,
+    /// Whether the job is definitely no longer running: `Terminated`,
+    /// `Killed` or `AlreadyGone`.
+    ///
+    /// Every other outcome — `Unkillable`, `Indeterminate`, `StaleBoot`,
+    /// `NoProcessGroup`, `NoSuchJob`, `failed` — is a job this call did not
+    /// see stop, the rule the command line's row `ok` and its exit code use.
+    pub stopped: bool,
+    /// Why the cancel failed, on a `failed` row only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Whether asking again could succeed, on a `failed` row only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retryable: Option<bool>,
+}
+
+/// A host a cancel could not ask, so jobs the selector names may still be
+/// running there.
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(title = "CancelUnreachable")]
+pub struct CancelUnreachable {
+    /// Inventory name.
+    pub host: String,
+    /// Why its poll failed.
+    pub error: String,
+    /// Whether asking again could succeed.
+    pub retryable: bool,
 }
 
 /// How many jobs a cancel named.
 #[derive(Debug, Serialize, JsonSchema)]
 #[schemars(title = "CancelCounts")]
 pub struct CancelCounts {
-    /// Jobs signalled.
+    /// Rows in `cancelled`: every job the cancel asked a host to stop.
     pub total: usize,
+    /// Rows whose host could not be asked to cancel.
+    pub failed: usize,
+    /// Rows whose job was not seen to stop: every row with `stopped: false`,
+    /// the `failed` ones included.
+    ///
+    /// A count of its own rather than a wider `failed`, so a reader of
+    /// `failed` keeps its meaning — "could not ask" — while an answer whose
+    /// host said `Indeterminate` or `Unkillable` is still visibly not a clean
+    /// stop.
+    pub not_stopped: usize,
+    /// Hosts that could not be polled, one per `unreachable` row.
+    pub unreachable: usize,
 }
 
 /// `job_cancel`.
@@ -820,11 +1162,19 @@ pub struct CancelCounts {
 pub struct Cancel {
     /// The contract version.
     pub schema: &'static str,
-    /// Always true: a cancel that matched nothing is refused rather than
-    /// reported as a success over an empty set.
+    /// Whether every named job definitely stopped and every host was polled.
+    ///
+    /// A cancel that matched nothing is refused rather than reported as a
+    /// success over an empty set, so false means partial: a row with
+    /// `stopped: false` (counted in `summary.not_stopped`) or an `unreachable`
+    /// host. The same verdict as the command line's exit code.
     pub ok: bool,
-    /// One row per job.
+    /// One row per job, including the ones whose cancel failed.
     pub cancelled: Vec<CancelledJob>,
+    /// Hosts that could not be polled, sorted by name. Absent when every host
+    /// answered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreachable: Vec<CancelUnreachable>,
     /// The counts.
     pub summary: CancelCounts,
 }

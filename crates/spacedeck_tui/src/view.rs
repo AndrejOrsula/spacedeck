@@ -66,12 +66,20 @@ impl Palette {
 
 /// Draws the whole cockpit.
 pub fn draw(frame: &mut Frame, app: &App) {
+    let width = usize::from(frame.area().width.max(1));
+    let status = status_line(app, width);
+    // As many rows as the status needs, up to a quarter of the screen. A
+    // refusal cut to the terminal's width is a refusal whose reason nobody
+    // reads, and the status line is the cockpit's only channel for one.
+    let needed = status.width().div_ceil(width).max(1);
+    let cap = usize::from(frame.area().height / 4).max(1);
+    let status_rows = u16::try_from(needed.min(cap)).unwrap_or(1);
     let areas = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3),
             Constraint::Min(1),
-            Constraint::Length(1),
+            Constraint::Length(status_rows),
         ])
         .split(frame.area());
 
@@ -85,13 +93,13 @@ pub fn draw(frame: &mut Frame, app: &App) {
         View::Sessions => draw_sessions(frame, areas[1], app),
         View::Config => draw_config(frame, areas[1], app),
     }
-    draw_status(frame, areas[2], app);
+    frame.render_widget(Paragraph::new(status).wrap(Wrap { trim: false }), areas[2]);
     // Overlays last, so they are over everything and nothing draws over them.
     match &app.overlay {
         Overlay::None => {}
         Overlay::Help => draw_help(frame, areas[1], app),
         Overlay::Confirm { plan, .. } => draw_confirm(frame, areas[1], app, plan),
-        Overlay::Detail { title, body } => draw_detail(frame, areas[1], title, body),
+        Overlay::Detail { title, body } => draw_detail(frame, areas[1], app, title, body),
         Overlay::Submit => draw_submit(frame, areas[1], app),
     }
 }
@@ -134,24 +142,41 @@ fn modal(area: Rect, percent_x: u16, percent_y: u16) -> Rect {
 /// so the overlay cannot fall behind the keys the state machine accepts.
 fn draw_help(frame: &mut Frame, area: Rect, app: &App) {
     let bindings = app.bindings();
-    // Sized to its content rather than to a fraction of the screen: a help
-    // overlay that silently drops the last four bindings is worse than no help
-    // overlay, because it looks complete. Clamped to the area, so a short
-    // terminal shows what fits and the rest is still in the CLI reference.
+    // Sized to its content rather than to a fraction of the screen, and
+    // scrolled when it does not fit: a help overlay that silently drops the
+    // last four bindings is worse than no help overlay, because it looks
+    // complete. The title says how much is above and below.
     let rows_needed = u16::try_from(bindings.len())
         .unwrap_or(u16::MAX)
         .saturating_add(2);
-    let area = modal_sized(area, 62, rows_needed);
-    let rows: Vec<Row> = app
-        .bindings()
-        .into_iter()
-        .map(|(key, what)| Row::new(vec![key.to_owned(), what.to_owned()]))
+    let area = modal_sized(area, 66, rows_needed);
+    let visible = usize::from(area.height.saturating_sub(2)).max(1);
+    let top = app.help_scroll.min(bindings.len().saturating_sub(visible));
+    let below = bindings.len().saturating_sub(top + visible);
+    let rows: Vec<Row> = bindings
+        .iter()
+        .skip(top)
+        .take(visible)
+        .map(|(key, what)| {
+            let row = Row::new(vec![(*key).to_owned(), (*what).to_owned()]);
+            if key.is_empty() {
+                row.style(header())
+            } else {
+                row
+            }
+        })
         .collect();
-    let table = Table::new(rows, [Constraint::Length(14), Constraint::Min(10)]).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(format!("{} — any key closes", app.view.title())),
-    );
+    let mut title = app.view.title().to_owned();
+    if top > 0 {
+        let _ = write!(title, " — {top} more ↑");
+    }
+    if below > 0 {
+        let _ = write!(title, " — {below} more ↓ j/k scroll");
+    }
+    title.push_str(" — other keys close");
+    let table = Table::new(rows, [Constraint::Length(14), Constraint::Min(10)])
+        .column_spacing(1)
+        .block(Block::default().borders(Borders::ALL).title(title));
     frame.render_widget(ratatui::widgets::Clear, area);
     frame.render_widget(table, area);
 }
@@ -159,43 +184,172 @@ fn draw_help(frame: &mut Frame, area: Rect, app: &App) {
 /// A plan, and the one key that approves it.
 fn draw_confirm(frame: &mut Frame, area: Rect, app: &App, plan: &str) {
     let palette = Palette::of(app);
-    let area = modal(area, 70, 40);
-    let paragraph = Paragraph::new(plan.to_owned())
-        .wrap(Wrap { trim: false })
+    // Give the preview all available vertical space. Long summaries still
+    // need scrolling, but a short terminal should not reduce a review to four
+    // wrapped lines just because the modal used a fixed percentage.
+    let area = modal_sized(area, area.width.saturating_sub(4), area.height);
+    // The approve and cancel keys go first in the title *and* last in the
+    // body: a title is cut at the terminal's width, and at 60 columns the
+    // one key that approves used to be the part that was cut.
+    let content = Paragraph::new(format!(
+        "{plan}\n\ny to go ahead — j/k/u/d scroll — any other key cancels"
+    ))
+    .wrap(Wrap { trim: false });
+    let expiry = app
+        .confirmation
+        .as_ref()
+        .and_then(|meta| meta.expires_at)
+        .and_then(|expires| {
+            app.now_ms.map(|now| {
+                let remaining = expires.saturating_sub(now / 1000);
+                if remaining == 0 {
+                    " — expired, request a fresh plan".to_owned()
+                } else {
+                    format!(" — expires in {remaining}s")
+                }
+            })
+        })
+        .unwrap_or_default();
+    let offset = if app.confirmation_scroll == 0 {
+        String::new()
+    } else {
+        format!(" — offset {}", app.confirmation_scroll)
+    };
+    let title =
+        format!("confirm: y to go ahead, other keys cancel{expiry}{offset} — j/k scroll, u/d page");
+    let paragraph = content
+        .scroll((
+            u16::try_from(app.confirmation_scroll).unwrap_or(u16::MAX),
+            0,
+        ))
         .block(
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(palette.warn))
-                .title("confirm — y to go ahead, anything else cancels"),
+                .title(title),
         );
     frame.render_widget(ratatui::widgets::Clear, area);
     frame.render_widget(paragraph, area);
 }
 
-fn draw_detail(frame: &mut Frame, area: Rect, title: &str, body: &[String]) {
-    let area = modal(area, 70, 60);
-    let paragraph = Paragraph::new(body.join("\n"))
+fn draw_detail(frame: &mut Frame, area: Rect, app: &App, title: &str, body: &[String]) {
+    // Sized to the content, as the help overlay is, and scrolled past the
+    // screen: a fixed 60% box cut `:help`'s verb list after five verbs.
+    let text = body.join("\n");
+    let longest = text
+        .lines()
+        .map(|line| Line::from(line).width())
+        .max()
+        .unwrap_or(0)
+        .max(title.chars().count() + 24);
+    let widest = area.width.saturating_sub(2).max(1);
+    let width = u16::try_from(longest.saturating_add(2))
+        .unwrap_or(u16::MAX)
+        .clamp(widest.min(40), widest);
+    let inner_width = usize::from(width.saturating_sub(2)).max(1);
+    let wrapped: usize = text
+        .lines()
+        .map(|line| wrapped_rows(line, inner_width))
+        .sum();
+    let height = u16::try_from(wrapped.saturating_add(2)).unwrap_or(u16::MAX);
+    let area = modal_sized(area, width, height);
+    let visible = usize::from(area.height.saturating_sub(2)).max(1);
+    let top = app.help_scroll.min(wrapped.saturating_sub(visible));
+    let below = wrapped.saturating_sub(top + visible);
+    let mut heading = title.to_owned();
+    if top > 0 {
+        let _ = write!(heading, " — {top} more ↑");
+    }
+    if below > 0 {
+        let _ = write!(heading, " — {below} more ↓ j/k scroll");
+    }
+    heading.push_str(" — other keys close");
+    let paragraph = Paragraph::new(text)
         .wrap(Wrap { trim: false })
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(format!("{title} — any key closes")),
-        );
+        .scroll((u16::try_from(top).unwrap_or(u16::MAX), 0))
+        .block(Block::default().borders(Borders::ALL).title(heading));
     frame.render_widget(ratatui::widgets::Clear, area);
     frame.render_widget(paragraph, area);
 }
 
+/// How many rows a line takes when word-wrapped to `width`.
+///
+/// Greedy by word, as the paragraph wraps: counting by width alone
+/// under-counts a line that breaks early at a word, which would hide its last
+/// row without a "more" marker.
+fn wrapped_rows(line: &str, width: usize) -> usize {
+    let width = width.max(1);
+    let mut rows = 1;
+    let mut column = 0;
+    for word in line.split_inclusive(' ') {
+        let fits = Line::from(word.trim_end_matches(' ')).width();
+        let whole = Line::from(word).width();
+        if column > 0 && column + fits > width {
+            rows += 1;
+            column = 0;
+        }
+        if fits > width {
+            rows += (fits - 1) / width;
+            column = fits % width;
+        } else {
+            column += whole;
+        }
+    }
+    rows
+}
+
+// Three panes of one modal whose titles carry its legend; split up, the two
+// modes' legends would drift apart.
+#[allow(clippy::too_many_lines)]
 fn draw_submit(frame: &mut Frame, area: Rect, app: &App) {
-    let area = modal(area, 70, 60);
+    let area = modal(area, 82, 75);
     frame.render_widget(ratatui::widgets::Clear, area);
+    let mut constraints = vec![Constraint::Min(3), Constraint::Length(3)];
+    if !app.submit_plan_lines.is_empty() {
+        constraints.push(Constraint::Min(4));
+    }
     let inner = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(3), Constraint::Length(3)])
+        .constraints(constraints)
         .split(area);
 
-    if app.manifests.is_empty() {
+    if app.submit_text_mode {
         frame.render_widget(
-            placeholder("no manifests found; set [tui] manifest_dirs, or use : submit <file>"),
+            Paragraph::new(
+                if matches!(
+                    app.input.as_ref().map(|input| &input.kind),
+                    Some(InputKind::SubmitText)
+                ) {
+                    app.input
+                        .as_ref()
+                        .map_or_else(String::new, |input| input.buffer.clone())
+                } else {
+                    app.submit_text.clone()
+                },
+            )
+            .wrap(Wrap { trim: false })
+            // The keys that submit lead the title, and the sequence is the
+            // bottom legend: at 80 columns the old single title was cut before
+            // `p: plan  enter: queue`.
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title("inline TOML — enter: submit  p: plan  i: edit  ?: keys  esc: close")
+                    .title_bottom(format!(
+                        "i, type, esc, enter, y, y — m: file  t: token  drain {} (d)",
+                        if app.submit_drain { "on" } else { "off" }
+                    )),
+            ),
+            inner[0],
+        );
+    } else if app.manifests.is_empty() {
+        frame.render_widget(
+            placeholder_titled(
+                "submit — m: inline TOML  t: token  esc: close",
+                "no manifest files found in [tui] manifest_dirs (by default \
+                 ~/.config/spacedeck/manifests). m types one inline; \
+                 `:submit <file>` plans any file",
+            ),
             inner[0],
         );
     } else {
@@ -204,7 +358,15 @@ fn draw_submit(frame: &mut Frame, area: Rect, app: &App) {
             .iter()
             .enumerate()
             .map(|(index, path)| {
-                let row = Row::new(vec![path.clone()]);
+                let recent = app.history.iter().any(|record| {
+                    record.action == "submit" && record.argv.iter().any(|argument| argument == path)
+                });
+                let label = if recent {
+                    format!("recent  {path}")
+                } else {
+                    path.clone()
+                };
+                let row = Row::new(vec![label]);
                 if index == app.manifest_cursor {
                     row.style(Style::default().add_modifier(Modifier::REVERSED))
                 } else {
@@ -216,7 +378,11 @@ fn draw_submit(frame: &mut Frame, area: Rect, app: &App) {
             Table::new(rows, [Constraint::Min(10)]).block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .title("submit — p: plan, enter: queue, e: edit, t: token, esc: close"),
+                    .title("submit — enter: submit  p: plan  e: edit  ?: keys  esc: close")
+                    .title_bottom(format!(
+                        "j/k, enter, y, y — m: inline  t: token  drain {} (d)",
+                        if app.submit_drain { "on" } else { "off" }
+                    )),
             ),
             inner[0],
         );
@@ -229,49 +395,152 @@ fn draw_submit(frame: &mut Frame, area: Rect, app: &App) {
         ),
         inner[1],
     );
+    if let Some(plan_area) = inner.get(2).copied() {
+        let token = app
+            .submit_plan_token
+            .as_deref()
+            .map_or("token: -".to_owned(), |token| format!("token: {token}"));
+        let expiry = app.submit_plan_expires_at.map_or_else(
+            || "expiry: -".to_owned(),
+            |expires| format!("expires: {expires}"),
+        );
+        let mut body = vec![format!("{token}  {expiry}")];
+        body.extend(app.submit_plan_lines.iter().cloned());
+        frame.render_widget(
+            Paragraph::new(body.join("\n"))
+                .wrap(Wrap { trim: false })
+                .block(Block::default().borders(Borders::ALL).title("plan preview")),
+            plan_area,
+        );
+    }
 }
 
 fn draw_tabs(frame: &mut Frame, area: Rect, app: &App) {
     let palette = Palette::of(app);
+    let selected = View::ALL.iter().position(|v| *v == app.view).unwrap_or(0);
+    // Every tab stays on screen at any width: the other tabs shorten before
+    // any of them is dropped, and the active one keeps its whole name. At 60
+    // columns `7 Config` used to fall off the end with nothing saying so.
+    let full: usize = View::ALL
+        .iter()
+        .map(|view| view.title().len() + 5)
+        .sum::<usize>()
+        + 2;
+    let inner = usize::from(area.width);
+    let keep = if inner >= full {
+        usize::MAX
+    } else if inner >= 7 * 7 + 14 {
+        3
+    } else {
+        0
+    };
     let titles: Vec<Line> = View::ALL
         .iter()
         .enumerate()
         .map(|(index, view)| {
+            let name: String = if index == selected {
+                view.title().to_owned()
+            } else {
+                view.title().chars().take(keep).collect()
+            };
+            let number = if name.is_empty() {
+                format!("{}", index + 1)
+            } else {
+                format!("{} ", index + 1)
+            };
             Line::from(vec![
-                Span::styled(
-                    format!("{} ", index + 1),
-                    Style::default().fg(palette.quiet),
-                ),
-                Span::raw(view.title()),
+                Span::styled(number, Style::default().fg(palette.quiet)),
+                Span::raw(name),
             ])
         })
         .collect();
-    let selected = View::ALL.iter().position(|v| *v == app.view).unwrap_or(0);
     let tabs = Tabs::new(titles)
         .select(selected)
         .block(Block::default().borders(Borders::ALL).title("spacedeck"))
-        .highlight_style(Style::default().add_modifier(Modifier::BOLD));
+        // Reversed as well as bold: bold alone is invisible on several
+        // terminals and in the mono theme, where it was the only mark of the
+        // active tab.
+        .highlight_style(
+            Style::default()
+                .add_modifier(Modifier::BOLD)
+                .add_modifier(Modifier::REVERSED),
+        );
     frame.render_widget(tabs, area);
 }
 
+// The columns, the fold and the title are one decision about what fits; split
+// apart they would each re-derive the width tier.
+#[allow(clippy::too_many_lines)]
 fn draw_fleet(frame: &mut Frame, area: Rect, app: &App) {
     let palette = Palette::of(app);
+    let hint = "enter: detail  s: ssh  u: fold  W: wake  i: idle  ?: keys";
     let visible = app.visible_hosts();
     if visible.is_empty() {
-        let message = if app.hosts.is_empty() {
-            "no hosts sampled yet"
+        let message = if let Some(error) = app.load_errors.get(&View::Fleet) {
+            format!("could not read the fleet: {error}")
+        } else if app.hosts.is_empty()
+            && !app.fleet_loaded
+            && app.expected_hosts.iter().any(|host| {
+                app.filter.is_empty() || host.to_lowercase().contains(&app.filter.to_lowercase())
+            })
+        {
+            // The inventory is known before any host has answered, so the
+            // first frame lists it instead of an empty grid that stays empty
+            // for the slowest host's whole connect timeout.
+            draw_probing(frame, area, app, hint);
+            return;
+        } else if app.hosts.is_empty() {
+            no_answer_yet(app, "no hosts sampled yet")
         } else if app.gpus_only {
-            "no host in this fleet has a GPU — g shows every host again"
+            "no host in this fleet has a GPU — g shows every host again".to_owned()
         } else {
-            "nothing matches this filter — esc clears it"
+            "nothing matches this filter — esc clears it".to_owned()
         };
-        frame.render_widget(placeholder(message), area);
+        frame.render_widget(
+            placeholder_titled(&title_for("Fleet", app, hint), &message),
+            area,
+        );
         return;
     }
-    let rows: Vec<Row> = visible
+    let selected_host = visible
+        .get(app.host_cursor)
+        .map(|sample| sample.host.as_str());
+    let groups = fleet_groups(app, &visible);
+    // Columns fall away from the right as the terminal narrows, and the host
+    // name is the last thing to shrink: a phone showing `no` for every host
+    // name while the GPU column kept nineteen blank cells was unreadable.
+    let inner = area.width.saturating_sub(2);
+    let show_trend = inner >= 88;
+    let show_gpu = inner >= 64;
+    let show_usage = inner >= 52;
+    // The other columns' share, so the host column gets what is left and cuts
+    // its label visibly instead of the table squeezing it without a mark.
+    let others = 11
+        + 5
+        + 2
+        + if show_usage { 26 } else { 0 }
+        + if show_gpu { 11 } else { 0 }
+        + if show_trend {
+            spacedeck::ring::TREND_POINTS + 9
+        } else {
+            0
+        }
+        + if app.show_free { 7 } else { 0 };
+    let room = usize::from(inner).saturating_sub(others).max(8);
+    let label_width = groups
         .iter()
-        .enumerate()
-        .map(|(index, sample)| {
+        .map(|group| {
+            let names: Vec<String> = group.iter().map(|sample| sample.host.clone()).collect();
+            spacedeck::contract::fold_hosts(&names).chars().count()
+        })
+        .max()
+        .unwrap_or(4)
+        .clamp(4, 32)
+        .min(room);
+    let rows: Vec<Row> = groups
+        .iter()
+        .map(|group| {
+            let sample = group[0];
             // Unreachable has to *look* different, not merely read differently:
             // a grid where a dead host and an idle one are the same shade of
             // grey is a grid that hides the thing it exists to show.
@@ -280,31 +549,40 @@ fn draw_fleet(frame: &mut Frame, area: Rect, app: &App) {
             } else {
                 ("unreachable", Style::default().fg(palette.bad))
             };
+            let hosts = group
+                .iter()
+                .map(|sample| sample.host.clone())
+                .collect::<Vec<_>>();
             let mut cells = vec![
-                sample.host.clone(),
+                ellipsis(&spacedeck::contract::fold_hosts(&hosts), label_width),
                 state.to_owned(),
                 sample
                     .load
                     .map_or_else(|| "-".to_owned(), |l| format!("{:.2}", l[0])),
-                memory(sample),
-                gpus(sample),
+            ];
+            if show_usage {
+                cells.push(memory(sample));
+                cells.push(disk(sample));
+            }
+            if show_gpu {
+                cells.push(gpus(sample));
+            }
+            if show_trend {
                 // The ring's last points as a row of bars, a space where the
                 // host was down: a gap, not a zero it never reported. A host
                 // whose cards the ring saw idle for the whole window is marked
                 // beside it — one character's width to answer "is there
                 // anything free here", on `gpus --idle`'s rule.
-                {
-                    let trend = app
-                        .trends
-                        .get(&sample.host)
-                        .map(|series| spacedeck::ring::sparkline(series))
-                        .unwrap_or_default();
-                    match app.idle_gpus.get(&sample.host) {
-                        Some(idle) => format!("{trend} idle:{idle}"),
-                        None => trend,
-                    }
-                },
-            ];
+                let trend = app
+                    .trends
+                    .get(&sample.host)
+                    .map(|series| spacedeck::ring::sparkline(series))
+                    .unwrap_or_default();
+                cells.push(match app.idle_gpus.get(&sample.host) {
+                    Some(idle) => format!("{trend} idle:{idle}"),
+                    None => trend,
+                });
+            }
             if app.show_free {
                 // Slots are a lease fact rather than a telemetry one, so this
                 // column is its own read and is blank until it has answered.
@@ -315,7 +593,7 @@ fn draw_fleet(frame: &mut Frame, area: Rect, app: &App) {
                 );
             }
             let row = Row::new(cells).style(style);
-            if index == app.host_cursor {
+            if selected_host.is_some_and(|host| hosts.iter().any(|name| name.as_str() == host)) {
                 row.style(style.add_modifier(Modifier::REVERSED))
             } else {
                 row
@@ -324,27 +602,180 @@ fn draw_fleet(frame: &mut Frame, area: Rect, app: &App) {
         .collect();
 
     let mut widths = vec![
-        Constraint::Length(16),
-        Constraint::Length(12),
-        Constraint::Length(7),
-        Constraint::Length(14),
-        Constraint::Min(10),
-        // The trend, plus room for the idle mark beside it.
-        Constraint::Length(u16::try_from(spacedeck::ring::TREND_POINTS).unwrap_or(12) + 8),
+        Constraint::Length(u16::try_from(label_width).unwrap_or(16)),
+        Constraint::Length(11),
+        Constraint::Length(5),
     ];
-    let mut header_cells = vec!["host", "state", "load", "memory", "gpu", "trend"];
+    let mut header_cells = vec!["host", "state", "load"];
+    if show_usage {
+        widths.push(Constraint::Length(12));
+        widths.push(Constraint::Length(12));
+        header_cells.extend(["memory", "disk"]);
+    }
+    if show_gpu {
+        widths.push(Constraint::Min(10));
+        header_cells.push("gpu");
+    }
+    if show_trend {
+        // The trend, plus room for the idle mark beside it.
+        widths.push(Constraint::Length(
+            u16::try_from(spacedeck::ring::TREND_POINTS).unwrap_or(12) + 8,
+        ));
+        header_cells.push("trend");
+    }
     if app.show_free {
         widths.push(Constraint::Length(6));
         header_cells.push("free");
     }
+    // Under a folded row the cursor still names one concrete host, and every
+    // action goes to that host. The title says which, so `j` visibly moves and
+    // `s` or `W` never act on a host nobody saw named.
+    let mut title = title_for("Fleet", app, hint);
+    if let Some(host) = selected_host {
+        if let Some(group) = groups
+            .iter()
+            .find(|group| group.len() > 1 && group.iter().any(|sample| sample.host == host))
+        {
+            let position = group
+                .iter()
+                .position(|sample| sample.host == host)
+                .unwrap_or(0);
+            let name = if app.filter.is_empty() {
+                "Fleet".to_owned()
+            } else {
+                format!("Fleet /{}", app.filter)
+            };
+            title = format!(
+                "{name}: {host} ({} of {} in this folded row; u unfolds) — ?: keys",
+                position + 1,
+                group.len()
+            );
+        }
+    }
     let table = Table::new(rows, widths)
         .header(Row::new(header_cells).style(header()))
-        .block(Block::default().borders(Borders::ALL).title(title_for(
-            "Fleet",
-            app,
-            "enter: detail  s: ssh  W: wake  i: idle  ?: keys",
-        )));
+        .block(Block::default().borders(Borders::ALL).title(title));
     frame.render_widget(table, area);
+}
+
+/// The fleet before its first answer: every inventory host, marked probing.
+fn draw_probing(frame: &mut Frame, area: Rect, app: &App, hint: &str) {
+    let palette = Palette::of(app);
+    let rows: Vec<Row> = app
+        .expected_hosts
+        .iter()
+        .filter(|host| {
+            app.filter.is_empty() || host.to_lowercase().contains(&app.filter.to_lowercase())
+        })
+        .map(|host| {
+            Row::new(vec![host.clone(), "probing…".to_owned()])
+                .style(Style::default().fg(palette.quiet))
+        })
+        .collect();
+    let width = app
+        .expected_hosts
+        .iter()
+        .map(|host| host.chars().count())
+        .max()
+        .unwrap_or(4)
+        .clamp(4, 32);
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(u16::try_from(width).unwrap_or(16)),
+            Constraint::Min(8),
+        ],
+    )
+    .header(Row::new(vec!["host", "state"]).style(header()))
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(title_for("Fleet", app, hint)),
+    );
+    frame.render_widget(table, area);
+}
+
+/// Cuts a cell to `width` characters, marking the cut.
+///
+/// A host name cut to `node[` or a header cut to `directio` reads as a
+/// different word; `node[1-…` reads as a cut one.
+fn ellipsis(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(width.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// An unread view's sentence.
+///
+/// Only that view's own load error may explain it, and the callers show that
+/// first. The last global failure used to stand in here, so a Sessions pane
+/// said "nothing has been read yet: still waiting on the last action" about
+/// a refusal that belonged to another key.
+fn no_answer_yet(app: &App, empty: &str) -> String {
+    if app.requests_busy() {
+        format!("{empty} — reading…")
+    } else {
+        format!("{empty} — r reads it")
+    }
+}
+
+/// Groups hosts whose visible cells are identical. Host names stay in each
+/// group's concrete member list, so folding never changes cursor identity or
+/// the host an action receives.
+fn fleet_groups<'a>(
+    app: &App,
+    visible: &[&'a spacedeck::telemetry::HostSample],
+) -> Vec<Vec<&'a spacedeck::telemetry::HostSample>> {
+    if app.fleet_unfolded {
+        return visible.iter().map(|sample| vec![*sample]).collect();
+    }
+
+    let mut groups: Vec<(String, Vec<&'a spacedeck::telemetry::HostSample>)> = Vec::new();
+    for sample in visible {
+        let key = fleet_key(app, sample);
+        if let Some((_, members)) = groups.iter_mut().find(|(member_key, _)| member_key == &key) {
+            members.push(*sample);
+        } else {
+            groups.push((key, vec![*sample]));
+        }
+    }
+    groups.into_iter().map(|(_, members)| members).collect()
+}
+
+/// The rendered cells that must match before two host rows can fold together.
+fn fleet_key(app: &App, sample: &spacedeck::telemetry::HostSample) -> String {
+    let trend = app
+        .trends
+        .get(&sample.host)
+        .map(|series| spacedeck::ring::sparkline(series))
+        .unwrap_or_default();
+    let trend = match app.idle_gpus.get(&sample.host) {
+        Some(idle) => format!("{trend} idle:{idle}"),
+        None => trend,
+    };
+    let free = if app.show_free {
+        app.free_slots
+            .get(&sample.host)
+            .copied()
+            .map_or_else(|| "-".to_owned(), |slots| slots.to_string())
+    } else {
+        String::new()
+    };
+    format!(
+        "{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}",
+        sample.reachable,
+        sample
+            .load
+            .map_or_else(|| "-".to_owned(), |load| format!("{:.2}", load[0])),
+        memory(sample),
+        disk(sample),
+        gpus(sample),
+        trend,
+        free,
+    )
 }
 
 /// A view's title, with the filter and any toggles that are on.
@@ -373,17 +804,42 @@ fn memory(sample: &spacedeck::telemetry::HostSample) -> String {
     }
 }
 
+fn disk(sample: &spacedeck::telemetry::HostSample) -> String {
+    match (sample.disk_total_kb, sample.disk_available_kb) {
+        (Some(total), Some(available)) if total > 0 => format!(
+            "{}/{} GiB",
+            total.saturating_sub(available) / 1024 / 1024,
+            total / 1024 / 1024
+        ),
+        _ => "-".to_owned(),
+    }
+}
+
 fn gpus(sample: &spacedeck::telemetry::HostSample) -> String {
     if sample.gpus.is_empty() {
         // A GPU-less host is a first-class member of a fleet, not an error.
         return "-".to_owned();
     }
-    sample
+    let cards = sample
         .gpus
         .iter()
-        .map(|gpu| format!("{}%", gpu.utilization_pct))
+        .map(|gpu| {
+            let memory = match (gpu.memory_used_mb, gpu.memory_total_mb) {
+                (Some(used), Some(total)) if used % 1024 == 0 && total % 1024 == 0 => {
+                    format!("{}/{}GiB", used / 1024, total / 1024)
+                }
+                (Some(used), Some(total)) => format!("{used}/{total}MiB"),
+                _ => "[N/A]".to_owned(),
+            };
+            format!("{}% {memory} {}C", gpu.utilization_pct, gpu.temperature_c)
+        })
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(" ");
+    if sample.gpu_processes == 0 {
+        cards
+    } else {
+        format!("{cards} proc:{}", sample.gpu_processes)
+    }
 }
 
 fn draw_jobs(frame: &mut Frame, area: Rect, app: &App) {
@@ -403,18 +859,33 @@ fn draw_jobs(frame: &mut Frame, area: Rect, app: &App) {
     };
     let palette = Palette::of(app);
     let visible = app.visible_jobs();
+    let hint = "enter: logs  d: detail  c: cancel  n: submit  ?: keys";
     if visible.is_empty() {
         // A job that has finished has left the active index, so somebody who
         // just watched a drain succeed is told "no jobs" about the very thing
-        // they ran. The empty answer has to say what it did not look at.
-        let message = if !app.filter.is_empty() {
-            "nothing matches this filter — esc clears it"
-        } else if app.jobs_all {
-            "no jobs"
+        // they ran. The empty answer has to say what it did not look at —
+        // including the hosts it could not ask.
+        let message = if let Some(error) = app.load_errors.get(&View::Jobs) {
+            format!("could not list jobs: {error}")
+        } else if !app.jobs_loaded {
+            no_answer_yet(app, "no job listing yet")
+        } else if !app.filter.is_empty() {
+            "nothing matches this filter — esc clears it".to_owned()
         } else {
-            "no active jobs — a includes the finished ones"
+            listing_gap(
+                if app.jobs_all {
+                    "no jobs — n submits a manifest"
+                } else {
+                    "no active jobs — a includes the finished ones, n submits a manifest"
+                },
+                "job",
+                app.jobs_unreachable,
+            )
         };
-        frame.render_widget(placeholder(message), area);
+        frame.render_widget(
+            placeholder_titled(&title_for("Jobs", app, hint), &message),
+            area,
+        );
         return;
     }
     let mut rows: Vec<Row> = Vec::new();
@@ -442,6 +913,7 @@ fn draw_jobs(frame: &mut Frame, area: Rect, app: &App) {
             job_age(&job.id, app.now_ms),
             job.tag.clone().unwrap_or_else(|| "-".to_owned()),
             job.manifest.clone().unwrap_or_else(|| "-".to_owned()),
+            job.gang.clone().unwrap_or_else(|| "-".to_owned()),
         ])
         .style(style);
         rows.push(if index == app.job_cursor {
@@ -460,14 +932,20 @@ fn draw_jobs(frame: &mut Frame, area: Rect, app: &App) {
             Constraint::Length(5),
             Constraint::Length(16),
             Constraint::Min(10),
+            Constraint::Length(16),
         ],
     )
-    .header(Row::new(vec!["job", "host", "status", "age", "tag", "manifest"]).style(header()))
-    .block(Block::default().borders(Borders::ALL).title(title_for(
-        "Jobs",
-        app,
-        "enter: logs  d: detail  c: cancel  ?: keys",
-    )));
+    .header(
+        Row::new(vec![
+            "job", "host", "status", "age", "tag", "manifest", "gang",
+        ])
+        .style(header()),
+    )
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(title_for("Jobs", app, hint)),
+    );
     frame.render_widget(table, area);
 }
 
@@ -504,13 +982,32 @@ fn draw_ledger(frame: &mut Frame, area: Rect, app: &App) {
 fn draw_sessions(frame: &mut Frame, area: Rect, app: &App) {
     let palette = Palette::of(app);
     let visible = app.visible_sessions();
+    let hint = "enter: peek  d: detail  a: attach  ?: keys";
     if visible.is_empty() {
+        let message = if let Some(error) = app.load_errors.get(&View::Sessions) {
+            format!("could not list sessions: {error}")
+        } else if !app.sessions_loaded {
+            no_answer_yet(app, "no session listing yet")
+        } else if !app.filter.is_empty() {
+            // Said with the filter, because `S` on a host sets one and a
+            // placeholder without a title used to hide that it had.
+            listing_gap(
+                &format!(
+                    "no terminal session matches /{} — esc clears it",
+                    app.filter
+                ),
+                "session",
+                app.sessions_unreachable,
+            )
+        } else {
+            listing_gap(
+                "no terminal sessions on this fleet",
+                "session",
+                app.sessions_unreachable,
+            )
+        };
         frame.render_widget(
-            placeholder(if app.sessions.is_empty() {
-                "no terminal sessions on this fleet"
-            } else {
-                "nothing matches this filter — esc clears it"
-            }),
+            placeholder_titled(&title_for("Sessions", app, hint), &message),
             area,
         );
         return;
@@ -551,11 +1048,11 @@ fn draw_sessions(frame: &mut Frame, area: Rect, app: &App) {
         ],
     )
     .header(Row::new(vec!["host", "session", "backend", "state"]).style(header()))
-    .block(Block::default().borders(Borders::ALL).title(title_for(
-        "Sessions",
-        app,
-        "enter: peek  a: attach  ?: keys",
-    )));
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(title_for("Sessions", app, hint)),
+    );
     frame.render_widget(table, area);
 }
 
@@ -743,7 +1240,7 @@ fn draw_checks(frame: &mut Frame, area: Rect, app: &App) {
         rows,
         vec![
             Constraint::Length(14),
-            Constraint::Length(6),
+            Constraint::Length(7),
             Constraint::Min(20),
         ],
     )
@@ -767,7 +1264,7 @@ fn draw_logs(frame: &mut Frame, area: Rect, app: &App) {
             if !app.log_search.is_empty() {
                 let _ = write!(title, " /{}", app.log_search);
             }
-            title.push_str(" — f: follow  e: stream  E: editor");
+            title.push_str(" — f: follow  n: next  g/G: start/end  E: editor");
             title
         }
         None => "Logs".to_owned(),
@@ -778,18 +1275,40 @@ fn draw_logs(frame: &mut Frame, area: Rect, app: &App) {
     let height = usize::from(area.height.saturating_sub(2)).max(1);
     let all: Vec<&str> = app.log_text.lines().collect();
     let shown: Vec<&str> = if app.log_search.is_empty() {
-        let start = all.len().saturating_sub(height);
-        all[start..].to_vec()
+        let start = if app.follow {
+            all.len().saturating_sub(height)
+        } else {
+            app.log_cursor
+                .min(all.len().saturating_sub(1))
+                .saturating_sub(height.saturating_sub(1))
+        };
+        all.get(start..start.saturating_add(height).min(all.len()))
+            .unwrap_or_default()
+            .to_vec()
     } else {
-        // A search narrows to the matching lines rather than scrolling to the
-        // first one: on a log that is mostly noise, "show me the twelve lines
-        // that mention this" is the question being asked.
-        let hits: Vec<&str> = all
-            .into_iter()
-            .filter(|line| line.to_lowercase().contains(&app.log_search.to_lowercase()))
+        // Search navigation stores source-line positions, so a match remains
+        // stable when the same text occurs in several lines.
+        let needle = app.log_search.to_lowercase();
+        let hits: Vec<(usize, &str)> = all
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.to_lowercase().contains(&needle))
+            .map(|(index, line)| (index, *line))
             .collect();
-        let start = hits.len().saturating_sub(height);
-        hits[start..].to_vec()
+        let start = if app.follow {
+            hits.len().saturating_sub(height)
+        } else {
+            let selected = hits
+                .iter()
+                .position(|(index, _)| *index == app.log_cursor)
+                .unwrap_or(0);
+            selected.saturating_sub(height.saturating_sub(1))
+        };
+        hits.get(start..start.saturating_add(height).min(hits.len()))
+            .unwrap_or_default()
+            .iter()
+            .map(|(_, line)| *line)
+            .collect()
     };
     let body = if shown.is_empty() && !app.log_search.is_empty() {
         format!("no line matches {:?}", app.log_search)
@@ -857,6 +1376,9 @@ fn draw_run_fields(frame: &mut Frame, areas: &[Rect], app: &App) {
         ),
         areas[1],
     );
+    if areas[2].height == 0 {
+        return;
+    }
     let extras = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
@@ -881,17 +1403,50 @@ fn draw_run_fields(frame: &mut Frame, areas: &[Rect], app: &App) {
     );
 }
 
+/// The Run view's field rows and results area, in that order.
+fn run_areas(area: Rect, app: &App) -> Vec<Rect> {
+    // On a short screen the empty cwd and env row goes, and hosts and command
+    // share one row, so the results still get rows. At 40x15 the form used to
+    // take the whole view and the answer to the run had no row to land in.
+    let compact = area.height < 14
+        && app.run_cwd.is_empty()
+        && app.run_env.is_empty()
+        && !matches!(app.run_field, RunField::Cwd | RunField::Env);
+    if compact {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(3), Constraint::Min(1)])
+            .split(area);
+        let fields = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(35), Constraint::Percentage(65)])
+            .split(rows[0]);
+        vec![
+            fields[0],
+            fields[1],
+            Rect {
+                height: 0,
+                ..rows[0]
+            },
+            rows[1],
+        ]
+    } else {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(3),
+                Constraint::Length(3),
+                Constraint::Length(3),
+                Constraint::Min(1),
+            ])
+            .split(area)
+            .to_vec()
+    }
+}
+
 fn draw_run(frame: &mut Frame, area: Rect, app: &App) {
     let palette = Palette::of(app);
-    let areas = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Length(3),
-            Constraint::Length(3),
-            Constraint::Min(1),
-        ])
-        .split(area);
+    let areas = run_areas(area, app);
     draw_run_fields(frame, &areas, app);
 
     // A marked row becomes a comparison, which is the question fleet exec
@@ -902,7 +1457,10 @@ fn draw_run(frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
     if app.run_results.is_empty() {
-        frame.render_widget(placeholder("no results yet"), areas[3]);
+        frame.render_widget(
+            placeholder("no results yet — i types a command, enter runs it, : run also works"),
+            areas[3],
+        );
         return;
     }
     let rows: Vec<Row> = app
@@ -920,14 +1478,21 @@ fn draw_run(frame: &mut Frame, area: Rect, app: &App) {
             } else {
                 " "
             };
-            let row = Row::new(vec![
-                format!("{mark}{}", result.hosts),
-                result
-                    .exit
-                    .map_or_else(|| "-".to_owned(), |e| e.to_string()),
-                result.output.trim_end().replace('\n', " ⏎ "),
-            ])
-            .style(style);
+            // A host that never ran has no exit code and no output, which a
+            // `-` and an empty cell drew as "finished, printed nothing". Its
+            // outcome class goes where the exit code would be, and its reason
+            // where the output would be.
+            let outcome = app.row_outcome(result);
+            let exit = match (result.exit, outcome) {
+                (Some(code), _) => code.to_string(),
+                (None, Some(outcome)) => crate::app::status_word(outcome.status).to_owned(),
+                (None, None) => "-".to_owned(),
+            };
+            let output = match outcome.and_then(|outcome| outcome.error.as_deref()) {
+                Some(error) if result.output.trim().is_empty() => error.to_owned(),
+                _ => result.output.trim_end().replace('\n', " ⏎ "),
+            };
+            let row = Row::new(vec![format!("{mark}{}", result.hosts), exit, output]).style(style);
             if index == app.result_cursor {
                 row.style(style.add_modifier(Modifier::REVERSED))
             } else {
@@ -938,8 +1503,18 @@ fn draw_run(frame: &mut Frame, area: Rect, app: &App) {
     let table = Table::new(
         rows,
         [
-            Constraint::Length(24),
-            Constraint::Length(6),
+            Constraint::Length(
+                u16::try_from(
+                    app.run_results
+                        .iter()
+                        .map(|row| row.hosts.chars().count() + 1)
+                        .max()
+                        .unwrap_or(6)
+                        .clamp(6, 24),
+                )
+                .unwrap_or(24),
+            ),
+            Constraint::Length(11),
             Constraint::Min(10),
         ],
     )
@@ -949,7 +1524,7 @@ fn draw_run(frame: &mut Frame, area: Rect, app: &App) {
     .block(
         Block::default()
             .borders(Borders::ALL)
-            .title("Results — D: mark for diff"),
+            .title("Results — d: detail  o: open output  D: mark for diff  !: rerun"),
     );
     frame.render_widget(table, areas[3]);
 }
@@ -1028,10 +1603,13 @@ fn host_count(label: &str) -> usize {
 
 fn draw_sync(frame: &mut Frame, area: Rect, app: &App) {
     if app.profiles.is_empty() {
-        frame.render_widget(
-            placeholder("no sync profiles configured; add [sync.<name>] blocks"),
-            area,
+        // A profiles read that failed is not an empty configuration: say it
+        // could not be read, as the other empty panes do.
+        let message = app.load_errors.get(&View::Sync).map_or_else(
+            || "no sync profiles configured; add [sync.<name>] blocks".to_owned(),
+            |error| format!("could not read sync profiles: {error}"),
         );
+        frame.render_widget(placeholder(&message), area);
         return;
     }
     let rows: Vec<Row> = app
@@ -1039,19 +1617,31 @@ fn draw_sync(frame: &mut Frame, area: Rect, app: &App) {
         .iter()
         .enumerate()
         .map(|(index, profile)| {
-            let watching = app.watching.contains(&profile.name);
+            let mut state = app
+                .sync_state
+                .get(&profile.name)
+                .cloned()
+                .unwrap_or_else(|| "idle".to_owned());
+            if app
+                .selected_profile()
+                .is_some_and(|selected| selected.name == profile.name)
+            {
+                if let Some(event) = app.watch_events.last() {
+                    state = format!("{state}: {}", event.text);
+                }
+                if app.watch_dropped_events > 0 {
+                    let _ = write!(
+                        state,
+                        " ({} older event(s) dropped)",
+                        app.watch_dropped_events
+                    );
+                }
+            }
             let row = Row::new(vec![
                 profile.name.clone(),
                 profile.direction.clone(),
                 profile.host_set.clone(),
-                // The watcher lives in this process and ends with it, so the
-                // row says so rather than implying a daemon that is not there.
-                if watching {
-                    "watching (this cockpit only)"
-                } else {
-                    "-"
-                }
-                .to_owned(),
+                state,
             ]);
             if index == app.profile_cursor {
                 row.style(Style::default().add_modifier(Modifier::REVERSED))
@@ -1064,7 +1654,7 @@ fn draw_sync(frame: &mut Frame, area: Rect, app: &App) {
         rows,
         [
             Constraint::Length(20),
-            Constraint::Length(8),
+            Constraint::Length(9),
             Constraint::Length(20),
             Constraint::Min(10),
         ],
@@ -1073,16 +1663,60 @@ fn draw_sync(frame: &mut Frame, area: Rect, app: &App) {
     .block(
         Block::default()
             .borders(Borders::ALL)
-            .title("Sync — enter: plan, then y to run  o: narrow  w: watch"),
+            .title("Sync — enter: plan, then y to run  d: last run  o: narrow  w: watch"),
     );
     frame.render_widget(table, area);
 }
 
-fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
+/// The status line's text as it would be drawn at `width`, for tests and for
+/// a face that wants the words without a frame.
+#[must_use]
+pub fn status_line_text(app: &App, width: usize) -> String {
+    status_line(app, width)
+        .spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect()
+}
+
+/// Drops empty spans and the separators they leave behind.
+fn tidy_separators(spans: &mut Vec<Span<'static>>) {
+    // An empty status (just after a view switch, or while typing) leaves no
+    // doubled or dangling separator.
+    spans.retain(|span| !span.content.is_empty());
+    for index in 0..spans.len() {
+        let next_leads = spans
+            .get(index + 1)
+            .is_none_or(|next| next.content.starts_with("  |  "));
+        if next_leads {
+            if let Some(rest) = spans[index].content.strip_suffix("  |  ") {
+                spans[index].content = rest.to_owned().into();
+            }
+        }
+    }
+    // A busy marker with no status beside it reads "…", not "…   |".
+    let lead = usize::from(spans.first().is_some_and(|span| span.content.trim() == "…"));
+    if let Some(first) = spans.get_mut(lead) {
+        if let Some(rest) = first.content.strip_prefix("  |  ") {
+            first.content = if lead == 1 {
+                format!("  {rest}")
+            } else {
+                rest.to_owned()
+            }
+            .into();
+        }
+    }
+}
+
+/// The status line, as one line of spans the frame wraps to its width.
+///
+/// Order is what the next keystroke needs first: while a field has focus the
+/// prompt and what has been typed lead, because a long status message used to
+/// push the typed `:` text off an 80-column screen; otherwise a kept failure
+/// leads, then whatever the last answer said.
+fn status_line(app: &App, width: usize) -> Line<'static> {
     let palette = Palette::of(app);
-    let marker = if app.busy { "… " } else { "" };
-    // What the next keystroke will do, which is the one thing a status line
-    // owes an operator who has just pressed something.
+    let marker = if app.requests_busy() { "… " } else { "" };
     let mode = match app.input.as_ref().map(|i| &i.kind) {
         Some(InputKind::Filter) => "/",
         Some(InputKind::Command) => ":",
@@ -1090,33 +1724,97 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
         Some(InputKind::Run(_)) => "field:",
         Some(InputKind::SyncOn) => "--on:",
         Some(InputKind::SubmitToken) => "token:",
+        Some(InputKind::SubmitText) => "manifest:",
         None => "",
     };
-    let tone = if app.alarm {
-        palette.warn
-    } else {
-        palette.accent
-    };
-    let mut spans = vec![Span::styled(
-        format!("{marker}{}", app.status),
-        Style::default().fg(tone),
-    )];
+    let mut spans = Vec::new();
     if let Some(input) = &app.input {
+        // A newline typed into inline TOML is shown, not swallowed.
         spans.push(Span::styled(
-            format!("  {mode}{}▏", input.buffer),
+            format!("{mode}{}▏", input.buffer.replace('\n', "⏎")),
             Style::default().fg(palette.warn),
         ));
         spans.push(Span::styled(
-            "  |  esc: leave the field",
-            Style::default().fg(palette.quiet),
-        ));
-    } else {
-        spans.push(Span::styled(
-            "  |  ?: keys  /: filter  :: command  tab: view  q: quit",
+            if input.kind == InputKind::SubmitText {
+                "  enter: new line  esc: done  |  "
+            } else {
+                "  esc: leave the field  |  "
+            },
             Style::default().fg(palette.quiet),
         ));
     }
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    if let Some(failure) = app.failure.as_deref() {
+        spans.push(Span::styled(
+            format!("{marker}{failure}"),
+            Style::default().fg(palette.warn),
+        ));
+        if !app.status.is_empty() && app.status != failure {
+            spans.push(Span::styled(
+                format!("  |  now: {}", app.status),
+                Style::default().fg(palette.accent),
+            ));
+        }
+    } else {
+        let tone = if app.alarm {
+            palette.warn
+        } else {
+            palette.accent
+        };
+        spans.push(Span::styled(
+            format!("{marker}{}", app.status),
+            Style::default().fg(tone),
+        ));
+    }
+    // Refreshes pause while a field has focus or an overlay is up (a
+    // watched peek excepted), so no countdown is shown then: one frozen at
+    // `0s` read as a refresh that never came.
+    let paused = app.input.is_some()
+        || !(matches!(app.overlay, Overlay::None)
+            || (app.view == View::Sessions
+                && app.repeek
+                && matches!(app.overlay, Overlay::Detail { .. })));
+    if app.view_refreshes() && !paused {
+        match app.refresh_countdown_secs() {
+            // A countdown frozen at zero while the sweep is still out is the
+            // countdown lying; say what is actually happening.
+            Some(0) if app.requests_busy() => spans.push(Span::styled(
+                "  |  refreshing…",
+                Style::default().fg(palette.quiet),
+            )),
+            Some(seconds) => spans.push(Span::styled(
+                format!("  |  refresh in {seconds}s"),
+                Style::default().fg(palette.quiet),
+            )),
+            None => {}
+        }
+    }
+    if app.input.is_none() {
+        // The full reminder when it fits on the line; otherwise the two keys
+        // that lead to everything else, so an ordinary status does not take
+        // a second row just to repeat the help.
+        let used: usize = spans.iter().map(Span::width).sum();
+        // A browser tab has nothing to quit, so its footer never offers `q`.
+        let browser = app.face == crate::app::Face::Browser;
+        let full = match (
+            matches!(app.view, View::Run | View::Sync | View::Config),
+            browser,
+        ) {
+            (true, false) => "  |  ?: keys  :: command  tab: view  q: quit",
+            (false, false) => "  |  ?: keys  /: filter  :: command  tab: view  q: quit",
+            (true, true) => "  |  ?: keys  :: command  tab: view",
+            (false, true) => "  |  ?: keys  /: filter  :: command  tab: view",
+        };
+        let hint = if used + full.chars().count() <= width {
+            full
+        } else if browser {
+            "  |  ?: keys"
+        } else {
+            "  |  ?: keys  q: quit"
+        };
+        spans.push(Span::styled(hint, Style::default().fg(palette.quiet)));
+    }
+    tidy_separators(&mut spans);
+    Line::from(spans)
 }
 
 fn header() -> Style {
@@ -1145,7 +1843,36 @@ fn job_age(id: &str, now_ms: Option<u64>) -> String {
 
 /// is is the text nobody is reading.
 fn placeholder(text: &str) -> Paragraph<'_> {
-    Paragraph::new(text).block(Block::default().borders(Borders::ALL))
+    Paragraph::new(text)
+        .wrap(Wrap { trim: false })
+        .block(Block::default().borders(Borders::ALL))
+}
+
+/// A placeholder that keeps its view's title, so the filter and the keys stay
+/// on screen when the table is empty.
+fn placeholder_titled(title: &str, text: &str) -> Paragraph<'static> {
+    Paragraph::new(text.to_owned())
+        .wrap(Wrap { trim: false })
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(title.to_owned()),
+        )
+}
+
+/// An empty listing's sentence, qualified by the hosts that were not asked.
+///
+/// "No active jobs" over a fleet where every host is down is a claim about
+/// hosts that said nothing; what is true is that nobody answered.
+fn listing_gap(empty: &str, noun: &str, unreachable: usize) -> String {
+    if unreachable == 0 {
+        empty.to_owned()
+    } else {
+        format!(
+            "no {noun} listed, but {unreachable} host(s) did not answer, so any {noun}s \
+             there are not shown"
+        )
+    }
 }
 
 #[cfg(test)]
@@ -1153,7 +1880,7 @@ fn placeholder(text: &str) -> Paragraph<'_> {
 mod tests {
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
-    use spacedeck::telemetry::HostSample;
+    use spacedeck::telemetry::{GpuSample, HostSample};
 
     use super::*;
     use crate::app::App;
@@ -1226,6 +1953,7 @@ mod tests {
             host: "edge".to_owned(),
             tag: Some("ppo-s0".to_owned()),
             manifest: Some("sweep".to_owned()),
+            gang: None,
             status,
         }
     }
@@ -1281,6 +2009,46 @@ mod tests {
     }
 
     #[test]
+    fn every_view_has_a_deterministic_110x20_frame() {
+        let mut app = App::new(vec![SyncRow {
+            name: "push-code".to_owned(),
+            direction: "push".to_owned(),
+            host_set: "edge".to_owned(),
+        }]);
+        app.absorb_fleet(vec![sample("edge", true), sample("queue1", false)]);
+        let mut gang = job("sd-gang", spacedeck::job::JobStatus::Running);
+        gang.gang = Some("study-42".to_owned());
+        app.absorb_jobs(vec![gang]);
+        app.absorb_sessions(vec![crate::ops::SessionRow {
+            host: "edge".to_owned(),
+            name: "main".to_owned(),
+            backend: "zellij".to_owned(),
+            exited: false,
+        }]);
+        app.log_job = Some("sd-gang".to_owned());
+        app.log_text = "rank 0 attached\nrank 1 attached\n".to_owned();
+        app.run_results = vec![RunRow {
+            hosts: "edge".to_owned(),
+            exit: Some(0),
+            output: "ok".to_owned(),
+        }];
+        app.status = "watch unsupervised; ranks remain running".to_owned();
+
+        for view in View::ALL {
+            app.view = view;
+            let first = screen_sized(&app, 110, 20);
+            let second = screen_sized(&app, 110, 20);
+            assert_eq!(first, second, "{view:?} changed between identical draws");
+            let lines: Vec<_> = first.lines().collect();
+            assert_eq!(lines.len(), 20, "{view:?} frame height");
+            assert!(
+                lines.iter().all(|line| line.chars().count() == 110),
+                "{view:?} frame width was not 110:\n{first}"
+            );
+        }
+    }
+
+    #[test]
     fn output_a_payload_chose_does_not_break_the_frame() {
         // A cockpit renders whatever a remote command printed, and that is not
         // ASCII by agreement: a progress bar's carriage returns, a box-drawing
@@ -1311,6 +2079,50 @@ mod tests {
         assert!(screen.contains("queue1"), "{screen}");
         assert!(screen.contains("unreachable"), "{screen}");
         assert!(screen.contains("1.25"), "{screen}");
+    }
+
+    #[test]
+    fn identical_fleet_rows_fold_to_a_rangeset_and_unfold_on_request() {
+        let mut app = App::new(Vec::new());
+        app.absorb_fleet(vec![
+            sample("queue1", true),
+            sample("queue2", true),
+            sample("other", false),
+        ]);
+        let folded = screen_sized(&app, 110, 20);
+        assert!(folded.contains("queue[1-2]"), "{folded}");
+        assert!(!folded.contains("queue1"), "{folded}");
+        assert!(!folded.contains("queue2"), "{folded}");
+
+        app.fleet_unfolded = true;
+        let unfolded = screen_sized(&app, 110, 20);
+        assert!(unfolded.contains("queue1"), "{unfolded}");
+        assert!(unfolded.contains("queue2"), "{unfolded}");
+    }
+
+    #[test]
+    fn fleet_rows_show_disk_gpu_memory_temperature_and_foreign_processes() {
+        let mut host = sample("queue1", true);
+        host.disk_total_kb = Some(2 * 1024 * 1024);
+        host.disk_available_kb = Some(1024 * 1024);
+        host.gpus = vec![GpuSample {
+            index: 0,
+            name: "A100".to_owned(),
+            memory_total_mb: Some(8192),
+            memory_used_mb: Some(4096),
+            utilization_pct: 40,
+            temperature_c: 65,
+            uuid: None,
+        }];
+        host.gpu_processes = 2;
+        let mut app = App::new(Vec::new());
+        app.absorb_fleet(vec![host]);
+        let screen = screen_sized(&app, 110, 20);
+        assert!(screen.contains("1/2 GiB"), "{screen}");
+        assert!(screen.contains("4/8GiB"), "{screen}");
+        assert!(screen.contains("40%"), "{screen}");
+        assert!(screen.contains("65C"), "{screen}");
+        assert!(screen.contains("proc:2"), "{screen}");
     }
 
     #[test]
@@ -1407,31 +2219,44 @@ mod tests {
     /// Rendered rather than read off `bindings()`, because the thing that goes
     /// wrong is a binding that exists in the state machine and never reaches
     /// the screen. `?` is the contract — a key that is not in the overlay does
-    /// nothing — and a contract nobody can see is not one.
+    /// nothing — and a contract nobody can see is not one. Scrolled with `j`
+    /// through to its end, at the size a laptop pane and a phone actually
+    /// have, because a list that fits only a tall terminal is how the view's
+    /// own keys used to be the rows that were cut.
     #[test]
     fn the_help_overlay_shows_every_binding_for_the_view_it_was_opened_on() {
-        for view in View::ALL {
-            let mut app = App::new(Vec::new());
-            app.view = view;
-            app.on_key(crate::app::Key::Char('?'));
-            // A terminal with room for the whole list, because the assertion is
-            // about completeness rather than about how a short one truncates.
-            let screen = screen_sized(&app, 110, 34);
-            for (keys, what) in app.bindings() {
-                // The first word of each, because a 100-column buffer truncates
-                // the long descriptions and the assertion should be about
-                // presence rather than about the terminal's width.
-                let first = what.split_whitespace().next().unwrap_or(what);
-                assert!(
-                    screen.contains(keys),
-                    "{view:?}: {keys:?} is accepted and not shown:\n{screen}"
-                );
-                assert!(
-                    screen.contains(first),
-                    "{view:?}: {keys:?} is shown with no description:\n{screen}"
-                );
+        for (width, height) in [(110, 34), (80, 24), (40, 15)] {
+            for view in View::ALL {
+                let mut app = App::new(Vec::new());
+                app.view = view;
+                app.on_key(crate::app::Key::Char('?'));
+                let mut seen = String::new();
+                for _ in 0..app.bindings().len() {
+                    seen.push_str(&screen_sized(&app, width, height));
+                    app.on_key(crate::app::Key::Char('j'));
+                }
+                assert_eq!(app.overlay, Overlay::Help, "j closed the overlay");
+                for (keys, what) in app.bindings() {
+                    let first = what.split_whitespace().next().unwrap_or(what);
+                    assert!(
+                        seen.contains(keys),
+                        "{view:?} at {width}x{height}: {keys:?} is never shown:\n{seen}"
+                    );
+                    if width >= 80 {
+                        assert!(
+                            seen.contains(first),
+                            "{view:?} at {width}x{height}: {keys:?} has no description"
+                        );
+                    }
+                }
             }
         }
+
+        // A list that does not fit says so.
+        let mut app = App::new(Vec::new());
+        app.view = View::Jobs;
+        app.on_key(crate::app::Key::Char('?'));
+        assert!(screen_sized(&app, 80, 24).contains("more ↓"));
     }
 
     /// A confirmation names what it is about to do and how to refuse.
@@ -1443,14 +2268,110 @@ mod tests {
             host: "worker01".to_owned(),
             tag: None,
             manifest: None,
+            gang: None,
             status: spacedeck::job::JobStatus::Running,
         }];
         app.view = View::Jobs;
         app.on_key(crate::app::Key::Char('c'));
+        let rendered = screen(&app);
+        assert!(rendered.contains("sd-1"), "{rendered}");
+        assert!(rendered.contains("worker01"), "{rendered}");
+        assert!(rendered.contains("y to go ahead"), "{rendered}");
+    }
+
+    #[test]
+    fn a_small_confirmation_viewport_keeps_the_run_settings_visible() {
+        let mut app = App::new(Vec::new());
+        let hosts = (1..=48)
+            .map(|index| format!("worker-{index:02}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let plan = format!(
+            "run sh -lc echo\n on 48 host(s): {hosts}; directory: \"/srv/reviewed/workspace\"; environment names: [\"API_KEY\", \"CUDA_VISIBLE_DEVICES\", \"MODE\", \"WANDB_PROJECT\"]; timeout: 1.5s; concurrency: 2; retries: 4\n\nhost(s): {hosts}\n\npress y to run, anything else cancels"
+        );
+        app.show_confirmation(
+            plan,
+            crate::app::Effect::RefreshFleet,
+            Some("plan-1".to_owned()),
+            Some(99),
+            Some("run".to_owned()),
+        );
+
+        let rendered = screen_sized(&app, 110, 20);
+        assert!(rendered.contains("retries: 4"), "{rendered}");
+        assert!(!rendered.contains("press y to run"), "{rendered}");
+
+        assert_eq!(
+            app.on_key(crate::app::Key::Char('d')),
+            crate::app::Effect::None
+        );
+        let rendered = screen_sized(&app, 110, 20);
+        assert!(rendered.contains("press y to run"), "{rendered}");
+        assert!(rendered.contains("offset 8"), "{rendered}");
+        assert_eq!(
+            app.on_key(crate::app::Key::Char('y')),
+            crate::app::Effect::RefreshFleet
+        );
+    }
+
+    #[test]
+    fn the_frame_shows_countdown_and_expiring_confirmation() {
+        let mut app = App::new(Vec::new());
+        app.schedule_refresh(1_000, std::time::Duration::from_secs(5));
+        let rendered = screen(&app);
+        assert!(rendered.contains("refresh in 5s"), "{rendered}");
+
+        app.show_confirmation(
+            "run on edge".to_owned(),
+            crate::app::Effect::RefreshFleet,
+            Some("plan-1".to_owned()),
+            Some(9),
+            Some("run".to_owned()),
+        );
+        app.now_ms = Some(8_000);
+        let rendered = screen(&app);
+        assert!(rendered.contains("expires in 1s"), "{rendered}");
+        app.now_ms = Some(9_000);
+        assert!(screen(&app).contains("expired"), "{}", screen(&app));
+    }
+
+    #[test]
+    fn the_inline_submit_picker_renders_text_and_drain_state() {
+        let mut app = App::new(Vec::new());
+        app.view = View::Jobs;
+        app.submit_text_mode = true;
+        app.submit_text = "name = 'matrix'\nkind = 'gang'".to_owned();
+        app.submit_drain = true;
+        app.overlay = Overlay::Submit;
+        let screen = screen_sized(&app, 110, 20);
+        assert!(screen.contains("name = 'matrix'"), "{screen}");
+        assert!(screen.contains("inline TOML"), "{screen}");
+        assert!(screen.contains("drain on"), "{screen}");
+        // At 80 columns the keys that submit, and the sequence, stay on screen;
+        // the old single title was cut before them.
+        let narrow = screen_sized(&app, 80, 24);
+        for needle in ["enter: submit", "p: plan", "?: keys", "enter, y, y"] {
+            assert!(narrow.contains(needle), "{needle}: {narrow}");
+        }
+    }
+
+    #[test]
+    fn session_detail_explains_peek_and_attach_without_inventing_a_browser_tty() {
+        let mut app = App::new(Vec::new());
+        app.view = View::Sessions;
+        app.absorb_sessions(vec![crate::ops::SessionRow {
+            host: "edge".to_owned(),
+            name: "main".to_owned(),
+            backend: "zellij".to_owned(),
+            exited: false,
+        }]);
+        app.on_key(crate::app::Key::Char('d'));
         let screen = screen(&app);
-        assert!(screen.contains("sd-1"), "{screen}");
-        assert!(screen.contains("worker01"), "{screen}");
-        assert!(screen.contains("y to go ahead"), "{screen}");
+        assert!(screen.contains("edge/main"), "{screen}");
+        assert!(
+            screen.contains("a opens the native terminal seam"),
+            "{screen}"
+        );
     }
 
     /// A filtered table says it is filtered.
@@ -1593,6 +2514,7 @@ mod tests {
             status: spacedeck::job::JobStatus::Running,
             tag: None,
             manifest: Some("sweep".to_owned()),
+            gang: None,
         }];
         app.ledger = vec![crate::ops::LedgerRow {
             key: "sweep".to_owned(),
@@ -1792,6 +2714,22 @@ mod tests {
         assert!(screen.contains("[sync."), "{screen}");
     }
 
+    /// A failed profiles read is not "no sync profiles configured":
+    /// the pane says the read failed, and a good read clears it.
+    #[test]
+    fn a_failed_profiles_read_is_not_drawn_as_none_configured() {
+        let mut app = App::new(Vec::new());
+        app.view = View::Sync;
+        app.load_failed(View::Sync, "the server refused the token");
+        let screen = screen(&app);
+        assert!(!screen.contains("no sync profiles configured"), "{screen}");
+        assert!(screen.contains("could not read sync profiles"), "{screen}");
+        assert!(screen.contains("the server refused the token"), "{screen}");
+
+        app.load_errors.remove(&View::Sync);
+        assert!(screen_sized(&app, 100, 20).contains("no sync profiles configured"));
+    }
+
     #[test]
     fn the_sync_view_lists_profiles_with_their_direction() {
         let mut app = App::new(vec![SyncRow {
@@ -1809,6 +2747,224 @@ mod tests {
     fn the_status_line_always_says_how_to_leave() {
         let app = App::new(Vec::new());
         assert!(screen(&app).contains("q: quit"));
+    }
+
+    /// While `:` has focus the typed text leads the status line, so a long
+    /// status cannot push it off a 60-column screen.
+    #[test]
+    fn typed_command_text_survives_a_long_status_on_a_narrow_screen() {
+        let mut app = App::new(Vec::new());
+        app.view = View::Jobs;
+        app.status = "0 job(s), 0 active — 5 host(s) unreachable, not counted".to_owned();
+        app.on_key(crate::app::Key::Char(':'));
+        for c in "help".chars() {
+            app.on_key(crate::app::Key::Char(c));
+        }
+        let screen = screen_sized(&app, 60, 20);
+        assert!(screen.contains(":help"), "{screen}");
+    }
+
+    /// A long refusal wraps rather than being cut at the terminal's width.
+    #[test]
+    fn a_long_failure_wraps_onto_more_status_rows() {
+        let mut app = App::new(Vec::new());
+        app.fail(
+            "this is the read-only token: it opens the GET routes and the read-only tools, \
+             and this route changes something on the fleet",
+        );
+        app.status = "2 host(s), 2 unreachable".to_owned();
+        let screen = screen_sized(&app, 40, 15);
+        let flat: String = screen
+            .lines()
+            .map(str::trim_end)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(flat.contains("changes"), "{screen}");
+        assert!(flat.contains("something"), "{screen}");
+    }
+
+    /// Under a folded row the selected concrete host is named.
+    #[test]
+    fn a_folded_row_names_the_host_the_cursor_is_on() {
+        let mut app = App::new(Vec::new());
+        app.absorb_fleet(vec![
+            sample("node1", false),
+            sample("node2", false),
+            sample("node3", false),
+        ]);
+        app.on_key(crate::app::Key::Char('j'));
+        let screen = screen_sized(&app, 100, 20);
+        assert!(screen.contains("node[1-3]"), "{screen}");
+        assert!(screen.contains("Fleet: node2 (2 of 3"), "{screen}");
+    }
+
+    /// Host names keep their width on a narrow screen; trend and GPU columns
+    /// go first.
+    #[test]
+    fn a_narrow_fleet_keeps_the_host_name_and_drops_columns() {
+        let mut app = App::new(Vec::new());
+        app.absorb_fleet(vec![sample("blackhole", false), sample("localbad", true)]);
+        app.fleet_unfolded = true;
+        for (width, height) in [(36, 40), (40, 15), (60, 20)] {
+            let screen = screen_sized(&app, width, height);
+            assert!(screen.contains("blackhole"), "{width}: {screen}");
+            assert!(screen.contains("localbad"), "{width}: {screen}");
+            assert!(!screen.contains("trend"), "{width}: {screen}");
+        }
+        let wide = screen_sized(&app, 200, 20);
+        assert!(wide.contains("trend") && wide.contains("gpu"), "{wide}");
+    }
+
+    /// The approving key survives a narrow confirmation.
+    #[test]
+    fn a_narrow_confirmation_still_says_which_key_approves() {
+        let mut app = App::new(Vec::new());
+        app.show_confirmation(
+            "wake host localbad".to_owned(),
+            crate::app::Effect::RefreshFleet,
+            None,
+            None,
+            Some("wake".to_owned()),
+        );
+        for (width, height) in [(60, 20), (40, 15)] {
+            let screen = screen_sized(&app, width, height);
+            assert!(screen.contains("y to go ahead"), "{width}: {screen}");
+            assert!(!screen.contains("token expiry unknown"), "{screen}");
+        }
+    }
+
+    /// Every tab stays reachable on screen at 40 and 60 columns.
+    #[test]
+    fn every_tab_number_is_on_screen_at_narrow_widths() {
+        let mut app = App::new(Vec::new());
+        app.view = View::Sessions;
+        for width in [40, 60, 80] {
+            let screen = screen_sized(&app, width, 15);
+            let tabs = screen.lines().nth(1).unwrap_or_default();
+            for number in '1'..='7' {
+                assert!(tabs.contains(number), "{width}: {tabs}");
+            }
+            assert!(tabs.contains("Sessions"), "{width}: {tabs}");
+        }
+    }
+
+    /// A listing no host answered, or a read that failed before anything
+    /// arrived, is not drawn as an empty table.
+    #[test]
+    fn an_unanswered_listing_is_not_drawn_as_an_empty_one() {
+        let mut app = App::new(Vec::new());
+        app.view = View::Jobs;
+        app.absorb_jobs_listing(crate::ops::Listing {
+            rows: Vec::new(),
+            unreachable: 5,
+        });
+        let screen = screen_sized(&app, 100, 20);
+        assert!(!screen.contains("no active jobs"), "{screen}");
+        assert!(screen.contains("5 host(s) did not answer"), "{screen}");
+
+        // A transport failure recorded against the view, nothing ever
+        // received.
+        let mut app = App::new(Vec::new());
+        app.view = View::Jobs;
+        app.load_failed(
+            View::Jobs,
+            "cannot reach the spacedeck server: connection refused",
+        );
+        let screen = screen_sized(&app, 100, 20);
+        assert!(!screen.contains("no active jobs"), "{screen}");
+        assert!(screen.contains("connection refused"), "{screen}");
+
+        // A failure that belongs to another key is not this pane's reason.
+        let mut app = App::new(Vec::new());
+        app.view = View::Sessions;
+        app.fail("still waiting on the last action; ctrl-c abandons it");
+        let screen = screen_sized(&app, 100, 20);
+        let pane: String = screen.lines().skip(3).take(12).collect();
+        assert!(!pane.contains("still waiting"), "{screen}");
+
+        // A named load failure outlives the key press that clears the status.
+        let mut app = App::new(Vec::new());
+        app.view = View::Sessions;
+        app.load_failed(View::Sessions, "no host answered");
+        app.on_key(crate::app::Key::Char('j'));
+        let screen = screen_sized(&app, 100, 20);
+        assert!(screen.contains("could not list sessions"), "{screen}");
+        assert!(screen.contains("Sessions —"), "the title stays: {screen}");
+
+        let mut app = App::new(Vec::new());
+        app.load_failed(View::Fleet, "server gone");
+        assert!(screen_sized(&app, 100, 20).contains("could not read the fleet"));
+    }
+
+    /// The fleet lists the inventory as probing before any host answers.
+    #[test]
+    fn the_first_frame_lists_the_inventory_as_probing() {
+        let mut app = App::new(Vec::new());
+        app.expected_hosts = vec!["hang".to_owned(), "localbad".to_owned()];
+        let screen = screen_sized(&app, 80, 20);
+        assert!(screen.contains("hang"), "{screen}");
+        assert!(screen.contains("localbad"), "{screen}");
+        assert!(screen.contains("probing"), "{screen}");
+    }
+
+    /// A failed sync leaves its state column saying so, and `d` names the
+    /// host.
+    #[test]
+    fn a_failed_sync_is_remembered_on_its_row() {
+        let mut app = App::new(vec![SyncRow {
+            name: "dots".to_owned(),
+            direction: "push".to_owned(),
+            host_set: "@lab".to_owned(),
+        }]);
+        app.view = View::Sync;
+        app.absorb_sync_result(crate::ops::Synced {
+            schema: "spacedeck/v1".to_owned(),
+            ok: false,
+            profile: "dots".to_owned(),
+            direction: "push".to_owned(),
+            hosts: vec!["node1".to_owned()],
+            results: vec![crate::ops::SyncResult {
+                host: "node1".to_owned(),
+                ok: false,
+                exit: 255,
+                files: None,
+                truncated: false,
+            }],
+            summary: crate::ops::SyncSummary {
+                total: 1,
+                ok: 0,
+                failed: 1,
+            },
+        });
+        assert!(app.alarm);
+        let screen = screen_sized(&app, 100, 20);
+        assert!(screen.contains("last run failed 1/1"), "{screen}");
+        assert!(!screen.contains("idle"), "{screen}");
+        app.on_key(crate::app::Key::Char('d'));
+        let screen = screen_sized(&app, 100, 20);
+        assert!(screen.contains("node1"), "{screen}");
+        assert!(screen.contains("rsync exit 255"), "{screen}");
+    }
+
+    /// A host that never ran shows its status and reason in the Run table.
+    #[test]
+    fn an_unreachable_run_row_says_unreachable_and_why() {
+        let mut app = App::new(Vec::new());
+        app.view = View::Run;
+        app.absorb_stream_event(&spacedeck::contract::StreamEvent::HostDone {
+            schema: "spacedeck/v1".to_owned(),
+            host: "hang".to_owned(),
+            exit: None,
+            status: spacedeck::contract::HostStatus::Unreachable,
+            duration_ms: 30_000,
+            error: Some("did not finish the SSH handshake".to_owned()),
+        });
+        let screen = screen_sized(&app, 100, 24);
+        assert!(screen.contains("unreachable"), "{screen}");
+        assert!(
+            screen.contains("did not finish the SSH handshake"),
+            "{screen}"
+        );
     }
 
     #[test]

@@ -199,12 +199,22 @@ impl Ledger {
         }
         let mut line = serde_json::to_string(entry).map_err(std::io::Error::other)?;
         line.push('\n');
+        let _lock = crate::statedir::StateLock::acquire(&self.path)?;
         // One `write_all` of one line, as the audit log's append does: with
         // `O_APPEND` a single write is one atomic append, while the two-write
         // form let a second client's record land between this record and its
         // newline and produced a line that parses as neither.
         let mut file = crate::statedir::open_private(&self.path, true)?;
-        file.write_all(line.as_bytes())
+        file.write_all(line.as_bytes())?;
+        // Ledger entries feed accounting and are acknowledged only after their
+        // bytes reach the local filesystem. Telemetry uses a weaker policy;
+        // accounting does not silently accept the same crash-loss window.
+        file.sync_all()?;
+        drop(file);
+        if let Some(parent) = self.path.parent() {
+            crate::statedir::sync_parent_dir(parent)?;
+        }
+        Ok(())
     }
 
     /// Removes lines older than `older_than_ms` before `now_unix_ms`.
@@ -227,6 +237,7 @@ impl Ledger {
             &|line| {
                 serde_json::from_str::<LedgerEntry>(line)
                     .ok()
+                    .filter(|entry| entry.schema == crate::contract::SCHEMA)
                     .map(|entry| entry.at_unix_ms >= floor)
             },
             dry_run,
@@ -255,7 +266,11 @@ impl Ledger {
     ///
     /// A file that exists and cannot be read.
     pub fn read_counted(&self, now_unix_ms: u64, days: u32) -> std::io::Result<LedgerRead> {
-        let text = match std::fs::read_to_string(&self.path) {
+        let _lock = crate::statedir::StateLock::acquire(&self.path)?;
+        let text = match crate::statedir::read_to_string_bounded(
+            &self.path,
+            crate::statedir::MAX_STATE_READ_BYTES,
+        ) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(LedgerRead::default()),
             Err(e) => return Err(e),
@@ -268,13 +283,16 @@ impl Ledger {
             if line.trim().is_empty() {
                 continue;
             }
-            match serde_json::from_str::<LedgerEntry>(line) {
-                Ok(entry) => {
+            match serde_json::from_str::<LedgerEntry>(line)
+                .ok()
+                .filter(|entry: &LedgerEntry| entry.schema == crate::contract::SCHEMA)
+            {
+                Some(entry) => {
                     if entry.at_unix_ms >= floor {
                         read.entries.push(entry);
                     }
                 }
-                Err(_) => read.skipped += 1,
+                None => read.skipped += 1,
             }
         }
         Ok(read)
@@ -385,8 +403,14 @@ mod tests {
         // The two-write append this replaces put the record and its newline on
         // the file separately, so a second writer's record could land between
         // them and produce one line that parses as neither. Eight threads is
-        // enough to hit it reliably on a shared runner; the assertion is that
-        // nothing was skipped, not merely that the file is the right length.
+        // enough to hit it reliably on a shared runner. State locks have a
+        // bounded wait, so a busy test process can report WouldBlock even
+        // though the writer is making progress; retry only that expected
+        // contention within a test-wide budget. Other I/O errors and a lock
+        // that never makes progress still fail the test.
+        const THREADS: usize = 8;
+        const APPENDS_PER_THREAD: u32 = 16;
+        const CONTENTION_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
         let dir = std::env::temp_dir().join(format!(
             "spacedeck-ledger-concurrent-{}",
             std::process::id()
@@ -394,30 +418,70 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let ledger = Ledger::at(dir.join("ledger.jsonl"));
         let now = 100 * 86_400_000;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+        let deadline = std::time::Instant::now() + CONTENTION_BUDGET;
         std::thread::scope(|scope| {
-            for thread in 0..8_u32 {
+            let mut workers = Vec::with_capacity(THREADS);
+            for thread in 0..THREADS {
                 let ledger = ledger.clone();
-                scope.spawn(move || {
-                    for run in 0..16_u32 {
-                        ledger
-                            .append(&LedgerEntry::of(
-                                &outcome(
-                                    &format!("h{thread}"),
-                                    1,
-                                    JobStatus::Exited(0),
-                                    now - u64::from(run),
-                                ),
-                                Some("m"),
-                                now,
-                            ))
-                            .unwrap();
+                let barrier = std::sync::Arc::clone(&barrier);
+                workers.push(scope.spawn(move || {
+                    barrier.wait();
+                    let mut retries = 0;
+                    for run in 0..APPENDS_PER_THREAD {
+                        let entry = LedgerEntry::of(
+                            &outcome(
+                                &format!("h{thread}"),
+                                1,
+                                JobStatus::Exited(0),
+                                now - u64::from(run),
+                            ),
+                            Some("m"),
+                            now,
+                        );
+                        loop {
+                            if std::time::Instant::now() >= deadline {
+                                return Err(format!(
+                                    "thread {thread}, run {run}: contention budget {CONTENTION_BUDGET:?} expired after {retries} WouldBlock retries"
+                                ));
+                            }
+                            match ledger.append(&entry) {
+                                Ok(()) => break,
+                                Err(error)
+                                    if error.kind() == std::io::ErrorKind::WouldBlock
+                                        && std::time::Instant::now() < deadline =>
+                                {
+                                    retries += 1;
+                                    std::thread::yield_now();
+                                }
+                                Err(error) => {
+                                    return Err(format!(
+                                        "thread {thread}, run {run}, retries {retries}: {error}"
+                                    ));
+                                }
+                            }
+                        }
                     }
-                });
+                    Ok(retries)
+                }));
             }
+            let mut retries = 0;
+            let mut failures = Vec::new();
+            for worker in workers {
+                match worker.join() {
+                    Ok(Ok(count)) => retries += count,
+                    Ok(Err(error)) => failures.push(error),
+                    Err(_) => failures.push("worker panicked".to_owned()),
+                }
+            }
+            assert!(
+                failures.is_empty(),
+                "append workers failed; WouldBlock retries={retries}: {failures:?}"
+            );
         });
         let read = ledger.read_counted(now, 365).unwrap();
         assert_eq!(read.skipped, 0, "interleaved appends corrupted a line");
-        assert_eq!(read.entries.len(), 8 * 16);
+        assert_eq!(read.entries.len(), THREADS * APPENDS_PER_THREAD as usize);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

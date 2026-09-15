@@ -423,10 +423,21 @@ pub fn peek_script(backend: Backend, name: &str, lines: u32) -> String {
     match backend {
         Backend::Tmux => {
             // `-p` prints to stdout; nothing is attached and no state changes.
+            //
+            // The target is `=<name>:`, quoted as one sh word (this script runs
+            // under the wire's `sh`, not the login shell, so `sh_quote` is the
+            // right quoting). A bare name is a prefix match, so `my` would read
+            // `mysession`'s pane — the same trap `attach_command` avoids with
+            // `=`. `capture-pane` takes a *pane* target, though, and tmux does
+            // not accept a bare `=<name>` there (`can't find pane`); the
+            // trailing `:` makes it a session with its current window and
+            // active pane. tmux does not allow `:` or `.` in a session name, so
+            // the separator cannot collide with one.
+            let target = sh_quote(&format!("={name}:"));
             let _ = writeln!(s, "printf 'data='");
             let _ = writeln!(
                 s,
-                "tmux capture-pane -p -t {quoted} 2>/dev/null | tail -n {lines} | base64 | tr -d '\\n'"
+                "tmux capture-pane -p -t {target} 2>/dev/null | tail -n {lines} | base64 | tr -d '\\n'"
             );
             let _ = writeln!(s, "printf '\\n'");
         }
@@ -486,6 +497,67 @@ pub fn parse_peek(stdout: &str, host: &str) -> Result<Vec<u8>, SessionError> {
         })
 }
 
+/// Quotes one word so that every shell a fleet account is likely to log in
+/// with reads it back as exactly that word.
+///
+/// ssh does not pass argv to the target. It joins every word after the
+/// address with spaces and hands the string to the account's login shell as
+/// `$SHELL -c <string>`, so what arrives is re-parsed by whatever that
+/// shell is — sh, bash, dash, zsh, or fish on a surprising number of personal
+/// accounts. [`crate::render::sh_quote`] is right for `sh` and is what the
+/// generated job scripts use, because those are always run by `sh`. It is not
+/// right here: fish honours `\\` and `\'` *inside* single quotes, so
+/// `'a\\b'` is `a\b` in fish and a name ending in a backslash would escape the
+/// closing quote and leave the string unterminated.
+///
+/// The rule used instead is the intersection of the two grammars. Every byte
+/// other than `'` and `\` is emitted inside a single-quoted run, where sh,
+/// bash, dash, zsh and fish all take it literally — spaces, `;`, `$`, `"`,
+/// backquotes, globs, braces, `~` and `%` included. A `'` or a `\` is emitted
+/// *outside* any quoted run as `\'` or `\\`, which every one of those shells
+/// reads as that single literal character. Runs are never left empty, so no
+/// two quotes are ever adjacent and zsh's `RC_QUOTES` (where `''` inside a
+/// quoted run means a quote) cannot apply. tcsh and csh read the same result
+/// the same way when non-interactive, which is how ssh runs them.
+///
+/// Shells whose single quotes are not literal strings at all — nushell,
+/// elvish, `PowerShell`, `cmd.exe` — are not covered; no single encoding
+/// satisfies them and POSIX shells together, and ssh gives the client no way
+/// to learn which one the target account uses.
+///
+/// Control characters need no special case: inside a single-quoted run a
+/// newline or a tab is literal in every shell above, and [`check_name`]
+/// refuses them before a caller-typed name gets this far anyway.
+#[must_use]
+fn login_shell_word(word: &str) -> String {
+    let mut out = String::with_capacity(word.len() + 2);
+    let mut quoted = false;
+    for ch in word.chars() {
+        if ch == '\'' || ch == '\\' {
+            if quoted {
+                out.push('\'');
+                quoted = false;
+            }
+            out.push('\\');
+            out.push(ch);
+        } else {
+            if !quoted {
+                out.push('\'');
+                quoted = true;
+            }
+            out.push(ch);
+        }
+    }
+    if quoted {
+        out.push('\'');
+    }
+    if out.is_empty() {
+        // An empty name is still an argument, not the absence of one.
+        out.push_str("''");
+    }
+    out
+}
+
 /// The command a person would run to attach, printed rather than performed.
 ///
 /// Attaching hands a terminal to an interactive client, which is the one thing
@@ -499,6 +571,16 @@ pub fn parse_peek(stdout: &str, host: &str) -> Result<Vec<u8>, SessionError> {
 /// command — a different account, whose `$HOME` holds none of the sessions that
 /// were just listed. The line is meant to be pasted, so it has to reach the
 /// same machine as the same person.
+///
+/// Everything after the address is **one** argv element holding the whole
+/// multiplexer command, with the session name quoted by the login-shell rule
+/// described on `login_shell_word`. ssh joins the words after the
+/// address with spaces and the target's login shell splits them again, so
+/// passing the name as its own raw element attached `my run` to `my` and ran
+/// the second half of `x;echo INJECTED` as a command. The element is exactly
+/// what `ssh` should receive when spawned without a local shell (`attach
+/// --exec`, the cockpit); a line printed for pasting additionally goes through
+/// [`attach_display`].
 #[must_use]
 pub fn attach_command(
     backend: Backend,
@@ -517,20 +599,60 @@ pub fn attach_command(
     // same rule — the line is printed to be pasted, so it has to be safe in a
     // shell that never consulted the inventory.
     argv.push("--".to_owned());
-    argv.extend([
-        addr.to_owned(),
-        backend.as_str().to_owned(),
-        "attach".to_owned(),
-    ]);
-    match backend {
-        // tmux spells the target with `-t`; zellij takes it positionally.
-        Backend::Tmux => {
-            argv.push("-t".to_owned());
-            argv.push(session.to_owned());
-        }
-        Backend::Zellij => argv.push(session.to_owned()),
-    }
+    argv.push(addr.to_owned());
+    argv.push(match backend {
+        // tmux spells the target with `-t`, and a bare target is a search, not
+        // a name: `-t my` attaches to `mysession` when that is the only prefix
+        // match, `-t 'fo*'` is an fnmatch pattern, and a session literally
+        // named `=foo` is read as the exact-match request for `foo`. A leading
+        // `=` asks for an exact session name (tmux 2.1 and later), and tmux
+        // strips exactly one, so `==foo` names `=foo`. The `=` goes inside the
+        // quoted word so a login shell never sees it bare (zsh expands `=cmd`).
+        //
+        // One shape the prefix cannot reach: tmux 3.2a still resolves a target
+        // of the form `$<n>` as a session id before any name lookup, with or
+        // without the `=`, so a session *named* `$0` attaches to the session
+        // whose id is `$0`. Such names are rare enough to leave to tmux.
+        Backend::Tmux => format!(
+            "tmux attach -t {}",
+            login_shell_word(&format!("={session}"))
+        ),
+        // zellij takes the name positionally.
+        Backend::Zellij => format!("zellij attach {}", login_shell_word(session)),
+    });
     argv
+}
+
+/// Renders an attach argv as one line a person can paste into their own shell.
+///
+/// [`crate::render::sh_display`] is the plan-line renderer and assumes `sh`.
+/// An attach line is pasted into whatever interactive shell the person uses,
+/// and the remote command element of [`attach_command`] contains quotes and,
+/// for some names, backslashes — exactly the bytes where fish and sh disagree.
+/// So each element that is not a plain word is quoted with the same
+/// login-shell rule the remote element itself uses, and the line reproduces
+/// the argv in sh, bash, dash, zsh and fish alike.
+#[must_use]
+pub fn attach_display<S: AsRef<str>>(argv: &[S]) -> String {
+    argv.iter()
+        .map(|word| {
+            let word = word.as_ref();
+            // The same short allowlist the plan renderer uses: absent bytes
+            // are quoted, which is at worst noisy. A leading `=` is quoted
+            // too, because zsh expands `=name` to the path of `name`.
+            let bare = !word.is_empty()
+                && !word.starts_with('=')
+                && word
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c));
+            if bare {
+                word.to_owned()
+            } else {
+                login_shell_word(word)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[cfg(test)]
@@ -695,7 +817,7 @@ mod tests {
     fn a_session_name_is_quoted_and_never_interpolated() {
         // Names reach here from agents and from HTTP requests.
         let script = peek_script(Backend::Tmux, "work; rm -rf ~", 10);
-        assert!(script.contains(r"'work; rm -rf ~'"), "{script}");
+        assert!(script.contains(r"-t '=work; rm -rf ~:'"), "{script}");
         let script = peek_script(Backend::Zellij, "it's", 10);
         assert!(script.contains(r"'it'\''s'"), "{script}");
     }
@@ -744,15 +866,19 @@ mod tests {
 
     #[test]
     fn the_attach_line_is_the_one_a_person_would_have_typed() {
+        // The remote command is one argv element: ssh joins every word after
+        // the address with spaces and the login shell splits them again, so
+        // only a single pre-quoted word says exactly what was meant.
         assert_eq!(
             attach_command(Backend::Zellij, "edge", "work", None),
-            vec!["ssh", "-t", "--", "edge", "zellij", "attach", "work"]
+            vec!["ssh", "-t", "--", "edge", "zellij attach 'work'"]
         );
         // tmux spells its target with a flag; getting this wrong prints a line
-        // that looks right and does not work.
+        // that looks right and does not work. The `=` asks tmux for an exact
+        // session name rather than a prefix or a pattern.
         assert_eq!(
             attach_command(Backend::Tmux, "queue1", "run", None),
-            vec!["ssh", "-t", "--", "queue1", "tmux", "attach", "-t", "run"]
+            vec!["ssh", "-t", "--", "queue1", "tmux attach -t '=run'"]
         );
     }
 
@@ -764,7 +890,386 @@ mod tests {
         // listed live in the first one's $HOME.
         assert_eq!(
             attach_command(Backend::Tmux, "queue1", "run", Some("alice")),
-            vec!["ssh", "-t", "-l", "alice", "--", "queue1", "tmux", "attach", "-t", "run"]
+            vec![
+                "ssh",
+                "-t",
+                "-l",
+                "alice",
+                "--",
+                "queue1",
+                "tmux attach -t '=run'"
+            ]
+        );
+    }
+
+    /// Session names that each break a naive join in at least one shell.
+    ///
+    /// The first six are the cases. The backslash variants are the ones
+    /// that separate fish from POSIX: fish honours `\\` and `\'` inside single
+    /// quotes, so `'a\\b'` is `a\b` there and a trailing backslash would
+    /// escape the closing quote.
+    const HOSTILE_NAMES: &[&str] = &[
+        "plain",
+        "my run",
+        "x;echo INJECTED",
+        "a'b",
+        "$HOME",
+        r"back\slash",
+        r"trail\",
+        r"a\\b",
+        r"a\'b",
+        "'",
+        "q\"uote",
+        "$(echo INJECTED)",
+        "`echo INJECTED`",
+        "~root",
+        "*",
+        "{a,b}",
+        "x|echo INJECTED&",
+        "%self",
+        "!!",
+        "=ls",
+    ];
+
+    /// Shells present on this machine that an attach line must survive, each
+    /// with the flags that make it run one string without reading rc files.
+    fn shells_under_test() -> Vec<(&'static str, &'static [&'static str])> {
+        let candidates: &[(&str, &[&str])] = &[
+            ("sh", &["-c"]),
+            ("dash", &["-c"]),
+            ("bash", &["--norc", "--noprofile", "-c"]),
+            ("zsh", &["-f", "-c"]),
+            ("fish", &["--no-config", "-c"]),
+        ];
+        let found: Vec<_> = candidates
+            .iter()
+            .copied()
+            .filter(|(shell, _)| {
+                std::process::Command::new("sh")
+                    .args(["-c", &format!("command -v {shell}")])
+                    .output()
+                    .is_ok_and(|out| out.status.success())
+            })
+            .collect();
+        assert!(
+            found.iter().any(|(shell, _)| *shell == "sh"),
+            "sh is required to test the attach line"
+        );
+        eprintln!(
+            "attach quoting verified under: {:?}",
+            found.iter().map(|(shell, _)| *shell).collect::<Vec<_>>()
+        );
+        found
+    }
+
+    /// A private directory holding stub `tmux`, `zellij` and `ssh` programs
+    /// that print their argv NUL-separated and nothing else.
+    fn stub_bin() -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "spacedeck-attach-stub-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        for program in ["tmux", "zellij", "ssh"] {
+            let path = dir.join(program);
+            std::fs::write(&path, "#!/bin/sh\nprintf '%s\\0' \"$@\"\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        dir
+    }
+
+    /// Runs `line` the way `shell -c` would and returns the stub's stdout.
+    fn run_through(shell: &str, flags: &[&str], line: &str, bin: &std::path::Path) -> Vec<u8> {
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let out = std::process::Command::new(shell)
+            .args(flags)
+            .arg(line)
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{shell} failed on {line:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    }
+
+    fn nul_joined<S: AsRef<str>>(words: &[S]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for word in words {
+            bytes.extend_from_slice(word.as_ref().as_bytes());
+            bytes.push(0);
+        }
+        bytes
+    }
+
+    #[test]
+    fn the_remote_multiplexer_receives_the_session_name_and_nothing_else() {
+        // What ssh does with the words after the address: join them with
+        // spaces and hand the string to the login shell's `-c`.
+        let bin = stub_bin();
+        for (shell, flags) in shells_under_test() {
+            for &name in HOSTILE_NAMES {
+                for backend in [Backend::Tmux, Backend::Zellij] {
+                    let argv = attach_command(backend, "edge", name, Some("alice"));
+                    let address = argv.iter().position(|word| word == "--").unwrap() + 1;
+                    assert_eq!(argv[address], "edge");
+                    let remote = argv[address + 1..].join(" ");
+                    let target = format!("={name}");
+                    let expected: Vec<&str> = match backend {
+                        Backend::Tmux => vec!["attach", "-t", &target],
+                        Backend::Zellij => vec!["attach", name],
+                    };
+                    assert_eq!(
+                        run_through(shell, flags, &remote, &bin),
+                        nul_joined(&expected),
+                        "{shell} -c {remote:?} did not attach to exactly {name:?}"
+                    );
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&bin);
+    }
+
+    #[test]
+    fn the_printed_attach_line_pastes_as_the_same_argv() {
+        // The text face prints the argv for a person to paste into whatever
+        // shell they are sitting in, which is not necessarily sh.
+        let bin = stub_bin();
+        for (shell, flags) in shells_under_test() {
+            for &name in HOSTILE_NAMES {
+                let argv = attach_command(Backend::Tmux, "edge", name, Some("alice"));
+                let line = attach_display(&argv);
+                assert_eq!(
+                    run_through(shell, flags, &line, &bin),
+                    nul_joined(&argv[1..]),
+                    "{shell} -c {line:?} did not reproduce {argv:?}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&bin);
+    }
+
+    #[test]
+    fn a_tmux_attach_target_names_exactly_one_session() {
+        // A bare `-t my` is a prefix match in tmux, `-t =foo` strips the `=`
+        // and asks for `foo`, and a pattern character is a pattern: the target
+        // the attach line hands tmux has to be the exact-match form. Checked
+        // against the real tmux on this machine, on a private socket in a
+        // scratch directory so no server the operator runs is ever touched.
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let Ok(found) = std::process::Command::new("sh")
+            .args(["-c", "command -v tmux"])
+            .output()
+        else {
+            return;
+        };
+        let tmux = String::from_utf8_lossy(&found.stdout).trim().to_owned();
+        if !found.status.success() || tmux.is_empty() {
+            eprintln!("tmux is not installed; exact-target check skipped");
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("spacedeck-attach-tmux-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let socket = dir.join("sock");
+        let server = |args: &[&str]| {
+            std::process::Command::new(&tmux)
+                .arg("-S")
+                .arg(&socket)
+                .args(args)
+                .env_remove("TMUX")
+                .output()
+                .unwrap()
+        };
+        // `mysession` is the prefix trap; `=foo` is the name tmux would read
+        // as an exact match for `foo`; `fo*` would be a pattern for `foo`.
+        for name in ["mysession", "=foo", "foo", "a run"] {
+            let made = server(&["new-session", "-d", "-s", name]);
+            assert!(
+                made.status.success(),
+                "tmux new-session {name:?}: {}",
+                String::from_utf8_lossy(&made.stderr)
+            );
+        }
+
+        // A stub `tmux` that turns `attach -t <target>` into a read of which
+        // session that target resolves to, on the private socket only.
+        let bin = dir.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let stub = bin.join("tmux");
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\n[ \"$1\" = attach ] || exit 97\nshift\nexec {} -S {} list-windows \"$@\" -F '#{{session_name}}'\n",
+                crate::render::sh_quote(&tmux),
+                crate::render::sh_quote(&socket.display().to_string()),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let resolve = |name: &str| {
+            let argv = attach_command(Backend::Tmux, "edge", name, None);
+            let path = format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let out = std::process::Command::new("sh")
+                .args(["-c", argv.last().unwrap()])
+                .env("PATH", path)
+                .env_remove("TMUX")
+                .output()
+                .unwrap();
+            out.status
+                .success()
+                .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        };
+
+        let outcomes = [
+            ("my", resolve("my")),
+            ("mysession", resolve("mysession")),
+            ("=foo", resolve("=foo")),
+            ("foo", resolve("foo")),
+            ("fo*", resolve("fo*")),
+            ("a run", resolve("a run")),
+        ];
+        let _ = server(&["kill-server"]);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            outcomes,
+            [
+                ("my", None),
+                ("mysession", Some("mysession".to_owned())),
+                ("=foo", Some("=foo".to_owned())),
+                ("foo", Some("foo".to_owned())),
+                ("fo*", None),
+                ("a run", Some("a run".to_owned())),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_tmux_peek_reads_exactly_the_named_session() {
+        // `capture-pane -t my` is a prefix match that reads `mysession`'s
+        // pane, and a bare `=name` is not accepted as a pane target at all
+        // (`can't find pane`) — only `=name:` asks for exactly that session's
+        // active pane. Checked against the real tmux on a private socket in a
+        // scratch directory, with no config file, so no server or setting the
+        // operator has is touched.
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let Ok(found) = std::process::Command::new("sh")
+            .args(["-c", "command -v tmux && command -v base64"])
+            .output()
+        else {
+            return;
+        };
+        let tmux = String::from_utf8_lossy(&found.stdout)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        if !found.status.success() || tmux.is_empty() {
+            eprintln!("tmux or base64 is not installed; exact peek target check skipped");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("spacedeck-peek-tmux-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let socket = dir.join("sock");
+        let server = |args: &[&str]| {
+            std::process::Command::new(&tmux)
+                .arg("-f")
+                .arg("/dev/null")
+                .arg("-S")
+                .arg(&socket)
+                .args(args)
+                .env_remove("TMUX")
+                .env("SHELL", "/bin/sh")
+                .output()
+                .unwrap()
+        };
+        // `mysession` is the prefix trap for `my`, and `other` has a window
+        // named `my` for a target that falls back to window names.
+        for (name, window, mark) in [
+            ("mysession", "w", "MYSESSION"),
+            ("other", "my", "OTHERWINDOW"),
+            ("=foo", "w", "EQFOO"),
+            ("foo", "w", "FOO"),
+            ("a run", "w", "ARUN"),
+        ] {
+            let command = format!("printf {mark}; exec sleep 600");
+            let made = server(&["new-session", "-d", "-s", name, "-n", window, &command]);
+            assert!(
+                made.status.success(),
+                "tmux new-session {name:?}: {}",
+                String::from_utf8_lossy(&made.stderr)
+            );
+        }
+
+        let bin = dir.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let stub = bin.join("tmux");
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\nexec {} -f /dev/null -S {} \"$@\"\n",
+                crate::render::sh_quote(&tmux),
+                crate::render::sh_quote(&socket.display().to_string()),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let peek = |name: &str| {
+            let path = format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let out = std::process::Command::new("sh")
+                .args(["-c", &peek_script(Backend::Tmux, name, 1000)])
+                .env("PATH", path)
+                .env_remove("TMUX")
+                .output()
+                .unwrap();
+            let pane = parse_peek(&String::from_utf8_lossy(&out.stdout), "here").unwrap();
+            String::from_utf8_lossy(&pane).trim().to_owned()
+        };
+        // The panes print asynchronously; wait until the last one has.
+        for _ in 0..50 {
+            if peek("a run") == "ARUN" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+
+        let outcomes = ["my", "mysession", "=foo", "foo", "a run"].map(|name| (name, peek(name)));
+        let _ = server(&["kill-server"]);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            outcomes,
+            [
+                ("my", String::new()),
+                ("mysession", "MYSESSION".to_owned()),
+                ("=foo", "EQFOO".to_owned()),
+                ("foo", "FOO".to_owned()),
+                ("a run", "ARUN".to_owned()),
+            ]
         );
     }
 

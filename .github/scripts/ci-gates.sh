@@ -1,0 +1,232 @@
+#!/usr/bin/env bash
+# The single quality gate used by push/PR CI and by release builds.
+#
+# Keep this script free of runner-specific state.  The workflows select the
+# toolchain and WASM target; this script owns the commands and the browser
+# inputs so a release cannot accidentally run a smaller gate than CI.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+readonly SCRIPT_DIR
+ROOT="$(cd -- "$SCRIPT_DIR/../.." && pwd)"
+readonly ROOT
+readonly CARGO_DENY_VERSION="0.20.2"
+# Firefox archive hash from Mozilla's release SHA256SUMS for 155.0.1,
+# linux-x86_64/en-US; geckodriver hash from the official v0.37.1 GitHub
+# release asset digest.  Keep the URLs below paired with these values.
+readonly FIREFOX_VERSION="155.0.1"
+readonly FIREFOX_SHA256="642ab731354a5ca790b894d4556dfb5028c61d0c24eb10d10e10a111a69c89bf"
+readonly GECKODRIVER_VERSION="0.37.1"
+readonly GECKODRIVER_SHA256="e815130ea95983e162ae91843b48d3a3ce991735635fce83a647afde21e09f7e"
+
+tool_root() {
+    printf '%s/spacedeck-tools\n' "${RUNNER_TEMP:-$ROOT/target}"
+}
+
+use_local_tools() {
+    local root
+    root="$(tool_root)"
+    mkdir -p "$root/bin"
+    export PATH="$root/bin:$PATH"
+    if [[ -n "${GITHUB_PATH:-}" ]]; then
+        printf '%s\n' "$root/bin" >> "$GITHUB_PATH"
+    fi
+}
+
+cd "$ROOT"
+
+lockfile_wasm_bindgen_version() {
+    awk '
+        /^name = "wasm-bindgen"$/ { in_package = 1; next }
+        in_package && /^version = "/ {
+            sub(/^version = "/, "")
+            sub(/"$/, "")
+            print
+            exit
+        }
+        in_package && /^name = "/ { exit 1 }
+    ' Cargo.lock
+}
+
+tool_reports_version() {
+    local program="$1"
+    local expected="$2"
+    local actual
+
+    command -v "$program" >/dev/null 2>&1 || return 1
+    actual="$($program --version 2>/dev/null | awk 'NR == 1 { print; exit }')"
+    [[ "$actual" == "$program $expected" ]]
+}
+
+ensure_wasm_bindgen() {
+    local expected
+    use_local_tools
+    expected="$(lockfile_wasm_bindgen_version)"
+    if [[ ! "$expected" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        printf 'Cargo.lock has no usable wasm-bindgen version\n' >&2
+        return 1
+    fi
+
+    if ! tool_reports_version wasm-bindgen "$expected" || \
+        ! tool_reports_version wasm-bindgen-test-runner "$expected"; then
+        cargo install wasm-bindgen-cli --root "$(tool_root)" --version "$expected" --locked --force
+    fi
+
+    if ! tool_reports_version wasm-bindgen "$expected" || \
+        ! tool_reports_version wasm-bindgen-test-runner "$expected"; then
+        printf 'wasm-bindgen CLI and runner do not match Cargo.lock (%s)\n' "$expected" >&2
+        return 1
+    fi
+    printf 'wasm-bindgen CLI and runner: %s\n' "$expected"
+}
+
+ensure_cargo_deny() {
+    use_local_tools
+    if ! tool_reports_version cargo-deny "$CARGO_DENY_VERSION"; then
+        cargo install cargo-deny --root "$(tool_root)" \
+            --version "$CARGO_DENY_VERSION" --locked --force
+    fi
+
+    if ! tool_reports_version cargo-deny "$CARGO_DENY_VERSION"; then
+        printf 'cargo-deny is not the pinned version (%s)\n' "$CARGO_DENY_VERSION" >&2
+        return 1
+    fi
+    printf 'cargo-deny: %s\n' "$CARGO_DENY_VERSION"
+}
+
+plant_state_sentinels() {
+    local temp_root="${RUNNER_TEMP:-$ROOT/target}"
+    mkdir -p "$temp_root"
+    CI_STATE_DIR="$(mktemp -d "$temp_root/spacedeck-state.XXXXXX")"
+    export CI_STATE_DIR
+    trap 'rm -rf -- "$CI_STATE_DIR"' EXIT
+
+    mkdir -p "$CI_STATE_DIR/spacedeck"
+    : > "$CI_STATE_DIR/spacedeck/audit.jsonl"
+    : > "$CI_STATE_DIR/spacedeck/usage.tsv"
+    export XDG_STATE_HOME="$CI_STATE_DIR"
+}
+
+check_state_sentinels() {
+    local status=0
+    local file
+
+    for file in "$XDG_STATE_HOME"/spacedeck/audit.jsonl "$XDG_STATE_HOME"/spacedeck/usage.tsv; do
+        if [[ ! -f "$file" ]]; then
+            printf 'state sentinel disappeared: %s\n' "$file" >&2
+            status=1
+        elif [[ -s "$file" ]]; then
+            printf 'test suite wrote %s bytes to state sentinel %s\n' \
+                "$(wc -c < "$file")" "$file" >&2
+            status=1
+        fi
+    done
+
+    if (( status != 0 )); then
+        return "$status"
+    fi
+    printf 'audit and usage state sentinels untouched\n'
+}
+
+run_native_gate() {
+    cargo fmt --all --check
+    cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+    plant_state_sentinels
+    cargo test --workspace --all-features --locked
+    check_state_sentinels
+
+    RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
+    cargo dev generate-all --mode check
+
+    ensure_cargo_deny
+    cargo deny --all-features check
+}
+
+download_verified() {
+    local url="$1"
+    local expected="$2"
+    local archive="$3"
+
+    if [[ ! -f "$archive" ]]; then
+        curl --fail --location --silent --show-error --proto '=https' --tlsv1.2 \
+            --output "$archive" "$url"
+    fi
+    if ! printf '%s  %s\n' "$expected" "$archive" | sha256sum --check --strict --status -; then
+        printf 'checksum mismatch for %s\n' "$archive" >&2
+        rm -f -- "$archive"
+        return 1
+    fi
+}
+
+prepare_browser() {
+    local temp_root="${RUNNER_TEMP:-$ROOT/target}"
+    local browser_root="$temp_root/spacedeck-browser/$FIREFOX_VERSION-$GECKODRIVER_VERSION"
+    local firefox_archive="$browser_root/firefox-$FIREFOX_VERSION.tar.xz"
+    local geckodriver_archive="$browser_root/geckodriver-$GECKODRIVER_VERSION.tar.gz"
+    local firefox_url="https://ftp.mozilla.org/pub/firefox/releases/$FIREFOX_VERSION/linux-x86_64/en-US/firefox-$FIREFOX_VERSION.tar.xz"
+    local geckodriver_url="https://github.com/mozilla/geckodriver/releases/download/v$GECKODRIVER_VERSION/geckodriver-v$GECKODRIVER_VERSION-linux64.tar.gz"
+    local firefox_binary="$browser_root/firefox/firefox"
+    local geckodriver_binary="$browser_root/geckodriver"
+    local webdriver_json="$browser_root/webdriver.json"
+    local firefox_report geckodriver_report
+
+    mkdir -p "$browser_root"
+    download_verified "$firefox_url" "$FIREFOX_SHA256" "$firefox_archive"
+    download_verified "$geckodriver_url" "$GECKODRIVER_SHA256" "$geckodriver_archive"
+
+    rm -rf -- "$browser_root/firefox" "$browser_root/geckodriver"
+    tar -xJf "$firefox_archive" -C "$browser_root"
+    tar -xzf "$geckodriver_archive" -C "$browser_root"
+
+    firefox_report="$($firefox_binary --version)"
+    if [[ "$firefox_report" != "Mozilla Firefox $FIREFOX_VERSION" ]]; then
+        printf 'unexpected Firefox version: %s\n' "$firefox_report" >&2
+        return 1
+    fi
+    geckodriver_report="$($geckodriver_binary --version)"
+    if [[ "$geckodriver_report" != "geckodriver $GECKODRIVER_VERSION"* ]]; then
+        printf 'unexpected geckodriver version\n' >&2
+        return 1
+    fi
+
+    printf '{"moz:firefoxOptions":{"binary":"%s"}}\n' "$firefox_binary" > "$webdriver_json"
+    export GECKODRIVER="$geckodriver_binary"
+    export WASM_BINDGEN_TEST_WEBDRIVER_JSON="$webdriver_json"
+    printf 'browser: Firefox %s, geckodriver %s\n' "$FIREFOX_VERSION" "$GECKODRIVER_VERSION"
+}
+
+run_wasm_gate() {
+    cargo check -p spacedeck_core --target wasm32-unknown-unknown --no-default-features --locked
+    cargo check -p spacedeck_tui --target wasm32-unknown-unknown --no-default-features --locked
+    cargo check -p spacedeck_tui --target wasm32-unknown-unknown --no-default-features --features http --locked
+
+    ensure_wasm_bindgen
+    prepare_browser
+    cargo clippy -p spacedeck_cockpit --target wasm32-unknown-unknown --all-targets --locked -- -D warnings
+    cargo test -p spacedeck_cockpit --target wasm32-unknown-unknown --locked
+}
+
+case "${1:-all}" in
+    all)
+        run_native_gate
+        run_wasm_gate
+        ;;
+    native)
+        run_native_gate
+        ;;
+    wasm)
+        run_wasm_gate
+        ;;
+    wasm-bindgen)
+        ensure_wasm_bindgen
+        ;;
+    rustdoc)
+        RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
+        ;;
+    *)
+        printf 'usage: %s [all|native|wasm|wasm-bindgen|rustdoc]\n' "$0" >&2
+        exit 2
+        ;;
+esac

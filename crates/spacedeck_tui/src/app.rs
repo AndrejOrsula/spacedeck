@@ -19,11 +19,14 @@
 //! overlay does nothing. Where a letter recurs across views it keeps that
 //! view's sense, and the overlay says which.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::time::Duration;
 
 use crate::ops::{
-    ConfigHostRow, HistoryRow, JobDetail, JobRow, Listing, LogChunk, PlanRow, RunRow, SessionRow,
-    SetRow, SyncRow,
+    CancelRequest, ConfigHostRow, HistoryRow, JobDetail, JobRow, Listing, LogChunk, PlanRow,
+    ResumeRequest, RunRow, SessionRow, SetRow, SubmitRequest, SyncRequest, SyncRow, WakeRequest,
+    WatchControlId, WatchEvent, WatchKind, WatchLifecycle, WatchStartRequest,
 };
 use spacedeck::telemetry::HostSample;
 
@@ -150,6 +153,10 @@ pub enum Effect {
         host_set: String,
         /// The command, unchanged: a token is bound to these arguments.
         command: Vec<String>,
+        /// The directory submitted with the held request.
+        cwd: Option<String>,
+        /// Client environment names submitted with the held request.
+        env: Vec<String>,
         /// The token the face minted for exactly this call.
         plan_token: String,
     },
@@ -227,6 +234,30 @@ pub enum Effect {
         /// Whether to plan rather than transfer.
         plan: bool,
     },
+    /// Plan or start the selected profile's attached backend watch.
+    WatchStart {
+        /// Which configured profile to watch.
+        profile: String,
+        /// A host set narrowing the profile, if one was typed.
+        on: Option<String>,
+        /// Whether to ask for a preview rather than start the watcher.
+        plan: bool,
+    },
+    /// Plan or start supervision for a selected stored gang.
+    WatchGangStart {
+        /// Stored gang or manifest identity.
+        gang_id: String,
+        /// Host-set expression used to locate every admitted rank.
+        on: String,
+        /// Whether to ask for a preview rather than attach supervision.
+        plan: bool,
+    },
+    /// Renew the selected backend watch lease.
+    WatchHeartbeat,
+    /// Read the selected backend watch state and bounded events.
+    WatchStatus,
+    /// Stop or detach the selected backend watch.
+    WatchStop,
     /// Plan or queue a manifest.
     Submit {
         /// The manifest file.
@@ -284,6 +315,11 @@ pub enum ExecTarget {
         host: String,
         /// The session name.
         session: String,
+        /// The multiplexer the session was listed under, as the sessions view
+        /// spells it (`tmux`, `zellij`). Carried rather than re-discovered: the
+        /// row already knows, and attaching every session with zellij is how
+        /// `a` on a tmux row failed on the target.
+        backend: String,
     },
     /// `$EDITOR` on the configuration file.
     EditConfig,
@@ -300,6 +336,17 @@ pub enum ExecTarget {
         /// The job the text belongs to.
         job: String,
         /// The text itself, as the cockpit has it.
+        text: String,
+    },
+    /// A selected folded run result, written to a temporary file.
+    ///
+    /// Run output is deliberately separate from a job log. A run may have no
+    /// job id and several hosts may share one folded answer, so reusing the log
+    /// intent would make an editor label and future copy action ambiguous.
+    EditOutput {
+        /// The folded hosts that produced the answer.
+        hosts: String,
+        /// The answer text.
         text: String,
     },
 }
@@ -358,6 +405,8 @@ pub enum InputKind {
     SyncOn,
     /// The submit modal's idempotency token.
     SubmitToken,
+    /// Inline manifest text in the submit modal.
+    SubmitText,
     /// Search within the accumulated log text.
     LogSearch,
 }
@@ -397,6 +446,405 @@ pub enum Overlay {
     Submit,
 }
 
+/// The selection a request was started against.
+///
+/// A response can arrive after a cursor move, filter edit or view switch. The
+/// shared native and browser executors use this value to reject such a
+/// response before it can replace state belonging to a newer selection.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SelectionIdentity {
+    /// The visible screen.
+    pub view: View,
+    /// The active table filter.
+    pub filter: String,
+    /// The selected host, when the screen has one.
+    pub host: Option<String>,
+    /// The selected job, when the screen has one.
+    pub job: Option<String>,
+    /// The selected session, by host and name.
+    pub session: Option<(String, String)>,
+    /// The selected sync profile.
+    pub profile: Option<String>,
+    /// The selected sync profile's host-set narrowing.
+    pub sync_on: Option<String>,
+    /// The selected pending plan token.
+    pub plan: Option<String>,
+    /// The backend watch operation currently owned by this cockpit.
+    pub watch_operation: Option<String>,
+    /// The job whose log is open.
+    pub log_job: Option<String>,
+    /// The selected log stream.
+    pub log_stderr: bool,
+    /// The selected row indices. IDs are preferred, but the index protects
+    /// against two equal display values in a filtered fixture.
+    pub host_cursor: usize,
+    /// The selected job row index.
+    pub job_cursor: usize,
+    /// The selected session row index.
+    pub session_cursor: usize,
+    /// The selected profile row index.
+    pub profile_cursor: usize,
+    /// The selected result row index.
+    pub result_cursor: usize,
+    /// The selected configuration row index.
+    pub config_cursor: usize,
+    /// The configuration pane.
+    pub config_pane: usize,
+    /// Whether the jobs view includes finished rows.
+    pub jobs_all: bool,
+    /// The complete run form, when the run view is active.
+    pub run_form: Option<(String, String, String, String, RunField)>,
+    /// The submit modal's selected manifest and mutable options, when the jobs
+    /// view is active.
+    pub submit_form: Option<(usize, String, bool)>,
+    /// Whether the submit modal uses inline text rather than a file.
+    pub submit_text_mode: bool,
+    /// Inline manifest text currently being edited.
+    pub submit_text: String,
+    /// The text field currently being edited, including its uncommitted text.
+    ///
+    /// A plan started before a host-set or command edit must not be accepted
+    /// after the edit merely because the committed selection stayed put.
+    pub input: Option<Input>,
+    /// The overlay mode currently covering the view.
+    pub overlay: OverlayKind,
+}
+
+/// The part of an overlay that belongs in a request identity.
+///
+/// Overlay bodies can contain a large result or detail payload. Request
+/// fencing only needs to know whether the interaction mode changed, so this
+/// compact discriminant avoids copying that payload into every ticket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OverlayKind {
+    /// No overlay covers the view.
+    #[default]
+    None,
+    /// The key help pane.
+    Help,
+    /// A confirmation plan.
+    Confirm,
+    /// A read-only detail pane.
+    Detail,
+    /// The submit form.
+    Submit,
+}
+
+/// A request class with independent in-flight ownership.
+///
+/// Read refreshes and one user action can overlap. Keeping their ownership by
+/// class prevents an old fleet sweep from clearing an action marker or
+/// replacing a newer detail request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RequestKind {
+    /// Periodic refresh for the visible list.
+    Sweep,
+    /// A user initiated operation that can change state.
+    Action,
+    /// Fleet listing or telemetry.
+    Fleet,
+    /// Job listing.
+    Jobs,
+    /// Log slice.
+    Logs,
+    /// Session listing or peek.
+    Sessions,
+    /// Detail, history or plans read.
+    Detail,
+    /// Profile listing.
+    Profiles,
+}
+
+/// The identity captured when an operation starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestTicket {
+    /// Monotonic id within one cockpit.
+    pub id: u64,
+    /// The independently tracked request class.
+    pub kind: RequestKind,
+    /// The selection snapshot used by the request.
+    pub selection: SelectionIdentity,
+    /// Selection generation at start.
+    pub selection_generation: u64,
+    /// Completed mutation generation at start.
+    pub mutation_generation: u64,
+    /// Whether completion invalidates reads that started earlier.
+    pub mutating: bool,
+}
+
+/// Shared request fences for native and browser executors.
+#[derive(Debug, Default)]
+pub struct RequestState {
+    next_id: u64,
+    active: BTreeMap<RequestKind, RequestTicket>,
+    last_selection: Option<SelectionIdentity>,
+    selection_generation: u64,
+    mutation_generation: u64,
+}
+
+impl RequestState {
+    /// Records the selection currently visible to the face.
+    ///
+    /// Request starts call this implicitly, but a selection can move while a
+    /// request is waiting and then move back before its answer arrives. The
+    /// generation must remember that trip, or an old answer could look current
+    /// merely because the cursor happens to be back on the same row.
+    pub fn observe(&mut self, selection: SelectionIdentity) {
+        if self.last_selection.as_ref() != Some(&selection) {
+            self.selection_generation = self.selection_generation.saturating_add(1);
+            self.last_selection = Some(selection);
+        }
+    }
+
+    /// Starts one request and replaces an older request of the same class.
+    pub fn begin(
+        &mut self,
+        selection: SelectionIdentity,
+        kind: RequestKind,
+        mutating: bool,
+    ) -> RequestTicket {
+        self.observe(selection.clone());
+        self.next_id = self.next_id.saturating_add(1);
+        let ticket = RequestTicket {
+            id: self.next_id,
+            kind,
+            selection,
+            selection_generation: self.selection_generation,
+            mutation_generation: self.mutation_generation,
+            mutating,
+        };
+        self.active.insert(kind, ticket.clone());
+        ticket
+    }
+
+    /// Whether a response still owns its class and selection.
+    #[must_use]
+    pub fn accepts(&self, ticket: &RequestTicket, selection: &SelectionIdentity) -> bool {
+        self.active
+            .get(&ticket.kind)
+            .is_some_and(|active| active.id == ticket.id)
+            && ticket.selection == *selection
+            && ticket.selection_generation == self.selection_generation
+            && ticket.mutation_generation == self.mutation_generation
+    }
+
+    /// Finishes a request. Returns false when a newer request already owns it.
+    pub fn finish(&mut self, ticket: &RequestTicket, mutation_completed: bool) -> bool {
+        let owned = self
+            .active
+            .get(&ticket.kind)
+            .is_some_and(|active| active.id == ticket.id);
+        if !owned {
+            return false;
+        }
+        self.active.remove(&ticket.kind);
+        if mutation_completed && ticket.mutating {
+            self.mutation_generation = self.mutation_generation.saturating_add(1);
+        }
+        true
+    }
+
+    /// Whether any request is outstanding.
+    #[must_use]
+    pub fn busy(&self) -> bool {
+        !self.active.is_empty()
+    }
+
+    /// Whether an outstanding request may change something on the fleet.
+    ///
+    /// What quitting has to warn about: leaving while a read is in flight
+    /// loses a read, while leaving during a mutation leaves its outcome
+    /// unknown and its audit entry unwritten.
+    #[must_use]
+    pub fn mutation_in_flight(&self) -> bool {
+        self.active.values().any(|ticket| ticket.mutating)
+    }
+
+    /// Number of the last completed mutation.
+    #[must_use]
+    pub fn mutation_generation(&self) -> u64 {
+        self.mutation_generation
+    }
+
+    /// Number of the current selection observation.
+    #[must_use]
+    pub fn selection_generation(&self) -> u64 {
+        self.selection_generation
+    }
+
+    /// Active request classes, useful for a status or diagnostics view.
+    #[must_use]
+    pub fn active_kinds(&self) -> BTreeSet<RequestKind> {
+        self.active.keys().copied().collect()
+    }
+}
+
+/// A server minted confirmation attached to a visible plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmationMeta {
+    /// One shot token, when the backend supplied one.
+    pub plan_token: Option<String>,
+    /// Unix seconds when the token expires.
+    pub expires_at: Option<u64>,
+    /// Action the token authorises.
+    pub action: Option<String>,
+}
+
+/// The exact typed request represented by the confirmation on screen.
+///
+/// A plan token is bound to the request that produced it. Keeping that request
+/// beside the overlay lets either face confirm the canonical request instead of
+/// reconstructing one from display strings after the operator presses `y`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingPlan {
+    /// A manifest submission waiting for confirmation.
+    Submit(SubmitRequest),
+    /// A manifest resume waiting for confirmation.
+    Resume(ResumeRequest),
+    /// A sync profile waiting for confirmation.
+    Sync(SyncRequest),
+    /// A job cancellation waiting for confirmation.
+    Cancel(CancelRequest),
+    /// A host wake request waiting for confirmation.
+    Wake(WakeRequest),
+    /// A backend watch start waiting for confirmation.
+    Watch(WatchStartRequest),
+}
+
+/// Which face the cockpit is running in.
+///
+/// The key grammar is shared, but leaving is not: a terminal has a process to
+/// quit and Ctrl-C to abandon a request, while a browser tab has neither —
+/// closing it leaves and does not stop a request already on the server.
+/// The help overlay and the `q` sentence must say what is true on the
+/// face they are drawn on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Face {
+    /// The terminal cockpit, native or `--remote`.
+    #[default]
+    Terminal,
+    /// The browser cockpit.
+    Browser,
+}
+
+/// `q` in a browser tab, where there is nothing to quit.
+pub const BROWSER_QUIT: &str = "nothing to quit in a browser tab: close the tab to leave";
+
+/// `q` in a browser tab while a request that changes something is out.
+pub const BROWSER_QUIT_IN_FLIGHT: &str = "a request that changes something is still out: \
+     its answer will show here; closing the tab does not stop it on the server";
+
+/// A typed plan as a person reads it: the backend's summary and the hosts.
+///
+/// Not the plan's `next_step`: that is the server's instruction to callers
+/// ("call wake again with `plan_token`"), and the overlay a person reads it in
+/// already says `y` goes ahead. One helper for every face, so the terminal,
+/// `tui --remote` and the browser show the same plan.
+#[must_use]
+pub fn plan_text(summary: &str, hosts: &[String]) -> String {
+    format!(
+        "{summary}\n\nhost(s): {}",
+        if hosts.is_empty() {
+            "(none)".to_owned()
+        } else {
+            hosts.join(", ")
+        }
+    )
+}
+
+/// A run's closing status line, as every face writes it.
+///
+/// The CLI's counts, then how many answers folded. Shared by the live stream,
+/// the whole-run path of `tui --remote` and the browser, which used to write
+/// three different sentences for the same outcome.
+#[must_use]
+pub fn run_closing_line(summary: &spacedeck::contract::Summary, distinct: usize) -> String {
+    let cancelled = if summary.cancelled == 0 {
+        String::new()
+    } else {
+        format!(", {} cancelled", summary.cancelled)
+    };
+    format!(
+        "{} host(s): {} ok, {} failed, {} unreachable{cancelled} — {distinct} distinct answer(s)",
+        summary.total, summary.ok, summary.failed, summary.unreachable
+    )
+}
+
+/// The concrete hosts a fold label names (`hang,node[1-3]`).
+fn label_hosts(label: &str) -> Vec<String> {
+    // The commas inside brackets belong to a range.
+    let mut depth = 0usize;
+    label
+        .split(|character| {
+            match character {
+                '[' => depth += 1,
+                ']' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            character == ',' && depth == 0
+        })
+        .flat_map(|part| {
+            spacedeck::hostset::expand_rangeset(part).unwrap_or_else(|_| vec![part.to_owned()])
+        })
+        .collect()
+}
+
+/// Why one host of a run did not answer with an exit code.
+///
+/// Kept beside the folded rows rather than inside [`RunRow`]: the row is the
+/// shape every data source already builds, and what the cockpit needs to add
+/// is a per-host fact the live stream carries — so a host that was
+/// never reached reads as `unreachable` and its reason, not as a run that
+/// printed nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostOutcome {
+    /// The outcome class the stream reported.
+    pub status: spacedeck::contract::HostStatus,
+    /// The reason, when the source sent one.
+    pub error: Option<String>,
+}
+
+/// The word a run row shows for a host outcome class.
+#[must_use]
+pub fn status_word(status: spacedeck::contract::HostStatus) -> &'static str {
+    use spacedeck::contract::HostStatus;
+    match status {
+        HostStatus::Ok => "ok",
+        HostStatus::Failed => "failed",
+        HostStatus::Unreachable => "unreachable",
+        HostStatus::Cancelled => "cancelled",
+    }
+}
+
+/// The verbs the `:` line accepts, with the arguments each one takes.
+///
+/// The one list both the unknown-verb refusal and `:help` print, so the
+/// sentence that says what the line accepts cannot drift from the parser.
+pub const COMMAND_VERBS: [(&str, &str); 16] = [
+    (
+        "run",
+        "run <set> -- <cmd…>  [--on <set>] [--cwd <dir>] [--env <NAME>]",
+    ),
+    ("status", "re-read the fleet"),
+    ("gpus", "re-read the fleet"),
+    ("ping", "ping [<host>]"),
+    ("jobs", "re-read the job table"),
+    ("job", "job <id>: one job's record"),
+    ("cancel", "cancel <id>, after confirming"),
+    ("sessions", "re-read the session list"),
+    ("history", "re-read the audit history"),
+    ("sync", "sync <profile> [--on <set>]: plan it"),
+    ("resume", "resume <manifest-id>: plan it"),
+    ("shell", "shell <host>"),
+    ("submit", "submit <file> [--on <set>]: plan it"),
+    ("config", "re-read the configuration and plan tokens"),
+    ("plans", "re-read the pending plan tokens"),
+    ("help", "this list"),
+];
+
+/// Parsed arguments for the command-line run escape hatch.
+type ParsedRun = (String, Vec<String>, Option<String>, Vec<String>);
+
 /// The whole cockpit.
 // Each flag is an independent thing an operator toggled — follow, stderr,
 // GPU-only, free-slots, group-by-manifest, all-jobs, busy, quit. Folding them
@@ -433,6 +881,11 @@ pub struct App {
     pub gpus_only: bool,
     /// Which column the fleet table sorts by.
     pub sort_by: usize,
+    /// Whether rows with identical telemetry are expanded to one host each.
+    ///
+    /// The cursor always remains indexed by concrete hosts, so folding is a
+    /// presentation choice and never changes which host an action targets.
+    pub fleet_unfolded: bool,
     /// The wall clock, in milliseconds since the Unix epoch, as the face
     /// driving this app last knew it.
     ///
@@ -453,16 +906,42 @@ pub struct App {
     pub profiles: Vec<SyncRow>,
     /// Selected sync profile.
     pub profile_cursor: usize,
+    /// Optional host-set narrowing for the selected sync profile.
+    pub sync_on: Option<String>,
     /// Profiles the cockpit is watching, by name.
     ///
-    /// The watcher lives in this process and ends with it, which the row says.
+    /// Kept for compatibility with older callers. New code must use a backend
+    /// watch operation and report its lifecycle through `sync_state`; this
+    /// list is never changed by the shared key handler.
     pub watching: Vec<String>,
+    /// Last known backend state per sync profile.
+    pub sync_state: BTreeMap<String, String>,
+    /// Public operation identity of the active sync watch, if any.
+    pub watch_operation: Option<String>,
+    /// Private caller identity retained for watch control requests.
+    pub watch_control_id: Option<WatchControlId>,
+    /// Kind of the active watch.
+    pub watch_kind: Option<WatchKind>,
+    /// Last lifecycle reported by the backend.
+    pub watch_lifecycle: Option<WatchLifecycle>,
+    /// Safe summary returned at admission.
+    pub watch_summary: Option<String>,
+    /// Gang identity of the active watch, when it supervises a gang.
+    pub watch_gang_id: Option<String>,
+    /// Bounded progress events returned by the backend.
+    pub watch_events: Vec<WatchEvent>,
+    /// Number of events discarded by the backend's bounded history.
+    pub watch_dropped_events: u64,
     /// The last fan-out's folded answers.
     pub run_results: Vec<RunRow>,
     /// A run in progress, arriving line by line.
     pub live: Option<crate::ops::LiveRun>,
     /// Each host's answer so far, while a live run is in progress.
     pub live_partial: BTreeMap<String, spacedeck::contract::HostResult>,
+    /// Hosts of the live run that have sent their `host_done`.
+    pub live_done: BTreeSet<String>,
+    /// How many hosts the live run was started on, when the executor knows.
+    pub live_hosts: Option<usize>,
     /// Rows marked for the side-by-side diff.
     pub diff_marks: Vec<usize>,
     /// Selected row in the results table.
@@ -473,6 +952,10 @@ pub struct App {
     pub history_cursor: Option<usize>,
     /// The last command that was run, for `!`.
     pub last_run: Option<(String, Vec<String>)>,
+    /// Working directory carried by the last run, for an exact `!` replay.
+    last_run_cwd: Option<String>,
+    /// Environment names carried by the last run, for an exact `!` replay.
+    last_run_env: Vec<String>,
     /// Sessions across the fleet.
     pub sessions: Vec<SessionRow>,
     /// Selected session.
@@ -567,8 +1050,112 @@ pub struct App {
     pub confirmed: bool,
     /// The session `enter` last peeked at, so `w` has something to re-peek.
     pub last_peek: Option<(String, String)>,
+    /// Request fences shared by native and browser executors.
+    pub request_state: RequestState,
+    /// Unix milliseconds at which the next scheduled refresh is due.
+    pub refresh_deadline_ms: Option<u64>,
+    /// Refresh interval shown by the status line, in milliseconds.
+    pub refresh_interval_ms: u64,
+    /// Current line anchor in the log, zero based.
+    pub log_cursor: usize,
+    /// Remote path for the selected log, when the backend reports one.
+    pub log_remote_path: Option<String>,
+    /// Result line associated with the selected job, when known.
+    pub log_result_line: Option<String>,
+    /// Whether the submit flow asks the backend to drain to completion.
+    ///
+    /// The existing `FleetOps` compatibility method has no drain argument;
+    /// the field keeps the user's choice visible until the typed backend seam
+    /// carries it. The executor must not claim that a non supporting backend
+    /// drained anything.
+    pub submit_drain: bool,
+    /// Whether the submit modal is editing inline text instead of a native file.
+    pub submit_text_mode: bool,
+    /// Inline manifest text held by the submit modal.
+    pub submit_text: String,
+    /// Lines returned by a typed submit plan, ready to display in the modal.
+    pub submit_plan_lines: Vec<String>,
+    /// Token returned by a typed submit plan.
+    pub submit_plan_token: Option<String>,
+    /// Expiry returned by a typed submit plan, as Unix seconds.
+    pub submit_plan_expires_at: Option<u64>,
+    /// Server-owned metadata for the confirmation currently on screen.
+    pub confirmation: Option<ConfirmationMeta>,
+    /// The canonical typed request retained for the confirmation on screen.
+    ///
+    /// This is consumed by the executor after `y`; it is never serialized or
+    /// sent to the renderer. A changed native manifest therefore keeps its
+    /// content identity from the preview, and an HTTP token stays bound to the
+    /// exact request it authorizes.
+    pub pending_plan: Option<PendingPlan>,
+    /// First wrapped line shown by the confirmation preview.
+    ///
+    /// The renderer applies this to the current modal viewport. Keeping the
+    /// requested offset here lets arrow and pager keys work without coupling
+    /// the state machine to a terminal size.
+    pub confirmation_scroll: usize,
+    /// The request owning a live native run, while its stream is being folded.
+    ///
+    /// A live stream has no awaitable future to sit in the event loop's action
+    /// slot. Keeping its ticket here gives it the same mutation fence as a
+    /// one shot run, and prevents another action from clearing its busy state.
+    live_ticket: Option<RequestTicket>,
     /// Set when the cockpit should exit.
     pub quit: bool,
+    /// The face this cockpit is drawn on; set once by the face at start.
+    pub face: Face,
+    /// Set by a `q` pressed while a mutation was in flight, so that a second
+    /// `q` is what leaves.
+    ///
+    /// Quitting mid-mutation used to exit 0 without a word while the remote
+    /// side might still be changing things — the very case the Ctrl-C
+    /// abandonment sentence exists for.
+    pub quit_armed: bool,
+    /// Whether the quit that ended the cockpit abandoned a mutation, so the
+    /// face can repeat the warning where it survives the closed screen.
+    pub quit_abandoned: bool,
+    /// The last failure, kept on the status line until the next key press.
+    ///
+    /// A refresh that lands a second later writes its summary to `status`;
+    /// before this, that summary replaced the only explanation of a refused
+    /// action before a slow reader (or a phone below the fold) had seen it.
+    pub failure: Option<String>,
+    /// Per host, why the last run's hosts that did not run failed.
+    pub run_outcomes: BTreeMap<String, HostOutcome>,
+    /// Whether closing the help overlay returns to the submit modal it was
+    /// opened from, so `?` inside the modal is a look, not an exit.
+    pub help_returns_to_submit: bool,
+    /// First line of the help or detail overlay on screen.
+    ///
+    /// Reset when the overlay closes, and deliberately not when a detail is
+    /// replaced: a watched peek re-reads under the same scroll position.
+    pub help_scroll: usize,
+    /// Why a view's listing could not be read, while nothing replaced it.
+    ///
+    /// An empty table under a failed read is not "no jobs": it is "could not
+    /// ask", and the placeholder has to say which.
+    pub load_errors: BTreeMap<View, String>,
+    /// Whether any fleet snapshot has arrived.
+    pub fleet_loaded: bool,
+    /// Whether any job listing has arrived.
+    pub jobs_loaded: bool,
+    /// Whether any session listing has arrived.
+    pub sessions_loaded: bool,
+    /// Hosts that did not answer the last job listing.
+    pub jobs_unreachable: usize,
+    /// Hosts that did not answer the last session listing.
+    pub sessions_unreachable: usize,
+    /// The inventory's host names, when the data source can read them, so the
+    /// first frame lists the fleet as probing rather than as nothing.
+    pub expected_hosts: Vec<String>,
+    /// The last completed transfer per sync profile, for its state column
+    /// and `d`.
+    pub sync_results: BTreeMap<String, crate::ops::SyncAnswer>,
+    /// Whether an open session peek is re-read on the refresh interval.
+    ///
+    /// Its own flag, not `follow`: pausing a peek used to pause the log
+    /// follow on another tab, because both keys toggled one boolean.
+    pub repeek: bool,
 }
 
 /// The status line for a jobs listing.
@@ -620,18 +1207,344 @@ impl App {
             run_hosts: "@all".to_owned(),
             follow: true,
             autoconfirm_max_hosts: 2,
+            refresh_interval_ms: 5_000,
             // True until a data source says otherwise, which only the HTTP one
             // does: the cockpit's ordinary case is the machine holding the keys.
             inventory_is_readable: true,
             status: "loading".to_owned(),
+            repeek: true,
             ..Self::default()
         }
     }
 
     /// Reports a failure on the status line.
+    ///
+    /// The failure stays on screen until the next key press, whatever a
+    /// refresh writes to `status` in the meantime.
     pub fn fail(&mut self, message: impl Into<String>) {
-        self.status = message.into();
+        let message = message.into();
+        self.failure = Some(message.clone());
+        self.status = message;
         self.alarm = true;
+    }
+
+    /// Records that a view's listing could not be read.
+    ///
+    /// The failure goes on the status line as any other, and is also kept
+    /// against the view so an empty table can say it could not ask rather
+    /// than that there is nothing.
+    ///
+    /// A failure the operator has not yet seen stays the kept failure: a
+    /// background refresh that fails every interval (a fleet with every host
+    /// down) used to replace a refused submit's reason within one interval.
+    /// The refresh error then shows after it as `now: …`, and against its view.
+    pub fn load_failed(&mut self, view: View, message: impl Into<String>) {
+        let message = message.into();
+        self.load_errors.insert(view, message.clone());
+        if self.failure.is_some() {
+            self.status = message;
+            self.alarm = true;
+        } else {
+            self.fail(message);
+        }
+    }
+
+    /// Whether a mutation, a live run included, is outstanding.
+    #[must_use]
+    pub fn mutation_in_flight(&self) -> bool {
+        self.live.is_some() || self.request_state.mutation_in_flight()
+    }
+
+    /// Whether the visible view re-reads itself on the refresh timer.
+    ///
+    /// The countdown is shown only where it means something: on Run, Sync or
+    /// Config it used to count down to a refresh that never happens there.
+    #[must_use]
+    pub fn view_refreshes(&self) -> bool {
+        match self.view {
+            View::Fleet | View::Jobs | View::Sessions => true,
+            View::Logs => self.follow && self.log_job.is_some(),
+            View::Run | View::Sync | View::Config => false,
+        }
+    }
+
+    /// Captures the current selection for a request fence.
+    #[must_use]
+    pub fn selection_identity(&self) -> SelectionIdentity {
+        // A fleet refresh and a jobs refresh may overlap. Including every
+        // cursor in every identity made the fleet answer stale as soon as the
+        // jobs answer populated a previously empty hidden table. Keep row
+        // identity scoped to the view that owns it, while retaining the form
+        // and interaction state that can change what an in-flight action
+        // means.
+        let mut identity = SelectionIdentity {
+            view: self.view,
+            filter: self.filter.clone(),
+            input: self.input.clone(),
+            overlay: match self.overlay {
+                Overlay::None => OverlayKind::None,
+                Overlay::Help => OverlayKind::Help,
+                Overlay::Confirm { .. } => OverlayKind::Confirm,
+                Overlay::Detail { .. } => OverlayKind::Detail,
+                Overlay::Submit => OverlayKind::Submit,
+            },
+            ..SelectionIdentity::default()
+        };
+        match self.view {
+            View::Fleet => {
+                identity.host = self.selected_host().map(|host| host.host.clone());
+                identity.host_cursor = self.host_cursor;
+            }
+            View::Jobs => {
+                identity.job = self.selected_job().map(|job| job.id.clone());
+                identity.job_cursor = self.job_cursor;
+                identity.jobs_all = self.jobs_all;
+                identity.submit_form = matches!(self.overlay, Overlay::Submit).then(|| {
+                    (
+                        self.manifest_cursor,
+                        self.submit_token.clone(),
+                        self.submit_drain,
+                    )
+                });
+                identity.submit_text_mode = self.submit_text_mode;
+                identity.submit_text.clone_from(&self.submit_text);
+            }
+            View::Logs => {
+                identity.log_job.clone_from(&self.log_job);
+                identity.log_stderr = self.log_stderr;
+            }
+            View::Run => {
+                identity.result_cursor = self.result_cursor;
+                identity.run_form = Some((
+                    self.run_hosts.clone(),
+                    self.run_command.clone(),
+                    self.run_cwd.clone(),
+                    self.run_env.clone(),
+                    self.run_field,
+                ));
+            }
+            View::Sync => {
+                identity.profile = self.selected_profile().map(|profile| profile.name.clone());
+                identity.profile_cursor = self.profile_cursor;
+                identity.sync_on.clone_from(&self.sync_on);
+                identity.watch_operation.clone_from(&self.watch_operation);
+            }
+            View::Sessions => {
+                identity.session = self
+                    .selected_session()
+                    .map(|session| (session.host.clone(), session.name.clone()));
+                identity.session_cursor = self.session_cursor;
+            }
+            View::Config => {
+                identity.plan = self
+                    .config_plans
+                    .get(self.config_cursor)
+                    .map(|plan| plan.token.clone());
+                identity.config_cursor = self.config_cursor;
+                identity.config_pane = self.config_pane;
+            }
+        }
+        identity
+    }
+
+    /// Starts a request and synchronises the compatibility busy marker.
+    pub fn begin_request(&mut self, kind: RequestKind, mutating: bool) -> RequestTicket {
+        let ticket = self
+            .request_state
+            .begin(self.selection_identity(), kind, mutating);
+        self.busy = true;
+        ticket
+    }
+
+    /// Records a selection change even when no request starts at that key.
+    ///
+    /// This is what makes a move away and back distinguishable from no move at
+    /// all while an older answer is in flight.
+    pub fn observe_selection(&mut self) {
+        self.request_state.observe(self.selection_identity());
+    }
+
+    /// Checks that a response still belongs to the current request and view.
+    #[must_use]
+    pub fn accepts_request(&self, ticket: &RequestTicket) -> bool {
+        self.request_state
+            .accepts(ticket, &self.selection_identity())
+    }
+
+    /// Completes a request and invalidates older reads after a mutation.
+    pub fn finish_request(&mut self, ticket: &RequestTicket, mutation_completed: bool) -> bool {
+        self.observe_selection();
+        let accepted = self.request_state.finish(ticket, mutation_completed);
+        self.busy = self.request_state.busy() || self.live.is_some();
+        accepted
+    }
+
+    /// Whether any tracked request or live stream is outstanding.
+    #[must_use]
+    pub fn requests_busy(&self) -> bool {
+        self.request_state.busy() || self.live.is_some() || self.busy
+    }
+
+    /// Schedules the next data refresh from a supplied clock.
+    pub fn schedule_refresh(&mut self, now_ms: u64, interval: Duration) {
+        self.now_ms = Some(now_ms);
+        let millis = u64::try_from(interval.as_millis()).unwrap_or(u64::MAX);
+        self.refresh_interval_ms = millis;
+        self.refresh_deadline_ms = Some(now_ms.saturating_add(millis));
+    }
+
+    /// Returns seconds until the next refresh, rounded up for display.
+    #[must_use]
+    pub fn refresh_countdown_secs(&self) -> Option<u64> {
+        let now = self.now_ms?;
+        let due = self.refresh_deadline_ms?;
+        let remaining = due.saturating_sub(now);
+        Some(remaining.saturating_add(999) / 1000)
+    }
+
+    /// Adds a typed server plan to the submit modal.
+    pub fn show_submit_plan(
+        &mut self,
+        lines: Vec<String>,
+        token: Option<String>,
+        expires_at: Option<u64>,
+    ) {
+        self.submit_plan_lines = lines;
+        self.submit_plan_token.clone_from(&token);
+        self.submit_plan_expires_at = expires_at;
+        self.confirmation = Some(ConfirmationMeta {
+            plan_token: token,
+            expires_at,
+            action: Some("submit".to_owned()),
+        });
+    }
+
+    /// Retains the canonical request that a typed plan authorizes.
+    pub fn set_pending_plan(&mut self, plan: PendingPlan) {
+        self.pending_plan = Some(plan);
+    }
+
+    /// Takes a retained submit request, when the pending plan has that kind.
+    pub fn take_pending_submit(&mut self) -> Option<SubmitRequest> {
+        match self.pending_plan.take() {
+            Some(PendingPlan::Submit(request)) => Some(request),
+            Some(other) => {
+                self.pending_plan = Some(other);
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Takes a retained resume request, when the pending plan has that kind.
+    pub fn take_pending_resume(&mut self) -> Option<ResumeRequest> {
+        match self.pending_plan.take() {
+            Some(PendingPlan::Resume(request)) => Some(request),
+            Some(other) => {
+                self.pending_plan = Some(other);
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Takes a retained sync request, when the pending plan has that kind.
+    pub fn take_pending_sync(&mut self) -> Option<SyncRequest> {
+        match self.pending_plan.take() {
+            Some(PendingPlan::Sync(request)) => Some(request),
+            Some(other) => {
+                self.pending_plan = Some(other);
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Takes a retained cancellation request, when the pending plan has that kind.
+    pub fn take_pending_cancel(&mut self) -> Option<CancelRequest> {
+        match self.pending_plan.take() {
+            Some(PendingPlan::Cancel(request)) => Some(request),
+            Some(other) => {
+                self.pending_plan = Some(other);
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Takes a retained wake request, when the pending plan has that kind.
+    pub fn take_pending_wake(&mut self) -> Option<WakeRequest> {
+        match self.pending_plan.take() {
+            Some(PendingPlan::Wake(request)) => Some(request),
+            Some(other) => {
+                self.pending_plan = Some(other);
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Takes a retained watch request, when the pending plan has that kind.
+    pub fn take_pending_watch(&mut self) -> Option<WatchStartRequest> {
+        match self.pending_plan.take() {
+            Some(PendingPlan::Watch(request)) => Some(request),
+            Some(other) => {
+                self.pending_plan = Some(other);
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Installs a confirmation returned by a typed backend.
+    pub fn show_confirmation(
+        &mut self,
+        plan: String,
+        then: Effect,
+        plan_token: Option<String>,
+        expires_at: Option<u64>,
+        action: Option<String>,
+    ) {
+        self.confirmation_scroll = 0;
+        // Whatever was being waited for ("asking for a wake plan") has come.
+        if self.failure.is_none() {
+            self.status.clear();
+        }
+        self.overlay = Overlay::Confirm {
+            plan,
+            then: Box::new(then),
+        };
+        self.confirmation = Some(ConfirmationMeta {
+            plan_token,
+            expires_at,
+            action,
+        });
+    }
+
+    fn clear_confirmation(&mut self) {
+        self.overlay = Overlay::None;
+        self.confirmation = None;
+        self.confirmation_scroll = 0;
+        self.pending_plan = None;
+        self.submit_plan_lines.clear();
+        self.submit_plan_token = None;
+        self.submit_plan_expires_at = None;
+    }
+
+    /// Dismisses the modal while retaining its canonical request for the
+    /// executor that is about to send the approved effect.
+    fn dismiss_confirmation(&mut self) {
+        self.overlay = Overlay::None;
+        self.confirmation = None;
+        self.confirmation_scroll = 0;
+    }
+
+    fn confirmation_expired(&self) -> bool {
+        self.confirmation
+            .as_ref()
+            .and_then(|meta| meta.expires_at)
+            .zip(self.now_ms)
+            .is_some_and(|(expires, now)| now / 1000 >= expires)
     }
 
     /// The job under the cursor.
@@ -695,6 +1608,7 @@ impl App {
                     || self.matches(&j.host)
                     || j.tag.as_deref().is_some_and(|t| self.matches(t))
                     || j.manifest.as_deref().is_some_and(|m| self.matches(m))
+                    || j.gang.as_deref().is_some_and(|gang| self.matches(gang))
                     || self.matches(&j.status.to_string())
             })
             .collect()
@@ -723,16 +1637,29 @@ impl App {
     /// underneath. `y` is what turns it back into an effect.
     pub fn on_key(&mut self, key: Key) -> Effect {
         self.alarm = false;
-        match self.dispatch(key) {
+        // A key press is the acknowledgement a kept failure waits for.
+        self.failure = None;
+        // Only an immediately repeated `q` confirms a quit; anything else
+        // pressed in between takes the warning back.
+        let quit_armed = std::mem::take(&mut self.quit_armed);
+        if quit_armed && key != Key::Char('q') {
+            // The warning is taken back, so its sentence goes too.
+            self.status.clear();
+        }
+        let effect = match self.dispatch(key, quit_armed) {
             Effect::Confirm { plan, then } => {
+                self.confirmation = None;
+                self.confirmation_scroll = 0;
                 self.overlay = Overlay::Confirm { plan, then };
                 Effect::None
             }
             other => other,
-        }
+        };
+        self.observe_selection();
+        effect
     }
 
-    fn dispatch(&mut self, key: Key) -> Effect {
+    fn dispatch(&mut self, key: Key, quit_armed: bool) -> Effect {
         // A text field owns every printable key while it has focus, and nothing
         // else does. This is the one place that decides it.
         if self.input.is_some() {
@@ -742,24 +1669,53 @@ impl App {
             return self.overlay_key(key);
         }
         match key {
+            Key::Char('q') if self.face == Face::Browser => {
+                self.fail(if self.mutation_in_flight() {
+                    BROWSER_QUIT_IN_FLIGHT
+                } else {
+                    BROWSER_QUIT
+                });
+                Effect::None
+            }
             Key::Char('q') => {
+                if self.mutation_in_flight() && !quit_armed {
+                    self.quit_armed = true;
+                    self.fail(
+                        "an action is still running: q again quits and leaves its outcome \
+                         unknown; ctrl-c abandons it and stays",
+                    );
+                    return Effect::None;
+                }
+                self.quit_abandoned = self.mutation_in_flight();
                 self.quit = true;
                 Effect::Quit
             }
             Key::Esc => {
-                // Esc clears the filter before it means anything else: a table
-                // that is still filtered after the operator pressed Escape is a
-                // table that hides rows nobody asked it to hide.
+                // Esc clears and closes; it never quits. Quitting on Esc made
+                // "close the overlay, then press Esc once more to be sure" a
+                // way out of the cockpit, because the first Esc closed the
+                // overlay and the second found nothing left to close.
                 if self.filter.is_empty() {
-                    self.quit = true;
-                    return Effect::Quit;
+                    match self.face {
+                        Face::Terminal => "nothing to close — q quits",
+                        Face::Browser => "nothing to close",
+                    }
+                    .clone_into(&mut self.status);
+                    return Effect::None;
                 }
                 self.filter.clear();
                 self.clamp_cursors();
                 Effect::None
             }
             Key::Char('?') => {
+                self.help_scroll = 0;
                 self.overlay = Overlay::Help;
+                Effect::None
+            }
+            // Only the tables that have rows to hide take a filter. On Run,
+            // Sync and Config `/` used to open a field that filtered nothing
+            // and said so nowhere.
+            Key::Char('/') if matches!(self.view, View::Run | View::Sync | View::Config) => {
                 Effect::None
             }
             Key::Char('/') => {
@@ -787,18 +1743,11 @@ impl App {
                 }
                 None => Effect::None,
             },
-            Key::Tab => {
-                self.view = self.view.next();
-                self.on_enter_view()
-            }
-            Key::BackTab => {
-                self.view = self.view.previous();
-                self.on_enter_view()
-            }
+            Key::Tab => self.switch_view(self.view.next()),
+            Key::BackTab => self.switch_view(self.view.previous()),
             Key::Char(digit @ '1'..='7') => {
                 let index = digit as usize - '1' as usize;
-                self.view = View::ALL[index];
-                self.on_enter_view()
+                self.switch_view(View::ALL[index])
             }
             Key::Down | Key::Char('j') => {
                 self.move_cursor(1);
@@ -806,6 +1755,13 @@ impl App {
             }
             Key::Up | Key::Char('k') => {
                 self.move_cursor(-1);
+                Effect::None
+            }
+            Key::Char('r') if self.view == View::Sync && self.watch_operation.is_none() => {
+                // Said rather than silently ignored: `r` is listed on every
+                // view, and on this one there is nothing behind it to re-read.
+                "sync profiles are read from the configuration at start; nothing to re-read"
+                    .clone_into(&mut self.status);
                 Effect::None
             }
             Key::Char('r') => self.on_enter_view(),
@@ -894,13 +1850,28 @@ impl App {
                 self.sort_by = (self.sort_by + 1) % 4;
                 Effect::None
             }
+            Key::Char('u') => {
+                self.fleet_unfolded = !self.fleet_unfolded;
+                if self.fleet_unfolded {
+                    "fleet rows unfolded"
+                } else {
+                    "identical fleet rows folded"
+                }
+                .clone_into(&mut self.status);
+                Effect::None
+            }
             // Confirmed whatever the count, as `c` is: a key pressed
-            // on the wrong row must not put a packet on the wire.
+            // on the wrong row must not put a packet on the wire. The
+            // confirmation is the backend's plan rather than a sentence made
+            // up here: the executor sends this first as a plan request, so a
+            // host without a `mac` is refused before anything asks "wake it?",
+            // and the plan names the concrete host even under a folded row.
             Key::Char('W') => match self.selected_host().map(|h| h.host.clone()) {
-                Some(host) => Effect::Confirm {
-                    plan: format!("wake {host}: send a magic packet to it"),
-                    then: Box::new(Effect::Wake { host }),
-                },
+                Some(host) => {
+                    self.pending_plan = None;
+                    self.status = format!("asking for a wake plan for {host}");
+                    Effect::Wake { host }
+                }
                 None => Effect::None,
             },
             Key::Char('i') => Effect::IdleGpus,
@@ -929,6 +1900,30 @@ impl App {
                 },
                 None => Effect::None,
             },
+            Key::Char('w') => {
+                let Some(gang_id) = self.selected_job().and_then(|job| job.gang.clone()) else {
+                    "selected job has no gang to watch".clone_into(&mut self.status);
+                    return Effect::None;
+                };
+                if self.watch_operation.is_some()
+                    && self.watch_lifecycle.is_some_and(WatchLifecycle::attached)
+                {
+                    if self.watch_kind == Some(WatchKind::Gang)
+                        && self.watch_gang_id.as_deref() == Some(gang_id.as_str())
+                    {
+                        return Effect::WatchStop;
+                    }
+                    "another watch is active; stop it before watching this gang"
+                        .clone_into(&mut self.status);
+                    return Effect::None;
+                }
+                self.clear_watch_state();
+                Effect::WatchGangStart {
+                    gang_id,
+                    on: "@all".to_owned(),
+                    plan: true,
+                }
+            }
             // The ledger, as a panel under the table. A toggle for the same
             // reason the self-check is one.
             Key::Char('L') => {
@@ -968,16 +1963,59 @@ impl App {
             Key::Char('n') => {
                 self.overlay = Overlay::Submit;
                 self.manifest_cursor = 0;
-                Effect::None
+                self.submit_plan_lines.clear();
+                self.submit_plan_token = None;
+                self.submit_plan_expires_at = None;
+                self.confirmation = None;
+                self.pending_plan = None;
+                // Refresh the audit-backed ordering while the picker opens.
+                // The native file list is already present, so a history
+                // failure can leave it usable; a stale history read must not
+                // block the modal itself.
+                Effect::History
             }
             _ => Effect::None,
         }
     }
 
+    /// Drops a terminal watch handle before a fresh plan mints a new control
+    /// identity. A completed or detached operation remains visible until the
+    /// operator asks for another one, but its credentials must never be reused.
+    fn clear_watch_state(&mut self) {
+        self.watch_operation = None;
+        self.watch_control_id = None;
+        self.watch_kind = None;
+        self.watch_gang_id = None;
+        self.watch_lifecycle = None;
+        self.watch_summary = None;
+        self.watch_events.clear();
+        self.watch_dropped_events = 0;
+    }
+
     fn logs_key(&mut self, key: Key) -> Effect {
         match key {
+            // `less`'s useful navigation is line based here. Search moves to
+            // the next matching source line and wraps, while g/G give an
+            // explicit start/end anchor and stop follow mode.
+            Key::Char('n') => self.next_log_match(1),
+            Key::Char('N') => self.next_log_match(-1),
+            Key::Char('g') => {
+                self.follow = false;
+                self.log_cursor = 0;
+                "log start".clone_into(&mut self.status);
+                Effect::None
+            }
+            Key::Char('G') => {
+                self.follow = false;
+                self.log_cursor = self.log_lines().len().saturating_sub(1);
+                "log end".clone_into(&mut self.status);
+                Effect::None
+            }
             Key::Char('f') => {
                 self.follow = !self.follow;
+                if self.follow {
+                    self.log_cursor = self.log_lines().len().saturating_sub(1);
+                }
                 if self.follow { "following" } else { "paused" }.clone_into(&mut self.status);
                 Effect::None
             }
@@ -988,6 +2026,7 @@ impl App {
                 self.log_stderr = !self.log_stderr;
                 self.log_text.clear();
                 self.log_offset = 0;
+                self.log_cursor = 0;
                 if self.log_stderr { "stderr" } else { "stdout" }.clone_into(&mut self.status);
                 Effect::FetchLogs
             }
@@ -1003,8 +2042,73 @@ impl App {
                 },
                 None => Effect::None,
             },
+            Key::Char('Y') => {
+                if let Some(path) = &self.log_remote_path {
+                    self.status = format!("copied remote path {path}");
+                    Effect::Yank(path.clone())
+                } else {
+                    "remote log path unavailable; lowercase y copies the job id"
+                        .clone_into(&mut self.status);
+                    Effect::None
+                }
+            }
             _ => Effect::None,
         }
+    }
+
+    /// The source lines currently held in the log buffer.
+    fn log_lines(&self) -> Vec<&str> {
+        self.log_text.lines().collect()
+    }
+
+    /// Moves to the next or previous search hit, with a visible empty-search
+    /// explanation instead of treating every line as a match.
+    fn next_log_match(&mut self, direction: isize) -> Effect {
+        if self.log_search.is_empty() {
+            "search first with /".clone_into(&mut self.status);
+            return Effect::None;
+        }
+        let lines = self.log_lines();
+        let needle = self.log_search.to_lowercase();
+        let hits: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.to_lowercase().contains(&needle))
+            .map(|(index, _)| index)
+            .collect();
+        let Some(&first) = hits.first() else {
+            self.status = format!("no line matches {:?}", self.log_search);
+            return Effect::None;
+        };
+        let current = self.log_cursor;
+        let next = if direction >= 0 {
+            hits.iter()
+                .copied()
+                .find(|index| *index > current)
+                // When the cursor is not itself a hit, begin at the first
+                // match at or after it. This makes `/needle` followed by `n`
+                // useful when the first matching line is the current line.
+                .or_else(|| {
+                    (!hits.contains(&current))
+                        .then(|| hits.iter().copied().find(|index| *index >= current))
+                        .flatten()
+                })
+                .unwrap_or(first)
+        } else {
+            hits.iter()
+                .rev()
+                .copied()
+                .find(|index| *index < current)
+                .unwrap_or_else(|| *hits.last().unwrap_or(&first))
+        };
+        self.follow = false;
+        self.log_cursor = next;
+        self.status = format!(
+            "match {} of {}",
+            hits.iter().position(|i| *i == next).unwrap_or(0) + 1,
+            hits.len()
+        );
+        Effect::None
     }
 
     fn run_key(&mut self, key: Key) -> Effect {
@@ -1018,7 +2122,12 @@ impl App {
                     "nothing has been run yet".clone_into(&mut self.status);
                     return Effect::None;
                 };
-                self.plan_run(host_set, command)
+                self.plan_run_with_options(
+                    host_set,
+                    command,
+                    self.last_run_cwd.clone(),
+                    self.last_run_env.clone(),
+                )
             }
             Key::Char('D') => {
                 let cursor = self.result_cursor;
@@ -1035,6 +2144,47 @@ impl App {
                 self.status = format!("{} row(s) marked for diff", self.diff_marks.len());
                 Effect::None
             }
+            Key::Char('d') => match self.run_results.get(self.result_cursor) {
+                Some(result) => {
+                    let mut body = vec![
+                        format!("hosts       {}", result.hosts),
+                        format!(
+                            "exit        {}",
+                            result
+                                .exit
+                                .map_or_else(|| "-".to_owned(), |exit| exit.to_string())
+                        ),
+                    ];
+                    if let Some(outcome) = self.row_outcome(result) {
+                        body.push(format!("status      {}", status_word(outcome.status)));
+                        if let Some(error) = &outcome.error {
+                            body.push(format!("reason      {error}"));
+                        }
+                    }
+                    body.push(String::new());
+                    body.push(result.output.clone());
+                    self.overlay = Overlay::Detail {
+                        title: "run result".to_owned(),
+                        body,
+                    };
+                    Effect::None
+                }
+                None => Effect::None,
+            },
+            Key::Char('o') => {
+                if let Some(result) = self.run_results.get(self.result_cursor) {
+                    Effect::Exec {
+                        what: ExecTarget::EditOutput {
+                            hosts: result.hosts.clone(),
+                            text: result.output.clone(),
+                        },
+                        how: Placement::InPlace,
+                    }
+                } else {
+                    "no result selected".clone_into(&mut self.status);
+                    Effect::None
+                }
+            }
             _ => Effect::None,
         }
     }
@@ -1043,20 +2193,73 @@ impl App {
         match key {
             Key::Char('w') => match self.selected_profile().map(|p| p.name.clone()) {
                 Some(name) => {
-                    if let Some(index) = self.watching.iter().position(|w| *w == name) {
-                        self.watching.remove(index);
-                        self.status = format!("stopped watching {name}");
+                    if self.watch_operation.is_some()
+                        && self.watch_lifecycle.is_some_and(|lifecycle| {
+                            matches!(
+                                lifecycle,
+                                WatchLifecycle::Starting
+                                    | WatchLifecycle::Running
+                                    | WatchLifecycle::Stopping
+                            )
+                        })
+                    {
+                        Effect::WatchStop
                     } else {
-                        self.watching.push(name.clone());
-                        self.status =
-                            format!("watching {name}; the watcher ends when the cockpit does");
+                        // A terminal operation is retained for status until a
+                        // new start. Clear its control handle before minting a
+                        // fresh caller identity so a completed watch cannot be
+                        // accidentally revived by a retry.
+                        self.clear_watch_state();
+                        Effect::WatchStart {
+                            profile: name,
+                            on: self.sync_on.clone(),
+                            plan: true,
+                        }
                     }
-                    Effect::None
                 }
                 None => Effect::None,
             },
             Key::Char('o') => {
                 self.open_field(InputKind::SyncOn);
+                Effect::None
+            }
+            Key::Char('d') => {
+                let Some(profile) = self.selected_profile().map(|p| p.name.clone()) else {
+                    return Effect::None;
+                };
+                let Some(answer) = self.sync_results.get(&profile) else {
+                    self.status = format!("{profile} has not been run in this cockpit yet");
+                    return Effect::None;
+                };
+                let mut body = vec![
+                    format!("profile     {}", answer.profile),
+                    format!("direction   {}", answer.direction),
+                    format!(
+                        "outcome     {}/{} host(s) ok, {} failed",
+                        answer.summary.ok, answer.summary.total, answer.summary.failed
+                    ),
+                    String::new(),
+                ];
+                for result in &answer.results {
+                    let files = result
+                        .files
+                        .map_or_else(String::new, |files| format!(", {files} file(s)"));
+                    let cut = if result.truncated {
+                        ", output truncated"
+                    } else {
+                        ""
+                    };
+                    body.push(format!(
+                        "{:<16} {} (rsync exit {}){files}{cut}",
+                        result.host,
+                        if result.ok { "ok" } else { "failed" },
+                        result.exit
+                    ));
+                }
+                self.overlay = Overlay::Detail {
+                    title: format!("last sync of {profile}"),
+                    body,
+                };
                 Effect::None
             }
             _ => Effect::None,
@@ -1065,6 +2268,29 @@ impl App {
 
     fn sessions_key(&mut self, key: Key) -> Effect {
         match key {
+            Key::Char('d') => match self.selected_session() {
+                Some(session) => {
+                    self.overlay = Overlay::Detail {
+                        title: format!("{}/{}", session.host, session.name),
+                        body: vec![
+                            format!("host        {}", session.host),
+                            format!("session     {}", session.name),
+                            format!("backend     {}", session.backend),
+                            format!(
+                                "state       {}",
+                                if session.exited { "exited" } else { "live" }
+                            ),
+                            if session.exited {
+                                "attach      unavailable: session has exited".to_owned()
+                            } else {
+                                "attach      a opens the native terminal seam".to_owned()
+                            },
+                        ],
+                    };
+                    Effect::None
+                }
+                None => Effect::None,
+            },
             Key::Char('a') => match self.selected_session() {
                 Some(session) if session.exited => {
                     self.status =
@@ -1075,14 +2301,15 @@ impl App {
                     what: ExecTarget::Attach {
                         host: session.host.clone(),
                         session: session.name.clone(),
+                        backend: session.backend.clone(),
                     },
                     how: self.placement,
                 },
                 None => Effect::None,
             },
             Key::Char('w') => {
-                self.follow = !self.follow;
-                if self.follow {
+                self.repeek = !self.repeek;
+                if self.repeek {
                     "re-peeking on the refresh interval"
                 } else {
                     "paused"
@@ -1139,33 +2366,88 @@ impl App {
                     None => Effect::None,
                 }
             }
+            Key::Char('x') => {
+                "x revokes a plan token: p shows the plans pane first".clone_into(&mut self.status);
+                Effect::None
+            }
             _ => Effect::None,
         }
     }
 
     /// A key while an overlay is up.
     fn overlay_key(&mut self, key: Key) -> Effect {
+        if self.confirmation_expired() {
+            self.clear_confirmation();
+            "confirmation expired — request a fresh plan".clone_into(&mut self.status);
+            return Effect::None;
+        }
         match &self.overlay {
             Overlay::Confirm { then, .. } => {
-                if key == Key::Char('y') {
-                    let effect = (**then).clone();
-                    self.overlay = Overlay::None;
-                    // Only a run takes the one-shot. Setting it for every
-                    // confirmation left it armed after a confirmed cancel or
-                    // sync, and the next wide run went without asking — the
-                    // rail removed by a keystroke on a different view.
-                    self.confirmed = matches!(effect, Effect::Run { .. });
-                    return effect;
+                match key {
+                    Key::Up | Key::Char('k') => {
+                        self.confirmation_scroll = self.confirmation_scroll.saturating_sub(1);
+                        Effect::None
+                    }
+                    Key::Down | Key::Char('j') => {
+                        self.confirmation_scroll = self.confirmation_scroll.saturating_add(1);
+                        Effect::None
+                    }
+                    // Page movement keeps a long Run preview reviewable on a
+                    // short terminal without making the approval modal depend
+                    // on the renderer's current dimensions.
+                    Key::Char('u') => {
+                        self.confirmation_scroll = self.confirmation_scroll.saturating_sub(8);
+                        Effect::None
+                    }
+                    Key::Char('d') => {
+                        self.confirmation_scroll = self.confirmation_scroll.saturating_add(8);
+                        Effect::None
+                    }
+                    Key::Char('y') => {
+                        let effect = (**then).clone();
+                        self.dismiss_confirmation();
+                        // Only a run takes the one-shot. Setting it for every
+                        // confirmation left it armed after a confirmed cancel or
+                        // sync, and the next wide run went without asking — the
+                        // rail removed by a keystroke on a different view.
+                        self.confirmed = matches!(effect, Effect::Run { .. });
+                        effect
+                    }
+                    // Anything that is not `y` or an explicit scroll command is
+                    // a no. A modal where several keys mean yes is a modal
+                    // that gets dismissed by accident.
+                    _ => {
+                        self.clear_confirmation();
+                        "cancelled".clone_into(&mut self.status);
+                        Effect::None
+                    }
                 }
-                // Anything that is not `y` is a no. A modal where several keys
-                // mean yes is a modal that gets dismissed by accident.
-                self.overlay = Overlay::None;
-                "cancelled".clone_into(&mut self.status);
-                Effect::None
             }
             Overlay::Submit => self.submit_key(key),
+            // The help and detail overlays scroll, because on a short terminal
+            // the view's own keys (or a verb list, or a peek) are the rows that
+            // did not fit. Every other key closes them and is consumed doing
+            // so: a key that closed the overlay and then also acted on the view
+            // underneath is how `?` `Esc` `Esc` used to quit.
             Overlay::Help | Overlay::Detail { .. } => {
-                self.overlay = Overlay::None;
+                match key {
+                    Key::Down | Key::Char('j') => {
+                        self.help_scroll = self.help_scroll.saturating_add(1);
+                    }
+                    Key::Up | Key::Char('k') => {
+                        self.help_scroll = self.help_scroll.saturating_sub(1);
+                    }
+                    Key::Char('d') => self.help_scroll = self.help_scroll.saturating_add(8),
+                    Key::Char('u') => self.help_scroll = self.help_scroll.saturating_sub(8),
+                    _ => {
+                        self.help_scroll = 0;
+                        self.overlay = if std::mem::take(&mut self.help_returns_to_submit) {
+                            Overlay::Submit
+                        } else {
+                            Overlay::None
+                        };
+                    }
+                }
                 Effect::None
             }
             Overlay::None => Effect::None,
@@ -1174,23 +2456,68 @@ impl App {
 
     fn submit_key(&mut self, key: Key) -> Effect {
         match key {
+            Key::Char('?') => {
+                self.help_scroll = 0;
+                self.help_returns_to_submit = true;
+                self.overlay = Overlay::Help;
+                Effect::None
+            }
             Key::Esc | Key::Char('q') => {
-                self.overlay = Overlay::None;
+                // Closing the picker also abandons the canonical request and
+                // token that a previous preview retained. Keeping either one
+                // would let a later Enter consume approval for a manifest the
+                // operator no longer has on screen.
+                self.clear_confirmation();
                 Effect::None
             }
             Key::Down | Key::Char('j') => {
                 let len = self.manifests.len();
                 if len > 0 {
-                    self.manifest_cursor = (self.manifest_cursor + 1).min(len - 1);
+                    let cursor = (self.manifest_cursor + 1).min(len - 1);
+                    if cursor != self.manifest_cursor {
+                        self.manifest_cursor = cursor;
+                        self.invalidate_submit_plan();
+                    }
                 }
                 Effect::None
             }
             Key::Up | Key::Char('k') => {
-                self.manifest_cursor = self.manifest_cursor.saturating_sub(1);
+                let cursor = self.manifest_cursor.saturating_sub(1);
+                if cursor != self.manifest_cursor {
+                    self.manifest_cursor = cursor;
+                    self.invalidate_submit_plan();
+                }
                 Effect::None
             }
             Key::Char('t') => {
                 self.open_field(InputKind::SubmitToken);
+                Effect::None
+            }
+            Key::Char('m') => {
+                self.submit_text_mode = !self.submit_text_mode;
+                self.submit_token.clear();
+                self.invalidate_submit_plan();
+                if self.submit_text_mode {
+                    "inline manifest mode; i to edit TOML"
+                } else {
+                    "file manifest mode; choose a configured file"
+                }
+                .clone_into(&mut self.status);
+                Effect::None
+            }
+            Key::Char('i') if self.submit_text_mode => {
+                self.open_field(InputKind::SubmitText);
+                Effect::None
+            }
+            Key::Char('d') => {
+                self.submit_drain = !self.submit_drain;
+                self.invalidate_submit_plan();
+                if self.submit_drain {
+                    "submit drain enabled; backend must keep the operation attached"
+                } else {
+                    "submit drain disabled"
+                }
+                .clone_into(&mut self.status);
                 Effect::None
             }
             Key::Char('e') => match self.manifests.get(self.manifest_cursor) {
@@ -1207,10 +2534,15 @@ impl App {
                     Effect::None => Effect::None,
                     other => Effect::Confirm {
                         plan: format!(
-                            "submit {} with token {}",
-                            self.manifests
-                                .get(self.manifest_cursor)
-                                .map_or("?", String::as_str),
+                            "submit {} with token {}\n\ny asks the backend for its plan; \
+                             y again on that plan queues the jobs",
+                            if self.submit_text_mode {
+                                "inline manifest"
+                            } else {
+                                self.manifests
+                                    .get(self.manifest_cursor)
+                                    .map_or("?", String::as_str)
+                            },
                             self.submit_token
                         ),
                         then: Box::new(other),
@@ -1222,9 +2554,18 @@ impl App {
     }
 
     fn submit_effect(&mut self, plan: bool) -> Effect {
-        let Some(manifest) = self.manifests.get(self.manifest_cursor).cloned() else {
-            "no manifest selected".clone_into(&mut self.status);
-            return Effect::None;
+        let manifest = if self.submit_text_mode {
+            if self.submit_text.trim().is_empty() {
+                "inline manifest is empty — i to edit it".clone_into(&mut self.status);
+                return Effect::None;
+            }
+            self.submit_text.clone()
+        } else {
+            let Some(manifest) = self.manifests.get(self.manifest_cursor).cloned() else {
+                "no manifest selected".clone_into(&mut self.status);
+                return Effect::None;
+            };
+            manifest
         };
         if self.submit_token.is_empty() {
             self.submit_token = self.default_token(&manifest);
@@ -1237,6 +2578,20 @@ impl App {
         }
     }
 
+    /// Drops a submit preview whenever a request input changes.
+    ///
+    /// The server token authorises the exact manifest, host selection and
+    /// drain choice that produced it. Keeping a preview after a picker move or
+    /// option edit would make the modal look current while `y` spent approval
+    /// for a different request.
+    fn invalidate_submit_plan(&mut self) {
+        self.submit_plan_lines.clear();
+        self.submit_plan_token = None;
+        self.submit_plan_expires_at = None;
+        self.confirmation = None;
+        self.pending_plan = None;
+    }
+
     /// The token a submit gets unless it is edited.
     ///
     /// `<manifest>-<cockpit session nonce>`. Within one cockpit session a retry
@@ -1247,6 +2602,12 @@ impl App {
     /// workflow met from the other side and answered with an active-job check
     /// rather than a token that never changes.
     fn default_token(&self, manifest: &str) -> String {
+        if self.submit_text_mode {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            manifest.hash(&mut hasher);
+            return format!("inline-{:016x}-{}", hasher.finish(), self.session_nonce);
+        }
         let stem = manifest.rsplit('/').next().unwrap_or(manifest);
         format!("{stem}-{}", self.session_nonce)
     }
@@ -1257,14 +2618,48 @@ impl App {
             InputKind::Run(RunField::Command) => self.run_command.clone(),
             InputKind::Run(RunField::Cwd) => self.run_cwd.clone(),
             InputKind::Run(RunField::Env) => self.run_env.clone(),
+            InputKind::SyncOn => self.sync_on.clone().unwrap_or_default(),
             InputKind::SubmitToken => self.submit_token.clone(),
+            InputKind::SubmitText => self.submit_text.clone(),
             _ => String::new(),
         };
-        "typing — esc to leave the field".clone_into(&mut self.status);
+        // The status line's prompt already says how to leave the field (and,
+        // for inline TOML, that Enter is a newline); repeating it here made
+        // the same sentence appear twice on one line.
+        self.status.clear();
         self.input = Some(Input { kind, buffer });
     }
 
     fn type_into_field(&mut self, key: Key) -> Effect {
+        if key == Key::Tab {
+            let kind = self.input.as_ref().map(|input| input.kind.clone());
+            if matches!(kind, Some(InputKind::Run(RunField::Hosts))) && self.complete_run_hosts() {
+                return Effect::None;
+            }
+            if matches!(kind, Some(InputKind::Command)) {
+                self.complete_verb();
+                return Effect::None;
+            }
+        }
+        // Inline TOML is multi-line by nature (`[[job]]` tables), so Enter is
+        // a newline there and Esc is how the field is left — the text is
+        // already committed as it is typed. A modifier chord for the newline
+        // (Alt-Enter, Ctrl-J) was the alternative, and the worse one: the
+        // cockpit's key vocabulary carries no modifiers so the terminal and
+        // browser builds stay identical, several terminals swallow Alt-Enter,
+        // and Ctrl-J *is* Enter on a terminal not in raw mode.
+        if key == Key::Enter
+            && matches!(
+                self.input.as_ref().map(|input| &input.kind),
+                Some(InputKind::SubmitText)
+            )
+        {
+            if let Some(input) = self.input.as_mut() {
+                input.buffer.push('\n');
+            }
+            self.commit_live();
+            return Effect::None;
+        }
         let Some(input) = self.input.as_mut() else {
             return Effect::None;
         };
@@ -1276,6 +2671,10 @@ impl App {
                 Effect::None
             }
             Key::Char(c) => {
+                if matches!(&input.kind, InputKind::Run(RunField::Hosts)) && input.buffer == "@all"
+                {
+                    input.buffer.clear();
+                }
                 input.buffer.push(c);
                 self.commit_live();
                 Effect::None
@@ -1304,15 +2703,92 @@ impl App {
         }
     }
 
+    /// Completes the verb on the `:` line from [`COMMAND_VERBS`].
+    ///
+    /// A unique prefix is completed in place; several are listed on the status
+    /// line; none says what the line accepts, which is the question a Tab on a
+    /// command line is really asking.
+    fn complete_verb(&mut self) {
+        let Some(input) = self.input.as_mut() else {
+            return;
+        };
+        if input.buffer.contains(char::is_whitespace) {
+            "tab completes the verb only".clone_into(&mut self.status);
+            return;
+        }
+        let prefix = input.buffer.clone();
+        let matches: Vec<&str> = COMMAND_VERBS
+            .iter()
+            .map(|(verb, _)| *verb)
+            .filter(|verb| verb.starts_with(prefix.as_str()))
+            .collect();
+        match matches.as_slice() {
+            [] => {
+                self.status = format!("no verb starts with {prefix:?}; :help lists them");
+            }
+            [only] => {
+                input.buffer = format!("{only} ");
+            }
+            several => self.status = format!("verbs: {}", several.join(" ")),
+        }
+    }
+
+    /// Completes one host-set token from the inventory vocabulary already held
+    /// by the Config view. A unique match is accepted in place; multiple
+    /// matches stay in the field and are listed on the status line so the
+    /// operator can type another character before leaving the form.
+    fn complete_run_hosts(&mut self) -> bool {
+        let Some(input) = self.input.as_ref() else {
+            return false;
+        };
+        if !matches!(&input.kind, InputKind::Run(RunField::Hosts)) {
+            return false;
+        }
+        let buffer = input.buffer.clone();
+        let start = buffer
+            .rfind(|character: char| character.is_whitespace())
+            .map_or(0, |index| index + 1);
+        let token = &buffer[start..];
+        if !matches!(token.as_bytes().first(), Some(b'@' | b'%')) {
+            return false;
+        }
+        let candidates: Vec<&str> = self
+            .config_sets
+            .iter()
+            .map(|set| set.name.as_str())
+            .filter(|name| name.starts_with(token))
+            .collect();
+        if candidates.is_empty() {
+            return false;
+        }
+        if candidates.len() == 1 && candidates[0] != token {
+            if let Some(input) = self.input.as_mut() {
+                input.buffer = format!("{}{}", &buffer[..start], candidates[0]);
+            }
+            self.status = format!("completed host set {}", candidates[0]);
+            return true;
+        }
+        if candidates.len() > 1 {
+            self.status = format!("matches: {}", candidates.join(" "));
+            return true;
+        }
+        false
+    }
+
     /// Applies a filter or a log search while it is being typed.
     fn commit_live(&mut self) {
         let Some(input) = &self.input else { return };
-        match input.kind {
+        match &input.kind {
             InputKind::Filter => {
                 self.filter.clone_from(&input.buffer);
                 self.clamp_cursors();
             }
             InputKind::LogSearch => self.log_search.clone_from(&input.buffer),
+            InputKind::SubmitText => {
+                self.submit_text.clone_from(&input.buffer);
+                self.submit_token.clear();
+                self.invalidate_submit_plan();
+            }
             _ => {}
         }
     }
@@ -1349,6 +2825,7 @@ impl App {
                     return Effect::None;
                 };
                 let on = (!input.buffer.trim().is_empty()).then(|| input.buffer.trim().to_owned());
+                self.sync_on.clone_from(&on);
                 Effect::Sync {
                     profile,
                     on,
@@ -1356,7 +2833,16 @@ impl App {
                 }
             }
             InputKind::SubmitToken => {
-                self.submit_token = input.buffer;
+                if self.submit_token != input.buffer {
+                    self.submit_token = input.buffer;
+                    self.invalidate_submit_plan();
+                }
+                Effect::None
+            }
+            InputKind::SubmitText => {
+                self.submit_text = input.buffer;
+                self.submit_token.clear();
+                self.invalidate_submit_plan();
                 Effect::None
             }
         }
@@ -1395,26 +2881,11 @@ impl App {
         Effect::None
     }
 
-    /// `--on <set>` from a command line, or the default.
-    fn on_of(argv: &[String], default: &str) -> String {
-        argv.windows(2)
-            .find(|pair| pair[0] == "--on")
-            .map_or_else(|| default.to_owned(), |pair| pair[1].clone())
-    }
-
     /// `--on <set>` from a command line, if it was given.
     fn on_option(argv: &[String]) -> Option<String> {
         argv.windows(2)
             .find(|pair| pair[0] == "--on")
             .map(|pair| pair[1].clone())
-    }
-
-    /// Everything after a bare `--`, which is the command a verb carries.
-    fn after_separator(argv: &[String]) -> Vec<String> {
-        argv.iter()
-            .position(|a| a == "--")
-            .map(|index| argv[index + 1..].to_vec())
-            .unwrap_or_default()
     }
 
     /// The first argument that is neither a flag nor a flag's value.
@@ -1442,6 +2913,95 @@ impl App {
         None
     }
 
+    /// Parses the options that affect a `run` request in the `:` line.
+    ///
+    /// The cockpit deliberately keeps this parser smaller than clap, but the
+    /// fields that change where or with what environment a command runs must
+    /// still mean the same thing as the native form. Options are read only
+    /// before `--`; everything after it is command argv and is preserved as
+    /// typed. A host set may be the first positional word, matching the CLI's
+    /// `run @work -- uptime` shorthand.
+    fn parse_run(argv: &[String]) -> Result<ParsedRun, String> {
+        let mut host_set = None;
+        let mut explicit_on = false;
+        let mut cwd = None;
+        let mut env = Vec::new();
+        let mut positional = Vec::new();
+        let mut command = Vec::new();
+        let mut command_mode = false;
+        let mut index = 1;
+
+        while index < argv.len() {
+            let argument = &argv[index];
+            if command_mode {
+                command.push(argument.clone());
+                index += 1;
+                continue;
+            }
+            if argument == "--" {
+                command_mode = true;
+                index += 1;
+                continue;
+            }
+            let value = |name: &str, index: &mut usize| {
+                argv.get(index.saturating_add(1))
+                    .cloned()
+                    .ok_or_else(|| format!("{name} needs a value"))
+            };
+            match argument.as_str() {
+                "--on" => {
+                    host_set = Some(value("--on", &mut index)?);
+                    explicit_on = true;
+                    index += 2;
+                }
+                "--cwd" => {
+                    cwd = Some(value("--cwd", &mut index)?);
+                    index += 2;
+                }
+                "--env" => {
+                    env.push(value("--env", &mut index)?);
+                    index += 2;
+                }
+                flag if flag.starts_with('-') => {
+                    return Err(format!("run option {flag} is unavailable in the cockpit"));
+                }
+                _ => {
+                    positional.push(argument.clone());
+                    index += 1;
+                }
+            }
+        }
+
+        if command.is_empty() {
+            if explicit_on {
+                command = positional;
+            } else {
+                let Some((set, rest)) = positional.split_first() else {
+                    return Err("run needs a command after `--`".to_owned());
+                };
+                host_set = Some(set.clone());
+                command = rest.to_vec();
+            }
+        } else if !positional.is_empty() {
+            // Positional words before `--` are the CLI shorthand's host set;
+            // accepting more than one would silently change command argv.
+            if explicit_on || positional.len() > 1 {
+                return Err("run has positional words before `--`".to_owned());
+            }
+            host_set = Some(positional[0].clone());
+        }
+
+        if command.is_empty() {
+            return Err("run needs a command after `--`".to_owned());
+        }
+        Ok((
+            host_set.unwrap_or_else(|| "@all".to_owned()),
+            command,
+            cwd,
+            env,
+        ))
+    }
+
     /// Runs a line typed on the `:` command line.
     ///
     /// The escape hatch that makes "the cockpit supports every use case" true
@@ -1462,6 +3022,20 @@ impl App {
         if argv.iter().any(|a| a == "--unsafe-any-host") {
             "--unsafe-any-host has no binding here: the inventory is the allowlist"
                 .clone_into(&mut self.status);
+            return Effect::None;
+        }
+        if matches!(verb.as_str(), "help" | "?") {
+            self.overlay = Overlay::Detail {
+                title: ": verbs".to_owned(),
+                body: COMMAND_VERBS
+                    .iter()
+                    .map(|(verb, usage)| format!("{verb:<9} {usage}"))
+                    .chain([
+                        String::new(),
+                        "anything else runs from a shell: spacedeck --help".to_owned(),
+                    ])
+                    .collect(),
+            };
             return Effect::None;
         }
         match Self::parse_command(&argv) {
@@ -1494,17 +3068,38 @@ impl App {
     /// The sentence to put on the status line.
     pub fn parse_command(argv: &[String]) -> Result<Effect, String> {
         let verb = argv.first().map(String::as_str).unwrap_or_default();
+        // A flag the cockpit does not act on is refused by name. `jobs --all`
+        // and `status --json` used to be accepted and silently mean the plain
+        // verb, which is a command line agreeing to something it then ignores.
+        if verb != "run" {
+            let takes_on = matches!(verb, "sync" | "submit");
+            if let Some(flag) = argv
+                .iter()
+                .skip(1)
+                .take_while(|arg| arg.as_str() != "--")
+                .find(|arg| arg.starts_with('-') && !(takes_on && arg.as_str() == "--on"))
+            {
+                return Err(format!(
+                    "{verb} {flag} is not available on the cockpit's command line; \
+                     :help lists what is"
+                ));
+            }
+        }
+        let job_id = |text: String| {
+            // A word that cannot be a job id is refused before a host
+            // is asked, and before a confirmation offers to cancel it.
+            spacedeck::job::JobId::parse(&text)
+                .map(|_| text)
+                .map_err(|error| error.to_string())
+        };
         match verb {
             "run" => {
-                let command = Self::after_separator(argv);
-                if command.is_empty() {
-                    return Err("run needs a command after `--`".to_owned());
-                }
+                let (host_set, command, cwd, env) = Self::parse_run(argv)?;
                 Ok(Effect::Run {
-                    host_set: Self::on_of(argv, "@all"),
+                    host_set,
                     command,
-                    cwd: None,
-                    env: Vec::new(),
+                    cwd,
+                    env,
                 })
             }
             "status" | "gpus" | "ping" if verb != "ping" || Self::positional(argv).is_none() => {
@@ -1516,11 +3111,12 @@ impl App {
             "jobs" => Ok(Effect::RefreshJobs),
             "job" => Self::positional(argv).map_or_else(
                 || Err("job needs an id".to_owned()),
-                |job| Ok(Effect::JobDetail { job }),
+                |job| Ok(Effect::JobDetail { job: job_id(job)? }),
             ),
             "cancel" => Self::positional(argv).map_or_else(
                 || Err("cancel needs a job id".to_owned()),
                 |job| {
+                    let job = job_id(job)?;
                     Ok(Effect::Confirm {
                         plan: format!("cancel {job}"),
                         then: Box::new(Effect::Cancel { job }),
@@ -1571,7 +3167,12 @@ impl App {
             "config" | "plans" => Ok(Effect::Plans),
             "" => Ok(Effect::None),
             other => Err(format!(
-                "{other} is not a verb the cockpit can run; run it from a shell"
+                "{other} is not a verb the cockpit can run (it runs {}); :help explains each",
+                COMMAND_VERBS
+                    .iter()
+                    .map(|(verb, _)| *verb)
+                    .collect::<Vec<_>>()
+                    .join(" ")
             )),
         }
     }
@@ -1597,12 +3198,26 @@ impl App {
         }
     }
 
-    /// What entering a view should load.
-    fn on_enter_view(&mut self) -> Effect {
+    /// Moves to another view and loads it.
+    fn switch_view(&mut self, view: View) -> Effect {
         // A filter is about the table it was typed on, so carrying it into
         // another view would hide rows for a reason that is no longer on
-        // screen. `S` sets it deliberately and immediately after this runs.
+        // screen. `S` sets it deliberately after switching.
         self.filter.clear();
+        // Likewise the status line: "0 session(s), 0 live" read on the Config
+        // tab is a sentence about a table that is not on screen.
+        if self.view != view {
+            self.status.clear();
+        }
+        self.view = view;
+        self.on_enter_view()
+    }
+
+    /// What entering or refreshing a view should load.
+    ///
+    /// `r` comes here too, and keeps the filter: refreshing a filtered table
+    /// used to unfilter it.
+    fn on_enter_view(&mut self) -> Effect {
         match self.view {
             View::Fleet => Effect::RefreshFleet,
             View::Jobs => Effect::RefreshJobs,
@@ -1618,6 +3233,7 @@ impl App {
             }
             View::Run => Effect::History,
             View::Config => Effect::Plans,
+            View::Sync if self.watch_operation.is_some() => Effect::WatchStatus,
             View::Sync => Effect::None,
         }
     }
@@ -1640,6 +3256,9 @@ impl App {
                         self.log_text.clear();
                         self.log_offset = 0;
                         self.log_generation = 0;
+                        self.log_cursor = 0;
+                        self.log_remote_path = None;
+                        self.log_result_line = None;
                     }
                     self.log_job = Some(id);
                     self.view = View::Logs;
@@ -1666,7 +3285,7 @@ impl App {
                 // only thing between the two.
                 Some(profile) => Effect::Sync {
                     profile,
-                    on: None,
+                    on: self.sync_on.clone(),
                     plan: true,
                 },
                 None => Effect::None,
@@ -1700,13 +3319,25 @@ impl App {
     /// the backend can resolve without a round trip; when it cannot, the plan
     /// names the expression, which is still a plan.
     fn plan_run(&mut self, host_set: String, command: Vec<String>) -> Effect {
-        self.last_run = Some((host_set.clone(), command.clone()));
         let cwd = (!self.run_cwd.trim().is_empty()).then(|| self.run_cwd.trim().to_owned());
         let env: Vec<String> = self
             .run_env
             .split_whitespace()
             .map(ToOwned::to_owned)
             .collect();
+        self.plan_run_with_options(host_set, command, cwd, env)
+    }
+
+    fn plan_run_with_options(
+        &mut self,
+        host_set: String,
+        command: Vec<String>,
+        cwd: Option<String>,
+        env: Vec<String>,
+    ) -> Effect {
+        self.last_run = Some((host_set.clone(), command.clone()));
+        self.last_run_cwd.clone_from(&cwd);
+        self.last_run_env.clone_from(&env);
         Effect::Run {
             host_set,
             command,
@@ -1737,7 +3368,17 @@ impl App {
             View::Sync => self.profiles.len(),
             View::Run => self.run_results.len(),
             View::Config => self.config_len(),
-            View::Logs => return,
+            View::Logs => {
+                // A log scrolls by source line, which pauses follow: reading
+                // back through output must not be yanked to the tail by the
+                // next chunk.
+                let last = self.log_lines().len().saturating_sub(1);
+                let next = isize::try_from(self.log_cursor).unwrap_or(0) + delta;
+                self.log_cursor =
+                    usize::try_from(next.clamp(0, isize::try_from(last).unwrap_or(0))).unwrap_or(0);
+                self.follow = false;
+                return;
+            }
         };
         let cursor = match self.view {
             View::Jobs => &mut self.job_cursor,
@@ -1756,7 +3397,12 @@ impl App {
         // the top on one keypress is how an operator cancels the wrong job.
         let next = isize::try_from(*cursor).unwrap_or(0) + delta;
         let clamped = next.clamp(0, isize::try_from(len - 1).unwrap_or(0));
-        *cursor = usize::try_from(clamped).unwrap_or(0);
+        let next_cursor = usize::try_from(clamped).unwrap_or(0);
+        let moved = *cursor != next_cursor;
+        *cursor = next_cursor;
+        if self.view == View::Sync && moved {
+            self.sync_on = None;
+        }
     }
 
     fn config_len(&self) -> usize {
@@ -1801,20 +3447,69 @@ impl App {
     /// The single source for both the overlay and the test that asserts the
     /// overlay is complete. A key that is not here does nothing, and that is
     /// the contract `?` exists to state.
+    // One table, top to bottom, because a reader checking it against `on_key`
+    // wants it in one place; splitting it per view would scatter the contract.
+    #[allow(clippy::too_many_lines)]
     #[must_use]
     pub fn bindings(&self) -> Vec<(&'static str, &'static str)> {
+        // A row with an empty key is a section heading.
         let mut out = vec![
             ("1-7 / tab", "switch view"),
-            ("j k / arrows", "move the cursor"),
-            ("r", "refresh this view"),
-            ("/", "filter this table (esc clears)"),
-            (":", "run any CLI verb"),
-            ("y", "copy the selected row's identifier"),
-            ("?", "this overlay"),
-            ("q", "quit"),
+            ("shift-tab", "previous view"),
+            (
+                "j k / up down",
+                if self.view == View::Logs {
+                    "scroll the log (pauses follow)"
+                } else {
+                    "move the cursor"
+                },
+            ),
+            (
+                "r",
+                match self.view {
+                    View::Fleet => "re-read the fleet",
+                    View::Jobs => "re-read the job table",
+                    View::Logs => "re-read the log",
+                    View::Run => "re-read the command history",
+                    View::Sync => "re-read the watch status, when one runs",
+                    View::Sessions => "re-read the sessions",
+                    View::Config => "re-read plans and the inventory",
+                },
+            ),
         ];
+        match self.view {
+            View::Fleet | View::Jobs | View::Sessions => {
+                out.push(("/", "filter this table"));
+            }
+            View::Logs => out.push(("/", "search within the log")),
+            View::Run | View::Sync | View::Config => {}
+        }
+        out.extend([
+            ("esc", "clear the filter, leave a field (never quits)"),
+            (":", "run a cockpit verb (:help lists them)"),
+            (
+                "y",
+                if self.view == View::Run {
+                    "copy the selected output"
+                } else {
+                    "copy the selected row's identifier"
+                },
+            ),
+            ("?", "this overlay"),
+        ]);
+        match self.face {
+            Face::Terminal => out.extend([
+                ("q", "quit; asks again while an action runs"),
+                ("ctrl-c", "abandon a running action; quit when idle"),
+            ]),
+            Face::Browser => out.push((
+                "q",
+                "nothing to quit: closing the tab leaves, and does not stop a request",
+            )),
+        }
         out.extend(match self.view {
             View::Fleet => vec![
+                ("", "Fleet"),
                 ("enter", "host detail: capabilities, GPUs, jobs"),
                 ("s", "interactive shell on this host"),
                 ("S", "sessions on this host"),
@@ -1822,52 +3517,86 @@ impl App {
                 ("p", "ping this host"),
                 ("g", "GPU hosts only"),
                 ("f", "free-slots column"),
+                ("u", "fold/unfold identical host rows"),
                 ("i", "mark the hosts whose cards stayed idle"),
-                ("W", "wake this host, after confirming"),
+                ("W", "wake this host: plan, then y"),
                 ("o", "sort by the next column"),
             ],
             View::Jobs => vec![
+                ("", "Jobs"),
                 ("enter", "this job's log"),
                 ("d", "job detail, including result_line"),
                 ("c", "cancel, after confirming"),
+                ("w", "start/stop the selected gang watch"),
                 ("R", "resume this job's manifest"),
                 ("a", "include finished jobs"),
                 ("m", "group by manifest"),
                 ("L", "the ledger: what this fleet's work cost"),
                 ("n", "submit a manifest"),
+                ("", "in the submit modal"),
+                ("j k", "choose a manifest file"),
+                ("m", "file / inline TOML"),
+                ("i", "edit inline TOML: enter new line, esc done"),
+                ("t", "edit the idempotency token"),
+                ("d", "drain on/off"),
+                ("e", "open the manifest file in $EDITOR"),
+                ("p", "plan it"),
+                ("enter", "queue it, after its plan"),
+                ("esc / q", "close the modal"),
             ],
             View::Logs => vec![
+                ("", "Logs"),
                 ("f", "follow"),
                 ("e", "stdout / stderr"),
-                ("/", "search within the log"),
+                ("n / N", "next / previous search match"),
+                ("g / G", "log start / end"),
+                ("Y", "copy the remote log path, when available"),
                 ("E", "open the log in $EDITOR"),
             ],
             View::Run => vec![
+                ("", "Run"),
                 ("i", "type into the selected field"),
-                ("^t / tab", "next field"),
-                ("enter", "run"),
+                ("enter", "run; while typing, leave the field"),
+                ("tab", "while typing: next field, or complete @set"),
+                ("^t", "select the next field"),
+                ("up", "while typing a command: recall history"),
                 ("!", "re-run the last command"),
+                ("d", "selected result detail"),
+                ("o", "open selected output in $EDITOR"),
                 ("D", "mark a row for the diff"),
-                ("up", "recall a previous command, while typing"),
             ],
             View::Sync => vec![
+                ("", "Sync"),
                 ("enter", "plan this profile, then y to run it"),
+                ("d", "the last run of this profile, per host"),
                 ("o", "narrow it to a host set"),
-                ("w", "watch this profile"),
+                ("w", "start or stop the backend sync watch"),
             ],
             View::Sessions => vec![
+                ("", "Sessions"),
                 ("enter", "peek at this session"),
+                ("d", "session detail and attach status"),
                 ("a", "attach to it"),
                 ("w", "re-peek on the refresh interval"),
             ],
             View::Config => vec![
+                ("", "Config"),
                 ("h s p n", "hosts / sets / plans / new host"),
-                ("enter", "preview the block for this alias"),
-                ("x", "revoke the selected plan token"),
+                ("enter", "on new host: preview this alias's block"),
+                ("x", "on plans: revoke the selected token"),
                 ("e", "open config.toml in $EDITOR"),
                 ("d", "this machine's own self-check"),
             ],
         });
+        out.extend([
+            ("", "in a confirmation"),
+            ("y", "go ahead"),
+            ("j k / u d", "scroll / page the plan"),
+            ("other keys", "cancel"),
+            ("", "in this overlay"),
+            ("j k / u d", "scroll / page"),
+            ("other keys", "close"),
+        ]);
         out
     }
 
@@ -1878,22 +3607,42 @@ impl App {
     /// nothing. A divider says so and the text starts over: splicing new bytes
     /// onto stale ones renders a log that never existed.
     pub fn absorb_logs(&mut self, chunk: &LogChunk) {
-        if chunk.generation != self.log_generation && !self.log_text.is_empty() {
+        let generation_changed = chunk.generation != self.log_generation;
+        let offset_regressed = !generation_changed && chunk.next_offset < self.log_offset;
+        let had_previous_state =
+            self.log_generation != 0 || self.log_offset != 0 || !self.log_text.is_empty();
+        if generation_changed || offset_regressed {
             self.log_text.clear();
             self.log_offset = 0;
-            self.log_text
-                .push_str("── the log was trimmed or the job relaunched ──\n");
-            "the log was trimmed; showing it from the start".clone_into(&mut self.status);
+            self.log_cursor = 0;
+            if had_previous_state {
+                self.log_text
+                    .push_str("── the log was trimmed or the job relaunched ──\n");
+                "the log was trimmed; showing it from the start".clone_into(&mut self.status);
+            }
+        } else if chunk.next_offset <= self.log_offset && !chunk.text.is_empty() {
+            // Reconnects may replay the last request. Without a starting
+            // offset in the compact answer, a non advancing nonempty chunk is
+            // the safe duplicate signal; appending it would show bytes twice.
+            "duplicate log chunk ignored; waiting for a new offset".clone_into(&mut self.status);
+            return;
         }
         self.log_generation = chunk.generation;
         self.log_text.push_str(&chunk.text);
         self.log_offset = chunk.next_offset;
+        if self.follow {
+            self.log_cursor = self.log_lines().len().saturating_sub(1);
+        }
     }
 
     /// Starts folding a live run's events as they arrive.
     pub fn begin_live_run(&mut self, events: crate::ops::LiveRun) {
+        self.live_ticket = Some(self.begin_request(RequestKind::Action, true));
         self.live = Some(events);
         self.live_partial.clear();
+        self.live_done.clear();
+        self.live_hosts = None;
+        self.run_outcomes.clear();
         self.run_results.clear();
         self.diff_marks.clear();
         self.result_cursor = 0;
@@ -1927,6 +3676,24 @@ impl App {
         }
         if done || closed {
             self.live = None;
+            if let Some(ticket) = self.live_ticket.take() {
+                // A closing summary means the mutation completed. A dropped
+                // stream leaves the outcome unknown, so no completed mutation
+                // generation is claimed; the status below tells the operator
+                // that the remote side may still have work in flight.
+                self.finish_request(&ticket, done);
+            }
+            if closed && !done {
+                self.fail("run stream disconnected before its summary");
+            }
+        }
+    }
+
+    /// Drops a live stream whose remote outcome is unknown.
+    pub fn abandon_live_run(&mut self) {
+        self.live = None;
+        if let Some(ticket) = self.live_ticket.take() {
+            self.finish_request(&ticket, false);
         }
     }
 
@@ -1953,6 +3720,7 @@ impl App {
                         stderr: String::new(),
                         duration_ms: 0,
                         error: None,
+                        retryable: None,
                     });
                 let target = match stream {
                     Stream::Stdout => &mut partial.stdout,
@@ -1966,6 +3734,7 @@ impl App {
                 exit,
                 status,
                 duration_ms,
+                error,
                 ..
             } => {
                 let partial = self
@@ -1975,30 +3744,77 @@ impl App {
                 partial.exit = *exit;
                 partial.status = *status;
                 partial.duration_ms = *duration_ms;
+                partial.error.clone_from(error);
+                self.live_done.insert(host.clone());
+                if matches!(status, HostStatus::Unreachable | HostStatus::Cancelled)
+                    || (*status == HostStatus::Failed && exit.is_none())
+                {
+                    self.run_outcomes.insert(
+                        host.clone(),
+                        HostOutcome {
+                            status: *status,
+                            error: error.clone(),
+                        },
+                    );
+                } else {
+                    self.run_outcomes.remove(host);
+                }
             }
             StreamEvent::Sample { .. } => {}
-            StreamEvent::Summary { .. } => {
+            StreamEvent::Summary { summary, .. } => {
                 self.refold_live();
-                self.status = format!("{} distinct answer(s)", self.run_results.len());
+                // The CLI's closing line, so a run that reached nobody does
+                // not read as "1 distinct answer(s)".
+                let line = run_closing_line(summary, self.run_results.len());
+                if summary.failed > 0 || summary.unreachable > 0 || summary.cancelled > 0 {
+                    self.fail(line);
+                } else {
+                    self.status = line;
+                }
                 return true;
             }
         }
         self.refold_live();
-        let running = self
-            .live_partial
-            .values()
-            .filter(|r| r.exit.is_none())
-            .count();
-        self.status = format!("running: {running} host(s) still answering");
+        // Hosts without a `host_done`, not rows without an exit: a host that
+        // finished unreachable has no exit and is done, and a host that has
+        // sent nothing yet has no row and is not.
+        let running = self.live_hosts.map_or_else(
+            || {
+                self.live_partial
+                    .keys()
+                    .filter(|host| !self.live_done.contains(*host))
+                    .count()
+            },
+            |total| total.saturating_sub(self.live_done.len()),
+        );
+        self.status = match self.live_hosts {
+            Some(total) => format!(
+                "running: {running} of {total} host(s) still answering, {} done",
+                self.live_done.len()
+            ),
+            None => format!("running: {running} host(s) still answering"),
+        };
         false
     }
 
     /// The partial answers, folded as the finished view folds.
     fn refold_live(&mut self) {
-        let results: Vec<spacedeck::contract::HostResult> =
-            self.live_partial.values().cloned().collect();
-        self.run_results = spacedeck::contract::fold_results(&results)
+        // Folded within one outcome at a time. The core fold compares output
+        // and exit only, so a host still running, a host never reached and a
+        // host reached with a different reason would otherwise share a row —
+        // all three have no exit and no output.
+        let mut groups: Vec<(Option<HostOutcome>, Vec<spacedeck::contract::HostResult>)> =
+            Vec::new();
+        for result in self.live_partial.values() {
+            let outcome = self.run_outcomes.get(&result.host).cloned();
+            match groups.iter_mut().find(|(key, _)| *key == outcome) {
+                Some((_, members)) => members.push(result.clone()),
+                None => groups.push((outcome, vec![result.clone()])),
+            }
+        }
+        self.run_results = groups
             .iter()
+            .flat_map(|(_, members)| spacedeck::contract::fold_results(members))
             .map(|fold| RunRow {
                 hosts: fold.label(),
                 exit: fold.exit,
@@ -2010,26 +3826,168 @@ impl App {
             .min(self.run_results.len().saturating_sub(1));
     }
 
+    /// Folds a finished run's rows and the hosts among them that did not run.
+    ///
+    /// Shared by every executor whose run comes back whole — native
+    /// `tui --remote`, and the browser — so an unreachable host reads as
+    /// `unreachable` and its reason there too, not as an empty row, and the
+    /// status line says how many hosts did not run rather than only how many
+    /// answers folded. `outcomes` is what
+    /// [`crate::ops::FleetOps::take_run_outcomes`] handed over for this run.
+    pub fn absorb_run_rows(
+        &mut self,
+        rows: Vec<RunRow>,
+        outcomes: &[spacedeck::contract::HostResult],
+    ) {
+        use spacedeck::contract::HostStatus;
+        self.run_outcomes = outcomes
+            .iter()
+            .map(|outcome| {
+                (
+                    outcome.host.clone(),
+                    HostOutcome {
+                        status: outcome.status,
+                        error: outcome.error.clone(),
+                    },
+                )
+            })
+            .collect();
+        // The counts the live summary carries, rebuilt from the rows and the
+        // hosts that did not run, so both paths close with one sentence.
+        let mut summary = spacedeck::contract::Summary::default();
+        for row in &rows {
+            for host in label_hosts(&row.hosts) {
+                summary.total += 1;
+                match (self.run_outcomes.get(&host), row.exit) {
+                    (Some(outcome), _) => match outcome.status {
+                        HostStatus::Unreachable => summary.unreachable += 1,
+                        HostStatus::Cancelled => summary.cancelled += 1,
+                        HostStatus::Ok | HostStatus::Failed => summary.failed += 1,
+                    },
+                    (None, Some(0)) => summary.ok += 1,
+                    (None, _) => summary.failed += 1,
+                }
+            }
+        }
+        let line = run_closing_line(&summary, rows.len());
+        self.run_results = rows;
+        self.diff_marks.clear();
+        self.result_cursor = 0;
+        if summary.failed > 0 || summary.unreachable > 0 || summary.cancelled > 0 {
+            self.fail(line);
+        } else {
+            self.status = line;
+        }
+    }
+
+    /// The failure every host of a run row shares, if they share one.
+    ///
+    /// `None` for a row whose hosts ran, and for a row the outcome map does
+    /// not cover (a data source that sends no per-host status).
+    #[must_use]
+    pub fn row_outcome(&self, row: &RunRow) -> Option<&HostOutcome> {
+        let hosts = label_hosts(&row.hosts);
+        let mut outcomes = hosts.iter().map(|host| self.run_outcomes.get(host));
+        let first = outcomes.next()??;
+        outcomes
+            .all(|outcome| outcome == Some(first))
+            .then_some(first)
+    }
+
     /// Records a fleet snapshot, keeping the cursor inside the list.
     pub fn absorb_fleet(&mut self, hosts: Vec<HostSample>) {
         self.hosts = hosts;
+        self.fleet_loaded = true;
+        self.load_errors.remove(&View::Fleet);
         self.clamp_cursors();
     }
 
     /// Records a job table, keeping the cursor inside the list.
     pub fn absorb_jobs(&mut self, jobs: Vec<JobRow>) {
         self.jobs = jobs;
+        self.jobs_loaded = true;
+        self.load_errors.remove(&View::Jobs);
         self.clamp_cursors();
+    }
+
+    /// Records a job listing with how many hosts it could not ask.
+    pub fn absorb_jobs_listing(&mut self, listing: Listing<JobRow>) {
+        self.jobs_unreachable = listing.unreachable;
+        self.absorb_jobs(listing.rows);
     }
 
     /// Records a session list, keeping the cursor inside it.
     pub fn absorb_sessions(&mut self, sessions: Vec<SessionRow>) {
         self.sessions = sessions;
+        self.sessions_loaded = true;
+        self.load_errors.remove(&View::Sessions);
         self.clamp_cursors();
+    }
+
+    /// Records a session listing with how many hosts it could not ask.
+    pub fn absorb_sessions_listing(&mut self, listing: Listing<SessionRow>) {
+        self.sessions_unreachable = listing.unreachable;
+        self.absorb_sessions(listing.rows);
+    }
+
+    /// Records a completed sync transfer: its state column, `d`, and a
+    /// status line that is a failure when any host failed.
+    pub fn absorb_sync_result(&mut self, answer: crate::ops::SyncAnswer) {
+        let summary = &answer.summary;
+        let state = if summary.failed == 0 {
+            format!("last run ok {}/{}", summary.ok, summary.total)
+        } else {
+            format!("last run failed {}/{} — d", summary.failed, summary.total)
+        };
+        let truncated = answer.results.iter().filter(|r| r.truncated).count();
+        let cut = if truncated == 0 {
+            String::new()
+        } else {
+            format!(", output truncated for {truncated} host(s)")
+        };
+        let line = format!(
+            "sync {} ({}): {}/{} host(s) ok{}{cut}",
+            answer.profile,
+            answer.direction,
+            summary.ok,
+            summary.total,
+            if summary.failed == 0 {
+                String::new()
+            } else {
+                let failed: Vec<&str> = answer
+                    .results
+                    .iter()
+                    .filter(|r| !r.ok)
+                    .map(|r| r.host.as_str())
+                    .collect();
+                format!(
+                    ", {} failed ({}) — d for each host",
+                    summary.failed,
+                    failed.join(", ")
+                )
+            }
+        );
+        if summary.failed == 0 {
+            self.status = line;
+        } else {
+            self.fail(line);
+        }
+        self.sync_state.insert(answer.profile.clone(), state);
+        self.sync_results.insert(answer.profile.clone(), answer);
     }
 
     /// Shows a job's full record.
     pub fn show_job_detail(&mut self, detail: &JobDetail) {
+        self.log_result_line.clone_from(&detail.result_line);
+        self.log_remote_path = detail.extra.iter().find_map(|(label, value)| {
+            let key = label.to_ascii_lowercase();
+            (key == "log"
+                || key == "log path"
+                || key == "log_path"
+                || key == "remote path"
+                || key == "remote_path")
+                .then(|| value.clone())
+        });
         let mut body = vec![
             format!("host        {}", detail.host),
             format!("status      {}", detail.status),
@@ -2052,6 +4010,7 @@ impl App {
         for (label, value) in &detail.extra {
             body.push(format!("{label:<11} {value}"));
         }
+        body.extend(lifecycle_rows(detail));
         self.overlay = Overlay::Detail {
             title: detail.id.clone(),
             body,
@@ -2062,6 +4021,42 @@ impl App {
     pub fn show_detail(&mut self, title: String, body: Vec<String>) {
         self.overlay = Overlay::Detail { title, body };
     }
+}
+
+/// How many journal entries a job detail shows.
+///
+/// The tail, because the end of a job is what a post-mortem asks about: the
+/// order of `cancel_requested`, `term_sent`, `kill_sent`, `killed`.
+const LIFECYCLE_ROWS: usize = 12;
+
+/// The `events` section of a job detail: a header saying how much
+/// there is, then the last [`LIFECYCLE_ROWS`] entries in file order.
+///
+/// Nothing when the target wrote nothing, so a job from before the journal
+/// existed looks as it always did. A schema the writer spelled differently
+/// from the one this build knows is shown beside the event rather than hidden.
+fn lifecycle_rows(detail: &JobDetail) -> Vec<String> {
+    if detail.events.is_empty() && detail.events_skipped == 0 {
+        return Vec::new();
+    }
+    let mut rows = Vec::with_capacity(LIFECYCLE_ROWS + 1);
+    let mut header = format!("events      {} recorded", detail.events.len());
+    if detail.events_skipped > 0 {
+        let _ = write!(header, ", {} unreadable", detail.events_skipped);
+    }
+    let hidden = detail.events.len().saturating_sub(LIFECYCLE_ROWS);
+    if hidden > 0 {
+        let _ = write!(header, ", last {LIFECYCLE_ROWS} shown");
+    }
+    rows.push(header);
+    for event in detail.events.iter().skip(hidden) {
+        if event.schema == spacedeck::job::LIFECYCLE_EVENT_SCHEMA {
+            rows.push(format!("  {}", event.event));
+        } else {
+            rows.push(format!("  {} ({})", event.event, event.schema));
+        }
+    }
+    rows
 }
 
 /// The key presses the cockpit understands.
@@ -2100,6 +4095,7 @@ mod tests {
             host: "edge".to_owned(),
             tag: None,
             manifest: None,
+            gang: None,
             status: spacedeck::job::JobStatus::Running,
         }
     }
@@ -2119,35 +4115,55 @@ mod tests {
     }
 
     /// `W` asks before it sends, whatever the host count.
+    ///
+    /// The key asks the backend for a plan (the executors send an unapproved
+    /// wake as a plan request); the confirmation is that plan, and only `y`
+    /// on it raises the wake that sends.
     #[test]
     fn waking_a_host_is_confirmed_first_and_the_key_alone_sends_nothing() {
         let mut app = App::new(Vec::new());
         app.hosts = vec![host("edge", true)];
         app.view = View::Fleet;
-        // The key raises no effect of its own: it puts the plan on the screen
-        // and waits, exactly as `c` does on a job.
-        assert_eq!(app.on_key(Key::Char('W')), Effect::None);
-        let Overlay::Confirm { plan, then } = app.overlay.clone() else {
-            panic!("a wake went out without asking: {:?}", app.overlay);
-        };
-        assert!(plan.contains("edge"), "{plan}");
         assert_eq!(
-            *then,
+            app.on_key(Key::Char('W')),
             Effect::Wake {
                 host: "edge".to_owned()
             }
         );
+        assert!(app.pending_plan.is_none(), "the key carries no approval");
+        // The backend's plan arrives and is shown.
+        app.set_pending_plan(PendingPlan::Wake(WakeRequest::new("edge")));
+        app.show_confirmation(
+            "wake host edge".to_owned(),
+            Effect::Wake {
+                host: "edge".to_owned(),
+            },
+            Some("plan-1".to_owned()),
+            None,
+            Some("wake".to_owned()),
+        );
         // Declining sends nothing.
         assert_eq!(app.on_key(Key::Char('n')), Effect::None);
         assert!(matches!(app.overlay, Overlay::None));
-        // Accepting is what raises it.
-        app.on_key(Key::Char('W'));
+        assert!(app.pending_plan.is_none());
+        // Accepting is what raises it, with the plan retained for the executor.
+        app.set_pending_plan(PendingPlan::Wake(WakeRequest::new("edge")));
+        app.show_confirmation(
+            "wake host edge".to_owned(),
+            Effect::Wake {
+                host: "edge".to_owned(),
+            },
+            Some("plan-1".to_owned()),
+            None,
+            Some("wake".to_owned()),
+        );
         assert_eq!(
             app.on_key(Key::Char('y')),
             Effect::Wake {
                 host: "edge".to_owned()
             }
         );
+        assert!(app.pending_plan.is_some());
     }
 
     /// The two panels are toggles: a second press puts the table back.
@@ -2271,54 +4287,711 @@ mod tests {
         assert!(app.input.is_none());
     }
 
+    #[test]
+    fn rerun_keeps_the_working_directory_and_environment_from_the_last_run() {
+        let mut app = app();
+        app.view = View::Run;
+        app.run_hosts = "@work".to_owned();
+        app.run_command = "python train.py".to_owned();
+        app.run_cwd = "/srv/project".to_owned();
+        app.run_env = "WANDB_MODE CUDA_VISIBLE_DEVICES".to_owned();
+        let first = app.on_key(Key::Enter);
+        assert_eq!(
+            first,
+            Effect::Run {
+                host_set: "@work".to_owned(),
+                command: vec!["python".to_owned(), "train.py".to_owned()],
+                cwd: Some("/srv/project".to_owned()),
+                env: vec!["WANDB_MODE".to_owned(), "CUDA_VISIBLE_DEVICES".to_owned()],
+            }
+        );
+
+        app.run_cwd = "/tmp".to_owned();
+        app.run_env = "OTHER".to_owned();
+        assert_eq!(app.on_key(Key::Char('!')), first);
+    }
+
+    #[test]
+    fn submit_picker_edits_invalidate_an_old_preview() {
+        let mut app = app();
+        app.overlay = Overlay::Submit;
+        app.manifests = vec!["a.toml".to_owned(), "b.toml".to_owned()];
+        app.submit_plan_lines = vec!["old preview".to_owned()];
+        app.submit_plan_token = Some("plan-1".to_owned());
+        app.submit_plan_expires_at = Some(42);
+        app.set_pending_plan(PendingPlan::Submit(SubmitRequest::file(
+            "a.toml", "submit-1",
+        )));
+
+        app.on_key(Key::Down);
+        assert_eq!(app.manifest_cursor, 1);
+        assert!(app.submit_plan_lines.is_empty());
+        assert!(app.submit_plan_token.is_none());
+        assert!(app.submit_plan_expires_at.is_none());
+        assert!(app.pending_plan.is_none());
+
+        app.submit_plan_lines = vec!["another preview".to_owned()];
+        app.submit_plan_token = Some("plan-2".to_owned());
+        app.set_pending_plan(PendingPlan::Submit(SubmitRequest::file(
+            "b.toml", "submit-2",
+        )));
+        app.submit_drain = false;
+        app.on_key(Key::Char('d'));
+        assert!(app.submit_plan_lines.is_empty());
+        assert!(app.submit_plan_token.is_none());
+        assert!(app.pending_plan.is_none());
+    }
+
+    /// The exact keys a help row names, as the state machine spells them.
+    ///
+    /// Tokens rather than a substring over the joined key column: the old
+    /// check passed `e`, `n`, `t` and `r` because the word "enter" contains
+    /// them.
+    fn documented_keys(bindings: &[(&str, &str)]) -> Vec<Key> {
+        let mut keys = Vec::new();
+        for (column, _) in bindings {
+            if *column == "/" {
+                keys.push(Key::Char('/'));
+                continue;
+            }
+            for token in column
+                .split(' ')
+                .filter(|token| !token.is_empty() && *token != "/")
+            {
+                match token {
+                    "1-7" => keys.extend(('1'..='7').map(Key::Char)),
+                    "tab" => keys.push(Key::Tab),
+                    "shift-tab" => keys.push(Key::BackTab),
+                    "enter" => keys.push(Key::Enter),
+                    "esc" => keys.push(Key::Esc),
+                    "up" => keys.push(Key::Up),
+                    "down" => keys.push(Key::Down),
+                    // Chords the native loop reads before the state machine,
+                    // and the words of "other keys".
+                    "ctrl-c" | "^t" | "other" | "keys" => {}
+                    single if single.chars().count() == 1 => {
+                        keys.push(Key::Char(single.chars().next().unwrap()));
+                    }
+                    other => panic!("help key {other:?} is not a key this test knows"),
+                }
+            }
+        }
+        keys
+    }
+
+    /// Every key the cockpit can receive: printable ASCII and the named keys.
+    fn every_key() -> Vec<Key> {
+        (' '..='~')
+            .map(Key::Char)
+            .chain([
+                Key::Enter,
+                Key::Esc,
+                Key::Tab,
+                Key::BackTab,
+                Key::Backspace,
+                Key::Up,
+                Key::Down,
+            ])
+            .collect()
+    }
+
+    /// A cockpit with a row in every table, so a key has something to act on.
+    fn populated(view: View) -> App {
+        let mut probe = app();
+        probe.view = view;
+        probe.absorb_fleet(vec![host("edge", true), host("nova", true)]);
+        let mut gang = job("sd-g");
+        gang.gang = Some("study".to_owned());
+        gang.manifest = Some("sweep".to_owned());
+        probe.absorb_jobs(vec![gang, job("sd-b")]);
+        probe.profiles = vec![SyncRow {
+            name: "push-code".to_owned(),
+            direction: "push".to_owned(),
+            host_set: "@work".to_owned(),
+        }];
+        probe.absorb_sessions(vec![SessionRow {
+            host: "edge".to_owned(),
+            name: "main".to_owned(),
+            backend: "zellij".to_owned(),
+            exited: false,
+        }]);
+        probe.run_results = vec![
+            RunRow {
+                hosts: "edge".to_owned(),
+                exit: Some(0),
+                output: "a".to_owned(),
+            },
+            RunRow {
+                hosts: "nova".to_owned(),
+                exit: Some(1),
+                output: "b".to_owned(),
+            },
+        ];
+        probe.run_command = "uptime".to_owned();
+        probe.last_run = Some(("edge".to_owned(), vec!["uptime".to_owned()]));
+        probe.log_job = Some("sd-g".to_owned());
+        probe.log_text = "one\ntwo\nthree\n".to_owned();
+        probe.log_search = "t".to_owned();
+        probe.log_remote_path = Some("/remote/log".to_owned());
+        probe.config_plans = vec![PlanRow {
+            token: "plan-1".to_owned(),
+            action: "sync".to_owned(),
+            expires_in: 60,
+            summary: "sync".to_owned(),
+        }];
+        probe.config_pane = if view == View::Config { 2 } else { 0 };
+        probe.candidates = vec!["newbox".to_owned()];
+        probe.manifests = vec!["a.toml".to_owned(), "b.toml".to_owned()];
+        probe.sync_results.insert(
+            "push-code".to_owned(),
+            crate::ops::Synced {
+                schema: "spacedeck/v1".to_owned(),
+                ok: true,
+                profile: "push-code".to_owned(),
+                direction: "push".to_owned(),
+                hosts: vec!["edge".to_owned()],
+                results: Vec::new(),
+                summary: crate::ops::SyncSummary {
+                    total: 1,
+                    ok: 1,
+                    failed: 0,
+                },
+            },
+        );
+        probe.status.clear();
+        probe.observe_selection();
+        probe
+    }
+
+    /// Presses `key` and says whether anything at all changed.
+    ///
+    /// "Anything" is the whole state, compared through its `Debug` form, plus
+    /// the effect: a key that only rewrites the status line is still a key
+    /// that does something, and has to be in the overlay.
+    fn does_something(probe: &mut App, key: Key) -> bool {
+        let before = format!("{probe:?}");
+        let effect = probe.on_key(key);
+        effect != Effect::None || format!("{probe:?}") != before
+    }
+
     /// `?` is the contract: a key that is not in the overlay does nothing.
     ///
-    /// Driven rather than eyeballed — every printable character is pressed in
-    /// every view, and anything that has an effect has to be documented. This
-    /// is the test that stops the overlay drifting behind `on_key`, which is
-    /// the only way a help screen becomes a lie.
+    /// Driven rather than eyeballed — every key the cockpit can receive is
+    /// pressed in every view, over a table with rows in it, and anything that
+    /// changes any state or asks for any effect has to be named in that view's
+    /// overlay by its exact key. The same holds inside the submit modal, a
+    /// confirmation and the overlay itself. This is the test that stops the
+    /// overlay drifting behind `on_key`, which is the only way a help screen
+    /// becomes a lie.
     #[test]
     fn every_key_that_does_something_is_in_the_help_overlay() {
         for view in View::ALL {
-            let mut reference = app();
-            reference.view = view;
-            let documented: String = reference
-                .bindings()
-                .iter()
-                .map(|(keys, _)| *keys)
-                .collect::<Vec<_>>()
-                .join(" ");
-
-            for c in 'a'..='z' {
-                let mut probe = app();
-                probe.view = view;
-                probe.absorb_fleet(vec![host("edge", true)]);
-                probe.profiles = vec![SyncRow {
-                    name: "push-code".to_owned(),
-                    direction: "push".to_owned(),
-                    host_set: "@work".to_owned(),
-                }];
-                probe.absorb_sessions(vec![SessionRow {
-                    host: "edge".to_owned(),
-                    name: "main".to_owned(),
-                    backend: "zellij".to_owned(),
-                    exited: false,
-                }]);
-                let before = probe.view;
-                let effect = probe.on_key(Key::Char(c));
-                let did_something = effect != Effect::None
-                    || probe.quit
-                    || probe.input.is_some()
-                    || probe.overlay != Overlay::None
-                    || probe.view != before;
-                if did_something {
+            let documented = documented_keys(&populated(view).bindings());
+            for key in every_key() {
+                let mut probe = populated(view);
+                if does_something(&mut probe, key) {
                     assert!(
-                        documented.contains(c),
-                        "{view:?}: {c:?} does something and is not in the help overlay"
+                        documented.contains(&key),
+                        "{view:?}: {key:?} does something and is not in the help overlay"
+                    );
+                }
+            }
+
+            // Inside the help overlay: every key either scrolls or closes it,
+            // and none of them reaches the view underneath.
+            for key in every_key() {
+                let mut probe = populated(view);
+                probe.on_key(Key::Char('?'));
+                let effect = probe.on_key(key);
+                assert_eq!(effect, Effect::None, "{view:?}: {key:?} fell through help");
+                assert_eq!(probe.view, view, "{view:?}: {key:?} fell through help");
+                assert!(!probe.quit, "{view:?}: {key:?} quit from inside help");
+            }
+        }
+
+        // The submit modal's keys are listed on the Jobs overlay.
+        let documented = documented_keys(&populated(View::Jobs).bindings());
+        for text_mode in [false, true] {
+            for key in every_key() {
+                let mut probe = populated(View::Jobs);
+                probe.on_key(Key::Char('n'));
+                probe.submit_text_mode = text_mode;
+                probe.submit_text = "a = 1".to_owned();
+                probe.status.clear();
+                probe.observe_selection();
+                if does_something(&mut probe, key) {
+                    assert!(
+                        documented.contains(&key),
+                        "submit modal (inline {text_mode}): {key:?} is not in the overlay"
                     );
                 }
             }
         }
+
+        // A confirmation's keys are listed on every overlay.
+        for key in every_key() {
+            let mut probe = populated(View::Jobs);
+            probe.on_key(Key::Char('c'));
+            assert!(matches!(probe.overlay, Overlay::Confirm { .. }));
+            probe.status.clear();
+            if does_something(&mut probe, key) {
+                assert!(
+                    documented.contains(&key) || !matches!(probe.overlay, Overlay::Confirm { .. }),
+                    "confirmation: {key:?} does something other than cancel, undocumented"
+                );
+            }
+        }
+    }
+
+    /// `q` during a mutation warns first, and Esc never quits — in particular
+    /// not the second Esc after one that closed an overlay.
+    #[test]
+    fn quitting_mid_action_asks_again_and_escape_never_quits() {
+        let mut app = app();
+        app.view = View::Run;
+        let _ticket = app.begin_request(RequestKind::Action, true);
+        assert_eq!(app.on_key(Key::Char('q')), Effect::None);
+        assert!(!app.quit);
+        assert!(app.status.contains("still running"), "{}", app.status);
+        assert!(app.alarm);
+        // Anything in between takes the warning back.
+        app.on_key(Key::Char('j'));
+        assert_eq!(app.on_key(Key::Char('q')), Effect::None);
+        assert_eq!(app.on_key(Key::Char('q')), Effect::Quit);
+        assert!(app.quit_abandoned);
+
+        // A read in flight is not worth a second keystroke.
+        let mut reading = App::new(Vec::new());
+        let _ticket = reading.begin_request(RequestKind::Fleet, false);
+        assert_eq!(reading.on_key(Key::Char('q')), Effect::Quit);
+        assert!(!reading.quit_abandoned);
+
+        for opener in [Key::Char('?'), Key::Char('n')] {
+            let mut app = App::new(Vec::new());
+            app.view = View::Jobs;
+            app.on_key(opener);
+            assert_ne!(app.overlay, Overlay::None);
+            assert_eq!(app.on_key(Key::Esc), Effect::None);
+            assert_eq!(app.overlay, Overlay::None);
+            assert_eq!(app.on_key(Key::Esc), Effect::None);
+            assert_eq!(app.on_key(Key::Esc), Effect::None);
+            assert!(!app.quit, "{opener:?} then Esc Esc quit the cockpit");
+        }
+    }
+
+    /// In a browser there is nothing to quit: `q` says so, and the help has
+    /// no Ctrl-C row and no "q again quits" (the design amended).
+    #[test]
+    fn a_browser_face_has_no_quit_and_no_ctrl_c() {
+        for view in View::ALL {
+            let mut app = populated(view);
+            app.face = Face::Browser;
+            let bindings = app.bindings();
+            assert!(bindings.iter().all(|(key, _)| *key != "ctrl-c"), "{view:?}");
+            assert!(
+                bindings
+                    .iter()
+                    .all(|(_, what)| !what.contains("quit;") && !what.contains("ctrl-c")),
+                "{view:?}: {bindings:?}"
+            );
+            assert_eq!(app.on_key(Key::Char('q')), Effect::None);
+            assert!(!app.quit);
+            assert_eq!(app.status, BROWSER_QUIT);
+        }
+        let mut app = App::new(Vec::new());
+        app.face = Face::Browser;
+        let _ticket = app.begin_request(RequestKind::Action, true);
+        app.on_key(Key::Char('q'));
+        app.on_key(Key::Char('q'));
+        assert!(!app.quit);
+        assert_eq!(app.status, BROWSER_QUIT_IN_FLIGHT);
+        assert!(!app.status.contains("ctrl-c"));
+
+        // The terminal keeps both.
+        let terminal = populated(View::Fleet).bindings();
+        assert!(terminal.iter().any(|(key, _)| *key == "ctrl-c"));
+    }
+
+    /// A browser has nothing to quit, so neither Esc's sentence nor the
+    /// footer may advertise `q` quitting there.
+    #[test]
+    fn a_browser_never_advertises_q_quitting() {
+        for view in View::ALL {
+            let mut app = populated(view);
+            app.face = Face::Browser;
+            app.on_key(Key::Esc);
+            assert!(!app.status.contains("q quits"), "{view:?}: {}", app.status);
+            for width in [40, 80, 120] {
+                let footer = crate::view::status_line_text(&app, width);
+                assert!(!footer.contains("q: quit"), "{view:?} at {width}: {footer}");
+                assert!(!footer.contains("q quits"), "{view:?} at {width}: {footer}");
+            }
+        }
+        let mut terminal = populated(View::Fleet);
+        terminal.on_key(Key::Esc);
+        assert!(terminal.status.contains("q quits"));
+        assert!(crate::view::status_line_text(&terminal, 120).contains("q: quit"));
+    }
+
+    /// One closing line for a run, whether it streamed or came back whole:
+    /// the whole-run path counts the same classes the live
+    /// summary does.
+    #[test]
+    fn a_whole_run_closes_with_the_same_line_as_a_live_run() {
+        use spacedeck::contract::{HostResult, HostStatus, StreamEvent, Summary};
+        let mut live = App::new(Vec::new());
+        live.absorb_stream_event(&StreamEvent::HostDone {
+            schema: "spacedeck/v1".to_owned(),
+            host: "a".to_owned(),
+            exit: Some(0),
+            status: HostStatus::Ok,
+            duration_ms: 1,
+            error: None,
+        });
+        live.absorb_stream_event(&StreamEvent::HostDone {
+            schema: "spacedeck/v1".to_owned(),
+            host: "b".to_owned(),
+            exit: None,
+            status: HostStatus::Unreachable,
+            duration_ms: 1,
+            error: Some("down".to_owned()),
+        });
+        live.absorb_stream_event(&StreamEvent::summary(Summary {
+            total: 2,
+            ok: 1,
+            unreachable: 1,
+            ..Summary::default()
+        }));
+
+        let mut down = HostResult::ok("b", 0, String::new(), 1);
+        down.status = HostStatus::Unreachable;
+        down.exit = None;
+        down.error = Some("down".to_owned());
+        let mut whole = App::new(Vec::new());
+        whole.absorb_run_rows(
+            vec![
+                RunRow {
+                    hosts: "a".to_owned(),
+                    exit: Some(0),
+                    output: String::new(),
+                },
+                RunRow {
+                    hosts: "b".to_owned(),
+                    exit: None,
+                    output: String::new(),
+                },
+            ],
+            &[down],
+        );
+        assert_eq!(whole.status, live.status);
+        assert_eq!(
+            whole.status,
+            "2 host(s): 1 ok, 0 failed, 1 unreachable — 2 distinct answer(s)"
+        );
+        assert!(whole.alarm && live.alarm);
+    }
+
+    /// A confirmation a person reads carries no agent instruction:
+    /// `next_step` says "call wake again with `plan_token`".
+    #[test]
+    fn a_plan_shown_to_a_person_has_no_agent_instruction() {
+        let text = plan_text("wake host testnet1", &["testnet1".to_owned()]);
+        assert!(text.contains("wake host testnet1"), "{text}");
+        assert!(text.contains("testnet1"), "{text}");
+        assert!(!text.contains("plan_token"), "{text}");
+        assert!(plan_text("x", &[]).contains("(none)"));
+    }
+
+    /// Inside any overlay `q` never reaches the quit handler: it cancels a
+    /// confirmation, and closes help, a detail or the submit modal as Esc
+    /// does — on either face.
+    #[test]
+    fn q_inside_an_overlay_never_quits() {
+        for face in [Face::Terminal, Face::Browser] {
+            let openers: [(View, &[Key]); 5] = [
+                (View::Jobs, &[Key::Char('?')]),
+                (View::Jobs, &[Key::Char('c')]),
+                (View::Jobs, &[Key::Char('n')]),
+                (View::Jobs, &[Key::Char('n'), Key::Char('?')]),
+                (View::Sessions, &[Key::Char('d')]),
+            ];
+            for (view, keys) in openers {
+                let mut probe = populated(view);
+                probe.face = face;
+                for key in keys {
+                    probe.on_key(*key);
+                }
+                assert_ne!(probe.overlay, Overlay::None, "{keys:?}");
+                let before = probe.overlay.clone();
+                let mut esc = populated(view);
+                esc.face = face;
+                for key in keys {
+                    esc.on_key(*key);
+                }
+                assert_eq!(
+                    probe.on_key(Key::Char('q')),
+                    Effect::None,
+                    "{face:?} {keys:?}"
+                );
+                esc.on_key(Key::Esc);
+                assert!(!probe.quit, "{face:?} {keys:?} quit from {before:?}");
+                assert_eq!(
+                    probe.overlay, esc.overlay,
+                    "{face:?} {keys:?}: q is not Esc"
+                );
+                assert_ne!(probe.status, BROWSER_QUIT, "{face:?} {keys:?}");
+            }
+        }
+    }
+
+    /// A failure survives the refresh that lands after it, until a key.
+    #[test]
+    fn a_failure_stays_on_the_status_line_until_the_next_key() {
+        let mut app = App::new(Vec::new());
+        app.fail("no mac for localbad");
+        // What a refresh does a second later, on both faces.
+        app.alarm = false;
+        app.status = "5 host(s), 5 unreachable".to_owned();
+        app.absorb_fleet(vec![host("localbad", false)]);
+        assert_eq!(app.failure.as_deref(), Some("no mac for localbad"));
+        app.on_key(Key::Char('j'));
+        assert_eq!(app.failure, None);
+    }
+
+    /// A failing background refresh does not replace an action's kept
+    /// failure; it shows beside it and against its view.
+    #[test]
+    fn a_failing_refresh_does_not_replace_a_kept_action_failure() {
+        let mut app = App::new(Vec::new());
+        app.view = View::Jobs;
+        app.fail("submit refused: manifest is not valid");
+        app.load_failed(View::Jobs, "no host answered the jobs listing");
+        assert_eq!(
+            app.failure.as_deref(),
+            Some("submit refused: manifest is not valid")
+        );
+        assert_eq!(app.status, "no host answered the jobs listing");
+        assert_eq!(
+            app.load_errors.get(&View::Jobs).map(String::as_str),
+            Some("no host answered the jobs listing")
+        );
+        // With nothing kept, a refresh failure is itself the failure.
+        let mut quiet = App::new(Vec::new());
+        quiet.load_failed(View::Fleet, "server gone");
+        assert_eq!(quiet.failure.as_deref(), Some("server gone"));
+    }
+
+    /// The live count is hosts without a `host_done`, not rows without an
+    /// exit.
+    #[test]
+    fn the_live_count_is_the_hosts_not_yet_done() {
+        use spacedeck::contract::{HostStatus, Stream, StreamEvent};
+        let mut app = App::new(Vec::new());
+        app.live_hosts = Some(4);
+        for host in ["a", "b"] {
+            app.absorb_stream_event(&StreamEvent::HostDone {
+                schema: "spacedeck/v1".to_owned(),
+                host: host.to_owned(),
+                exit: None,
+                status: HostStatus::Unreachable,
+                duration_ms: 1,
+                error: Some("down".to_owned()),
+            });
+        }
+        app.absorb_stream_event(&StreamEvent::line("c", Stream::Stdout, "hi"));
+        assert!(
+            app.status
+                .starts_with("running: 2 of 4 host(s) still answering"),
+            "{}",
+            app.status
+        );
+        // Without a known total, only hosts seen and not done count.
+        app.live_hosts = None;
+        app.absorb_stream_event(&StreamEvent::line("c", Stream::Stdout, "again"));
+        assert!(
+            app.status.starts_with("running: 1 host(s)"),
+            "{}",
+            app.status
+        );
+    }
+
+    /// `?` inside the submit modal shows the bindings and returns to the
+    /// modal, with what was typed intact.
+    #[test]
+    fn help_from_the_submit_modal_returns_to_it() {
+        let mut app = App::new(Vec::new());
+        app.view = View::Jobs;
+        app.on_key(Key::Char('n'));
+        app.on_key(Key::Char('m'));
+        app.submit_text = "a = 1".to_owned();
+        app.on_key(Key::Char('?'));
+        assert_eq!(app.overlay, Overlay::Help);
+        app.on_key(Key::Char('j'));
+        assert_eq!(app.overlay, Overlay::Help);
+        app.on_key(Key::Esc);
+        assert_eq!(app.overlay, Overlay::Submit);
+        assert_eq!(app.submit_text, "a = 1");
+        assert!(app.submit_text_mode);
+        // And help opened from the view still closes to the view.
+        app.on_key(Key::Esc);
+        app.on_key(Key::Char('?'));
+        app.on_key(Key::Esc);
+        assert_eq!(app.overlay, Overlay::None);
+    }
+
+    /// Inline TOML takes a newline, and Esc keeps what was typed.
+    #[test]
+    fn inline_manifest_text_takes_newlines() {
+        let mut app = App::new(Vec::new());
+        app.view = View::Jobs;
+        app.on_key(Key::Char('n'));
+        app.on_key(Key::Char('m'));
+        app.on_key(Key::Char('i'));
+        for key in "a=1".chars().map(Key::Char) {
+            app.on_key(key);
+        }
+        assert_eq!(app.on_key(Key::Enter), Effect::None);
+        assert!(app.input.is_some(), "enter left the field");
+        for key in "[[job]]".chars().map(Key::Char) {
+            app.on_key(key);
+        }
+        app.on_key(Key::Esc);
+        assert!(app.input.is_none());
+        assert_eq!(app.submit_text, "a=1\n[[job]]");
+        assert_eq!(app.overlay, Overlay::Submit);
+    }
+
+    /// A host that never ran reads as unreachable, with its reason, and the
+    /// status line says how the run went rather than how many answers folded.
+    #[test]
+    fn a_failed_host_in_a_live_run_shows_its_status_and_reason() {
+        use spacedeck::contract::{HostStatus, StreamEvent, Summary};
+        let mut app = App::new(Vec::new());
+        app.view = View::Run;
+        let done = StreamEvent::HostDone {
+            schema: "spacedeck/v1".to_owned(),
+            host: "hang".to_owned(),
+            exit: None,
+            status: HostStatus::Unreachable,
+            duration_ms: 30_000,
+            error: Some("could not reach hang: no SSH banner".to_owned()),
+        };
+        assert!(!app.absorb_stream_event(&done));
+        let summary = StreamEvent::summary(Summary {
+            total: 1,
+            unreachable: 1,
+            ..Summary::default()
+        });
+        assert!(app.absorb_stream_event(&summary));
+        assert_eq!(app.run_results.len(), 1);
+        let outcome = app.row_outcome(&app.run_results[0]).unwrap();
+        assert_eq!(outcome.status, HostStatus::Unreachable);
+        assert!(app.status.contains("1 unreachable"), "{}", app.status);
+        assert!(!app.status.starts_with("1 distinct"), "{}", app.status);
+        assert!(app.alarm);
+
+        app.on_key(Key::Char('d'));
+        let Overlay::Detail { body, .. } = &app.overlay else {
+            panic!("no detail: {:?}", app.overlay);
+        };
+        assert!(
+            body.iter().any(|line| line.contains("unreachable")),
+            "{body:?}"
+        );
+        assert!(
+            body.iter().any(|line| line.contains("no SSH banner")),
+            "{body:?}"
+        );
+    }
+
+    /// Unreachable hosts with different reasons do not fold into one row.
+    #[test]
+    fn different_failures_do_not_fold_together() {
+        use spacedeck::contract::{HostStatus, StreamEvent};
+        let mut app = App::new(Vec::new());
+        for (host, error) in [("a", "refused"), ("b", "timed out"), ("c", "refused")] {
+            app.absorb_stream_event(&StreamEvent::HostDone {
+                schema: "spacedeck/v1".to_owned(),
+                host: host.to_owned(),
+                exit: None,
+                status: HostStatus::Unreachable,
+                duration_ms: 1,
+                error: Some(error.to_owned()),
+            });
+        }
+        assert_eq!(app.run_results.len(), 2, "{:?}", app.run_results);
+        for row in &app.run_results {
+            let outcome = app.row_outcome(row).unwrap_or_else(|| panic!("{row:?}"));
+            assert_eq!(outcome.status, HostStatus::Unreachable);
+        }
+    }
+
+    /// The `:` line names the verbs it accepts, refuses flags it would ignore,
+    /// and refuses a job id that cannot be one before a confirmation.
+    #[test]
+    fn the_command_line_says_what_it_accepts() {
+        let parse = |line: &str| {
+            App::parse_command(
+                &line
+                    .split_whitespace()
+                    .map(ToOwned::to_owned)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let unknown = parse("drain foo").unwrap_err();
+        assert!(
+            unknown.contains("run") && unknown.contains("jobs"),
+            "{unknown}"
+        );
+        assert!(parse("jobs --all").unwrap_err().contains("--all"));
+        assert!(parse("status --json").unwrap_err().contains("--json"));
+        assert!(parse("cancel nosuchjob").is_err());
+        assert!(parse("job nosuchjob").is_err());
+        assert!(parse("sync dots --on @lab").is_ok());
+
+        let mut app = App::new(Vec::new());
+        app.on_key(Key::Char(':'));
+        for key in "help".chars().map(Key::Char) {
+            app.on_key(key);
+        }
+        app.on_key(Key::Enter);
+        let Overlay::Detail { body, .. } = &app.overlay else {
+            panic!("no verb list: {:?}", app.overlay);
+        };
+        assert!(
+            body.iter().any(|line| line.starts_with("submit")),
+            "{body:?}"
+        );
+
+        let mut app = App::new(Vec::new());
+        app.on_key(Key::Char(':'));
+        app.on_key(Key::Char('s'));
+        app.on_key(Key::Char('u'));
+        app.on_key(Key::Tab);
+        assert_eq!(app.input.as_ref().unwrap().buffer, "submit ");
+
+        let mut app = App::new(Vec::new());
+        app.on_key(Key::Char(':'));
+        for key in "hel".chars().map(Key::Char) {
+            app.on_key(key);
+        }
+        app.on_key(Key::Tab);
+        assert_eq!(app.input.as_ref().unwrap().buffer, "help ");
+    }
+
+    /// `W` asks the backend for a plan; it does not invent the confirmation.
+    #[test]
+    fn wake_asks_the_backend_for_its_plan() {
+        let mut app = App::new(Vec::new());
+        app.absorb_fleet(vec![host("node1", false), host("node2", false)]);
+        app.on_key(Key::Char('j'));
+        assert_eq!(
+            app.on_key(Key::Char('W')),
+            Effect::Wake {
+                host: "node2".to_owned()
+            }
+        );
+        assert_eq!(app.overlay, Overlay::None);
     }
 
     /// `cancel` asks first, on any count.
@@ -2364,6 +5037,148 @@ mod tests {
     }
 
     #[test]
+    fn confirmation_scroll_keys_keep_the_plan_pending_until_y() {
+        let mut app = app();
+        app.show_confirmation(
+            "run with a long public preview".to_owned(),
+            Effect::RefreshFleet,
+            Some("plan-1".to_owned()),
+            Some(9_999),
+            Some("run".to_owned()),
+        );
+
+        assert_eq!(app.on_key(Key::Down), Effect::None);
+        assert_eq!(app.confirmation_scroll, 1);
+        assert_eq!(app.on_key(Key::Char('u')), Effect::None);
+        assert_eq!(app.confirmation_scroll, 0);
+        assert!(matches!(app.overlay, Overlay::Confirm { .. }));
+        assert_eq!(app.on_key(Key::Char('d')), Effect::None);
+        assert_eq!(app.confirmation_scroll, 8);
+        assert_eq!(app.on_key(Key::Char('y')), Effect::RefreshFleet);
+        assert_eq!(app.overlay, Overlay::None);
+        assert_eq!(app.confirmation_scroll, 0);
+    }
+
+    #[test]
+    fn a_typed_plan_keeps_its_canonical_request_until_y_is_executed() {
+        let mut app = app();
+        let request = SubmitRequest::text("name = 'sweep'", "submit-1");
+        app.set_pending_plan(PendingPlan::Submit(request.clone()));
+        app.show_confirmation(
+            "submit sweep\nhosts: edge\nconfirm".to_owned(),
+            Effect::Submit {
+                manifest: "name = 'sweep'".to_owned(),
+                token: "submit-1".to_owned(),
+                on: None,
+                plan: false,
+            },
+            Some("plan-1".to_owned()),
+            Some(9_999),
+            Some("submit".to_owned()),
+        );
+
+        assert!(matches!(
+            app.on_key(Key::Char('y')),
+            Effect::Submit { plan: false, .. }
+        ));
+        assert_eq!(app.pending_plan, Some(PendingPlan::Submit(request.clone())));
+        assert_eq!(app.take_pending_submit(), Some(request));
+        assert!(app.pending_plan.is_none());
+    }
+
+    #[test]
+    fn request_fences_reject_a_response_after_selection_or_mutation_changes() {
+        let mut app = app();
+        app.view = View::Jobs;
+        let read = app.begin_request(RequestKind::Jobs, false);
+        app.job_cursor = 1;
+        assert!(
+            !app.accepts_request(&read),
+            "a moved cursor is a new selection"
+        );
+        assert!(app.finish_request(&read, false));
+
+        let old_read = app.begin_request(RequestKind::Jobs, false);
+        let write = app.begin_request(RequestKind::Action, true);
+        assert!(app.finish_request(&write, true));
+        assert!(
+            !app.accepts_request(&old_read),
+            "a completed write invalidates reads"
+        );
+        assert!(app.finish_request(&old_read, false));
+        assert!(!app.requests_busy());
+    }
+
+    #[test]
+    fn request_fences_remember_a_selection_that_moved_away_and_back() {
+        let mut app = app();
+        app.view = View::Jobs;
+        let read = app.begin_request(RequestKind::Jobs, false);
+
+        app.view = View::Fleet;
+        app.observe_selection();
+        app.view = View::Jobs;
+        app.observe_selection();
+
+        assert_eq!(app.job_cursor, read.selection.job_cursor);
+        assert!(!app.accepts_request(&read));
+        assert!(app.finish_request(&read, false));
+    }
+
+    #[test]
+    fn request_identity_ignores_hidden_tables() {
+        let mut app = app();
+        app.view = View::Fleet;
+        let read = app.begin_request(RequestKind::Fleet, false);
+
+        // A jobs refresh can populate this hidden table while the fleet sweep
+        // is waiting. That data must not make the fleet answer stale.
+        app.absorb_jobs(vec![job("sd-hidden")]);
+        assert!(app.accepts_request(&read));
+        assert!(app.finish_request(&read, false));
+    }
+
+    #[test]
+    fn submit_picker_escape_discards_the_retained_plan() {
+        let mut app = app();
+        app.overlay = Overlay::Submit;
+        app.submit_plan_lines = vec!["preview".to_owned()];
+        app.submit_plan_token = Some("token".to_owned());
+        app.submit_plan_expires_at = Some(42);
+        app.set_pending_plan(PendingPlan::Submit(SubmitRequest::text(
+            "name = 'sweep'",
+            "submit",
+        )));
+
+        assert_eq!(app.on_key(Key::Esc), Effect::None);
+        assert_eq!(app.overlay, Overlay::None);
+        assert!(app.pending_plan.is_none());
+        assert!(app.submit_plan_lines.is_empty());
+        assert!(app.submit_plan_token.is_none());
+        assert!(app.submit_plan_expires_at.is_none());
+    }
+
+    #[test]
+    fn opening_submit_requests_history_for_recent_file_ordering() {
+        let mut app = app();
+        app.view = View::Jobs;
+        app.manifests = vec!["old.toml".to_owned(), "recent.toml".to_owned()];
+
+        assert_eq!(app.on_key(Key::Char('n')), Effect::History);
+        assert_eq!(app.overlay, Overlay::Submit);
+    }
+
+    #[test]
+    fn a_live_run_owns_the_action_slot_until_it_is_abandoned() {
+        let mut app = app();
+        let (_sender, receiver) = std::sync::mpsc::channel();
+        app.begin_live_run(receiver);
+        assert!(app.requests_busy());
+        app.abandon_live_run();
+        assert!(!app.requests_busy());
+    }
+
+    #[test]
     fn a_filter_narrows_the_table_and_esc_clears_it_before_it_quits() {
         let mut app = app();
         app.view = View::Jobs;
@@ -2376,11 +5191,13 @@ mod tests {
         assert_eq!(app.visible_jobs()[0].id, "sd-b");
 
         // Esc clears the filter rather than quitting: a table that is still
-        // filtered after Escape hides rows nobody asked it to hide.
+        // filtered after Escape hides rows nobody asked it to hide. And with
+        // nothing left to clear it still does not quit.
         assert_eq!(app.on_key(Key::Esc), Effect::None);
         assert!(!app.quit);
         assert_eq!(app.visible_jobs().len(), 3);
-        assert_eq!(app.on_key(Key::Esc), Effect::Quit);
+        assert_eq!(app.on_key(Key::Esc), Effect::None);
+        assert!(!app.quit);
     }
 
     #[test]
@@ -2433,6 +5250,25 @@ mod tests {
                 env: Vec::new(),
             }
         );
+        assert_eq!(
+            parse("run --on @work --cwd /srv/train --env TOKEN --env DEBUG -- python train.py")
+                .unwrap(),
+            Effect::Run {
+                host_set: "@work".to_owned(),
+                command: vec!["python".to_owned(), "train.py".to_owned()],
+                cwd: Some("/srv/train".to_owned()),
+                env: vec!["TOKEN".to_owned(), "DEBUG".to_owned()],
+            }
+        );
+        assert_eq!(
+            parse("run @work --cwd /srv/train -- hostname").unwrap(),
+            Effect::Run {
+                host_set: "@work".to_owned(),
+                command: vec!["hostname".to_owned()],
+                cwd: Some("/srv/train".to_owned()),
+                env: Vec::new(),
+            }
+        );
         // `--on` defaults the way the CLI's does.
         assert_eq!(
             parse("run -- df -h").unwrap(),
@@ -2444,7 +5280,7 @@ mod tests {
             }
         );
         assert_eq!(parse("status").unwrap(), Effect::RefreshFleet);
-        assert_eq!(parse("jobs --all").unwrap(), Effect::RefreshJobs);
+        assert_eq!(parse("jobs").unwrap(), Effect::RefreshJobs);
         assert_eq!(
             parse("ping nova").unwrap(),
             Effect::Ping {
@@ -2478,7 +5314,7 @@ mod tests {
             Effect::Submit { plan: true, .. }
         ));
         assert!(matches!(
-            parse("cancel sd-1").unwrap(),
+            parse("cancel sd-01M1HCZPRJTK0RXK0JM3BKNJQ0").unwrap(),
             Effect::Confirm { .. }
         ));
 
@@ -2665,6 +5501,29 @@ mod tests {
     }
 
     #[test]
+    fn folding_keeps_the_concrete_host_selection() {
+        let mut app = app();
+        app.view = View::Fleet;
+        app.absorb_fleet(vec![host("queue1", true), host("queue2", true)]);
+        app.host_cursor = 1;
+        assert!(!app.fleet_unfolded);
+        assert_eq!(app.on_key(Key::Char('u')), Effect::None);
+        assert!(app.fleet_unfolded);
+        assert_eq!(
+            app.on_key(Key::Enter),
+            Effect::HostDetail {
+                host: "queue2".to_owned()
+            }
+        );
+        assert_eq!(app.on_key(Key::Char('u')), Effect::None);
+        assert!(!app.fleet_unfolded);
+        assert_eq!(
+            app.selected_host().map(|host| host.host.as_str()),
+            Some("queue2")
+        );
+    }
+
+    #[test]
     fn attaching_to_an_exited_session_is_refused_with_the_reason() {
         let mut app = app();
         app.view = View::Sessions;
@@ -2676,6 +5535,33 @@ mod tests {
         }]);
         assert_eq!(app.on_key(Key::Char('a')), Effect::None);
         assert!(app.status.contains("exited"), "{}", app.status);
+    }
+
+    #[test]
+    fn attaching_carries_the_backend_the_session_was_listed_under() {
+        let mut app = app();
+        app.view = View::Sessions;
+        app.absorb_sessions(vec![SessionRow {
+            host: "edge".to_owned(),
+            name: "run".to_owned(),
+            backend: "tmux".to_owned(),
+            exited: false,
+        }]);
+        match app.on_key(Key::Char('a')) {
+            Effect::Exec {
+                what:
+                    ExecTarget::Attach {
+                        host,
+                        session,
+                        backend,
+                    },
+                ..
+            } => {
+                assert_eq!((host.as_str(), session.as_str()), ("edge", "run"));
+                assert_eq!(backend, "tmux");
+            }
+            other => panic!("expected an attach, got {other:?}"),
+        }
     }
 
     #[test]
@@ -2697,6 +5583,99 @@ mod tests {
                 plan: true
             }
         );
+    }
+
+    #[test]
+    fn sync_watch_key_starts_and_stops_a_real_backend_operation() {
+        let mut app = app();
+        app.view = View::Sync;
+        app.profiles = vec![SyncRow {
+            name: "push-dotfiles".to_owned(),
+            direction: "push".to_owned(),
+            host_set: "@dotfile-hosts".to_owned(),
+        }];
+        assert_eq!(
+            app.on_key(Key::Char('w')),
+            Effect::WatchStart {
+                profile: "push-dotfiles".to_owned(),
+                on: None,
+                plan: true,
+            }
+        );
+
+        app.watch_operation = Some("watch-1".to_owned());
+        app.watch_lifecycle = Some(WatchLifecycle::Running);
+        assert_eq!(app.on_key(Key::Char('w')), Effect::WatchStop);
+    }
+
+    #[test]
+    fn jobs_watch_key_plans_the_selected_gang_and_keeps_its_target() {
+        let mut app = app();
+        app.view = View::Jobs;
+        let mut selected = job("gang-rank-0");
+        selected.gang = Some("study-42".to_owned());
+        let other = job("other-rank-0");
+        app.absorb_jobs(vec![selected, other]);
+
+        let effect = app.on_key(Key::Char('w'));
+        assert_eq!(
+            effect,
+            Effect::WatchGangStart {
+                gang_id: "study-42".to_owned(),
+                on: "@all".to_owned(),
+                plan: true,
+            }
+        );
+
+        // The confirmation owns the exact target. A cursor move while the
+        // plan is on screen cannot retarget it to another gang.
+        app.show_confirmation(
+            "watch gang study-42".to_owned(),
+            effect.clone(),
+            Some("watch-plan".to_owned()),
+            Some(42),
+            Some("watch".to_owned()),
+        );
+        app.job_cursor = 1;
+        let Overlay::Confirm { then, .. } = app.overlay.clone() else {
+            panic!("gang watch should remain a confirmation")
+        };
+        assert_eq!(*then, effect);
+    }
+
+    #[test]
+    fn jobs_watch_key_stops_only_the_matching_active_gang() {
+        let mut app = app();
+        app.view = View::Jobs;
+        let mut first = job("gang-a");
+        first.gang = Some("study-a".to_owned());
+        let mut second = job("gang-b");
+        second.gang = Some("study-b".to_owned());
+        app.absorb_jobs(vec![first, second]);
+        app.watch_operation = Some("watch-1".to_owned());
+        app.watch_kind = Some(WatchKind::Gang);
+        app.watch_gang_id = Some("study-a".to_owned());
+        app.watch_lifecycle = Some(WatchLifecycle::Running);
+
+        assert_eq!(app.on_key(Key::Char('w')), Effect::WatchStop);
+        app.job_cursor = 1;
+        assert_eq!(app.on_key(Key::Char('w')), Effect::None);
+        assert!(app.status.contains("another watch"), "{}", app.status);
+
+        app.watch_lifecycle = Some(WatchLifecycle::Unsupervised);
+        assert!(matches!(
+            app.on_key(Key::Char('w')),
+            Effect::WatchGangStart { .. }
+        ));
+    }
+
+    #[test]
+    fn jobs_watch_key_explains_a_non_gang_job() {
+        let mut app = app();
+        app.view = View::Jobs;
+        app.absorb_jobs(vec![job("ordinary")]);
+        assert_eq!(app.on_key(Key::Char('w')), Effect::None);
+        assert!(app.status.contains("no gang"), "{}", app.status);
     }
 
     #[test]
@@ -2876,6 +5855,34 @@ mod tests {
     }
 
     #[test]
+    fn log_search_navigation_wraps_and_follow_positions_new_chunks() {
+        let mut app = app();
+        app.view = View::Logs;
+        app.log_job = Some("sd-a".to_owned());
+        app.log_text = "zero\nmatch one\ntwo\nmatch two\n".to_owned();
+        app.log_search = "match".to_owned();
+
+        assert_eq!(app.on_key(Key::Char('n')), Effect::None);
+        assert_eq!(app.log_cursor, 1);
+        assert!(!app.follow);
+        app.on_key(Key::Char('n'));
+        assert_eq!(app.log_cursor, 3);
+        app.on_key(Key::Char('n'));
+        assert_eq!(app.log_cursor, 1, "next wraps to the first hit");
+        app.on_key(Key::Char('N'));
+        assert_eq!(app.log_cursor, 3, "previous wraps to the last hit");
+
+        app.on_key(Key::Char('f'));
+        assert!(app.follow);
+        app.absorb_logs(&LogChunk {
+            text: "newest\n".to_owned(),
+            next_offset: 42,
+            generation: 0,
+        });
+        assert_eq!(app.log_cursor, 4, "follow anchors the newest line");
+    }
+
+    #[test]
     fn an_empty_command_is_refused_rather_than_run() {
         let mut app = app();
         app.view = View::Run;
@@ -2901,6 +5908,83 @@ mod tests {
                 env: vec!["TOKEN".to_owned(), "CARGO_HOME".to_owned()],
             }
         );
+    }
+
+    #[test]
+    fn run_host_set_tab_completes_the_shared_inventory_vocabulary() {
+        let mut app = app();
+        app.view = View::Run;
+        app.config_sets = vec![
+            SetRow {
+                name: "@work".to_owned(),
+                kind: "group".to_owned(),
+                members: vec!["edge".to_owned()],
+            },
+            SetRow {
+                name: "%gpu".to_owned(),
+                kind: "tag".to_owned(),
+                members: vec!["queue1".to_owned()],
+            },
+        ];
+        app.run_field = RunField::Hosts;
+        app.on_key(Key::Char('i'));
+        app.on_key(Key::Char('@'));
+        app.on_key(Key::Tab);
+        assert_eq!(
+            app.input.as_ref().map(|input| input.buffer.as_str()),
+            Some("@work")
+        );
+        assert_eq!(app.run_field, RunField::Hosts);
+        app.on_key(Key::Tab);
+        assert_eq!(app.run_field, RunField::Command);
+    }
+
+    #[test]
+    fn submit_modal_accepts_inline_manifest_text_and_drain() {
+        let mut app = app();
+        app.view = View::Jobs;
+        app.on_key(Key::Char('n'));
+        app.on_key(Key::Char('m'));
+        app.on_key(Key::Char('d'));
+        app.on_key(Key::Char('i'));
+        for character in "name = 'inline'".chars() {
+            app.on_key(Key::Char(character));
+        }
+        // Enter is a newline in inline TOML; Esc leaves the field.
+        app.on_key(Key::Esc);
+        let effect = app.on_key(Key::Char('p'));
+        let Effect::Submit {
+            manifest,
+            token,
+            on,
+            plan,
+        } = effect
+        else {
+            panic!("inline submit should produce a typed request");
+        };
+        assert_eq!(manifest, "name = 'inline'");
+        assert!(token.starts_with("inline-"), "{token}");
+        assert_eq!(on, None);
+        assert!(plan);
+        assert!(app.submit_drain);
+    }
+
+    #[test]
+    fn an_expired_confirmation_cannot_execute_its_effect() {
+        let mut app = app();
+        app.show_confirmation(
+            "cancel sd-a".to_owned(),
+            Effect::Cancel {
+                job: "sd-a".to_owned(),
+            },
+            Some("plan-1".to_owned()),
+            Some(10),
+            Some("cancel".to_owned()),
+        );
+        app.now_ms = Some(10_000);
+        assert_eq!(app.on_key(Key::Char('y')), Effect::None);
+        assert_eq!(app.overlay, Overlay::None);
+        assert!(app.status.contains("expired"), "{}", app.status);
     }
 
     #[test]
@@ -2989,6 +6073,87 @@ mod tests {
         assert_eq!(app.run_results.len(), 1);
         assert_eq!(app.run_results[0].hosts, "queue[1-2]");
         assert_eq!(app.run_results[0].exit, Some(0));
-        assert_eq!(app.status, "1 distinct answer(s)");
+        assert_eq!(
+            app.status,
+            "2 host(s): 2 ok, 0 failed, 0 unreachable — 1 distinct answer(s)"
+        );
+    }
+
+    #[test]
+    fn a_job_detail_shows_the_lifecycle_journal_tail_after_the_facts() {
+        use spacedeck::job::LifecycleEvent;
+
+        let event = |name: &str, schema: &str| LifecycleEvent {
+            event: name.to_owned(),
+            schema: schema.to_owned(),
+        };
+        let mut app = App::new(Vec::new());
+        let detail = JobDetail {
+            id: "sd-01JTESTTESTTESTTESTTESTTJA".to_owned(),
+            host: "h1".to_owned(),
+            status: "killed".to_owned(),
+            events: vec![
+                event("supervisor_started", spacedeck::job::LIFECYCLE_EVENT_SCHEMA),
+                event("cancel_requested", spacedeck::job::LIFECYCLE_EVENT_SCHEMA),
+                event("killed", "spacedeck/lifecycle-v9"),
+            ],
+            events_skipped: 2,
+            ..JobDetail::default()
+        };
+        app.show_job_detail(&detail);
+        let Overlay::Detail { body, .. } = &app.overlay else {
+            panic!("a job detail is a detail overlay: {:?}", app.overlay);
+        };
+        // The facts first, then the journal as a labelled section: the status
+        // row is untouched by anything the journal says.
+        assert_eq!(body[1], "status      killed");
+        let start = body
+            .iter()
+            .position(|row| row.starts_with("events"))
+            .expect("an events section");
+        assert_eq!(
+            &body[start..],
+            [
+                "events      3 recorded, 2 unreadable",
+                "  supervisor_started",
+                "  cancel_requested",
+                "  killed (spacedeck/lifecycle-v9)",
+            ]
+        );
+
+        // A long journal shows its tail, and says so.
+        let detail = JobDetail {
+            events: (0..LIFECYCLE_ROWS + 3)
+                .map(|n| event(&format!("e{n}"), spacedeck::job::LIFECYCLE_EVENT_SCHEMA))
+                .collect(),
+            ..detail
+        };
+        app.show_job_detail(&detail);
+        let Overlay::Detail { body, .. } = &app.overlay else {
+            panic!("a job detail is a detail overlay: {:?}", app.overlay);
+        };
+        let start = body
+            .iter()
+            .position(|row| row.starts_with("events"))
+            .unwrap();
+        assert_eq!(
+            body[start],
+            format!(
+                "events      {} recorded, 2 unreadable, last {LIFECYCLE_ROWS} shown",
+                LIFECYCLE_ROWS + 3
+            )
+        );
+        assert_eq!(body[start + 1], "  e3");
+        assert_eq!(body.len() - start - 1, LIFECYCLE_ROWS);
+
+        // And a job from before the journal existed looks as it always did.
+        app.show_job_detail(&JobDetail::default());
+        let Overlay::Detail { body, .. } = &app.overlay else {
+            panic!("a job detail is a detail overlay: {:?}", app.overlay);
+        };
+        assert!(
+            !body.iter().any(|row| row.starts_with("events")),
+            "{body:?}"
+        );
     }
 }

@@ -40,7 +40,16 @@ use base64::Engine as _;
 
 use crate::job::{JobId, JobMeta, StateRoot};
 use crate::manifest::RenderedCommand;
-use crate::render::{sh_quote, RenderError};
+use crate::render::{append_process_group_probe, sh_quote, RenderError, Script};
+
+/// The workflow guard is normally an argv wrapper. Launch payloads are
+/// persisted as shell scripts, though, so quoting this source inline would
+/// expand every single quote in the helper and exceed the command wire
+/// ceiling. Store the helper once beside the payload and invoke that file.
+const WORKFLOW_TARGET_SOURCE: &str = include_str!("workflow_target.py");
+const WORKFLOW_TARGET_RECORD: &str = "<spacedeck-workflow-target.py>";
+const WORKFLOW_TARGET_FRAME: &str = "SPACEDECK_WORKFLOW_TARGET_V1";
+const WORKFLOW_TARGET_FRAME_END: &str = "SPACEDECK_WORKFLOW_TARGET_END";
 
 /// Default cap on one job's log file, in bytes.
 ///
@@ -57,6 +66,13 @@ const LOG_CHECK_INTERVAL_SECS: u32 = 30;
 
 /// How long `cancel` waits after `SIGTERM` before escalating, in seconds.
 pub const DEFAULT_KILL_GRACE_SECS: u32 = 10;
+
+/// Maximum manifest size accepted by the target-side stdin framing protocol.
+///
+/// This is a protocol bound, not an allocation hint: the client already owns
+/// the manifest bytes, and the target refuses a frame whose declared length is
+/// larger before creating a replacement file.
+pub const MANIFEST_FRAME_CEILING: usize = 16 * 1024 * 1024;
 
 /// Everything needed to render one job's launch.
 #[derive(Debug, Clone)]
@@ -154,6 +170,12 @@ pub enum LaunchError {
         /// The offending name.
         name: String,
     },
+    /// An environment value cannot be represented by the target process.
+    #[error("environment variable {name:?} contains NUL and cannot be exported")]
+    InvalidEnvValue {
+        /// The offending variable name. The value is never included in errors.
+        name: String,
+    },
     /// The job's own metadata could not be serialised.
     #[error("cannot serialise job metadata: {message}")]
     Metadata {
@@ -178,6 +200,7 @@ impl From<RenderError> for LaunchError {
         match error {
             RenderError::EmptyArgv => Self::EmptyCommand,
             RenderError::InvalidEnvName { name } => Self::InvalidEnvName { name },
+            RenderError::InvalidEnvValue { name } => Self::InvalidEnvValue { name },
             RenderError::ScriptTooLarge { bytes, ceiling } => {
                 Self::ScriptTooLarge { bytes, ceiling }
             }
@@ -196,12 +219,16 @@ impl From<RenderError> for LaunchError {
 ///
 /// # Errors
 ///
-/// [`LaunchError::InvalidEnvName`] for a name that could not be `export`ed.
+/// [`LaunchError::InvalidEnvName`] for a name that could not be `export`ed, or
+/// [`LaunchError::InvalidEnvValue`] when a value contains NUL.
 pub fn env_payload(env: &BTreeMap<String, String>) -> Result<Vec<u8>, LaunchError> {
     let mut out = Vec::new();
     for (name, value) in env {
         if !is_portable_env_name(name) {
             return Err(LaunchError::InvalidEnvName { name: name.clone() });
+        }
+        if value.contains('\0') {
+            return Err(LaunchError::InvalidEnvValue { name: name.clone() });
         }
         out.extend_from_slice(name.as_bytes());
         out.push(b'=');
@@ -229,13 +256,22 @@ fn is_portable_env_name(name: &str) -> bool {
 /// # Errors
 ///
 /// Any [`LaunchError`].
+// This function emits one ordered target-side transaction. Its length follows
+// the lifecycle stages, so the line-count lint has no useful split here.
+#[allow(clippy::too_many_lines)]
 pub fn launch(spec: &LaunchSpec) -> Result<Launch, LaunchError> {
     let dir = spec.state_root.job_dir(&spec.job_id);
     let terminator = format!("SPACEDECK_EOF_{}", &spec.job_id.as_str()[3..]);
+    let workflow_guard = workflow_guard_args(&spec.command).is_some();
+    let env_len = env_payload(&spec.env)?.len();
 
     let payload = payload_script(spec)?;
     let supervisor = supervisor_script(spec);
-    for text in [&payload, &supervisor] {
+    for text in [
+        payload.as_str(),
+        supervisor.as_str(),
+        WORKFLOW_TARGET_SOURCE,
+    ] {
         if text.lines().any(|line| line == terminator) {
             return Err(LaunchError::TerminatorCollision { terminator });
         }
@@ -244,18 +280,9 @@ pub fn launch(spec: &LaunchSpec) -> Result<Launch, LaunchError> {
     let meta = serde_json::to_string(&spec.meta).map_err(|e| LaunchError::Metadata {
         message: e.to_string(),
     })?;
-    let cmd_json = match &spec.command {
-        RenderedCommand::Argv(argv) => {
-            serde_json::to_string(argv).map_err(|e| LaunchError::Metadata {
-                message: e.to_string(),
-            })?
-        }
-        RenderedCommand::Shell(text) => {
-            serde_json::to_string(text).map_err(|e| LaunchError::Metadata {
-                message: e.to_string(),
-            })?
-        }
-    };
+    let cmd_json = command_record(&spec.command).map_err(|e| LaunchError::Metadata {
+        message: e.to_string(),
+    })?;
 
     let mut s = String::new();
     let _ = writeln!(s, "set -e");
@@ -267,16 +294,131 @@ pub fn launch(spec: &LaunchSpec) -> Result<Launch, LaunchError> {
     let _ = writeln!(s, "SD_DIR={}", sh_quote(&dir));
     let _ = writeln!(
         s,
-        "mkdir -p \"$SD_DIR\" \"$SD_STATE/{}\"",
+        "mkdir -p \"$SD_STATE/jobs\" \"$SD_STATE/{}\"",
+        crate::job::ACTIVE_DIR
+    );
+    // `mkdir -p "$SD_DIR"` after a separate existence check let two
+    // concurrent retries both populate the same job record. The directory is
+    // the launch claim, so create it atomically and classify a failure only
+    // after the failed create has established that another launch owns it.
+    let _ = writeln!(s, "if ! mkdir \"$SD_DIR\" 2>/dev/null; then");
+    let _ = writeln!(
+        s,
+        "  if [ -e \"$SD_DIR\" ] || [ -L \"$SD_DIR\" ]; then printf 'result=already_exists\\n'; else printf 'result=launch_failed\\n'; fi"
+    );
+    let _ = writeln!(s, "  exit 125");
+    let _ = writeln!(s, "fi");
+    // Until the supervisor has been handed the complete skeleton, a failing
+    // write must leave an observable terminal record and return this launch's
+    // leases. Once the supervisor is spawned, the launcher no longer owns
+    // cleanup: it cannot infer from a readiness timeout that the supervisor
+    // did not start a payload a moment later.
+    let _ = writeln!(s, "SD_HANDOFF=no");
+    let _ = writeln!(s, "SD_CLEANUP_DONE=no");
+    let _ = writeln!(s, "sd_prelaunch_cleanup() {{");
+    let _ = writeln!(s, "  [ \"$SD_HANDOFF\" = no ] || return 0");
+    let _ = writeln!(s, "  [ \"$SD_CLEANUP_DONE\" = no ] || return 0");
+    let _ = writeln!(s, "  SD_CLEANUP_DONE=yes");
+    let _ = writeln!(s, "  if [ -d \"$SD_DIR\" ]; then");
+    let _ = writeln!(s, "    printf 'lost\\n' >\"$SD_DIR/status.failed.$$\" 2>/dev/null && mv \"$SD_DIR/status.failed.$$\" \"$SD_DIR/status\" 2>/dev/null || :");
+    let _ = writeln!(s, "    : >\"$SD_DIR/ended\" 2>/dev/null || :");
+    let _ = writeln!(
+        s,
+        "    date -u +%Y-%m-%dT%H:%M:%SZ >\"$SD_DIR/ended_at\" 2>/dev/null || :"
+    );
+    append_lifecycle_event(&mut s, "launch_failed");
+    let _ = writeln!(s, "    if [ -f \"$SD_DIR/slots\" ]; then");
+    let _ = writeln!(s, "      while IFS= read -r SD_SLOT; do");
+    let _ = writeln!(s, "        [ -n \"$SD_SLOT\" ] || continue");
+    let _ = writeln!(s, "        rmdir \"$SD_SLOT/$SD_JOB\" 2>/dev/null || :");
+    let _ = writeln!(s, "        rmdir \"$SD_SLOT\" 2>/dev/null || :");
+    let _ = writeln!(s, "      done <\"$SD_DIR/slots\"");
+    let _ = writeln!(s, "    fi");
+    let _ = writeln!(
+        s,
+        "    rm -f \"$SD_STATE/{}/$SD_JOB\" 2>/dev/null || :",
+        crate::job::ACTIVE_DIR
+    );
+    // A failed pre-handoff launch owns the per-id claim as well as the slot
+    // children. Remove that claim only after the terminal failure record has
+    // been published so a retry can claim the id again safely.
+    let _ = writeln!(s, "    rmdir \"$SD_STATE/claims/$SD_JOB\" 2>/dev/null || :");
+    let _ = writeln!(s, "  fi");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(
+        s,
+        "trap 'SD_LAUNCH_RC=$?; sd_prelaunch_cleanup; trap - 0; exit \"$SD_LAUNCH_RC\"' 0"
+    );
+    let _ = writeln!(
+        s,
+        "chmod 700 \"$SD_DIR\" \"$SD_STATE\" \"$SD_STATE/{0}\"",
         crate::job::ACTIVE_DIR
     );
     // Read the env payload before anything else. The channel is drained even
     // when it is empty, which is what lets the client always send EOF and never
     // have to decide whether this command reads stdin.
-    let _ = writeln!(s, "cat >\"$SD_DIR/env\"");
+    if workflow_guard {
+        let source_len = WORKFLOW_TARGET_SOURCE.len();
+        if env_len == 0 {
+            let _ = writeln!(s, ": >\"$SD_DIR/env\"");
+        } else {
+            let _ = writeln!(
+                s,
+                "dd bs=1 count={env_len} 2>/dev/null >\"$SD_DIR/env\" || exit 1"
+            );
+            let _ = writeln!(
+                s,
+                "[ \"$(wc -c <\"$SD_DIR/env\" | tr -d '[:space:]')\" = {} ] || exit 1",
+                sh_quote(&env_len.to_string())
+            );
+        }
+        let _ = writeln!(s, "IFS= read -r SD_WORKFLOW_HEADER || exit 1");
+        let _ = writeln!(
+            s,
+            "[ \"$SD_WORKFLOW_HEADER\" = '{WORKFLOW_TARGET_FRAME} {source_len}' ] || exit 1"
+        );
+        let _ = writeln!(
+            s,
+            "dd bs=1 count={source_len} 2>/dev/null >\"$SD_DIR/workflow_target.py.tmp\" || exit 1"
+        );
+        let _ = writeln!(
+            s,
+            "[ \"$(wc -c <\"$SD_DIR/workflow_target.py.tmp\" | tr -d '[:space:]')\" = {} ] || exit 1",
+            sh_quote(&source_len.to_string())
+        );
+        let _ = writeln!(s, "IFS= read -r SD_WORKFLOW_END || exit 1");
+        let _ = writeln!(
+            s,
+            "[ \"$SD_WORKFLOW_END\" = '{WORKFLOW_TARGET_FRAME_END} {source_len}' ] || exit 1"
+        );
+        let _ = writeln!(
+            s,
+            "chmod 700 \"$SD_DIR/workflow_target.py.tmp\" && mv \"$SD_DIR/workflow_target.py.tmp\" \"$SD_DIR/workflow_target.py\""
+        );
+    } else {
+        let _ = writeln!(s, "cat >\"$SD_DIR/env\"");
+    }
     let _ = writeln!(s, "chmod 600 \"$SD_DIR/env\" 2>/dev/null || true");
     write_heredoc(&mut s, "$SD_DIR/payload.sh", &terminator, &payload);
     write_heredoc(&mut s, "$SD_DIR/supervisor.sh", &terminator, &supervisor);
+    let _ = writeln!(
+        s,
+        "chmod 700 \"$SD_DIR/payload.sh\" \"$SD_DIR/supervisor.sh\""
+    );
+    let _ = writeln!(
+        s,
+        "printf '%s\\n' {} >\"$SD_DIR/lifecycle_version\"",
+        sh_quote(crate::job::LIFECYCLE_PROTOCOL)
+    );
+    let _ = writeln!(s, ": >\"$SD_DIR/events.jsonl\"");
+    let _ = writeln!(
+        s,
+        "chmod 600 \"$SD_DIR/lifecycle_version\" \"$SD_DIR/events.jsonl\""
+    );
+    let _ = writeln!(
+        s,
+        "rm -f \"$SD_DIR/control\" \"$SD_DIR/control_ack\" \"$SD_DIR/controller_pgid\" \"$SD_DIR/controller_ready\" \"$SD_DIR/controller_state\" \"$SD_DIR/payload_done\" 2>/dev/null || true"
+    );
     // Through a temporary and a rename, like every other file in this directory
     // whose absence or truncation means something: a reader that catches
     // `meta.json` half-written gets a parse error, and `JobClient::meta` reports
@@ -329,12 +471,169 @@ pub fn launch(spec: &LaunchSpec) -> Result<Launch, LaunchError> {
         "setsid sh \"$SD_DIR/supervisor.sh\" \"$SD_DIR\" \"$SD_STATE\" \"$SD_JOB\" \
          </dev/null >/dev/null 2>&1 &"
     );
+    let _ = writeln!(s, "SD_SUPERVISOR_PID=$!");
+    let _ = writeln!(s, "SD_HANDOFF=yes");
+    let _ = writeln!(s, "trap - 0");
+    // The readiness markers are created by the launch-owned controller. A
+    // bounded one-second wait makes the returned id mean the new protocol is
+    // observable even when a loaded target delays shell scheduling;
+    // a timeout with a process-group marker leaves the active record and leases
+    // in place for reconciliation. Only a supervisor that is provably gone
+    // before publishing either process marker is a failed handoff.
+    let _ = writeln!(s, "SD_READY_I=0");
+    let _ = writeln!(s, "SD_READY_VALUE=");
+    let _ = writeln!(s, "SD_CONTROLLER_VALUE=");
+    let _ = writeln!(
+        s,
+        "while [ \"$SD_READY_I\" -lt 100 ]; do\n  SD_READY_VALUE=$(cat \"$SD_DIR/controller_ready\" 2>/dev/null || echo)\n  SD_CONTROLLER_VALUE=$(cat \"$SD_DIR/controller_pgid\" 2>/dev/null || echo)\n  case \"$SD_READY_VALUE:$SD_CONTROLLER_VALUE\" in\n    ready:[0-9]*) break ;;\n  esac\n  SD_READY_I=$((SD_READY_I + 1)); sleep 0.01\ndone"
+    );
+    let _ = writeln!(s, "case \"$SD_READY_VALUE:$SD_CONTROLLER_VALUE\" in");
+    let _ = writeln!(s, "  ready:[0-9]*) : ;; ");
+    let _ = writeln!(s, "  *)");
+    // No process group marker after the bounded handoff remains unknown while
+    // the supervisor is alive. A dead supervisor with neither its own marker
+    // nor a payload marker is the only proof that no payload was started.
+    let _ = writeln!(s, "    SD_SUPERVISOR_ALIVE=no");
+    let _ = writeln!(s, "    SD_SUPERVISOR_STATUS=");
+    // `setsid` may fork before it runs the supervisor. In that case the
+    // launch shell's `$!` is the short-lived intermediary, not the supervisor
+    // whose marker is still pending. A dead `$!` therefore proves nothing
+    // unless its own command returned a failure status. Reap it once so a
+    // failing stand-in is recoverable, while a successful fork remains
+    // indeterminate until the target-side markers settle.
+    let _ = writeln!(s, "    case \"$SD_SUPERVISOR_PID\" in");
+    let _ = writeln!(s, "      ''|*[!0-9]*) : ;;");
+    let _ = writeln!(s, "      *)");
+    let _ = writeln!(
+        s,
+        "        if kill -0 \"$SD_SUPERVISOR_PID\" 2>/dev/null; then"
+    );
+    let _ = writeln!(s, "          SD_SUPERVISOR_ALIVE=yes");
+    let _ = writeln!(s, "        else");
+    let _ = writeln!(s, "          SD_SUPERVISOR_STATUS=0");
+    let _ = writeln!(
+        s,
+        "          wait \"$SD_SUPERVISOR_PID\" 2>/dev/null || SD_SUPERVISOR_STATUS=$?"
+    );
+    let _ = writeln!(s, "        fi");
+    let _ = writeln!(s, "        ;;");
+    let _ = writeln!(s, "    esac");
+    let _ = writeln!(s, "    if [ ! -s \"$SD_DIR/pgid\" ] && [ ! -s \"$SD_DIR/supervisor_pgid\" ] && [ \"$SD_SUPERVISOR_ALIVE\" = no ] && [ -n \"$SD_SUPERVISOR_STATUS\" ] && [ \"$SD_SUPERVISOR_STATUS\" -ne 0 ]; then");
+    let _ = writeln!(s, "      printf 'lost\\n' >\"$SD_DIR/status.failed.$$\" 2>/dev/null && mv \"$SD_DIR/status.failed.$$\" \"$SD_DIR/status\" 2>/dev/null || :");
+    let _ = writeln!(s, "      : >\"$SD_DIR/ended\" 2>/dev/null || :");
+    let _ = writeln!(
+        s,
+        "      date -u +%Y-%m-%dT%H:%M:%SZ >\"$SD_DIR/ended_at\" 2>/dev/null || :"
+    );
+    append_lifecycle_event(&mut s, "launch_failed");
+    let _ = writeln!(s, "      if [ -f \"$SD_DIR/slots\" ]; then");
+    let _ = writeln!(s, "        while IFS= read -r SD_SLOT; do");
+    let _ = writeln!(s, "          [ -n \"$SD_SLOT\" ] || continue");
+    let _ = writeln!(s, "          rmdir \"$SD_SLOT/$SD_JOB\" 2>/dev/null || :");
+    let _ = writeln!(s, "          rmdir \"$SD_SLOT\" 2>/dev/null || :");
+    let _ = writeln!(s, "        done <\"$SD_DIR/slots\"");
+    let _ = writeln!(s, "      fi");
+    let _ = writeln!(
+        s,
+        "      rm -f \"$SD_STATE/{}/$SD_JOB\" 2>/dev/null || :",
+        crate::job::ACTIVE_DIR
+    );
+    let _ = writeln!(
+        s,
+        "      rmdir \"$SD_STATE/claims/$SD_JOB\" 2>/dev/null || :"
+    );
+    let _ = writeln!(s, "      printf 'launch=indeterminate\\n'");
+    let _ = writeln!(s, "      exit 0");
+    let _ = writeln!(s, "    fi");
+    let _ = writeln!(s, "    printf 'launch=indeterminate\\n'");
+    let _ = writeln!(s, "    exit 0");
+    let _ = writeln!(s, "    ;;");
+    let _ = writeln!(s, "esac");
     let _ = writeln!(s, "printf 'job_id=%s\\n' \"$SD_JOB\"");
+
+    let wire_script = Script::from_body(s.clone()).render()?;
+    let encoded_len = wire_script.len().div_ceil(3) * 4;
+    if wire_script.len() > crate::render::SCRIPT_CEILING {
+        return Err(LaunchError::ScriptTooLarge {
+            bytes: wire_script.len(),
+            ceiling: crate::render::SCRIPT_CEILING,
+        });
+    }
+    if encoded_len > crate::render::WIRE_ARG_CEILING {
+        return Err(LaunchError::ScriptTooLarge {
+            bytes: encoded_len,
+            ceiling: crate::render::WIRE_ARG_CEILING,
+        });
+    }
 
     Ok(Launch {
         script: s,
-        stdin: env_payload(&spec.env)?,
+        stdin: launch_stdin(spec)?,
     })
+}
+
+/// Builds launch stdin. Ordinary jobs carry only the environment frame;
+/// workflow jobs append a length-delimited copy of the static target helper.
+/// Keeping the helper in channel data avoids quoting its Python source into
+/// the command wire and preserves the same exact-byte transport used for env.
+fn launch_stdin(spec: &LaunchSpec) -> Result<Vec<u8>, LaunchError> {
+    let mut stdin = env_payload(&spec.env)?;
+    if workflow_guard_args(&spec.command).is_none() {
+        return Ok(stdin);
+    }
+    let source = WORKFLOW_TARGET_SOURCE.as_bytes();
+    stdin.extend_from_slice(format!("{WORKFLOW_TARGET_FRAME} {}\n", source.len()).as_bytes());
+    stdin.extend_from_slice(source);
+    stdin.extend_from_slice(format!("{WORKFLOW_TARGET_FRAME_END} {}\n", source.len()).as_bytes());
+    Ok(stdin)
+}
+
+/// Returns the argv after the implementation-owned workflow helper.
+///
+/// The exact source match keeps ordinary user commands that happen to use
+/// `python3 -c` untouched. Only workflow guard output takes this compact
+/// target-file path.
+fn workflow_guard_args(command: &RenderedCommand) -> Option<&[String]> {
+    let RenderedCommand::Argv(argv) = command else {
+        return None;
+    };
+    if argv.len() < 6
+        || argv[0] != "python3"
+        || argv[1] != "-c"
+        || argv[2] != WORKFLOW_TARGET_SOURCE
+        || argv[3] != "guard"
+        || argv[5] != "--"
+    {
+        return None;
+    }
+    Some(&argv[3..])
+}
+
+/// Serializes the command identity written to the target's `cmd` file.
+///
+/// The static workflow helper is stored separately by [`launch`], so retaining
+/// its source in this diagnostic/reconciliation record would recreate the wire
+/// blow-up that the separate file avoids. The marker is stable and includes
+/// every effective guard and payload argument.
+///
+/// # Errors
+///
+/// Returns [`serde_json::Error`] when the command cannot be serialized.
+pub fn command_record(command: &RenderedCommand) -> Result<String, serde_json::Error> {
+    match command {
+        RenderedCommand::Argv(argv) => {
+            if let Some(args) = workflow_guard_args(command) {
+                let mut compact = Vec::with_capacity(args.len() + 1);
+                compact.push("python3".to_owned());
+                compact.push(WORKFLOW_TARGET_RECORD.to_owned());
+                compact.extend_from_slice(args);
+                serde_json::to_string(&compact)
+            } else {
+                serde_json::to_string(argv)
+            }
+        }
+        RenderedCommand::Shell(text) => serde_json::to_string(text),
+    }
 }
 
 /// Writes a `cat > file <<'TERM'` block with a *quoted* terminator.
@@ -352,12 +651,36 @@ fn write_heredoc(out: &mut String, path: &str, terminator: &str, body: &str) {
     let _ = writeln!(out, "{terminator}");
 }
 
+/// Appends one fixed lifecycle event and keeps the journal bounded.
+fn append_lifecycle_event(s: &mut String, event: &str) {
+    let _ = writeln!(
+        s,
+        "printf '{{\"schema\":\"spacedeck/lifecycle-v1\",\"event\":\"{event}\",\"job_id\":\"%s\"}}\\n' \"$SD_JOB\" >>\"$SD_DIR/events.jsonl\" 2>/dev/null || true"
+    );
+    let _ = writeln!(s, "chmod 600 \"$SD_DIR/events.jsonl\" 2>/dev/null || true");
+    let _ = writeln!(
+        s,
+        "SD_EVENT_SIZE=$(wc -c <\"$SD_DIR/events.jsonl\" 2>/dev/null || echo 0)"
+    );
+    let _ = writeln!(
+        s,
+        "if [ \"$SD_EVENT_SIZE\" -gt {} ] 2>/dev/null; then",
+        crate::job::LIFECYCLE_EVENT_CAP_BYTES
+    );
+    let _ = writeln!(s, "  tail -n 256 \"$SD_DIR/events.jsonl\" >\"$SD_DIR/events.jsonl.tmp.$$\" 2>/dev/null && chmod 600 \"$SD_DIR/events.jsonl.tmp.$$\" 2>/dev/null && mv \"$SD_DIR/events.jsonl.tmp.$$\" \"$SD_DIR/events.jsonl\" 2>/dev/null || rm -f \"$SD_DIR/events.jsonl.tmp.$$\" 2>/dev/null || true");
+    let _ = writeln!(s, "fi");
+}
+
 /// The payload script: session two, and the process group everything else
 /// targets.
+// The generated shell is intentionally kept in lifecycle order for review and
+// failure injection; splitting it would hide the target-side transaction.
+#[allow(clippy::too_many_lines)]
 fn payload_script(spec: &LaunchSpec) -> Result<String, LaunchError> {
     let mut s = String::new();
     let _ = writeln!(s, "# spacedeck payload. Runs in its own session.");
     let _ = writeln!(s, "SD_DIR=\"$1\"");
+    let _ = writeln!(s, "SD_JOB=\"$2\"");
     // This shell is the session leader created by the supervisor's `setsid`, so
     // its pid is the process-group id that `cancel` and every liveness check
     // use. Written by rename so a reader never sees half a number.
@@ -387,6 +710,30 @@ fn payload_script(spec: &LaunchSpec) -> Result<String, LaunchError> {
         s,
         "date -u +%Y-%m-%dT%H:%M:%SZ >\"$SD_DIR/started_at\" 2>/dev/null || true"
     );
+    let _ = writeln!(
+        s,
+        "printf '%s\\n' {} >\"$SD_DIR/lifecycle_version.tmp\" && chmod 600 \"$SD_DIR/lifecycle_version.tmp\" 2>/dev/null && mv \"$SD_DIR/lifecycle_version.tmp\" \"$SD_DIR/lifecycle_version\" 2>/dev/null || true",
+        sh_quote(crate::job::LIFECYCLE_PROTOCOL)
+    );
+    let _ = writeln!(s, "SD_CONTROL=\"$SD_DIR/control\"");
+    let _ = writeln!(s, "SD_CONTROLLER=\"$SD_DIR/controller_pgid\"");
+    let _ = writeln!(s, "SD_READY=\"$SD_DIR/controller_ready\"");
+    let _ = writeln!(s, "SD_ACK=\"$SD_DIR/control_ack\"");
+    let _ = writeln!(s, "SD_DONE=\"$SD_DIR/payload_done\"");
+    let _ = writeln!(s, "SD_STATE=\"$SD_DIR/controller_state\"");
+    let _ = writeln!(s, "SD_EVENTS=\"$SD_DIR/events.jsonl\"");
+    let _ = writeln!(s, "rm -f \"$SD_CONTROLLER\" \"$SD_READY\" \"$SD_ACK\" \"$SD_DONE\" \"$SD_STATE\" 2>/dev/null || true");
+    // The payload shell remains the session leader while it waits for the
+    // foreground command. Passing its pid lets the controller exclude this
+    // bookkeeping process from group liveness while still seeing every
+    // background descendant. Keeping the shell alive also gives the supervisor
+    // positive natural-completion evidence before a possible group KILL.
+    let _ = writeln!(
+        s,
+        "sh -c {} spacedeck-controller \"$SD_CONTROL\" \"$SD_JOB\" \"$SD_READY\" \"$SD_CONTROLLER\" \"$SD_ACK\" \"$SD_DONE\" \"$SD_STATE\" \"$SD_EVENTS\" \"$SD_JOB\" \"$$\" >/dev/null 2>&1 &",
+        sh_quote(crate::render::controller_script())
+    );
+    append_lifecycle_event(&mut s, "payload_started");
     // The env file is data, never code. `export \"$k=$v\"` does not re-scan the
     // value, so a `$(...)` inside one cannot execute; sourcing the file would
     // have executed it, re-opening the injection hole the argv rule closes.
@@ -430,10 +777,19 @@ fn payload_script(spec: &LaunchSpec) -> Result<String, LaunchError> {
     let _ = writeln!(s, "$(tr '\\0' '\\n' <\"$SD_DIR/env\")");
     let _ = writeln!(s, "SD_ENV_EOF");
     let _ = writeln!(s, "fi");
+    // Cancellation can arrive while the payload is still decoding its env or
+    // changing directory. Preserve a concurrent `killing` transition instead
+    // of unconditionally publishing `running` over it.
     let _ = writeln!(
         s,
-        "printf 'running\\n' >\"$SD_DIR/status.tmp\" && mv \"$SD_DIR/status.tmp\" \"$SD_DIR/status\""
+        "SD_CURRENT=$(cat \"$SD_DIR/status\" 2>/dev/null || echo '')"
     );
+    let _ = writeln!(s, "if [ \"$SD_CURRENT\" = launching ]; then");
+    let _ = writeln!(
+        s,
+        "  printf 'running\\n' >\"$SD_DIR/status.tmp\" && mv \"$SD_DIR/status.tmp\" \"$SD_DIR/status\""
+    );
+    let _ = writeln!(s, "fi");
     if let Some(cwd) = &spec.cwd {
         // Failing loudly here beats running in the wrong directory: a training
         // script that cannot find its data usually fails much later and much
@@ -455,7 +811,15 @@ fn payload_script(spec: &LaunchSpec) -> Result<String, LaunchError> {
             if argv.is_empty() {
                 return Err(LaunchError::EmptyCommand);
             }
-            crate::render::render_argv(argv)
+            if let Some(args) = workflow_guard_args(&spec.command) {
+                let mut rendered = String::from("python3 \"$SD_DIR/workflow_target.py\"");
+                for arg in args {
+                    let _ = write!(rendered, " {}", sh_quote(arg));
+                }
+                rendered
+            } else {
+                crate::render::render_argv(argv)
+            }
         }
         RenderedCommand::Shell(text) => {
             if text.trim().is_empty() {
@@ -467,27 +831,37 @@ fn payload_script(spec: &LaunchSpec) -> Result<String, LaunchError> {
 
     if spec.setsid_wait {
         match &spec.command {
-            // `exec` makes the real command the group leader, which is one
-            // process fewer and one indirection fewer in every `ps` a human
-            // reads while debugging.
-            RenderedCommand::Argv(_) => {
-                let _ = writeln!(s, "exec {command}");
-            }
+            // Keep the session leader alive through the command so its marker
+            // distinguishes natural completion from a controller KILL.
             // A shell fragment may be a pipeline or a list, which `exec`
             // cannot take. The script's exit status is the fragment's, which
             // is what the supervisor reads.
-            RenderedCommand::Shell(_) => {
-                let _ = writeln!(s, "{command}");
+            RenderedCommand::Argv(_) | RenderedCommand::Shell(_) => {
+                let _ = writeln!(s, "(");
+                let _ = writeln!(s, "  {command}");
+                let _ = writeln!(s, ")");
             }
         }
+        let _ = writeln!(s, "SD_CODE=$?");
+        let _ = writeln!(
+            s,
+            "printf '%s\\n' \"$SD_CODE\" >\"$SD_DIR/payload_done.tmp.$$\" && chmod 600 \"$SD_DIR/payload_done.tmp.$$\" 2>/dev/null && mv \"$SD_DIR/payload_done.tmp.$$\" \"$SD_DONE\""
+        );
+        let _ = writeln!(s, "exit \"$SD_CODE\"");
     } else {
         // Degraded host: `setsid` cannot wait, so the supervisor polls the
         // process group and cannot learn an exit code from `wait`. The payload
         // therefore records its own — and, crucially, records it only on a
         // normal exit. A killed payload never reaches this line, so the absence
         // of the file is itself the signal that the job did not end on its own.
-        let _ = writeln!(s, "{command}");
+        let _ = writeln!(s, "(");
+        let _ = writeln!(s, "  {command}");
+        let _ = writeln!(s, ")");
         let _ = writeln!(s, "SD_CODE=$?");
+        let _ = writeln!(
+            s,
+            "printf '%s\\n' \"$SD_CODE\" >\"$SD_DIR/payload_done.tmp.$$\" && chmod 600 \"$SD_DIR/payload_done.tmp.$$\" 2>/dev/null && mv \"$SD_DIR/payload_done.tmp.$$\" \"$SD_DONE\""
+        );
         let _ = writeln!(
             s,
             "printf '%s\\n' \"$SD_CODE\" >\"$SD_DIR/payload_exit.tmp\" \
@@ -510,6 +884,8 @@ fn supervisor_script(spec: &LaunchSpec) -> String {
     let _ = writeln!(s, "SD_DIR=\"$1\"");
     let _ = writeln!(s, "SD_STATE=\"$2\"");
     let _ = writeln!(s, "SD_JOB=\"$3\"");
+    let _ = writeln!(s, "umask 077");
+    append_lifecycle_event(&mut s, "supervisor_started");
     // Recording the supervisor's own pid is what lets a poller tell "the
     // payload just exited and the supervisor is mid-write" from "nobody is left
     // to write anything". Without it, a poll landing in that millisecond-wide
@@ -531,7 +907,7 @@ fn supervisor_script(spec: &LaunchSpec) -> String {
         // slot is released under a live job.
         let _ = writeln!(
             s,
-            "setsid --wait sh \"$SD_DIR/payload.sh\" \"$SD_DIR\" \
+            "setsid --wait sh \"$SD_DIR/payload.sh\" \"$SD_DIR\" \"$SD_JOB\" \
              </dev/null >>\"$SD_DIR/stdout.log\" 2>>\"$SD_DIR/stderr.log\""
         );
         let _ = writeln!(s, "SD_CODE=$?");
@@ -542,34 +918,37 @@ fn supervisor_script(spec: &LaunchSpec) -> String {
         // slot — would free a card that is still busy and, worse, make the
         // survivor uncancellable, because a terminal job is nobody's to signal.
         let _ = writeln!(s, "SD_PG=$(cat \"$SD_DIR/pgid\" 2>/dev/null || echo '')");
-        let _ = writeln!(s, "case \"$SD_PG\" in");
-        let _ = writeln!(s, "  ''|*[!0-9]*) : ;;");
-        let _ = writeln!(
-            s,
-            "  *) while kill -0 -\"$SD_PG\" 2>/dev/null; do sleep 1; done ;;"
-        );
-        let _ = writeln!(s, "esac");
+        write_supervisor_drain(&mut s, spec.log_cap_bytes > 0);
     } else {
         let _ = writeln!(
             s,
-            "setsid sh \"$SD_DIR/payload.sh\" \"$SD_DIR\" \
+            "setsid sh \"$SD_DIR/payload.sh\" \"$SD_DIR\" \"$SD_JOB\" \
              </dev/null >>\"$SD_DIR/stdout.log\" 2>>\"$SD_DIR/stderr.log\" &"
         );
         // `$!` is useless here — it names the setsid wrapper, which exits at
         // once — so the payload's own pgid file is the rendezvous.
         let _ = writeln!(s, "SD_I=0");
+        // The rendezvous, too, must notice a job directory removed under it;
+        // otherwise it spins for its full 300 s before the drain can look.
         let _ = writeln!(
             s,
-            "while [ ! -s \"$SD_DIR/pgid\" ] && [ \"$SD_I\" -lt 300 ]; do \
+            "while [ -d \"$SD_DIR\" ] && [ ! -s \"$SD_DIR/pgid\" ] && [ \"$SD_I\" -lt 300 ]; do \
              SD_I=$((SD_I + 1)); sleep 1; done"
         );
+        write_dir_vanished_exit(&mut s, spec.log_cap_bytes > 0, "");
         let _ = writeln!(s, "SD_PG=$(cat \"$SD_DIR/pgid\" 2>/dev/null || echo '')");
-        let _ = writeln!(s, "if [ -n \"$SD_PG\" ]; then");
+        write_supervisor_drain(&mut s, spec.log_cap_bytes > 0);
+        // The controller may publish `drained` between the payload shell's
+        // `payload_done` and `payload_exit` writes: it excludes that shell from
+        // its scan, so the shell need not have exited. The exit code follows
+        // within microseconds; give it a bounded moment rather than reading
+        // `''` and calling a clean exit `lost`.
+        let _ = writeln!(s, "SD_I=0");
         let _ = writeln!(
             s,
-            "  while kill -0 -\"$SD_PG\" 2>/dev/null; do sleep 1; done"
+            "while [ -f \"$SD_DIR/payload_done\" ] && [ ! -f \"$SD_DIR/payload_exit\" ] && [ \"$SD_I\" -lt 10 ]; do \
+             SD_I=$((SD_I + 1)); sleep 1; done"
         );
-        let _ = writeln!(s, "fi");
         // Present only when the payload ended on its own; a killed payload
         // never wrote it, so `''` here means "did not exit normally".
         let _ = writeln!(
@@ -580,6 +959,66 @@ fn supervisor_script(spec: &LaunchSpec) -> String {
 
     write_supervisor_epilogue(&mut s, spec.log_cap_bytes > 0);
     s
+}
+
+/// The drain wait: the supervisor stays put until the job's group is proved
+/// empty. Expects `SD_PG` and `SD_DIR` to be set.
+///
+/// Emptiness is proved by the launch-owned controller, which lives inside the
+/// group and publishes `drained`, `terminated` or `killed` only after it has
+/// found no other member; it exits last, so its terminal state means
+/// the group holds at most the controller itself. The numeric probe is
+/// consulted as well, but only its positive `absent` ends the wait: a pgid
+/// cannot be recycled while its group is non-empty, so `absent` is true of
+/// this job whoever held the number in between. `alive` is not proof of
+/// anything once the controller is gone — a same-boot stranger in a recycled
+/// group satisfies it — and `unknown` is no evidence at all; both keep the
+/// job `running` and its leases held. Legacy records with no controller can
+/// only ever end on `absent`.
+///
+/// The old `while kill -0 -"$SD_PG"` loop is exactly what the design forbids: it
+/// waited on the stranger and released on `EPERM`.
+///
+/// A removed job directory ends the wait without a verdict: there is nothing
+/// left to write into, and a supervisor that stayed would be one orphan per
+/// pruned-under-it job. The log watcher, if any, is taken along.
+fn write_supervisor_drain(s: &mut String, has_watcher: bool) {
+    // `0` is the caller's own group to `killpg`; the same guard the poll uses
+    // keeps the probe from ever answering for the supervisor itself.
+    let _ = writeln!(s, "case \"$SD_PG\" in");
+    let _ = writeln!(s, "  ''|0*|*[!0-9]*) : ;;");
+    let _ = writeln!(s, "  *)");
+    let _ = writeln!(s, "    while :; do");
+    write_dir_vanished_exit(s, has_watcher, "      ");
+    let _ = writeln!(
+        s,
+        "      SD_DRAIN_STATE=$(cat \"$SD_DIR/controller_state\" 2>/dev/null || echo '')"
+    );
+    let _ = writeln!(
+        s,
+        "      case \"$SD_DRAIN_STATE\" in drained|terminated|killed) break ;; esac"
+    );
+    append_process_group_probe(s, "SD_DRAIN_PROBE", "SD_PG", "      ");
+    let _ = writeln!(s, "      [ \"$SD_DRAIN_PROBE\" = absent ] && break");
+    let _ = writeln!(s, "      sleep 1");
+    let _ = writeln!(s, "    done ;;");
+    let _ = writeln!(s, "esac");
+}
+
+/// Leaves the supervisor without a verdict when its job directory is gone.
+///
+/// Nothing can be written into a removed directory and nothing can be read
+/// from it; the log watcher, if any, would otherwise poll for an `ended`
+/// marker that can never appear.
+fn write_dir_vanished_exit(s: &mut String, has_watcher: bool, indent: &str) {
+    if has_watcher {
+        let _ = writeln!(
+            s,
+            "{indent}[ -d \"$SD_DIR\" ] || {{ kill \"$SD_WATCH\" 2>/dev/null || true; exit 0; }}"
+        );
+    } else {
+        let _ = writeln!(s, "{indent}[ -d \"$SD_DIR\" ] || exit 0");
+    }
 }
 
 /// Everything the supervisor does once the job's process group is empty:
@@ -612,15 +1051,46 @@ fn write_supervisor_epilogue(s: &mut String, has_watcher: bool) {
     );
 
     let _ = writeln!(s, "SD_CUR=$(cat \"$SD_DIR/status\" 2>/dev/null || echo '')");
+    let _ = writeln!(
+        s,
+        "SD_CONTROLLER_STATE=$(cat \"$SD_DIR/controller_state\" 2>/dev/null || echo '')"
+    );
+    let _ = writeln!(s, "SD_NATURAL=no");
+    let _ = writeln!(s, "[ -f \"$SD_DIR/payload_done\" ] && SD_NATURAL=yes");
+    let _ = writeln!(s, "SD_CANCEL_ACCEPTED=no");
+    let _ = writeln!(s, "case \"$SD_CONTROLLER_STATE\" in term_sent|terminated|kill_sent|killed) SD_CANCEL_ACCEPTED=yes ;; esac");
     let _ = writeln!(s, "case \"$SD_CUR\" in");
-    // A cancel in flight wrote `killing`; the payload dying is then the
-    // completion of that cancel, not an ordinary exit.
-    let _ = writeln!(s, "  killing) SD_ST=killed ;;");
+    // Older clients published `killing` before the controller read their
+    // frame. Keep that record readable, but let the accepted controller state
+    // classify new requests independently of a client-owned status write.
+    // Natural completion has its own marker and always wins when it is present.
+    // A terminal status already present belongs to an earlier publication and
+    // is preserved verbatim.
+    let _ = writeln!(s, "  exited:*|killed) SD_ST=\"$SD_CUR\" ;;");
+    let _ = writeln!(s, "  killing)");
+    // A `payload_done` marker without a readable code (the degraded path can
+    // lose `payload_exit`) must not become a bare `exited:`; fall through to
+    // the controller's own classification instead.
+    let _ = writeln!(
+        s,
+        "    if [ \"$SD_NATURAL\" = yes ] && [ -n \"$SD_CODE\" ]; then SD_ST=\"exited:$SD_CODE\""
+    );
+    let _ = writeln!(s, "    else");
+    let _ = writeln!(s, "      case \"$SD_CONTROLLER_STATE\" in term_sent|terminated|kill_sent|killed) SD_ST=killed ;; *) SD_ST=lost ;; esac");
+    let _ = writeln!(s, "    fi ;;");
     let _ = writeln!(s, "  unkillable) SD_ST=unkillable ;;");
+    // The launcher can publish `lost` when no payload process group appeared
+    // during handoff. That is already terminal; a late supervisor must not
+    // reinterpret its own missing-code observation as a clean exit.
+    let _ = writeln!(s, "  lost) SD_ST=lost ;;");
     let _ = writeln!(s, "  *)");
     let _ = writeln!(
         s,
-        "    if [ -n \"$SD_CODE\" ]; then SD_ST=\"exited:$SD_CODE\""
+        "    if [ \"$SD_NATURAL\" = yes ] && [ -n \"$SD_CODE\" ]; then SD_ST=\"exited:$SD_CODE\""
+    );
+    let _ = writeln!(
+        s,
+        "    elif [ \"$SD_CANCEL_ACCEPTED\" = yes ]; then SD_ST=killed"
     );
     // No status and no code: the payload did not end on its own and nobody
     // asked it to. That is exactly what `lost` means.
@@ -631,6 +1101,7 @@ fn write_supervisor_epilogue(s: &mut String, has_watcher: bool) {
         "printf '%s\\n' \"$SD_ST\" >\"$SD_DIR/status.tmp\" \
          && mv \"$SD_DIR/status.tmp\" \"$SD_DIR/status\""
     );
+    append_lifecycle_event(s, "status_written");
 
     // Release is the supervisor's job, not the client's. The supervisor
     // outlives the client by construction, and a client being Ctrl-C'd after a
@@ -660,6 +1131,10 @@ fn write_supervisor_epilogue(s: &mut String, has_watcher: bool) {
         "rm -f \"$SD_STATE/{}/$SD_JOB\" 2>/dev/null || true",
         crate::job::ACTIVE_DIR
     );
+    // Hold the claim through the job lifecycle. A retained job directory can
+    // still reconcile retries; after retention removes it, this lets the id be
+    // used again.
+    let _ = writeln!(s, "rmdir \"$SD_STATE/claims/$SD_JOB\" 2>/dev/null || true");
 }
 
 /// The log-size watcher, as a background subshell inside the supervisor.
@@ -745,6 +1220,10 @@ pub enum PollScope {
 /// That is O(jobs) on a host that has run thousands, which is exactly why it is
 /// not what the drain loop or `jobs` use by default.
 #[must_use]
+#[allow(
+    clippy::too_many_lines,
+    reason = "the generated poll transaction keeps liveness, status and wire output in order"
+)]
 pub fn poll_script(state_root: &StateRoot, extra: &[JobId], scope: PollScope) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "SD_STATE={}", sh_quote(state_root.path()));
@@ -753,6 +1232,7 @@ pub fn poll_script(state_root: &StateRoot, extra: &[JobId], scope: PollScope) ->
         "SD_BOOT=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)"
     );
     let _ = writeln!(s, "printf 'boot_id\\t%s\\n' \"$SD_BOOT\"");
+    let _ = writeln!(s, "SD_UNAVAILABLE=no");
     let _ = writeln!(s, "sd_report() {{");
     let _ = writeln!(s, "  SD_JOB=\"$1\"");
     let _ = writeln!(s, "  SD_D=\"$SD_STATE/jobs/$SD_JOB\"");
@@ -764,22 +1244,35 @@ pub fn poll_script(state_root: &StateRoot, extra: &[JobId], scope: PollScope) ->
     );
     let _ = writeln!(
         s,
+        "  SD_CS=$(cat \"$SD_D/controller_state\" 2>/dev/null || echo '')"
+    );
+    let _ = writeln!(
+        s,
         "  SD_KEY=$(cat \"$SD_D/start_key\" 2>/dev/null || echo '')"
     );
-    let _ = writeln!(s, "  SD_A=no");
     // Liveness is a property of the *group*, not of the leader. A
     // `train.sh` ending in `tensorboard --logdir . &` outlives its leader, and
     // the leader-keyed check freed the slot while the GPU was busy and then
     // refused to signal the survivor, making it uncancellable.
-    let _ = writeln!(
-        s,
-        "  case \"$SD_PG\" in ''|*[!0-9]*) : ;; *) kill -0 -\"$SD_PG\" 2>/dev/null && SD_A=yes ;; esac"
-    );
-    let _ = writeln!(s, "  SD_B=no");
-    let _ = writeln!(
-        s,
-        "  case \"$SD_SP\" in ''|*[!0-9]*) : ;; *) kill -0 \"$SD_SP\" 2>/dev/null && SD_B=yes ;; esac"
-    );
+    // Keep the probe result separate from the wire booleans. The old shell
+    // check made every malformed marker and every EPERM look like `no`, which
+    // let reconcile call a live job lost and let the scheduler reclaim it.
+    let _ = writeln!(s, "  SD_GROUP_RESULT=missing");
+    let _ = writeln!(s, "  case \"$SD_PG\" in");
+    let _ = writeln!(s, "    '') SD_GROUP_RESULT=missing ;;");
+    let _ = writeln!(s, "    0*|*[!0-9]*) SD_GROUP_RESULT=malformed ;;");
+    let _ = writeln!(s, "    *)");
+    append_process_group_probe(&mut s, "SD_GROUP_RESULT", "SD_PG", "      ");
+    let _ = writeln!(s, "      ;;");
+    let _ = writeln!(s, "  esac");
+    let _ = writeln!(s, "  SD_SUPERVISOR_RESULT=missing");
+    let _ = writeln!(s, "  case \"$SD_SP\" in");
+    let _ = writeln!(s, "    '') SD_SUPERVISOR_RESULT=missing ;;");
+    let _ = writeln!(s, "    0*|*[!0-9]*) SD_SUPERVISOR_RESULT=malformed ;;");
+    let _ = writeln!(s, "    *)");
+    append_process_group_probe(&mut s, "SD_SUPERVISOR_RESULT", "SD_SP", "      ");
+    let _ = writeln!(s, "      ;;");
+    let _ = writeln!(s, "  esac");
     // The status is read *last*, and the order is the whole point.
     //
     // Reading it first meant the two halves of the answer came from different
@@ -800,6 +1293,71 @@ pub fn poll_script(state_root: &StateRoot, extra: &[JobId], scope: PollScope) ->
         s,
         "  SD_ST=$(cat \"$SD_D/status\" 2>/dev/null || echo launching)"
     );
+    // A terminal status is authoritative even if an old or damaged record no
+    // longer has liveness markers. `launching` without a payload group is the
+    // expected pre-publication window. Every other unknown result must fail
+    // the whole poll, because the existing client parser intentionally maps
+    // only the literal `yes` to true and would otherwise turn uncertainty into
+    // a false liveness answer.
+    let _ = writeln!(s, "  SD_A=no");
+    let _ = writeln!(s, "  SD_B=no");
+    let _ = writeln!(s, "  SD_OLD_BOOT=no");
+    let _ = writeln!(s, "  SD_KEY_VALID=no");
+    let _ = writeln!(s, "  SD_KEY_BOOT=${{SD_KEY%% *}}");
+    let _ = writeln!(s, "  SD_KEY_TICKS=${{SD_KEY#* }}");
+    // Only a complete start key can prove that a record belongs to a prior
+    // boot. A damaged value such as `garbage` must leave a missing PGID
+    // unavailable; otherwise the prefix before the absent space looks like a
+    // boot mismatch and turns uncertainty into positive absence.
+    let _ = writeln!(s, "  case \"$SD_KEY\" in");
+    let _ = writeln!(s, "    *\" \"*)");
+    let _ = writeln!(s, "      case \"$SD_KEY_BOOT\" in");
+    let _ = writeln!(s, "        ''|*[![:print:]]*) : ;; ");
+    let _ = writeln!(
+        s,
+        "        *) case \"$SD_KEY_TICKS\" in ''|*[!0-9]*) : ;; *) SD_KEY_VALID=yes ;; esac ;;"
+    );
+    let _ = writeln!(s, "      esac ;; ");
+    let _ = writeln!(s, "  esac");
+    let _ = writeln!(
+        s,
+        "  if [ \"$SD_KEY_VALID\" = yes ] && [ -n \"$SD_BOOT\" ] && [ \"$SD_KEY_BOOT\" != unknown ] && [ \"$SD_BOOT\" != unknown ] && [ \"$SD_KEY_BOOT\" != \"$SD_BOOT\" ]; then SD_OLD_BOOT=yes; fi"
+    );
+    let _ = writeln!(s, "  case \"$SD_GROUP_RESULT\" in alive) SD_A=yes ;; esac");
+    let _ = writeln!(
+        s,
+        "  case \"$SD_SUPERVISOR_RESULT\" in alive) SD_B=yes ;; esac"
+    );
+    let _ = writeln!(s, "  case \"$SD_ST\" in");
+    let _ = writeln!(s, "    launching)");
+    // Keep successful probes visible during the handoff. In particular, a
+    // payload may already have published its PGID while its status is still
+    // `launching`; clearing `SD_A` here makes reconcile call that live group
+    // lost when the supervisor has not yet reached `running`.
+    let _ = writeln!(s, "      case \"$SD_KEY\" in '') : ;; *) [ \"$SD_KEY_VALID\" = yes ] || {{ printf 'poll_unavailable\\tjob=%s\\treason=malformed_start_key\\n' \"$SD_JOB\" >&2; SD_UNAVAILABLE=yes; }} ;; esac");
+    let _ = writeln!(s, "      case \"$SD_GROUP_RESULT\" in alive|absent|missing) : ;; *) printf 'poll_unavailable\\tjob=%s\\treason=process_group_liveness_unknown\\n' \"$SD_JOB\" >&2; SD_UNAVAILABLE=yes ;; esac");
+    let _ = writeln!(s, "      case \"$SD_SUPERVISOR_RESULT\" in alive|absent) : ;; missing) [ \"$SD_GROUP_RESULT\" = missing ] || {{ printf 'poll_unavailable\\tjob=%s\\treason=missing_supervisor_process_group_id\\n' \"$SD_JOB\" >&2; SD_UNAVAILABLE=yes; }} ;; *) printf 'poll_unavailable\\tjob=%s\\treason=supervisor_liveness_unknown\\n' \"$SD_JOB\" >&2; SD_UNAVAILABLE=yes ;; esac ;;");
+    let _ = writeln!(s, "    exited:*|killed|unkillable|lost)");
+    let _ = writeln!(s, "      : ;;");
+    let _ = writeln!(s, "    *)");
+    let _ = writeln!(s, "      if [ \"$SD_OLD_BOOT\" = yes ]; then");
+    let _ = writeln!(s, "        SD_A=no; SD_B=no");
+    let _ = writeln!(s, "      else");
+    let _ = writeln!(s, "        case \"$SD_GROUP_RESULT\" in");
+    let _ = writeln!(s, "          alive|absent) : ;;");
+    let _ = writeln!(s, "          missing) printf 'poll_unavailable\\tjob=%s\\treason=missing_process_group_id\\n' \"$SD_JOB\" >&2; SD_UNAVAILABLE=yes ;;" );
+    let _ = writeln!(s, "          malformed) printf 'poll_unavailable\\tjob=%s\\treason=malformed_process_group_id\\n' \"$SD_JOB\" >&2; SD_UNAVAILABLE=yes ;;" );
+    let _ = writeln!(s, "          *) printf 'poll_unavailable\\tjob=%s\\treason=process_group_liveness_unknown\\n' \"$SD_JOB\" >&2; SD_UNAVAILABLE=yes ;;" );
+    let _ = writeln!(s, "        esac");
+    let _ = writeln!(s, "        case \"$SD_SUPERVISOR_RESULT\" in");
+    let _ = writeln!(s, "          alive|absent) : ;;");
+    let _ = writeln!(s, "          missing) printf 'poll_unavailable\\tjob=%s\\treason=missing_supervisor_process_group_id\\n' \"$SD_JOB\" >&2; SD_UNAVAILABLE=yes ;;" );
+    let _ = writeln!(s, "          malformed) printf 'poll_unavailable\\tjob=%s\\treason=malformed_supervisor_process_group_id\\n' \"$SD_JOB\" >&2; SD_UNAVAILABLE=yes ;;" );
+    let _ = writeln!(s, "          *) printf 'poll_unavailable\\tjob=%s\\treason=supervisor_liveness_unknown\\n' \"$SD_JOB\" >&2; SD_UNAVAILABLE=yes ;;" );
+    let _ = writeln!(s, "        esac");
+    let _ = writeln!(s, "      fi ;;");
+    let _ = writeln!(s, "  esac");
+    let _ = writeln!(s, "  [ \"$SD_UNAVAILABLE\" = yes ] && return 0");
     // The label is stripped of anything that would forge a field boundary. A
     // tag is user-authored, and one containing a tab would otherwise turn one
     // line into two fields the parser reads as something else.
@@ -853,80 +1411,10 @@ pub fn poll_script(state_root: &StateRoot, extra: &[JobId], scope: PollScope) ->
         // the exit code.
         let _ = writeln!(s, "sd_report {}", sh_quote(id.as_str()));
     }
-    s
-}
-
-/// The cancel script: verify identity, terminate, escalate, confirm.
-///
-/// The check and the kill are in one remote exec on purpose. Split across two
-/// round trips, the window in which the recorded pgid could stop meaning this
-/// job widens to a full RTT, for no benefit.
-#[must_use]
-pub fn cancel_script(state_root: &StateRoot, id: &JobId, grace_secs: u32) -> String {
-    let mut s = String::new();
-    let _ = writeln!(s, "SD_STATE={}", sh_quote(state_root.path()));
-    let _ = writeln!(s, "SD_JOB={}", sh_quote(id.as_str()));
-    let _ = writeln!(s, "SD_D=\"$SD_STATE/jobs/$SD_JOB\"");
-    let _ = writeln!(
-        s,
-        "[ -d \"$SD_D\" ] || {{ printf 'result=no_such_job\\n'; exit 0; }}"
-    );
-    let _ = writeln!(s, "SD_PG=$(cat \"$SD_D/pgid\" 2>/dev/null || echo '')");
-    let _ = writeln!(
-        s,
-        "case \"$SD_PG\" in ''|*[!0-9]*) printf 'result=no_pgid\\n'; exit 0 ;; esac"
-    );
-    // Never signal across a boot-id mismatch. A pgid is recycled after a
-    // reboot, so without this the next morning's cancel sends SIGKILL to
-    // whatever now owns that number — someone's zellij tree, or another user's
-    // work. This is a safety check, not a tidiness one.
-    let _ = writeln!(
-        s,
-        "SD_NOW=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)"
-    );
-    let _ = writeln!(
-        s,
-        "SD_WAS=$(cut -d' ' -f1 \"$SD_D/start_key\" 2>/dev/null || echo '')"
-    );
-    let _ = writeln!(
-        s,
-        "[ \"$SD_WAS\" = \"$SD_NOW\" ] || {{ printf 'result=stale_boot\\n'; exit 0; }}"
-    );
-    let _ = writeln!(
-        s,
-        "kill -0 -\"$SD_PG\" 2>/dev/null || {{ printf 'result=already_gone\\n'; exit 0; }}"
-    );
-    // Recorded before the signal, so the supervisor can tell a cancellation
-    // from an ordinary exit however fast the payload dies.
-    let _ = writeln!(
-        s,
-        "printf 'killing\\n' >\"$SD_D/status.tmp\" && mv \"$SD_D/status.tmp\" \"$SD_D/status\""
-    );
-    let _ = writeln!(s, "kill -TERM -\"$SD_PG\" 2>/dev/null || true");
-    let _ = writeln!(s, "SD_I=0");
-    let _ = writeln!(s, "while [ \"$SD_I\" -lt {grace_secs} ]; do");
-    let _ = writeln!(
-        s,
-        "  kill -0 -\"$SD_PG\" 2>/dev/null || {{ printf 'result=terminated\\n'; exit 0; }}"
-    );
-    let _ = writeln!(s, "  sleep 1");
-    let _ = writeln!(s, "  SD_I=$((SD_I + 1))");
-    let _ = writeln!(s, "done");
-    let _ = writeln!(s, "kill -KILL -\"$SD_PG\" 2>/dev/null || true");
-    let _ = writeln!(s, "sleep 1");
-    let _ = writeln!(s, "if kill -0 -\"$SD_PG\" 2>/dev/null; then");
-    // A group that survives SIGKILL is in D state — typical of a wedged NVIDIA
-    // context. Saying `unkillable` and keeping the slot held is the honest
-    // answer: the work is still on the card whatever the kernel thinks of the
-    // process.
-    let _ = writeln!(
-        s,
-        "  printf 'unkillable\\n' >\"$SD_D/status.tmp\" && mv \"$SD_D/status.tmp\" \"$SD_D/status\""
-    );
-    let _ = writeln!(s, "  printf 'result=unkillable\\n'");
-    let _ = writeln!(s, "else");
-    let _ = writeln!(s, "  printf 'result=killed\\n'");
-    let _ = writeln!(s, "fi");
+    // A partial answer is unsafe for a nonterminal job. Make the transport
+    // carry an explicit failed command so `JobClient::exec` cannot hand the
+    // old parser a successful line whose unknown liveness became `no`.
+    let _ = writeln!(s, "if [ \"$SD_UNAVAILABLE\" = yes ]; then exit 75; fi");
     s
 }
 
@@ -946,7 +1434,30 @@ pub fn claim_slots_script(state_root: &StateRoot, id: &JobId, count: u32, capaci
     let mut s = String::new();
     let _ = writeln!(s, "SD_STATE={}", sh_quote(state_root.path()));
     let _ = writeln!(s, "SD_JOB={}", sh_quote(id.as_str()));
-    let _ = writeln!(s, "mkdir -p \"$SD_STATE/slots\" 2>/dev/null || true");
+    // The absent-job probe and this claim are separate client calls. Claim an
+    // id before scanning slots so concurrent retries cannot each reserve a
+    // different GPU while racing to create the same job directory later.
+    let _ = writeln!(s, "SD_CLAIM=\"$SD_STATE/claims/$SD_JOB\"");
+    let _ = writeln!(s, "if ! mkdir -p \"$SD_STATE/claims\" 2>/dev/null; then");
+    let _ = writeln!(s, "  printf 'result=indeterminate\\n'");
+    let _ = writeln!(s, "  exit 0");
+    let _ = writeln!(s, "fi");
+    let _ = writeln!(s, "if mkdir \"$SD_CLAIM\" 2>/dev/null; then :");
+    let _ = writeln!(
+        s,
+        "elif [ -L \"$SD_CLAIM\" ] || [ ! -d \"$SD_CLAIM\" ]; then"
+    );
+    let _ = writeln!(s, "  printf 'result=indeterminate\\n'");
+    let _ = writeln!(s, "  exit 0");
+    let _ = writeln!(s, "else");
+    let _ = writeln!(s, "  printf 'result=existing\\n'");
+    let _ = writeln!(s, "  exit 0");
+    let _ = writeln!(s, "fi");
+    let _ = writeln!(s, "if ! mkdir -p \"$SD_STATE/slots\" 2>/dev/null; then");
+    let _ = writeln!(s, "  rmdir \"$SD_CLAIM\" 2>/dev/null || true");
+    let _ = writeln!(s, "  printf 'result=indeterminate\\n'");
+    let _ = writeln!(s, "  exit 0");
+    let _ = writeln!(s, "fi");
     let _ = writeln!(s, "SD_WANT={count}");
     let _ = writeln!(s, "SD_GOT=0");
     let _ = writeln!(s, "SD_LIST=''");
@@ -957,9 +1468,16 @@ pub fn claim_slots_script(state_root: &StateRoot, id: &JobId, count: u32, capaci
     );
     let _ = writeln!(s, "  SD_S=\"$SD_STATE/slots/$SD_N\"");
     let _ = writeln!(s, "  if mkdir \"$SD_S\" 2>/dev/null; then");
-    let _ = writeln!(s, "    mkdir \"$SD_S/$SD_JOB\" 2>/dev/null || true");
-    let _ = writeln!(s, "    SD_GOT=$((SD_GOT + 1))");
-    let _ = writeln!(s, "    SD_LIST=\"$SD_LIST$SD_S\\n\"");
+    // Count a slot only after its owner directory exists. A failed child
+    // mkdir must give the freshly-created slot back; otherwise the claim
+    // response says it owns capacity that no reclaimer or supervisor can
+    // identify as this job.
+    let _ = writeln!(s, "    if mkdir \"$SD_S/$SD_JOB\" 2>/dev/null; then");
+    let _ = writeln!(s, "      SD_GOT=$((SD_GOT + 1))");
+    let _ = writeln!(s, "      SD_LIST=\"$SD_LIST$SD_S\\n\"");
+    let _ = writeln!(s, "    else");
+    let _ = writeln!(s, "      rmdir \"$SD_S\" 2>/dev/null || true");
+    let _ = writeln!(s, "    fi");
     let _ = writeln!(s, "  fi");
     let _ = writeln!(s, "  SD_N=$((SD_N + 1))");
     let _ = writeln!(s, "done");
@@ -975,6 +1493,7 @@ pub fn claim_slots_script(state_root: &StateRoot, id: &JobId, count: u32, capaci
     let _ = writeln!(s, "    rmdir \"$SD_S/$SD_JOB\" 2>/dev/null || true");
     let _ = writeln!(s, "    rmdir \"$SD_S\" 2>/dev/null || true");
     let _ = writeln!(s, "  done");
+    let _ = writeln!(s, "  rmdir \"$SD_CLAIM\" 2>/dev/null || true");
     let _ = writeln!(s, "  printf 'result=insufficient\\n'");
     let _ = writeln!(s, "  printf 'held=%s\\n' \"$SD_GOT\"");
     let _ = writeln!(s, "  exit 0");
@@ -1069,8 +1588,10 @@ pub fn token_lookup_script(state_root: &StateRoot, digest: &str) -> String {
 ///
 /// Not a `rm -rf`. Between reading a lease's owner and deleting it, that owner
 /// may have released and a *new* job claimed the slot — and `rm -rf` would then
-/// destroy a live lease. Reclaim is one atomic rename into a tomb, after which
-/// the reclaimer holds the only reference and can take its time.
+/// destroy a live lease. Reclaim atomically renames only the owner's child
+/// into a tomb, after which the reclaimer can remove that child. An empty
+/// parent is removed with `rmdir`, preserving shared tenant reservations and
+/// any new owner that replaced an ordinary slot during the ownership check.
 ///
 /// The liveness re-check and the rename are in the same exec, for the same
 /// reason a cancel's are: split across two round trips, the window in which the
@@ -1084,6 +1605,7 @@ pub fn reclaim_slot_script(
 ) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "SD_S={}", sh_quote(slot));
+    let _ = writeln!(s, "SD_STATE={}", sh_quote(state_root.path()));
     let _ = writeln!(s, "SD_JOB={}", sh_quote(owner.as_str()));
     let _ = writeln!(s, "SD_TOMB={}", sh_quote(&state_root.tomb_dir()));
     let _ = writeln!(s, "SD_NAME={}", sh_quote(tomb_name));
@@ -1096,24 +1618,82 @@ pub fn reclaim_slot_script(
         s,
         "[ -d \"$SD_S/$SD_JOB\" ] || {{ printf 'result=not_owner\\n'; exit 0; }}"
     );
+    // A caller may be behind the target by several round trips, and the
+    // public method is also callable directly. A fresh `launching` record has
+    // no published process group yet and must retain its lease. `running` and
+    // `killing` are allowed through to the positive liveness proof because a
+    // reboot or a dead supervisor leaves the target status behind while the
+    // reader's reconcile result is already `lost`.
+    let _ = writeln!(
+        s,
+        "SD_STATUS=$(cat \"$SD_STATE/jobs/$SD_JOB/status\" 2>/dev/null || echo '')"
+    );
+    let _ = writeln!(
+        s,
+        "case \"$SD_STATUS\" in lost|running|killing) : ;; *) printf 'result=not_lost\\n'; exit 0 ;; esac"
+    );
     // Re-check the owner here rather than trusting the caller's reconcile: the
     // client decided this job was lost some round trips ago.
     let _ = writeln!(
         s,
-        "SD_PG=$(cat \"{}/jobs/$SD_JOB/pgid\" 2>/dev/null || echo '')",
-        state_root.path()
+        "SD_PG=$(cat \"$SD_STATE/jobs/$SD_JOB/pgid\" 2>/dev/null || echo '')"
     );
-    let _ = writeln!(s, "case \"$SD_PG\" in");
-    let _ = writeln!(s, "  ''|*[!0-9]*) : ;;");
     let _ = writeln!(
         s,
-        "  *) kill -0 -\"$SD_PG\" 2>/dev/null &&          {{ printf 'result=owner_alive\\n'; exit 0; }} ;;"
+        "SD_NOW=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo '')"
     );
+    let _ = writeln!(
+        s,
+        "SD_KEY=$(cat \"$SD_STATE/jobs/$SD_JOB/start_key\" 2>/dev/null || echo '')"
+    );
+    let _ = writeln!(s, "SD_KEY_BOOT=${{SD_KEY%% *}}");
+    let _ = writeln!(s, "SD_KEY_TICKS=${{SD_KEY#* }}");
+    let _ = writeln!(s, "SD_KEY_VALID=no");
+    // A boot mismatch is positive absence only when the recorded identity is
+    // complete. For example, `garbage` must not become an old boot merely
+    // because `${{SD_KEY%% *}}` returns the whole malformed value; with a
+    // missing PGID that would otherwise free a live owner's lease.
+    let _ = writeln!(s, "case \"$SD_KEY\" in");
+    let _ = writeln!(s, "  *\" \"*)");
+    let _ = writeln!(s, "    case \"$SD_KEY_BOOT\" in");
+    let _ = writeln!(s, "      ''|*[![:print:]]*) : ;; ");
+    let _ = writeln!(
+        s,
+        "      *) case \"$SD_KEY_TICKS\" in ''|*[!0-9]*) : ;; *) SD_KEY_VALID=yes ;; esac ;;"
+    );
+    let _ = writeln!(s, "    esac ;; ");
+    let _ = writeln!(s, "esac");
+    let _ = writeln!(s, "SD_ABSENT=no");
+    // A recorded job from another boot cannot still own a process on this
+    // boot. This is positive absence even when the old PGID marker was lost.
+    let _ = writeln!(
+        s,
+        "if [ \"$SD_KEY_VALID\" = yes ] && [ -n \"$SD_NOW\" ] && [ \"$SD_KEY_BOOT\" != unknown ] && [ \"$SD_NOW\" != unknown ] && [ \"$SD_KEY_BOOT\" != \"$SD_NOW\" ]; then SD_ABSENT=yes; fi"
+    );
+    let _ = writeln!(s, "SD_GROUP_RESULT=missing");
+    let _ = writeln!(s, "if [ \"$SD_ABSENT\" != yes ]; then");
+    let _ = writeln!(s, "  case \"$SD_PG\" in");
+    let _ = writeln!(s, "    '') SD_GROUP_RESULT=missing ;;");
+    let _ = writeln!(s, "    0*|*[!0-9]*) SD_GROUP_RESULT=malformed ;;");
+    let _ = writeln!(s, "    *)");
+    append_process_group_probe(&mut s, "SD_GROUP_RESULT", "SD_PG", "      ");
+    let _ = writeln!(s, "      ;;");
+    let _ = writeln!(s, "  esac");
+    let _ = writeln!(s, "fi");
+    let _ = writeln!(s, "case \"$SD_ABSENT:$SD_GROUP_RESULT\" in");
+    let _ = writeln!(s, "  yes:*) : ;;");
+    let _ = writeln!(s, "  no:absent) : ;;");
+    let _ = writeln!(s, "  no:alive) printf 'result=owner_alive\\n'; exit 0 ;;");
+    let _ = writeln!(s, "  *) printf 'result=owner_unknown\\n'; exit 0 ;;");
     let _ = writeln!(s, "esac");
     let _ = writeln!(s, "mkdir -p \"$SD_TOMB\" 2>/dev/null || true");
-    let _ = writeln!(s, "if mv \"$SD_S\" \"$SD_TOMB/$SD_NAME\" 2>/dev/null; then");
+    let _ = writeln!(
+        s,
+        "if mv \"$SD_S/$SD_JOB\" \"$SD_TOMB/$SD_NAME\" 2>/dev/null; then"
+    );
     // Only now, holding the only reference, is destruction safe.
     let _ = writeln!(s, "  rm -rf \"$SD_TOMB/$SD_NAME\" 2>/dev/null || true");
+    let _ = writeln!(s, "  rmdir \"$SD_S\" 2>/dev/null || true");
     let _ = writeln!(s, "  printf 'result=reclaimed\\n'");
     let _ = writeln!(s, "else");
     let _ = writeln!(s, "  printf 'result=raced\\n'");
@@ -1132,6 +1712,11 @@ pub enum Reclaim {
     NotOwner,
     /// The owner's process group is alive after all; nothing was touched.
     OwnerAlive,
+    /// The target could not establish that the owner is absent; nothing was
+    /// touched and the lease must remain held.
+    OwnerUnknown,
+    /// The target record is not in `lost` state; nothing was touched.
+    NotLost,
     /// Another reclaimer won the rename.
     Raced,
 }
@@ -1146,6 +1731,8 @@ pub fn parse_reclaim(stdout: &str) -> Reclaim {
                 "absent" => Reclaim::Absent,
                 "not_owner" => Reclaim::NotOwner,
                 "owner_alive" => Reclaim::OwnerAlive,
+                "owner_unknown" => Reclaim::OwnerUnknown,
+                "not_lost" => Reclaim::NotLost,
                 _ => Reclaim::Raced,
             };
         }
@@ -1234,6 +1821,21 @@ pub fn parse_foreign_jobs(stdout: &str) -> (Vec<ForeignJob>, u32) {
     (jobs, denied)
 }
 
+/// Builds the complete stdin frame for manifest persistence.
+///
+/// The frame keeps the command string free of manifest bytes. A target reads
+/// the declared number of bytes, verifies the matching trailer and verifies
+/// EOF before publishing the replacement. Raw bytes remain exact, including
+/// a final newline or non-ASCII text.
+#[must_use]
+pub fn manifest_stdin_payload(toml: &str) -> Vec<u8> {
+    let bytes = toml.as_bytes();
+    let mut payload = format!("SPACEDECK_MANIFEST_V1 {}\n", bytes.len()).into_bytes();
+    payload.extend_from_slice(bytes);
+    payload.extend_from_slice(format!("SPACEDECK_MANIFEST_END {}\n", bytes.len()).as_bytes());
+    payload
+}
+
 /// Stores a manifest's own text on a target, so `resume` works from anywhere.
 ///
 /// The record lives on a *target* rather than in the client's state directory
@@ -1242,43 +1844,148 @@ pub fn parse_foreign_jobs(stdout: &str) -> (Vec<ForeignJob>, u32) {
 /// laptop closes, and the drain resumes from the always-on host — which has
 /// never seen the manifest file.
 ///
-/// The text arrives base64-encoded in the script rather than through a
-/// here-document, because a manifest is user-authored and could contain any
-/// terminator this code might invent.
-///
-/// `decode_flag` is the spelling this host's `base64` decodes with, as the
-/// capability probe settled it. It is a parameter rather than a constant
-/// because it is `-D` on macOS and the older BSDs, and hard-coding `-d` here
-/// made `resume` fail on exactly those hosts — silently, because the old
-/// version announced `result=stored` whether or not anything had been.
+/// Complete bytes arrive on stdin through [`manifest_stdin_payload`], never in
+/// the command string. The target verifies an exact length, trailer and EOF
+/// before atomically replacing the old complete record.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn store_manifest_script(
     state_root: &StateRoot,
     manifest_id: &str,
     toml: &str,
     decode_flag: &str,
 ) -> String {
-    let encoded = base64::engine::general_purpose::STANDARD.encode(toml.as_bytes());
+    let expected = toml.len();
+    let manifest_dir = state_root.manifest_dir(manifest_id);
     let mut s = String::new();
+    let _ = writeln!(s, "set -e");
+    let _ = writeln!(s, "umask 077");
+    let _ = writeln!(s, "SD_M={}", sh_quote(&manifest_dir));
+    let _ = writeln!(s, "SD_FILE=\"$SD_M/manifest.toml\"");
+    let _ = writeln!(s, "SD_LEN={expected}");
+    let _ = writeln!(s, "SD_MAX={MANIFEST_FRAME_CEILING}");
+    // Kept as a capability comment for callers that still pass the probed
+    // spelling. Manifest bytes are raw stdin data now; no base64 decoder is
+    // involved in this write path.
     let _ = writeln!(
         s,
-        "SD_M={}",
-        sh_quote(&state_root.manifest_dir(manifest_id))
+        "# manifest decoder base64 {decode_flag} (unused for framed stdin)"
     );
-    let _ = writeln!(s, "mkdir -p \"$SD_M\"");
-    // The announcement is inside the success branch. A store that reports
-    // itself stored when the decode failed leaves `resume` looking for a
-    // manifest nobody wrote, on a host that said it had one.
     let _ = writeln!(
         s,
-        "if printf %s {} | base64 {decode_flag} >\"$SD_M/manifest.toml.tmp\" 2>/dev/null \
-         && mv \"$SD_M/manifest.toml.tmp\" \"$SD_M/manifest.toml\"; then",
-        sh_quote(&encoded)
+        "sd_fail() {{ rm -f \"$SD_TMP\" 2>/dev/null || :; printf 'result=failed\\n'; exit 1; }}"
     );
+    // `stat` has two supported format spellings: GNU/BSD userlands disagree
+    // on the option, while both expose the numeric owner with `%u`. Refuse
+    // when neither spelling is available rather than treating an unreadable
+    // owner as a match. The check runs before chmod and again before mv.
+    let _ = writeln!(s, "SD_UID=$(id -u 2>/dev/null) || sd_fail");
+    let _ = writeln!(s, "case \"$SD_UID\" in ''|*[!0-9]*) sd_fail ;; esac");
+    let _ = writeln!(s, "sd_owner_uid() {{");
+    let _ = writeln!(
+        s,
+        "  SD_OWNER=$(stat -c %u \"$1\" 2>/dev/null) || SD_OWNER=''"
+    );
+    let _ = writeln!(s, "  case \"$SD_OWNER\" in");
+    let _ = writeln!(
+        s,
+        "    ''|*[!0-9]*) SD_OWNER=$(stat -f %u \"$1\" 2>/dev/null) || return 1 ;;"
+    );
+    let _ = writeln!(s, "  esac");
+    let _ = writeln!(s, "  case \"$SD_OWNER\" in ''|*[!0-9]*) return 1 ;; esac");
+    let _ = writeln!(s, "  printf '%s\\n' \"$SD_OWNER\"");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(s, "sd_require_owner() {{");
+    let _ = writeln!(s, "  SD_OWNER=$(sd_owner_uid \"$1\") || return 1");
+    let _ = writeln!(s, "  [ \"$SD_OWNER\" = \"$SD_UID\" ]");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(s, "sd_check_dir() {{");
+    let _ = writeln!(s, "  [ -L \"$1\" ] && return 1");
+    let _ = writeln!(s, "  [ -e \"$1\" ] || return 0");
+    let _ = writeln!(s, "  [ -d \"$1\" ] || return 1");
+    let _ = writeln!(s, "  sd_require_owner \"$1\"");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(s, "sd_check_file() {{");
+    let _ = writeln!(s, "  [ -L \"$1\" ] && return 1");
+    let _ = writeln!(s, "  [ -e \"$1\" ] || return 0");
+    let _ = writeln!(s, "  [ -f \"$1\" ] || return 1");
+    let _ = writeln!(s, "  sd_require_owner \"$1\"");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(
+        s,
+        "case \"$SD_LEN\" in ''|*[!0-9]*) SD_TMP=''; sd_fail ;; esac"
+    );
+    let _ = writeln!(
+        s,
+        "[ \"$SD_LEN\" -le \"$SD_MAX\" ] 2>/dev/null || {{ SD_TMP=''; sd_fail; }}"
+    );
+    // Repair ordinary pre-existing paths to the private modes required by the
+    // protocol, while refusing symlink, type and ownership anomalies.
+    let _ = writeln!(s, "sd_check_dir \"$SD_M\" || {{ SD_TMP=''; sd_fail; }}");
+    let _ = writeln!(
+        s,
+        "mkdir -p \"$SD_M\" 2>/dev/null || {{ SD_TMP=''; sd_fail; }}"
+    );
+    let _ = writeln!(s, "sd_check_dir \"$SD_M\" || {{ SD_TMP=''; sd_fail; }}");
+    let _ = writeln!(
+        s,
+        "chmod 700 \"$SD_M\" 2>/dev/null || {{ SD_TMP=''; sd_fail; }}"
+    );
+    let _ = writeln!(s, "sd_check_file \"$SD_FILE\" || {{ SD_TMP=''; sd_fail; }}");
+    let _ = writeln!(
+        s,
+        "[ -e \"$SD_FILE\" ] && {{ [ -f \"$SD_FILE\" ] || {{ SD_TMP=''; sd_fail; }}; chmod 600 \"$SD_FILE\" 2>/dev/null || {{ SD_TMP=''; sd_fail; }}; }} || :"
+    );
+    let _ = writeln!(s, "IFS= read -r SD_HEADER || {{ SD_TMP=''; sd_fail; }}");
+    let _ = writeln!(
+        s,
+        "SD_GOT_LEN=$(printf '%s\\n' \"$SD_HEADER\" | sed 's/^SPACEDECK_MANIFEST_V1 //')"
+    );
+    let _ = writeln!(
+        s,
+        "[ \"$SD_HEADER\" = \"SPACEDECK_MANIFEST_V1 $SD_GOT_LEN\" ] || {{ SD_TMP=''; sd_fail; }}"
+    );
+    let _ = writeln!(
+        s,
+        "[ \"$SD_GOT_LEN\" = \"$SD_LEN\" ] || {{ SD_TMP=''; sd_fail; }}"
+    );
+    let _ = writeln!(
+        s,
+        "case \"$SD_GOT_LEN\" in ''|*[!0-9]*) SD_TMP=''; sd_fail ;; esac"
+    );
+    let _ = writeln!(
+        s,
+        "[ \"$SD_GOT_LEN\" -le \"$SD_MAX\" ] 2>/dev/null || {{ SD_TMP=''; sd_fail; }}"
+    );
+    // Exclusive creation makes concurrent writers fail rather than sharing a
+    // temporary file. dd consumes exactly the declared byte count; wc catches
+    // a short read that dd itself reports with exit zero.
+    let _ = writeln!(s, "SD_TMP=\"$SD_M/.manifest.toml.tmp.$$\"");
+    let _ = writeln!(s, "(set -C; : >\"$SD_TMP\") 2>/dev/null || sd_fail");
+    let _ = writeln!(
+        s,
+        "dd bs=1 count=\"$SD_LEN\" 2>/dev/null >\"$SD_TMP\" || sd_fail"
+    );
+    let _ = writeln!(s, "SD_GOT=$(wc -c <\"$SD_TMP\" | tr -d '[:space:]')");
+    let _ = writeln!(s, "[ \"$SD_GOT\" = \"$SD_LEN\" ] || sd_fail");
+    let _ = writeln!(s, "IFS= read -r SD_END || sd_fail");
+    let _ = writeln!(
+        s,
+        "[ \"$SD_END\" = \"SPACEDECK_MANIFEST_END $SD_LEN\" ] || sd_fail"
+    );
+    // An extra line means the sender did not finish one exact frame.
+    let _ = writeln!(s, "SD_EXTRA=''");
+    let _ = writeln!(
+        s,
+        "if IFS= read -r SD_EXTRA || [ -n \"$SD_EXTRA\" ]; then sd_fail; fi"
+    );
+    let _ = writeln!(s, "chmod 600 \"$SD_TMP\" 2>/dev/null || sd_fail");
+    let _ = writeln!(s, "sd_check_dir \"$SD_M\" || sd_fail");
+    let _ = writeln!(s, "sd_check_file \"$SD_FILE\" || sd_fail");
+    let _ = writeln!(s, "mv \"$SD_TMP\" \"$SD_FILE\" 2>/dev/null || sd_fail");
+    let _ = writeln!(s, "SD_TMP=''");
+    let _ = writeln!(s, "if printf '%s\\n' result=stored >/dev/null 2>&1; then");
     let _ = writeln!(s, "  printf 'result=stored\\n'");
-    let _ = writeln!(s, "else");
-    let _ = writeln!(s, "  rm -f \"$SD_M/manifest.toml.tmp\" 2>/dev/null || true");
-    let _ = writeln!(s, "  printf 'result=failed\\n'");
     let _ = writeln!(s, "fi");
     s
 }
@@ -1490,8 +2197,10 @@ pub fn parse_foreign_gpu(stdout: &str) -> usize {
 /// trainer writes `checkpoint: <path>` — so a value captured and discarded is the
 /// whole feature missing.
 ///
-/// One exec for all three, because they live in three files and a round trip
-/// each is three round trips for one screen of output.
+/// One exec for all of them, because they live in separate files and a round
+/// trip each is a round trip per file for one screen of output.  The
+/// lifecycle journal (`events.jsonl`) rides along on the same exec for
+/// the same reason: the per-job call count is what every face pays.
 #[must_use]
 pub fn outcome_script(state_root: &StateRoot, id: &JobId) -> String {
     let mut s = String::new();
@@ -1503,6 +2212,7 @@ pub fn outcome_script(state_root: &StateRoot, id: &JobId) -> String {
         ("result_line", "result_line"),
         ("started_at", "started_at"),
         ("ended_at", "ended_at"),
+        ("events", "events.jsonl"),
     ] {
         let _ = writeln!(s, "printf '{key}='");
         let _ = writeln!(
@@ -1523,11 +2233,19 @@ pub struct JobOutcomeRecord {
     pub started_at: Option<String>,
     /// When it ended.
     pub ended_at: Option<String>,
+    /// The lifecycle journal, as far as it could be read.
+    ///
+    /// Empty when the target wrote none; never a reason to distrust the
+    /// fields above.
+    pub events: crate::job::LifecycleJournal,
 }
 
-/// Parses [`outcome_script`] output.
+/// Parses [`outcome_script`] output for job `id`.
+///
+/// The id is what the journal is filtered by: a line another job wrote into
+/// this directory is counted, not shown.
 #[must_use]
-pub fn parse_outcome(stdout: &str) -> JobOutcomeRecord {
+pub fn parse_outcome(stdout: &str, id: &JobId) -> JobOutcomeRecord {
     use base64::Engine as _;
 
     let read = |key: &str| -> Option<String> {
@@ -1544,6 +2262,9 @@ pub fn parse_outcome(stdout: &str) -> JobOutcomeRecord {
         result_line: read("result_line"),
         started_at: read("started_at"),
         ended_at: read("ended_at"),
+        events: read("events")
+            .map(|text| crate::job::LifecycleJournal::parse(&text, id))
+            .unwrap_or_default(),
     }
 }
 
@@ -1618,9 +2339,12 @@ pub fn parse_claim(stdout: &str) -> Option<Vec<String>> {
 mod tests {
     use std::collections::BTreeMap;
     use std::process::Command;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
     use crate::job::JobId;
+
+    static DEAD_PGID_MARKER: AtomicUsize = AtomicUsize::new(0);
 
     fn job_id() -> JobId {
         JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap()
@@ -1655,6 +2379,9 @@ mod tests {
             slots: Vec::new(),
             log_cap_bytes: DEFAULT_LOG_CAP_BYTES,
             axes: BTreeMap::new(),
+            workflow: None,
+            workflow_stage: None,
+            workflow_external_work: None,
         }
     }
 
@@ -1665,6 +2392,44 @@ mod tests {
             RenderedCommand::Argv(vec!["sleep".to_owned(), "1".to_owned()]),
             meta(),
         )
+    }
+
+    /// Creates and then drains a real process group, returning its now-absent
+    /// id. A made-up large number can fail with `EINVAL`/`EOVERFLOW` rather
+    /// than the positive `ESRCH` proof the reclaim protocol requires.
+    fn dead_process_group() -> u32 {
+        let marker = std::env::temp_dir().join(format!(
+            "spacedeck-dead-pgid-{}-{}-{}",
+            std::process::id(),
+            job_id().as_str(),
+            DEAD_PGID_MARKER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&marker);
+        let marker_text = sh_quote(marker.to_str().unwrap());
+        let mut child = Command::new("setsid")
+            .args([
+                "sh",
+                "-c",
+                &format!("printf '%s\\n' \"$$\" >{marker_text}; sleep 30"),
+            ])
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let pgid = std::fs::read_to_string(&marker)
+            .unwrap()
+            .trim()
+            .parse::<u32>()
+            .unwrap();
+        let _ = Command::new("sh")
+            .arg("-c")
+            .arg(format!("kill -KILL -{pgid}"))
+            .status();
+        let _ = child.wait();
+        std::fs::remove_file(marker).unwrap();
+        pgid
     }
 
     /// Runs a generated script through `sh -n`, which parses without executing.
@@ -1717,10 +2482,10 @@ mod tests {
 
         let status_read = script.find("SD_ST=$(cat").expect("the poll reads a status");
         let group_check = script
-            .find("kill -0 -\"$SD_PG\"")
+            .find("SD_GROUP_RESULT=$(python3 -c")
             .expect("the poll checks the process group");
         let supervisor_check = script
-            .find("kill -0 \"$SD_SP\"")
+            .find("SD_SUPERVISOR_RESULT=$(python3 -c")
             .expect("the poll checks the supervisor");
 
         assert!(
@@ -1766,17 +2531,32 @@ mod tests {
         // plainer encoding would use — `checkpoint: /path/with=signs`.
         let line = "result: 0.42\tcheckpoint=/tmp/a=b";
         let encoded = base64::engine::general_purpose::STANDARD.encode(line);
-        let parsed = parse_outcome(&format!(
-            "result_line={encoded}\nstarted_at=\nended_at={}\n",
-            base64::engine::general_purpose::STANDARD.encode("2026-08-22T10:00:00Z")
-        ));
+        let id = job_id();
+        let journal = format!(
+            "{{\"schema\":\"spacedeck/lifecycle-v1\",\"event\":\"supervisor_started\",\"job_id\":\"{id}\"}}\n\
+             garbage\n"
+        );
+        let parsed = parse_outcome(
+            &format!(
+                "result_line={encoded}\nstarted_at=\nended_at={}\nevents={}\n",
+                base64::engine::general_purpose::STANDARD.encode("2026-08-22T10:00:00Z"),
+                base64::engine::general_purpose::STANDARD.encode(journal),
+            ),
+            &id,
+        );
         assert_eq!(parsed.result_line.as_deref(), Some(line));
         // An empty file is an absent value rather than an empty string: a job
         // that printed nothing has no result line, and `Some("")` would read
         // like one that printed a blank.
         assert_eq!(parsed.started_at, None);
         assert_eq!(parsed.ended_at.as_deref(), Some("2026-08-22T10:00:00Z"));
-        assert_eq!(parse_outcome("").result_line, None);
+        // The journal rides on the same exec: read, filtered, counted.
+        assert_eq!(parsed.events.events.len(), 1);
+        assert_eq!(parsed.events.events[0].event, "supervisor_started");
+        assert_eq!(parsed.events.skipped, 1);
+        let empty = parse_outcome("", &id);
+        assert_eq!(empty.result_line, None);
+        assert_eq!(empty.events, crate::job::LifecycleJournal::default());
     }
 
     #[test]
@@ -1790,7 +2570,6 @@ mod tests {
         assert!(parses(&launch(&spec).unwrap().script));
         assert!(parses(&poll_script(&root, &[job_id()], PollScope::Active)));
         assert!(parses(&poll_script(&root, &[], PollScope::All)));
-        assert!(parses(&cancel_script(&root, &job_id(), 10)));
         assert!(parses(&claim_slots_script(&root, &job_id(), 2, 8)));
         assert!(parses(&foreign_gpu_script(&root)));
         assert!(parses(&outcome_script(&root, &job_id())));
@@ -1807,6 +2586,205 @@ mod tests {
         degraded.setsid_wait = false;
         assert!(parses(&payload_script(&degraded).unwrap()));
         assert!(parses(&supervisor_script(&degraded)));
+    }
+
+    #[test]
+    fn a_failed_supervisor_handoff_records_lost_and_returns_its_lease() {
+        // A failed `setsid` used to leave an active `launching` record and its
+        // slot forever. Exercise the target script with a failing stand-in so
+        // the recovery path is checked against a real shell and filesystem.
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::path::PathBuf;
+
+        let base =
+            std::env::temp_dir().join(format!("spacedeck-launch-failure-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let root = StateRoot::under(base.to_str().unwrap(), "machine");
+        let id = job_id();
+        let claim = Command::new("sh")
+            .arg("-c")
+            .arg(claim_slots_script(&root, &id, 1, 1))
+            .output()
+            .unwrap();
+        assert!(
+            claim.status.success(),
+            "{}",
+            String::from_utf8_lossy(&claim.stderr)
+        );
+        let slots = parse_claim(&String::from_utf8_lossy(&claim.stdout)).unwrap();
+        let mut launch_spec = LaunchSpec::new(
+            root.clone(),
+            id.clone(),
+            RenderedCommand::Argv(vec!["true".to_owned()]),
+            JobMeta { slots, ..meta() },
+        );
+        launch_spec.log_cap_bytes = 0;
+
+        let fake_bin = base.join("bin");
+        std::fs::create_dir_all(&fake_bin).unwrap();
+        let fake_setsid = fake_bin.join("setsid");
+        std::fs::write(&fake_setsid, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&fake_setsid, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = format!("{}:/usr/bin:/bin", fake_bin.display());
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(launch(&launch_spec).unwrap().script)
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("launch=indeterminate"),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert_eq!(
+            std::fs::read_to_string(PathBuf::from(root.job_dir(&id)).join("status")).unwrap(),
+            "lost\n"
+        );
+        assert!(!PathBuf::from(root.active_entry(&id)).exists());
+        assert!(!PathBuf::from(&launch_spec.meta.slots[0])
+            .join(id.as_str())
+            .exists());
+        assert!(!PathBuf::from(root.path())
+            .join("claims")
+            .join(id.as_str())
+            .exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn concurrent_same_id_gpu_claims_leave_one_lease_during_delayed_publication() {
+        // The absent-job probe happens before the target claim. Without a
+        // target-side id gate, two callers can each reserve a different GPU,
+        // then one loses the atomic job-directory mkdir while its child lease
+        // remains stranded until a later cleanup path runs.
+        use std::io::Write as _;
+        use std::path::PathBuf;
+        use std::time::{Duration, Instant};
+
+        let base =
+            std::env::temp_dir().join(format!("spacedeck-same-id-gpu-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = StateRoot::under(base.to_str().unwrap(), "machine");
+        let id = job_id();
+        let claim = claim_slots_script(&root, &id, 1, 2);
+
+        let mut claimers = Vec::new();
+        for _ in 0..2 {
+            claimers.push(
+                Command::new("sh")
+                    .arg("-c")
+                    .arg(&claim)
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            );
+        }
+        let outputs: Vec<_> = claimers
+            .into_iter()
+            .map(|child| child.wait_with_output().unwrap())
+            .collect();
+        let claimed = outputs
+            .iter()
+            .filter(|output| String::from_utf8_lossy(&output.stdout).contains("result=claimed"))
+            .count();
+        let existing = outputs
+            .iter()
+            .filter(|output| String::from_utf8_lossy(&output.stdout).contains("result=existing"))
+            .count();
+        assert_eq!(claimed, 1, "claim outputs: {outputs:?}");
+        assert_eq!(existing, 1, "claim outputs: {outputs:?}");
+
+        let slots = outputs
+            .iter()
+            .find_map(|output| parse_claim(&String::from_utf8_lossy(&output.stdout)))
+            .expect("the winning claim did not report its slot");
+        assert_eq!(slots.len(), 1);
+
+        let mut spec = LaunchSpec::new(
+            root.clone(),
+            id.clone(),
+            RenderedCommand::Argv(vec!["sleep".to_owned(), "1".to_owned()]),
+            JobMeta {
+                slots: slots.clone(),
+                ..meta()
+            },
+        );
+        spec.log_cap_bytes = 0;
+        let rendered = launch(&spec).unwrap();
+        // Keep the winner between its atomic job-directory claim and metadata
+        // publication. The losing claim must still observe the id gate and
+        // must not acquire a second GPU child lease in this interval.
+        let marker = rendered.script.find("meta.json.tmp").unwrap();
+        let line_start = rendered.script[..marker].rfind('\n').unwrap() + 1;
+        let mut delayed_script = rendered.script;
+        delayed_script.insert_str(line_start, "sleep 1\n");
+
+        let mut winner = Command::new("sh")
+            .arg("-c")
+            .arg(delayed_script)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        winner.stdin.take().unwrap().write_all(&[]).unwrap();
+
+        let job_dir = PathBuf::from(root.job_dir(&id));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !job_dir.is_dir() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(job_dir.is_dir(), "winner never claimed its job directory");
+        assert!(
+            !job_dir.join("meta.json").exists(),
+            "winner published metadata before the delayed window was checked"
+        );
+
+        let loser = Command::new("sh").arg("-c").arg(&claim).output().unwrap();
+        assert!(loser.status.success(), "{loser:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&loser.stdout).trim(),
+            "result=existing"
+        );
+        let held_children = std::fs::read_dir(root.path().to_owned() + "/slots")
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|slot| std::fs::read_dir(slot.path()).ok())
+            .flat_map(|children| children.filter_map(Result::ok))
+            .filter(|child| child.file_name() == id.as_str())
+            .count();
+        assert_eq!(held_children, 1, "the loser acquired a second GPU lease");
+        assert!(
+            PathBuf::from(root.path())
+                .join("claims")
+                .join(id.as_str())
+                .is_dir(),
+            "the winner's id claim was lost during delayed publication"
+        );
+
+        let winner_output = winner.wait_with_output().unwrap();
+        assert!(winner_output.status.success(), "{winner_output:?}");
+        let release_deadline = Instant::now() + Duration::from_secs(8);
+        while slots[0].is_empty() && Instant::now() < release_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        while PathBuf::from(&slots[0]).exists() && Instant::now() < release_deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !PathBuf::from(&slots[0]).exists(),
+            "winner lease was not released after terminal completion"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -1827,6 +2805,56 @@ mod tests {
     }
 
     #[test]
+    fn a_killing_record_without_a_code_never_writes_a_bare_exited() {
+        // `payload_done` can exist while `SD_CODE` is empty (the degraded path
+        // reads the code from a second marker). The `killing` arm used to
+        // write `exited:` with nothing after the colon; it must demand a code,
+        // exactly as the default arm does, and otherwise let the controller
+        // state classify the outcome.
+        for supervisor in [supervisor_script(&spec()), {
+            let mut degraded = spec();
+            degraded.setsid_wait = false;
+            supervisor_script(&degraded)
+        }] {
+            assert!(
+                supervisor.contains(
+                    "if [ \"$SD_NATURAL\" = yes ] && [ -n \"$SD_CODE\" ]; then SD_ST=\"exited:$SD_CODE\""
+                ),
+                "{supervisor}"
+            );
+            assert!(
+                !supervisor.contains("if [ \"$SD_NATURAL\" = yes ]; then"),
+                "{supervisor}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_drain_never_probes_group_zero_and_leaves_with_its_directory() {
+        // `killpg(0, 0)` asks about the supervisor's own group, which is
+        // always alive; the poll's guard rejects a leading zero and so must
+        // the drain. And a job directory removed under the supervisor leaves
+        // nothing to write into, so the loop exits rather than waiting on a
+        // controller state it can never read.
+        let mut uncapped = spec();
+        uncapped.log_cap_bytes = 0;
+        let supervisor = supervisor_script(&uncapped);
+        assert!(
+            supervisor.contains("  ''|0*|*[!0-9]*) : ;;\n  *)\n    while :; do\n      [ -d \"$SD_DIR\" ] || exit 0\n"),
+            "{supervisor}"
+        );
+        let mut capped = spec();
+        capped.log_cap_bytes = 4096;
+        let capped = supervisor_script(&capped);
+        assert!(
+            capped.contains(
+                "[ -d \"$SD_DIR\" ] || { kill \"$SD_WATCH\" 2>/dev/null || true; exit 0; }"
+            ),
+            "{capped}"
+        );
+    }
+
+    #[test]
     fn the_supervisor_never_asks_setsid_to_fork() {
         // `--fork` makes `wait` return immediately, so the supervisor records
         // exited:0 while the payload runs on and the slot is released under a
@@ -1840,8 +2868,11 @@ mod tests {
         // `$?` would become the filter's status. /bin/sh is dash on Debian and
         // Ubuntu, dash has no pipefail, and every job would record exited:0.
         let payload = payload_script(&spec()).unwrap();
-        let last = payload.lines().last().unwrap();
-        assert_eq!(last, "exec 'sleep' '1'", "{payload}");
+        assert!(
+            payload.lines().any(|line| line.trim() == "'sleep' '1'"),
+            "{payload}"
+        );
+        assert!(payload.contains("payload_done.tmp"), "{payload}");
     }
 
     #[test]
@@ -1874,6 +2905,90 @@ mod tests {
     }
 
     #[test]
+    fn reclaim_parser_preserves_unknown_liveness_and_prepublication_results() {
+        assert_eq!(
+            parse_reclaim("result=owner_unknown\n"),
+            Reclaim::OwnerUnknown
+        );
+        assert_eq!(parse_reclaim("result=not_lost\n"), Reclaim::NotLost);
+        assert!(
+            reclaim_slot_script(&StateRoot::new("/h", "m"), "/h/slot", &job_id(), "tomb")
+                .contains("os.killpg")
+        );
+    }
+
+    #[test]
+    fn reclaiming_a_lost_tenant_preserves_live_sibling_reservations() {
+        let base =
+            std::env::temp_dir().join(format!("spacedeck-reclaim-tenant-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = StateRoot::under(base.to_str().unwrap(), "machine");
+        let tenants = std::path::Path::new(root.path()).join("tenants");
+        let owner = job_id();
+        std::fs::create_dir_all(tenants.join(owner.as_str())).unwrap();
+        std::fs::create_dir_all(tenants.join("live-sibling")).unwrap();
+        let job_dir_path = root.job_dir(&owner);
+        let job_dir = std::path::Path::new(&job_dir_path);
+        std::fs::create_dir_all(job_dir).unwrap();
+        std::fs::write(job_dir.join("status"), "lost\n").unwrap();
+        std::fs::write(job_dir.join("pgid"), format!("{}\n", dead_process_group())).unwrap();
+        let script = reclaim_slot_script(&root, tenants.to_str().unwrap(), &owner, "tenant-tomb");
+        let out = Command::new("sh").arg("-c").arg(script).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            parse_reclaim(&String::from_utf8_lossy(&out.stdout)),
+            Reclaim::Reclaimed
+        );
+        assert!(!tenants.join(owner.as_str()).exists());
+        assert!(
+            tenants.join("live-sibling").is_dir(),
+            "reclaim removed a live tenant's reservation"
+        );
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn reclaim_cannot_remove_a_new_owner_after_the_slot_parent_is_replaced() {
+        let base =
+            std::env::temp_dir().join(format!("spacedeck-reclaim-replaced-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = StateRoot::under(base.to_str().unwrap(), "machine");
+        let slot = std::path::Path::new(root.path()).join("slots/0");
+        let owner = job_id();
+        std::fs::create_dir_all(slot.join(owner.as_str())).unwrap();
+        let job_dir_path = root.job_dir(&owner);
+        let job_dir = std::path::Path::new(&job_dir_path);
+        std::fs::create_dir_all(job_dir).unwrap();
+        std::fs::write(job_dir.join("status"), "lost\n").unwrap();
+        std::fs::write(job_dir.join("pgid"), format!("{}\n", dead_process_group())).unwrap();
+        // Interpose exactly at the namespace mutation, after the generated
+        // ownership check: normal cleanup releases the old slot and a new job
+        // claims the same parent before this reclaimer resumes.
+        let intercept = format!(
+            "mv() {{ rmdir {old}; rmdir {slot}; mkdir -p {new}; command mv \"$@\"; }}\n",
+            old = sh_quote(slot.join(owner.as_str()).to_str().unwrap()),
+            slot = sh_quote(slot.to_str().unwrap()),
+            new = sh_quote(slot.join("new-owner").to_str().unwrap()),
+        );
+        let script = reclaim_slot_script(&root, slot.to_str().unwrap(), &owner, "replaced-tomb");
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(format!("{intercept}{script}"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            parse_reclaim(&String::from_utf8_lossy(&out.stdout)),
+            Reclaim::Raced
+        );
+        assert!(
+            slot.join("new-owner").is_dir(),
+            "reclaim removed the replacement owner's reservation"
+        );
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn an_environment_value_round_trips_through_the_payload_and_the_shell() {
         // The end-to-end property: whatever goes into `env`, the payload's
         // process sees the same bytes. Newlines and `$(...)` included — the
@@ -1895,7 +3010,9 @@ mod tests {
         // The reader, lifted verbatim out of the generated payload script.
         let generated = payload_script(&spec()).unwrap();
         let reader_start = generated.find("if [ -s").unwrap();
-        let reader_end = generated.find("printf 'running").unwrap();
+        // Stop before the lifecycle status guard; ending at its `printf`
+        // would include the newly added `if` without its closing `fi`.
+        let reader_end = generated.find("SD_CURRENT=").unwrap();
         let reader = &generated[reader_start..reader_end];
         let script = format!(
             "SD_DIR={}\n{reader}\nprintf '%s|%s|%s' \"$PLAIN\" \"$MULTI\" \"$TRICKY\"\n",
@@ -1927,8 +3044,12 @@ mod tests {
             "$(whoami)".to_owned(),
         ]);
         let payload = payload_script(&spec).unwrap();
-        let last = payload.lines().last().unwrap();
-        assert_eq!(last, r"exec 'echo' '; rm -rf ~; echo' '$(whoami)'");
+        assert!(
+            payload
+                .lines()
+                .any(|line| line.trim() == r"'echo' '; rm -rf ~; echo' '$(whoami)'"),
+            "{payload}"
+        );
     }
 
     #[test]
@@ -1936,7 +3057,7 @@ mod tests {
         let mut spec = spec();
         spec.command = RenderedCommand::Shell("ls | wc -l".to_owned());
         let payload = payload_script(&spec).unwrap();
-        assert_eq!(payload.lines().last().unwrap(), "ls | wc -l");
+        assert!(payload.lines().any(|line| line.trim() == "ls | wc -l"));
         assert!(parses(&payload));
     }
 
@@ -1969,7 +3090,7 @@ mod tests {
         // the job terminal makes the survivor uncancellable.
         let supervisor = supervisor_script(&spec());
         let wait = supervisor.find("SD_CODE=$?").unwrap();
-        let drain = supervisor.find("while kill -0 -\"$SD_PG\"").unwrap();
+        let drain = supervisor.find("SD_DRAIN_STATE=").unwrap();
         let release = supervisor.find("rmdir \"$SD_SLOT\"").unwrap();
         assert!(wait < drain && drain < release, "{supervisor}");
     }
@@ -1996,28 +3117,45 @@ mod tests {
     }
 
     #[test]
-    fn the_cancel_script_refuses_to_signal_across_a_reboot() {
-        let script = cancel_script(&StateRoot::new("/h", "m"), &job_id(), 10);
-        let guard = script.find("stale_boot").unwrap();
-        let kill = script.find("kill -TERM").unwrap();
-        assert!(guard < kill, "the boot-id check must precede the signal");
-    }
-
-    #[test]
-    fn the_cancel_script_records_killing_before_it_signals() {
-        let script = cancel_script(&StateRoot::new("/h", "m"), &job_id(), 10);
-        let record = script.find("printf 'killing").unwrap();
-        let kill = script.find("kill -TERM").unwrap();
-        assert!(
-            record < kill,
-            "otherwise a fast death looks like a normal exit"
-        );
+    fn the_supervisor_drains_on_the_controller_and_never_on_a_bare_probe() {
+        // Both branches end the wait on the controller's terminal
+        // state or on a positive `absent`; neither branch asks `kill -0`.
+        let mut spec = spec();
+        for setsid_wait in [true, false] {
+            spec.setsid_wait = setsid_wait;
+            let supervisor = supervisor_script(&spec);
+            assert!(
+                !supervisor.contains("kill -0 -\"$SD_PG\""),
+                "setsid_wait={setsid_wait}: {supervisor}"
+            );
+            assert!(
+                supervisor.contains("drained|terminated|killed) break"),
+                "setsid_wait={setsid_wait}: {supervisor}"
+            );
+            assert!(
+                supervisor.contains("[ \"$SD_DRAIN_PROBE\" = absent ] && break"),
+                "setsid_wait={setsid_wait}: {supervisor}"
+            );
+            let drain = supervisor.find("SD_DRAIN_STATE=").unwrap();
+            let code = supervisor.find("SD_CODE=").unwrap();
+            let status = supervisor.find("mv \"$SD_DIR/status.tmp\"").unwrap();
+            assert!(drain < status, "the drain must precede the status write");
+            if setsid_wait {
+                assert!(code < drain, "the exit code is captured before draining");
+            } else {
+                assert!(drain < code, "the exit code is read after draining");
+            }
+        }
     }
 
     #[test]
     fn the_poll_script_checks_the_group_and_not_the_leader() {
         let script = poll_script(&StateRoot::new("/h", "m"), &[], PollScope::Active);
-        assert!(script.contains("kill -0 -\"$SD_PG\""), "{script}");
+        assert!(
+            script.contains("SD_GROUP_RESULT=$(python3 -c")
+                && script.contains("os.killpg(int(sys.argv[1]), 0)"),
+            "{script}"
+        );
     }
 
     #[test]
@@ -2104,17 +3242,28 @@ mod tests {
     #[test]
     fn a_manifest_store_actually_writes_what_it_was_given() {
         // `sh -n` proves the script parses; this proves it does the thing.
+        use std::io::Write as _;
+
         let home = std::env::temp_dir().join(format!("spacedeck-store-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
         let root = StateRoot::new(home.to_str().unwrap(), "m");
         let text = "[manifest]\nname = \"x\"\non = \"edge\"\n";
 
-        let out = Command::new("sh")
+        let mut child = Command::new("sh")
             .arg("-c")
             .arg(store_manifest_script(&root, "sweep", text, "-d"))
-            .output()
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
             .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&manifest_stdin_payload(text))
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
         assert!(String::from_utf8_lossy(&out.stdout).contains("result=stored"));
         assert_eq!(
             std::fs::read_to_string(
@@ -2124,19 +3273,101 @@ mod tests {
             text
         );
 
-        // A decoder spelling this host does not have fails, and says so rather
-        // than leaving a truncated file behind under a success report.
-        let out = Command::new("sh")
+        // A malformed frame fails, and says so rather than leaving a truncated
+        // file behind under a success report.
+        let mut child = Command::new("sh")
             .arg("-c")
-            .arg(store_manifest_script(&root, "broken", text, "--not-a-flag"))
-            .output()
+            .arg(store_manifest_script(&root, "broken", text, "-d"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
             .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"not-a-manifest-frame\n")
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(stdout.contains("result=failed"), "{stdout}");
         assert!(!std::path::Path::new(&root.manifest_dir("broken"))
             .join("manifest.toml")
             .exists());
 
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_manifest_store_refuses_an_owner_mismatch_before_chmod_or_replace() {
+        use std::io::Write as _;
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let home = std::env::temp_dir().join(format!(
+            "spacedeck-manifest-owner-mismatch-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let root = StateRoot::new(home.to_str().unwrap(), "m");
+        let manifest_dir_path = root.manifest_dir("sweep");
+        let manifest_dir = std::path::Path::new(&manifest_dir_path);
+        std::fs::create_dir_all(manifest_dir).unwrap();
+        let manifest = manifest_dir.join("manifest.toml");
+        let old = b"old complete manifest\n";
+        std::fs::write(&manifest, old).unwrap();
+        std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let old_mode = std::fs::metadata(&manifest).unwrap().mode() & 0o777;
+        let old_dir_mode = std::fs::metadata(manifest_dir).unwrap().mode() & 0o777;
+
+        let bin = home.join("fake-bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let id = bin.join("id");
+        std::fs::write(&id, "#!/bin/sh\nprintf '1001\\n'\n").unwrap();
+        std::fs::set_permissions(&id, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let stat = bin.join("stat");
+        std::fs::write(&stat, "#!/bin/sh\nprintf '2002\\n'\n").unwrap();
+        std::fs::set_permissions(&stat, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let text = "[manifest]\nname = \"new\"\n";
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(store_manifest_script(&root, "sweep", text, "-d"))
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&manifest_stdin_payload(text))
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(!out.status.success(), "owner mismatch was accepted");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("result=failed"),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert_eq!(std::fs::read(&manifest).unwrap(), old);
+        assert_eq!(
+            std::fs::metadata(&manifest).unwrap().mode() & 0o777,
+            old_mode,
+            "owner refusal changed the existing file mode"
+        );
+        assert_eq!(
+            std::fs::metadata(manifest_dir).unwrap().mode() & 0o777,
+            old_dir_mode,
+            "owner refusal changed the existing directory mode"
+        );
+        assert!(
+            std::fs::read_dir(manifest_dir)
+                .unwrap()
+                .all(|entry| entry.unwrap().file_name() != ".manifest.toml.tmp"),
+            "owner refusal left a temporary file"
+        );
         let _ = std::fs::remove_dir_all(&home);
     }
 

@@ -22,6 +22,85 @@ use serde::{Deserialize, Serialize};
 /// The schema identifier stamped on every machine-readable object.
 pub const SCHEMA: &str = "spacedeck/v1";
 
+/// Maximum output retained by one aggregate response.
+///
+/// Per-host transport output has its own ceiling. This separate budget keeps a
+/// fan-out from multiplying that ceiling by the number of hosts before a face
+/// can serialize the answer. Admission is deterministic in the supplied
+/// result order, which is host order for the executor.
+pub const AGGREGATE_OUTPUT_CEILING_BYTES: usize = 64 << 20;
+
+/// Compatibility alias for callers that describe limits as maxima.
+pub const MAX_AGGREGATE_OUTPUT_BYTES: usize = AGGREGATE_OUTPUT_CEILING_BYTES;
+
+/// Returns the largest prefix of `text` that ends on a UTF-8 boundary and fits
+/// in `max_bytes`.
+///
+/// The helper is crate-visible so the system transport can apply the same
+/// byte-level rule before decoding channel data. A character can occupy more
+/// than one byte; counting characters here would make the memory bound false.
+pub(crate) fn utf8_prefix_len(text: &str, max_bytes: usize) -> usize {
+    let mut end = text.len().min(max_bytes);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+/// Truncates a valid UTF-8 string to a byte budget and reports whether bytes
+/// were removed.
+pub(crate) fn truncate_utf8(text: &mut String, max_bytes: usize) -> bool {
+    if text.len() <= max_bytes {
+        return false;
+    }
+    text.truncate(utf8_prefix_len(text, max_bytes));
+    true
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Bounds the output carried by a set of host results.
+///
+/// Standard output is admitted before standard error for each result, and
+/// results are visited in their supplied order. The rule is intentionally
+/// simple and stable: a completion arriving earlier cannot consume more of the
+/// shared budget than a host that appears later in the canonical result list.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OutputBound {
+    /// Bytes retained across both output streams.
+    pub retained_bytes: usize,
+    /// Whether at least one stream was shortened.
+    pub truncated: bool,
+}
+
+/// Applies an aggregate output budget in place.
+#[must_use]
+pub fn bound_results(results: &mut [HostResult], max_bytes: usize) -> OutputBound {
+    let mut bound = OutputBound::default();
+    let mut remaining = max_bytes;
+    for result in results {
+        bound.truncated |= output_was_truncated(result);
+        let stdout_limit = remaining.min(result.stdout.len());
+        if truncate_utf8(&mut result.stdout, stdout_limit) {
+            bound.truncated = true;
+        }
+        remaining -= result.stdout.len();
+
+        let stderr_limit = remaining.min(result.stderr.len());
+        if truncate_utf8(&mut result.stderr, stderr_limit) {
+            bound.truncated = true;
+        }
+        remaining -= result.stderr.len();
+        bound.retained_bytes = bound
+            .retained_bytes
+            .saturating_add(result.stdout.len().saturating_add(result.stderr.len()));
+    }
+    bound
+}
+
 /// How one host's participation in a fan-out ended.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -66,6 +145,14 @@ pub struct HostResult {
     /// Why the host is unreachable, or why the operation failed before running.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Whether asking this host again could plausibly succeed.
+    ///
+    /// Filled from the transport's own classification for rows that did not
+    /// run — `unreachable`, or a command that failed to start — so a `ping`
+    /// row and a `run` row say the same thing about the same host. `None`
+    /// when the command ran: its exit code is the answer then, not a retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retryable: Option<bool>,
 }
 
 impl HostResult {
@@ -84,6 +171,7 @@ impl HostResult {
             stderr: String::new(),
             duration_ms,
             error: None,
+            retryable: None,
         }
     }
 
@@ -102,8 +190,19 @@ impl HostResult {
             stderr: String::new(),
             duration_ms,
             error: Some(error.into()),
+            retryable: None,
         }
     }
+}
+
+pub(crate) const OUTPUT_TRUNCATION_MARKER: &str = "spacedeck: output passed ";
+
+fn output_was_truncated(result: &HostResult) -> bool {
+    result.stderr.contains(OUTPUT_TRUNCATION_MARKER)
+        || result
+            .error
+            .as_deref()
+            .is_some_and(|error| error.starts_with(OUTPUT_TRUNCATION_MARKER))
 }
 
 /// Counts across a fan-out.
@@ -179,10 +278,10 @@ impl Summary {
 /// sentence is not an interface: "host \"sprak1\" is not in the inventory (did
 /// you mean \"queue1\"?)" and "the host set matched no hosts" call for
 /// different actions and differ only in prose. The MCP face sends one in an
-/// error's `data`, and the HTTP face as `code` in the failure envelope; the
-/// command line's `--json` failures still carry the sentence alone, because
-/// most of them are written for a person and inventing a classification for
-/// each would be guessing.
+/// error's `data`, the HTTP face as `code` in the failure envelope, and the
+/// command line's `--json` error envelope as `code` whenever the failing
+/// operation named one; a failure written only for a person carries
+/// the sentence alone rather than a guessed classification.
 ///
 /// The wire form is the variant name in `snake_case`, which a test pins.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -209,9 +308,15 @@ pub enum ErrorCode {
     PlanRequired,
     /// The plan token was unknown, spent, expired, or minted for another call.
     PlanRefused,
-    /// What was asked for is not there: a job, a manifest, a profile.
+    /// What was asked for is not there: a job, a manifest, a profile, a
+    /// session. The caller's error on every face — MCP `invalid_params`,
+    /// HTTP 404, command-line exit 2 — because nothing ran on its behalf.
     NotFound,
     /// A host could not be reached, or the command could not be run on it.
+    /// Retryable when the transport says so — MCP `internal_error` with
+    /// `retryable` in `data`, or an `isError` result for a listing no host
+    /// answered; HTTP 503, beside the row for a ping; command-line exit 3 (or
+    /// 1 when some hosts answered).
     Unreachable,
     /// Something went wrong that is not the caller's fault.
     Internal,
@@ -300,9 +405,9 @@ impl From<&crate::plan::GateError> for ErrorCode {
     }
 }
 
-// The four below name types that only exist with `system`: a cancel, a
-// manifest and a job client are all things a browser build has no way to
-// perform. The codes themselves are not gated — a face that receives one of
+// The ones below name types that only exist with `system`: a cancel, a
+// manifest, a resume and a job client are all things a browser build has
+// no way to perform. The codes themselves are not gated — a face that receives one of
 // these over HTTP still reads it by name.
 #[cfg(feature = "system")]
 impl From<&crate::jobs::CancelError> for ErrorCode {
@@ -322,6 +427,31 @@ impl From<&crate::schedule::PrepareError> for ErrorCode {
             // about the file, and the code should send a reader to the same
             // place the message does.
             E::Hosts(_) => Self::InvalidHostSet,
+        }
+    }
+}
+
+#[cfg(feature = "system")]
+impl From<&crate::schedule::ResumeError> for ErrorCode {
+    fn from(error: &crate::schedule::ResumeError) -> Self {
+        use crate::schedule::ResumeError as E;
+
+        match error {
+            E::NotStored { .. } => Self::NotFound,
+            E::Stored { .. } => Self::InvalidManifest,
+            E::Hosts(_) => Self::InvalidHostSet,
+            // The narrowing parsed and resolved, but its intersection with a
+            // remaining job's own host set named nothing.
+            E::NarrowedAway { .. } => Self::MatchedNothing,
+            E::Client(inner) => Self::from(inner),
+            // Whatever the first host's error was, the resume refused because
+            // the fleet could not be read: never `not_found`, never `internal`.
+            // Retryability comes from `ResumeError::retryable`.
+            E::Unreachable { .. } => Self::Unreachable,
+            // The host answered and a retained record on it is broken: not a
+            // fleet that could not be asked, and not a missing thing either.
+            // Nothing a caller sent is wrong, so it is the one code left.
+            E::UnreadableRecord { .. } => Self::Internal,
         }
     }
 }
@@ -417,12 +547,19 @@ pub struct Envelope {
     pub results: Vec<HostResult>,
     /// Counts.
     pub summary: Summary,
+    /// Whether the aggregate output budget shortened one or more results.
+    ///
+    /// This field is additive and omitted for the ordinary, lossless case, so
+    /// existing readers continue to accept the envelope unchanged.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub output_truncated: bool,
 }
 
 impl Envelope {
     /// Builds an envelope from a command name and its results.
     #[must_use]
-    pub fn new(command: impl Into<String>, results: Vec<HostResult>) -> Self {
+    pub fn new(command: impl Into<String>, mut results: Vec<HostResult>) -> Self {
+        let output = bound_results(&mut results, AGGREGATE_OUTPUT_CEILING_BYTES);
         let summary = Summary::of(&results);
         Self {
             schema: SCHEMA.to_owned(),
@@ -430,6 +567,7 @@ impl Envelope {
             command: command.into(),
             results,
             summary,
+            output_truncated: output.truncated,
         }
     }
 }
@@ -455,6 +593,15 @@ pub enum StreamEvent {
         stream: Stream,
         /// The line, without its trailing newline.
         text: String,
+        /// Whether this fragment continues a logical line emitted earlier.
+        #[serde(default, skip_serializing_if = "is_false")]
+        continuation: bool,
+        /// Whether the logical line was split at the per-line bound.
+        #[serde(default, skip_serializing_if = "is_false")]
+        truncated: bool,
+        /// Whether the source carried a newline after this fragment.
+        #[serde(default, skip_serializing_if = "is_false")]
+        unterminated: bool,
     },
     /// A host finished.
     HostDone {
@@ -469,6 +616,16 @@ pub enum StreamEvent {
         status: HostStatus,
         /// Wall-clock duration.
         duration_ms: u64,
+        /// Why the host did not run or failed before running, as the
+        /// envelope's `results[].error` says it.
+        ///
+        /// Additive and optional within v1: absent when the command
+        /// ran, so a consumer that predates it reads the same object it always
+        /// did. Without it a streaming face could say only *that* a host was
+        /// unreachable, and the cockpit drew such a host as a run that printed
+        /// nothing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     /// One host's telemetry at one tick of `status --watch`.
     Sample {
@@ -485,6 +642,15 @@ pub enum StreamEvent {
         ok: bool,
         /// Counts, identical to the envelope's.
         summary: Summary,
+        /// Whether aggregate output was shortened before the final report.
+        #[serde(default, skip_serializing_if = "is_false")]
+        output_truncated: bool,
+        /// Whether the observer disappeared or stopped accepting events.
+        #[serde(default, skip_serializing_if = "is_false")]
+        observer_lost: bool,
+        /// Number of events rejected by the bounded observer queue.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        events_dropped: usize,
     },
 }
 
@@ -497,6 +663,30 @@ impl StreamEvent {
             host: host.into(),
             stream,
             text: text.into(),
+            continuation: false,
+            truncated: false,
+            unterminated: false,
+        }
+    }
+
+    /// Builds one bounded fragment of a logical output line.
+    #[must_use]
+    pub fn line_fragment(
+        host: impl Into<String>,
+        stream: Stream,
+        text: impl Into<String>,
+        continuation: bool,
+        truncated: bool,
+        unterminated: bool,
+    ) -> Self {
+        Self::Line {
+            schema: SCHEMA.to_owned(),
+            host: host.into(),
+            stream,
+            text: text.into(),
+            continuation,
+            truncated,
+            unterminated,
         }
     }
 
@@ -509,6 +699,7 @@ impl StreamEvent {
             exit: result.exit,
             status: result.status,
             duration_ms: result.duration_ms,
+            error: result.error.clone(),
         }
     }
 
@@ -524,10 +715,24 @@ impl StreamEvent {
     /// Builds the closing [`StreamEvent::Summary`].
     #[must_use]
     pub fn summary(summary: Summary) -> Self {
+        Self::summary_with_details(summary, false, false, 0)
+    }
+
+    /// Builds a closing summary with bounded-stream delivery details.
+    #[must_use]
+    pub fn summary_with_details(
+        summary: Summary,
+        output_truncated: bool,
+        observer_lost: bool,
+        events_dropped: usize,
+    ) -> Self {
         Self::Summary {
             schema: SCHEMA.to_owned(),
             ok: summary.exit_code() == ExitCode::Success,
             summary,
+            output_truncated,
+            observer_lost,
+            events_dropped,
         }
     }
 }
@@ -557,6 +762,10 @@ pub struct Fold {
     pub stderr: String,
     /// The shared exit code.
     pub exit: Option<i32>,
+    /// Whether the aggregate fold budget shortened either shared stream.
+    pub truncated: bool,
+    /// Bytes retained in the two shared streams.
+    pub retained_bytes: usize,
 }
 
 impl Fold {
@@ -579,25 +788,82 @@ impl Fold {
 /// it would present several distinct failures as one.
 #[must_use]
 pub fn fold_results(results: &[HostResult]) -> Vec<Fold> {
-    type Key = (String, String, Option<i32>);
-    let mut order: Vec<Key> = Vec::new();
-    let mut groups: BTreeMap<Key, Vec<String>> = BTreeMap::new();
-    for r in results {
-        let key = (r.stdout.clone(), r.stderr.clone(), r.exit);
-        if !groups.contains_key(&key) {
-            order.push(key.clone());
-        }
-        groups.entry(key).or_default().push(r.host.clone());
+    fold_results_with_budget(results, AGGREGATE_OUTPUT_CEILING_BYTES)
+}
+
+/// Groups results while retaining at most `max_bytes` of distinct output.
+///
+/// Group equality is checked against the original results, so two outputs that
+/// only differ after the retained prefix never fold together. Representatives
+/// are copied once, after all groups are known; repeated eight-mebibyte answers
+/// therefore retain one copy rather than one key clone per host. Budget
+/// admission uses the lexicographically smallest host in each group, while the
+/// returned groups retain first-seen order. This makes memory admission
+/// independent of network completion order without changing the established
+/// display order.
+#[must_use]
+pub fn fold_results_with_budget(results: &[HostResult], max_bytes: usize) -> Vec<Fold> {
+    #[derive(Debug)]
+    struct Group {
+        representative: usize,
+        hosts: Vec<String>,
     }
-    order
-        .into_iter()
-        .map(|key| Fold {
-            hosts: groups.get(&key).cloned().unwrap_or_default(),
-            output: key.0,
-            stderr: key.1,
-            exit: key.2,
-        })
-        .collect()
+
+    let mut groups: Vec<Group> = Vec::new();
+    for (index, result) in results.iter().enumerate() {
+        if let Some(group) = groups.iter_mut().find(|group| {
+            let representative = &results[group.representative];
+            representative.stdout == result.stdout
+                && representative.stderr == result.stderr
+                && representative.exit == result.exit
+        }) {
+            group.hosts.push(result.host.clone());
+        } else {
+            groups.push(Group {
+                representative: index,
+                hosts: vec![result.host.clone()],
+            });
+        }
+    }
+
+    let mut admission_order: Vec<usize> = (0..groups.len()).collect();
+    admission_order.sort_by(|&left, &right| {
+        groups[left]
+            .hosts
+            .iter()
+            .min()
+            .cmp(&groups[right].hosts.iter().min())
+            .then_with(|| left.cmp(&right))
+    });
+
+    let mut retained: Vec<Option<Fold>> = (0..groups.len()).map(|_| None).collect();
+    let mut remaining = max_bytes;
+    for index in admission_order {
+        let group = &groups[index];
+        let source = &results[group.representative];
+        let stdout_limit = remaining.min(source.stdout.len());
+        let stdout_len = utf8_prefix_len(&source.stdout, stdout_limit);
+        let output = source.stdout[..stdout_len].to_owned();
+        let stdout_truncated = stdout_len < source.stdout.len();
+        remaining -= output.len();
+
+        let stderr_limit = remaining.min(source.stderr.len());
+        let stderr_len = utf8_prefix_len(&source.stderr, stderr_limit);
+        let stderr = source.stderr[..stderr_len].to_owned();
+        let stderr_truncated = stderr_len < source.stderr.len();
+        remaining -= stderr.len();
+
+        retained[index] = Some(Fold {
+            hosts: group.hosts.clone(),
+            output,
+            stderr,
+            exit: source.exit,
+            truncated: stdout_truncated || stderr_truncated || output_was_truncated(source),
+            retained_bytes: stdout_len.saturating_add(stderr_len),
+        });
+    }
+
+    retained.into_iter().flatten().collect()
 }
 
 /// Renders a list of host names as a rangeset — the inverse of expansion.
@@ -863,6 +1129,23 @@ mod tests {
             })
         );
 
+        // A host that never ran says why, in the same words as the envelope.
+        let mut down = HostResult::ok("queue2", 0, String::new(), 30_000);
+        down.status = HostStatus::Unreachable;
+        down.exit = None;
+        down.error = Some("could not reach queue2".to_owned());
+        assert_eq!(
+            serde_json::to_value(StreamEvent::host_done(&down)).unwrap(),
+            serde_json::json!({
+                "schema": "spacedeck/v1",
+                "type": "host_done",
+                "host": "queue2",
+                "status": "unreachable",
+                "duration_ms": 30_000,
+                "error": "could not reach queue2"
+            })
+        );
+
         let summary = StreamEvent::summary(Summary {
             total: 8,
             ok: 8,
@@ -877,6 +1160,19 @@ mod tests {
                 "summary": { "total": 8, "ok": 8, "failed": 0, "unreachable": 0 }
             })
         );
+    }
+
+    /// A `host_done` written before `error` existed still parses:
+    /// the field is additive, so an old stream reads as it always did.
+    #[test]
+    fn an_old_host_done_line_without_error_still_parses() {
+        let line = r#"{"schema":"spacedeck/v1","type":"host_done","host":"queue1","exit":0,"status":"ok","duration_ms":412}"#;
+        let event: StreamEvent = serde_json::from_str(line).unwrap();
+        let StreamEvent::HostDone { error, status, .. } = event else {
+            panic!("not a host_done: {event:?}");
+        };
+        assert_eq!(error, None);
+        assert_eq!(status, HostStatus::Ok);
     }
 
     #[test]

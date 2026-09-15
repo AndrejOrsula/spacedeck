@@ -21,6 +21,7 @@ pub mod inventory;
 pub mod render;
 pub mod ring;
 pub mod wake;
+pub mod workflow;
 
 // The job layer is model-and-strings only: manifests parse and expand, job
 // state is a type, and the target-side recipe is generated text. None of it
@@ -37,6 +38,8 @@ pub mod session;
 pub mod statedir;
 pub mod sync;
 pub mod token;
+#[cfg(feature = "system")]
+pub mod token_migration;
 // `usage` is a mixed module: `Usage` is a configuration field the browser
 // renders, and `UsageCounter` is a file. Only the counter is gated, inside.
 pub mod usage;

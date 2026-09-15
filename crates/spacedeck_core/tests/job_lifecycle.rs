@@ -17,7 +17,7 @@
 #![cfg(target_os = "linux")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -25,8 +25,8 @@ use std::time::{Duration, Instant};
 
 use spacedeck_core::job::{JobId, JobMeta, JobStatus, PollReport, StateRoot};
 use spacedeck_core::launch::{
-    cancel_script, claim_slots_script, launch, outcome_script, parse_claim, parse_outcome,
-    parse_prune, poll_script, prune_script, LaunchSpec, PollScope,
+    claim_slots_script, launch, outcome_script, parse_claim, parse_outcome, parse_prune,
+    parse_reclaim, poll_script, prune_script, reclaim_slot_script, LaunchSpec, PollScope, Reclaim,
 };
 use spacedeck_core::manifest::RenderedCommand;
 use spacedeck_core::render::WireCommand;
@@ -67,6 +67,9 @@ fn meta(id: &JobId, slots: Vec<String>) -> JobMeta {
         schema: "spacedeck/v1".to_owned(),
         job_id: id.clone(),
         manifest_id: None,
+        workflow: None,
+        workflow_stage: None,
+        workflow_external_work: None,
         gang_id: None,
         rank: None,
         tag: None,
@@ -150,6 +153,672 @@ fn read(dir: &Path, name: &str) -> String {
         .to_owned()
 }
 
+/// Starts a real detached job with one slot and waits until both process-group
+/// markers are published. Tests that damage a marker can then prove the lease
+/// remains held while the payload is still alive.
+fn start_live_slot_job(sandbox: &Sandbox, suffix: char) -> (JobId, String, u32, u32) {
+    let root = sandbox.state_root();
+    let id = job_id(suffix);
+    let (claimed, code) = run_wire(&claim_slots_script(&root, &id, 1, 1), b"");
+    assert_eq!(code, 0, "{claimed}");
+    let slots = parse_claim(&claimed).expect("the live-job fixture needs one free slot");
+    assert_eq!(slots.len(), 1);
+
+    let mut spec = LaunchSpec::new(
+        root.clone(),
+        id.clone(),
+        RenderedCommand::Argv(vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            "sleep 30".to_owned(),
+        ]),
+        meta(&id, slots.clone()),
+    );
+    spec.log_cap_bytes = 0;
+    let rendered = launch(&spec).unwrap();
+    let (out, code) = run_wire(&rendered.script, &rendered.stdin);
+    assert_eq!(code, 0, "{out}");
+
+    let dir = PathBuf::from(root.job_dir(&id));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let (Ok(pgid), Ok(supervisor)) = (
+            std::fs::read_to_string(dir.join("pgid")),
+            std::fs::read_to_string(dir.join("supervisor_pgid")),
+        ) {
+            let pgid = pgid.trim().parse::<u32>();
+            let supervisor = supervisor.trim().parse::<u32>();
+            if let (Ok(pgid), Ok(supervisor)) = (pgid, supervisor) {
+                let report = poll(&root, std::slice::from_ref(&id));
+                if report
+                    .jobs
+                    .iter()
+                    .any(|job| job.id == id && job.status == JobStatus::Running && job.group_alive)
+                {
+                    return (id, slots[0].clone(), pgid, supervisor);
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("live job did not publish running process-group markers");
+}
+
+fn kill_group(pgid: u32) {
+    let status = Command::new("sh")
+        .arg("-c")
+        .arg(format!("kill -KILL -{pgid}"))
+        .status()
+        .unwrap();
+    assert!(status.success(), "could not kill process group {pgid}");
+}
+
+fn unknown_probe_path(sandbox: &Sandbox) -> PathBuf {
+    let bin = sandbox.home.join("unknown-probe-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let python = bin.join("python3");
+    // This stands in for Python raising PermissionError from os.killpg: the
+    // generated shell must classify the helper result as unknown and refuse
+    // to reclaim, rather than treating the helper failure as absence.
+    std::fs::write(&python, "#!/bin/sh\nprintf 'unknown\\n'\n").unwrap();
+    std::fs::set_permissions(&python, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    bin
+}
+
+/// Publishes a cancel frame the way `jobs::controller_cancel_script` does:
+/// atomically, addressed to the launch-owned controller by the job's nonce.
+fn request_cancel(dir: &Path, id: &JobId, grace: u32) {
+    let frame = format!(
+        "SPACDECK_CONTROL_V2\nnonce={}\nrequest={}\nop=cancel\ngrace={grace}\n",
+        id.as_str(),
+        std::process::id()
+    );
+    let tmp = dir.join("control.tmp.test");
+    std::fs::write(&tmp, frame).unwrap();
+    std::fs::rename(&tmp, dir.join("control")).unwrap();
+}
+
+/// Everything a drain test needs to know about a launched job.
+struct ControlledJob {
+    id: JobId,
+    dir: PathBuf,
+    pgid: u32,
+    controller: u32,
+    supervisor: u32,
+}
+
+/// Starts a detached job under the launch-owned controller and waits until
+/// the payload group, the controller and the supervisor are all recorded.
+fn start_controlled_job(
+    sandbox: &Sandbox,
+    suffix: char,
+    payload: &str,
+    setsid_wait: bool,
+    path: Option<&Path>,
+    slots: Vec<String>,
+) -> ControlledJob {
+    let root = sandbox.state_root();
+    let id = job_id(suffix);
+    let mut spec = LaunchSpec::new(
+        root.clone(),
+        id.clone(),
+        RenderedCommand::Argv(vec!["sh".to_owned(), "-c".to_owned(), payload.to_owned()]),
+        meta(&id, slots),
+    );
+    spec.log_cap_bytes = 0;
+    spec.setsid_wait = setsid_wait;
+    let rendered = launch(&spec).unwrap();
+    let (out, code) = run_wire_with_path(&rendered.script, &rendered.stdin, path);
+    assert_eq!(code, 0, "{out}");
+
+    let dir = PathBuf::from(root.job_dir(&id));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let pgid = read(&dir, "pgid").parse::<u32>();
+        let controller = read(&dir, "controller_pgid").parse::<u32>();
+        let supervisor = read(&dir, "supervisor_pgid").parse::<u32>();
+        if let (Ok(pgid), Ok(controller), Ok(supervisor)) = (pgid, controller, supervisor) {
+            if read(&dir, "controller_ready") == "ready" {
+                return ControlledJob {
+                    id,
+                    dir,
+                    pgid,
+                    controller,
+                    supervisor,
+                };
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("the job never published its group, controller and supervisor markers");
+}
+
+/// Turns a controlled launch into a legacy one: no controller process and no
+/// controller markers, only the numeric group the pre-supervisor knew.
+fn strip_controller(job: &ControlledJob) {
+    let status = Command::new("sh")
+        .arg("-c")
+        .arg(format!("kill -KILL {}", job.controller))
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "could not kill controller {}",
+        job.controller
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && process_alive(job.controller) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    for marker in ["controller_pgid", "controller_ready", "controller_state"] {
+        let _ = std::fs::remove_file(job.dir.join(marker));
+    }
+}
+
+/// A process group that belongs to nobody spacedeck knows about, standing in
+/// for a same-boot recycle of a finished job's pgid.
+fn spawn_stranger_group() -> (std::process::Child, u32) {
+    let child = Command::new("setsid")
+        .arg("sleep")
+        .arg("300")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pgid = child.id();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !group_alive(pgid) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(group_alive(pgid), "the stranger group never appeared");
+    (child, pgid)
+}
+
+fn write_atomic(dir: &Path, name: &str, value: &str) {
+    let tmp = dir.join(format!("{name}.tmp.test"));
+    std::fs::write(&tmp, format!("{value}\n")).unwrap();
+    std::fs::rename(&tmp, dir.join(name)).unwrap();
+}
+
+fn process_alive(pid: u32) -> bool {
+    Command::new("sh")
+        .arg("-c")
+        .arg(format!("kill -0 {pid}"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Kills the process groups it holds when dropped.
+///
+/// Cleanup that runs after the assertions never runs on a failed one, and a
+/// leaked `sleep 300` or supervisor loop then outlives the test binary. The
+/// guard makes the kill unconditional; the groups are already dead on the
+/// happy path and the extra signal is harmless.
+struct GroupGuard {
+    pgids: Vec<u32>,
+    children: Vec<std::process::Child>,
+}
+
+impl GroupGuard {
+    fn new(pgids: impl IntoIterator<Item = u32>) -> Self {
+        Self {
+            pgids: pgids.into_iter().collect(),
+            children: Vec::new(),
+        }
+    }
+
+    fn adopt(&mut self, child: std::process::Child) {
+        self.children.push(child);
+    }
+}
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        for pgid in &self.pgids {
+            let _ = Command::new("sh")
+                .arg("-c")
+                .arg(format!("kill -KILL -{pgid}"))
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        for child in &mut self.children {
+            let _ = child.wait();
+        }
+    }
+}
+
+fn wait_until(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if done() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    done()
+}
+
+#[test]
+fn a_finished_job_is_not_pinned_by_a_stranger_in_its_recycled_group() {
+    // B04. A finished job's pgid can be handed to an unrelated process
+    // in the same boot. The drain loop used to ask `kill -0 -$pgid`, which
+    // that stranger satisfies, so the supervisor waited on someone else's
+    // work: the job stayed `running` and its slot stayed held until the
+    // stranger happened to exit. The in-group controller's `drained` is the
+    // one observation a stranger cannot fake.
+    for (suffix, setsid_wait) in [('S', true), ('T', false)] {
+        let sandbox = Sandbox::new(&format!("stranger-{suffix}"));
+        let root = sandbox.state_root();
+        let job = start_controlled_job(&sandbox, suffix, "sleep 3", setsid_wait, None, Vec::new());
+
+        let (stranger, stranger_pgid) = spawn_stranger_group();
+        let mut guard = GroupGuard::new([stranger_pgid, job.pgid, job.supervisor]);
+        guard.adopt(stranger);
+        assert_ne!(stranger_pgid, job.pgid);
+        write_atomic(&job.dir, "pgid", &stranger_pgid.to_string());
+
+        let status = await_terminal(&root, &job.id, Duration::from_secs(20));
+        assert!(
+            group_alive(stranger_pgid),
+            "the stranger died on its own; the run proves nothing"
+        );
+        assert_eq!(
+            status,
+            JobStatus::Exited(0),
+            "setsid_wait={setsid_wait}: the supervisor waited on a stranger's group"
+        );
+        assert!(job.dir.join("ended").exists());
+        assert!(!PathBuf::from(root.active_entry(&job.id)).exists());
+    }
+}
+
+#[test]
+fn a_legacy_launch_without_a_controller_still_drains_on_absence() {
+    // Legacy records can lack a controller. The probe's
+    // positive `absent` is still the end of the wait: an empty group
+    // is the one answer a stranger cannot produce.
+    let sandbox = Sandbox::new("legacy-drain");
+    let root = sandbox.state_root();
+    let job = start_controlled_job(&sandbox, 'U', "sleep 2", true, None, Vec::new());
+    strip_controller(&job);
+
+    assert_eq!(
+        await_terminal(&root, &job.id, Duration::from_secs(20)),
+        JobStatus::Exited(0)
+    );
+    assert!(!group_alive(job.pgid));
+    assert!(!job.dir.join("controller_state").exists());
+}
+
+#[test]
+fn an_unknown_probe_after_the_group_exits_never_releases() {
+    // With no controller to prove emptiness and a probe that cannot answer,
+    // the supervisor has no evidence at all. it keeps the record
+    // `running` and the lease held rather than guessing; the poll side reports
+    // that uncertainty through its own unavailable path.
+    let sandbox = Sandbox::new("unknown-drain");
+    let root = sandbox.state_root();
+    let id = job_id('V');
+    let (claimed, code) = run_wire(&claim_slots_script(&root, &id, 1, 1), b"");
+    assert_eq!(code, 0, "{claimed}");
+    let slots = parse_claim(&claimed).expect("one free slot");
+    assert_eq!(slots.len(), 1);
+    let fake_python = unknown_probe_path(&sandbox);
+    let job = start_controlled_job(
+        &sandbox,
+        'V',
+        "sleep 2",
+        true,
+        Some(&fake_python),
+        slots.clone(),
+    );
+    let _guard = GroupGuard::new([job.pgid, job.supervisor]);
+    strip_controller(&job);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline
+        && (group_alive(job.pgid) || !job.dir.join("payload_done").exists())
+    {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!group_alive(job.pgid), "the payload never finished");
+    assert!(job.dir.join("payload_done").exists());
+
+    // Give a supervisor that treats `unknown` as absence ample time to write
+    // its verdict; a correct one writes nothing.
+    std::thread::sleep(Duration::from_secs(4));
+    let status = read(&job.dir, "status");
+    assert!(
+        matches!(status.as_str(), "launching" | "running"),
+        "an unknown probe released the job: status={status}"
+    );
+    assert!(
+        !job.dir.join("ended").exists(),
+        "an unknown probe ended the job"
+    );
+    assert!(PathBuf::from(root.active_entry(&job.id)).exists());
+    assert!(
+        Path::new(&slots[0]).join(job.id.as_str()).exists(),
+        "an unknown probe released the lease"
+    );
+    assert!(process_alive(job.supervisor), "the supervisor gave up");
+}
+
+#[test]
+fn a_leader_killed_before_done_still_ends_the_job() {
+    // The controller used to leave its loop only on `done` or on a cancel
+    // frame. A leader that is SIGKILLed (or whose shell crashes) never writes
+    // `done`, so once the payload drained the controller alone kept the group
+    // non-empty, the supervisor's probe answered `alive` forever, and the job
+    // stayed `running` with its slot held. The leader is the session leader
+    // of the controller's own session, so its pid cannot be recycled while the
+    // controller lives: its absence, with no `done` and an otherwise empty
+    // group, is proof that nobody is left to write the marker.
+    for (suffix, setsid_wait) in [('W', true), ('X', false)] {
+        let sandbox = Sandbox::new(&format!("leader-killed-{suffix}"));
+        let root = sandbox.state_root();
+        let job = start_controlled_job(&sandbox, suffix, "sleep 2", setsid_wait, None, Vec::new());
+        let _guard = GroupGuard::new([job.pgid, job.supervisor]);
+
+        // The payload shell is the session leader and the group id.
+        let status = Command::new("sh")
+            .arg("-c")
+            .arg(format!("kill -KILL {}", job.pgid))
+            .status()
+            .unwrap();
+        assert!(status.success(), "could not kill the leader {}", job.pgid);
+
+        let status = await_terminal(&root, &job.id, Duration::from_secs(15));
+        // The recipe classifies this as `lost`, not `exited:137`: `exited` is
+        // reserved for a payload that recorded its own end (`payload_done`),
+        // and `killed` for a cancellation the controller accepted. A leader
+        // destroyed by nobody spacedeck knows about, without a recorded
+        // result, is precisely what `lost` means.
+        assert_eq!(
+            status,
+            JobStatus::Lost,
+            "setsid_wait={setsid_wait}: a leader killed without `done` pinned the job"
+        );
+        assert_eq!(read(&job.dir, "controller_state"), "drained");
+        assert!(
+            wait_until(Duration::from_secs(5), || !process_alive(job.controller)),
+            "setsid_wait={setsid_wait}: the controller outlived its drained group"
+        );
+        assert!(job.dir.join("ended").exists());
+        assert!(!PathBuf::from(root.active_entry(&job.id)).exists());
+    }
+}
+
+#[test]
+fn a_vanished_job_directory_releases_the_supervisor_and_the_controller() {
+    // Once the job directory is gone there is nothing left to publish into
+    // and nothing left to read: a supervisor that keeps waiting for a
+    // controller state it can never see, and a controller that keeps waiting
+    // for a `done` that can never be written, are two orphans per removed
+    // job. Both must leave; the supervisor writes nothing, because there is
+    // nowhere to write it.
+    for (suffix, setsid_wait, payload) in [('Y', true, "sleep 3"), ('Z', false, "sleep 300")] {
+        let sandbox = Sandbox::new(&format!("dir-vanished-{suffix}"));
+        let job = start_controlled_job(&sandbox, suffix, payload, setsid_wait, None, Vec::new());
+        let _guard = GroupGuard::new([job.pgid, job.supervisor]);
+
+        std::fs::remove_dir_all(&job.dir).unwrap();
+
+        assert!(
+            wait_until(Duration::from_secs(15), || !process_alive(job.controller)),
+            "setsid_wait={setsid_wait}: the controller outlived its job directory"
+        );
+        assert!(
+            wait_until(Duration::from_secs(15), || !process_alive(job.supervisor)),
+            "setsid_wait={setsid_wait}: the supervisor outlived its job directory"
+        );
+        assert!(
+            !job.dir.exists(),
+            "the supervisor recreated the job directory"
+        );
+    }
+}
+
+#[test]
+fn a_live_payload_with_a_missing_pgid_keeps_its_lease() {
+    let sandbox = Sandbox::new("missing-pgid-reclaim");
+    let root = sandbox.state_root();
+    let (id, slot, pgid, supervisor) = start_live_slot_job(&sandbox, 'M');
+    kill_group(supervisor);
+
+    let dir = PathBuf::from(root.job_dir(&id));
+    std::fs::remove_file(dir.join("pgid")).unwrap();
+    std::fs::write(dir.join("status"), "lost\n").unwrap();
+
+    let (out, code) = run_wire(
+        &reclaim_slot_script(&root, &slot, &id, "missing-pgid-tomb"),
+        b"",
+    );
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(parse_reclaim(&out), Reclaim::OwnerUnknown, "{out}");
+    assert!(
+        PathBuf::from(&slot).exists(),
+        "a live payload lost its lease"
+    );
+    kill_group(pgid);
+}
+
+#[test]
+fn a_nonterminal_poll_with_a_missing_pgid_is_explicitly_unavailable() {
+    let sandbox = Sandbox::new("missing-pgid-poll");
+    let root = sandbox.state_root();
+    let (id, _slot, pgid, supervisor) = start_live_slot_job(&sandbox, 'U');
+    kill_group(supervisor);
+
+    let dir = PathBuf::from(root.job_dir(&id));
+    std::fs::remove_file(dir.join("pgid")).unwrap();
+    let (_out, code) = run_wire(
+        &poll_script(&root, std::slice::from_ref(&id), PollScope::Active),
+        b"",
+    );
+    assert_ne!(
+        code, 0,
+        "unknown nonterminal liveness became a successful poll"
+    );
+    kill_group(pgid);
+}
+
+#[test]
+fn a_live_payload_with_a_malformed_pgid_keeps_its_lease() {
+    let sandbox = Sandbox::new("malformed-pgid-reclaim");
+    let root = sandbox.state_root();
+    let (id, slot, pgid, supervisor) = start_live_slot_job(&sandbox, 'X');
+    kill_group(supervisor);
+
+    let dir = PathBuf::from(root.job_dir(&id));
+    std::fs::write(dir.join("pgid"), "not-a-pgid\n").unwrap();
+    std::fs::write(dir.join("status"), "lost\n").unwrap();
+
+    let (out, code) = run_wire(
+        &reclaim_slot_script(&root, &slot, &id, "malformed-pgid-tomb"),
+        b"",
+    );
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(parse_reclaim(&out), Reclaim::OwnerUnknown, "{out}");
+    assert!(
+        PathBuf::from(&slot).exists(),
+        "a live payload lost its lease"
+    );
+    kill_group(pgid);
+}
+
+#[test]
+fn a_permission_denied_liveness_probe_keeps_the_owner_lease() {
+    let sandbox = Sandbox::new("eperm-pgid-reclaim");
+    let root = sandbox.state_root();
+    let probe_path = unknown_probe_path(&sandbox);
+    let (id, slot, pgid, supervisor) = start_live_slot_job(&sandbox, 'E');
+    kill_group(supervisor);
+
+    let dir = PathBuf::from(root.job_dir(&id));
+    std::fs::write(dir.join("status"), "lost\n").unwrap();
+    let (out, code) = run_wire_with_path(
+        &reclaim_slot_script(&root, &slot, &id, "eperm-pgid-tomb"),
+        b"",
+        Some(&probe_path),
+    );
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(parse_reclaim(&out), Reclaim::OwnerUnknown, "{out}");
+    assert!(
+        PathBuf::from(&slot).exists(),
+        "an unknown probe freed a lease"
+    );
+    kill_group(pgid);
+}
+
+#[test]
+fn a_prepublication_launching_record_cannot_be_reclaimed() {
+    let sandbox = Sandbox::new("prepublication-reclaim");
+    let root = sandbox.state_root();
+    let id = job_id('L');
+    let (claimed, code) = run_wire(&claim_slots_script(&root, &id, 1, 1), b"");
+    assert_eq!(code, 0, "{claimed}");
+    let slots = parse_claim(&claimed).unwrap();
+    let dir = PathBuf::from(root.job_dir(&id));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("status"), "launching\n").unwrap();
+
+    let (out, code) = run_wire(
+        &reclaim_slot_script(&root, &slots[0], &id, "prepublication-tomb"),
+        b"",
+    );
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(parse_reclaim(&out), Reclaim::NotLost, "{out}");
+    assert!(
+        PathBuf::from(&slots[0]).exists(),
+        "launching lease was reclaimed"
+    );
+}
+
+#[test]
+fn a_published_launching_group_is_not_reported_lost() {
+    let sandbox = Sandbox::new("published-launching-poll");
+    let root = sandbox.state_root();
+    let (id, _slot, pgid, supervisor) = start_live_slot_job(&sandbox, 'Q');
+
+    // The payload has published both real process-group ids, but publication
+    // of `running` has not happened yet from this reader's point of view.
+    // Liveness probes must remain visible while the status is still launching.
+    let dir = PathBuf::from(root.job_dir(&id));
+    std::fs::write(dir.join("status"), "launching\n").unwrap();
+    let report = poll(&root, std::slice::from_ref(&id));
+    let observation = report.jobs.iter().find(|job| job.id == id).unwrap();
+    assert_eq!(observation.status, JobStatus::Launching);
+    assert_eq!(observation.pgid, Some(pgid));
+    assert!(
+        observation.group_alive,
+        "the published payload group was hidden"
+    );
+    assert!(
+        observation.supervisor_alive,
+        "the published supervisor group was hidden"
+    );
+    assert_eq!(
+        observation.reconcile(&report.boot_id),
+        JobStatus::Launching,
+        "a live group in the launch handoff became lost"
+    );
+
+    // An ambiguous probe must fail the poll rather than turn its false wire
+    // booleans into Lost while the status is still launching.
+    let probe_path = unknown_probe_path(&sandbox);
+    let (_out, code) = run_wire_with_path(
+        &poll_script(&root, std::slice::from_ref(&id), PollScope::Active),
+        b"",
+        Some(&probe_path),
+    );
+    assert_ne!(code, 0, "an unknown launch probe became a successful poll");
+
+    kill_group(supervisor);
+    kill_group(pgid);
+}
+
+#[test]
+fn malformed_start_key_cannot_hide_missing_pgid_from_poll() {
+    let sandbox = Sandbox::new("malformed-start-key-poll");
+    let root = sandbox.state_root();
+    let (id, _slot, pgid, supervisor) = start_live_slot_job(&sandbox, 'V');
+    kill_group(supervisor);
+
+    let dir = PathBuf::from(root.job_dir(&id));
+    std::fs::remove_file(dir.join("pgid")).unwrap();
+    std::fs::write(dir.join("start_key"), "garbage\n").unwrap();
+    std::fs::write(dir.join("status"), "running\n").unwrap();
+    let (_out, code) = run_wire(
+        &poll_script(&root, std::slice::from_ref(&id), PollScope::Active),
+        b"",
+    );
+    assert_ne!(
+        code, 0,
+        "malformed identity made missing liveness look like old-boot absence"
+    );
+
+    kill_group(pgid);
+}
+
+#[test]
+fn malformed_start_key_cannot_reclaim_a_missing_pgid() {
+    let sandbox = Sandbox::new("malformed-start-key-reclaim");
+    let root = sandbox.state_root();
+    let (id, slot, pgid, supervisor) = start_live_slot_job(&sandbox, 'W');
+    kill_group(supervisor);
+
+    let dir = PathBuf::from(root.job_dir(&id));
+    std::fs::remove_file(dir.join("pgid")).unwrap();
+    std::fs::write(dir.join("start_key"), "garbage\n").unwrap();
+    std::fs::write(dir.join("status"), "lost\n").unwrap();
+    let (out, code) = run_wire(
+        &reclaim_slot_script(&root, &slot, &id, "malformed-start-key-tomb"),
+        b"",
+    );
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(parse_reclaim(&out), Reclaim::OwnerUnknown, "{out}");
+    assert!(
+        PathBuf::from(&slot).exists(),
+        "malformed identity freed a live owner's lease"
+    );
+
+    kill_group(pgid);
+}
+
+#[test]
+fn a_terminal_poll_remains_readable_after_liveness_markers_disappear() {
+    let sandbox = Sandbox::new("terminal-missing-markers");
+    let root = sandbox.state_root();
+    let id = job_id('T');
+    let mut spec = LaunchSpec::new(
+        root.clone(),
+        id.clone(),
+        RenderedCommand::Argv(vec!["true".to_owned()]),
+        meta(&id, Vec::new()),
+    );
+    spec.log_cap_bytes = 0;
+    let rendered = launch(&spec).unwrap();
+    let (out, code) = run_wire(&rendered.script, &rendered.stdin);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(
+        await_terminal(&root, &id, Duration::from_secs(20)),
+        JobStatus::Exited(0)
+    );
+
+    let dir = PathBuf::from(root.job_dir(&id));
+    std::fs::remove_file(dir.join("pgid")).unwrap();
+    std::fs::remove_file(dir.join("supervisor_pgid")).unwrap();
+    let report = poll(&root, std::slice::from_ref(&id));
+    let observation = report.jobs.iter().find(|job| job.id == id).unwrap();
+    assert_eq!(observation.status, JobStatus::Exited(0));
+    assert_eq!(observation.reconcile(&report.boot_id), JobStatus::Exited(0));
+}
+
 #[test]
 fn a_job_runs_detached_and_records_its_own_outcome() {
     let sandbox = Sandbox::new("basic");
@@ -204,6 +873,214 @@ fn a_job_runs_detached_and_records_its_own_outcome() {
     // Terminal jobs leave the index, so a host with thousands of finished jobs
     // costs one poll the same as a host with none.
     assert!(!PathBuf::from(root.active_entry(&id)).exists());
+}
+
+#[test]
+fn a_detached_job_journal_is_versioned_private_and_env_free() {
+    let sandbox = Sandbox::new("detached-journal");
+    let root = sandbox.state_root();
+    let id = job_id('R');
+    let secret = "journal-only-secret-$(touch should-not-run)";
+
+    let mut spec = LaunchSpec::new(
+        root.clone(),
+        id.clone(),
+        RenderedCommand::Argv(vec!["sh".to_owned(), "-c".to_owned(), "sleep 1".to_owned()]),
+        meta(&id, Vec::new()),
+    );
+    spec.log_cap_bytes = 0;
+    spec.env
+        .insert("JOURNAL_SECRET".to_owned(), secret.to_owned());
+
+    let rendered = launch(&spec).unwrap();
+    let started = Instant::now();
+    let (out, code) = run_wire(&rendered.script, &rendered.stdin);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        started.elapsed() < Duration::from_millis(700),
+        "detached launch blocked for {:?}",
+        started.elapsed()
+    );
+
+    let dir = PathBuf::from(root.job_dir(&id));
+    let events = dir.join("events.jsonl");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let initial = loop {
+        let text = std::fs::read_to_string(&events).unwrap_or_default();
+        if text.contains("payload_started") && text.contains("supervisor_started") {
+            break text;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "detached journal never recorded startup"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    let mode = std::os::unix::fs::MetadataExt::mode(&std::fs::metadata(&events).unwrap());
+    assert_eq!(mode & 0o777, 0o600, "lifecycle journal is not private");
+    assert!(
+        !initial.contains(secret),
+        "environment leaked into lifecycle journal"
+    );
+    for line in initial.lines() {
+        let value: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(value["schema"], "spacedeck/lifecycle-v1");
+        assert_eq!(value["job_id"], id.to_string());
+        assert!(
+            matches!(
+                value["event"].as_str(),
+                Some(
+                    "supervisor_started"
+                        | "payload_started"
+                        | "controller_ready"
+                        | "payload_drained"
+                )
+            ),
+            "unexpected detached lifecycle event: {line}"
+        );
+        assert!(
+            value.get("env").is_none(),
+            "journal record carried environment"
+        );
+    }
+
+    assert_eq!(
+        await_terminal(&root, &id, Duration::from_secs(20)),
+        JobStatus::Exited(0)
+    );
+    let final_events = std::fs::read_to_string(&events).unwrap();
+    assert!(
+        !final_events.contains(secret),
+        "environment leaked after terminal write"
+    );
+    let mut event_names = BTreeSet::new();
+    for line in final_events.lines() {
+        let value: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(value["schema"], "spacedeck/lifecycle-v1");
+        assert_eq!(value["job_id"], id.to_string());
+        assert!(
+            value.get("env").is_none(),
+            "journal record carried environment"
+        );
+        event_names.insert(value["event"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(
+        event_names,
+        BTreeSet::from([
+            "controller_ready".to_owned(),
+            "payload_drained".to_owned(),
+            "payload_started".to_owned(),
+            "status_written".to_owned(),
+            "supervisor_started".to_owned(),
+        ]),
+        "concurrent detached journal writers lost an event"
+    );
+    let mode = std::os::unix::fs::MetadataExt::mode(&std::fs::metadata(&events).unwrap());
+    assert_eq!(
+        mode & 0o777,
+        0o600,
+        "terminal journal write changed privacy"
+    );
+}
+
+#[test]
+fn terminal_status_survives_a_detached_journal_write_failure() {
+    let sandbox = Sandbox::new("detached-journal-failure");
+    let root = sandbox.state_root();
+    let id = job_id('S');
+    let mut spec = LaunchSpec::new(
+        root.clone(),
+        id.clone(),
+        RenderedCommand::Argv(vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            "sleep 1; exit 7".to_owned(),
+        ]),
+        meta(&id, Vec::new()),
+    );
+    spec.log_cap_bytes = 0;
+    let rendered = launch(&spec).unwrap();
+    let (out, code) = run_wire(&rendered.script, &rendered.stdin);
+    assert_eq!(code, 0, "{out}");
+
+    let dir = PathBuf::from(root.job_dir(&id));
+    let status_deadline = Instant::now() + Duration::from_secs(10);
+    while read(&dir, "status") != "running" {
+        assert!(
+            Instant::now() < status_deadline,
+            "detached job never reached running before journal fault"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // A directory cannot accept the append redirection used by the journal.
+    // The helper deliberately ignores that failure; terminal status remains
+    // the authoritative lifecycle record and must still publish the payload's
+    // real exit code.
+    let events = dir.join("events.jsonl");
+    std::fs::remove_file(&events).unwrap();
+    std::fs::create_dir(&events).unwrap();
+    assert_eq!(
+        await_terminal(&root, &id, Duration::from_secs(20)),
+        JobStatus::Exited(7),
+        "journal failure obscured terminal status"
+    );
+    assert!(events.is_dir(), "journal fault fixture was not retained");
+    assert_eq!(read(&dir, "status"), "exited:7");
+}
+
+#[test]
+fn detached_journal_retention_stays_bounded() {
+    let sandbox = Sandbox::new("detached-journal-retention");
+    let root = sandbox.state_root();
+    let id = job_id('Z');
+    let mut spec = LaunchSpec::new(
+        root.clone(),
+        id.clone(),
+        RenderedCommand::Argv(vec!["sh".to_owned(), "-c".to_owned(), "sleep 2".to_owned()]),
+        meta(&id, Vec::new()),
+    );
+    spec.log_cap_bytes = 0;
+    let rendered = launch(&spec).unwrap();
+    let (out, code) = run_wire(&rendered.script, &rendered.stdin);
+    assert_eq!(code, 0, "{out}");
+
+    let dir = PathBuf::from(root.job_dir(&id));
+    let status_deadline = Instant::now() + Duration::from_secs(10);
+    while read(&dir, "status") != "running" {
+        assert!(
+            Instant::now() < status_deadline,
+            "detached job never reached running before retention fixture"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let events = dir.join("events.jsonl");
+    let record = format!(
+        "{{\"schema\":\"spacedeck/lifecycle-v1\",\"event\":\"fixture\",\"job_id\":\"{id}\"}}\n"
+    );
+    let cap = usize::try_from(spacedeck_core::job::LIFECYCLE_EVENT_CAP_BYTES).unwrap();
+    let mut oversized = String::new();
+    while oversized.len() <= cap + record.len() {
+        oversized.push_str(&record);
+    }
+    std::fs::write(&events, oversized).unwrap();
+
+    assert_eq!(
+        await_terminal(&root, &id, Duration::from_secs(20)),
+        JobStatus::Exited(0)
+    );
+    let retained = std::fs::read_to_string(&events).unwrap();
+    assert!(
+        retained.len() <= cap,
+        "lifecycle journal exceeded its byte cap: {}",
+        retained.len()
+    );
+    assert!(
+        retained.contains("\"event\":\"status_written\""),
+        "retention dropped the terminal journal event"
+    );
 }
 
 #[test]
@@ -461,10 +1338,80 @@ result: 0.9917",
     // And the client can read it back, which is the half that was missing.
     let (stdout, code) = run_wire(&outcome_script(&root, &id), b"");
     assert_eq!(code, 0, "{stdout}");
-    let outcome = parse_outcome(&stdout);
+    let outcome = parse_outcome(&stdout, &id);
     assert_eq!(outcome.result_line.as_deref(), Some("result: 0.9917"));
     assert!(outcome.started_at.is_some());
     assert!(outcome.ended_at.is_some());
+}
+
+#[test]
+fn the_lifecycle_journal_reads_back_in_order_through_the_outcome_read() {
+    // The controller and supervisor have written `events.jsonl` since that change, and
+    // no reader existed: an agent doing a post-mortem had the marker
+    // files and no order of what happened. The journal rides on the same exec
+    // as the result line, so reading it costs a face nothing extra.
+    let sandbox = Sandbox::new("journal");
+    let root = sandbox.state_root();
+    let id = job_id('J');
+
+    let mut spec = LaunchSpec::new(
+        root.clone(),
+        id.clone(),
+        RenderedCommand::Argv(vec!["sh".to_owned(), "-c".to_owned(), "true".to_owned()]),
+        meta(&id, Vec::new()),
+    );
+    spec.log_cap_bytes = 0;
+    let rendered = launch(&spec).unwrap();
+    let (stdout, code) = run_wire(&rendered.script, &rendered.stdin);
+    assert_eq!(code, 0, "{stdout}");
+    assert_eq!(
+        await_terminal(&root, &id, Duration::from_secs(20)),
+        JobStatus::Exited(0)
+    );
+
+    let (stdout, code) = run_wire(&outcome_script(&root, &id), b"");
+    assert_eq!(code, 0, "{stdout}");
+    let outcome = parse_outcome(&stdout, &id);
+    let journal = &outcome.events;
+    assert_eq!(journal.skipped, 0, "{journal:?}");
+    let names: Vec<&str> = journal.events.iter().map(|e| e.event.as_str()).collect();
+    assert!(
+        journal
+            .events
+            .iter()
+            .all(|e| e.schema == spacedeck_core::job::LIFECYCLE_EVENT_SCHEMA),
+        "{journal:?}"
+    );
+    // The supervisor starts before it forks the payload, and the status is
+    // written after the payload is gone: that order is the whole point of the
+    // journal. The controller's own events (`controller_ready`,
+    // `payload_drained`) come from a concurrent process and are only required
+    // to be present.
+    let position = |name: &str| {
+        names
+            .iter()
+            .position(|n| *n == name)
+            .unwrap_or_else(|| panic!("no {name} in {names:?}"))
+    };
+    assert!(
+        position("supervisor_started") < position("payload_started"),
+        "{names:?}"
+    );
+    assert!(
+        position("payload_started") < position("status_written"),
+        "{names:?}"
+    );
+    assert!(names.contains(&"controller_ready"), "{names:?}");
+    assert!(names.contains(&"payload_drained"), "{names:?}");
+    // Every writer went through the bounded append, so the journal itself is
+    // under the cap the target trims to.
+    assert!(journal.events.len() <= spacedeck_core::job::LIFECYCLE_EVENT_CAP_LINES);
+    // And nothing in it moved the truth: the status file still says what
+    // happened.
+    assert_eq!(
+        read(&PathBuf::from(root.job_dir(&id)), "status"),
+        "exited:0"
+    );
 }
 
 #[test]
@@ -525,7 +1472,9 @@ fn pruning_removes_finished_jobs_and_never_a_live_one() {
     assert!(running.exists(), "a live job's directory was removed");
     assert!(PathBuf::from(root.active_entry(&live)).exists());
 
-    let _ = run_wire(&cancel_script(&root, &live, 1), b"");
+    if let Ok(pgid) = read(&running, "pgid").parse::<u32>() {
+        kill_group(pgid);
+    }
 }
 
 #[test]
@@ -565,11 +1514,25 @@ fn a_cancelled_job_still_records_an_outcome() {
     }
     let pgid = pgid.expect("the payload never recorded a pgid");
 
-    let (out, code) = run_wire(&cancel_script(&root, &id, 3), b"");
-    assert_eq!(code, 0, "{out}");
+    // The pre-controller `cancel_script` recipe is gone. Production
+    // cancels by handing the launch-owned controller a frame through
+    // `jobs::controller_cancel_script`; this test pins the supervisor's half
+    // of that contract, so it publishes the same frame directly.
+    let dir = PathBuf::from(root.job_dir(&id));
+    request_cancel(&dir, &id, 3);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline
+        && !matches!(
+            read(&dir, "controller_state").as_str(),
+            "terminated" | "killed"
+        )
+    {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let state = read(&dir, "controller_state");
     assert!(
-        out.contains("result=terminated") || out.contains("result=killed"),
-        "{out}"
+        matches!(state.as_str(), "terminated" | "killed"),
+        "controller_state={state}"
     );
 
     // `killed`, not `exited:143`: the supervisor saw a cancel in flight and
@@ -678,7 +1641,12 @@ fn a_partial_claim_is_given_back_rather_than_held() {
 }
 
 #[test]
-fn cancelling_across_a_reboot_signals_nothing() {
+fn a_record_from_another_boot_reconciles_as_lost_without_a_signal() {
+    // The cancel-side boot guard moved into `jobs::controller_cancel_script`
+    // with the design and is pinned there; the pre-controller recipe this test used
+    // to drive is removed by What remains here is the read side: a
+    // record whose start key names another boot reconciles as `lost`, and
+    // nothing in that path signals the recycled number.
     let sandbox = Sandbox::new("reboot");
     let root = sandbox.state_root();
     let id = job_id('L');
@@ -706,27 +1674,17 @@ fn cancelling_across_a_reboot_signals_nothing() {
     let ticks = key.split_once(' ').unwrap().1.to_owned();
     std::fs::write(dir.join("start_key"), format!("a-previous-boot {ticks}\n")).unwrap();
 
-    let (out, code) = run_wire(&cancel_script(&root, &id, 3), b"");
-    assert_eq!(code, 0);
-    assert!(out.contains("result=stale_boot"), "{out}");
-
     let pgid = read(&dir, "pgid").parse::<u32>().unwrap();
-    assert!(group_alive(pgid), "the guard did not stop the signal");
 
-    // Reconcile reaches the same conclusion from the read side: whatever holds
-    // that pgid today, it is not this job.
+    // Whatever holds that pgid today, it is not this job.
     let report = poll(&root, &[]);
     let observation = report.jobs.iter().find(|j| j.id == id).unwrap();
     assert_eq!(observation.reconcile("a-different-boot"), JobStatus::Lost);
+    assert!(group_alive(pgid), "a read-side poll signalled the group");
 
-    // Clean up the process the guard correctly refused to kill.
-    // Through the shell's builtin, not `/bin/kill`: util-linux's external
-    // `kill` hangs on a bare `-<pgid>` argument, which is worth knowing given
-    // the recipe signals process groups everywhere.
-    let _ = Command::new("sh")
-        .arg("-c")
-        .arg(format!("kill -TERM -{pgid}"))
-        .status();
+    // Clean up the group nobody signalled. KILL rather than TERM: the
+    // controller ignores TERM by design and would otherwise outlive the test.
+    kill_group(pgid);
 }
 
 /// Whether any process still carries `pgid`.

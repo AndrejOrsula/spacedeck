@@ -49,6 +49,12 @@ pub struct Config {
     /// The read-path counter, off unless enabled.
     #[serde(default)]
     pub usage: crate::usage::Usage,
+    /// Stable target authority for idempotency tokens, shared by every client.
+    ///
+    /// No implicit authority is selected from placement candidates. Omitting
+    /// this block disables new token claims without affecting untokened work.
+    #[serde(default)]
+    pub token_authority: Option<crate::token::TokenAuthority>,
 }
 
 /// Substitutes a hook's template variables and runs it, locally, best effort.
@@ -271,6 +277,40 @@ pub struct Defaults {
     /// Telemetry cache lifetime.
     #[serde(default = "default_sampler_ttl", with = "duration_str")]
     pub sampler_ttl: Duration,
+    /// How long one host's telemetry probe may take before that host is
+    /// reported unreachable with the reason; zero means unlimited.
+    ///
+    /// Every face that samples the fleet — `status`, `gpus`, the served fleet
+    /// and event stream, `fleet_status`, placement preferences — waits on its
+    /// slowest host, and a GPU whose driver has faulted hangs `nvidia-smi` with
+    /// no end: without a bound the sweep, and every caller queued behind the
+    /// same host, hung with it. This client-side deadline is what
+    /// keeps those faces responsive. On the target the GPU tool is also sent
+    /// TERM at the same bound, and KILL after a grace where `timeout -k` is
+    /// understood, when the target's `timeout` runs the plain `timeout N`
+    /// spelling, so a slow tool does not collect one process per sweep. A
+    /// driver fault that leaves the tool in uninterruptible kernel sleep
+    /// survives both signals, so that bound cannot promise that no stuck
+    /// process accumulates.
+    ///
+    /// The bound covers the whole exec, and on a host with no pooled session
+    /// that includes the connection. `config check` measures the deadline
+    /// against one formula: `connect_timeout` plus `handshake_timeout` — the
+    /// dial and the key exchange, 25 s by default — doubled when a host's SSH
+    /// configuration names a `ProxyJump`, because a cold path through a
+    /// bastion dials and exchanges keys twice (50 s by default). It warns when
+    /// the deadline is below that, so the 60 s default never warns, and it
+    /// leaves the probe itself, well under a second on a healthy machine, the
+    /// rest. Authentication is not in the formula: it is normally quick and
+    /// has its own `handshake_timeout` bound, so a host that is slow to
+    /// authenticate on top of a slow dial and key exchange can still exceed
+    /// the deadline without a warning. Such a host reads as unreachable until
+    /// its session is pooled, after which a sweep pays none of the
+    /// connection; raise this with those bounds, or set zero for no bound. The
+    /// verdict is cached for `sampler_ttl` like any other unreachable sample,
+    /// so repeated refreshes do not each pay the whole wait again.
+    #[serde(default = "default_telemetry_timeout", with = "duration_str")]
+    pub telemetry_timeout: Duration,
     /// Samples kept per host in the telemetry ring under the state directory.
     ///
     /// Every fresh probe — a `status` or `gpus` call, the cockpit's refresh,
@@ -321,6 +361,7 @@ impl Default for Defaults {
             handshake_timeout: default_handshake_timeout(),
             command_timeout: default_command_timeout(),
             sampler_ttl: default_sampler_ttl(),
+            telemetry_timeout: default_telemetry_timeout(),
             ring_samples: default_ring_samples(),
             env_passthrough: Vec::new(),
             job_retention_days: default_job_retention_days(),
@@ -343,6 +384,9 @@ fn default_command_timeout() -> Duration {
 }
 fn default_sampler_ttl() -> Duration {
     Duration::from_secs(5)
+}
+fn default_telemetry_timeout() -> Duration {
+    crate::telemetry::DEFAULT_PROBE_DEADLINE
 }
 
 fn default_ring_samples() -> u32 {
@@ -370,6 +414,12 @@ pub struct Limits {
     /// Host count at or below which the MCP face skips plan-then-confirm.
     #[serde(default = "default_autoconfirm_max_hosts")]
     pub autoconfirm_max_hosts: usize,
+    /// Most authenticated event sockets this server accepts; zero disables them.
+    #[serde(default = "default_max_event_connections")]
+    pub max_event_connections: usize,
+    /// Most active interactive watches; zero disables them, with a hard ceiling of 32.
+    #[serde(default = "default_max_watch_operations")]
+    pub max_watch_operations: usize,
 }
 
 impl Default for Limits {
@@ -380,6 +430,8 @@ impl Default for Limits {
             max_running_per_manifest: default_max_running_per_manifest(),
             max_tenants: default_max_tenants(),
             autoconfirm_max_hosts: default_autoconfirm_max_hosts(),
+            max_event_connections: default_max_event_connections(),
+            max_watch_operations: default_max_watch_operations(),
         }
     }
 }
@@ -406,6 +458,12 @@ fn default_max_tenants() -> usize {
 fn default_autoconfirm_max_hosts() -> usize {
     2
 }
+fn default_max_event_connections() -> usize {
+    64
+}
+fn default_max_watch_operations() -> usize {
+    16
+}
 
 /// One `[hosts.*]` block, as written.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -413,12 +471,19 @@ fn default_autoconfirm_max_hosts() -> usize {
 pub struct HostSpec {
     /// How *this client* reaches the host: a name, a tailscale name, an IP, or
     /// an `~/.ssh/config` Host alias. May itself be a rangeset.
+    ///
+    /// An IPv6 literal may be written bare or bracketed and may carry a
+    /// `%zone` (`2001:db8::1`, `[2001:db8::1]`, `fe80::1%eth0`); it is taken
+    /// as one address, never as a rangeset. A value that begins with
+    /// `[` is read as an IPv6 literal; write a rangeset with a prefix
+    /// (`n[1-3].lab`, not `[1-3].lab`).
     #[serde(default)]
     pub addr: Option<String>,
-    /// How *other targets* reach the host, for gang rendezvous.
+    /// How other targets reach the host for gang rendezvous.
     ///
-    /// This is a genuinely different question from `addr`: the client may reach
-    /// the Queues over a tailnet while the workers must use `192.0.2.0/24`.
+    /// The target address can differ from the client's address. IPv6 literals
+    /// follow the same rule as `addr`: bare or bracketed, optional `%zone`,
+    /// never a rangeset.
     #[serde(default)]
     pub peer_addr: Option<String>,
     /// Free-form labels, selectable as `%tag` and constrainable as `require`.
@@ -608,6 +673,28 @@ pub enum InventoryError {
         /// The refused value.
         value: String,
     },
+    /// An `addr` or `peer_addr` written in brackets that is not an IPv6
+    /// literal.
+    ///
+    /// Brackets around an address mean exactly one thing: an IPv6 literal,
+    /// optionally with a `%zone`, as in `[2001:db8::1]` or `[fe80::1%eth0]`.
+    /// A value that is bracketed but does not parse as one is neither an
+    /// address nor a rangeset, and guessing which was meant would be worse
+    /// than saying what the brackets mean.
+    #[error(
+        "[hosts.{pattern:?}] {field} {value:?} is bracketed but is not an IPv6 literal; brackets \
+         around an address are only for IPv6 literals such as \"[2001:db8::1]\" or \
+         \"[fe80::1%eth0]\", with no port, while a numeric rangeset is written inside a name such \
+         as \"node[1-4]\""
+    )]
+    NotAnIpv6Literal {
+        /// The `[hosts.*]` key.
+        pattern: String,
+        /// Which field — `addr` or `peer_addr`.
+        field: &'static str,
+        /// The refused value.
+        value: String,
+    },
     /// A `mac` that is not a MAC address.
     #[error("[hosts.{pattern:?}] mac: {reason}")]
     BadMac {
@@ -615,6 +702,12 @@ pub enum InventoryError {
         pattern: String,
         /// What was wrong with it.
         reason: String,
+    },
+    /// The configured token authority is malformed, absent, or non-executable.
+    #[error("invalid token authority: {message}")]
+    InvalidTokenAuthority {
+        /// The configuration rule that failed.
+        message: String,
     },
     /// A pattern in the inventory could not be expanded.
     #[error("in host pattern: {0}")]
@@ -718,6 +811,23 @@ impl Inventory {
             groups,
         };
         inventory.validate_groups()?;
+        if let Some(authority) = &config.token_authority {
+            authority
+                .validate()
+                .map_err(|error| InventoryError::InvalidTokenAuthority {
+                    message: error.to_string(),
+                })?;
+            let host = authority.host(&inventory.hosts).map_err(|error| {
+                InventoryError::InvalidTokenAuthority {
+                    message: error.to_string(),
+                }
+            })?;
+            if host.tags.iter().any(|tag| tag == NO_EXEC_TAG) {
+                return Err(InventoryError::InvalidTokenAuthority {
+                    message: format!("host {:?} is tagged no-exec", host.name),
+                });
+            }
+        }
         Ok(inventory)
     }
 
@@ -817,7 +927,21 @@ fn expand_field(
     let Some(value) = value else {
         return Ok(names.to_vec());
     };
-    let expanded = expand_rangeset(value)?;
+    // An IPv6 literal is an address, not a bracket group. Decided
+    // before the rangeset expander sees the value, because `[2001:db8::1]`
+    // *is* a bracket group to that parser and fails as an invalid range — a
+    // sentence about ranges for a value that was never one.
+    let expanded = match AddressShape::of(value) {
+        AddressShape::Ipv6Literal => vec![value.to_owned()],
+        AddressShape::BracketedNotIpv6 => {
+            return Err(InventoryError::NotAnIpv6Literal {
+                pattern: pattern.to_owned(),
+                field,
+                value: value.to_owned(),
+            });
+        }
+        AddressShape::NameOrRangeset => expand_rangeset(value)?,
+    };
     if expanded.len() == names.len() {
         return Ok(expanded);
     }
@@ -832,6 +956,60 @@ fn expand_field(
         field,
         hosts: names.len(),
         addrs: expanded.len(),
+    })
+}
+
+/// What an `addr`/`peer_addr` value is before anything expands it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AddressShape {
+    /// `2001:db8::1`, `[2001:db8::1]`, `fe80::1%eth0` or `[fe80::1%eth0]`.
+    Ipv6Literal,
+    /// Starts with `[` but is not an IPv6 literal: `[10.254.0.2]`,
+    /// `[2001:db8::1]:22`, `[fe80::1%]`.
+    BracketedNotIpv6,
+    /// Everything else: a name, an IPv4 address, or a rangeset.
+    NameOrRangeset,
+}
+
+impl AddressShape {
+    fn of(value: &str) -> Self {
+        let bracketed = value.starts_with('[');
+        let inner = if bracketed {
+            match value.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
+                Some(inner) => inner,
+                None => return Self::BracketedNotIpv6,
+            }
+        } else {
+            value
+        };
+        if is_ipv6_literal(inner) {
+            Self::Ipv6Literal
+        } else if bracketed {
+            Self::BracketedNotIpv6
+        } else {
+            Self::NameOrRangeset
+        }
+    }
+}
+
+/// Whether `value` is an unbracketed IPv6 address with an optional `%zone`.
+///
+/// The zone rule matches the gang's peer-address validation: an interface
+/// name or index, made of the characters interface names are made of. No
+/// resolver is consulted; this is a syntactic question.
+fn is_ipv6_literal(value: &str) -> bool {
+    let (address, zone) = match value.split_once('%') {
+        Some((address, zone)) => (address, Some(zone)),
+        None => (value, None),
+    };
+    if address.parse::<std::net::Ipv6Addr>().is_err() {
+        return false;
+    }
+    zone.is_none_or(|zone| {
+        !zone.is_empty()
+            && zone
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
     })
 }
 
@@ -886,8 +1064,8 @@ pub fn parse_duration(raw: &str) -> Option<std::time::Duration> {
     match unit {
         "ms" => Some(Duration::from_millis(value)),
         "s" => Some(Duration::from_secs(value)),
-        "m" => Some(Duration::from_secs(value * 60)),
-        "h" => Some(Duration::from_secs(value * 3600)),
+        "m" => Some(Duration::from_secs(value.checked_mul(60)?)),
+        "h" => Some(Duration::from_secs(value.checked_mul(3600)?)),
         _ => None,
     }
 }
@@ -1107,6 +1285,64 @@ addr = "queue[1-2].net"
     }
 
     #[test]
+    fn an_ipv6_literal_address_is_taken_verbatim_not_as_a_rangeset() {
+        // `[2001:db8::1]` is an address, not a bracket group. Before
+        // the fix this reached `expand_rangeset` and failed as InvalidRange.
+        for (text, addr) in [
+            ("[hosts.v6]\naddr = \"[2001:db8::1]\"\n", "[2001:db8::1]"),
+            ("[hosts.v6]\naddr = \"2001:db8::1\"\n", "2001:db8::1"),
+            ("[hosts.v6]\naddr = \"[fe80::1%eth0]\"\n", "[fe80::1%eth0]"),
+            ("[hosts.v6]\naddr = \"fe80::1%eth0\"\n", "fe80::1%eth0"),
+            ("[hosts.v6]\naddr = \"[::1]\"\n", "[::1]"),
+        ] {
+            let (_, inv) = Inventory::from_toml(text).unwrap_or_else(|e| panic!("{text}: {e}"));
+            assert_eq!(inv.get("v6").unwrap().addr, addr, "{text}");
+        }
+        let peer = "[hosts.v6]\naddr = \"v6.example\"\npeer_addr = \"[fe80::1%eth0]\"\n";
+        let (_, inv) = Inventory::from_toml(peer).unwrap();
+        assert_eq!(
+            inv.get("v6").unwrap().peer_addr.as_deref(),
+            Some("[fe80::1%eth0]")
+        );
+    }
+
+    #[test]
+    fn an_ipv6_literal_shared_by_a_host_pattern_is_still_an_arity_mismatch() {
+        let text = "[hosts.\"queue[1-3]\"]\naddr = \"[2001:db8::1]\"\n";
+        assert!(matches!(
+            Inventory::from_toml(text),
+            Err(InventoryError::PatternArityMismatch {
+                field: "addr",
+                hosts: 3,
+                addrs: 1,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_bracketed_value_that_is_not_an_ipv6_literal_is_refused_by_the_bracket_rule() {
+        for text in [
+            "[hosts.v6]\naddr = \"[2001:db8::zz]\"\n",
+            "[hosts.v6]\naddr = \"[10.254.0.2]\"\n",
+            "[hosts.v6]\naddr = \"[fe80::1%]\"\n",
+            "[hosts.v6]\naddr = \"[fe80::1]:22\"\n",
+            "[hosts.v6]\naddr = \"v6.example\"\npeer_addr = \"[fe80::1%eth0]x\"\n",
+        ] {
+            let error = Inventory::from_toml(text)
+                .err()
+                .unwrap_or_else(|| panic!("{text}"));
+            assert!(
+                matches!(error, InventoryError::NotAnIpv6Literal { .. }),
+                "{text}: {error}"
+            );
+            let message = error.to_string();
+            assert!(message.contains("IPv6"), "{message}");
+            assert!(message.contains("bracket"), "{message}");
+        }
+    }
+
+    #[test]
     fn slots_default_to_the_gpu_count_where_gpus_exist() {
         let inv = sample();
         assert_eq!(inv.get("edge").unwrap().slots, 1);
@@ -1184,6 +1420,57 @@ addr = "queue1"
         assert_eq!(duration_str::parse("2m"), Some(Duration::from_secs(120)));
         assert_eq!(duration_str::parse("1h"), Some(Duration::from_secs(3600)));
         assert_eq!(duration_str::parse("nope"), None);
+    }
+
+    #[test]
+    fn token_authority_is_explicit_validated_and_independent_of_inventory_order() {
+        let authority = "[token_authority]\nlocator = \"a\"\nmachine_id = \"machine-a\"\nnamespace = \"fleet-one\"\n";
+        let (config, _) = Inventory::from_toml("[hosts.a]\n").unwrap();
+        assert!(config.token_authority.is_none());
+        for hosts in ["[hosts.a]\n[hosts.b]\n", "[hosts.b]\n[hosts.a]\n"] {
+            let (config, inventory) = Inventory::from_toml(&format!("{authority}{hosts}")).unwrap();
+            assert_eq!(
+                config
+                    .token_authority
+                    .unwrap()
+                    .host(inventory.hosts())
+                    .unwrap()
+                    .name,
+                "a"
+            );
+        }
+        assert!(Inventory::from_toml(&format!("{authority}[hosts.b]\n")).is_err());
+        assert!(
+            Inventory::from_toml(&format!("{authority}[hosts.a]\ntags = [\"no-exec\"]\n")).is_err()
+        );
+        assert!(Inventory::from_toml(&format!(
+            "{}[hosts.a]\n",
+            authority.replace("fleet-one", "../other")
+        ))
+        .is_err());
+    }
+
+    #[test]
+    fn duration_overflow_is_rejected_without_panicking() {
+        for (unit, multiplier) in [("m", 60_u64), ("h", 3600_u64)] {
+            let largest = u64::MAX / multiplier;
+            assert_eq!(
+                super::parse_duration(&format!("{largest}{unit}")),
+                Some(Duration::from_secs(largest * multiplier))
+            );
+            assert_eq!(
+                super::parse_duration(&format!("{}{unit}", largest + 1)),
+                None
+            );
+            assert_eq!(super::parse_duration(&format!("{}{unit}", u64::MAX)), None);
+        }
+        assert_eq!(super::parse_duration("18446744073709551616s"), None);
+        assert_eq!(super::parse_duration("-1s"), None);
+        assert_eq!(super::parse_duration("1.5m"), None);
+        assert_eq!(
+            super::parse_duration("18446744073709551615s"),
+            Some(Duration::from_secs(u64::MAX))
+        );
     }
 
     #[test]

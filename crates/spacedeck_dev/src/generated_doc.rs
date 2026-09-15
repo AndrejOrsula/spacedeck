@@ -17,6 +17,7 @@
 //!   maintained and documents nothing.
 
 use crate::error::{Error, Result};
+use std::path::Path;
 use std::path::PathBuf;
 
 /// One generated documentation region.
@@ -95,8 +96,25 @@ fn end_pragma(label: &str) -> String {
 /// page's pragmas are missing or duplicated, and [`Error::Drift`] under
 /// [`Mode::Check`] when the page does not match.
 pub fn run_one(doc: &dyn GeneratedDoc, mode: Mode) -> Result<Outcome> {
+    run_one_at(doc, mode, &repo_root())
+}
+
+/// Runs one generator with an explicit repository root.
+///
+/// Keeping the root as an argument at this seam makes page and pragma failures
+/// testable without changing the command's repository-root behaviour. The
+/// production entry point above always supplies [`repo_root`].
+fn run_one_at(doc: &dyn GeneratedDoc, mode: Mode, root: &Path) -> Result<Outcome> {
     let content = doc.render()?;
     guard_no_pragma(doc, &content)?;
+
+    // Dry-run is read-only, but it is still a page validation mode. Reading
+    // and splicing before the branch makes missing, malformed and reversed
+    // pragmas fail in every mode instead of letting dry-run print a plausible
+    // fragment for a page that could never be regenerated.
+    let path = root.join(doc.path());
+    let existing = std::fs::read_to_string(&path).map_err(|io| Error::io(doc.path(), io))?;
+    let wanted = normalise_final_newline(&splice(doc, &existing, &content)?);
 
     if mode == Mode::DryRun {
         println!("===== {} =====", doc.path());
@@ -106,10 +124,6 @@ pub fn run_one(doc: &dyn GeneratedDoc, mode: Mode) -> Result<Outcome> {
         }
         return Ok(Outcome::Printed);
     }
-
-    let path = repo_root().join(doc.path());
-    let existing = std::fs::read_to_string(&path).map_err(|io| Error::io(doc.path(), io))?;
-    let wanted = normalise_final_newline(&splice(doc, &existing, &content)?);
 
     if existing == wanted {
         return Ok(Outcome::Unchanged);
@@ -211,6 +225,13 @@ fn splice(doc: &dyn GeneratedDoc, existing: &str, content: &str) -> Result<Strin
 /// pragma sharing a line with prose would have that prose deleted, and a
 /// duplicated pragma has no single correct answer.
 fn sole_line(doc: &dyn GeneratedDoc, page: &str, marker: &str) -> Result<usize> {
+    let occurrences = page.matches(marker).count();
+    if occurrences > 1 {
+        return Err(Error::Pragma {
+            path: doc.path().to_owned(),
+            detail: format!("`{marker}` appears {occurrences} times; it must appear exactly once"),
+        });
+    }
     let matches: Vec<usize> = page
         .lines()
         .enumerate()
@@ -265,6 +286,7 @@ fn first_difference(existing: &str, wanted: &str) -> String {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     /// A page whose region holds `body`, verbatim between the pragmas.
     #[derive(Debug)]
@@ -279,6 +301,51 @@ mod tests {
         }
         fn render(&self) -> Result<String> {
             Ok(self.0.to_owned())
+        }
+    }
+
+    static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
+
+    fn fixture_root() -> PathBuf {
+        loop {
+            let number = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "spacedeck-dev-generated-doc-{}-{number}",
+                std::process::id()
+            ));
+            match std::fs::create_dir(&root) {
+                Ok(()) => return root,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("cannot create test fixture root {root:?}: {error}"),
+            }
+        }
+    }
+
+    struct Fixture {
+        root: PathBuf,
+        page: PathBuf,
+    }
+
+    impl Fixture {
+        fn with_page(contents: &str) -> Self {
+            let root = fixture_root();
+            let page = root.join("docs/reference/fake.md");
+            std::fs::create_dir_all(page.parent().unwrap()).unwrap();
+            std::fs::write(&page, contents).unwrap();
+            Self { root, page }
+        }
+
+        fn without_page() -> Self {
+            let root = fixture_root();
+            let page = root.join("docs/reference/fake.md");
+            std::fs::create_dir_all(page.parent().unwrap()).unwrap();
+            Self { root, page }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
         }
     }
 
@@ -370,6 +437,65 @@ Prose below.
             matches!(error, Error::Pragma { .. }),
             "expected a pragma error, got {error:?}"
         );
+    }
+
+    #[test]
+    fn dry_run_validates_the_page_without_writing_it() {
+        let fixture = Fixture::with_page(PAGE);
+        let before = std::fs::read_to_string(&fixture.page).unwrap();
+        let outcome = run_one_at(&Fake("new body"), Mode::DryRun, &fixture.root).unwrap();
+        assert_eq!(outcome, Outcome::Printed);
+        assert_eq!(std::fs::read_to_string(&fixture.page).unwrap(), before);
+    }
+
+    #[test]
+    fn every_mode_refuses_a_missing_page() {
+        let fixture = Fixture::without_page();
+        for mode in [Mode::DryRun, Mode::Check, Mode::Write] {
+            let error = run_one_at(&Fake("body"), mode, &fixture.root).unwrap_err();
+            match error {
+                Error::Io { path, .. } => assert_eq!(path, "docs/reference/fake.md"),
+                other => panic!("expected page I/O error in {mode:?}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn every_mode_refuses_missing_duplicate_reversed_and_malformed_pragmas() {
+        let pages = [
+            ("missing", "# Title\n"),
+            (
+                "duplicate",
+                "<!-- Begin auto-generated fake -->\n\nbody\n\n<!-- End auto-generated fake -->\n\n<!-- End auto-generated fake -->\n",
+            ),
+            (
+                "reversed",
+                "<!-- End auto-generated fake -->\n\n<!-- Begin auto-generated fake -->\n",
+            ),
+            (
+                "malformed",
+                "text <!-- Begin auto-generated fake -->\n<!-- End auto-generated fake -->\n",
+            ),
+            (
+                "embedded duplicate begin",
+                "<!-- Begin auto-generated fake -->\n\nbody\n\n<!-- End auto-generated fake -->\ntext <!-- Begin auto-generated fake --> more\n",
+            ),
+            (
+                "embedded duplicate end",
+                "<!-- Begin auto-generated fake -->\n\nbody\n\n<!-- End auto-generated fake -->\ntext <!-- End auto-generated fake --> more\n",
+            ),
+        ];
+
+        for (name, page) in pages {
+            let fixture = Fixture::with_page(page);
+            for mode in [Mode::DryRun, Mode::Check, Mode::Write] {
+                let error = run_one_at(&Fake("body"), mode, &fixture.root).unwrap_err();
+                assert!(
+                    matches!(error, Error::Pragma { .. }),
+                    "{name} page should fail in {mode:?}, got {error:?}"
+                );
+            }
+        }
     }
 
     #[test]

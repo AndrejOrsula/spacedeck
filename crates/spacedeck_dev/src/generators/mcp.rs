@@ -182,8 +182,25 @@ fn render_resources(out: &mut String) -> Result<()> {
     Ok(())
 }
 
+/// How a refused tool call reaches a client.
+///
+/// In the generated block because the page's hand-written half is not edited,
+/// and this is a contract the server's `call_tool` enforces for every tool.
+const REFUSALS: &str = "## Refusals\n\n\
+Every refusal carries a `code` from `errors.md`. An argument that does not deserialize — a \
+missing field, a misspelled one, a value of the wrong type — is a tool result with \
+`isError: true`, the channel the MCP specification gives input validation so a model can correct \
+its call; its text begins `invalid_arguments: ` and names the problem, and it carries no \
+`structuredContent`, which would have to match the tool's `outputSchema`. Every other refusal is \
+a JSON-RPC error whose \
+`data.code` names it (`not_found`, `unknown_host`, `plan_refused`, `unreachable` with `host` and \
+`retryable`, ...). A `job_status` or `list_sessions` listing that reached no host is an `isError` \
+result carrying its own listing with `ok: false` and `code: \"unreachable\"`; a partial answer is \
+`ok: false` without a `code` and is not an error.\n";
+
 /// The table of contents, which is also the answer to "what can this thing do".
 fn render_index(out: &mut String, tools: &[rmcp::model::Tool]) {
+    let _ = writeln!(out, "{REFUSALS}");
     let _ = writeln!(out, "## The tools\n");
     let _ = writeln!(out, "| Tool | Reads or writes | What it does |");
     let _ = writeln!(out, "|------|-----------------|--------------|");
@@ -194,7 +211,7 @@ fn render_index(out: &mut String, tools: &[rmcp::model::Tool]) {
             if read_only(tool) {
                 "read-only"
             } else {
-                "mutating — plan then confirm"
+                "mutating"
             },
             escape(&first_sentence(description(tool))),
             name = tool.name,
@@ -323,7 +340,7 @@ fn render_answer(out: &mut String, tool: &rmcp::model::Tool) -> Result<()> {
             let _ = writeln!(
                 body,
                 "| `{name}` | `{}` | {} |",
-                escape(&type_of(property)),
+                escape(&answer_type_of(&schema, property)),
                 escape(&doc.split_whitespace().collect::<Vec<_>>().join(" ")),
             );
         }
@@ -339,13 +356,7 @@ fn render_answer(out: &mut String, tool: &rmcp::model::Tool) -> Result<()> {
         ));
     }
     if rendered > 1 {
-        // The first shape of a mutating tool is always the gate's, because
-        // that is one of the two things the call means rather than an error.
-        let _ = writeln!(
-            out,
-            "Answers one of these shapes. The plan-then-confirm envelope is one of them: a \
-             mutating call either returns a token to confirm with or the thing itself.\n"
-        );
+        let _ = writeln!(out, "Answers one of these shapes:\n");
     } else {
         let _ = writeln!(out, "Answers:\n");
     }
@@ -408,6 +419,52 @@ fn type_of(schema: &serde_json::Value) -> String {
     }
 }
 
+/// [`type_of`] for an answer field, which may name a definition.
+///
+/// An `Option` of a named enum is `anyOf: [{$ref}, {type: null}]`, and a
+/// plain named enum is a bare `$ref`; both rendered as `object`, so a string
+/// code read as a nested shape. The reference is followed one level into the
+/// document's `$defs`, and a definition that is a set of string constants is
+/// a `string`.
+fn answer_type_of(document: &serde_json::Value, property: &serde_json::Value) -> String {
+    let target = property
+        .get("anyOf")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|choices| {
+            let named: Vec<&serde_json::Value> = choices
+                .iter()
+                .filter(|choice| choice.get("type") != Some(&serde_json::json!("null")))
+                .collect();
+            (named.len() == 1).then(|| named[0])
+        })
+        .unwrap_or(property);
+    if target.get("$ref").is_none() {
+        return type_of(property);
+    }
+    let resolved = resolve(document, target);
+    let constants = |key: &str| {
+        resolved
+            .get(key)
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|choices| {
+                choices.iter().all(|choice| {
+                    choice.is_string()
+                        || choice
+                            .get("const")
+                            .is_some_and(serde_json::Value::is_string)
+                        || choice.get("enum").is_some()
+                })
+            })
+    };
+    if resolved.get("type").is_some() {
+        type_of(resolved)
+    } else if constants("enum") || constants("oneOf") {
+        "string".to_owned()
+    } else {
+        "object".to_owned()
+    }
+}
+
 /// Renders `array` as `array of <item>`, which is the part a caller needs.
 fn with_items(schema: &serde_json::Value, name: &str) -> String {
     if name != "array" {
@@ -449,6 +506,19 @@ fn escape(text: &str) -> String {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_named_string_enum_answer_field_is_a_string() {
+        let document = serde_json::json!({
+            "$defs": {"ErrorCode": {"type": "string", "enum": ["unreachable"]},
+                      "Status": {"oneOf": [{"const": "ok"}, {"const": "failed"}]}},
+        });
+        let optional =
+            serde_json::json!({"anyOf": [{"$ref": "#/$defs/ErrorCode"}, {"type": "null"}]});
+        assert_eq!(answer_type_of(&document, &optional), "string");
+        let bare = serde_json::json!({"$ref": "#/$defs/Status"});
+        assert_eq!(answer_type_of(&document, &bare), "string");
+    }
 
     #[test]
     fn every_tool_and_argument_is_documented() {
@@ -508,6 +578,10 @@ mod tests {
             if line.starts_with("| [`run`]") || line.starts_with("| [`submit`]") {
                 assert!(line.contains("mutating"), "{line}");
             }
+            if line.starts_with("| [`watch_heartbeat`]") || line.starts_with("| [`watch_stop`]") {
+                assert!(line.contains("mutating"), "{line}");
+                assert!(!line.contains("plan then confirm"), "{line}");
+            }
             if line.starts_with("| [`fleet_status`]") {
                 assert!(line.contains("read-only"), "{line}");
             }
@@ -520,14 +594,10 @@ mod tests {
         // those breaks would end the table at the first one.
         let page = McpReference.render().unwrap();
         let rows = page.lines().filter(|line| line.starts_with("| [`")).count();
-        // A count rather than a list, so adding a tool is one number and
-        // forgetting to add one is a failure. The catalog is the MCP spec's, and the
-        // most recent entries closed the parity gap that page named: an agent
-        // could not ask whether a host can run jobs, could not get back to a
-        // drain it lost, could not see or withdraw a plan it had issued, and
-        // then could not read the ledger, ask which cards had been idle,
-        // wake a host that was off, or run a record again.
-        assert_eq!(rows, 23, "one row per tool, each on its own line:\n{page}");
+        // The original 23 tools, four watch controls, four workflow tools,
+        // and the read-only `ping`. Each catalog addition must remain
+        // a complete row rather than being hidden by a multiline description.
+        assert_eq!(rows, 32, "one row per tool, each on its own line:\n{page}");
         assert_eq!(
             first_sentence("Placement candidates.\nNamed for capacity. Because."),
             "Placement candidates."

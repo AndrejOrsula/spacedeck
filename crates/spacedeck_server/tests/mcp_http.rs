@@ -20,10 +20,37 @@ use rmcp::ClientServiceExt as _;
 use spacedeck::audit::AuditLog;
 use spacedeck::plan::PlanStore;
 use spacedeck::ssh::SshTransport;
+use spacedeck::transport::{BoxFuture, ExecOutcome, Transport, TransportError};
 use spacedeck::Inventory;
 use spacedeck_server::Spacedeck;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 const TOKEN: &str = "correct-horse-battery-staple";
+
+#[derive(Clone)]
+struct CountingTransport {
+    calls: Arc<AtomicUsize>,
+}
+
+impl Transport for CountingTransport {
+    fn exec<'a>(
+        &'a self,
+        _host: &'a spacedeck::Host,
+        _command: &'a str,
+        _stdin: Option<&'a [u8]>,
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {
+            Ok(ExecOutcome {
+                exit: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+                truncated: false,
+            })
+        })
+    }
+}
 
 /// The token the phone gets.
 const READONLY: &str = "read-only-and-nothing-else";
@@ -71,6 +98,37 @@ async fn served(name: &str) -> (String, std::path::PathBuf, tokio::task::JoinHan
         let _ = axum::serve(listener, router).await;
     });
     (format!("http://{bound}/mcp"), audit, server)
+}
+
+fn counting_deck(name: &str) -> (Spacedeck, Arc<AtomicUsize>) {
+    let (config, inventory) = Inventory::from_toml(INVENTORY).unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "spacedeck-mcp-http-expired-{}-{name}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let transport = CountingTransport {
+        calls: Arc::clone(&calls),
+    };
+    let deck = Spacedeck::new_with_transport(
+        config,
+        inventory,
+        Arc::new(transport),
+        PlanStore::at(dir),
+        None,
+        None,
+        None,
+    );
+    (deck, calls)
+}
+
+fn expire_plan(deck: &Spacedeck, token: &str) {
+    let path = deck.plans().path().join(format!("{token}.json"));
+    let mut stored: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("the preview stored a plan")).unwrap();
+    stored["expires_at"] = serde_json::json!(0);
+    std::fs::write(path, serde_json::to_vec(&stored).unwrap()).unwrap();
 }
 
 /// A client over the streamable-HTTP transport, carrying a bearer token.
@@ -128,8 +186,16 @@ async fn the_streamable_http_face_serves_the_same_catalog() {
     assert_eq!(info.protocol_version, ProtocolVersion::V_2026_07_28);
 
     let tools = client.list_all_tools().await.unwrap();
-    assert_eq!(tools.len(), 23, "the same twenty-three tools as over stdio");
+    assert_eq!(tools.len(), 32, "the same thirty-two tools as over stdio");
     assert!(tools.iter().any(|t| t.name == "run"));
+    for name in [
+        "workflow_query",
+        "workflow_control",
+        "workflow_submit",
+        "workflow_copy",
+    ] {
+        assert!(tools.iter().any(|tool| tool.name == name), "{name}");
+    }
 
     // Asked twice, answered in the same order: a client is allowed to cache
     // this, and an order that wobbles makes a cache a source of surprises.
@@ -201,6 +267,47 @@ async fn a_wide_run_over_http_is_answered_with_a_plan_and_recorded_as_one() {
     assert_eq!(record["client"]["protocol"], "2026-07-28", "{record}");
     assert_eq!(record["client"]["name"], "rmcp", "{record}");
 
+    server.abort();
+}
+
+#[tokio::test]
+async fn an_expired_mcp_http_plan_is_refused_before_transport() {
+    let (deck, calls) = counting_deck("mcp");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bound = listener.local_addr().unwrap();
+    let router = spacedeck_server::http::router(deck.clone(), TOKEN.to_owned());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let uri = format!("http://{bound}/mcp");
+    let client = connect(&uri, Some(TOKEN)).await.expect("the handshake");
+
+    let mut arguments = serde_json::Map::new();
+    arguments.insert("hosts".to_owned(), serde_json::json!("@work"));
+    arguments.insert("command".to_owned(), serde_json::json!(["true"]));
+    let preview = client
+        .call_tool(CallToolRequestParams::new("run").with_arguments(arguments.clone()))
+        .await
+        .unwrap();
+    let body = serde_json::to_value(&preview.structured_content).unwrap();
+    let token = body["plan_token"].as_str().expect("a plan token");
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "planning reached a host");
+
+    // Expiry is private plan metadata, independent of the HMAC binding. This
+    // simulates time passing without sleeping through the fifteen-minute TTL.
+    expire_plan(&deck, token);
+    arguments.insert("plan_token".to_owned(), serde_json::json!(token));
+    let refused = client
+        .call_tool(CallToolRequestParams::new("run").with_arguments(arguments))
+        .await
+        .expect_err("an expired approval is refused");
+    assert!(refused.to_string().contains("expired"), "{refused}");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "an expired approval reached the target transport"
+    );
+    client.cancel().await.ok();
     server.abort();
 }
 
@@ -284,6 +391,19 @@ async fn the_read_only_token_calls_a_read_only_tool_and_no_other() {
     let text = format!("{refused:?}");
     assert!(text.contains("read-only token"), "{text}");
 
+    // Workflow control is mutating even when the request is incomplete: the
+    // readonly rail rejects it before argument validation or the target path.
+    let mut workflow_arguments = serde_json::Map::new();
+    workflow_arguments.insert("action".to_owned(), serde_json::json!("acquire"));
+    workflow_arguments.insert("host".to_owned(), serde_json::json!("h1"));
+    let workflow_refused = client
+        .call_tool(
+            CallToolRequestParams::new("workflow_control").with_arguments(workflow_arguments),
+        )
+        .await;
+    let workflow_text = format!("{workflow_refused:?}");
+    assert!(workflow_text.contains("read-only token"), "{workflow_text}");
+
     client.cancel().await.ok();
     assert!(
         records(&audit).is_empty(),
@@ -291,5 +411,140 @@ async fn the_read_only_token_calls_a_read_only_tool_and_no_other() {
         records(&audit)
     );
 
+    server.abort();
+}
+
+/// Sends one raw `POST /mcp` with the given `Host` and bearer token and
+/// returns the response's status code.
+///
+/// Raw on purpose: the rmcp client derives `Host` from the URI it dials, and
+/// the address a tailnet peer dials is not one a test on loopback can reach.
+async fn mcp_status_with_host(uri: &str, host: &str, token: Option<&str>) -> u16 {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let authority = uri
+        .strip_prefix("http://")
+        .and_then(|rest| rest.strip_suffix("/mcp"))
+        .expect("an http://<addr>/mcp uri");
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "host-test", "version": "0.0.1"}
+        }
+    })
+    .to_string();
+    let authorization = token
+        .map(|token| format!("Authorization: Bearer {token}\r\n"))
+        .unwrap_or_default();
+    let request = format!(
+        "POST /mcp HTTP/1.1\r\nHost: {host}\r\n{authorization}Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let mut stream = tokio::net::TcpStream::connect(authority).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut head = [0_u8; 12];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        stream.read_exact(&mut head),
+    )
+    .await
+    .expect("the server answered in time")
+    .unwrap();
+    let line = std::str::from_utf8(&head).unwrap();
+    line[9..12].parse().unwrap()
+}
+
+/// The documented deployment is a tailnet address or a `MagicDNS` name, and a
+/// client dialling either sends that as its `Host`. rmcp's default
+/// allowlist admits only loopback names, so `/mcp` answered 403 to exactly the
+/// peers it exists for while the REST routes beside it answered 200. The token
+/// is still what decides: the same request without it is 401.
+#[tokio::test]
+async fn the_mcp_endpoint_answers_at_a_tailnet_host_and_still_needs_the_token() {
+    let (uri, _audit, server) = served("tailnet-host").await;
+    let port = uri
+        .rsplit(':')
+        .next()
+        .and_then(|rest| rest.strip_suffix("/mcp"))
+        .unwrap()
+        .to_owned();
+    for host in [
+        format!("100.101.102.103:{port}"),
+        format!("edge.tail1234.ts.net:{port}"),
+        format!("127.0.0.1:{port}"),
+    ] {
+        assert_eq!(
+            mcp_status_with_host(&uri, &host, Some(TOKEN)).await,
+            200,
+            "Host: {host} with the token"
+        );
+        assert_eq!(
+            mcp_status_with_host(&uri, &host, None).await,
+            401,
+            "Host: {host} without a token"
+        );
+    }
+    server.abort();
+}
+
+/// Over the transport a remote agent uses: every published
+/// `outputSchema` is an object at its root, and an argument that does not
+/// deserialize is an `isError` tool result — the channel the MCP specification
+/// gives input validation, so a model can correct its call — whose text
+/// begins with `invalid_arguments`.
+#[tokio::test]
+async fn the_remote_catalog_and_its_refusals_are_machine_readable() {
+    let (uri, _audit, server) = served("machine-readable").await;
+    let client = connect(&uri, Some(TOKEN)).await.expect("the handshake");
+    for tool in client.list_all_tools().await.unwrap() {
+        if let Some(schema) = tool.output_schema.as_ref() {
+            assert_eq!(
+                schema.get("type"),
+                Some(&serde_json::json!("object")),
+                "{}",
+                tool.name
+            );
+        }
+    }
+    let refused = client
+        .call_tool(
+            CallToolRequestParams::new("history").with_arguments(
+                serde_json::json!({"limit": -1})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .await
+        .expect("an argument refusal is a tool execution error");
+    assert_eq!(refused.is_error, Some(true), "{refused:?}");
+    assert!(refused.structured_content.is_none(), "{refused:?}");
+    assert!(
+        format!("{:?}", refused.content).contains("invalid_arguments: "),
+        "{refused:?}"
+    );
+    // `on`, the command line's spelling of `hosts`, is listed in the schema of
+    // every read tool that takes `hosts`, not accepted silently (REV2-S3).
+    for tool in client.list_all_tools().await.unwrap() {
+        let properties = tool.input_schema.get("properties");
+        let takes_hosts = properties.and_then(|p| p.get("hosts")).is_some();
+        let read_only = tool
+            .annotations
+            .as_ref()
+            .and_then(|annotations| annotations.read_only_hint)
+            .unwrap_or(false);
+        if takes_hosts && read_only {
+            assert!(
+                properties.and_then(|p| p.get("on")).is_some(),
+                "{} accepts `on` without listing it",
+                tool.name
+            );
+        }
+    }
+    client.cancel().await.ok();
     server.abort();
 }

@@ -19,6 +19,8 @@ crate-type = ["cdylib", "rlib"]
 # No `native`: this is the types-only core plus the HTTP data source, which is
 # the whole point of the feature split.
 spacedeck_tui = { workspace = true, features = ["http"] }
+spacedeck.workspace = true
+futures.workspace = true
 # Linked, not called: `critical-section` is a link-time dependency of the
 # embedded-style crates under Ratzilla, and without an implementation selected
 # here the wasm build fails at the link step with three undefined symbols and
@@ -31,7 +33,9 @@ wasm-bindgen-futures.workspace = true
 # `Performance` is named here rather than inherited from another crate's
 # feature selection: this crate calls `performance()` itself, for the e-ink
 # repaint throttle and for the wall clock the job table's age column needs.
-web-sys = { workspace = true, features = ["Storage", "Window", "Location", "History", "console", "Performance"] }
+# `KeyboardEvent` and `Element` likewise, for the key guard that reads Meta and
+# the event target; `KeyboardEventInit` is how its test builds a key press.
+web-sys = { workspace = true, features = ["Storage", "Window", "Location", "History", "console", "Performance", "HtmlTextAreaElement", "KeyboardEvent", "KeyboardEventInit", "Element"] }
 
 [dev-dependencies]
 # The cockpit's tests run in a real browser: `localStorage`, `location` and

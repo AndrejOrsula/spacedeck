@@ -23,6 +23,7 @@
 
 use std::collections::BTreeMap;
 
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "system")]
@@ -84,6 +85,58 @@ echo "path=$PATH"
 echo "home=$HOME"
 "#;
 
+/// Encodes a script in a command whose decoder choice is made on the target.
+///
+/// The capability probe cannot use [`Capabilities::wire_command`]: that is the
+/// answer the probe is trying to learn. This bootstrap tries both spellings
+/// used by the supported userlands inside a fixed `sh -c` body. The encoded
+/// payload contains only base64 characters, and the fixed body is single-quoted
+/// by the caller's login shell, so fish and other non-POSIX login shells cannot
+/// reinterpret the script.
+#[must_use]
+pub fn bootstrap_wire_command(script: &str) -> String {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(script.as_bytes());
+    format!(
+        "env {}={} sh -c '{}'",
+        crate::render::SCRIPT_ENV_VAR,
+        encoded,
+        BOOTSTRAP_DECODE_AND_RUN
+    )
+}
+
+/// Fixed decoder selection and execution body for [`bootstrap_wire_command`].
+///
+/// `base64 -d` is the GNU and `BusyBox` spelling; `base64 -D` is the BSD and
+/// macOS spelling. The first command's status controls the fallback, so a
+/// missing decoder or an invalid payload cannot be mistaken for a successful
+/// empty script. The script is evaluated rather than piped to `sh`, leaving
+/// stdin available for the operation's actual input and secret channel.
+const BOOTSTRAP_DECODE_AND_RUN: &str = r#"if __sd_script=$(printf %s "$SPACEDECK_SCRIPT_B64" | base64 -d 2>/dev/null); then
+  eval "$__sd_script"
+else
+  __sd_script=$(printf %s "$SPACEDECK_SCRIPT_B64" | base64 -D 2>/dev/null) || exit 127
+  eval "$__sd_script"
+fi"#;
+
+/// Why a host without `python3` is [`JobSupport::Degraded`].
+///
+/// The process-group liveness probe that every job poll runs on the target is
+/// a `python3` one-liner; when it cannot run, the probe answers `unknown`, and
+/// an `unknown` answer is never turned into `exited` or `lost`. While a job is
+/// running, every poll therefore reports
+/// `poll_unavailable reason=process_group_liveness_unknown`. Natural
+/// completion and a graceful cancel still resolve, because the in-group
+/// controller publishes its terminal state without the probe; what never
+/// resolves is a KILL-escalated cancel, a lost controller, or a legacy record
+/// without one, all of which only end on the probe's positive `absent`.
+/// Launching is unaffected, so this is a status-truth degradation rather than
+/// a refusal.
+pub const PYTHON3_LIVENESS_WARNING: &str = "no python3: the job liveness probe needs it, so \
+     every poll of a running job reports process_group_liveness_unknown; natural completion \
+     and a graceful cancel still resolve through the controller, but a KILL-escalated cancel, \
+     a lost controller, or a legacy record never reaches a terminal status; this host also \
+     cannot relay a wake-on-LAN packet";
+
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 /// Whether a host can carry detached jobs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +145,13 @@ pub enum JobSupport {
     /// The full two-session launch recipe works here.
     Supported,
     /// Jobs work, but with a weaker guarantee that `--plan` must state.
+    ///
+    /// Two findings land here: `setsid` without `--wait` (the supervisor waits
+    /// on the payload's own readiness signal), and a host without `python3`
+    /// (the launch works, but the liveness probe cannot run: every poll of a
+    /// running job is unavailable, and only the controller's own terminal
+    /// state — natural completion or a graceful cancel — still resolves;
+    /// see [`PYTHON3_LIVENESS_WARNING`]).
     Degraded,
     /// Detached jobs are refused by default.
     ///
@@ -253,32 +313,92 @@ impl Capabilities {
         }
     }
 
-    /// Whether this host can carry detached jobs, and how well.
+    /// The finding that makes this host [`JobSupport::Unsupported`], if any.
+    ///
+    /// This is the single place the unsupported branches are decided, and
+    /// [`Self::job_support`] asks it first, so the reason a refusal names is
+    /// always the finding that produced the verdict. [`Self::warnings`] cannot
+    /// serve for that: it orders findings for an operator reading a report (the
+    /// GPU tool first), and it also carries degraded and unrelated findings,
+    /// so its first entry named an unreadable GPU tool as the reason a host
+    /// without `setsid` could not carry jobs.
+    ///
+    /// The text is the finding and its consequence for jobs only. It does not
+    /// say what still works, because [`crate::jobs::JobClientError::JobsUnsupported`]
+    /// already says so around it.
     #[must_use]
-    pub fn job_support(&self) -> JobSupport {
-        if !self.has_setsid || !self.has_proc {
-            return JobSupport::Unsupported;
+    pub fn job_unsupported_reason(&self) -> Option<&'static str> {
+        if !self.has_setsid {
+            return Some(
+                "no setsid, so the supervisor cannot take a second session; `run` is refused \
+                 here too, because every run is supervised and supervision needs setsid",
+            );
+        }
+        if !self.has_proc {
+            return Some(
+                "no /proc, so liveness cannot be established and a job could not be \
+                 distinguished from a vanished one",
+            );
         }
         // logind reaping is not a "works with caveats" case: without lingering
         // the job simply dies at disconnect.
         if self.kill_user_processes == Some(true) && !self.lingering {
+            return Some(
+                "logind kills user processes at logout and lingering is off, so a detached \
+                 job dies at disconnect; run `loginctl enable-linger` on this host",
+            );
+        }
+        None
+    }
+
+    /// Whether this host can carry detached jobs, and how well.
+    #[must_use]
+    pub fn job_support(&self) -> JobSupport {
+        if self.job_unsupported_reason().is_some() {
             return JobSupport::Unsupported;
         }
         if !self.setsid_wait {
+            return JobSupport::Degraded;
+        }
+        // The launch still works without python3; what breaks is the answer.
+        // The liveness probe every poll runs is a python3 one-liner, and when
+        // it cannot run the probe reports `unknown`, so every poll of a running
+        // job is unavailable and only the controller's own terminal state can
+        // end it. That is a status-truth degradation, not a launch refusal, so
+        // it is `Degraded` rather than `Unsupported`.
+        if self.lacks("python3") {
             return JobSupport::Degraded;
         }
         JobSupport::Supported
     }
 
     /// A [`WireCommand`] using this host's own `base64` spelling.
+    ///
+    /// This compatibility method retains the historical GNU fallback when a
+    /// capability record is absent or malformed. New operation paths should
+    /// use [`Self::wire_command_if_supported`] so an unrecognised answer is
+    /// refused before rendering a command for a host.
     #[must_use]
     pub fn wire_command(&self) -> WireCommand {
-        match &self.base64_decode_flag {
-            Some(flag) => WireCommand {
-                decoder: vec!["base64".to_owned(), flag.clone()],
-            },
-            None => WireCommand::default(),
+        self.wire_command_if_supported().unwrap_or_default()
+    }
+
+    /// Returns the wire decoder only when the probe measured a supported
+    /// spelling.
+    ///
+    /// [`Self::wire_command`] remains as a compatibility API for callers that
+    /// intentionally retain the default fallback. Operations that send a
+    /// command to a probed host must use this checked form so a host reporting
+    /// `base64=none` is refused before a command is rendered.
+    #[must_use]
+    pub fn wire_command_if_supported(&self) -> Option<WireCommand> {
+        let flag = self.base64_decode_flag.as_deref()?;
+        if !matches!(flag, "-d" | "-D") {
+            return None;
         }
+        Some(WireCommand {
+            decoder: vec!["base64".to_owned(), flag.to_owned()],
+        })
     }
 
     /// Everything an operator should be told about this host.
@@ -301,17 +421,18 @@ impl Capabilities {
                 ));
             }
         }
-        if self.base64_decode_flag.is_none() {
+        if self.wire_command_if_supported().is_none() {
             out.push(
-                "no working base64 decoder: spacedeck cannot deliver a script to this host at all"
+                "no recognised base64 decoder: spacedeck cannot deliver a script to this host at all"
                     .to_owned(),
             );
         }
         if !self.has_setsid {
             out.push(
                 "no setsid: jobs are unsupported here, and no flag opens that — a cancel \
-                 without a second session would destroy the job's own status writer. run, \
-                 ping, status and sync still work"
+                 without a second session would destroy the job's own status writer. `run` is \
+                 refused here too, before the command starts, because every run is supervised \
+                 and supervision needs setsid. ping, status and sync still work"
                     .to_owned(),
             );
         }
@@ -328,6 +449,9 @@ impl Capabilities {
                  from a vanished one"
                     .to_owned(),
             );
+        }
+        if self.lacks("python3") {
+            out.push(PYTHON3_LIVENESS_WARNING.to_owned());
         }
         if self.kill_user_processes == Some(true) && !self.lingering {
             out.push(
@@ -430,29 +554,18 @@ pub fn looks_shared(fstype: Option<&str>, device: Option<&str>) -> bool {
 /// pretending otherwise would cache a wrong answer.
 #[cfg(feature = "system")]
 pub async fn probe(transport: &dyn Transport, host: &Host) -> Result<Capabilities, TransportError> {
-    // The probe itself is delivered with the default decoder, because its whole
-    // purpose is to discover which decoder this host has. If that fails, the
-    // BSD spelling is tried once before giving up.
-    let attempts = [
-        WireCommand::default(),
-        WireCommand {
-            decoder: vec!["base64".to_owned(), "-D".to_owned()],
-        },
-    ];
-    let mut last: Option<TransportError> = None;
-    for wire in attempts {
-        match transport.exec(host, &wire.render(PROBE_SCRIPT), None).await {
-            Ok(out) if out.stdout.contains("uname=") => {
-                return Ok(Capabilities::parse(&out.stdout))
-            }
-            Ok(_) => {}
-            Err(e) => last = Some(e),
-        }
+    // The bootstrap chooses the decoder before the probe runs. It must not use
+    // `Capabilities::wire_command`, because that would depend on the answer it
+    // is trying to obtain and would fail on every BSD target.
+    let command = bootstrap_wire_command(PROBE_SCRIPT);
+    match transport.exec(host, &command, None).await {
+        Ok(out) if out.stdout.contains("uname=") => Ok(Capabilities::parse(&out.stdout)),
+        Ok(_) => Err(TransportError::ExecFailed {
+            host: host.name.clone(),
+            message: "the capability probe produced no recognisable output".to_owned(),
+        }),
+        Err(error) => Err(error),
     }
-    Err(last.unwrap_or_else(|| TransportError::ExecFailed {
-        host: host.name.clone(),
-        message: "the capability probe produced no recognisable output".to_owned(),
-    }))
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -647,6 +760,26 @@ home=/home/user
     }
 
     #[test]
+    fn the_no_setsid_warning_does_not_promise_run() {
+        // Every face supervises a run and the supervision wrapper
+        // refuses with `reason=no_setsid` before the payload starts, so a
+        // warning that told the operator `run` still works sent them straight
+        // into that refusal.
+        let c = Capabilities::parse(MACOS);
+        let warning = c
+            .warnings()
+            .into_iter()
+            .find(|w| w.contains("no setsid"))
+            .expect("no setsid warning");
+        assert!(!warning.contains("run, ping"), "{warning}");
+        assert!(warning.contains("`run` is refused here"), "{warning}");
+        assert!(
+            warning.contains("ping, status and sync still work"),
+            "{warning}"
+        );
+    }
+
+    #[test]
     fn the_coreutils_spelling_is_read_from_the_host_not_assumed() {
         let c = Capabilities::parse(MACOS);
         assert_eq!(c.base64_decode_flag.as_deref(), Some("-D"));
@@ -655,6 +788,55 @@ home=/home/user
             Some(["shasum".to_owned(), "-a".to_owned(), "256".to_owned()].as_slice())
         );
         assert_eq!(c.wire_command().decoder, ["base64", "-D"]);
+        assert_eq!(
+            c.wire_command_if_supported()
+                .expect("the measured BSD decoder is usable")
+                .decoder,
+            ["base64", "-D"]
+        );
+        assert!(Capabilities::parse("base64=none")
+            .wire_command_if_supported()
+            .is_none());
+        assert!(Capabilities::parse("base64=untrusted")
+            .wire_command_if_supported()
+            .is_none());
+        assert!(Capabilities::parse("base64=untrusted")
+            .warnings()
+            .iter()
+            .any(|warning| warning.contains("no recognised base64 decoder")));
+        assert_eq!(
+            Capabilities::parse("base64=untrusted")
+                .wire_command()
+                .decoder,
+            ["base64", "-d"]
+        );
+    }
+
+    #[test]
+    fn capability_probe_bootstrap_selects_a_decoder_before_running_the_script() {
+        let command = bootstrap_wire_command("printf '%s' \"stdin:$(cat)\"");
+        assert!(command.contains("base64 -d"));
+        assert!(command.contains("base64 -D"));
+        assert!(command.contains("sh -c '"));
+        // Run through a real shell with stdin. The bootstrap must leave stdin
+        // for the decoded script; piping the payload to `sh` would consume it.
+        let output = std::process::Command::new("sh")
+            .args(["-c", &command])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                use std::io::Write;
+                child
+                    .stdin
+                    .take()
+                    .expect("stdin pipe")
+                    .write_all(b"payload")?;
+                child.wait_with_output()
+            })
+            .expect("portable bootstrap shell");
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"stdin:payload");
     }
 
     #[test]
@@ -698,6 +880,35 @@ home=/home/user
         let text = "setsid=yes\nsetsid_wait=no\nproc=yes\nbase64=-d\n";
         let c = Capabilities::parse(text);
         assert_eq!(c.job_support(), JobSupport::Degraded);
+    }
+
+    /// The launch recipe does not need `python3`, but the liveness probe does:
+    /// without it every poll reports `unknown` and no job here ever reaches a
+    /// terminal status. That is a degradation of the answer, not of the
+    /// launch, so the host is `Degraded` with the reason named — and an older
+    /// probe that never asked about `python3` is not mistaken for a "no".
+    #[test]
+    fn a_host_without_python3_is_degraded_and_names_the_liveness_probe() {
+        let c = Capabilities::parse(&format!("{LINUX}has_python3=no\n"));
+        assert!(c.has_setsid && c.setsid_wait && c.has_proc);
+        assert_eq!(c.job_support(), JobSupport::Degraded);
+        let warnings = c.warnings();
+        assert!(
+            warnings.iter().any(|w| w == PYTHON3_LIVENESS_WARNING),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("liveness probe") && w.contains("python3")),
+            "{warnings:?}"
+        );
+
+        let with = Capabilities::parse(&format!("{LINUX}has_python3=yes\n"));
+        assert_eq!(with.job_support(), JobSupport::Supported);
+        let older = Capabilities::parse(LINUX);
+        assert_eq!(older.job_support(), JobSupport::Supported);
+        assert!(!older.warnings().iter().any(|w| w.contains("python3")));
     }
 
     #[test]

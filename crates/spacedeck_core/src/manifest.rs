@@ -472,6 +472,24 @@ impl Manifest {
         })
     }
 
+    /// Computes the fingerprint of this effective manifest.
+    ///
+    /// TOML serialization is deterministic for the ordered maps used by the
+    /// manifest, so the same parsed and overridden document has one identity
+    /// across submit faces. The fingerprint is metadata only; callers include
+    /// effective scheduler options with [`crate::token::fingerprint_fields`]
+    /// when those options are part of replay identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManifestError::Parse`] if the manifest cannot be serialized.
+    pub fn effective_fingerprint(&self) -> Result<String, ManifestError> {
+        let canonical = toml::to_string(self).map_err(|e| ManifestError::Parse {
+            message: format!("could not serialize manifest for fingerprint: {e}"),
+        })?;
+        Ok(crate::token::fingerprint(canonical.as_bytes()))
+    }
+
     /// Checks everything that can be checked without an inventory.
     ///
     /// Called by [`Self::expand`], and separately by `submit --plan` so a

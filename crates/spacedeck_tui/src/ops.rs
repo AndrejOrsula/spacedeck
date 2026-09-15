@@ -31,6 +31,8 @@ pub struct JobRow {
     pub tag: Option<String>,
     /// The manifest it came from.
     pub manifest: Option<String>,
+    /// The gang it belongs to, when the manifest admitted one.
+    pub gang: Option<String>,
     /// Where it is in its life.
     pub status: JobStatus,
 }
@@ -117,6 +119,32 @@ pub struct PlanRow {
 /// short enough that a card freed twenty minutes ago is visible as free.
 pub const IDLE_WINDOW_MS: u64 = 60 * 60 * 1000;
 
+/// Rows read from a local state file, with the lines that could not be read.
+///
+/// A damaged audit trail or ledger is not an empty one: the count is
+/// carried beside the rows so every face can say how much the rows rest on.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Counted<T> {
+    /// What parsed.
+    pub rows: Vec<T>,
+    /// Non-empty lines that were malformed or of an unsupported schema.
+    pub skipped: usize,
+}
+
+impl<T> Counted<T> {
+    /// Rows from a file every line of which parsed.
+    #[must_use]
+    pub fn complete(rows: Vec<T>) -> Self {
+        Self { rows, skipped: 0 }
+    }
+}
+
+impl<T> Default for Counted<T> {
+    fn default() -> Self {
+        Self::complete(Vec::new())
+    }
+}
+
 /// One line of the ledger's totals.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LedgerRow {
@@ -180,6 +208,15 @@ pub struct JobDetail {
     pub argv: Vec<String>,
     /// Anything else worth showing, as label and value.
     pub extra: Vec<(String, String)>,
+    /// The lifecycle journal, in file order.
+    ///
+    /// Diagnostic only: `status`, `exit` and `result_line` stay the truth.
+    /// Defaulted on decode so a server that predates the field still answers.
+    #[serde(default)]
+    pub events: Vec<spacedeck::job::LifecycleEvent>,
+    /// Journal lines nothing could read.
+    #[serde(default)]
+    pub events_skipped: usize,
 }
 
 /// A slice of a job's log, plus where to read from next.
@@ -246,10 +283,539 @@ pub enum RunAnswer {
     NeedsConfirmation {
         /// The token that authorises exactly this call, once.
         token: String,
+        /// Unix seconds after which the token is refused.
+        expires_at: u64,
         /// The line a person reads before approving.
         summary: String,
     },
 }
+
+/// Where a submit manifest comes from.
+///
+/// A native picker supplies a file reference; a browser supplies the bytes it
+/// selected or edited.  Keeping the two cases distinct prevents an HTTP face
+/// from accidentally treating an operator's path as a path on the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManifestInput {
+    /// A file selected from the native manifest directories.
+    File(String),
+    /// Manifest TOML already held by the caller.
+    Text(String),
+}
+
+impl ManifestInput {
+    /// A native file reference.
+    #[must_use]
+    pub fn file(path: impl Into<String>) -> Self {
+        Self::File(path.into())
+    }
+
+    /// Inline manifest text.
+    #[must_use]
+    pub fn text(text: impl Into<String>) -> Self {
+        Self::Text(text.into())
+    }
+}
+
+/// The canonical request for submitting a manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubmitRequest {
+    /// File reference or inline manifest text.
+    pub manifest: ManifestInput,
+    /// Fleet-wide idempotency token.
+    pub idempotency_token: String,
+    /// Optional host-set narrowing.
+    pub on: Option<String>,
+    /// Whether to keep placing until every job is done.
+    pub drain: bool,
+    /// Ask for a preview and approval token without executing.
+    pub plan_only: bool,
+    /// Token returned by a previous plan.
+    pub plan_token: Option<String>,
+    /// Native file content identity captured during planning.
+    ///
+    /// This remains in the in-memory request and never crosses the wire.  A
+    /// changed file therefore cannot silently confirm an old preview.
+    pub content_identity: Option<String>,
+}
+
+impl SubmitRequest {
+    /// Builds a request for an inline manifest.
+    #[must_use]
+    pub fn text(manifest: impl Into<String>, idempotency_token: impl Into<String>) -> Self {
+        Self {
+            manifest: ManifestInput::Text(manifest.into()),
+            idempotency_token: idempotency_token.into(),
+            on: None,
+            drain: false,
+            plan_only: false,
+            plan_token: None,
+            content_identity: None,
+        }
+    }
+
+    /// Builds a request for a native manifest file.
+    #[must_use]
+    pub fn file(path: impl Into<String>, idempotency_token: impl Into<String>) -> Self {
+        Self {
+            manifest: ManifestInput::File(path.into()),
+            idempotency_token: idempotency_token.into(),
+            on: None,
+            drain: false,
+            plan_only: false,
+            plan_token: None,
+            content_identity: None,
+        }
+    }
+}
+
+/// The canonical request for resuming a stored manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumeRequest {
+    /// Manifest identity.
+    pub manifest_id: String,
+    /// Optional search or candidate host-set narrowing.
+    pub on: Option<String>,
+    /// Ask for a preview and approval token without executing.
+    pub plan_only: bool,
+    /// Token returned by a previous plan.
+    pub plan_token: Option<String>,
+}
+
+impl ResumeRequest {
+    /// Builds a resume request.
+    #[must_use]
+    pub fn new(manifest_id: impl Into<String>) -> Self {
+        Self {
+            manifest_id: manifest_id.into(),
+            on: None,
+            plan_only: false,
+            plan_token: None,
+        }
+    }
+}
+
+/// The canonical request for running a sync profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncRequest {
+    /// Profile name.
+    pub profile: String,
+    /// Optional narrowing intersected with the profile endpoint.
+    pub on: Option<String>,
+    /// Ask for a preview and approval token without transferring.
+    pub plan_only: bool,
+    /// Token returned by a previous plan.
+    pub plan_token: Option<String>,
+}
+
+impl SyncRequest {
+    /// Builds a sync request.
+    #[must_use]
+    pub fn new(profile: impl Into<String>) -> Self {
+        Self {
+            profile: profile.into(),
+            on: None,
+            plan_only: false,
+            plan_token: None,
+        }
+    }
+}
+
+/// A safe plan returned before a mutation executes.
+///
+/// `request` is the exact canonical request the caller must retain for
+/// confirmation.  The server's summary and host names are the only public
+/// preview; raw manifest and environment values do not belong here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan<R> {
+    /// One-shot confirmation token, backed by the native or server plan store.
+    pub token: String,
+    /// Unix seconds after which the plan store refuses the token.
+    pub expires_at: u64,
+    /// Operation name.
+    pub action: String,
+    /// Safe human-readable preview.
+    pub summary: String,
+    /// Resolved host names.
+    pub hosts: Vec<String>,
+    /// Confirmation instruction.
+    pub next_step: String,
+    /// Canonical request to send on confirmation.
+    pub request: R,
+}
+
+impl<R> Plan<R> {
+    /// Whether this is a server-issued one-shot token.
+    #[must_use]
+    pub fn has_token(&self) -> bool {
+        !self.token.is_empty()
+    }
+
+    /// The safe preview text.
+    #[must_use]
+    pub fn preview(&self) -> &str {
+        &self.summary
+    }
+
+    /// The canonical request retained for confirmation.
+    #[must_use]
+    pub fn canonical_request(&self) -> &R {
+        &self.request
+    }
+}
+
+/// A mutation either asks for confirmation or returns its typed result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Gated<T, R> {
+    /// No workload side effect occurred; retain this plan and request.
+    Plan(Plan<R>),
+    /// The mutation completed.
+    Completed(T),
+}
+
+/// The canonical request for cancelling one job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CancelRequest {
+    /// Job identity as accepted by the server route.
+    pub job: String,
+    /// Ask for a preview and approval token without signalling anything.
+    pub plan_only: bool,
+    /// Token returned by a previous plan.
+    pub plan_token: Option<String>,
+}
+
+impl CancelRequest {
+    /// Builds a request for one job selector.
+    #[must_use]
+    pub fn new(job: impl Into<String>) -> Self {
+        Self {
+            job: job.into(),
+            plan_only: false,
+            plan_token: None,
+        }
+    }
+}
+
+/// One job the cancel operation signalled.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CancelledJob {
+    /// Host where the job was found.
+    pub host: String,
+    /// Job identity.
+    pub job_id: String,
+    /// Target-side cancellation outcome.
+    pub outcome: String,
+}
+
+/// One host a cancel could not ask, so a job it names may still be running
+/// there.
+///
+/// A host that could not be asked is never read as a host with nothing
+/// on it. A cancel that reached some hosts and not others stops what it
+/// reached and carries one of these per host it did not, rather than looking
+/// complete while jobs keep running.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CancelUnreachable {
+    /// Inventory name of the host that did not answer.
+    pub host: String,
+    /// Why it could not be asked.
+    pub error: String,
+    /// Whether asking again unchanged could succeed. Absent from a server
+    /// that does not say, which reads as "not known to be retryable".
+    #[serde(default)]
+    pub retryable: bool,
+}
+
+/// Typed result of a cancel operation.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Cancelled {
+    /// Answer contract version.
+    pub schema: String,
+    /// Whether every selected job was signalled and every host was asked.
+    pub ok: bool,
+    /// Per-job cancellation outcomes.
+    pub cancelled: Vec<CancelledJob>,
+    /// Number of selected jobs.
+    pub summary: CancelSummary,
+    /// Hosts that could not be asked, one row each.
+    ///
+    /// Additive: a server from before that change does not send it, and an empty
+    /// list is what that server's answer meant.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreachable: Vec<CancelUnreachable>,
+}
+
+/// Counts in a cancel result.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CancelSummary {
+    /// Number of selected jobs.
+    pub total: usize,
+    /// How many of them were not seen to stop: every outcome but
+    /// `Terminated`, `Killed` and `AlreadyGone`, a failed request included.
+    ///
+    /// The rule the command line's exit code and the server's `ok` use, so
+    /// the status line can say how many jobs may still be running rather
+    /// than counting every row as signalled. Additive: a server from before
+    /// it does not send it, and zero is what that answer can be read as.
+    #[serde(default)]
+    pub not_stopped: usize,
+}
+
+/// The canonical request for waking one host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WakeRequest {
+    /// Inventory host to wake.
+    pub host: String,
+    /// Ask for a preview and approval token without sending a packet.
+    pub plan_only: bool,
+    /// Token returned by a previous plan.
+    pub plan_token: Option<String>,
+}
+
+impl WakeRequest {
+    /// Builds a request for one inventory host.
+    #[must_use]
+    pub fn new(host: impl Into<String>) -> Self {
+        Self {
+            host: host.into(),
+            plan_only: false,
+            plan_token: None,
+        }
+    }
+}
+
+/// One magic packet sent by a wake operation.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WakeSent {
+    /// Host addressed by the packet.
+    pub host: String,
+    /// Whether the packet was sent.
+    pub sent: bool,
+    /// Send failure, when any.
+    pub error: Option<String>,
+}
+
+/// Typed result of a wake operation.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Woken {
+    /// Answer contract version.
+    pub schema: String,
+    /// Whether every requested packet was sent.
+    pub ok: bool,
+    /// Packets sent locally by the operation.
+    pub sent: Vec<WakeSent>,
+    /// Relay host outcomes, where a relay was requested.
+    pub relayed: Vec<spacedeck::contract::HostResult>,
+    /// Counts of packet and relay outcomes.
+    pub summary: spacedeck::contract::Summary,
+}
+
+/// Typed cancel response, including a confirmation plan.
+pub type CancelAnswer = Gated<Cancelled, CancelRequest>;
+/// Typed wake response, including a confirmation plan.
+pub type WakeAnswer = Gated<Woken, WakeRequest>;
+
+/// One job that finished during submit or resume.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FinishedJob {
+    /// Job identity.
+    pub job_id: String,
+    /// Host where it ran.
+    pub host: String,
+    /// Optional manifest tag.
+    pub tag: Option<String>,
+    /// Terminal status.
+    pub status: String,
+}
+
+/// One job still running after submit or resume.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RunningJob {
+    /// Job identity.
+    pub job_id: String,
+    /// Host where it runs.
+    pub host: String,
+    /// Optional manifest tag.
+    pub tag: Option<String>,
+}
+
+/// One expanded job that could not be placed.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UnplacedJob {
+    /// Matrix index.
+    pub index: usize,
+    /// Why it did not fit.
+    pub reason: String,
+}
+
+/// The idempotency token had already been used by an earlier submit.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AlreadySubmitted {
+    /// Answer contract version.
+    pub schema: String,
+    /// Whether the earlier submission was accepted.
+    pub ok: bool,
+    /// Distinguishes this outcome from a fresh placement.
+    pub idempotent: bool,
+    /// Existing manifest identity.
+    pub manifest_id: String,
+    /// Safe explanation.
+    pub note: String,
+}
+
+/// A fresh submit result.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Submitted {
+    /// Answer contract version.
+    pub schema: String,
+    /// Whether every expanded job was placed and completed successfully.
+    pub ok: bool,
+    /// Manifest identity.
+    pub manifest_id: String,
+    /// Number of expanded jobs.
+    pub total: usize,
+    /// Jobs that finished.
+    pub finished: Vec<FinishedJob>,
+    /// Jobs still running.
+    pub running: Vec<RunningJob>,
+    /// Jobs that could not be placed.
+    pub unplaced: Vec<UnplacedJob>,
+    /// Safe next-step message.
+    pub note: String,
+}
+
+/// Typed submit result, including idempotent replay.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub enum SubmitAnswer {
+    /// The idempotency token was already consumed.
+    Already(AlreadySubmitted),
+    /// Jobs were placed.
+    Placed(Submitted),
+}
+
+/// A resume preview, including the no-work-left case.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ResumePreview {
+    /// Answer contract version.
+    pub schema: String,
+    /// Whether the preview was valid.
+    pub ok: bool,
+    /// Manifest identity.
+    pub manifest_id: String,
+    /// Host where the stored manifest was found.
+    pub found_on: String,
+    /// Number of expanded jobs.
+    pub total: usize,
+    /// Number already placed.
+    pub already_placed: usize,
+    /// Number remaining.
+    pub remaining: usize,
+    /// Always zero for a preview.
+    pub placed_now: usize,
+    /// Hosts left out by the narrowing that did not answer, whose points
+    /// were not counted; empty without a narrowing.
+    #[serde(default)]
+    pub unread_excluded: Vec<String>,
+}
+
+/// A resume result after placing what fits.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Resumed {
+    /// Answer contract version.
+    pub schema: String,
+    /// Whether every remaining job was placed.
+    pub ok: bool,
+    /// Manifest identity.
+    pub manifest_id: String,
+    /// Host where the stored manifest was found.
+    pub found_on: String,
+    /// Number of expanded jobs.
+    pub total: usize,
+    /// Number already placed before this call.
+    pub already_placed: usize,
+    /// Number still remaining after this call's placement.
+    pub remaining: usize,
+    /// Jobs still running.
+    pub running: Vec<RunningJob>,
+    /// Jobs that could not be placed.
+    pub unplaced: Vec<UnplacedJob>,
+    /// Safe next-step message.
+    pub note: String,
+    /// Hosts left out by the narrowing that did not answer, whose points
+    /// were not counted; empty without a narrowing.
+    #[serde(default)]
+    pub unread_excluded: Vec<String>,
+}
+
+/// Typed resume result.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub enum ResumeAnswer {
+    /// A requested preview or a queue with nothing left.
+    Preview(ResumePreview),
+    /// Jobs were placed.
+    Placed(Resumed),
+}
+
+/// One host's sync outcome.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SyncResult {
+    /// Host identity.
+    pub host: String,
+    /// Whether transfer and verification succeeded.
+    pub ok: bool,
+    /// Rsync exit code.
+    pub exit: i32,
+    /// Files transferred, where rsync reported it.
+    pub files: Option<u64>,
+    /// Whether retained process output was shortened by an output ceiling.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// Sync outcome counts.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SyncSummary {
+    /// Hosts attempted.
+    pub total: usize,
+    /// Successful transfers.
+    pub ok: usize,
+    /// Failed transfers.
+    pub failed: usize,
+}
+
+/// Typed sync result.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Synced {
+    /// Answer contract version.
+    pub schema: String,
+    /// Whether every transfer succeeded.
+    pub ok: bool,
+    /// Profile name.
+    pub profile: String,
+    /// Push or pull.
+    pub direction: String,
+    /// Selected hosts, in stable order.
+    pub hosts: Vec<String>,
+    /// One outcome per selected host.
+    pub results: Vec<SyncResult>,
+    /// Outcome counts.
+    pub summary: SyncSummary,
+}
+
+/// Compatibility aliases for callers that name outcomes as results.
+pub type SubmitResult = SubmitAnswer;
+/// Complete typed submit response, including its canonical request.
+pub type SubmitResponse = Gated<SubmitAnswer, SubmitRequest>;
+/// Compatibility alias for the typed resume result.
+pub type ResumeResult = ResumeAnswer;
+/// Complete typed resume response, including its canonical request.
+pub type ResumeResponse = Gated<ResumeAnswer, ResumeRequest>;
+/// Compatibility alias for the typed sync result.
+pub type SyncAnswer = Synced;
+/// Complete typed sync response, including its canonical request.
+pub type SyncResponse = Gated<SyncAnswer, SyncRequest>;
 
 /// The future a [`FleetOps`] method returns.
 ///
@@ -294,7 +860,13 @@ pub type LiveRun = std::sync::mpsc::Receiver<spacedeck::contract::StreamEvent>;
 /// Re-exported rather than redefined: this seam is the cockpit's presentation
 /// adapter over `spacedeck::ops`, and an adapter that invents a second error
 /// vocabulary is the drift S1 exists to remove.
-pub use spacedeck::ops::{FleetError as OpsError, FleetErrorKind as OpsErrorKind};
+pub use spacedeck::ops::{
+    FleetError as OpsError, FleetErrorKind as OpsErrorKind, GangWatchMember, GangWatchSnapshot,
+    GangWatchSpec, SyncWatchSpec, WatchControlId, WatchControlRequest, WatchEvent, WatchEventLog,
+    WatchHeartbeat, WatchKind, WatchLifecycle, WatchPolicy, WatchSpec, WatchStartAnswer,
+    WatchStartRequest, WatchStarted, WatchState, WatchStatus, WatchStopped, WATCH_ACTIVE_HARD_CAP,
+    WATCH_LEASE_SECS,
+};
 
 /// What the cockpit can ask of a fleet.
 ///
@@ -367,6 +939,41 @@ pub trait FleetOps: Threadsafe {
         self.run(host_set, command, None, &[])
     }
 
+    /// Confirms a run while preserving the original directory and environment names.
+    ///
+    /// Existing backends keep their context-free confirmation behavior. A
+    /// backend must explicitly support context before it can confirm such a
+    /// request; dropping fields or bypassing an overridden gate is unsafe.
+    fn confirm_run_with_context<'a>(
+        &'a self,
+        host_set: &'a str,
+        command: &'a [String],
+        cwd: Option<&'a str>,
+        env: &'a [String],
+        plan_token: &'a str,
+    ) -> OpsFuture<'a, Result<RunAnswer, OpsError>> {
+        if cwd.is_some() || !env.is_empty() {
+            return Box::pin(async {
+                Err(OpsError::refused(
+                    "this backend does not support run confirmation with context",
+                ))
+            });
+        }
+        self.confirm_run(host_set, command, plan_token)
+    }
+
+    /// The hosts of the last run answered with rows that did not run, taken.
+    ///
+    /// Only for a source whose run answer arrives already folded: a
+    /// [`RunRow`] has no per-host status, so without this an unreachable host
+    /// read as a run that printed nothing. Each entry keeps its
+    /// `status` and `error` and no output. Taken rather than peeked, so an
+    /// answer is read against the run it came from and never a later one;
+    /// the default, for a source whose rows need no such note, is empty.
+    fn take_run_outcomes(&self) -> Vec<spacedeck::contract::HostResult> {
+        Vec::new()
+    }
+
     /// Start a run whose output arrives line by line, or say that this source
     /// cannot: `Ok(None)` means "use [`FleetOps::run`]", which every source
     /// supports. clush's `-bL` gathers by line as results arrive rather than
@@ -387,8 +994,11 @@ pub trait FleetOps: Threadsafe {
         Ok(None)
     }
 
-    /// Stop a job.
-    fn cancel<'a>(&'a self, job: &'a str) -> OpsFuture<'a, Result<String, OpsError>>;
+    /// Stop a job, or return a typed plan before signalling it.
+    fn cancel<'a>(
+        &'a self,
+        request: &'a CancelRequest,
+    ) -> OpsFuture<'a, Result<CancelAnswer, OpsError>>;
 
     /// How OpenSSH should be told to reach this host, or `None` if this
     /// backend cannot say.
@@ -470,14 +1080,19 @@ pub trait FleetOps: Threadsafe {
     }
 
     /// The argv that attaches a terminal to a session, or `None` if this
-    /// backend has no terminal to hand over.
-    fn attach_argv(&self, host: &str, session: &str) -> Option<Vec<String>> {
-        let _ = (host, session);
+    /// backend has no terminal to hand over or `backend` names no multiplexer
+    /// it knows.
+    ///
+    /// `backend` is the session row's own spelling (`tmux`, `zellij`): the two
+    /// multiplexers spell attach differently, and the listing is the only
+    /// thing that knows which one holds a given name.
+    fn attach_argv(&self, host: &str, session: &str, backend: &str) -> Option<Vec<String>> {
+        let _ = (host, session, backend);
         None
     }
 
     /// What was run against this fleet, newest first.
-    fn history(&self) -> OpsFuture<'_, Result<Vec<HistoryRow>, OpsError>> {
+    fn history(&self) -> OpsFuture<'_, Result<Counted<HistoryRow>, OpsError>> {
         Box::pin(async move { Err(OpsError::unsupported("history")) })
     }
 
@@ -486,33 +1101,72 @@ pub trait FleetOps: Threadsafe {
         Vec::new()
     }
 
-    /// Queue a manifest, or plan it.
+    /// Queue a manifest, or return a typed plan before doing so.
     fn submit<'a>(
         &'a self,
-        manifest: &'a str,
-        token: &'a str,
-        on: Option<&'a str>,
-        plan: bool,
-    ) -> OpsFuture<'a, Result<String, OpsError>> {
-        let _ = (manifest, token, on, plan);
+        request: &'a SubmitRequest,
+    ) -> OpsFuture<'a, Result<Gated<SubmitAnswer, SubmitRequest>, OpsError>> {
+        let _ = request;
         Box::pin(async move { Err(OpsError::unsupported("submit")) })
     }
 
-    /// Re-adopt a half-drained manifest.
-    fn resume<'a>(&'a self, manifest: &'a str) -> OpsFuture<'a, Result<String, OpsError>> {
-        let _ = manifest;
+    /// Re-adopt a half-drained manifest, or return a typed plan.
+    fn resume<'a>(
+        &'a self,
+        request: &'a ResumeRequest,
+    ) -> OpsFuture<'a, Result<Gated<ResumeAnswer, ResumeRequest>, OpsError>> {
+        let _ = request;
         Box::pin(async move { Err(OpsError::unsupported("resume")) })
     }
 
-    /// Run a sync profile, or plan it. The plan is a list of lines to show.
+    /// Run a sync profile, or return a typed plan before transferring.
     fn sync<'a>(
         &'a self,
-        profile: &'a str,
-        on: Option<&'a str>,
-        plan: bool,
-    ) -> OpsFuture<'a, Result<Vec<String>, OpsError>> {
-        let _ = (profile, on, plan);
+        request: &'a SyncRequest,
+    ) -> OpsFuture<'a, Result<Gated<SyncAnswer, SyncRequest>, OpsError>> {
+        let _ = request;
         Box::pin(async move { Err(OpsError::unsupported("sync")) })
+    }
+
+    /// Starts a client-attached sync or gang watch.
+    ///
+    /// The request carries the caller-private control identity. Backends must
+    /// retain the exact effective request across a plan/confirm retry and
+    /// refuse a reused identity whose inputs differ.
+    fn watch_start<'a>(
+        &'a self,
+        request: &'a WatchStartRequest,
+    ) -> OpsFuture<'a, Result<WatchStartAnswer, OpsError>> {
+        let _ = request;
+        Box::pin(async move { Err(OpsError::unsupported("watch start")) })
+    }
+
+    /// Renews an attached watch's monotonic client lease.
+    fn watch_heartbeat<'a>(
+        &'a self,
+        request: &'a WatchControlRequest,
+    ) -> OpsFuture<'a, Result<WatchHeartbeat, OpsError>> {
+        let _ = request;
+        Box::pin(async move { Err(OpsError::unsupported("watch heartbeat")) })
+    }
+
+    /// Reads a watch's lifecycle and bounded event history.
+    fn watch_status<'a>(
+        &'a self,
+        request: &'a WatchControlRequest,
+    ) -> OpsFuture<'a, Result<WatchStatus, OpsError>> {
+        let _ = request;
+        Box::pin(async move { Err(OpsError::unsupported("watch status")) })
+    }
+
+    /// Stops or detaches a watch. Gang supervision never kills ranks solely
+    /// because this explicit control request arrived.
+    fn watch_stop<'a>(
+        &'a self,
+        request: &'a WatchControlRequest,
+    ) -> OpsFuture<'a, Result<WatchStopped, OpsError>> {
+        let _ = request;
+        Box::pin(async move { Err(OpsError::unsupported("watch stop")) })
     }
 
     /// Whether this backend can read the inventory at all.
@@ -538,12 +1192,12 @@ pub trait FleetOps: Threadsafe {
         Vec::new()
     }
 
-    /// Wake one host that is off.
+    /// Wake one host that is off, or return a typed plan before sending.
     ///
     /// Mutating, and confirmed first whatever the count: a key pressed
     /// on the wrong row must not put a packet on the wire.
-    fn wake<'a>(&'a self, host: &'a str) -> OpsFuture<'a, Result<String, OpsError>> {
-        let _ = host;
+    fn wake<'a>(&'a self, request: &'a WakeRequest) -> OpsFuture<'a, Result<WakeAnswer, OpsError>> {
+        let _ = request;
         Box::pin(async move { Err(OpsError::unsupported("wake")) })
     }
 
@@ -556,7 +1210,7 @@ pub trait FleetOps: Threadsafe {
     }
 
     /// Slot-hours over the window, by whatever the ledger totals by.
-    fn ledger(&self) -> OpsFuture<'_, Result<Vec<LedgerRow>, OpsError>> {
+    fn ledger(&self) -> OpsFuture<'_, Result<Counted<LedgerRow>, OpsError>> {
         Box::pin(async move { Err(OpsError::unsupported("the ledger")) })
     }
 
@@ -684,6 +1338,15 @@ pub struct CannedOps {
     pub logs: BTreeMap<String, String>,
     /// What `run` returns.
     pub run: Vec<RunRow>,
+    /// What `take_run_outcomes` hands over once after a run, as `HttpOps`
+    /// does for the hosts that did not run.
+    pub run_outcomes: std::sync::Arc<std::sync::Mutex<Vec<spacedeck::contract::HostResult>>>,
+    /// Every wake request received, so a test can read whether the first one
+    /// was a plan request.
+    pub wakes: std::sync::Arc<std::sync::Mutex<Vec<WakeRequest>>>,
+    /// Whether `wake` answers with a plan; otherwise it refuses as a source
+    /// that takes the defaults does.
+    pub plans_wakes: bool,
     /// When set, every call fails with this message.
     pub failure: Option<String>,
 }
@@ -759,17 +1422,62 @@ impl FleetOps for CannedOps {
         })
     }
 
-    fn cancel<'a>(&'a self, job: &'a str) -> OpsFuture<'a, Result<String, OpsError>> {
-        Box::pin(async move { Ok(format!("cancelled {job}")) })
+    fn take_run_outcomes(&self) -> Vec<spacedeck::contract::HostResult> {
+        self.run_outcomes
+            .lock()
+            .map(|mut outcomes| std::mem::take(&mut *outcomes))
+            .unwrap_or_default()
+    }
+
+    fn wake<'a>(&'a self, request: &'a WakeRequest) -> OpsFuture<'a, Result<WakeAnswer, OpsError>> {
+        Box::pin(async move {
+            if let Ok(mut wakes) = self.wakes.lock() {
+                wakes.push(request.clone());
+            }
+            if !self.plans_wakes {
+                return Err(OpsError::unsupported("wake"));
+            }
+            Ok(Gated::Plan(Plan {
+                token: "canned-wake-plan".to_owned(),
+                expires_at: 0,
+                action: "wake".to_owned(),
+                summary: format!("wake host {}", request.host),
+                hosts: vec![request.host.clone()],
+                next_step: "press y to wake it".to_owned(),
+                request: request.clone(),
+            }))
+        })
+    }
+
+    fn cancel<'a>(
+        &'a self,
+        request: &'a CancelRequest,
+    ) -> OpsFuture<'a, Result<CancelAnswer, OpsError>> {
+        Box::pin(async move {
+            Ok(Gated::Completed(Cancelled {
+                schema: "spacedeck/v1".to_owned(),
+                ok: true,
+                cancelled: vec![CancelledJob {
+                    host: "canned".to_owned(),
+                    job_id: request.job.clone(),
+                    outcome: format!("cancelled {}", request.job),
+                }],
+                summary: CancelSummary {
+                    total: 1,
+                    not_stopped: 0,
+                },
+                unreachable: Vec::new(),
+            }))
+        })
     }
 }
 
 #[cfg(feature = "native")]
 mod native {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, VecDeque};
     use std::sync::Arc;
 
-    use super::{OpsError, Trends};
+    use super::{Counted, OpsError, OpsErrorKind, Trends};
 
     use spacedeck::hostset::Allowlist;
     use spacedeck::jobs::JobClient;
@@ -778,10 +1486,63 @@ mod native {
     use spacedeck::{Config, Host, HostSet, Inventory};
 
     use super::{
-        CheckRow, ConfigHostRow, FleetOps, HistoryRow, JobDetail, JobRow, LedgerRow, Listing,
-        LogChunk, OpsFuture, PlanRow, RunAnswer, RunRow, SessionRow, SetRow, SyncRow,
-        IDLE_WINDOW_MS,
+        AlreadySubmitted, CancelAnswer, CancelRequest, CancelSummary, CancelUnreachable, Cancelled,
+        CancelledJob, CheckRow, ConfigHostRow, FinishedJob, FleetOps, GangWatchSnapshot, Gated,
+        HistoryRow, JobDetail, JobRow, LedgerRow, Listing, LogChunk, ManifestInput, OpsFuture,
+        Plan, PlanRow, ResumeAnswer, ResumePreview, ResumeRequest, Resumed, RunAnswer, RunRow,
+        RunningJob, SessionRow, SetRow, SubmitAnswer, SubmitRequest, Submitted, SyncAnswer,
+        SyncRequest, SyncResult, SyncRow, SyncSummary, Synced, UnplacedJob, WakeAnswer,
+        WakeRequest, WakeSent, WatchControlId, WatchControlRequest, WatchEventLog, WatchHeartbeat,
+        WatchKind, WatchLifecycle, WatchSpec, WatchStartAnswer, WatchStartRequest, WatchStatus,
+        WatchStopped, Woken, IDLE_WINDOW_MS, WATCH_ACTIVE_HARD_CAP, WATCH_LEASE_SECS,
     };
+
+    /// Maximum manifest paths retained by the native picker.
+    const MAX_MANIFEST_FILES: usize = 256;
+
+    /// Maximum successful job-to-host bindings retained by one cockpit.
+    ///
+    /// A job id is stable for the lifetime of a target record, so a positive
+    /// binding can be reused by the Jobs, Detail and Logs views. Misses are
+    /// deliberately never inserted: an absent record can appear later.
+    const MAX_JOB_HOST_CACHE_ENTRIES: usize = 256;
+
+    /// Bounded positive bindings from a job id to its inventory host.
+    #[derive(Default)]
+    struct JobHostCache {
+        hosts: BTreeMap<spacedeck::job::JobId, String>,
+        order: VecDeque<spacedeck::job::JobId>,
+    }
+
+    impl JobHostCache {
+        fn insert(&mut self, id: spacedeck::job::JobId, host: String) {
+            if let Some(cached) = self.hosts.get_mut(&id) {
+                *cached = host;
+                return;
+            }
+            if self.hosts.len() >= MAX_JOB_HOST_CACHE_ENTRIES {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.hosts.remove(&oldest);
+                }
+            }
+            self.order.push_back(id.clone());
+            self.hosts.insert(id, host);
+        }
+
+        fn remove(&mut self, id: &spacedeck::job::JobId) {
+            self.hosts.remove(id);
+            self.order.retain(|cached| cached != id);
+        }
+
+        fn extend<I>(&mut self, bindings: I)
+        where
+            I: IntoIterator<Item = (spacedeck::job::JobId, String)>,
+        {
+            for (id, host) in bindings {
+                self.insert(id, host);
+            }
+        }
+    }
 
     /// The direct-SSH data source.
     pub struct NativeOps {
@@ -789,9 +1550,21 @@ mod native {
         inventory: Inventory,
         transport: Arc<SshTransport>,
         hosts: Vec<Host>,
+        /// Capability and wire context shared by every job operation in this
+        /// cockpit session. A fresh `JobClient` may borrow the same cache, so
+        /// opening a log after the Jobs view does not probe the host again.
+        contexts: spacedeck::jobs::ContextCache,
+        /// Successful read-only job placement, bounded to this cockpit's life.
+        job_hosts: std::sync::Mutex<JobHostCache>,
         sampler: std::sync::Arc<Sampler>,
         /// The telemetry ring the sampler appends to, read back for trends.
         ring: Option<spacedeck::ring::Ring>,
+        /// Shared admission for local filesystem reads and sampler ring writes.
+        ///
+        /// Every synchronous state operation from this native face shares the
+        /// core gate with the sampler. A single process-wide budget prevents a
+        /// refresh burst from retaining an unbounded set of blocking jobs.
+        blocking: spacedeck::telemetry::BlockingAdmission,
         /// Where plan tokens live, so the Config view can show and revoke them.
         plans: Option<spacedeck::plan::PlanStore>,
         /// The audit log, read back as history and as the Run view's recall.
@@ -811,6 +1584,284 @@ mod native {
         /// session that opened the Jobs view is the fact worth having, and the
         /// four hundred times it flipped back is not.
         counted: std::sync::Mutex<std::collections::BTreeSet<String>>,
+        /// Client-attached interactive operations owned by this cockpit.
+        watches: Arc<std::sync::Mutex<BTreeMap<String, NativeWatch>>>,
+        /// Native plans retain their complete watch request until confirmation.
+        watch_plans: Arc<std::sync::Mutex<BTreeMap<String, WatchStartRequest>>>,
+    }
+
+    /// Mutable state shared by a native watch's worker and its lifecycle calls.
+    struct NativeWatch {
+        control_id: WatchControlId,
+        request: WatchStartRequest,
+        status: Arc<std::sync::Mutex<NativeWatchStatus>>,
+        cancel: tokio::sync::watch::Sender<bool>,
+    }
+
+    struct NativeWatchStatus {
+        kind: WatchKind,
+        lifecycle: WatchLifecycle,
+        deadline: std::time::Instant,
+        error: Option<String>,
+        snapshot: Option<GangWatchSnapshot>,
+        events: WatchEventLog,
+    }
+
+    type SyncWatchData = (
+        spacedeck::sync::SyncProfile,
+        Vec<Host>,
+        Vec<std::path::PathBuf>,
+        Vec<spacedeck::sync::Transfer>,
+    );
+
+    struct PreparedWatch {
+        request: WatchStartRequest,
+        hosts: Vec<Host>,
+        sync_data: Option<SyncWatchData>,
+        snapshot: Option<GangWatchSnapshot>,
+        summary: String,
+    }
+
+    struct PreparedSync {
+        profile: spacedeck::sync::SyncProfile,
+        expression: String,
+        hosts: Vec<Host>,
+        names: Vec<String>,
+        summary: String,
+    }
+
+    struct PreparedSubmit {
+        request: SubmitRequest,
+        prepared: spacedeck::schedule::Prepared,
+        names: Vec<String>,
+        summary: String,
+    }
+
+    struct PreparedResume {
+        request: ResumeRequest,
+        found: spacedeck::schedule::Resumption,
+        search_expression: String,
+        names: Vec<String>,
+        summary: String,
+    }
+
+    /// Waits for the private cancellation channel to carry a stop request.
+    ///
+    /// `watch::Receiver::changed` can wake for an unchanged value after a
+    /// sender is dropped, so keep checking the value and return on closure.
+    async fn wait_for_watch_cancel(receiver: &mut tokio::sync::watch::Receiver<bool>) {
+        loop {
+            if *receiver.borrow() {
+                return;
+            }
+            if receiver.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    struct NativeWatchWorker {
+        request: WatchStartRequest,
+        sync_data: Option<SyncWatchData>,
+        snapshot: Option<GangWatchSnapshot>,
+        transport: Arc<SshTransport>,
+        contexts: spacedeck::jobs::ContextCache,
+        hosts: Vec<Host>,
+        max_concurrent: usize,
+        status: Arc<std::sync::Mutex<NativeWatchStatus>>,
+        cancel: tokio::sync::watch::Receiver<bool>,
+    }
+
+    impl NativeWatchWorker {
+        async fn run(self) -> Result<WatchLifecycle, String> {
+            let Self {
+                request,
+                sync_data,
+                snapshot,
+                transport,
+                contexts,
+                hosts,
+                max_concurrent,
+                status,
+                cancel,
+            } = self;
+            match (request.spec, sync_data, snapshot) {
+                (WatchSpec::Sync(_), Some((profile, _hosts, paths, transfers)), None) => {
+                    Self::run_sync(profile, paths, transfers, max_concurrent, status, cancel).await
+                }
+                (WatchSpec::Gang(spec), None, Some(snapshot)) => {
+                    Self::run_gang(
+                        transport,
+                        contexts,
+                        hosts,
+                        snapshot,
+                        std::time::Duration::from_secs(spec.interval_secs.max(1)),
+                        status,
+                        cancel,
+                    )
+                    .await
+                }
+                _ => Err("invalid native watch worker request".to_owned()),
+            }
+        }
+
+        async fn run_sync(
+            profile: spacedeck::sync::SyncProfile,
+            paths: Vec<std::path::PathBuf>,
+            transfers: Vec<spacedeck::sync::Transfer>,
+            max_concurrent: usize,
+            status: Arc<std::sync::Mutex<NativeWatchStatus>>,
+            mut cancel: tokio::sync::watch::Receiver<bool>,
+        ) -> Result<WatchLifecycle, String> {
+            let cancellation = spacedeck::sync::SyncCancellation::new();
+            let callback_cancellation = cancellation.clone();
+            let callback_status = Arc::clone(&status);
+            let callback = move || {
+                let callback_status = Arc::clone(&callback_status);
+                let transfers = transfers.clone();
+                let profile = profile.clone();
+                let cancellation = callback_cancellation.clone();
+                async move {
+                    if let Ok(mut state) = callback_status.lock() {
+                        state.events.push("sync_started", "source change detected");
+                    }
+                    match spacedeck::sync::execute_all_with_cancel(
+                        &transfers,
+                        &profile.verify,
+                        max_concurrent,
+                        &cancellation,
+                    )
+                    .await
+                    {
+                        Ok(outcomes) => {
+                            let ok = outcomes.iter().filter(|outcome| outcome.ok()).count();
+                            let truncated =
+                                outcomes.iter().filter(|outcome| outcome.truncated).count();
+                            let truncation = if truncated == 0 {
+                                String::new()
+                            } else {
+                                format!(", output truncated for {truncated} host(s)")
+                            };
+                            if let Ok(mut state) = callback_status.lock() {
+                                state.events.push(
+                                    "sync_completed",
+                                    format!(
+                                        "sync completed: {ok}/{} host(s) succeeded{truncation}",
+                                        outcomes.len(),
+                                    ),
+                                );
+                            }
+                            Ok(())
+                        }
+                        Err(error) => {
+                            let message = error.to_string();
+                            if let Ok(mut state) = callback_status.lock() {
+                                state.error = Some(message.clone());
+                                state.events.push("sync_error", message);
+                            }
+                            Err(error)
+                        }
+                    }
+                }
+            };
+            let watch = spacedeck::sync::watch_with_cancel(&paths, &cancellation, callback);
+            tokio::pin!(watch);
+            tokio::select! {
+                result = &mut watch => result.map(|()| WatchLifecycle::Completed).map_err(|error| error.to_string()),
+                () = wait_for_watch_cancel(&mut cancel) => {
+                    cancellation.cancel();
+                    match watch.await {
+                        Ok(()) | Err(spacedeck::sync::SyncError::Cancelled { .. }) => {
+                            Ok(WatchLifecycle::Detached)
+                        }
+                        Err(error) => Err(error.to_string()),
+                    }
+                }
+            }
+        }
+
+        async fn run_gang(
+            transport: Arc<SshTransport>,
+            contexts: spacedeck::jobs::ContextCache,
+            hosts: Vec<Host>,
+            snapshot: GangWatchSnapshot,
+            interval: std::time::Duration,
+            status: Arc<std::sync::Mutex<NativeWatchStatus>>,
+            mut cancel: tokio::sync::watch::Receiver<bool>,
+        ) -> Result<WatchLifecycle, String> {
+            let client = spacedeck::jobs::JobClient::with_contexts(transport.as_ref(), contexts);
+            spacedeck::ops::run_gang_watch(
+                &client,
+                hosts,
+                snapshot,
+                interval,
+                &mut cancel,
+                move |event| {
+                    if let Ok(mut state) = status.lock() {
+                        state.events.push_event(event);
+                    }
+                    Ok(())
+                },
+            )
+            .await
+            .map(|outcome| outcome.lifecycle)
+            .map_err(|error| error.to_string())
+        }
+    }
+
+    fn finish_native_watch(
+        status: &Arc<std::sync::Mutex<NativeWatchStatus>>,
+        result: Result<WatchLifecycle, String>,
+    ) {
+        let Ok(mut state) = status.lock() else {
+            return;
+        };
+        match result {
+            Ok(lifecycle) => {
+                if !matches!(lifecycle, WatchLifecycle::Detached) {
+                    state.lifecycle = lifecycle;
+                }
+            }
+            Err(error) => {
+                state.error = Some(error.clone());
+                state.lifecycle = WatchLifecycle::Failed;
+                state.events.push("watch_error", error);
+            }
+        }
+    }
+
+    fn spawn_watch_reaper(
+        status: &Arc<std::sync::Mutex<NativeWatchStatus>>,
+        cancel: tokio::sync::watch::Sender<bool>,
+    ) {
+        let status = Arc::clone(status);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                let Ok(mut state) = status.lock() else {
+                    return;
+                };
+                if state.lifecycle.is_terminal()
+                    || matches!(
+                        state.lifecycle,
+                        WatchLifecycle::Detached | WatchLifecycle::Unsupervised
+                    )
+                {
+                    return;
+                }
+                if std::time::Instant::now() >= state.deadline {
+                    state.lifecycle = match state.kind {
+                        WatchKind::Gang => WatchLifecycle::Unsupervised,
+                        WatchKind::Sync => WatchLifecycle::Expired,
+                    };
+                    state
+                        .events
+                        .push("lease_expired", "client lease expired; operation detached");
+                    let _ = cancel.send(true);
+                    return;
+                }
+            }
+        });
     }
 
     impl NativeOps {
@@ -833,11 +1884,24 @@ mod native {
                 .filter_map(|name| inventory.get(name).cloned())
                 .collect();
             if hosts.is_empty() {
-                return Err("the inventory has no hosts to show".to_owned());
+                // Said with what to do, as the missing-file refusal is: an
+                // empty `config.toml` used to stop here with no next step.
+                return Err(
+                    "the inventory has no hosts to show: add a [hosts.<name>] block \
+                            to the configuration, or propose them from ~/.ssh/config with \
+                            `spacedeck config init` (and `config init --write` to save it)"
+                        .to_owned(),
+                );
             }
             let ring = spacedeck::ring::Ring::discover(config.defaults.ring_samples);
+            let blocking = spacedeck::telemetry::BlockingAdmission::new(
+                spacedeck::telemetry::DEFAULT_BLOCKING_READS,
+            );
             let sampler = std::sync::Arc::new(
-                Sampler::new(config.defaults.sampler_ttl).with_ring(ring.clone()),
+                Sampler::new(config.defaults.sampler_ttl)
+                    .with_deadline(config.defaults.telemetry_timeout)
+                    .with_ring(ring.clone())
+                    .with_blocking_admission(blocking.clone()),
             );
             let usage = spacedeck::usage::UsageCounter::if_enabled(&config.usage);
             Ok(Self {
@@ -846,13 +1910,47 @@ mod native {
                 inventory,
                 transport: Arc::new(transport),
                 hosts,
+                contexts: spacedeck::jobs::ContextCache::default(),
+                job_hosts: std::sync::Mutex::new(JobHostCache::default()),
                 sampler,
                 ring,
+                blocking,
                 plans: spacedeck::plan::PlanStore::discover(),
                 audit: spacedeck::audit::AuditLog::discover(),
                 config_path: None,
                 counted: std::sync::Mutex::new(std::collections::BTreeSet::new()),
+                watches: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+                watch_plans: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             })
+        }
+
+        /// Makes a short-lived client over this session's shared context.
+        fn job_client(&self) -> JobClient<'_> {
+            JobClient::with_contexts(self.transport.as_ref(), Arc::clone(&self.contexts))
+        }
+
+        /// The configured bound for concurrent native reads.
+        ///
+        /// Read sweeps share the same SSH-session budget as telemetry and
+        /// mutations. Keeping the value at the backend seam means a cockpit
+        /// honours `[defaults].max_concurrent` for jobs, sessions, capacity
+        /// and per-job lookup instead of silently reverting to the generic
+        /// probe default.
+        fn read_concurrency(&self) -> usize {
+            self.config.defaults.max_concurrent
+        }
+
+        /// Runs one local filesystem read on the blocking pool.
+        ///
+        /// Admission happens before `spawn_blocking`, and the permit lives in
+        /// the closure until the operation ends. Dropping the caller future
+        /// therefore cannot make a detached read look like an available slot.
+        async fn run_blocking<T, F>(&self, operation: F) -> Result<T, String>
+        where
+            T: Send + 'static,
+            F: FnOnce() -> T + Send + 'static,
+        {
+            self.blocking.run(operation).await
         }
 
         /// Tells the cockpit which file the configuration came from.
@@ -977,6 +2075,609 @@ mod native {
             }
         }
 
+        /// Reads a manifest only from the directories exposed by the picker.
+        ///
+        /// A native path is never accepted merely because it exists: the
+        /// picker is the allowlist, and a plan remembers the bytes' identity so
+        /// editing a file after preview cannot confirm the old operation.
+        async fn read_manifest(
+            &self,
+            input: &ManifestInput,
+            expected_identity: Option<&str>,
+        ) -> Result<(String, String), OpsError> {
+            let text = match input {
+                ManifestInput::File(path) => {
+                    if !self.manifests().iter().any(|candidate| candidate == path) {
+                        return Err(OpsError::refused(format!(
+                            "manifest {path:?} is outside the configured manifest directories"
+                        )));
+                    }
+                    let read_path = path.clone();
+                    self.run_blocking(move || {
+                        spacedeck::statedir::read_to_string_bounded(
+                            std::path::Path::new(&read_path),
+                            spacedeck::statedir::MAX_STATE_READ_BYTES,
+                        )
+                    })
+                    .await
+                    .map_err(OpsError::from)?
+                    .map_err(|error| {
+                        OpsError::new(
+                            super::OpsErrorKind::Other,
+                            format!("could not read manifest {path:?}: {error}"),
+                        )
+                    })?
+                }
+                ManifestInput::Text(text) => text.clone(),
+            };
+            let identity = content_identity(&text);
+            if let Some(expected) = expected_identity {
+                if expected != identity {
+                    return Err(OpsError::refused(
+                        "the manifest changed after planning; create a new plan",
+                    ));
+                }
+            }
+            Ok((text, identity))
+        }
+
+        /// Mints the same one-shot plan token the other faces use.
+        ///
+        /// Native confirmation is still shown by this cockpit, but the token
+        /// now survives the modal and a process restart.  The private store
+        /// only needs the action and public expansion here; the request keeps
+        /// the native file identity in memory so a changed file is refused.
+        fn make_plan<R>(
+            &self,
+            action: &str,
+            summary: String,
+            hosts: Vec<String>,
+            request: R,
+        ) -> Result<Plan<R>, OpsError> {
+            let Some(store) = &self.plans else {
+                return Err(OpsError::refused(
+                    "cannot create a native plan without a plan store",
+                ));
+            };
+            let minted = store
+                .mint(
+                    action,
+                    &summary,
+                    &hosts,
+                    serde_json::Value::Null,
+                    spacedeck::plan::DEFAULT_TTL_SECS,
+                    spacedeck::plan::now_secs(),
+                )
+                .map_err(|error| OpsError::new(OpsErrorKind::Other, error.to_string()))?;
+            Ok(Plan {
+                token: minted.token,
+                expires_at: minted.expires_at,
+                action: action.to_owned(),
+                summary,
+                hosts,
+                next_step: format!("confirm this {action} in the cockpit to execute"),
+                request,
+            })
+        }
+
+        /// Consumes a native one-shot plan immediately before its mutation.
+        fn consume_plan(&self, token: &str, action: &str) -> Result<(), OpsError> {
+            let Some(store) = &self.plans else {
+                return Err(OpsError::refused(
+                    "cannot confirm a native plan without a plan store",
+                ));
+            };
+            store
+                .consume(token, action, spacedeck::plan::now_secs())
+                .map(|_| ())
+                .map_err(|error| OpsError::refused(error.to_string()))
+        }
+
+        /// Resolves the configured push profile and its local source paths.
+        fn prepare_sync_watch(
+            &self,
+            spec: &super::SyncWatchSpec,
+        ) -> Result<SyncWatchData, OpsError> {
+            let profile = spacedeck::sync::lookup(&self.config.sync, &spec.profile)
+                .map_err(|error| OpsError::not_found(error.to_string()))?
+                .clone();
+            profile
+                .validate(&spec.profile)
+                .map_err(|error| OpsError::refused(error.to_string()))?;
+            if profile.direction != spacedeck::sync::Direction::Push {
+                return Err(OpsError::refused(
+                    "watch only supports configured push profiles; a pull would need a target-side watcher",
+                ));
+            }
+            let profile_expression = profile
+                .host_set(&spec.profile)
+                .map_err(|error| OpsError::refused(error.to_string()))?;
+            let profile_hosts = self.resolve_hosts(&profile_expression);
+            let (expression, hosts) = match spec.on.as_deref() {
+                None => (profile_expression, profile_hosts),
+                Some(on) => {
+                    let narrowed = self.resolve_hosts(on);
+                    let allowed: std::collections::BTreeSet<&str> = profile_hosts
+                        .iter()
+                        .map(|host| host.name.as_str())
+                        .collect();
+                    if narrowed
+                        .iter()
+                        .any(|host| !allowed.contains(host.name.as_str()))
+                    {
+                        return Err(OpsError::refused(format!(
+                            "sync host set {on:?} widens profile host set {profile_expression:?}"
+                        )));
+                    }
+                    let selected: std::collections::BTreeSet<&str> =
+                        narrowed.iter().map(|host| host.name.as_str()).collect();
+                    (
+                        on.to_owned(),
+                        profile_hosts
+                            .into_iter()
+                            .filter(|host| selected.contains(host.name.as_str()))
+                            .collect(),
+                    )
+                }
+            };
+            if hosts.is_empty() {
+                return Err(OpsError::not_found(format!(
+                    "{expression} matched no hosts"
+                )));
+            }
+            let mut transfers = Vec::with_capacity(hosts.len());
+            for host in &hosts {
+                transfers.push(
+                    profile
+                        .transfer(&spec.profile, &host.name, &host.addr, false)
+                        .map_err(|error| OpsError::refused(error.to_string()))?,
+                );
+            }
+            let paths = profile
+                .sources
+                .iter()
+                .map(|source| std::path::PathBuf::from(expand_tilde(source)))
+                .collect();
+            Ok((profile, hosts, paths, transfers))
+        }
+
+        /// Converts mutable native state into the public status type.
+        fn public_watch_status(operation_id: &str, state: &NativeWatchStatus) -> WatchStatus {
+            let (events, dropped_events) = state.events.snapshot();
+            let lease_secs = (!state.lifecycle.is_terminal()
+                && !matches!(
+                    state.lifecycle,
+                    WatchLifecycle::Detached | WatchLifecycle::Unsupervised
+                ))
+            .then(|| {
+                state
+                    .deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .as_secs()
+            });
+            WatchStatus {
+                operation_id: operation_id.to_owned(),
+                kind: state.kind,
+                lifecycle: state.lifecycle,
+                lease_secs,
+                error: state.error.clone(),
+                snapshot: state.snapshot.clone(),
+                events,
+                dropped_events,
+            }
+        }
+
+        /// Creates the public started answer from an internal entry.
+        fn public_watch_started(
+            operation_id: &str,
+            entry: &NativeWatch,
+        ) -> Result<super::WatchStarted, OpsError> {
+            let state = entry
+                .status
+                .lock()
+                .map_err(|_| OpsError::new(OpsErrorKind::Other, "watch state lock poisoned"))?;
+            Ok(super::WatchStarted {
+                operation_id: operation_id.to_owned(),
+                kind: state.kind,
+                lifecycle: state.lifecycle,
+                summary: match state.kind {
+                    WatchKind::Sync => "sync watch attached".to_owned(),
+                    WatchKind::Gang => "gang watch attached".to_owned(),
+                },
+                snapshot: state.snapshot.clone(),
+                lease_secs: WATCH_LEASE_SECS,
+            })
+        }
+
+        /// Starts the worker and independent lease reaper for one entry.
+        fn spawn_watch_worker(
+            &self,
+            request: WatchStartRequest,
+            status: &Arc<std::sync::Mutex<NativeWatchStatus>>,
+            cancel: tokio::sync::watch::Sender<bool>,
+            hosts: Vec<Host>,
+            sync_data: Option<SyncWatchData>,
+            snapshot: Option<GangWatchSnapshot>,
+        ) {
+            let worker = NativeWatchWorker {
+                request,
+                sync_data,
+                snapshot,
+                transport: Arc::clone(&self.transport),
+                contexts: Arc::clone(&self.contexts),
+                hosts,
+                max_concurrent: self.config.defaults.max_concurrent,
+                status: Arc::clone(status),
+                cancel: cancel.subscribe(),
+            };
+            let worker_status = Arc::clone(status);
+            tokio::spawn(async move {
+                let result = worker.run().await;
+                finish_native_watch(&worker_status, result);
+            });
+            spawn_watch_reaper(status, cancel);
+        }
+
+        fn prepare_sync(&self, request: &SyncRequest) -> Result<PreparedSync, OpsError> {
+            let profile = spacedeck::sync::lookup(&self.config.sync, &request.profile)
+                .map_err(|error| OpsError::not_found(error.to_string()))?
+                .clone();
+            profile
+                .validate(&request.profile)
+                .map_err(|error| OpsError::refused(error.to_string()))?;
+            let profile_expression = profile
+                .host_set(&request.profile)
+                .map_err(|error| OpsError::refused(error.to_string()))?;
+            let profile_hosts = self.resolve_hosts(&profile_expression);
+            let (expression, hosts) = match request.on.as_deref() {
+                None => (profile_expression, profile_hosts),
+                Some(on) => {
+                    let narrowed = self.resolve_hosts(on);
+                    let allowed: std::collections::BTreeSet<&str> = profile_hosts
+                        .iter()
+                        .map(|host| host.name.as_str())
+                        .collect();
+                    if narrowed
+                        .iter()
+                        .any(|host| !allowed.contains(host.name.as_str()))
+                    {
+                        return Err(OpsError::refused(format!(
+                            "sync host set {on:?} widens profile host set {profile_expression:?}"
+                        )));
+                    }
+                    let selected: std::collections::BTreeSet<&str> =
+                        narrowed.iter().map(|host| host.name.as_str()).collect();
+                    (
+                        on.to_owned(),
+                        profile_hosts
+                            .into_iter()
+                            .filter(|host| selected.contains(host.name.as_str()))
+                            .collect(),
+                    )
+                }
+            };
+            if hosts.is_empty() {
+                return Err(OpsError::not_found(format!(
+                    "{expression} matched no hosts"
+                )));
+            }
+            let names: Vec<String> = hosts.iter().map(|host| host.name.clone()).collect();
+            let summary = format!(
+                "sync profile {:?} ({}) across {} host(s): {}",
+                request.profile,
+                profile.direction,
+                names.len(),
+                names.join(", ")
+            );
+            Ok(PreparedSync {
+                profile,
+                expression,
+                hosts,
+                names,
+                summary,
+            })
+        }
+
+        fn plan_sync(
+            &self,
+            request: &SyncRequest,
+            prepared: PreparedSync,
+        ) -> Result<Gated<SyncAnswer, SyncRequest>, OpsError> {
+            let mut entry = spacedeck::audit::AuditEntry::new(spacedeck::audit::Face::Tui, "sync")
+                .on(&prepared.expression)
+                .hosts(prepared.names.clone())
+                .argv([request.profile.clone()])
+                .plan_only();
+            if request.on.is_some() {
+                entry = entry.argv([
+                    request.profile.clone(),
+                    "--on".to_owned(),
+                    prepared.expression.clone(),
+                ]);
+            }
+            self.record(&entry);
+            Ok(Gated::Plan(self.make_plan(
+                "sync",
+                prepared.summary,
+                prepared.names,
+                request.clone(),
+            )?))
+        }
+
+        async fn execute_sync(
+            &self,
+            request: &SyncRequest,
+            prepared: PreparedSync,
+        ) -> Result<Gated<SyncAnswer, SyncRequest>, OpsError> {
+            if let Some(token) = request.plan_token.as_deref() {
+                self.consume_plan(token, "sync")?;
+            }
+            let mut transfers = Vec::with_capacity(prepared.hosts.len());
+            for host in &prepared.hosts {
+                transfers.push(
+                    prepared
+                        .profile
+                        .transfer(&request.profile, &host.name, &host.addr, false)
+                        .map_err(|error| OpsError::refused(error.to_string()))?,
+                );
+            }
+            let outcomes = spacedeck::sync::execute_all(
+                &transfers,
+                &prepared.profile.verify,
+                self.config.defaults.max_concurrent,
+            )
+            .await
+            .map_err(|error| OpsError::new(OpsErrorKind::Other, error.to_string()))?;
+            self.record(
+                &spacedeck::audit::AuditEntry::new(spacedeck::audit::Face::Tui, "sync")
+                    .on(&prepared.expression)
+                    .hosts(prepared.names.clone())
+                    .argv([request.profile.clone()]),
+            );
+            let results: Vec<SyncResult> = outcomes
+                .iter()
+                .map(|outcome| SyncResult {
+                    host: outcome.host.clone(),
+                    ok: outcome.ok(),
+                    exit: outcome.exit,
+                    files: outcome.files_transferred(),
+                    truncated: outcome.truncated,
+                })
+                .collect();
+            let ok = results.iter().filter(|result| result.ok).count();
+            Ok(Gated::Completed(Synced {
+                schema: "spacedeck/v1".to_owned(),
+                ok: ok == results.len(),
+                profile: request.profile.clone(),
+                direction: prepared.profile.direction.to_string(),
+                hosts: prepared.names,
+                results,
+                summary: SyncSummary {
+                    total: outcomes.len(),
+                    ok,
+                    failed: outcomes.len() - ok,
+                },
+            }))
+        }
+
+        fn effective_watch_request(
+            &self,
+            request: &WatchStartRequest,
+        ) -> Result<WatchStartRequest, OpsError> {
+            if request.plan_only && request.plan_token.is_some() {
+                return Err(OpsError::refused(
+                    "a watch plan request cannot also consume a plan token",
+                ));
+            }
+            if request.plan_token.is_none() && !request.plan_only && request.snapshot.is_some() {
+                return Err(OpsError::refused(
+                    "a gang snapshot can only be used from its native confirmation plan",
+                ));
+            }
+            let mut effective = request.clone();
+            effective.plan_only = false;
+            effective.plan_token = None;
+            if let Some(token) = request.plan_token.as_deref() {
+                let planned = self
+                    .watch_plans
+                    .lock()
+                    .map_err(|_| OpsError::new(OpsErrorKind::Other, "watch plan lock poisoned"))?
+                    .get(token)
+                    .cloned()
+                    .ok_or_else(|| OpsError::refused("unknown, spent or expired watch plan"))?;
+                let mut planned_effective = planned;
+                planned_effective.plan_only = false;
+                planned_effective.plan_token = None;
+                if planned_effective != effective {
+                    return Err(OpsError::refused(
+                        "watch control identity or effective inputs differ from the approved plan",
+                    ));
+                }
+                self.consume_plan(token, "watch")?;
+                self.watch_plans
+                    .lock()
+                    .map_err(|_| OpsError::new(OpsErrorKind::Other, "watch plan lock poisoned"))?
+                    .remove(token);
+            }
+            Ok(effective)
+        }
+
+        async fn prepare_watch(
+            &self,
+            request: &WatchStartRequest,
+        ) -> Result<PreparedWatch, OpsError> {
+            let mut effective_request = self.effective_watch_request(request)?;
+            let (hosts, sync_data, snapshot, summary) = match &request.spec {
+                WatchSpec::Sync(spec) => {
+                    let (profile, hosts, paths, transfers) = self.prepare_sync_watch(spec)?;
+                    let names: Vec<_> = hosts.iter().map(|host| host.name.clone()).collect();
+                    let summary = format!(
+                        "watch sync push profile {:?} across {} host(s): {}",
+                        spec.profile,
+                        names.len(),
+                        names.join(", ")
+                    );
+                    (
+                        hosts.clone(),
+                        Some((profile, hosts, paths, transfers)),
+                        None,
+                        summary,
+                    )
+                }
+                WatchSpec::Gang(spec) => {
+                    let hosts = self.resolve_hosts(&spec.on);
+                    if hosts.is_empty() {
+                        return Err(OpsError::not_found(format!("{} matched no hosts", spec.on)));
+                    }
+                    let snapshot = if let Some(snapshot) = request.snapshot.clone() {
+                        if snapshot.manifest_id != spec.gang_id || snapshot.members.is_empty() {
+                            return Err(OpsError::refused(
+                                "the gang snapshot does not match the requested operation",
+                            ));
+                        }
+                        snapshot
+                    } else {
+                        let client = self.job_client();
+                        spacedeck::ops::snapshot_gang_watch(&client, &hosts, spec)
+                            .await
+                            .map_err(|error| OpsError::refused(error.to_string()))?
+                    };
+                    let summary = format!(
+                        "watch gang {:?} across {} member(s), policy {:?}",
+                        spec.gang_id,
+                        snapshot.members.len(),
+                        snapshot.policy
+                    );
+                    (hosts, None, Some(snapshot), summary)
+                }
+            };
+            if let Some(snapshot) = snapshot.clone() {
+                effective_request.snapshot = Some(snapshot);
+            }
+            Ok(PreparedWatch {
+                request: effective_request,
+                hosts,
+                sync_data,
+                snapshot,
+                summary,
+            })
+        }
+
+        fn plan_watch(&self, prepared: PreparedWatch) -> Result<WatchStartAnswer, OpsError> {
+            let PreparedWatch {
+                request,
+                hosts,
+                summary,
+                ..
+            } = prepared;
+            let plan = self.make_plan(
+                "watch",
+                summary.clone(),
+                hosts.iter().map(|host| host.name.clone()).collect(),
+                request.clone(),
+            )?;
+            self.watch_plans
+                .lock()
+                .map_err(|_| OpsError::new(OpsErrorKind::Other, "watch plan lock poisoned"))?
+                .insert(plan.token.clone(), request.clone());
+            Ok(WatchStartAnswer::Planned {
+                plan_token: plan.token,
+                expires_at: plan.expires_at,
+                summary,
+                request,
+            })
+        }
+
+        fn admit_watch(&self, prepared: PreparedWatch) -> Result<WatchStartAnswer, OpsError> {
+            let PreparedWatch {
+                request,
+                hosts,
+                sync_data,
+                snapshot,
+                summary,
+            } = prepared;
+            let mut watches = self
+                .watches
+                .lock()
+                .map_err(|_| OpsError::new(OpsErrorKind::Other, "watch registry lock poisoned"))?;
+            for (operation_id, entry) in watches.iter() {
+                if entry.control_id == request.control_id {
+                    let mut prior = entry.request.clone();
+                    prior.plan_only = false;
+                    prior.plan_token = None;
+                    if prior == request {
+                        return Self::public_watch_started(operation_id, entry)
+                            .map(WatchStartAnswer::Started);
+                    }
+                    return Err(OpsError::refused(
+                        "watch control identity is already bound to different effective inputs",
+                    ));
+                }
+            }
+            let active = watches
+                .values()
+                .filter(|entry| {
+                    entry
+                        .status
+                        .lock()
+                        .map(|state| {
+                            !state.lifecycle.is_terminal()
+                                && !matches!(
+                                    state.lifecycle,
+                                    WatchLifecycle::Detached | WatchLifecycle::Unsupervised
+                                )
+                        })
+                        .unwrap_or(true)
+                })
+                .count();
+            let configured_cap = self.config.limits.max_watch_operations;
+            if configured_cap == 0 {
+                return Err(OpsError::refused(
+                    "interactive watches are disabled by limits.max_watch_operations = 0",
+                ));
+            }
+            let cap = configured_cap.min(WATCH_ACTIVE_HARD_CAP);
+            if active >= cap {
+                return Err(OpsError::refused(format!(
+                    "active watch limit reached ({cap})"
+                )));
+            }
+            let operation_id = spacedeck::job::JobId::mint().to_string();
+            let (cancel, _receiver) = tokio::sync::watch::channel(false);
+            let kind = request.spec.kind();
+            let status = Arc::new(std::sync::Mutex::new(NativeWatchStatus {
+                kind,
+                lifecycle: WatchLifecycle::Starting,
+                deadline: std::time::Instant::now()
+                    + std::time::Duration::from_secs(WATCH_LEASE_SECS),
+                error: None,
+                snapshot: snapshot.clone(),
+                events: WatchEventLog::default(),
+            }));
+            if let Ok(mut state) = status.lock() {
+                state.events.push("starting", summary);
+            }
+            watches.insert(
+                operation_id.clone(),
+                NativeWatch {
+                    control_id: request.control_id.clone(),
+                    request: request.clone(),
+                    status: Arc::clone(&status),
+                    cancel: cancel.clone(),
+                },
+            );
+            drop(watches);
+            self.spawn_watch_worker(request, &status, cancel, hosts, sync_data, snapshot);
+            let watches = self
+                .watches
+                .lock()
+                .map_err(|_| OpsError::new(OpsErrorKind::Other, "watch registry lock poisoned"))?;
+            let entry = watches.get(&operation_id).ok_or_else(|| {
+                OpsError::new(OpsErrorKind::Other, "watch disappeared after admission")
+            })?;
+            Self::public_watch_started(&operation_id, entry).map(WatchStartAnswer::Started)
+        }
+
         /// The inventory entry for a name, refused the same way everywhere.
         fn host_named(&self, host: &str) -> Result<&Host, OpsError> {
             self.inventory.get(host).ok_or_else(|| {
@@ -985,22 +2686,617 @@ mod native {
         }
 
         /// Finds the host holding a job, so a per-job read does not fan out
-        /// twice.
+        /// twice. Successful placement is cached for this cockpit lifetime;
+        /// misses are never cached because target state can change.
         ///
         /// The search itself is the core's, and fanned out there: this face
         /// walked the fleet one host at a time, so opening a log with one
         /// machine switched off waited for its whole `connect_timeout` first.
-        async fn host_of(&self, id: &spacedeck::job::JobId) -> Option<&Host> {
-            let client = JobClient::new(self.transport.as_ref());
-            spacedeck::ops::locate_job(
+        async fn host_of(&self, id: &spacedeck::job::JobId) -> Result<&Host, OpsError> {
+            let cached = self
+                .job_hosts
+                .lock()
+                .map_err(|_| OpsError::new(OpsErrorKind::Other, "job host cache lock poisoned"))?
+                .hosts
+                .get(id)
+                .cloned();
+            if let Some(host_name) = cached {
+                if let Some(host) = self.inventory.get(&host_name) {
+                    return Ok(host);
+                }
+                self.job_hosts
+                    .lock()
+                    .map_err(|_| {
+                        OpsError::new(OpsErrorKind::Other, "job host cache lock poisoned")
+                    })?
+                    .remove(id);
+            }
+            let client = self.job_client();
+            match spacedeck::ops::lookup_job(
                 &client,
                 &self.hosts,
                 id,
-                spacedeck::fanout::DEFAULT_PROBE_CONCURRENCY,
+                self.config.defaults.max_concurrent,
             )
             .await
-            .map(|found| found.host)
+            {
+                spacedeck::ops::JobLookup::Found { location, .. } => {
+                    let host = location.host;
+                    self.job_hosts
+                        .lock()
+                        .map_err(|_| {
+                            OpsError::new(OpsErrorKind::Other, "job host cache lock poisoned")
+                        })?
+                        .insert(id.clone(), host.name.clone());
+                    Ok(host)
+                }
+                spacedeck::ops::JobLookup::NotFound { .. } => {
+                    Err(OpsError::not_found(format!("no job {id} on any host")))
+                }
+                spacedeck::ops::JobLookup::Unavailable { evidence } => {
+                    Err(evidence.unavailable_error(&id.to_string()))
+                }
+            }
         }
+
+        async fn prepare_submit(
+            &self,
+            request: &SubmitRequest,
+        ) -> Result<PreparedSubmit, OpsError> {
+            let (text, identity) = self
+                .read_manifest(&request.manifest, request.content_identity.as_deref())
+                .await?;
+            let mut canonical = request.clone();
+            canonical.content_identity = Some(identity);
+            // Read, override, expand, resolve — in core. The exec
+            // rails come with it: a job naming its own machine is confined
+            // to it, and a `no-exec` host is refused rather than placed on.
+            let prepared = spacedeck::schedule::prepare_submit(
+                &text,
+                request.on.as_deref(),
+                None,
+                &self.config.limits,
+                &|expression| self.exec_hosts(expression),
+            )
+            .map_err(|e| e.to_string())?;
+            let names: Vec<String> = prepared
+                .hosts
+                .iter()
+                .map(|host| host.name.clone())
+                .collect();
+            let summary = format!(
+                "submit manifest {:?}: {} job(s), placed among {} candidate host(s) ({})",
+                prepared.manifest.manifest.name,
+                prepared.planned.len(),
+                names.len(),
+                names.join(", ")
+            );
+            Ok(PreparedSubmit {
+                request: canonical,
+                prepared,
+                names,
+                summary,
+            })
+        }
+
+        fn plan_submit(
+            &self,
+            prepared: PreparedSubmit,
+        ) -> Result<Gated<SubmitAnswer, SubmitRequest>, OpsError> {
+            let PreparedSubmit {
+                request,
+                prepared,
+                names,
+                summary,
+            } = prepared;
+            self.record(
+                &spacedeck::audit::AuditEntry::new(spacedeck::audit::Face::Tui, "submit")
+                    .on(&prepared.expression)
+                    .hosts(names.clone())
+                    .argv([prepared.manifest.manifest.name.clone()])
+                    .plan_only(),
+            );
+            Ok(Gated::Plan(
+                self.make_plan("submit", summary, names, request)?,
+            ))
+        }
+
+        async fn execute_submit(
+            &self,
+            prepared: PreparedSubmit,
+        ) -> Result<Gated<SubmitAnswer, SubmitRequest>, OpsError> {
+            let PreparedSubmit {
+                request,
+                prepared,
+                names,
+                ..
+            } = prepared;
+            if let Some(token) = request.plan_token.as_deref() {
+                self.consume_plan(token, "submit")?;
+            }
+            let options =
+                self.submit_options(Some(request.idempotency_token.clone()), request.drain);
+            let recorder =
+                spacedeck::schedule::Recorder::for_manifest(&prepared.manifest.manifest.name)
+                    .with_job_done(self.config.hooks.job_done.clone());
+            // Placed, not drained, unless the request explicitly asks for
+            // the bounded drain path. A tokened submission is claimed at the
+            // pinned authority, as the CLI and the server claim it;
+            // without one configured, a token is refused rather than swept
+            // across whatever the inventory holds today.
+            let submitted = match self.config.token_authority.clone() {
+                Some(authority) => {
+                    let client =
+                        JobClient::with_authority(self.transport.as_ref(), authority.clone());
+                    spacedeck::schedule::submit_manifest_with_authority(
+                        &client,
+                        &prepared,
+                        &options,
+                        &authority,
+                        &self.hosts,
+                        &recorder,
+                    )
+                    .await
+                }
+                None if !request.idempotency_token.is_empty() => {
+                    return Err(OpsError::refused(
+                        spacedeck::jobs::JobClientError::TokenAuthorityRequired.to_string(),
+                    ));
+                }
+                None => {
+                    let client = self.job_client();
+                    spacedeck::schedule::submit_manifest(&client, &prepared, &options, &recorder)
+                        .await
+                }
+            }
+            .map_err(|e| e.to_string())?;
+            self.record(
+                &spacedeck::audit::AuditEntry::new(spacedeck::audit::Face::Tui, "submit")
+                    .on(&prepared.expression)
+                    .hosts(names)
+                    .argv([prepared.manifest.manifest.name.clone()]),
+            );
+            Ok(Gated::Completed(Self::submit_answer(&prepared, submitted)))
+        }
+
+        fn submit_answer(
+            prepared: &spacedeck::schedule::Prepared,
+            submitted: spacedeck::schedule::Submitted,
+        ) -> SubmitAnswer {
+            match submitted {
+                spacedeck::schedule::Submitted::AlreadyDone { owner } => {
+                    SubmitAnswer::Already(AlreadySubmitted {
+                        schema: "spacedeck/v1".to_owned(),
+                        ok: true,
+                        idempotent: true,
+                        manifest_id: owner,
+                        note: "this idempotency token was already used; nothing was submitted"
+                            .to_owned(),
+                    })
+                }
+                spacedeck::schedule::Submitted::Placed(placed) => {
+                    let report = placed.report;
+                    let finished = report
+                        .finished
+                        .iter()
+                        .map(|job| FinishedJob {
+                            job_id: job.id.to_string(),
+                            host: job.host.clone(),
+                            tag: job.tag.clone(),
+                            status: job.status.to_string(),
+                        })
+                        .collect();
+                    let running = report
+                        .running
+                        .iter()
+                        .map(|job| RunningJob {
+                            job_id: job.id.to_string(),
+                            host: job.host.clone(),
+                            tag: job.tag.clone(),
+                        })
+                        .collect();
+                    let unplaced = report
+                        .unplaced
+                        .iter()
+                        .map(|(index, reason)| UnplacedJob {
+                            index: *index,
+                            reason: reason.clone(),
+                        })
+                        .collect();
+                    SubmitAnswer::Placed(Submitted {
+                        schema: "spacedeck/v1".to_owned(),
+                        ok: report.failed() == 0 && report.unplaced.is_empty(),
+                        manifest_id: prepared.manifest.manifest.name.clone(),
+                        total: prepared.planned.len(),
+                        finished,
+                        running,
+                        unplaced,
+                        note: "watch the Jobs tab for live status".to_owned(),
+                    })
+                }
+            }
+        }
+
+        async fn prepare_resume(
+            &self,
+            request: &ResumeRequest,
+        ) -> Result<PreparedResume, OpsError> {
+            let client = self.job_client();
+            let search_expression = request.on.as_deref().unwrap_or("@all");
+            let mut search = self.exec_hosts(search_expression)?;
+            // A stable token authority may hold the only manifest copy even
+            // when the original submit was narrowed, so it joins the search as
+            // it does for the CLI's `resume`.
+            if let Some(authority) = self
+                .config
+                .token_authority
+                .as_ref()
+                .and_then(|authority| authority.host(self.inventory.hosts()).ok())
+            {
+                if !search.iter().any(|host| host.name == authority.name) {
+                    search.push(authority.clone());
+                }
+            }
+            // An explicit `on` is the narrowing of the manifest core loads, as
+            // the CLI's `--on` and MCP's `hosts` are: it intersects
+            // each remaining job's own host set and never replaces it, and a
+            // host it leaves out that does not answer is named rather than
+            // refused.
+            let found = spacedeck::schedule::find_resumption(
+                &client,
+                &search,
+                &request.manifest_id,
+                None,
+                &self.config.limits,
+                &|expression| self.exec_hosts(expression),
+                self.config.defaults.max_concurrent.max(1),
+                request.on.as_deref(),
+            )
+            .await
+            .map_err(|error| resume_error(&error))?;
+            let names: Vec<String> = found.hosts.iter().map(|host| host.name.clone()).collect();
+            let mut summary = format!(
+                "resume manifest {:?}: {} of {} job(s) left, placed among {} candidate host(s) ({})",
+                request.manifest_id,
+                found.remaining.len(),
+                found.planned.len(),
+                names.len(),
+                names.join(", ")
+            );
+            if !found.unread_excluded.is_empty() {
+                use std::fmt::Write as _;
+                let _ = write!(
+                    summary,
+                    "; {} host(s) outside the narrowing did not answer and were not read ({}), \
+                     so any point still on them was not counted",
+                    found.unread_excluded.len(),
+                    found.unread_excluded.join(", ")
+                );
+            }
+            Ok(PreparedResume {
+                request: request.clone(),
+                found,
+                search_expression: search_expression.to_owned(),
+                names,
+                summary,
+            })
+        }
+
+        fn plan_resume(
+            &self,
+            prepared: PreparedResume,
+        ) -> Result<Gated<ResumeAnswer, ResumeRequest>, OpsError> {
+            let PreparedResume {
+                request,
+                search_expression,
+                names,
+                summary,
+                ..
+            } = prepared;
+            self.record(
+                &spacedeck::audit::AuditEntry::new(spacedeck::audit::Face::Tui, "resume")
+                    .on(&search_expression)
+                    .hosts(names.clone())
+                    .argv([request.manifest_id.clone()])
+                    .plan_only(),
+            );
+            Ok(Gated::Plan(
+                self.make_plan("resume", summary, names, request)?,
+            ))
+        }
+
+        async fn execute_resume(
+            &self,
+            prepared: PreparedResume,
+        ) -> Result<Gated<ResumeAnswer, ResumeRequest>, OpsError> {
+            let PreparedResume {
+                request,
+                found,
+                names,
+                ..
+            } = prepared;
+            if let Some(token) = request.plan_token.as_deref() {
+                self.consume_plan(token, "resume")?;
+            }
+            if found.remaining.is_empty() {
+                return Ok(Gated::Completed(ResumeAnswer::Preview(ResumePreview {
+                    schema: "spacedeck/v1".to_owned(),
+                    ok: true,
+                    manifest_id: request.manifest_id.clone(),
+                    found_on: found.found_on.clone(),
+                    total: found.planned.len(),
+                    already_placed: found.existing.len(),
+                    remaining: 0,
+                    placed_now: 0,
+                    unread_excluded: found.unread_excluded.clone(),
+                })));
+            }
+            let client = self.job_client();
+            let report = spacedeck::schedule::resume_manifest(
+                &client,
+                &found,
+                &self.submit_options(None, false),
+                &spacedeck::schedule::Recorder::for_manifest(&found.manifest.manifest.name)
+                    .with_job_done(self.config.hooks.job_done.clone()),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            self.record(
+                &spacedeck::audit::AuditEntry::new(spacedeck::audit::Face::Tui, "resume")
+                    .on(&found.manifest.manifest.on)
+                    .hosts(names)
+                    .argv([request.manifest_id.clone()]),
+            );
+            let running = report
+                .running
+                .iter()
+                .map(|job| RunningJob {
+                    job_id: job.id.to_string(),
+                    host: job.host.clone(),
+                    tag: job.tag.clone(),
+                })
+                .collect();
+            let unplaced = report
+                .unplaced
+                .iter()
+                .map(|(index, reason)| UnplacedJob {
+                    index: *index,
+                    reason: reason.clone(),
+                })
+                .collect();
+            Ok(Gated::Completed(ResumeAnswer::Placed(Resumed {
+                schema: "spacedeck/v1".to_owned(),
+                ok: report.unplaced.is_empty(),
+                manifest_id: request.manifest_id.clone(),
+                found_on: found.found_on,
+                total: found.planned.len(),
+                already_placed: found.existing.len(),
+                remaining: found.remaining.len(),
+                running,
+                unplaced,
+                note: "what fitted now was placed; call resume again for the rest".to_owned(),
+                unread_excluded: found.unread_excluded,
+            })))
+        }
+    }
+
+    /// A deterministic identity for native file content.
+    ///
+    /// The server binds the full manifest through its private approval key.
+    /// Native plans only need to detect a changed local file between the two
+    /// modal steps, so a stable standard-library digest is sufficient and keeps
+    /// this crate free of a native-only hashing dependency.
+    fn content_identity(text: &str) -> String {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut hasher);
+        format!("{:016x}", hasher.finish())
+    }
+
+    /// Expands a leading home marker for a path the local notify watcher opens.
+    fn expand_tilde(path: &str) -> String {
+        path.strip_prefix("~/")
+            .and_then(|rest| {
+                std::env::var("HOME")
+                    .ok()
+                    .map(|home| format!("{home}/{rest}"))
+            })
+            .unwrap_or_else(|| path.to_owned())
+    }
+
+    /// Whether a failed job poll or cancel could succeed if asked again.
+    ///
+    /// Only the transport can say; every other job-client failure is an
+    /// answer from the host, which asking again does not change.
+    fn cancel_error_retryable(error: &spacedeck::jobs::JobClientError) -> bool {
+        matches!(
+            error,
+            spacedeck::jobs::JobClientError::Transport(transport) if transport.is_retryable()
+        )
+    }
+
+    /// What a cancel approval says: the job, the hosts it was found on, and
+    /// the hosts that could not be asked.
+    ///
+    /// The approval must say what it cannot see, so the person
+    /// confirming does not read the plan as covering the whole fleet.
+    fn cancel_plan_summary(job: &str, names: &[String], unanswered: &[String]) -> String {
+        use std::fmt::Write as _;
+        let mut summary = format!("cancel job {job} on {}", names.join(", "));
+        if !unanswered.is_empty() {
+            let _ = write!(
+                summary,
+                "; could not ask {} host(s) ({}), job(s) there may still be running",
+                unanswered.len(),
+                unanswered.join(", ")
+            );
+        }
+        summary
+    }
+
+    /// Whether a cancel outcome means the job is definitely no longer
+    /// running.
+    ///
+    /// The command line's rule (its row `ok` and exit code) and the server's:
+    /// `Unkillable` still holds its slot, `Indeterminate` was not confirmed,
+    /// and `StaleBoot`, `NoProcessGroup` and `NoSuchJob` signalled nothing.
+    /// This face counted every answered target as signalled, so an
+    /// `Indeterminate` cancel read as a clean one.
+    const fn cancel_stopped(outcome: spacedeck::jobs::CancelOutcome) -> bool {
+        matches!(
+            outcome,
+            spacedeck::jobs::CancelOutcome::Terminated
+                | spacedeck::jobs::CancelOutcome::Killed
+                | spacedeck::jobs::CancelOutcome::AlreadyGone
+        )
+    }
+
+    /// What asking every target to cancel produced.
+    struct CancelRun {
+        /// One row per target, failures included.
+        rows: Vec<CancelledJob>,
+        /// Rows whose job was not seen to stop.
+        not_stopped: usize,
+        /// The first failure's typed error, when no target answered at all.
+        nobody_answered: Option<OpsError>,
+    }
+
+    /// Cancels every target in turn and keeps every answer, with how many of
+    /// them were not seen to stop.
+    ///
+    /// A cancel that failed on one host used to return that error and drop
+    /// the rows of the jobs it had already signalled, so the person saw a
+    /// failure and no record of what did stop. When no target
+    /// answered at all there is no progress to keep, and the first failure's
+    /// typed error — its host, whether to retry — says more than a row that
+    /// only repeats it; it is returned beside the rows rather than instead of
+    /// them, so the caller records the attempt before reporting it.
+    async fn cancel_each(
+        client: &JobClient<'_>,
+        targets: &[(&Host, spacedeck::job::JobId)],
+    ) -> CancelRun {
+        let mut first_failure = None;
+        let mut answered = 0_usize;
+        let mut not_stopped = 0_usize;
+        let mut rows = Vec::with_capacity(targets.len());
+        for (host, id) in targets {
+            let outcome = match client
+                .cancel(host, id, spacedeck::launch::DEFAULT_KILL_GRACE_SECS)
+                .await
+            {
+                Ok(outcome) => {
+                    answered += 1;
+                    if !cancel_stopped(outcome) {
+                        not_stopped += 1;
+                    }
+                    format!("{outcome:?}")
+                }
+                Err(error) => {
+                    not_stopped += 1;
+                    let outcome = format!("failed: {error}");
+                    first_failure.get_or_insert_with(|| OpsError::from(error));
+                    outcome
+                }
+            };
+            rows.push(CancelledJob {
+                host: host.name.clone(),
+                job_id: id.to_string(),
+                outcome,
+            });
+        }
+        CancelRun {
+            rows,
+            not_stopped,
+            nobody_answered: first_failure.filter(|_| answered == 0),
+        }
+    }
+
+    /// The failure for a cancel that found no job and could not ask some
+    /// host, or `None` when every host answered (and "not found" is true).
+    ///
+    /// The job may be running on exactly the host that was down, so
+    /// the sentence names the hosts rather than saying there was nothing to
+    /// cancel. The kind comes from the first host's own error; it is
+    /// retryable only when every host's error is, since a retry that cannot
+    /// help on one of them does not answer the question. The host is named
+    /// when there is exactly one, as the other faces do.
+    fn unreachable_cancel_error(
+        job: &str,
+        unreachable: Vec<(&Host, spacedeck::jobs::JobClientError)>,
+    ) -> Option<OpsError> {
+        let hosts: Vec<String> = unreachable
+            .iter()
+            .map(|(host, _)| host.name.clone())
+            .collect();
+        let retryable = unreachable
+            .iter()
+            .all(|(_, error)| cancel_error_retryable(error));
+        let (_, first) = unreachable.into_iter().next()?;
+        let mut error = OpsError::transport(
+            format!(
+                "cancel {job}: could not ask {} host(s) ({}), so the job may still be running \
+                 there: {first}",
+                hosts.len(),
+                hosts.join(", ")
+            ),
+            retryable,
+        );
+        if let [host] = hosts.as_slice() {
+            error = error.on_host(host.clone());
+        }
+        Some(error)
+    }
+
+    /// The cockpit's sentence for a resume that could not be worked out.
+    ///
+    /// An unreachable host is a refusal, not a gap to plan around: a
+    /// matrix point still running there would otherwise be placed again
+    /// beside itself. The message says so, so the person reads "nothing was
+    /// started" rather than a bare transport error.
+    fn resume_error(error: &spacedeck::schedule::ResumeError) -> OpsError {
+        let spacedeck::schedule::ResumeError::Unreachable {
+            name,
+            hosts,
+            source,
+            ..
+        } = &error
+        else {
+            // An unreadable record's own sentence already says which directory
+            // and what to do; it is not a transport failure to retry.
+            return OpsError::from(error.to_string());
+        };
+        let mut out = OpsError::transport(
+            format!(
+                "resume {name:?} refused: {} host(s) could not be read ({}), so what is left to \
+                 place is not known and nothing was started twice; bring them back, or leave out \
+                 a host you know is gone for good with a narrowed resume (`spacedeck resume \
+                 {name} --on <set>`): {source}",
+                hosts.len(),
+                hosts.join(", ")
+            ),
+            error.retryable().unwrap_or(false),
+        );
+        if let Some(host) = error.host() {
+            out = out.on_host(host);
+        }
+        out
+    }
+
+    /// A listing no host answered, as the failure it is.
+    ///
+    /// The same rule and sentence as `GET /api/v1/jobs` and the CLI: one host
+    /// answering with nothing is an answer, every host silent is not, and an
+    /// empty table under it would read as "nothing is running".
+    fn unanswered_listing(what: &str, hosts: usize, unreachable: usize) -> Option<OpsError> {
+        (hosts > 0 && unreachable >= hosts).then(|| {
+            OpsError::transport(
+                format!(
+                    "no host answered the {what} listing: {unreachable} of {hosts} host(s) \
+                     could not be asked, so an empty list here says nothing about what is running"
+                ),
+                true,
+            )
+        })
     }
 
     impl FleetOps for NativeOps {
@@ -1011,7 +3307,7 @@ mod native {
                     .sample(
                         self.transport.as_ref(),
                         &self.hosts,
-                        self.config.defaults.max_concurrent,
+                        self.read_concurrency(),
                     )
                     .await)
             })
@@ -1019,30 +3315,34 @@ mod native {
 
         fn trends(&self) -> OpsFuture<'_, Result<Trends, OpsError>> {
             Box::pin(async move {
-                let Some(ring) = &self.ring else {
+                let Some(ring) = self.ring.clone() else {
                     return Ok(BTreeMap::new());
                 };
-                Ok(self
-                    .hosts
-                    .iter()
-                    .map(|host| {
-                        let points = ring.read(&host.name);
-                        (
-                            host.name.clone(),
-                            spacedeck::ring::series(
-                                &points,
-                                spacedeck::ring::TREND_POINTS,
-                                spacedeck::ring::Point::activity,
-                            ),
-                        )
-                    })
-                    .collect())
+                let hosts = self.hosts.clone();
+                self.run_blocking(move || {
+                    hosts
+                        .iter()
+                        .map(|host| {
+                            let points = ring.read(&host.name);
+                            (
+                                host.name.clone(),
+                                spacedeck::ring::series(
+                                    &points,
+                                    spacedeck::ring::TREND_POINTS,
+                                    spacedeck::ring::Point::activity,
+                                ),
+                            )
+                        })
+                        .collect()
+                })
+                .await
+                .map_err(OpsError::from)
             })
         }
 
         fn jobs(&self, all: bool) -> OpsFuture<'_, Result<Listing<JobRow>, OpsError>> {
             Box::pin(async move {
-                let client = JobClient::new(self.transport.as_ref());
+                let client = self.job_client();
                 let scope = if all {
                     spacedeck::launch::PollScope::All
                 } else {
@@ -1059,10 +3359,26 @@ mod native {
                     &client,
                     &self.hosts,
                     scope,
-                    spacedeck::fanout::DEFAULT_PROBE_CONCURRENCY,
+                    self.read_concurrency(),
                     spacedeck::listing::Retention::Days(self.config.defaults.job_retention_days),
                 )
                 .await;
+                if let Some(error) =
+                    unanswered_listing("jobs", self.hosts.len(), listing.unreachable)
+                {
+                    return Err(error);
+                }
+                self.job_hosts
+                    .lock()
+                    .map_err(|_| {
+                        OpsError::new(OpsErrorKind::Other, "job host cache lock poisoned")
+                    })?
+                    .extend(
+                        listing
+                            .rows
+                            .iter()
+                            .map(|row| (row.job_id.clone(), row.host.clone())),
+                    );
                 let rows = listing
                     .rows
                     .into_iter()
@@ -1071,6 +3387,7 @@ mod native {
                         host: row.host,
                         tag: row.tag,
                         manifest: row.manifest_id,
+                        gang: row.gang_id,
                         status: row.status,
                     })
                     .collect();
@@ -1089,22 +3406,14 @@ mod native {
         ) -> OpsFuture<'a, Result<LogChunk, OpsError>> {
             Box::pin(async move {
                 let id = spacedeck::job::JobId::parse(job).map_err(|e| e.to_string())?;
-                let client = JobClient::new(self.transport.as_ref());
-                for host in &self.hosts {
-                    let Ok(report) = client.poll(host, std::slice::from_ref(&id)).await else {
-                        continue;
-                    };
-                    if !report.jobs.iter().any(|j| j.id == id) {
-                        continue;
-                    }
-                    let slice = client.log(host, &id, stderr, offset, 64 * 1024).await?;
-                    return Ok(LogChunk {
-                        text: slice.text().into_owned(),
-                        next_offset: slice.next_offset,
-                        generation: slice.generation,
-                    });
-                }
-                Err(OpsError::not_found(format!("no job {job} on any host")))
+                let client = self.job_client();
+                let host = self.host_of(&id).await?;
+                let slice = client.log(host, &id, stderr, offset, 64 * 1024).await?;
+                Ok(LogChunk {
+                    text: slice.text().into_owned(),
+                    next_offset: slice.next_offset,
+                    generation: slice.generation,
+                })
             })
         }
 
@@ -1246,29 +3555,98 @@ mod native {
             Ok(Some(rx))
         }
 
-        fn cancel<'a>(&'a self, job: &'a str) -> OpsFuture<'a, Result<String, OpsError>> {
+        fn cancel<'a>(
+            &'a self,
+            request: &'a CancelRequest,
+        ) -> OpsFuture<'a, Result<CancelAnswer, OpsError>> {
             Box::pin(async move {
                 // The selector rule is core's, so the cockpit finds the
                 // same job the command line would.
-                let selector =
-                    spacedeck::jobs::CancelSelector::from_parts(Some(job), None, None, false)
-                        .map_err(|e| e.to_string())?;
-                let client = JobClient::new(self.transport.as_ref());
-                let targets =
-                    spacedeck::jobs::resolve_cancel(&client, &self.hosts, &selector).await;
-                let Some((host, id)) = targets.first() else {
-                    return Err(OpsError::not_found(format!("no job {job} on any host")));
-                };
-                let outcome = client
-                    .cancel(host, id, spacedeck::launch::DEFAULT_KILL_GRACE_SECS)
-                    .await?;
+                let selector = spacedeck::jobs::CancelSelector::from_parts(
+                    Some(&request.job),
+                    None,
+                    None,
+                    false,
+                )
+                .map_err(|e| e.to_string())?;
+                let client = self.job_client();
+                let resolution = spacedeck::jobs::resolve_cancel(
+                    &client,
+                    &self.hosts,
+                    &selector,
+                    self.read_concurrency(),
+                )
+                .await;
+                let unanswered = resolution.unreachable_hosts();
+                let spacedeck::jobs::CancelResolution {
+                    targets,
+                    unreachable,
+                } = resolution;
+                // No target *and* a host that did not answer is
+                // "could not ask", never "nothing to cancel" — the job may be
+                // running on exactly the host that was down.
+                if targets.is_empty() {
+                    return Err(unreachable_cancel_error(&request.job, unreachable)
+                        .unwrap_or_else(|| {
+                            OpsError::not_found(format!("no job {} on any host", request.job))
+                        }));
+                }
+                let unreachable: Vec<CancelUnreachable> = unreachable
+                    .into_iter()
+                    .map(|(host, error)| CancelUnreachable {
+                        host: host.name.clone(),
+                        retryable: cancel_error_retryable(&error),
+                        error: error.to_string(),
+                    })
+                    .collect();
+                let mut names: Vec<String> =
+                    targets.iter().map(|(host, _)| host.name.clone()).collect();
+                names.dedup();
+                let summary = cancel_plan_summary(&request.job, &names, &unanswered);
+                if request.plan_only {
+                    if request.plan_token.is_some() {
+                        return Err(OpsError::refused(
+                            "a cancel plan request cannot also consume a plan token",
+                        ));
+                    }
+                    return Ok(Gated::Plan(self.make_plan(
+                        "job_cancel",
+                        summary,
+                        names,
+                        request.clone(),
+                    )?));
+                }
+                if let Some(token) = request.plan_token.as_deref() {
+                    self.consume_plan(token, "job_cancel")?;
+                }
+                let run = cancel_each(&client, &targets).await;
+                // Recorded before any failure is reported: a cancel whose every
+                // target failed may still have delivered SIGTERM, and returning
+                // first left no trail of an attempt that did something. The
+                // hosts it could not ask are named too, as the command line
+                // records its whole host set.
+                let audited: std::collections::BTreeSet<&String> =
+                    names.iter().chain(unanswered.iter()).collect();
                 self.record(
                     &spacedeck::audit::AuditEntry::new(spacedeck::audit::Face::Tui, "cancel")
-                        .on(&host.name)
-                        .hosts([host.name.clone()])
-                        .argv([job.to_owned()]),
+                        .on(names.join(","))
+                        .hosts(audited)
+                        .argv([request.job.clone()]),
                 );
-                Ok(format!("{job} on {}: {outcome:?}", host.name))
+                if let Some(error) = run.nobody_answered {
+                    return Err(error);
+                }
+                let ok = run.not_stopped == 0 && unreachable.is_empty();
+                Ok(Gated::Completed(Cancelled {
+                    schema: "spacedeck/v1".to_owned(),
+                    ok,
+                    summary: CancelSummary {
+                        total: run.rows.len(),
+                        not_stopped: run.not_stopped,
+                    },
+                    cancelled: run.rows,
+                    unreachable,
+                }))
             })
         }
 
@@ -1276,17 +3654,13 @@ mod native {
             &self,
         ) -> OpsFuture<'_, Result<std::collections::BTreeMap<String, u32>, OpsError>> {
             Box::pin(async move {
-                let client = JobClient::new(self.transport.as_ref());
+                let client = self.job_client();
                 // Leases, which is what capacity means. This pane used
                 // to count the non-terminal jobs a poll returned instead, and
                 // that is a different question: a slot another operator is
                 // holding showed here as free.
-                let capacity = spacedeck::ops::capacity(
-                    &client,
-                    &self.hosts,
-                    spacedeck::fanout::DEFAULT_PROBE_CONCURRENCY,
-                )
-                .await;
+                let capacity =
+                    spacedeck::ops::capacity(&client, &self.hosts, self.read_concurrency()).await;
                 Ok(capacity
                     .iter()
                     .map(|host| (host.host.clone(), host.free()))
@@ -1297,7 +3671,15 @@ mod native {
         fn ping<'a>(&'a self, host: &'a str) -> OpsFuture<'a, Result<String, OpsError>> {
             Box::pin(async move {
                 let entry = self.host_named(host)?;
-                let pong = spacedeck::ops::ping(self.transport.as_ref(), entry).await?;
+                // The same bound every other face applies: a host
+                // that opens a session and never answers `true` must not hang
+                // the cockpit.
+                let pong = spacedeck::ops::ping_with_timeout(
+                    self.transport.as_ref(),
+                    entry,
+                    self.config.defaults.connect_timeout,
+                )
+                .await?;
                 Ok(format!("{host}: answered in {} ms", pong.elapsed_ms))
             })
         }
@@ -1366,10 +3748,8 @@ mod native {
         fn job_detail<'a>(&'a self, job: &'a str) -> OpsFuture<'a, Result<JobDetail, OpsError>> {
             Box::pin(async move {
                 let id = spacedeck::job::JobId::parse(job).map_err(|e| e.to_string())?;
-                let Some(host) = self.host_of(&id).await else {
-                    return Err(OpsError::not_found(format!("no job {job} on any host")));
-                };
-                let client = JobClient::new(self.transport.as_ref());
+                let host = self.host_of(&id).await?;
+                let client = self.job_client();
                 let meta = client.meta(host, &id).await?;
                 let report = client.poll(host, std::slice::from_ref(&id)).await?;
                 let status = report
@@ -1414,22 +3794,25 @@ mod native {
                     // the script. Saying nothing beats reconstructing it.
                     argv: Vec::new(),
                     extra,
+                    events: outcome.events.events.clone(),
+                    events_skipped: outcome.events.skipped,
                 })
             })
         }
 
         fn sessions(&self) -> OpsFuture<'_, Result<Listing<SessionRow>, OpsError>> {
             Box::pin(async move {
-                let client = JobClient::new(self.transport.as_ref());
+                let client = self.job_client();
                 // The sweep is the core's; the rows are this view's. A host
                 // that cannot be reached contributes nothing and is counted,
                 // which is the same everywhere because it happens once.
-                let sweep = spacedeck::ops::sessions(
-                    &client,
-                    &self.hosts,
-                    spacedeck::fanout::DEFAULT_PROBE_CONCURRENCY,
-                )
-                .await;
+                let sweep =
+                    spacedeck::ops::sessions(&client, &self.hosts, self.read_concurrency()).await;
+                if let Some(error) =
+                    unanswered_listing("sessions", self.hosts.len(), sweep.unreachable)
+                {
+                    return Err(error);
+                }
                 Ok(Listing {
                     rows: sweep
                         .sightings
@@ -1453,7 +3836,7 @@ mod native {
         ) -> OpsFuture<'a, Result<String, OpsError>> {
             Box::pin(async move {
                 let entry = self.host_named(host)?;
-                let client = JobClient::new(self.transport.as_ref());
+                let client = self.job_client();
                 // The multiplexer is resolved by listing, as the other two
                 // faces have always resolved it. This one asked zellij for
                 // every session, so a tmux session listed one pane away could
@@ -1470,7 +3853,11 @@ mod native {
             })
         }
 
-        fn attach_argv(&self, host: &str, session: &str) -> Option<Vec<String>> {
+        fn attach_argv(&self, host: &str, session: &str, backend: &str) -> Option<Vec<String>> {
+            // Refused rather than defaulted: guessing zellij for every row is
+            // exactly how a tmux session came to be attached with the wrong
+            // client.
+            let backend = spacedeck::session::Backend::parse(backend)?;
             let entry = self.inventory.get(host)?;
             let resolved = self.transport.resolve(entry);
             let local = std::env::var("USER").unwrap_or_default();
@@ -1480,40 +3867,51 @@ mod native {
             // sessions just listed.
             let user = (resolved.user != local).then(|| resolved.user.clone());
             Some(spacedeck::session::attach_command(
-                spacedeck::session::Backend::Zellij,
+                backend,
                 &entry.addr,
                 session,
                 user.as_deref(),
             ))
         }
 
-        fn history(&self) -> OpsFuture<'_, Result<Vec<HistoryRow>, OpsError>> {
+        fn history(&self) -> OpsFuture<'_, Result<Counted<HistoryRow>, OpsError>> {
             Box::pin(async move {
-                let Some(log) = &self.audit else {
-                    return Ok(Vec::new());
+                let Some(log) = self.audit.clone() else {
+                    return Ok(Counted::default());
                 };
                 let actor = std::env::var("USER").unwrap_or_default();
-                let entries = log
-                    .read(200, &|entry| {
-                        !entry.plan_only && (actor.is_empty() || entry.actor == actor)
+                let read = self
+                    .run_blocking(move || {
+                        log.read_counted(200, &|entry| {
+                            !entry.plan_only && (actor.is_empty() || entry.actor == actor)
+                        })
                     })
-                    .map_err(|e| e.to_string())?;
-                Ok(entries
-                    .into_iter()
-                    .map(|entry| HistoryRow {
-                        at: entry.at,
-                        action: entry.action,
-                        on: entry.on.unwrap_or_default(),
-                        argv: entry.argv,
-                        plan_only: entry.plan_only,
-                    })
-                    .collect())
+                    .await
+                    .map_err(OpsError::from)?
+                    .map_err(|error| error.to_string())?;
+                Ok(Counted {
+                    rows: read
+                        .entries
+                        .into_iter()
+                        .map(|entry| HistoryRow {
+                            at: entry.at,
+                            action: entry.action,
+                            on: entry.on.unwrap_or_default(),
+                            argv: entry.argv,
+                            plan_only: entry.plan_only,
+                        })
+                        .collect(),
+                    skipped: read.skipped,
+                })
             })
         }
 
         fn manifests(&self) -> Vec<String> {
             let mut out = Vec::new();
             for dir in &self.config.tui.manifest_dirs {
+                if out.len() >= MAX_MANIFEST_FILES {
+                    break;
+                }
                 let expanded = if let Some(rest) = dir.strip_prefix("~/") {
                     std::env::var("HOME")
                         .map_or_else(|_| dir.clone(), |home| format!("{home}/{rest}"))
@@ -1523,7 +3921,13 @@ mod native {
                 let Ok(entries) = std::fs::read_dir(&expanded) else {
                     continue;
                 };
-                for entry in entries.flatten() {
+                for entry in entries {
+                    if out.len() >= MAX_MANIFEST_FILES {
+                        break;
+                    }
+                    let Ok(entry) = entry else {
+                        continue;
+                    };
                     let path = entry.path();
                     if path.extension().is_some_and(|e| e == "toml") {
                         out.push(path.display().to_string());
@@ -1536,77 +3940,157 @@ mod native {
 
         fn sync<'a>(
             &'a self,
-            profile: &'a str,
-            on: Option<&'a str>,
-            plan: bool,
-        ) -> OpsFuture<'a, Result<Vec<String>, OpsError>> {
+            request: &'a SyncRequest,
+        ) -> OpsFuture<'a, Result<Gated<SyncAnswer, SyncRequest>, OpsError>> {
             Box::pin(async move {
-                let found = spacedeck::sync::lookup(&self.config.sync, profile)
-                    .map_err(|e| e.to_string())?;
-                found.validate(profile).map_err(|e| e.to_string())?;
-                let expression = match on {
-                    Some(on) => on.to_owned(),
-                    None => found.host_set(profile).map_err(|e| e.to_string())?,
+                if request.plan_only && request.plan_token.is_some() {
+                    return Err(OpsError::refused(
+                        "a sync plan request cannot also consume a plan token",
+                    ));
+                }
+                let prepared = self.prepare_sync(request)?;
+                if request.plan_only {
+                    return self.plan_sync(request, prepared);
+                }
+                self.execute_sync(request, prepared).await
+            })
+        }
+
+        fn watch_start<'a>(
+            &'a self,
+            request: &'a WatchStartRequest,
+        ) -> OpsFuture<'a, Result<WatchStartAnswer, OpsError>> {
+            Box::pin(async move {
+                let prepared = self.prepare_watch(request).await?;
+                if request.plan_only {
+                    self.plan_watch(prepared)
+                } else {
+                    self.admit_watch(prepared)
+                }
+            })
+        }
+
+        fn watch_heartbeat<'a>(
+            &'a self,
+            request: &'a WatchControlRequest,
+        ) -> OpsFuture<'a, Result<WatchHeartbeat, OpsError>> {
+            Box::pin(async move {
+                let watches = self.watches.lock().map_err(|_| {
+                    OpsError::new(OpsErrorKind::Other, "watch registry lock poisoned")
+                })?;
+                let entry = watches.get(&request.operation_id).ok_or_else(|| {
+                    OpsError::not_found(format!("watch {} does not exist", request.operation_id))
+                })?;
+                if entry.control_id != request.control_id {
+                    return Err(OpsError::refused(
+                        "watch control identity does not own this operation",
+                    ));
+                }
+                let mut state = entry
+                    .status
+                    .lock()
+                    .map_err(|_| OpsError::new(OpsErrorKind::Other, "watch state lock poisoned"))?;
+                if state.lifecycle.is_terminal()
+                    || matches!(
+                        state.lifecycle,
+                        WatchLifecycle::Detached | WatchLifecycle::Unsupervised
+                    )
+                {
+                    return Err(OpsError::refused(
+                        "watch lease is no longer active and cannot be revived",
+                    ));
+                }
+                if std::time::Instant::now() >= state.deadline {
+                    state.lifecycle = match state.kind {
+                        WatchKind::Gang => WatchLifecycle::Unsupervised,
+                        WatchKind::Sync => WatchLifecycle::Expired,
+                    };
+                    state.events.push("lease_expired", "watch lease expired");
+                    let _ = entry.cancel.send(true);
+                    return Err(OpsError::refused("watch lease expired; start a new watch"));
+                }
+                state.deadline =
+                    std::time::Instant::now() + std::time::Duration::from_secs(WATCH_LEASE_SECS);
+                Ok(WatchHeartbeat {
+                    operation_id: request.operation_id.clone(),
+                    lifecycle: state.lifecycle,
+                    lease_secs: WATCH_LEASE_SECS,
+                })
+            })
+        }
+
+        fn watch_status<'a>(
+            &'a self,
+            request: &'a WatchControlRequest,
+        ) -> OpsFuture<'a, Result<WatchStatus, OpsError>> {
+            Box::pin(async move {
+                let watches = self.watches.lock().map_err(|_| {
+                    OpsError::new(OpsErrorKind::Other, "watch registry lock poisoned")
+                })?;
+                let entry = watches.get(&request.operation_id).ok_or_else(|| {
+                    OpsError::not_found(format!("watch {} does not exist", request.operation_id))
+                })?;
+                if entry.control_id != request.control_id {
+                    return Err(OpsError::refused(
+                        "watch control identity does not own this operation",
+                    ));
+                }
+                let state = entry
+                    .status
+                    .lock()
+                    .map_err(|_| OpsError::new(OpsErrorKind::Other, "watch state lock poisoned"))?;
+                Ok(Self::public_watch_status(&request.operation_id, &state))
+            })
+        }
+
+        fn watch_stop<'a>(
+            &'a self,
+            request: &'a WatchControlRequest,
+        ) -> OpsFuture<'a, Result<WatchStopped, OpsError>> {
+            Box::pin(async move {
+                let watches = self.watches.lock().map_err(|_| {
+                    OpsError::new(OpsErrorKind::Other, "watch registry lock poisoned")
+                })?;
+                let entry = watches.get(&request.operation_id).ok_or_else(|| {
+                    OpsError::not_found(format!("watch {} does not exist", request.operation_id))
+                })?;
+                if entry.control_id != request.control_id {
+                    return Err(OpsError::refused(
+                        "watch control identity does not own this operation",
+                    ));
+                }
+                let mut state = entry
+                    .status
+                    .lock()
+                    .map_err(|_| OpsError::new(OpsErrorKind::Other, "watch state lock poisoned"))?;
+                if state.lifecycle.is_terminal() {
+                    return Ok(WatchStopped {
+                        operation_id: request.operation_id.clone(),
+                        lifecycle: state.lifecycle,
+                        detached: false,
+                        summary: "watch already ended".to_owned(),
+                    });
+                }
+                let summary = match state.kind {
+                    WatchKind::Gang => {
+                        "watch stopped; gang supervision detached and ranks remain running"
+                    }
+                    WatchKind::Sync => "watch stopped; sync watcher detached",
                 };
-                let hosts = self.resolve_hosts(&expression);
-                if hosts.is_empty() {
-                    return Err(OpsError::not_found(format!(
-                        "{expression} matched no hosts"
-                    )));
-                }
-                let mut transfers = Vec::with_capacity(hosts.len());
-                for host in &hosts {
-                    transfers.push(
-                        found
-                            .transfer(profile, &host.name, &host.addr, plan)
-                            .map_err(|e| e.to_string())?,
-                    );
-                }
-                let outcomes = spacedeck::sync::execute_all(
-                    &transfers,
-                    &found.verify,
-                    self.config.defaults.max_concurrent,
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-                let mut entry =
-                    spacedeck::audit::AuditEntry::new(spacedeck::audit::Face::Tui, "sync")
-                        .on(&expression)
-                        .hosts(hosts.iter().map(|h| h.name.clone()))
-                        .argv([profile.to_owned()]);
-                if plan {
-                    entry = entry.plan_only();
-                }
-                self.record(&entry);
-                Ok(outcomes
-                    .iter()
-                    .map(|outcome| {
-                        let state = if outcome.ok() {
-                            "ok"
-                        } else if outcome.alias_unresolved().is_some() {
-                            // Before `unreachable`, which it also satisfies:
-                            // the host may be perfectly reachable and the name
-                            // is what rsync's ssh could not resolve. Saying
-                            // "unreachable" here is the false verdict the CLI
-                            // spells out in full.
-                            "alias unresolved"
-                        } else if outcome.unreachable() {
-                            "unreachable"
-                        } else if outcome.source_absent() {
-                            "source absent"
-                        } else {
-                            "failed"
-                        };
-                        let files = outcome
-                            .stdout
-                            .lines()
-                            .find(|line| line.contains("Number of regular files transferred"))
-                            .unwrap_or("")
-                            .trim()
-                            .to_owned();
-                        format!("{:<14} {state}  {files}", outcome.host)
-                    })
-                    .collect())
+                state.lifecycle = WatchLifecycle::Detached;
+                state.events.push("detached", summary);
+                let _ = entry.cancel.send(true);
+                Ok(WatchStopped {
+                    operation_id: request.operation_id.clone(),
+                    lifecycle: WatchLifecycle::Detached,
+                    detached: true,
+                    summary: match state.kind {
+                        WatchKind::Gang => "watch detached; workload remains running".to_owned(),
+                        WatchKind::Sync => {
+                            "watch detached; sync watcher remains available".to_owned()
+                        }
+                    },
+                })
             })
         }
 
@@ -1667,49 +4151,95 @@ mod native {
             out
         }
 
-        fn wake<'a>(&'a self, host: &'a str) -> OpsFuture<'a, Result<String, OpsError>> {
+        fn wake<'a>(
+            &'a self,
+            request: &'a WakeRequest,
+        ) -> OpsFuture<'a, Result<WakeAnswer, OpsError>> {
             Box::pin(async move {
-                let Some(entry) = self.inventory.get(host) else {
-                    return Err(
-                        OpsError::not_found(format!("{host} is not in the inventory"))
-                            .on_host(host),
-                    );
+                let Some(entry) = self.inventory.get(&request.host) else {
+                    return Err(OpsError::not_found(format!(
+                        "{} is not in the inventory",
+                        request.host
+                    ))
+                    .on_host(&request.host));
                 };
+                if request.plan_only {
+                    if request.plan_token.is_some() {
+                        return Err(OpsError::refused(
+                            "a wake plan request cannot also consume a plan token",
+                        ));
+                    }
+                    // A plan for a packet that cannot be built is refused as
+                    // the send would be, before a confirmation offers it: a
+                    // host with no `mac` used to be asked "wake it?" and only
+                    // refused after `y`.
+                    spacedeck::wake::packets_for(std::slice::from_ref(entry))
+                        .map_err(|e| OpsError::refused(e.to_string()).on_host(&request.host))?;
+                    return Ok(Gated::Plan(self.make_plan(
+                        "wake",
+                        format!("wake host {}", request.host),
+                        vec![entry.name.clone()],
+                        request.clone(),
+                    )?));
+                }
+                if let Some(token) = request.plan_token.as_deref() {
+                    self.consume_plan(token, "wake")?;
+                }
                 let packets = spacedeck::wake::packets_for(std::slice::from_ref(entry))
                     .map_err(|e| e.to_string())?;
                 let sent = spacedeck::wake::send_locally(&packets);
                 match sent.first() {
-                    Some((_, None)) => Ok(format!(
-                        "{host}: magic packet sent; the fleet view says when it answers"
-                    )),
-                    Some((_, Some(error))) => {
+                    Some((host, None)) => Ok(Gated::Completed(Woken {
+                        schema: "spacedeck/v1".to_owned(),
+                        ok: true,
+                        sent: vec![WakeSent {
+                            host: host.clone(),
+                            sent: true,
+                            error: None,
+                        }],
+                        relayed: Vec::new(),
+                        summary: spacedeck::contract::Summary {
+                            total: 1,
+                            ok: 1,
+                            failed: 0,
+                            unreachable: 0,
+                            cancelled: 0,
+                        },
+                    })),
+                    Some((host, Some(error))) => {
                         Err(OpsError::transport(format!("{host}: {error}"), false).on_host(host))
                     }
-                    None => Err(
-                        OpsError::transport(format!("{host}: nothing to send"), false)
-                            .on_host(host),
-                    ),
+                    None => Err(OpsError::transport(
+                        format!("{}: nothing to send", request.host),
+                        false,
+                    )
+                    .on_host(&request.host)),
                 }
             })
         }
 
         fn idle_gpus(&self) -> OpsFuture<'_, Result<BTreeMap<String, usize>, OpsError>> {
             Box::pin(async move {
-                let Some(ring) = spacedeck::ring::Ring::discover(self.config.defaults.ring_samples)
-                else {
+                let Some(ring) = self.ring.clone() else {
                     // Not an error: a fleet with the ring off has no idleness
                     // to report, and a column that is simply blank says that
                     // better than a message nobody asked for.
                     return Ok(BTreeMap::new());
                 };
                 let names: Vec<String> = self.hosts.iter().map(|h| h.name.clone()).collect();
-                let report = spacedeck::ring::idle_over(
-                    &ring,
-                    &names,
-                    IDLE_WINDOW_MS,
-                    spacedeck::ring::DEFAULT_IDLE_THRESHOLD,
-                    spacedeck::ring::now_unix_ms(),
-                );
+                let report = self
+                    .run_blocking(move || {
+                        spacedeck::ring::idle_over_result(
+                            &ring,
+                            &names,
+                            IDLE_WINDOW_MS,
+                            spacedeck::ring::DEFAULT_IDLE_THRESHOLD,
+                            spacedeck::ring::now_unix_ms(),
+                        )
+                    })
+                    .await
+                    .map_err(OpsError::from)?
+                    .map_err(|error| error.to_string())?;
                 Ok(report
                     .hosts
                     .into_iter()
@@ -1719,19 +4249,23 @@ mod native {
             })
         }
 
-        fn ledger(&self) -> OpsFuture<'_, Result<Vec<LedgerRow>, OpsError>> {
+        fn ledger(&self) -> OpsFuture<'_, Result<Counted<LedgerRow>, OpsError>> {
             Box::pin(async move {
                 let Some(ledger) = spacedeck::ledger::Ledger::discover() else {
-                    return Ok(Vec::new());
+                    return Ok(Counted::default());
                 };
-                let read = ledger
-                    .read_counted(
-                        spacedeck::ring::now_unix_ms(),
-                        spacedeck::ledger::DEFAULT_DAYS,
-                    )
-                    .map_err(|e| e.to_string())?;
-                Ok(
-                    spacedeck::ledger::tally(&read.entries, spacedeck::ledger::By::Manifest)
+                let read = self
+                    .run_blocking(move || {
+                        ledger.read_counted(
+                            spacedeck::ring::now_unix_ms(),
+                            spacedeck::ledger::DEFAULT_DAYS,
+                        )
+                    })
+                    .await
+                    .map_err(OpsError::from)?
+                    .map_err(|error| error.to_string())?;
+                Ok(Counted {
+                    rows: spacedeck::ledger::tally(&read.entries, spacedeck::ledger::By::Manifest)
                         .into_iter()
                         .map(|row| LedgerRow {
                             key: row.key,
@@ -1739,7 +4273,8 @@ mod native {
                             slot_hours: row.slot_hours,
                         })
                         .collect(),
-                )
+                    skipped: read.skipped,
+                })
             })
         }
 
@@ -1769,10 +4304,11 @@ mod native {
                 // and deletes the expired ones, and the design allows the state root
                 // to be a slow or networked `$HOME`.
                 let store = store.clone();
-                let pending = tokio::task::spawn_blocking(move || store.pending(now))
+                let pending = self
+                    .run_blocking(move || store.pending(now))
                     .await
-                    .map_err(|e| e.to_string())?
-                    .map_err(|e| e.to_string())?;
+                    .map_err(OpsError::from)?
+                    .map_err(|error| error.to_string())?;
                 Ok(pending
                     .into_iter()
                     .map(|plan| PlanRow {
@@ -1827,138 +4363,56 @@ mod native {
 
         fn submit<'a>(
             &'a self,
-            manifest: &'a str,
-            token: &'a str,
-            on: Option<&'a str>,
-            plan: bool,
-        ) -> OpsFuture<'a, Result<String, OpsError>> {
+            request: &'a SubmitRequest,
+        ) -> OpsFuture<'a, Result<Gated<SubmitAnswer, SubmitRequest>, OpsError>> {
             Box::pin(async move {
-                let text = std::fs::read_to_string(manifest)
-                    .map_err(|e| format!("could not read {manifest}: {e}"))?;
-                // Read, override, expand, resolve — in core. The exec
-                // rails come with it: a job naming its own machine is confined
-                // to it, and a `no-exec` host is refused rather than placed on.
-                let prepared = spacedeck::schedule::prepare_submit(
-                    &text,
-                    on,
-                    None,
-                    &self.config.limits,
-                    &|expression| self.exec_hosts(expression),
-                )
-                .map_err(|e| e.to_string())?;
-
-                let mut entry =
-                    spacedeck::audit::AuditEntry::new(spacedeck::audit::Face::Tui, "submit")
-                        .on(&prepared.expression)
-                        .hosts(prepared.hosts.iter().map(|h| h.name.clone()))
-                        .argv([manifest.to_owned()]);
-                if plan {
-                    entry = entry.plan_only();
-                }
-                self.record(&entry);
-                if plan {
-                    return Ok(format!(
-                        "{} — {} job(s) on {} candidate host(s): {}",
-                        prepared.manifest.manifest.name,
-                        prepared.planned.len(),
-                        prepared.hosts.len(),
-                        prepared
-                            .hosts
-                            .iter()
-                            .map(|h| h.name.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
+                if request.plan_only && request.plan_token.is_some() {
+                    return Err(OpsError::refused(
+                        "a submit plan request cannot also consume a plan token",
                     ));
                 }
-
-                let client = JobClient::new(self.transport.as_ref());
-                // Placed, not drained. A cockpit that blocked for the length of
-                // a sweep is a cockpit that has stopped being one; the Jobs
-                // view is where the rest of the story is told, and closing the
-                // cockpit mid-drain leaves the jobs running.
-                let submitted = spacedeck::schedule::submit_manifest(
-                    &client,
-                    &prepared,
-                    &self.submit_options(Some(token.to_owned()), false),
-                    // The ledger and the `job_done` hook, by construction: a
-                    // submit from the cockpit reaches the same fleet as one
-                    // from a shell, and used to leave no ledger line at all.
-                    &spacedeck::schedule::Recorder::for_manifest(&prepared.manifest.manifest.name)
-                        .with_job_done(self.config.hooks.job_done.clone()),
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-                let report = match submitted {
-                    spacedeck::schedule::Submitted::AlreadyDone { owner } => {
-                        return Ok(format!(
-                            "token {token} was already used by {owner}; nothing submitted"
-                        ))
-                    }
-                    spacedeck::schedule::Submitted::Placed(placed) => placed.report,
-                };
-                Ok(format!(
-                    "{}: {} placed, {} unplaced — watch them on the Jobs tab",
-                    prepared.manifest.manifest.name,
-                    report.running.len() + report.finished.len(),
-                    report.unplaced.len()
-                ))
+                let prepared = self.prepare_submit(request).await?;
+                if request.plan_only {
+                    self.plan_submit(prepared)
+                } else {
+                    self.execute_submit(prepared).await
+                }
             })
         }
 
-        fn resume<'a>(&'a self, manifest: &'a str) -> OpsFuture<'a, Result<String, OpsError>> {
+        fn resume<'a>(
+            &'a self,
+            request: &'a ResumeRequest,
+        ) -> OpsFuture<'a, Result<Gated<ResumeAnswer, ResumeRequest>, OpsError>> {
             Box::pin(async move {
-                let client = JobClient::new(self.transport.as_ref());
-                let found = spacedeck::schedule::find_resumption(
-                    &client,
-                    &self.hosts,
-                    manifest,
-                    None,
-                    &self.config.limits,
-                    &|expression| self.exec_hosts(expression),
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-                if found.remaining.is_empty() {
-                    return Ok(format!(
-                        "{manifest} (stored on {}): nothing left to place",
-                        found.found_on
+                if request.plan_only && request.plan_token.is_some() {
+                    return Err(OpsError::refused(
+                        "a resume plan request cannot also consume a plan token",
                     ));
                 }
-                let report = spacedeck::schedule::resume_manifest(
-                    &client,
-                    &found,
-                    &self.submit_options(None, false),
-                    &spacedeck::schedule::Recorder::for_manifest(&found.manifest.manifest.name)
-                        .with_job_done(self.config.hooks.job_done.clone()),
-                )
-                .await?;
-                self.record(
-                    &spacedeck::audit::AuditEntry::new(spacedeck::audit::Face::Tui, "resume")
-                        .on(&found.manifest.manifest.on)
-                        .hosts(found.hosts.iter().map(|h| h.name.clone()))
-                        .argv([manifest.to_owned()]),
-                );
-                Ok(format!(
-                    "{manifest}: {} of {} remaining job(s) placed",
-                    report.running.len() + report.finished.len(),
-                    found.remaining.len()
-                ))
+                let prepared = self.prepare_resume(request).await?;
+                if request.plan_only {
+                    self.plan_resume(prepared)
+                } else {
+                    self.execute_resume(prepared).await
+                }
             })
         }
 
         fn candidate_hosts(&self) -> Vec<String> {
-            let Some(text) = ssh_config_text() else {
+            let Some(parsed) = user_ssh_config() else {
                 return Vec::new();
             };
-            let parsed = spacedeck::ssh::SshConfigFile::parse(&text);
             let mut out: Vec<String> = parsed
                 .entries
                 .iter()
                 .flat_map(|entry| entry.patterns.clone())
                 // A wildcard is refused rather than offered, exactly as
                 // `config init` refuses it: a wildcard in an allowlist is not
-                // an allowlist.
-                .filter(|pattern| !pattern.contains('*') && !pattern.contains('?'))
+                // an allowlist. A `!negated` pattern names no host at all.
+                .filter(|pattern| {
+                    !pattern.contains('*') && !pattern.contains('?') && !pattern.starts_with('!')
+                })
                 .filter(|pattern| self.inventory.get(pattern).is_none())
                 .collect();
             out.sort();
@@ -1968,10 +4422,7 @@ mod native {
 
         fn propose_host<'a>(&'a self, alias: &'a str) -> OpsFuture<'a, Result<String, OpsError>> {
             Box::pin(async move {
-                let text = ssh_config_text()
-                    .ok_or_else(|| "no ~/.ssh/config to propose from".to_owned())?;
-                let proposal = spacedeck::propose::propose_host(&text, alias)
-                    .ok_or_else(|| format!("{alias} is not in ~/.ssh/config"))?;
+                let proposal = proposal_for(user_ssh_config(), alias)?;
                 if proposal.accepted == 0 {
                     return Err(OpsError::refused(format!(
                         "{alias} would be proposed commented out:\n{}",
@@ -1987,10 +4438,7 @@ mod native {
                 let Some(path) = self.config_path.clone() else {
                     return Err(OpsError::not_found("no configuration file to write to"));
                 };
-                let text = ssh_config_text()
-                    .ok_or_else(|| "no ~/.ssh/config to propose from".to_owned())?;
-                let proposal = spacedeck::propose::propose_host(&text, alias)
-                    .ok_or_else(|| format!("{alias} is not in ~/.ssh/config"))?;
+                let proposal = proposal_for(user_ssh_config(), alias)?;
                 if proposal.accepted == 0 {
                     return Err(OpsError::refused(format!(
                         "{alias} is not something to add unreviewed; edit the file by hand"
@@ -2000,21 +4448,7 @@ mod native {
                 // file and holds comments this has no business reflowing, so the
                 // block goes on the end exactly as `config init --write` renders
                 // it and the operator moves it if they care where it sits.
-                let mut current = std::fs::read_to_string(&path).unwrap_or_default();
-                if !current.ends_with('\n') {
-                    current.push('\n');
-                }
-                current.push('\n');
-                current.push_str(proposal.rendered.trim_end());
-                current.push('\n');
-                // Through a temporary and a rename, keeping the file's own
-                // permissions. This is a read-modify-write of the operator's
-                // configuration — which *is* the allowlist — and the direct
-                // `write` it replaces truncated first: an interrupted cockpit
-                // left an empty `config.toml`, which reads as a fleet with no
-                // hosts and an allowlist that permits nothing.
-                spacedeck::statedir::replace_atomically(&path, current.as_bytes(), None)
-                    .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+                append_host_block(&path, alias, &proposal.rendered)?;
                 // A grant of access is the one thing the trail must never miss.
                 self.record(
                     &spacedeck::audit::AuditEntry::new(
@@ -2036,17 +4470,950 @@ mod native {
         }
     }
 
-    /// The user's `~/.ssh/config`, if there is one.
-    fn ssh_config_text() -> Option<String> {
-        let home = std::env::var_os("HOME")?;
-        std::fs::read_to_string(std::path::PathBuf::from(home).join(".ssh").join("config")).ok()
+    /// Appends a rendered host block to the operator's configuration.
+    ///
+    /// The configuration *is* the allowlist, so this is the one write the
+    /// cockpit makes that must never lose what was there. It takes the same
+    /// stable sibling lock every other cooperating writer of the file takes,
+    /// reads under it, and distinguishes the file's absence from a
+    /// file it could not read: an unreadable file used to become an empty
+    /// one, which then read as a fleet with no hosts. A block for an alias the
+    /// file already grants is refused rather than duplicated, which is also
+    /// what two cockpits adding the same host at once resolve to.
+    fn append_host_block(
+        path: &std::path::Path,
+        alias: &str,
+        rendered: &str,
+    ) -> Result<(), OpsError> {
+        let _lock = spacedeck::statedir::StateLock::acquire(path)
+            .map_err(|e| format!("could not lock {}: {e}", path.display()))?;
+        let mut current = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                return Err(OpsError::from(format!(
+                    "could not read {}: {e}; nothing was written",
+                    path.display()
+                )))
+            }
+        };
+        let header = format!("[hosts.{alias:?}]");
+        if current.lines().any(|line| line.trim_end() == header) {
+            return Err(OpsError::refused(format!(
+                "{alias} is already in {}",
+                path.display()
+            )));
+        }
+        if !current.is_empty() && !current.ends_with('\n') {
+            current.push('\n');
+        }
+        if !current.is_empty() {
+            current.push('\n');
+        }
+        current.push_str(rendered.trim_end());
+        current.push('\n');
+        // Through a temporary and a rename, keeping the file's own
+        // permissions. This is a read-modify-write of the operator's
+        // configuration — which *is* the allowlist — and the direct
+        // `write` it replaces truncated first: an interrupted cockpit
+        // left an empty `config.toml`, which reads as a fleet with no
+        // hosts and an allowlist that permits nothing.
+        if path.exists() {
+            spacedeck::statedir::replace_atomically(path, current.as_bytes(), None)
+        } else {
+            spacedeck::statedir::publish_private_noclobber(path, current.as_bytes())
+        }
+        .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+        Ok(())
+    }
+
+    /// The user's `~/.ssh/config`, loaded as `config init` loads it.
+    ///
+    /// Read as a file rather than as text, so an `Include` resolves relative
+    /// to `~/.ssh` as `ssh` resolves it. Parsing the text resolved it against
+    /// the cockpit's working directory: an alias under `Include config.d/*`
+    /// was "not in ~/.ssh/config" here while `config init` proposed it, and a
+    /// `config.d/` that happened to sit in the working directory was read
+    /// instead. An include that cannot be read hides only its own hosts.
+    fn user_ssh_config() -> Option<spacedeck::ssh::SshConfigFile> {
+        std::env::var_os("HOME")?;
+        let path = spacedeck::ssh::user_config_path();
+        std::fs::metadata(&path).ok()?;
+        spacedeck::ssh::SshConfigFile::load_lenient(&path).ok()
+    }
+
+    /// The proposal for one alias, or why there is none.
+    fn proposal_for(
+        loaded: Option<spacedeck::ssh::SshConfigFile>,
+        alias: &str,
+    ) -> Result<spacedeck::propose::Proposal, OpsError> {
+        let loaded = loaded.ok_or_else(|| "no ~/.ssh/config to propose from".to_owned())?;
+        Ok(spacedeck::propose::propose_host_from(&loaded, alias)
+            .ok_or_else(|| format!("{alias} is not in ~/.ssh/config"))?)
     }
 
     #[cfg(test)]
     #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     mod tests {
-        use super::{Inventory, NativeOps, SshTransport};
+        use super::{
+            CancelRequest, CancelSummary, CancelUnreachable, Cancelled, CancelledJob, Inventory,
+            JobHostCache, NativeOps, NativeWatch, NativeWatchStatus, NativeWatchWorker,
+            PreparedResume, PreparedSync, ResumeRequest, SshTransport, SubmitRequest, SyncRequest,
+            MAX_JOB_HOST_CACHE_ENTRIES,
+        };
         use crate::FleetOps;
+        use spacedeck::ssh::SshConfigFile;
+
+        fn scratch_config(label: &str) -> std::path::PathBuf {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "spacedeck-tui-append-host-{}-{label}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir.join("config.toml")
+        }
+
+        /// The add-host proposal follows an `Include` relative to the file,
+        /// never to the working directory, and refuses an alias nowhere in it.
+        #[test]
+        fn add_host_proposes_an_alias_defined_in_an_include() {
+            let dir = scratch_config("include").with_file_name("ssh");
+            std::fs::create_dir_all(dir.join("config.d")).unwrap();
+            std::fs::write(
+                dir.join("config.d/extra"),
+                "Host pi\n  HostName 192.0.2.50\n",
+            )
+            .unwrap();
+            let root = dir.join("config");
+            std::fs::write(
+                &root,
+                "Include config.d/*\nHost nas\n  HostName 127.0.0.1\n",
+            )
+            .unwrap();
+            let loaded = || SshConfigFile::load_lenient(&root).ok();
+            let proposal = super::proposal_for(loaded(), "pi").expect("pi is in the include");
+            assert!(
+                proposal.rendered.contains("[hosts.\"pi\"]"),
+                "{}",
+                proposal.rendered
+            );
+            assert!(super::proposal_for(loaded(), "nowhere").is_err());
+            assert!(super::proposal_for(None, "pi").is_err());
+        }
+
+        const RENDERED: &str = "[hosts.\"edge\"]\naddr = \"10.254.0.4\"\n";
+
+        #[test]
+        fn appending_a_host_keeps_every_byte_the_operator_wrote() {
+            let path = scratch_config("keep");
+            let original = "# curated by hand\n[hosts.\"nova\"]\naddr = \"nova\"";
+            std::fs::write(&path, original).unwrap();
+            super::append_host_block(&path, "edge", RENDERED).unwrap();
+            let after = std::fs::read_to_string(&path).unwrap();
+            assert!(after.starts_with(original), "{after}");
+            assert!(
+                after.ends_with("\n\n[hosts.\"edge\"]\naddr = \"10.254.0.4\"\n"),
+                "{after}"
+            );
+        }
+
+        #[test]
+        fn an_unreadable_configuration_is_left_alone_rather_than_emptied() {
+            let path = scratch_config("unreadable");
+            // A directory where the file should be: `read_to_string` fails
+            // with something other than NotFound, and the old code turned
+            // that into an empty allowlist plus one host.
+            std::fs::create_dir(&path).unwrap();
+            let error = super::append_host_block(&path, "edge", RENDERED).unwrap_err();
+            assert!(error.to_string().contains("nothing was written"), "{error}");
+            assert!(path.is_dir(), "the unreadable path must not be replaced");
+        }
+
+        #[test]
+        fn a_host_the_file_already_grants_is_refused_rather_than_duplicated() {
+            let path = scratch_config("duplicate");
+            std::fs::write(&path, RENDERED).unwrap();
+            let error = super::append_host_block(&path, "edge", RENDERED).unwrap_err();
+            assert!(error.to_string().contains("already in"), "{error}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), RENDERED);
+        }
+
+        #[test]
+        fn a_missing_configuration_is_created_privately() {
+            let path = scratch_config("missing");
+            super::append_host_block(&path, "edge", RENDERED).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), RENDERED);
+        }
+
+        #[test]
+        fn two_appenders_serialise_through_the_sibling_lock() {
+            let path = scratch_config("race");
+            std::fs::write(&path, "").unwrap();
+            let lock = spacedeck::statedir::StateLock::acquire(&path).unwrap();
+            let other = path.clone();
+            let handle =
+                std::thread::spawn(move || super::append_host_block(&other, "edge", RENDERED));
+            // Held past the bounded acquisition window: the appender must
+            // fail rather than write around the lock.
+            std::thread::sleep(
+                spacedeck::statedir::LOCK_TIMEOUT + std::time::Duration::from_millis(200),
+            );
+            let result = handle.join().unwrap();
+            assert!(result.is_err(), "the appender wrote around a held lock");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+            drop(lock);
+            super::append_host_block(&path, "edge", RENDERED).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), RENDERED);
+        }
+
+        const PLAN_MANIFEST: &str = r#"
+[manifest]
+name = "native-plan"
+on = "edge"
+
+[job]
+command = ["true"]
+"#;
+
+        fn native_plan_ops_with_transport(
+            label: &str,
+            transport: SshTransport,
+        ) -> (NativeOps, std::path::PathBuf) {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let suffix = NEXT.fetch_add(1, Ordering::Relaxed);
+            let state = std::env::temp_dir().join(format!(
+                "spacedeck-tui-native-plan-{}-{label}-{suffix}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&state);
+            let (mut config, inventory) = Inventory::from_toml("[hosts.edge]\n").unwrap();
+            config.sync.insert(
+                "push".to_owned(),
+                spacedeck::sync::SyncProfile::copy("edge", vec!["/tmp".to_owned()], "/tmp"),
+            );
+            let mut ops = NativeOps::new(config, inventory, transport).unwrap();
+            ops.plans = Some(spacedeck::plan::PlanStore::at(&state));
+            // These tests inspect the adapter's plan and transport boundaries;
+            // no audit or operator-state record belongs to their fixture.
+            ops.audit = None;
+            (ops, state)
+        }
+
+        #[tokio::test]
+        async fn native_history_counts_the_audit_lines_it_could_not_parse() {
+            let (mut ops, state) = native_plan_ops("history-skipped");
+            let audit_path = state.join("audit.jsonl");
+            let log = spacedeck::audit::AuditLog::at(audit_path.clone());
+            log.append(&spacedeck::audit::AuditEntry::new(
+                spacedeck::audit::Face::Tui,
+                "run",
+            ))
+            .unwrap();
+            {
+                use std::io::Write as _;
+                let mut file = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&audit_path)
+                    .unwrap();
+                file.write_all(b"this line is not a record\n").unwrap();
+            }
+            ops.audit = Some(log);
+            let history = ops.history().await.unwrap();
+            assert_eq!(history.rows.len(), 1, "{history:?}");
+            assert_eq!(history.skipped, 1, "{history:?}");
+            assert_eq!(
+                crate::counted_status("1 record(s) of history".to_owned(), history.skipped),
+                "1 record(s) of history; 1 unreadable line(s) skipped"
+            );
+            let _ = std::fs::remove_dir_all(&state);
+        }
+
+        /// A transport whose only host, `edge`, refuses the connection at
+        /// once: port 1 on loopback has no listener, so a poll fails fast
+        /// with a transport error rather than waiting out a timeout.
+        fn refusing_transport() -> SshTransport {
+            SshTransport::new(
+                SshConfigFile::parse("Host edge\n  HostName 127.0.0.1\n  Port 1\n"),
+                "nobody".to_owned(),
+            )
+            .with_connect_timeout(std::time::Duration::from_millis(200))
+            .with_handshake_timeout(std::time::Duration::from_millis(200))
+        }
+
+        #[tokio::test]
+        async fn native_cancel_with_an_unreachable_host_names_it_instead_of_not_found() {
+            // The job may be running on exactly the host that was
+            // down. This answered "no job ... on any host" (`NotFound`) while
+            // the only host that could have it did not answer.
+            let (ops, state) =
+                native_plan_ops_with_transport("cancel-unreachable", refusing_transport());
+            let job = "sd-01JQZ000000000000000000000";
+            for plan_only in [true, false] {
+                let mut request = CancelRequest::new(job);
+                request.plan_only = plan_only;
+                let error = ops
+                    .cancel(&request)
+                    .await
+                    .expect_err("an unanswered host must not yield a cancel");
+                assert_ne!(error.kind, super::super::OpsErrorKind::NotFound, "{error}");
+                assert_eq!(error.kind, super::super::OpsErrorKind::Transport, "{error}");
+                assert_eq!(error.host.as_deref(), Some("edge"), "{error}");
+                assert!(
+                    error.message.contains("could not ask 1 host(s) (edge)"),
+                    "{error}"
+                );
+                assert!(error.message.contains("may still be running"), "{error}");
+                assert!(!error.message.contains("no job"), "{error}");
+            }
+            let _ = std::fs::remove_dir_all(state);
+        }
+
+        #[tokio::test]
+        async fn native_resume_with_an_unreachable_host_refuses_and_names_it() {
+            let (ops, state) =
+                native_plan_ops_with_transport("resume-unreachable", refusing_transport());
+            let mut request = ResumeRequest::new("native-plan");
+            request.plan_only = true;
+            let error = ops
+                .resume(&request)
+                .await
+                .expect_err("a resume that could not read every host must refuse");
+            assert_eq!(error.kind, super::super::OpsErrorKind::Transport, "{error}");
+            assert_eq!(error.host.as_deref(), Some("edge"), "{error}");
+            assert!(error.message.contains("refused"), "{error}");
+            assert!(error.message.contains("(edge)"), "{error}");
+            assert!(
+                error.message.contains("nothing was started twice"),
+                "{error}"
+            );
+            // The cockpit has no host-set field for resume, so the advice
+            // names the lever that exists.
+            assert!(error.message.contains("--on <set>"), "{error}");
+            // A narrowed request whose search itself cannot answer still
+            // refuses rather than reading the fleet as empty.
+            request.on = Some("edge".to_owned());
+            let error = ops
+                .resume(&request)
+                .await
+                .expect_err("a narrowed resume that could not read its host must refuse");
+            assert_eq!(error.kind, super::super::OpsErrorKind::Transport, "{error}");
+            assert_eq!(error.host.as_deref(), Some("edge"), "{error}");
+            let _ = std::fs::remove_dir_all(state);
+        }
+
+        #[test]
+        fn a_cancel_plan_summary_names_the_hosts_it_could_not_ask() {
+            let names = ["a".to_owned()];
+            assert_eq!(
+                super::cancel_plan_summary("sd-x", &names, &[]),
+                "cancel job sd-x on a"
+            );
+            assert_eq!(
+                super::cancel_plan_summary("sd-x", &names, &["b".to_owned(), "c".to_owned()]),
+                "cancel job sd-x on a; could not ask 2 host(s) (b, c), job(s) there may still be \
+                 running"
+            );
+        }
+
+        #[test]
+        fn a_partial_cancel_status_names_the_hosts_it_could_not_ask() {
+            let answer = Cancelled {
+                schema: "spacedeck/v1".to_owned(),
+                ok: false,
+                cancelled: vec![CancelledJob {
+                    host: "a".to_owned(),
+                    job_id: "sd-01JQZ0000000000000000000".to_owned(),
+                    outcome: "Terminated".to_owned(),
+                }],
+                summary: CancelSummary {
+                    total: 1,
+                    not_stopped: 0,
+                },
+                unreachable: vec![CancelUnreachable {
+                    host: "b".to_owned(),
+                    error: "connection refused".to_owned(),
+                    retryable: true,
+                }],
+            };
+            let status = crate::cancel_status(&answer);
+            assert_eq!(
+                status,
+                "cancel: 1/1 job(s) stopped; 1 host(s) could not be asked (b), job(s) there may \
+                 still be running"
+            );
+            let complete = Cancelled {
+                ok: true,
+                unreachable: Vec::new(),
+                ..answer.clone()
+            };
+            assert_eq!(
+                crate::cancel_status(&complete),
+                "cancel: 1/1 job(s) stopped"
+            );
+
+            // A job that did not stop and a host that could not be asked are
+            // both said: the unreachable note used to replace the other.
+            let both = Cancelled {
+                summary: CancelSummary {
+                    total: 1,
+                    not_stopped: 1,
+                },
+                ..answer.clone()
+            };
+            assert_eq!(
+                crate::cancel_status(&both),
+                "cancel: 0/1 job(s) stopped; 1 job(s) not confirmed stopped; 1 host(s) could \
+                 not be asked (b), job(s) there may still be running"
+            );
+
+            // A server that predates `not_stopped` still gets its verdict said.
+            let legacy: Cancelled = serde_json::from_value(serde_json::json!({
+                "schema": "spacedeck/v1",
+                "ok": false,
+                "cancelled": [],
+                "summary": { "total": 1 },
+            }))
+            .unwrap();
+            assert_eq!(
+                crate::cancel_status(&legacy),
+                "cancel: 1/1 job(s) stopped; some jobs were not confirmed stopped"
+            );
+        }
+
+        /// Retryable only when every unanswered host's failure is: the first
+        /// host's flag alone told the person to retry a fleet where another
+        /// host had refused authentication.
+        #[test]
+        fn an_unreachable_cancel_is_retryable_only_when_every_host_is() {
+            let (_, inventory) = Inventory::from_toml("[hosts.a]\n\n[hosts.b]\n").unwrap();
+            let a = inventory.get("a").unwrap();
+            let b = inventory.get("b").unwrap();
+            let refused = |host: &str| {
+                spacedeck::jobs::JobClientError::Transport(
+                    spacedeck::transport::TransportError::Unreachable {
+                        host: host.to_owned(),
+                        message: "connection refused".to_owned(),
+                    },
+                )
+            };
+            let denied = spacedeck::jobs::JobClientError::Transport(
+                spacedeck::transport::TransportError::AuthFailed {
+                    host: "b".to_owned(),
+                    message: "permission denied".to_owned(),
+                },
+            );
+            let mixed =
+                super::unreachable_cancel_error("sd-x", vec![(a, refused("a")), (b, denied)])
+                    .unwrap();
+            assert!(!mixed.retryable, "{mixed}");
+            assert_eq!(mixed.host, None);
+            let every =
+                super::unreachable_cancel_error("sd-x", vec![(a, refused("a")), (b, refused("b"))])
+                    .unwrap();
+            assert!(every.retryable, "{every}");
+        }
+
+        /// The command line's rule, outcome by outcome.
+        #[test]
+        fn only_a_definite_end_counts_as_a_stopped_cancel() {
+            use spacedeck::jobs::CancelOutcome as O;
+            for outcome in [O::Terminated, O::Killed, O::AlreadyGone] {
+                assert!(super::cancel_stopped(outcome), "{outcome:?}");
+            }
+            for outcome in [
+                O::Unkillable,
+                O::StaleBoot,
+                O::NoProcessGroup,
+                O::NoSuchJob,
+                O::Indeterminate,
+            ] {
+                assert!(!super::cancel_stopped(outcome), "{outcome:?}");
+            }
+        }
+
+        fn native_plan_ops(label: &str) -> (NativeOps, std::path::PathBuf) {
+            native_plan_ops_with_transport(
+                label,
+                SshTransport::new(SshConfigFile::default(), "nobody".to_owned()),
+            )
+        }
+
+        fn expired_plan(store: &spacedeck::plan::PlanStore, action: &str) -> spacedeck::plan::Plan {
+            store
+                .mint(
+                    action,
+                    "native plan fixture",
+                    &["edge".to_owned()],
+                    serde_json::Value::Null,
+                    spacedeck::plan::DEFAULT_TTL_SECS,
+                    0,
+                )
+                .unwrap()
+        }
+
+        /// A wake plan for a host with no `mac` is refused as the send would
+        /// be, so the cockpit never asks "wake it?" about a packet it cannot
+        /// build.
+        #[tokio::test]
+        async fn a_wake_plan_for_a_host_without_a_mac_is_refused_before_confirmation() {
+            let (ops, state) = native_plan_ops("wake-no-mac");
+            let mut request = crate::ops::WakeRequest::new("edge");
+            request.plan_only = true;
+            let error = ops.wake(&request).await.unwrap_err();
+            assert_eq!(error.kind, super::super::OpsErrorKind::Refused);
+            assert!(error.message.contains("mac"), "{error}");
+            assert!(ops
+                .plans
+                .clone()
+                .unwrap()
+                .pending(0)
+                .unwrap_or_default()
+                .is_empty());
+            let _ = std::fs::remove_dir_all(state);
+        }
+
+        /// Every host silent is a failure; one host answering nothing is an
+        /// answer, as on the HTTP face.
+        #[test]
+        fn a_listing_no_host_answered_is_a_failure() {
+            let error = super::unanswered_listing("jobs", 5, 5).unwrap();
+            assert!(error.retryable);
+            assert!(error.message.contains("5 of 5"), "{error}");
+            assert!(super::unanswered_listing("jobs", 5, 4).is_none());
+            assert!(super::unanswered_listing("sessions", 0, 0).is_none());
+        }
+
+        /// An empty inventory says what to do next, as a missing one does.
+        #[test]
+        fn an_empty_inventory_refusal_names_the_next_step() {
+            let (config, inventory) = Inventory::from_toml("").unwrap();
+            let Err(message) = NativeOps::new(
+                config,
+                inventory,
+                SshTransport::new(SshConfigFile::default(), "nobody".to_owned()),
+            ) else {
+                panic!("an empty inventory started a cockpit");
+            };
+            assert!(message.contains("config init"), "{message}");
+            assert!(message.contains("[hosts."), "{message}");
+        }
+
+        #[tokio::test]
+        async fn native_expired_plans_refuse_submit_resume_and_sync_before_transport() {
+            let (ops, state) = native_plan_ops("expiry");
+            let store = ops.plans.clone().unwrap();
+            let opened = ops.transport.connections_opened();
+
+            let submit_plan = expired_plan(&store, "submit");
+            let mut submit = SubmitRequest::text(PLAN_MANIFEST, "");
+            submit.plan_token = Some(submit_plan.token);
+            let error = ops.submit(&submit).await.unwrap_err();
+            assert_eq!(error.kind, super::super::OpsErrorKind::Refused);
+            assert!(error.message.contains("expired"), "{error}");
+
+            let sync_plan = expired_plan(&store, "sync");
+            let mut sync = SyncRequest::new("push");
+            sync.plan_token = Some(sync_plan.token);
+            let error = ops.sync(&sync).await.unwrap_err();
+            assert_eq!(error.kind, super::super::OpsErrorKind::Refused);
+            assert!(error.message.contains("expired"), "{error}");
+
+            // Resume's preparation normally reads the target before the plan
+            // token is consumed. Exercise its post-preparation seam with an
+            // empty remaining set so an expired token still proves that no
+            // transport work can start.
+            let manifest = spacedeck::manifest::Manifest::from_toml(PLAN_MANIFEST).unwrap();
+            let planned = manifest.expand(16).unwrap();
+            let resume_plan = expired_plan(&store, "resume");
+            let prepared = PreparedResume {
+                request: ResumeRequest {
+                    manifest_id: "native-plan".to_owned(),
+                    on: None,
+                    plan_only: false,
+                    plan_token: Some(resume_plan.token),
+                },
+                found: spacedeck::schedule::Resumption {
+                    found_on: "edge".to_owned(),
+                    manifest,
+                    planned,
+                    existing: Vec::new(),
+                    remaining: Vec::new(),
+                    hosts: Vec::new(),
+                    host_sets: std::collections::BTreeMap::new(),
+                    max_parallel: 1,
+                    unread_excluded: Vec::new(),
+                },
+                search_expression: "edge".to_owned(),
+                names: vec!["edge".to_owned()],
+                summary: "native plan fixture".to_owned(),
+            };
+            let error = ops.execute_resume(prepared).await.unwrap_err();
+            assert_eq!(error.kind, super::super::OpsErrorKind::Refused);
+            assert!(error.message.contains("expired"), "{error}");
+
+            assert_eq!(
+                ops.transport.connections_opened(),
+                opened,
+                "an expired confirmation must stop before transport work"
+            );
+            let _ = std::fs::remove_dir_all(state);
+        }
+
+        #[tokio::test]
+        async fn native_submit_plan_keeps_file_identity_until_confirmation() {
+            let (mut ops, state) = native_plan_ops("content");
+            let manifests = state.join("manifests");
+            std::fs::create_dir_all(&manifests).unwrap();
+            let path = manifests.join("job.toml");
+            std::fs::write(&path, PLAN_MANIFEST).unwrap();
+            ops.config.tui.manifest_dirs = vec![manifests.display().to_string()];
+
+            let mut request = SubmitRequest::file(path.display().to_string(), "content-token");
+            request.plan_only = true;
+            let plan = match ops.submit(&request).await.unwrap() {
+                super::super::Gated::Plan(plan) => plan,
+                super::super::Gated::Completed(_) => panic!("plan-only submit executed"),
+            };
+            assert_eq!(plan.request.manifest, request.manifest);
+            assert_eq!(plan.request.idempotency_token, request.idempotency_token);
+            assert_eq!(plan.request.on, request.on);
+            assert_eq!(plan.request.drain, request.drain);
+            assert_eq!(plan.request.plan_only, request.plan_only);
+            assert_eq!(plan.request.plan_token, request.plan_token);
+            assert!(plan.request.content_identity.is_some());
+
+            // The confirmation carries the digest captured by preparation.
+            // Re-reading a changed allowed file must refuse before consuming
+            // the token or reaching the transport.
+            let changed = PLAN_MANIFEST.replace("[\"true\"]", "[\"false\"]");
+            std::fs::write(&path, changed).unwrap();
+            let token = plan.token.clone();
+            let mut confirmation = plan.request;
+            confirmation.plan_only = false;
+            confirmation.plan_token = Some(token.clone());
+            let error = ops.submit(&confirmation).await.unwrap_err();
+            assert_eq!(error.kind, super::super::OpsErrorKind::Refused);
+            assert!(error.message.contains("manifest changed"), "{error}");
+            assert!(ops
+                .plans
+                .as_ref()
+                .unwrap()
+                .peek(&token, spacedeck::plan::now_secs())
+                .is_ok());
+            assert_eq!(ops.transport.connections_opened(), 0);
+            let _ = std::fs::remove_dir_all(state);
+        }
+
+        #[tokio::test]
+        async fn native_submit_confirmation_starts_once_and_duplicate_is_refused() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use std::sync::Arc;
+            use std::time::Duration;
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let count = Arc::clone(&accepted);
+            let accept_task = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    drop(stream);
+                }
+            });
+            let transport = SshTransport::new(
+                SshConfigFile::parse(&format!("Host edge\n  HostName 127.0.0.1\n  Port {port}\n")),
+                "nobody".to_owned(),
+            )
+            .with_connect_timeout(Duration::from_millis(50))
+            .with_handshake_timeout(Duration::from_millis(50));
+            let (ops, state) = native_plan_ops_with_transport("duplicate", transport);
+
+            let mut request = SubmitRequest::text(PLAN_MANIFEST, "");
+            request.plan_only = true;
+            let plan = match ops.submit(&request).await.unwrap() {
+                super::super::Gated::Plan(plan) => plan,
+                super::super::Gated::Completed(_) => panic!("plan-only submit executed"),
+            };
+            let token = plan.token.clone();
+            let mut confirmation = plan.request;
+            confirmation.plan_only = false;
+            confirmation.plan_token = Some(token);
+
+            let first = ops.submit(&confirmation).await;
+            assert!(
+                first.is_err(),
+                "the fake SSH endpoint cannot execute a submit"
+            );
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while accepted.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the first confirmation should reach the fake endpoint");
+            let started = accepted.load(Ordering::SeqCst);
+            let second = ops.submit(&confirmation).await.unwrap_err();
+            assert_eq!(second.kind, super::super::OpsErrorKind::Refused);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert_eq!(
+                accepted.load(Ordering::SeqCst),
+                started,
+                "a duplicate confirmation must not start another external operation"
+            );
+
+            accept_task.abort();
+            let _ = std::fs::remove_dir_all(state);
+        }
+
+        #[tokio::test]
+        async fn a_native_tokened_submit_without_an_authority_is_refused_before_transport() {
+            let (ops, state) = native_plan_ops("token-authority-required");
+            assert!(ops.config.token_authority.is_none());
+            let request = SubmitRequest::text(PLAN_MANIFEST, "tokened-without-authority");
+            let error = ops.submit(&request).await.unwrap_err();
+            assert_eq!(error.kind, super::super::OpsErrorKind::Refused);
+            assert!(
+                error
+                    .message
+                    .contains("idempotency token claims need an explicit [token_authority]"),
+                "{error}"
+            );
+            assert!(error.message.contains("no claim was attempted"), "{error}");
+            assert_eq!(
+                ops.transport.connections_opened(),
+                0,
+                "a refused token claim must not open a connection or launch anything"
+            );
+            let _ = std::fs::remove_dir_all(state);
+        }
+
+        #[tokio::test]
+        async fn a_native_untokened_submit_without_an_authority_reaches_the_transport() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use std::sync::Arc;
+            use std::time::Duration;
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let count = Arc::clone(&accepted);
+            let accept_task = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    drop(stream);
+                }
+            });
+            let transport = SshTransport::new(
+                SshConfigFile::parse(&format!("Host edge\n  HostName 127.0.0.1\n  Port {port}\n")),
+                "nobody".to_owned(),
+            )
+            .with_connect_timeout(Duration::from_millis(50))
+            .with_handshake_timeout(Duration::from_millis(50));
+            let (ops, state) = native_plan_ops_with_transport("untokened", transport);
+            assert!(ops.config.token_authority.is_none());
+
+            let request = SubmitRequest::text(PLAN_MANIFEST, "");
+            let error = ops.submit(&request).await.unwrap_err();
+            assert!(
+                !error.message.contains("token_authority"),
+                "an empty token must take the untokened path, not the authority guard: {error}"
+            );
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while accepted.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the untokened submit should reach the fake endpoint");
+
+            accept_task.abort();
+            let _ = std::fs::remove_dir_all(state);
+        }
+
+        #[tokio::test]
+        async fn native_resume_and_sync_duplicate_confirmations_are_refused() {
+            let (ops, state) = native_plan_ops("duplicate-empty");
+            let store = ops.plans.clone().unwrap();
+            let now = spacedeck::plan::now_secs();
+            let manifest = spacedeck::manifest::Manifest::from_toml(PLAN_MANIFEST).unwrap();
+            let planned = manifest.expand(16).unwrap();
+            let make_resume = |token: String| PreparedResume {
+                request: ResumeRequest {
+                    manifest_id: "native-plan".to_owned(),
+                    on: None,
+                    plan_only: false,
+                    plan_token: Some(token),
+                },
+                found: spacedeck::schedule::Resumption {
+                    found_on: "edge".to_owned(),
+                    manifest: manifest.clone(),
+                    planned: planned.clone(),
+                    existing: Vec::new(),
+                    remaining: Vec::new(),
+                    hosts: Vec::new(),
+                    host_sets: std::collections::BTreeMap::new(),
+                    max_parallel: 1,
+                    unread_excluded: Vec::new(),
+                },
+                search_expression: "edge".to_owned(),
+                names: vec!["edge".to_owned()],
+                summary: "native plan fixture".to_owned(),
+            };
+            let resume_token = store
+                .mint(
+                    "resume",
+                    "native plan fixture",
+                    &["edge".to_owned()],
+                    serde_json::Value::Null,
+                    spacedeck::plan::DEFAULT_TTL_SECS,
+                    now,
+                )
+                .unwrap()
+                .token;
+            assert!(matches!(
+                ops.execute_resume(make_resume(resume_token.clone()))
+                    .await
+                    .unwrap(),
+                super::super::Gated::Completed(super::super::ResumeAnswer::Preview(_))
+            ));
+            let error = ops
+                .execute_resume(make_resume(resume_token))
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind, super::super::OpsErrorKind::Refused);
+
+            let profile = ops.config.sync.get("push").unwrap().clone();
+            let make_sync = || PreparedSync {
+                profile: profile.clone(),
+                expression: "edge".to_owned(),
+                hosts: Vec::new(),
+                names: Vec::new(),
+                summary: "native plan fixture".to_owned(),
+            };
+            let make_sync_request = |token: String| SyncRequest {
+                profile: "push".to_owned(),
+                on: None,
+                plan_only: false,
+                plan_token: Some(token),
+            };
+            let sync_token = store
+                .mint(
+                    "sync",
+                    "native plan fixture",
+                    &["edge".to_owned()],
+                    serde_json::Value::Null,
+                    spacedeck::plan::DEFAULT_TTL_SECS,
+                    now,
+                )
+                .unwrap()
+                .token;
+            assert!(matches!(
+                ops.execute_sync(&make_sync_request(sync_token.clone()), make_sync())
+                    .await
+                    .unwrap(),
+                super::super::Gated::Completed(_)
+            ));
+            let error = ops
+                .execute_sync(&make_sync_request(sync_token.clone()), make_sync())
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind, super::super::OpsErrorKind::Refused);
+            assert_eq!(ops.transport.connections_opened(), 0);
+            let _ = std::fs::remove_dir_all(state);
+        }
+
+        #[test]
+        fn native_job_host_cache_keeps_positive_bindings_bounded() {
+            let mut cache = JobHostCache::default();
+            let mut ids = Vec::new();
+            for index in 0..=MAX_JOB_HOST_CACHE_ENTRIES {
+                let id = spacedeck::job::JobId::mint();
+                cache.insert(id.clone(), format!("host-{index}"));
+                ids.push(id);
+            }
+
+            assert_eq!(cache.hosts.len(), MAX_JOB_HOST_CACHE_ENTRIES);
+            assert!(!cache.hosts.contains_key(&ids[0]));
+            assert_eq!(
+                cache.hosts.get(ids.last().unwrap()),
+                Some(&format!("host-{MAX_JOB_HOST_CACHE_ENTRIES}"))
+            );
+        }
+
+        #[test]
+        fn unavailable_native_lookup_keeps_transport_evidence_typed() {
+            let id = spacedeck::job::JobId::mint();
+            let evidence = spacedeck::ops::JobLookupEvidence {
+                queried: 2,
+                answered: 1,
+                failed: 1,
+                failures: vec![spacedeck::ops::JobLookupFailure {
+                    host: "ghost".to_owned(),
+                    kind: spacedeck::ops::FleetErrorKind::Transport,
+                    retryable: true,
+                    message: "connection timed out".to_owned(),
+                    truncated: false,
+                }],
+                omitted_failures: 0,
+            };
+            let error = evidence.unavailable_error(&id.to_string());
+
+            assert_eq!(error.kind, super::super::OpsErrorKind::Transport);
+            assert!(error.retryable);
+            assert_eq!(error.host.as_deref(), Some("ghost"));
+            assert!(error.message.contains("ghost"));
+            assert!(error.message.contains("connection timed out"));
+        }
+
+        #[tokio::test]
+        async fn configured_read_concurrency_bounds_mock_fanout() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use std::sync::Arc;
+
+            let (config, inventory) = Inventory::from_toml(
+                r"
+[defaults]
+max_concurrent = 2
+
+[hosts.a]
+[hosts.b]
+[hosts.c]
+[hosts.d]
+",
+            )
+            .unwrap();
+            let ops = NativeOps::new(
+                config,
+                inventory,
+                SshTransport::from_user_config("nobody".to_owned()),
+            )
+            .unwrap();
+            let current = Arc::new(AtomicUsize::new(0));
+            let peak = Arc::new(AtomicUsize::new(0));
+            let hosts = ops.hosts.clone();
+            let concurrency = ops.read_concurrency();
+
+            let answers = spacedeck::fanout::for_each_host(&hosts, concurrency, |_| {
+                let current = Arc::clone(&current);
+                let peak = Arc::clone(&peak);
+                async move {
+                    let now = current.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    current.fetch_sub(1, Ordering::SeqCst);
+                }
+            })
+            .await;
+
+            assert_eq!(answers.len(), hosts.len());
+            assert_eq!(peak.load(Ordering::SeqCst), 2);
+        }
 
         /// Two hosts, one of them somewhere commands must not be run.
         const INVENTORY: &str = r#"
@@ -2064,6 +5431,20 @@ tags = ["no-exec"]
             // opened by the calls below — the refusals happen first.
             let transport = SshTransport::from_user_config("nobody".to_owned());
             NativeOps::new(config, inventory, transport).unwrap()
+        }
+
+        #[test]
+        fn attach_hands_each_session_to_the_multiplexer_it_was_listed_under() {
+            // The row knows its backend; the argv used to ignore it and run
+            // zellij for every session, so `a` on a tmux row failed on the
+            // target with a zellij error about a session it never had.
+            let ops = ops();
+            let tmux = ops.attach_argv("edge", "run", "tmux").unwrap();
+            assert_eq!(tmux.last().unwrap(), "tmux attach -t '=run'");
+            let zellij = ops.attach_argv("edge", "run", "zellij").unwrap();
+            assert_eq!(zellij.last().unwrap(), "zellij attach 'run'");
+            // A backend this build cannot name is refused, not guessed.
+            assert!(ops.attach_argv("edge", "run", "screen").is_none());
         }
 
         #[tokio::test]
@@ -2089,6 +5470,167 @@ tags = ["no-exec"]
             assert!(
                 error.message.contains('2') && error.message.contains('1'),
                 "{error}"
+            );
+        }
+
+        #[tokio::test]
+        async fn stopping_a_native_sync_watch_reaps_its_active_transfer() {
+            use std::sync::Arc;
+            use std::time::{Duration, Instant};
+
+            let (config, inventory) = Inventory::from_toml("[hosts.edge]\n").unwrap();
+            let ops = NativeOps::new(
+                config,
+                inventory,
+                SshTransport::from_user_config("nobody".to_owned()),
+            )
+            .unwrap();
+            let operation_id = "native-watch-cancel".to_owned();
+            let control_id = super::WatchControlId::new("native-watch-control").unwrap();
+            let request = super::WatchStartRequest {
+                control_id: control_id.clone(),
+                spec: super::WatchSpec::Sync(spacedeck::ops::SyncWatchSpec {
+                    profile: "test".to_owned(),
+                    on: None,
+                }),
+                plan_only: false,
+                plan_token: None,
+                snapshot: None,
+            };
+            let dir = std::env::temp_dir().join(format!(
+                "spacedeck-native-watch-{}-{}",
+                std::process::id(),
+                operation_id
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let pid_file = dir.join("pid");
+            let command = format!("echo $$ > {}; exec sleep 30", pid_file.to_string_lossy());
+            let transfer = spacedeck::sync::Transfer {
+                host: "edge".to_owned(),
+                argv: vec!["sh".to_owned(), "-c".to_owned(), command],
+                destination: String::new(),
+                destination_is_remote: true,
+            };
+            let profile = spacedeck::sync::SyncProfile::copy(
+                "@all",
+                vec!["source".to_owned()],
+                "/destination",
+            );
+            let status = Arc::new(std::sync::Mutex::new(NativeWatchStatus {
+                kind: super::WatchKind::Sync,
+                lifecycle: super::WatchLifecycle::Starting,
+                deadline: Instant::now() + Duration::from_secs(60),
+                error: None,
+                snapshot: None,
+                events: super::WatchEventLog::default(),
+            }));
+            let (cancel, _receiver) = tokio::sync::watch::channel(false);
+            ops.watches.lock().unwrap().insert(
+                operation_id.clone(),
+                NativeWatch {
+                    control_id: control_id.clone(),
+                    request: request.clone(),
+                    status: Arc::clone(&status),
+                    cancel: cancel.clone(),
+                },
+            );
+            ops.spawn_watch_worker(
+                request,
+                &status,
+                cancel,
+                Vec::new(),
+                Some((profile, Vec::new(), vec![dir.clone()], vec![transfer])),
+                None,
+            );
+
+            let started_deadline = Instant::now() + Duration::from_secs(2);
+            while !pid_file.exists() {
+                assert!(
+                    Instant::now() < started_deadline,
+                    "native watch did not start its transfer"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let pid = std::fs::read_to_string(&pid_file).unwrap();
+            let stop = ops
+                .watch_stop(&super::WatchControlRequest {
+                    operation_id,
+                    control_id,
+                })
+                .await
+                .unwrap();
+            assert_eq!(stop.lifecycle, super::WatchLifecycle::Detached);
+
+            let pid = pid.trim().parse::<u32>().unwrap();
+            let reap_deadline = Instant::now() + Duration::from_secs(3);
+            while std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .status()
+                .is_ok_and(|status| status.success())
+            {
+                assert!(
+                    Instant::now() < reap_deadline,
+                    "native watch stop returned while its transfer was still alive"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[tokio::test]
+        async fn a_cancelled_native_gang_watch_detaches_without_touching_ranks() {
+            use std::sync::Arc;
+            use std::time::{Duration, Instant};
+
+            let (config, inventory) = Inventory::from_toml("[hosts.edge]\n").unwrap();
+            let ops = NativeOps::new(
+                config,
+                inventory,
+                SshTransport::from_user_config("nobody".to_owned()),
+            )
+            .unwrap();
+            let snapshot = super::GangWatchSnapshot {
+                manifest_id: "gang-1".to_owned(),
+                found_on: "edge".to_owned(),
+                members: vec![spacedeck::ops::GangWatchMember {
+                    job_id: "job-1".to_owned(),
+                    host: "edge".to_owned(),
+                    rank: Some(0),
+                }],
+                policy: spacedeck::ops::WatchPolicy::Kill,
+                grace_secs: 1,
+            };
+            let status = Arc::new(std::sync::Mutex::new(NativeWatchStatus {
+                kind: super::WatchKind::Gang,
+                lifecycle: super::WatchLifecycle::Starting,
+                deadline: Instant::now() + Duration::from_secs(60),
+                error: None,
+                snapshot: Some(snapshot.clone()),
+                events: super::WatchEventLog::default(),
+            }));
+            // A pre-cancelled controller must detach before its first poll. If
+            // it reached the transport, this test would try to contact the
+            // fixture host and the detached-workload guarantee would be false.
+            let (_cancel, receiver) = tokio::sync::watch::channel(true);
+            let result = NativeWatchWorker::run_gang(
+                Arc::clone(&ops.transport),
+                Arc::clone(&ops.contexts),
+                ops.hosts.clone(),
+                snapshot,
+                Duration::from_secs(2),
+                Arc::clone(&status),
+                receiver,
+            )
+            .await;
+            assert_eq!(result, Ok(super::WatchLifecycle::Detached));
+            let (events, _) = status.lock().unwrap().events.snapshot();
+            assert_eq!(
+                events
+                    .iter()
+                    .map(|event| event.kind.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["attached", "detached"]
             );
         }
     }
@@ -2124,6 +5666,10 @@ mod tests {
         "submit",
         "resume",
         "sync",
+        "watch_start",
+        "watch_heartbeat",
+        "watch_status",
+        "watch_stop",
         "wake",
         "idle_gpus",
         "ledger",
@@ -2165,6 +5711,64 @@ mod tests {
             .collect()
     }
 
+    #[cfg(feature = "native")]
+    async fn watch_refusals(ops: &dyn super::FleetOps) -> Vec<(&'static str, super::OpsError)> {
+        vec![
+            (
+                "watch_start",
+                ops.watch_start(&super::WatchStartRequest {
+                    control_id: super::WatchControlId::new("control-id-12345678")
+                        .expect("control id"),
+                    spec: super::WatchSpec::Sync(super::SyncWatchSpec {
+                        profile: "p".to_owned(),
+                        on: None,
+                    }),
+                    plan_only: false,
+                    plan_token: None,
+                    snapshot: None,
+                })
+                .await
+                .expect_err("refused"),
+            ),
+            (
+                "watch_heartbeat",
+                ops.watch_heartbeat(
+                    &super::WatchControlRequest::new(
+                        "operation",
+                        super::WatchControlId::new("control-id-12345678").expect("control id"),
+                    )
+                    .expect("control request"),
+                )
+                .await
+                .expect_err("refused"),
+            ),
+            (
+                "watch_status",
+                ops.watch_status(
+                    &super::WatchControlRequest::new(
+                        "operation",
+                        super::WatchControlId::new("control-id-12345678").expect("control id"),
+                    )
+                    .expect("control request"),
+                )
+                .await
+                .expect_err("refused"),
+            ),
+            (
+                "watch_stop",
+                ops.watch_stop(
+                    &super::WatchControlRequest::new(
+                        "operation",
+                        super::WatchControlId::new("control-id-12345678").expect("control id"),
+                    )
+                    .expect("control request"),
+                )
+                .await
+                .expect_err("refused"),
+            ),
+        ]
+    }
+
     /// Every refusal a backend gives for something it cannot do, checked as a
     /// contract rather than as a sentence.
     ///
@@ -2173,7 +5777,7 @@ mod tests {
     /// checks instead of restating them.
     #[cfg(feature = "native")]
     async fn conformance_a_refusal_is_typed_as_one(ops: &dyn super::FleetOps) {
-        let refusals: Vec<(&str, super::OpsError)> = vec![
+        let mut refusals: Vec<(&str, super::OpsError)> = vec![
             ("free_slots", ops.free_slots().await.expect_err("refused")),
             ("ping", ops.ping("h").await.expect_err("refused")),
             (
@@ -2189,16 +5793,28 @@ mod tests {
             ("history", ops.history().await.expect_err("refused")),
             (
                 "submit",
-                ops.submit("m", "t", None, false)
+                ops.submit(&super::SubmitRequest::text("m", "t"))
                     .await
                     .expect_err("refused"),
             ),
-            ("resume", ops.resume("m").await.expect_err("refused")),
+            (
+                "resume",
+                ops.resume(&super::ResumeRequest::new("m"))
+                    .await
+                    .expect_err("refused"),
+            ),
             (
                 "sync",
-                ops.sync("p", None, false).await.expect_err("refused"),
+                ops.sync(&super::SyncRequest::new("p"))
+                    .await
+                    .expect_err("refused"),
             ),
-            ("wake", ops.wake("h").await.expect_err("refused")),
+            (
+                "wake",
+                ops.wake(&super::WakeRequest::new("h"))
+                    .await
+                    .expect_err("refused"),
+            ),
             ("idle_gpus", ops.idle_gpus().await.expect_err("refused")),
             ("ledger", ops.ledger().await.expect_err("refused")),
             ("checks", ops.checks().await.expect_err("refused")),
@@ -2212,6 +5828,7 @@ mod tests {
                 ops.propose_host("a").await.expect_err("refused"),
             ),
         ];
+        refusals.extend(watch_refusals(ops).await);
         assert_eq!(refusals.len(), DEFAULTED.len());
         for (name, error) in refusals {
             assert_eq!(

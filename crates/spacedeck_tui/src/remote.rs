@@ -16,8 +16,12 @@ use spacedeck::job::JobStatus;
 use spacedeck::telemetry::HostSample;
 
 use crate::ops::{
-    CheckRow, FleetOps, HistoryRow, JobDetail, JobRow, LedgerRow, Listing, LogChunk, PlanRow,
-    RunAnswer, RunRow, SessionRow, SyncRow, Trends,
+    CancelAnswer, CancelRequest, Cancelled, CheckRow, Counted, FleetOps, GangWatchSnapshot, Gated,
+    HistoryRow, JobDetail, JobRow, LedgerRow, Listing, LogChunk, ManifestInput, Plan, PlanRow,
+    ResumeAnswer, ResumeRequest, RunAnswer, RunRow, SessionRow, SubmitAnswer, SubmitRequest,
+    SyncAnswer, SyncRequest, SyncRow, Trends, WakeAnswer, WakeRequest, WatchControlRequest,
+    WatchEvent, WatchHeartbeat, WatchKind, WatchLifecycle, WatchPolicy, WatchStartAnswer,
+    WatchStartRequest, WatchStarted, WatchStatus, WatchStopped, Woken,
 };
 
 /// A cockpit data source backed by the REST API.
@@ -31,6 +35,33 @@ pub struct HttpOps {
     /// The `trends` the last fleet answer carried, served to
     /// [`FleetOps::trends`] without a second round trip.
     trends: std::sync::Mutex<Trends>,
+    /// Safety/version negotiation, fetched before the first mutation.
+    capabilities: std::sync::Mutex<Option<Capabilities>>,
+    /// The hosts of the last run that did not run, for
+    /// [`FleetOps::take_run_outcomes`].
+    run_outcomes: std::sync::Mutex<Vec<spacedeck::contract::HostResult>>,
+}
+
+/// Server safety/version advertisement required by mutating requests.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+struct Capabilities {
+    schema: String,
+    api_version: String,
+    approval_version: String,
+    features: CapabilityFeatures,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+// These are independent wire capabilities advertised by the server. Keeping
+// them as separate flags preserves forward-compatible additive negotiation.
+#[allow(clippy::struct_excessive_bools)]
+struct CapabilityFeatures {
+    plan_only: bool,
+    narrowed_sync: bool,
+    safe_plan_summaries: bool,
+    typed_mutations: bool,
+    #[serde(default)]
+    interactive_watches: bool,
 }
 
 /// How long a connection attempt to the server may take.
@@ -42,6 +73,31 @@ pub struct HttpOps {
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// How long any one request may take, connection included.
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Current Unix seconds for displaying the remaining lifetime of a server
+/// plan. Kept here because the browser build does not include the native plan
+/// store module.
+#[cfg(not(target_arch = "wasm32"))]
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}
+
+/// The browser's wall clock. `SystemTime::now` panics on wasm32, and a panic
+/// inside a request future is a request that never finishes: the browser
+/// cockpit's Config tab stayed busy for as long as the page was open.
+#[cfg(target_arch = "wasm32")]
+fn now_secs() -> u64 {
+    let millis = js_sys::Date::now();
+    if millis.is_finite() && millis >= 0.0 {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let secs = (millis / 1_000.0) as u64;
+        secs
+    } else {
+        0
+    }
+}
 
 /// A client with both bounds set.
 ///
@@ -90,7 +146,7 @@ fn describe(error: &reqwest::Error) -> String {
 /// line [`spacedeck::transport::TransportError::is_retryable`] draws over SSH
 /// and for the same reason: a request that timed out may be running on the
 /// server right now, and asking again would be asking twice.
-fn unanswered(error: &reqwest::Error) -> OpsError {
+fn unanswered(error: &reqwest::Error, base: &str) -> OpsError {
     // A browser build cannot tell the two apart: `fetch` reports one opaque
     // failure and reqwest's wasm client has no `is_connect`. Failing closed
     // costs a retry that would have worked; failing open costs a command that
@@ -99,10 +155,149 @@ fn unanswered(error: &reqwest::Error) -> OpsError {
     let retryable = false;
     #[cfg(not(target_arch = "wasm32"))]
     let retryable = error.is_connect();
-    OpsError::transport(describe(error), retryable)
+    // The browser's error carries no URL, so the server is named from the
+    // base this client was pointed at. A native error already names its URL.
+    #[cfg(target_arch = "wasm32")]
+    let message = browser_unanswered(
+        Some(error.url().map_or(base, reqwest::Url::as_str)),
+        &describe(error),
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    let message = {
+        let _ = base;
+        describe(error)
+    };
+    OpsError::transport(message, retryable)
 }
 
+/// A run's per-host results as rows, and the hosts among them that did not run.
+///
+/// Folded within one outcome at a time, as the live Run view folds: the core
+/// fold compares output and exit only, so a host never reached and a host that
+/// ran and printed nothing shared a row — both have no output, and one of them
+/// has no exit either. A host "did not run" on the rule the live view uses:
+/// unreachable, cancelled, or failed without an exit code.
+fn fold_run_results(
+    results: &[spacedeck::contract::HostResult],
+) -> (RunAnswer, Vec<spacedeck::contract::HostResult>) {
+    use spacedeck::contract::HostStatus;
+    /// A group's key: the class and reason of hosts that did not run.
+    type Outcome = Option<(HostStatus, Option<String>)>;
+    let did_not_run = |result: &spacedeck::contract::HostResult| {
+        matches!(
+            result.status,
+            HostStatus::Unreachable | HostStatus::Cancelled
+        ) || (result.status == HostStatus::Failed && result.exit.is_none())
+    };
+    let mut groups: Vec<(Outcome, Vec<spacedeck::contract::HostResult>)> = Vec::new();
+    let mut outcomes = Vec::new();
+    for result in results {
+        let key = did_not_run(result).then(|| (result.status, result.error.clone()));
+        if key.is_some() {
+            let mut outcome = result.clone();
+            outcome.stdout.clear();
+            outcome.stderr.clear();
+            outcomes.push(outcome);
+        }
+        match groups.iter_mut().find(|(group, _)| *group == key) {
+            Some((_, members)) => members.push(result.clone()),
+            None => groups.push((key, vec![result.clone()])),
+        }
+    }
+    let rows = groups
+        .iter()
+        .flat_map(|(_, members)| spacedeck::contract::fold_results(members))
+        .map(|fold| RunRow {
+            hosts: fold.label(),
+            exit: fold.exit,
+            output: fold.output.clone(),
+        })
+        .collect();
+    (RunAnswer::Rows(rows), outcomes)
+}
+
+/// A failed browser `fetch`, said in the cockpit's words.
+///
+/// reqwest's wasm client wraps the browser's exception in its debug form, so a
+/// server that had gone away reached the status line as `error sending
+/// request: JsValue(TypeError: NetworkError when attempting to fetch
+/// resource.)`. The browser does not say more than "the fetch failed", so this
+/// says which server could not be reached and keeps the browser's own reason
+/// without the wrapper.
+#[cfg(any(target_arch = "wasm32", test))]
+fn browser_unanswered(url: Option<&str>, detail: &str) -> String {
+    let server = url.map_or_else(String::new, |url| {
+        let after_scheme = url.find("://").map_or(0, |at| at + 3);
+        let end = url[after_scheme..]
+            .find(['/', '?', '#'])
+            .map_or(url.len(), |at| after_scheme + at);
+        format!(" at {}", &url[..end])
+    });
+    let mut reason = detail;
+    if let Some(start) = reason.find("JsValue(") {
+        reason = &reason[start + "JsValue(".len()..];
+        reason = reason.strip_suffix(')').unwrap_or(reason);
+    }
+    let reason = reason.trim();
+    if reason.is_empty() {
+        format!("cannot reach the spacedeck server{server}")
+    } else {
+        format!("cannot reach the spacedeck server{server}: {reason}")
+    }
+}
+
+/// What a 401 says.
+///
+/// One sentence on both builds. The browser cockpit recognises it by
+/// [`HttpOps::TOKEN_REFUSED`] and replaces it with advice that depends on which
+/// token was refused — a pasted one shadowing a good saved token must not be
+/// answered with "forget the token".
+const TOKEN_REFUSED: &str = "the server refused the token";
+
 impl HttpOps {
+    /// The message every 401 answer carries, so a face can tell a refused
+    /// token from any other refusal without parsing prose.
+    pub const TOKEN_REFUSED: &'static str = TOKEN_REFUSED;
+
+    /// Sends private run context without resolving names in the server environment.
+    async fn request_run(
+        &self,
+        host_set: &str,
+        command: &[String],
+        cwd: Option<&str>,
+        env: &[String],
+        plan_token: Option<&str>,
+    ) -> Result<RunAnswer, OpsError> {
+        let carried = spacedeck::env::carried(env).map_err(|missing| {
+            OpsError::refused(format!(
+                "environment names are unavailable in this client: {}",
+                missing.join(", ")
+            ))
+        })?;
+        let environment = spacedeck::env::SecretEnvironment::new(carried)
+            .map_err(|error| OpsError::refused(error.to_string()))?;
+        self.ensure_capabilities().await?;
+        let response = self
+            .client
+            .post(self.url("/api/v1/run"))
+            .bearer_auth(&self.token)
+            .json(&serde_json::json!({
+                "hosts": host_set,
+                "command": command,
+                "cwd": cwd,
+                "env": environment,
+                "plan_token": plan_token,
+            }))
+            .send()
+            .await
+            .map_err(|error| unanswered(&error, &self.base))?;
+        let (answer, outcomes) = Self::answer(response).await?;
+        if let Ok(mut kept) = self.run_outcomes.lock() {
+            *kept = outcomes;
+        }
+        Ok(answer)
+    }
+
     /// Reads a `/api/v1/run` response, plan gate included.
     ///
     /// A 202 is the server's gate holding the call: it carries the summary and
@@ -110,33 +305,39 @@ impl HttpOps {
     /// rather than with a refusal is what makes a wide run possible from a
     /// browser at all — the message used to end at "confirm from a shell", on
     /// the one face that has no shell.
-    async fn answer(response: reqwest::Response) -> Result<RunAnswer, OpsError> {
+    async fn answer(
+        response: reqwest::Response,
+    ) -> Result<(RunAnswer, Vec<spacedeck::contract::HostResult>), OpsError> {
         let status = response.status();
         let body: serde_json::Value = response.json().await.unwrap_or(serde_json::Value::Null);
         if status == reqwest::StatusCode::ACCEPTED {
-            return Ok(RunAnswer::NeedsConfirmation {
-                token: body["plan_token"].as_str().unwrap_or_default().to_owned(),
-                summary: body["summary"]
-                    .as_str()
-                    .unwrap_or("(no summary)")
-                    .to_owned(),
-            });
+            let plan = Self::plan(&body, ())?.ok_or_else(|| {
+                OpsError::transport(
+                    "invalid run plan response: required fields are missing",
+                    false,
+                )
+            })?;
+            if plan.action != "run" {
+                return Err(OpsError::transport(
+                    format!("invalid run plan response: action {:?}", plan.action),
+                    false,
+                ));
+            }
+            return Ok((
+                RunAnswer::NeedsConfirmation {
+                    token: plan.token,
+                    expires_at: plan.expires_at,
+                    summary: plan.summary,
+                },
+                Vec::new(),
+            ));
         }
         // Every other status through the same reader the read paths use, so a
         // refusal — a spent token, a host set that names nothing — arrives as
         // the server's sentence rather than as an empty result table.
         let body = interpret(status, body)?;
-        let results = body["results"].as_array().cloned().unwrap_or_default();
-        Ok(RunAnswer::Rows(
-            results
-                .iter()
-                .map(|row| RunRow {
-                    hosts: row["host"].as_str().unwrap_or_default().to_owned(),
-                    exit: row["exit"].as_i64().and_then(|e| i32::try_from(e).ok()),
-                    output: row["stdout"].as_str().unwrap_or_default().to_owned(),
-                })
-                .collect(),
-        ))
+        let envelope: spacedeck::contract::Envelope = Self::decode(body, "run")?;
+        Ok(fold_run_results(&envelope.results))
     }
 
     /// Bounds how long one request may take, connection included.
@@ -178,6 +379,8 @@ impl HttpOps {
             client,
             profiles: Vec::new(),
             trends: std::sync::Mutex::new(BTreeMap::new()),
+            capabilities: std::sync::Mutex::new(None),
+            run_outcomes: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -226,7 +429,7 @@ impl HttpOps {
             .json(body)
             .send()
             .await
-            .map_err(|e| unanswered(&e))?;
+            .map_err(|e| unanswered(&e, &self.base))?;
         let status = response.status();
         let body: serde_json::Value = response.json().await.unwrap_or(serde_json::Value::Null);
         // A plan is 202, which `interpret` reads as a success — which it is:
@@ -241,11 +444,623 @@ impl HttpOps {
             .bearer_auth(&self.token)
             .send()
             .await
-            .map_err(|e| unanswered(&e))?;
+            .map_err(|e| unanswered(&e, &self.base))?;
         let status = response.status();
         let body: serde_json::Value = response.json().await.unwrap_or(serde_json::Value::Null);
         interpret(status, body)
     }
+
+    /// Negotiates the versioned safety contract before a mutation.
+    ///
+    /// An old server may ignore an unknown `plan` or `on` field.  Posting to it
+    /// anyway would turn a preview into an execution or a narrowing into a
+    /// wider sync, so capability failure is terminal for this operation and the
+    /// POST is never attempted.
+    async fn ensure_capabilities(&self) -> Result<(), OpsError> {
+        if self
+            .capabilities
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().cloned())
+            .is_some()
+        {
+            return Ok(());
+        }
+        let body = self.get("/api/v1/capabilities").await?;
+        let capabilities: Capabilities = serde_json::from_value(body).map_err(|error| {
+            OpsError::transport(format!("invalid capabilities response: {error}"), false)
+        })?;
+        if capabilities.schema != spacedeck::contract::SCHEMA
+            || capabilities.api_version != "spacedeck/http/v1"
+            || capabilities.approval_version != "spacedeck/approval/v2"
+        {
+            return Err(OpsError::unsupported(
+                "the server does not advertise the supported mutation protocol",
+            ));
+        }
+        let features = &capabilities.features;
+        if !features.plan_only
+            || !features.narrowed_sync
+            || !features.safe_plan_summaries
+            || !features.typed_mutations
+        {
+            return Err(OpsError::unsupported(
+                "the server does not advertise all required mutation safety features",
+            ));
+        }
+        if let Ok(mut slot) = self.capabilities.lock() {
+            *slot = Some(capabilities);
+        }
+        Ok(())
+    }
+
+    /// Negotiates the additional capability required by the watch routes.
+    async fn ensure_watch_capabilities(&self) -> Result<(), OpsError> {
+        self.ensure_capabilities().await?;
+        let supports_watches = self
+            .capabilities
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|caps| caps.features.interactive_watches))
+            .unwrap_or(false);
+        if !supports_watches {
+            return Err(OpsError::unsupported(
+                "the server does not advertise interactive watch operations",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Parses the common plan envelope and retains the canonical request.
+    fn plan<R>(body: &serde_json::Value, request: R) -> Result<Option<Plan<R>>, OpsError> {
+        if !body
+            .get("confirmation_required")
+            .is_some_and(serde_json::Value::is_boolean)
+        {
+            return Ok(None);
+        }
+        let envelope: PlanEnvelope = serde_json::from_value(body.clone()).map_err(|error| {
+            OpsError::transport(format!("invalid mutation plan response: {error}"), false)
+        })?;
+        if !envelope.confirmation_required
+            || envelope.plan_token.is_empty()
+            || envelope.expires_at == 0
+            || envelope.action.is_empty()
+            || envelope.summary.is_empty()
+            || envelope.hosts.is_empty()
+            || envelope.next_step.is_empty()
+        {
+            return Err(OpsError::transport(
+                "invalid mutation plan response: required fields are missing",
+                false,
+            ));
+        }
+        Ok(Some(Plan {
+            token: envelope.plan_token,
+            expires_at: envelope.expires_at,
+            action: envelope.action,
+            summary: envelope.summary,
+            hosts: envelope.hosts,
+            next_step: envelope.next_step,
+            request,
+        }))
+    }
+
+    /// Parses a required typed success object.
+    fn decode<T: serde::de::DeserializeOwned>(
+        body: serde_json::Value,
+        operation: &str,
+    ) -> Result<T, OpsError> {
+        serde_json::from_value(body).map_err(|error| {
+            OpsError::transport(format!("invalid {operation} response: {error}"), false)
+        })
+    }
+
+    /// Decodes a submit response after capability negotiation.
+    fn submit_answer(
+        body: serde_json::Value,
+        request: &SubmitRequest,
+    ) -> Result<Gated<SubmitAnswer, SubmitRequest>, OpsError> {
+        if let Some(plan) = Self::plan(&body, request.clone())? {
+            if plan.action != "submit" {
+                return Err(OpsError::transport(
+                    format!("invalid submit plan response: action {:?}", plan.action),
+                    false,
+                ));
+            }
+            return Ok(Gated::Plan(plan));
+        }
+        let answer = if body.get("idempotent") == Some(&serde_json::Value::Bool(true)) {
+            SubmitAnswer::Already(Self::decode(body, "submit")?)
+        } else {
+            SubmitAnswer::Placed(Self::decode(body, "submit")?)
+        };
+        Ok(Gated::Completed(answer))
+    }
+
+    /// Decodes a resume response after capability negotiation.
+    fn resume_answer(
+        body: serde_json::Value,
+        request: &ResumeRequest,
+    ) -> Result<Gated<ResumeAnswer, ResumeRequest>, OpsError> {
+        if let Some(plan) = Self::plan(&body, request.clone())? {
+            if plan.action != "resume" {
+                return Err(OpsError::transport(
+                    format!("invalid resume plan response: action {:?}", plan.action),
+                    false,
+                ));
+            }
+            return Ok(Gated::Plan(plan));
+        }
+        let answer = if body.get("placed_now").is_some() {
+            ResumeAnswer::Preview(Self::decode(body, "resume")?)
+        } else {
+            ResumeAnswer::Placed(Self::decode(body, "resume")?)
+        };
+        Ok(Gated::Completed(answer))
+    }
+
+    /// Decodes a sync response after capability negotiation.
+    fn sync_answer(
+        body: serde_json::Value,
+        request: &SyncRequest,
+    ) -> Result<Gated<SyncAnswer, SyncRequest>, OpsError> {
+        if let Some(plan) = Self::plan(&body, request.clone())? {
+            if plan.action != "sync" {
+                return Err(OpsError::transport(
+                    format!("invalid sync plan response: action {:?}", plan.action),
+                    false,
+                ));
+            }
+            return Ok(Gated::Plan(plan));
+        }
+        Ok(Gated::Completed(Self::decode(body, "sync")?))
+    }
+
+    fn watch_start_answer(
+        body: serde_json::Value,
+        request: &WatchStartRequest,
+    ) -> Result<WatchStartAnswer, OpsError> {
+        if let Some(plan) = Self::plan(&body, ())? {
+            if plan.action != "watch" {
+                return Err(OpsError::transport(
+                    format!("invalid watch plan response: action {:?}", plan.action),
+                    false,
+                ));
+            }
+            let mut planned = request.clone();
+            // The returned request is the exact second-round shape. The
+            // server's private snapshot is retained when it is present in the
+            // caller's canonical request; secrets and control ids stay in this
+            // typed value and never enter the preview text.
+            planned.plan_only = false;
+            planned.plan_token = Some(plan.token.clone());
+            return Ok(WatchStartAnswer::Planned {
+                plan_token: plan.token,
+                expires_at: plan.expires_at,
+                summary: plan.summary,
+                request: planned,
+            });
+        }
+        let envelope: WatchStartedEnvelope = Self::decode(body, "watch start")?;
+        validate_watch_schema(&envelope.schema, "watch start")?;
+        let _ = envelope.idempotent;
+        if !envelope.ok || envelope.operation_id.is_empty() || envelope.control_id.is_empty() {
+            return Err(OpsError::transport(
+                "invalid watch start response: required fields are missing",
+                false,
+            ));
+        }
+        Ok(WatchStartAnswer::Started(WatchStarted {
+            operation_id: envelope.operation_id,
+            kind: envelope.kind,
+            lifecycle: envelope.state,
+            summary: envelope.summary,
+            snapshot: snapshot_from_wire(envelope.snapshot),
+            lease_secs: envelope.lease_secs,
+        }))
+    }
+
+    fn watch_status_answer(body: serde_json::Value) -> Result<WatchStatus, OpsError> {
+        let envelope: WatchStatusEnvelope = Self::decode(body, "watch status")?;
+        validate_watch_schema(&envelope.schema, "watch status")?;
+        if !envelope.ok || envelope.operation_id.is_empty() {
+            return Err(OpsError::transport(
+                "invalid watch status response: required fields are missing",
+                false,
+            ));
+        }
+        // These fields are useful to a richer remote UI. The shared native
+        // model carries only the lease remainder, so decode them to enforce
+        // their wire presence while intentionally leaving presentation to the
+        // view layer.
+        let _ = (
+            envelope.attached,
+            envelope.heartbeat_after_secs,
+            envelope.summary,
+        );
+        Ok(WatchStatus {
+            operation_id: envelope.operation_id,
+            kind: envelope.kind,
+            lifecycle: envelope.state,
+            lease_secs: envelope.lease_remaining_secs,
+            error: envelope.error,
+            snapshot: snapshot_from_wire(envelope.snapshot),
+            events: envelope.events,
+            // The server deliberately exposes only whether its bounded ring
+            // evicted history. Core's count field has no wire equivalent, so
+            // retain an explicit marker instead of pretending that no events
+            // were lost.
+            dropped_events: u64::from(envelope.events_truncated),
+        })
+    }
+
+    async fn watch_status_body(
+        &self,
+        request: &WatchControlRequest,
+    ) -> Result<serde_json::Value, OpsError> {
+        let path = format!(
+            "/api/v1/watch/{}?control_id={}&after=0",
+            request.operation_id,
+            request.control_id.as_str()
+        );
+        let response = self
+            .client
+            .get(self.url(&path))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .map_err(|error| {
+                let mut failure = unanswered(&error, &self.base);
+                // The control id is a credential, and reqwest may include the
+                // full URL in a connection error. Do not echo it in the
+                // cockpit's status line.
+                failure.message = failure
+                    .message
+                    .replace(request.control_id.as_str(), "[redacted]");
+                failure
+            })?;
+        let status = response.status();
+        let body: serde_json::Value = response.json().await.unwrap_or(serde_json::Value::Null);
+        interpret(status, body)
+    }
+
+    fn watch_heartbeat_answer(body: serde_json::Value) -> Result<WatchHeartbeat, OpsError> {
+        let status = Self::watch_status_answer(body)?;
+        Ok(WatchHeartbeat {
+            operation_id: status.operation_id,
+            lifecycle: status.lifecycle,
+            lease_secs: status.lease_secs.unwrap_or(0),
+        })
+    }
+
+    fn watch_stop_answer(body: serde_json::Value) -> Result<WatchStopped, OpsError> {
+        let status = Self::watch_status_answer(body)?;
+        let lifecycle = status.lifecycle;
+        let summary = status
+            .events
+            .last()
+            .map(|event| event.text.clone())
+            .filter(|text| !text.is_empty())
+            .unwrap_or_else(|| "watch stop requested".to_owned());
+        let detached = matches!(
+            lifecycle,
+            WatchLifecycle::Detached | WatchLifecycle::Unsupervised
+        );
+        Ok(WatchStopped {
+            operation_id: status.operation_id,
+            lifecycle,
+            detached,
+            summary,
+        })
+    }
+}
+
+/// Required fields of a server plan envelope.
+#[derive(Debug, serde::Deserialize)]
+struct PlanEnvelope {
+    confirmation_required: bool,
+    plan_token: String,
+    expires_at: u64,
+    action: String,
+    summary: String,
+    hosts: Vec<String>,
+    next_step: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct RevokeEnvelope {
+    note: String,
+}
+
+/// The server's watch snapshot is the core operation snapshot on the wire.
+/// Keeping the fields typed here makes a renamed field or unknown policy a
+/// protocol error at the HTTP boundary instead of silently losing state.
+#[derive(Debug, serde::Deserialize)]
+struct WatchSnapshotEnvelope {
+    manifest_id: String,
+    found_on: String,
+    members: Vec<crate::ops::GangWatchMember>,
+    policy: WatchPolicy,
+    grace_secs: u32,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct WatchStartedEnvelope {
+    schema: String,
+    ok: bool,
+    operation_id: String,
+    kind: WatchKind,
+    state: WatchLifecycle,
+    // Private and intentionally discarded after decoding. It is retained only
+    // by the caller's original request for subsequent control calls.
+    control_id: String,
+    lease_secs: u64,
+    summary: String,
+    idempotent: bool,
+    snapshot: Option<WatchSnapshotEnvelope>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct WatchStatusEnvelope {
+    schema: String,
+    ok: bool,
+    operation_id: String,
+    kind: WatchKind,
+    state: WatchLifecycle,
+    attached: bool,
+    lease_remaining_secs: Option<u64>,
+    heartbeat_after_secs: Option<u64>,
+    events: Vec<WatchEvent>,
+    events_truncated: bool,
+    summary: String,
+    error: Option<String>,
+    snapshot: Option<WatchSnapshotEnvelope>,
+}
+
+fn watch_snapshot(snapshot: &GangWatchSnapshot) -> serde_json::Value {
+    serde_json::json!({
+        "manifest_id": snapshot.manifest_id,
+        "found_on": snapshot.found_on,
+        "members": snapshot.members,
+        "policy": snapshot.policy,
+        "grace_secs": snapshot.grace_secs,
+    })
+}
+
+fn watch_request(request: &WatchStartRequest) -> serde_json::Value {
+    let (kind, profile, gang_id, hosts, grace_secs, interval_secs, snapshot) = match &request.spec {
+        crate::ops::WatchSpec::Sync(spec) => (
+            WatchKind::Sync,
+            Some(&spec.profile),
+            None,
+            spec.on.as_deref(),
+            None,
+            None,
+            None,
+        ),
+        crate::ops::WatchSpec::Gang(spec) => (
+            WatchKind::Gang,
+            None,
+            Some(&spec.gang_id),
+            Some(spec.on.as_str()),
+            Some(spec.grace_secs),
+            Some(spec.interval_secs),
+            request.snapshot.as_ref(),
+        ),
+    };
+    let on_worker_exit = snapshot.map(|snapshot| snapshot.policy);
+    serde_json::json!({
+        "control_id": request.control_id.as_str(),
+        "kind": kind,
+        "profile": profile,
+        "gang_id": gang_id,
+        "hosts": hosts,
+        "grace_secs": grace_secs,
+        "interval_secs": interval_secs,
+        "on_worker_exit": on_worker_exit,
+        "plan": request.plan_only,
+        "plan_token": request.plan_token,
+        "snapshot": snapshot.map(watch_snapshot),
+    })
+}
+
+fn snapshot_from_wire(snapshot: Option<WatchSnapshotEnvelope>) -> Option<GangWatchSnapshot> {
+    let snapshot = snapshot?;
+    Some(GangWatchSnapshot {
+        manifest_id: snapshot.manifest_id,
+        found_on: snapshot.found_on,
+        members: snapshot.members,
+        policy: snapshot.policy,
+        grace_secs: snapshot.grace_secs,
+    })
+}
+
+fn validate_watch_schema(schema: &str, operation: &str) -> Result<(), OpsError> {
+    if schema == spacedeck::contract::SCHEMA {
+        Ok(())
+    } else {
+        Err(OpsError::transport(
+            format!("invalid {operation} response: unsupported schema {schema:?}"),
+            false,
+        ))
+    }
+}
+
+/// Required shape of the jobs route.  A missing list is a protocol failure,
+/// never an empty fleet.
+#[derive(Debug, serde::Deserialize)]
+struct JobsEnvelope {
+    results: Vec<JobEnvelopeRow>,
+    summary: JobsSummary,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct JobsSummary {
+    unreachable: usize,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct JobEnvelopeRow {
+    job_id: String,
+    host: String,
+    status: String,
+    tag: Option<String>,
+    manifest_id: Option<String>,
+    #[serde(default)]
+    gang_id: Option<String>,
+}
+
+/// Required shape of one log response.  Unknown additive fields remain
+/// tolerated by serde.
+#[derive(Debug, serde::Deserialize)]
+struct LogEnvelope {
+    text: String,
+    next_offset: u64,
+    generation: u64,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct FleetEnvelope {
+    results: Vec<HostSample>,
+    trends: Trends,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct FreeEnvelope {
+    candidates: Vec<FreeCandidateEnvelope>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(untagged)]
+enum FreeCandidateEnvelope {
+    Free(FreeHostEnvelope),
+    Unreachable(UnreachableHostEnvelope),
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct FreeHostEnvelope {
+    host: String,
+    free: u32,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct UnreachableHostEnvelope {
+    host: String,
+    unreachable: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct PingEnvelope {
+    host: String,
+    ok: bool,
+    elapsed_ms: u128,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct HostsEnvelope {
+    hosts: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct JobDetailEnvelope {
+    job_id: String,
+    host: String,
+    status: String,
+    result_line: Option<String>,
+    started_at: Option<String>,
+    ended_at: Option<String>,
+    meta: serde_json::Value,
+    // Additive on the wire: an older server answers without them.
+    #[serde(default)]
+    events: Vec<spacedeck::job::LifecycleEvent>,
+    #[serde(default)]
+    events_skipped: usize,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct SessionsEnvelope {
+    sessions: Vec<SessionEnvelopeRow>,
+    summary: SessionsSummaryEnvelope,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct SessionsSummaryEnvelope {
+    unreachable: usize,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct SessionEnvelopeRow {
+    host: String,
+    name: String,
+    backend: String,
+    exited: bool,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct PeekEnvelope {
+    host: String,
+    session: String,
+    backend: String,
+    text: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct HistoryEnvelope {
+    records: Vec<spacedeck::audit::AuditEntry>,
+    /// Additive: an older server sends none, which reads as none skipped.
+    #[serde(default)]
+    skipped_lines: usize,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct PlansEnvelope {
+    plans: Vec<PlanSummaryEnvelope>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct PlanSummaryEnvelope {
+    token: String,
+    action: String,
+    summary: String,
+    expires_at: u64,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct IdleEnvelope {
+    results: Vec<IdleHostEnvelope>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct IdleHostEnvelope {
+    host: String,
+    idle: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct LedgerEnvelope {
+    totals: Vec<LedgerRowEnvelope>,
+    #[serde(default)]
+    skipped_lines: usize,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct LedgerRowEnvelope {
+    key: String,
+    jobs: u64,
+    slot_hours: f64,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct DoctorEnvelope {
+    checks: Vec<CheckEnvelope>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct CheckEnvelope {
+    name: String,
+    verdict: String,
+    detail: String,
 }
 
 /// Turns one response into a value or a message.
@@ -263,7 +1078,7 @@ fn interpret(
     // A 401 deserves its own message: "expected value at line 1" tells a user
     // nothing about the token they got wrong.
     if status == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(OpsError::refused("the server refused the token"));
+        return Err(OpsError::refused(TOKEN_REFUSED));
     }
     if status.is_success() {
         if body.is_null() {
@@ -305,14 +1120,11 @@ fn interpret(
 impl FleetOps for HttpOps {
     fn fleet(&self) -> OpsFuture<'_, Result<Vec<HostSample>, OpsError>> {
         Box::pin(async move {
-            let body = self.get("/api/v1/fleet").await?;
-            if let Ok(trends) = serde_json::from_value(body["trends"].clone()) {
-                if let Ok(mut slot) = self.trends.lock() {
-                    *slot = trends;
-                }
+            let envelope: FleetEnvelope = Self::decode(self.get("/api/v1/fleet").await?, "fleet")?;
+            if let Ok(mut slot) = self.trends.lock() {
+                *slot = envelope.trends;
             }
-            serde_json::from_value(body["results"].clone())
-                .map_err(|e| OpsError::transport(e.to_string(), false))
+            Ok(envelope.results)
         })
     }
 
@@ -329,31 +1141,31 @@ impl FleetOps for HttpOps {
     fn jobs(&self, all: bool) -> OpsFuture<'_, Result<Listing<JobRow>, OpsError>> {
         Box::pin(async move {
             let body = self.get(&format!("/api/v1/jobs?all={all}")).await?;
-            let rows = body["results"].as_array().cloned().unwrap_or_default();
-            // The server has counted the hosts it could not poll since the
-            // fan-out landed there; a client that did not read the count
-            // showed a quiet fleet where there was an unreachable one.
-            let unreachable = body["summary"]["unreachable"]
-                .as_u64()
-                .and_then(|n| usize::try_from(n).ok())
-                .unwrap_or(0);
-            let rows = rows
-                .iter()
-                .map(|row| JobRow {
-                    id: row["job_id"].as_str().unwrap_or_default().to_owned(),
-                    host: row["host"].as_str().unwrap_or_default().to_owned(),
-                    tag: row["tag"].as_str().map(ToOwned::to_owned),
-                    manifest: row["manifest_id"].as_str().map(ToOwned::to_owned),
-                    // An unparseable status is `lost` rather than a hard error:
-                    // one row the client is too old to understand should not
-                    // blank the whole table.
-                    status: row["status"]
-                        .as_str()
-                        .and_then(|s| JobStatus::parse(s).ok())
-                        .unwrap_or(JobStatus::Lost),
+            let envelope: JobsEnvelope = Self::decode(body, "jobs")?;
+            let rows = envelope
+                .results
+                .into_iter()
+                .map(|row| {
+                    let status = JobStatus::parse(&row.status).map_err(|error| {
+                        OpsError::transport(
+                            format!("invalid jobs response: unknown status: {error}"),
+                            false,
+                        )
+                    })?;
+                    Ok(JobRow {
+                        id: row.job_id,
+                        host: row.host,
+                        tag: row.tag,
+                        manifest: row.manifest_id,
+                        gang: row.gang_id,
+                        status,
+                    })
                 })
-                .collect();
-            Ok(Listing { rows, unreachable })
+                .collect::<Result<Vec<_>, OpsError>>()?;
+            Ok(Listing {
+                rows,
+                unreachable: envelope.summary.unreachable,
+            })
         })
     }
 
@@ -369,13 +1181,11 @@ impl FleetOps for HttpOps {
                     "/api/v1/jobs/{job}/logs?offset={offset}&stderr={stderr}"
                 ))
                 .await?;
+            let envelope: LogEnvelope = Self::decode(body, "job logs")?;
             Ok(LogChunk {
-                text: body["text"].as_str().unwrap_or_default().to_owned(),
-                // Falling back to the offset we asked for, never to zero: a
-                // missing field must not make a follower re-read the whole log
-                // on every tick.
-                next_offset: body["next_offset"].as_u64().unwrap_or(offset),
-                generation: body["generation"].as_u64().unwrap_or(0),
+                text: envelope.text,
+                next_offset: envelope.next_offset,
+                generation: envelope.generation,
             })
         })
     }
@@ -400,28 +1210,7 @@ impl FleetOps for HttpOps {
         cwd: Option<&'a str>,
         env: &'a [String],
     ) -> OpsFuture<'a, Result<RunAnswer, OpsError>> {
-        Box::pin(async move {
-            // Neither travels over HTTP. A directory could, but an environment
-            // name cannot mean anything: the value would be read from the
-            // *server's* environment, which is not the machine the operator
-            // typed the name on. Refusing both keeps the two fields honest
-            // rather than silently running the command without them.
-            if cwd.is_some() || !env.is_empty() {
-                return Err(OpsError::refused(
-                    "cwd and env are not carried over HTTP; clear both fields, or run this \
-                     from the machine holding the keys",
-                ));
-            }
-            let response = self
-                .client
-                .post(self.url("/api/v1/run"))
-                .bearer_auth(&self.token)
-                .json(&serde_json::json!({"hosts": host_set, "command": command}))
-                .send()
-                .await
-                .map_err(|e| unanswered(&e))?;
-            Self::answer(response).await
-        })
+        Box::pin(self.request_run(host_set, command, cwd, env, None))
     }
 
     fn confirm_run<'a>(
@@ -430,64 +1219,71 @@ impl FleetOps for HttpOps {
         command: &'a [String],
         plan_token: &'a str,
     ) -> OpsFuture<'a, Result<RunAnswer, OpsError>> {
-        Box::pin(async move {
-            let response = self
-                .client
-                .post(self.url("/api/v1/run"))
-                .bearer_auth(&self.token)
-                .json(&serde_json::json!({
-                    "hosts": host_set,
-                    "command": command,
-                    "plan_token": plan_token,
-                }))
-                .send()
-                .await
-                .map_err(|e| unanswered(&e))?;
-            Self::answer(response).await
-        })
+        Box::pin(self.request_run(host_set, command, None, &[], Some(plan_token)))
     }
 
-    fn cancel<'a>(&'a self, job: &'a str) -> OpsFuture<'a, Result<String, OpsError>> {
+    fn take_run_outcomes(&self) -> Vec<spacedeck::contract::HostResult> {
+        self.run_outcomes
+            .lock()
+            .map(|mut kept| std::mem::take(&mut *kept))
+            .unwrap_or_default()
+    }
+
+    fn confirm_run_with_context<'a>(
+        &'a self,
+        host_set: &'a str,
+        command: &'a [String],
+        cwd: Option<&'a str>,
+        env: &'a [String],
+        plan_token: &'a str,
+    ) -> OpsFuture<'a, Result<RunAnswer, OpsError>> {
+        Box::pin(self.request_run(host_set, command, cwd, env, Some(plan_token)))
+    }
+
+    fn cancel<'a>(
+        &'a self,
+        request: &'a CancelRequest,
+    ) -> OpsFuture<'a, Result<CancelAnswer, OpsError>> {
         Box::pin(async move {
+            self.ensure_capabilities().await?;
             let body = self
                 .post(
-                    &format!("/api/v1/jobs/{job}/cancel"),
-                    &serde_json::json!({}),
+                    &format!("/api/v1/jobs/{}/cancel", request.job),
+                    &serde_json::json!({
+                        "plan": request.plan_only,
+                        "plan_token": request.plan_token,
+                    }),
                 )
                 .await?;
-            // The gate answers here too: a cancel wide enough to need
-            // confirming comes back as a plan, and the cockpit says so rather
-            // than reporting a stop that did not happen.
-            if body["confirmation_required"] == serde_json::json!(true) {
-                return Ok(format!(
-                    "{job}: {}",
-                    body["summary"]
-                        .as_str()
-                        .unwrap_or("needs confirming from a face that can confirm it")
-                ));
+            if let Some(plan) = Self::plan(&body, request.clone())? {
+                if plan.action != "job_cancel" {
+                    return Err(OpsError::transport(
+                        format!("invalid cancel plan response: action {:?}", plan.action),
+                        false,
+                    ));
+                }
+                return Ok(Gated::Plan(plan));
             }
-            let stopped = body["cancelled"].as_array().map_or(0, Vec::len);
-            Ok(format!("{job}: {stopped} job(s) signalled"))
+            Ok(Gated::Completed(Self::decode::<Cancelled>(body, "cancel")?))
         })
     }
 
     fn free_slots(&self) -> OpsFuture<'_, Result<BTreeMap<String, u32>, OpsError>> {
         Box::pin(async move {
-            let body = self.get("/api/v1/free").await?;
+            let envelope: FreeEnvelope = Self::decode(self.get("/api/v1/free").await?, "free")?;
             let mut out = BTreeMap::new();
-            for candidate in body["candidates"].as_array().unwrap_or(&Vec::new()) {
-                // A host that could not be asked has no free count: reporting
-                // one as free on the strength of not knowing is how a job gets
-                // placed onto a busy card.
-                let (Some(host), Some(free)) = (
-                    candidate["host"].as_str(),
-                    candidate["free"]
-                        .as_u64()
-                        .and_then(|n| u32::try_from(n).ok()),
-                ) else {
-                    continue;
-                };
-                out.insert(host.to_owned(), free);
+            for candidate in envelope.candidates {
+                match candidate {
+                    // A host that could not be asked has no free count:
+                    // reporting one as free on the strength of not knowing is
+                    // how a job gets placed onto a busy card.
+                    FreeCandidateEnvelope::Free(candidate) => {
+                        out.insert(candidate.host, candidate.free);
+                    }
+                    FreeCandidateEnvelope::Unreachable(candidate) => {
+                        let _ = (candidate.host, candidate.unreachable);
+                    }
+                }
             }
             Ok(out)
         })
@@ -495,20 +1291,24 @@ impl FleetOps for HttpOps {
 
     fn ping<'a>(&'a self, host: &'a str) -> OpsFuture<'a, Result<String, OpsError>> {
         Box::pin(async move {
-            let body = self.get(&format!("/api/v1/ping/{host}")).await?;
-            let sample = body["hosts"]
-                .as_array()
-                .and_then(|hosts| hosts.first().cloned())
-                .ok_or_else(|| format!("{host}: the server sampled nothing"))?;
-            if sample["reachable"] == serde_json::json!(true) {
-                Ok(format!("{host}: answered the server's sweep"))
-            } else {
-                Err(format!(
-                    "{host}: {}",
-                    sample["error"].as_str().unwrap_or("unreachable")
-                )
-                .into())
+            let report: PingEnvelope =
+                Self::decode(self.get(&format!("/api/v1/ping/{host}")).await?, "ping")?;
+            if !report.ok {
+                return Err(OpsError::transport(
+                    format!("{host}: the server reported an unsuccessful ping"),
+                    false,
+                ));
             }
+            if report.host != host {
+                return Err(OpsError::transport(
+                    format!("ping response named {:?}, expected {host:?}", report.host),
+                    false,
+                ));
+            }
+            Ok(format!(
+                "{host}: answered the server in {} ms",
+                report.elapsed_ms
+            ))
         })
     }
 
@@ -517,11 +1317,13 @@ impl FleetOps for HttpOps {
         host: &'a str,
     ) -> OpsFuture<'a, Result<Vec<(String, String)>, OpsError>> {
         Box::pin(async move {
-            let body = self.get(&format!("/api/v1/hosts/{host}")).await?;
-            let report = body["hosts"]
-                .as_array()
-                .and_then(|hosts| hosts.first().cloned())
-                .ok_or_else(|| format!("{host}: the server probed nothing"))?;
+            let envelope: HostsEnvelope = Self::decode(
+                self.get(&format!("/api/v1/hosts/{host}")).await?,
+                "host detail",
+            )?;
+            let report = envelope.hosts.into_iter().next().ok_or_else(|| {
+                OpsError::transport(format!("{host}: the server probed nothing"), false)
+            })?;
             let mut facts = Vec::new();
             if let Some(object) = report.as_object() {
                 for (key, value) in object {
@@ -537,14 +1339,12 @@ impl FleetOps for HttpOps {
             // cards is a telemetry fact, and it comes from the sweep the
             // server is already running. A server too old to send it, or
             // a host with no GPU, simply adds no rows.
-            if let Ok(body) = self.get(&format!("/api/v1/fleet?hosts={host}")).await {
-                if let Some(sample) = body["hosts"].as_array().and_then(|hosts| hosts.first()) {
-                    if let Ok(sample) =
-                        serde_json::from_value::<spacedeck::telemetry::HostSample>(sample.clone())
-                    {
-                        facts.extend(crate::ops::gpu_process_rows(&sample));
-                    }
-                }
+            let telemetry: FleetEnvelope = Self::decode(
+                self.get(&format!("/api/v1/fleet?hosts={host}")).await?,
+                "fleet",
+            )?;
+            if let Some(sample) = telemetry.results.into_iter().next() {
+                facts.extend(crate::ops::gpu_process_rows(&sample));
             }
             Ok(facts)
         })
@@ -552,61 +1352,96 @@ impl FleetOps for HttpOps {
 
     fn job_detail<'a>(&'a self, job: &'a str) -> OpsFuture<'a, Result<JobDetail, OpsError>> {
         Box::pin(async move {
-            let body = self.get(&format!("/api/v1/jobs/{job}")).await?;
-            let meta = &body["meta"];
+            let report: JobDetailEnvelope = Self::decode(
+                self.get(&format!("/api/v1/jobs/{job}")).await?,
+                "job detail",
+            )?;
+            if report.job_id != job {
+                return Err(OpsError::transport(
+                    format!("job response named {:?}, expected {job:?}", report.job_id),
+                    false,
+                ));
+            }
+            let status = JobStatus::parse(&report.status).map_err(|error| {
+                OpsError::transport(
+                    format!("invalid job detail response: unknown status: {error}"),
+                    false,
+                )
+            })?;
             let mut extra = Vec::new();
+            if let Some(meta) = report.meta.as_object() {
+                for (key, value) in [
+                    ("owner", meta.get("owner")),
+                    ("submitted", meta.get("submitted_at")),
+                ] {
+                    if let Some(text) = value.and_then(serde_json::Value::as_str) {
+                        extra.push((key.to_owned(), text.to_owned()));
+                    }
+                }
+            }
             for (key, value) in [
-                ("owner", &meta["owner"]),
-                ("submitted", &meta["submitted_at"]),
-                ("started", &body["started_at"]),
-                ("ended", &body["ended_at"]),
+                ("started", report.started_at.as_deref()),
+                ("ended", report.ended_at.as_deref()),
             ] {
-                if let Some(text) = value.as_str() {
+                if let Some(text) = value {
                     extra.push((key.to_owned(), text.to_owned()));
                 }
             }
-            let status = body["status"].as_str().unwrap_or("unknown").to_owned();
             Ok(JobDetail {
                 id: job.to_owned(),
-                host: body["host"].as_str().unwrap_or_default().to_owned(),
+                host: report.host,
                 // `exited(3)` is how a status carrying a code reads, and the
                 // number in it is the only place this face can learn one: the
                 // route answers the status as text.
-                exit: status
-                    .strip_prefix("exited(")
-                    .and_then(|rest| rest.strip_suffix(')'))
-                    .and_then(|code| code.parse().ok()),
-                status,
-                tag: meta["tag"].as_str().map(ToOwned::to_owned),
-                manifest: meta["manifest_id"].as_str().map(ToOwned::to_owned),
-                gang: meta["gang_id"].as_str().map(ToOwned::to_owned),
-                result_line: body["result_line"].as_str().map(ToOwned::to_owned),
+                exit: match status {
+                    JobStatus::Exited(code) => Some(code),
+                    _ => None,
+                },
+                status: status.to_string(),
+                tag: report
+                    .meta
+                    .get("tag")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned),
+                manifest: report
+                    .meta
+                    .get("manifest_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned),
+                gang: report
+                    .meta
+                    .get("gang_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned),
+                result_line: report.result_line,
                 // Not on the wire and not reconstructable: the payload is
                 // delivered base64-encoded and the record keeps identity
                 // rather than the script.
                 argv: Vec::new(),
                 extra,
+                events: report.events,
+                events_skipped: report.events_skipped,
             })
         })
     }
 
     fn sessions(&self) -> OpsFuture<'_, Result<Listing<SessionRow>, OpsError>> {
         Box::pin(async move {
-            let body = self.get("/api/v1/sessions").await?;
-            let mut rows = Vec::new();
-            for session in body["sessions"].as_array().unwrap_or(&Vec::new()) {
-                rows.push(SessionRow {
-                    host: session["host"].as_str().unwrap_or_default().to_owned(),
-                    name: session["name"].as_str().unwrap_or_default().to_owned(),
-                    backend: session["backend"].as_str().unwrap_or_default().to_owned(),
-                    exited: session["exited"] == serde_json::json!(true),
-                });
-            }
-            let unreachable = body["summary"]["unreachable"]
-                .as_u64()
-                .and_then(|n| usize::try_from(n).ok())
-                .unwrap_or(0);
-            Ok(Listing { rows, unreachable })
+            let envelope: SessionsEnvelope =
+                Self::decode(self.get("/api/v1/sessions").await?, "sessions")?;
+            Ok(Listing {
+                rows: envelope
+                    .sessions
+                    .into_iter()
+                    .map(|session| SessionRow {
+                        host: session.host,
+                        name: session.name,
+                        backend: session.backend,
+                        exited: session.exited,
+                    })
+                    .collect(),
+                unreachable: envelope.summary.unreachable,
+            })
         })
     }
 
@@ -616,95 +1451,105 @@ impl FleetOps for HttpOps {
         session: &'a str,
     ) -> OpsFuture<'a, Result<String, OpsError>> {
         Box::pin(async move {
-            let body = self
-                .get(&format!("/api/v1/sessions/{host}/{session}"))
-                .await?;
-            Ok(body["text"].as_str().unwrap_or_default().to_owned())
-        })
-    }
-
-    fn history(&self) -> OpsFuture<'_, Result<Vec<HistoryRow>, OpsError>> {
-        Box::pin(async move {
-            let body = self.get("/api/v1/history").await?;
-            let mut rows = Vec::new();
-            for record in body["records"].as_array().unwrap_or(&Vec::new()) {
-                rows.push(HistoryRow {
-                    at: record["at"].as_str().unwrap_or_default().to_owned(),
-                    action: record["action"].as_str().unwrap_or_default().to_owned(),
-                    on: record["on"].as_str().unwrap_or_default().to_owned(),
-                    argv: record["argv"]
-                        .as_array()
-                        .map(|argv| {
-                            argv.iter()
-                                .filter_map(|a| a.as_str().map(ToOwned::to_owned))
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                    plan_only: record["plan_only"] == serde_json::json!(true),
-                });
+            let envelope: PeekEnvelope = Self::decode(
+                self.get(&format!("/api/v1/sessions/{host}/{session}"))
+                    .await?,
+                "session peek",
+            )?;
+            if envelope.host != host || envelope.session != session || envelope.backend.is_empty() {
+                return Err(OpsError::transport(
+                    format!(
+                        "session peek response named {}/{} ({:?}); expected {host}/{session}",
+                        envelope.host, envelope.session, envelope.backend
+                    ),
+                    false,
+                ));
             }
-            Ok(rows)
+            Ok(envelope.text)
         })
     }
 
-    fn wake<'a>(&'a self, host: &'a str) -> OpsFuture<'a, Result<String, OpsError>> {
+    fn history(&self) -> OpsFuture<'_, Result<Counted<HistoryRow>, OpsError>> {
         Box::pin(async move {
+            let envelope: HistoryEnvelope =
+                Self::decode(self.get("/api/v1/history").await?, "history")?;
+            Ok(Counted {
+                rows: envelope
+                    .records
+                    .into_iter()
+                    .map(|record| HistoryRow {
+                        at: record.at,
+                        action: record.action,
+                        on: record.on.unwrap_or_default(),
+                        argv: record.argv,
+                        plan_only: record.plan_only,
+                    })
+                    .collect(),
+                skipped: envelope.skipped_lines,
+            })
+        })
+    }
+
+    fn wake<'a>(&'a self, request: &'a WakeRequest) -> OpsFuture<'a, Result<WakeAnswer, OpsError>> {
+        Box::pin(async move {
+            self.ensure_capabilities().await?;
             let body = self
-                .post("/api/v1/wake", &serde_json::json!({"hosts": host}))
+                .post(
+                    "/api/v1/wake",
+                    &serde_json::json!({
+                        "hosts": request.host,
+                        "plan": request.plan_only,
+                        "plan_token": request.plan_token,
+                    }),
+                )
                 .await?;
-            if body["confirmation_required"] == serde_json::json!(true) {
-                return Ok(body["summary"]
-                    .as_str()
-                    .unwrap_or("a plan is waiting to be confirmed")
-                    .to_owned());
+            if let Some(plan) = Self::plan(&body, request.clone())? {
+                if plan.action != "wake" {
+                    return Err(OpsError::transport(
+                        format!("invalid wake plan response: action {:?}", plan.action),
+                        false,
+                    ));
+                }
+                return Ok(Gated::Plan(plan));
             }
             // The packet goes from the *server*, which is the machine on the
             // fleet's network — that is the whole reason this is worth having
             // over HTTP, since a phone's broadcast reaches nothing.
-            match body["sent"].as_array().and_then(|sent| sent.first()) {
-                Some(sent) if sent["sent"] == serde_json::json!(true) => Ok(format!(
-                    "{host}: magic packet sent from the server; the fleet view says when it \
-                     answers"
-                )),
-                Some(sent) => Err(format!(
-                    "{host}: {}",
-                    sent["error"].as_str().unwrap_or("the packet was not sent")
-                )
-                .into()),
-                None => Err(format!("{host}: nothing was sent").into()),
-            }
+            Ok(Gated::Completed(Self::decode::<Woken>(body, "wake")?))
         })
     }
 
     fn idle_gpus(&self) -> OpsFuture<'_, Result<BTreeMap<String, usize>, OpsError>> {
         Box::pin(async move {
-            let body = self.get("/api/v1/gpus/idle").await?;
+            let envelope: IdleEnvelope =
+                Self::decode(self.get("/api/v1/gpus/idle").await?, "idle GPUs")?;
             let mut out = BTreeMap::new();
-            for row in body["results"].as_array().unwrap_or(&Vec::new()) {
-                let Some(host) = row["host"].as_str() else {
-                    continue;
-                };
-                let idle = row["idle"].as_array().map_or(0, Vec::len);
+            for row in envelope.results {
+                let idle = row.idle.len();
                 if idle > 0 {
-                    out.insert(host.to_owned(), idle);
+                    out.insert(row.host, idle);
                 }
             }
             Ok(out)
         })
     }
 
-    fn ledger(&self) -> OpsFuture<'_, Result<Vec<LedgerRow>, OpsError>> {
+    fn ledger(&self) -> OpsFuture<'_, Result<Counted<LedgerRow>, OpsError>> {
         Box::pin(async move {
-            let body = self.get("/api/v1/ledger").await?;
-            let mut rows = Vec::new();
-            for row in body["totals"].as_array().unwrap_or(&Vec::new()) {
-                rows.push(LedgerRow {
-                    key: row["key"].as_str().unwrap_or_default().to_owned(),
-                    jobs: row["jobs"].as_u64().unwrap_or(0),
-                    slot_hours: row["slot_hours"].as_f64().unwrap_or(0.0),
-                });
-            }
-            Ok(rows)
+            let envelope: LedgerEnvelope =
+                Self::decode(self.get("/api/v1/ledger").await?, "ledger")?;
+            Ok(Counted {
+                rows: envelope
+                    .totals
+                    .into_iter()
+                    .map(|row| LedgerRow {
+                        key: row.key,
+                        jobs: row.jobs,
+                        slot_hours: row.slot_hours,
+                    })
+                    .collect(),
+                skipped: envelope.skipped_lines,
+            })
         })
     }
 
@@ -713,128 +1558,196 @@ impl FleetOps for HttpOps {
             // The server's own machine, not the fleet: probing every host is a
             // connection each, and the Config view describes what was
             // configured.
-            let body = self.get("/api/v1/doctor?probe=false").await?;
-            let mut rows = Vec::new();
-            for check in body["checks"].as_array().unwrap_or(&Vec::new()) {
-                rows.push(CheckRow {
-                    name: check["name"].as_str().unwrap_or_default().to_owned(),
-                    verdict: check["verdict"].as_str().unwrap_or_default().to_owned(),
-                    detail: check["detail"].as_str().unwrap_or_default().to_owned(),
-                });
-            }
-            Ok(rows)
+            let envelope: DoctorEnvelope =
+                Self::decode(self.get("/api/v1/doctor?probe=false").await?, "doctor")?;
+            Ok(envelope
+                .checks
+                .into_iter()
+                .map(|check| CheckRow {
+                    name: check.name,
+                    verdict: check.verdict,
+                    detail: check.detail,
+                })
+                .collect())
         })
     }
 
     fn plans(&self) -> OpsFuture<'_, Result<Vec<PlanRow>, OpsError>> {
         Box::pin(async move {
-            let body = self.get("/api/v1/plans").await?;
-            serde_json::from_value(body["plans"].clone())
-                .map_err(|e| OpsError::transport(e.to_string(), false))
+            let envelope: PlansEnvelope = Self::decode(self.get("/api/v1/plans").await?, "plans")?;
+            let now = now_secs();
+            Ok(envelope
+                .plans
+                .into_iter()
+                .map(|plan| PlanRow {
+                    token: plan.token,
+                    action: plan.action,
+                    summary: plan.summary,
+                    expires_in: i64::try_from(plan.expires_at)
+                        .unwrap_or(i64::MAX)
+                        .saturating_sub(i64::try_from(now).unwrap_or(i64::MAX)),
+                })
+                .collect())
         })
     }
 
     fn revoke_plan<'a>(&'a self, token: &'a str) -> OpsFuture<'a, Result<String, OpsError>> {
         Box::pin(async move {
+            self.ensure_capabilities().await?;
             let body = self
                 .post(
                     &format!("/api/v1/plans/{token}/revoke"),
                     &serde_json::json!({}),
                 )
                 .await?;
-            Ok(body["note"].as_str().unwrap_or("revoked").to_owned())
+            Ok(Self::decode::<RevokeEnvelope>(body, "plan revoke")?.note)
         })
     }
 
     fn submit<'a>(
         &'a self,
-        manifest: &'a str,
-        token: &'a str,
-        on: Option<&'a str>,
-        plan: bool,
-    ) -> OpsFuture<'a, Result<String, OpsError>> {
+        request: &'a SubmitRequest,
+    ) -> OpsFuture<'a, Result<Gated<SubmitAnswer, SubmitRequest>, OpsError>> {
         Box::pin(async move {
-            // The manifest travels as text, as it does over MCP: the server
-            // has no access to a file on the phone that typed it.
+            let ManifestInput::Text(manifest) = &request.manifest else {
+                return Err(OpsError::refused(
+                    "HTTP submit accepts manifest text, not a server-side file path",
+                ));
+            };
+            if request.plan_only && request.plan_token.is_some() {
+                return Err(OpsError::refused(
+                    "a plan-only request cannot also consume a plan token",
+                ));
+            }
+            self.ensure_capabilities().await?;
             let body = self
                 .post(
                     "/api/v1/submit",
                     &serde_json::json!({
                         "manifest": manifest,
-                        "idempotency_token": token,
-                        "hosts": on,
-                        "drain": false,
+                        "idempotency_token": request.idempotency_token,
+                        "hosts": request.on,
+                        "drain": request.drain,
+                        "plan": request.plan_only,
+                        "plan_token": request.plan_token,
                     }),
                 )
                 .await?;
-            if plan || body["confirmation_required"] == serde_json::json!(true) {
-                return Ok(body["summary"]
-                    .as_str()
-                    .unwrap_or("a plan is waiting to be confirmed")
-                    .to_owned());
-            }
-            Ok(format!(
-                "{}: {} job(s) placed",
-                body["manifest_id"].as_str().unwrap_or("manifest"),
-                body["placed"].as_array().map_or(0, Vec::len)
-            ))
+            Self::submit_answer(body, request)
         })
     }
 
-    fn resume<'a>(&'a self, manifest: &'a str) -> OpsFuture<'a, Result<String, OpsError>> {
+    fn resume<'a>(
+        &'a self,
+        request: &'a ResumeRequest,
+    ) -> OpsFuture<'a, Result<Gated<ResumeAnswer, ResumeRequest>, OpsError>> {
         Box::pin(async move {
+            if request.plan_only && request.plan_token.is_some() {
+                return Err(OpsError::refused(
+                    "a plan-only request cannot also consume a plan token",
+                ));
+            }
+            self.ensure_capabilities().await?;
             let body = self
                 .post(
                     "/api/v1/resume",
-                    &serde_json::json!({"manifest_id": manifest}),
+                    &serde_json::json!({
+                        "manifest_id": request.manifest_id,
+                        "hosts": request.on,
+                        "plan": request.plan_only,
+                        "plan_token": request.plan_token,
+                    }),
                 )
                 .await?;
-            if body["confirmation_required"] == serde_json::json!(true) {
-                return Ok(body["summary"]
-                    .as_str()
-                    .unwrap_or("a plan is waiting to be confirmed")
-                    .to_owned());
-            }
-            Ok(format!(
-                "{manifest}: {} left, {} already placed",
-                body["remaining"].as_u64().unwrap_or(0),
-                body["already_placed"].as_u64().unwrap_or(0)
-            ))
+            Self::resume_answer(body, request)
         })
     }
 
     fn sync<'a>(
         &'a self,
-        profile: &'a str,
-        on: Option<&'a str>,
-        plan: bool,
-    ) -> OpsFuture<'a, Result<Vec<String>, OpsError>> {
+        request: &'a SyncRequest,
+    ) -> OpsFuture<'a, Result<Gated<SyncAnswer, SyncRequest>, OpsError>> {
         Box::pin(async move {
-            // A host-set override is not carried: a sync profile names its own
-            // endpoints, and the server's configuration is the authoritative
-            // one for the fleet being driven.
-            let _ = on;
+            if request.plan_only && request.plan_token.is_some() {
+                return Err(OpsError::refused(
+                    "a plan-only request cannot also consume a plan token",
+                ));
+            }
+            self.ensure_capabilities().await?;
             let body = self
                 .post(
                     "/api/v1/sync",
-                    &serde_json::json!({"profile": profile, "plan": plan}),
+                    &serde_json::json!({
+                        "profile": request.profile,
+                        "on": request.on,
+                        "plan": request.plan_only,
+                        "plan_token": request.plan_token,
+                    }),
                 )
                 .await?;
-            if body["confirmation_required"] == serde_json::json!(true) {
-                return Ok(vec![body["summary"]
-                    .as_str()
-                    .unwrap_or("a plan is waiting to be confirmed")
-                    .to_owned()]);
+            Self::sync_answer(body, request)
+        })
+    }
+
+    fn watch_start<'a>(
+        &'a self,
+        request: &'a WatchStartRequest,
+    ) -> OpsFuture<'a, Result<WatchStartAnswer, OpsError>> {
+        Box::pin(async move {
+            if request.plan_only && request.plan_token.is_some() {
+                return Err(OpsError::refused(
+                    "a watch plan request cannot also consume a plan token",
+                ));
             }
-            let key = if plan { "transfers" } else { "results" };
-            let mut lines = Vec::new();
-            for row in body[key].as_array().unwrap_or(&Vec::new()) {
-                lines.push(match row["host"].as_str() {
-                    Some(host) => format!("{host}: {row}"),
-                    None => row.to_string(),
-                });
-            }
-            Ok(lines)
+            self.ensure_watch_capabilities().await?;
+            let body = self.post("/api/v1/watch", &watch_request(request)).await?;
+            Self::watch_start_answer(body, request)
+        })
+    }
+
+    fn watch_heartbeat<'a>(
+        &'a self,
+        request: &'a WatchControlRequest,
+    ) -> OpsFuture<'a, Result<WatchHeartbeat, OpsError>> {
+        Box::pin(async move {
+            self.ensure_watch_capabilities().await?;
+            let body = self
+                .post(
+                    &format!("/api/v1/watch/{}/heartbeat", request.operation_id),
+                    &serde_json::json!({
+                        "control_id": request.control_id.as_str(),
+                    }),
+                )
+                .await?;
+            Self::watch_heartbeat_answer(body)
+        })
+    }
+
+    fn watch_status<'a>(
+        &'a self,
+        request: &'a WatchControlRequest,
+    ) -> OpsFuture<'a, Result<WatchStatus, OpsError>> {
+        Box::pin(async move {
+            let body = self.watch_status_body(request).await?;
+            Self::watch_status_answer(body)
+        })
+    }
+
+    fn watch_stop<'a>(
+        &'a self,
+        request: &'a WatchControlRequest,
+    ) -> OpsFuture<'a, Result<WatchStopped, OpsError>> {
+        Box::pin(async move {
+            self.ensure_watch_capabilities().await?;
+            let body = self
+                .post(
+                    &format!("/api/v1/watch/{}/stop", request.operation_id),
+                    &serde_json::json!({
+                        "control_id": request.control_id.as_str(),
+                    }),
+                )
+                .await?;
+            Self::watch_stop_answer(body)
         })
     }
 }
@@ -843,6 +1756,7 @@ impl FleetOps for HttpOps {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::ops::{GangWatchMember, GangWatchSpec, WatchControlId, WatchSpec};
     use reqwest::StatusCode;
 
     /// A server that accepts the connection and never answers is a failure
@@ -880,6 +1794,205 @@ mod tests {
             "{error}"
         );
         hold.abort();
+    }
+
+    /// Native HTTPS uses certificate verification, and a caller can add a
+    /// test CA to one client without changing the process trust store.
+    ///
+    /// The fixture is an already-installed OpenSSL subprocess so this checks
+    /// the real rustls client path rather than an HTTP-only test server.
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn native_https_rejects_untrusted_and_accepts_explicit_test_ca() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        struct ChildGuard(std::process::Child);
+
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        struct DirectoryGuard(std::path::PathBuf);
+
+        impl Drop for DirectoryGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let suffix = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let directory = std::env::temp_dir().join(format!("spacedeck-tui-tls-{suffix}"));
+        std::fs::create_dir(&directory).unwrap();
+        let _directory = DirectoryGuard(directory.clone());
+        let root_certificate = directory.join("root.pem");
+        let root_key = directory.join("root-key.pem");
+        let certificate = directory.join("certificate.pem");
+        let key = directory.join("key.pem");
+        let csr = directory.join("certificate.csr");
+        let extensions = directory.join("extensions.cnf");
+        std::fs::write(directory.join("index.json"), br#"{"ok":true}"#).unwrap();
+
+        let generated = Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-sha256",
+                "-days",
+                "1",
+                "-nodes",
+                "-subj",
+                "/CN=spacedeck test CA",
+                "-addext",
+                "basicConstraints=critical,CA:TRUE",
+                "-addext",
+                "keyUsage=critical,keyCertSign,cRLSign",
+            ])
+            .arg("-keyout")
+            .arg(&root_key)
+            .arg("-out")
+            .arg(&root_certificate)
+            .output()
+            .unwrap();
+        assert!(
+            generated.status.success(),
+            "openssl test CA generation failed: {}",
+            String::from_utf8_lossy(&generated.stderr)
+        );
+
+        let generated = Command::new("openssl")
+            .args([
+                "req",
+                "-new",
+                "-newkey",
+                "rsa:2048",
+                "-sha256",
+                "-nodes",
+                "-subj",
+                "/CN=127.0.0.1",
+            ])
+            .arg("-keyout")
+            .arg(&key)
+            .arg("-out")
+            .arg(&csr)
+            .output()
+            .unwrap();
+        assert!(
+            generated.status.success(),
+            "openssl server CSR generation failed: {}",
+            String::from_utf8_lossy(&generated.stderr)
+        );
+        std::fs::write(
+            &extensions,
+            "[server]\nsubjectAltName=IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\n",
+        )
+        .unwrap();
+        let generated = Command::new("openssl")
+            .args(["x509", "-req", "-sha256", "-days", "1"])
+            .arg("-in")
+            .arg(&csr)
+            .arg("-CA")
+            .arg(&root_certificate)
+            .arg("-CAkey")
+            .arg(&root_key)
+            .args(["-CAcreateserial", "-out"])
+            .arg(&certificate)
+            .args(["-extfile"])
+            .arg(&extensions)
+            .args(["-extensions", "server"])
+            .output()
+            .unwrap();
+        assert!(
+            generated.status.success(),
+            "openssl server certificate signing failed: {}",
+            String::from_utf8_lossy(&generated.stderr)
+        );
+
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let server = Command::new("openssl")
+            .current_dir(&directory)
+            .args(["s_server", "-4", "-quiet", "-WWW"])
+            .arg("-accept")
+            .arg(format!("127.0.0.1:{port}"))
+            .arg("-cert")
+            .arg(&certificate)
+            .arg("-key")
+            .arg(&key)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let _server = ChildGuard(server);
+        let address = format!("127.0.0.1:{port}");
+        let mut ready = false;
+        for _ in 0..100 {
+            if let Ok(mut socket) = std::net::TcpStream::connect(&address) {
+                // Complete and close a deliberately invalid TLS connection so
+                // s_server returns to accept before the real requests.
+                let _ = socket.write_all(b"not tls");
+                ready = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(ready, "openssl s_server did not start");
+
+        let base = format!("https://{address}");
+        let untrusted = HttpOps::new(&base, "test-token")
+            .unwrap()
+            .with_request_timeout(std::time::Duration::from_secs(3))
+            .unwrap();
+        let error = untrusted.get("/index.json").await.unwrap_err();
+        assert_eq!(error.kind, crate::ops::OpsErrorKind::Transport);
+        assert!(
+            error.message.to_ascii_lowercase().contains("certificate"),
+            "{error}"
+        );
+
+        let root =
+            reqwest::Certificate::from_pem(&std::fs::read(&root_certificate).unwrap()).unwrap();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .add_root_certificate(root)
+            .timeout(std::time::Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let mut trusted = HttpOps::new(&base, "test-token").unwrap();
+        trusted.client = client.clone();
+        let body = trusted.get("/index.json").await.unwrap();
+        assert_eq!(body["ok"], serde_json::json!(true));
+
+        // Trusting the test CA must not turn off hostname verification. The
+        // leaf certificate is valid for the loopback IP only, so `localhost`
+        // is a deliberate wrong-hostname request against the same server.
+        let mut wrong_host =
+            HttpOps::new(&format!("https://localhost:{port}"), "test-token").unwrap();
+        wrong_host.client = client.clone();
+        let error = wrong_host.get("/index.json").await.unwrap_err();
+        let message = error.message.to_ascii_lowercase();
+        assert_eq!(error.kind, crate::ops::OpsErrorKind::Transport);
+        assert!(message.contains("certificate"), "{error}");
+        assert!(
+            message.contains("localhost")
+                || message.contains("hostname")
+                || message.contains("name"),
+            "{error}"
+        );
     }
 
     /// The count of hosts the server could not poll reaches the listing.
@@ -947,6 +2060,82 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_browser_fetch_names_the_server_and_drops_the_script_wrapper() {
+        assert_eq!(
+            browser_unanswered(
+                Some("http://127.0.0.1:47878/deck/api/v1/fleet?x=1"),
+                "error sending request: JsValue(TypeError: NetworkError when attempting to fetch resource.)"
+            ),
+            "cannot reach the spacedeck server at http://127.0.0.1:47878: TypeError: \
+             NetworkError when attempting to fetch resource."
+        );
+        assert_eq!(
+            browser_unanswered(None, ""),
+            "cannot reach the spacedeck server"
+        );
+    }
+
+    #[test]
+    fn an_unreachable_host_is_its_own_row_with_its_reason_beside_it() {
+        use spacedeck::contract::{HostResult, HostStatus};
+        let mut ok = HostResult::ok("up".to_owned(), 0, String::new(), 5);
+        ok.status = HostStatus::Ok;
+        let mut down = ok.clone();
+        down.host = "down".to_owned();
+        down.status = HostStatus::Unreachable;
+        down.exit = None;
+        down.error = Some("192.0.2.1:22: No route to host".to_owned());
+        let mut also_down = down.clone();
+        also_down.host = "gone".to_owned();
+        let (answer, outcomes) = fold_run_results(&[ok, down, also_down]);
+        let RunAnswer::Rows(rows) = answer else {
+            panic!("rows expected");
+        };
+        // The host that ran and printed nothing does not share a row with the
+        // two that were never reached; those two share one.
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows
+            .iter()
+            .any(|row| row.hosts == "up" && row.exit == Some(0)));
+        assert!(rows.iter().any(|row| row.hosts.contains("down")
+            && row.hosts.contains("gone")
+            && row.exit.is_none()));
+        assert_eq!(outcomes.len(), 2);
+        assert!(outcomes
+            .iter()
+            .all(|outcome| outcome.status == HostStatus::Unreachable
+                && outcome.error.as_deref() == Some("192.0.2.1:22: No route to host")));
+    }
+
+    #[test]
+    fn a_listing_no_host_answered_is_a_retryable_failure_in_the_server_s_words() {
+        // `GET /api/v1/jobs` and `/sessions` answer 503 with the listing
+        // fields still in the body when no host answered. That must reach the
+        // cockpit as a failure — which keeps the previous rows — and never be
+        // decoded as the empty listing the body also carries.
+        let error = interpret(
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({
+                "ok": false,
+                "code": "unreachable",
+                "retryable": true,
+                "error": "no host answered the jobs listing: 2 of 2 host(s) could not be asked",
+                "results": [],
+                "summary": {"hosts": 2, "unreachable": 2},
+            }),
+        )
+        .expect_err("a listing nobody answered is not an answer");
+        assert_eq!(error.kind, crate::ops::OpsErrorKind::Transport);
+        assert!(error.retryable, "{error:?}");
+        assert!(
+            error
+                .message
+                .starts_with("no host answered the jobs listing"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn the_token_refusal_keeps_its_own_words() {
         assert_eq!(
             interpret(StatusCode::UNAUTHORIZED, serde_json::Value::Null),
@@ -974,5 +2163,163 @@ mod tests {
     fn a_success_is_passed_through_whole() {
         let body = serde_json::json!({"ok": true, "results": [1, 2, 3]});
         assert_eq!(interpret(StatusCode::OK, body.clone()), Ok(body));
+    }
+
+    /// Cancel and wake must retain a 202 plan as a plan, with its token and
+    /// canonical request available to the caller for the second request.
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn gated_cancel_and_wake_responses_remain_plans() {
+        use axum::routing::{get, post};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bound = listener.local_addr().unwrap();
+        let router = axum::Router::new()
+            .route(
+                "/api/v1/capabilities",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "schema": "spacedeck/v1",
+                        "api_version": "spacedeck/http/v1",
+                        "approval_version": "spacedeck/approval/v2",
+                        "features": {
+                            "plan_only": true,
+                            "narrowed_sync": true,
+                            "safe_plan_summaries": true,
+                            "typed_mutations": true,
+                        },
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/jobs/{id}/cancel",
+                post(|| async {
+                    (
+                        StatusCode::ACCEPTED,
+                        axum::Json(serde_json::json!({
+                            "confirmation_required": true,
+                            "plan_token": "plan-cancel",
+                            "expires_at": 2_000_000_000u64,
+                            "action": "job_cancel",
+                            "summary": "cancel one job on edge",
+                            "hosts": ["edge"],
+                            "next_step": "confirm job cancellation",
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/api/v1/wake",
+                post(|| async {
+                    (
+                        StatusCode::ACCEPTED,
+                        axum::Json(serde_json::json!({
+                            "confirmation_required": true,
+                            "plan_token": "plan-wake",
+                            "expires_at": 2_000_000_000u64,
+                            "action": "wake",
+                            "summary": "wake edge",
+                            "hosts": ["edge"],
+                            "next_step": "confirm wake",
+                        })),
+                    )
+                }),
+            );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let ops = HttpOps::new(&format!("http://{bound}"), "test-token").unwrap();
+
+        let cancel = ops
+            .cancel(&CancelRequest::new("sd-01JQZ0000000000000000000"))
+            .await
+            .unwrap();
+        let Gated::Plan(cancel_plan) = cancel else {
+            panic!("cancel confirmation was reported as completed: {cancel:?}");
+        };
+        assert_eq!(cancel_plan.token, "plan-cancel");
+        assert_eq!(cancel_plan.request.job, "sd-01JQZ0000000000000000000");
+
+        let wake = ops.wake(&WakeRequest::new("edge")).await.unwrap();
+        let Gated::Plan(wake_plan) = wake else {
+            panic!("wake confirmation was reported as completed: {wake:?}");
+        };
+        assert_eq!(wake_plan.token, "plan-wake");
+        assert_eq!(wake_plan.request.host, "edge");
+        server.abort();
+    }
+
+    #[test]
+    fn server_watch_status_decodes_the_canonical_snapshot() {
+        let body = serde_json::json!({
+            "schema": spacedeck::contract::SCHEMA,
+            "ok": true,
+            "operation_id": "watch-1",
+            "kind": "gang",
+            "state": "running",
+            "attached": true,
+            "lease_remaining_secs": 20,
+            "heartbeat_after_secs": null,
+            "events": [],
+            "events_truncated": false,
+            "summary": "watch gang \"study-42\"",
+            "error": null,
+            "snapshot": {
+                "manifest_id": "manifest-1",
+                "found_on": "edge",
+                "members": [{"job_id": "job-1", "host": "edge", "rank": 0}],
+                "policy": "notify",
+                "grace_secs": 7,
+            },
+        });
+
+        let status = HttpOps::watch_status_answer(body).expect("canonical status decodes");
+        assert_eq!(
+            status.snapshot,
+            Some(GangWatchSnapshot {
+                manifest_id: "manifest-1".to_owned(),
+                found_on: "edge".to_owned(),
+                members: vec![GangWatchMember {
+                    job_id: "job-1".to_owned(),
+                    host: "edge".to_owned(),
+                    rank: Some(0),
+                }],
+                policy: WatchPolicy::Notify,
+                grace_secs: 7,
+            })
+        );
+    }
+
+    #[test]
+    fn watch_confirmation_uses_the_canonical_snapshot_wire_shape() {
+        let request = WatchStartRequest {
+            control_id: WatchControlId::new("browser-watch-control").expect("control id"),
+            spec: WatchSpec::Gang(GangWatchSpec {
+                gang_id: "study-42".to_owned(),
+                on: "@all".to_owned(),
+                interval_secs: 2,
+                grace_secs: 7,
+            }),
+            plan_only: false,
+            plan_token: Some("plan-1".to_owned()),
+            snapshot: Some(GangWatchSnapshot {
+                manifest_id: "manifest-1".to_owned(),
+                found_on: "edge".to_owned(),
+                members: vec![GangWatchMember {
+                    job_id: "job-1".to_owned(),
+                    host: "edge".to_owned(),
+                    rank: Some(0),
+                }],
+                policy: WatchPolicy::Kill,
+                grace_secs: 7,
+            }),
+        };
+
+        let body = watch_request(&request);
+        assert_eq!(body["on_worker_exit"], serde_json::json!("kill"));
+        assert_eq!(body["snapshot"]["found_on"], serde_json::json!("edge"));
+        assert_eq!(body["snapshot"]["policy"], serde_json::json!("kill"));
+        assert!(body["snapshot"].get("manifest_host").is_none());
+        assert!(body["snapshot"].get("on_worker_exit").is_none());
     }
 }
