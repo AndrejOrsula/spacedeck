@@ -22,6 +22,7 @@ use rmcp::model::{
 use rmcp::service::ClientLifecycleMode;
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::ClientServiceExt as _;
+use spacedeck::audit::AuditLog;
 use spacedeck::plan::PlanStore;
 use spacedeck::token::TokenAuthority;
 use spacedeck::transport::LocalTransport;
@@ -38,11 +39,20 @@ struct Fixture {
     deck: Spacedeck,
     root: PathBuf,
     marker: PathBuf,
+    ledger: PathBuf,
     manifest: String,
 }
 
 impl Fixture {
     fn new() -> Self {
+        Self::new_with_ledger(true)
+    }
+
+    fn new_without_ledger() -> Self {
+        Self::new_with_ledger(false)
+    }
+
+    fn new_with_ledger(inject_ledger: bool) -> Self {
         let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
             "spacedeck-submission-parity-{}-{serial}",
@@ -52,6 +62,9 @@ impl Fixture {
         let target_root = root.join("target");
         std::fs::create_dir_all(&target_root).expect("target fixture root");
         let marker = target_root.join("marker");
+        // The server selects its ledger beside the injected audit path.
+        let audit = root.join("audit.jsonl");
+        let ledger = root.join("ledger.jsonl");
         let config_text = format!(
             "[defaults]\nmax_concurrent = 1\njob_retention_days = 0\n\n[hosts.target]\naddr = \"target\"\npeer_addr = \"127.0.0.1\"\nstate_root = {:?}\n\n[groups]\nwork = [\"target\"]\n",
             target_root.display().to_string()
@@ -70,7 +83,7 @@ impl Fixture {
             inventory,
             Arc::new(LocalTransport::new()),
             PlanStore::at(root.join("plans")),
-            None,
+            inject_ledger.then(|| AuditLog::at(audit)),
             None,
             None,
         );
@@ -78,6 +91,7 @@ impl Fixture {
             deck,
             root,
             marker,
+            ledger,
             manifest,
         }
     }
@@ -135,6 +149,14 @@ impl Fixture {
             .unwrap_or_default()
             .lines()
             .map(str::to_owned)
+            .collect()
+    }
+
+    fn ledger_lines(&self) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(&self.ledger)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("scratch ledger entry"))
             .collect()
     }
 }
@@ -247,6 +269,9 @@ fn assert_already_done(body: &serde_json::Value) -> String {
 
 async fn assert_one_target_job_set(fixture: &Fixture, app: &axum::Router) {
     assert_target_job_set(fixture, app, MANIFEST_ID, &["first", "second"]).await;
+    let entries = fixture.ledger_lines();
+    assert_eq!(entries.len(), 2, "production injected ledger: {entries:?}");
+    assert!(entries.iter().all(|entry| entry["manifest"] == MANIFEST_ID));
 }
 
 async fn assert_target_job_set(
@@ -319,6 +344,67 @@ async fn rest_retry_and_mcp_retry_share_one_durable_submission() {
         &spacedeck_server::http::router(fixture.deck.clone(), API_TOKEN.to_owned()),
     )
     .await;
+}
+
+#[tokio::test]
+async fn submit_without_an_injected_ledger_writes_no_ledger_record() {
+    if std::env::var_os("SPACEDECK_Z5_CHILD").is_none() {
+        let root = std::env::temp_dir().join(format!(
+            "spacedeck-submission-parity-ambient-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        for directory in ["home", "state", "config", "cache", "tmp"] {
+            std::fs::create_dir_all(root.join(directory)).expect("ambient regression root");
+        }
+        let status = std::process::Command::new(
+            std::env::current_exe().expect("submission parity test executable"),
+        )
+        .args([
+            "--exact",
+            "submit_without_an_injected_ledger_writes_no_ledger_record",
+            "--nocapture",
+        ])
+        .env("SPACEDECK_Z5_CHILD", "1")
+        .env("HOME", root.join("home"))
+        .env("XDG_STATE_HOME", root.join("state"))
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("XDG_CACHE_HOME", root.join("cache"))
+        .env("TMPDIR", root.join("tmp"))
+        .status()
+        .expect("run isolated no-ledger regression");
+        assert!(status.success(), "isolated no-ledger regression failed");
+        let _ = std::fs::remove_dir_all(root);
+        return;
+    }
+
+    let fixture = Fixture::new_without_ledger();
+    let state_root = std::path::PathBuf::from(
+        std::env::var_os("XDG_STATE_HOME").expect("private XDG state root"),
+    );
+    assert!(
+        std::fs::read_dir(&state_root)
+            .expect("read private XDG state root")
+            .next()
+            .is_none(),
+        "ambient XDG state is not empty before the test"
+    );
+    let ambient = spacedeck::ledger::Ledger::default_path().expect("private XDG state root");
+    assert!(!ambient.exists(), "ambient ledger exists before the test");
+    let app = spacedeck_server::http::router(fixture.deck.clone(), API_TOKEN.to_owned());
+
+    let (status, body) = rest_submit(&app, fixture.rest_request("without-ledger-token")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_placed(&body);
+    assert!(fixture.ledger_lines().is_empty());
+    assert!(!ambient.exists(), "a no-ledger submit discovered XDG state");
+    assert!(
+        std::fs::read_dir(state_root)
+            .expect("read private XDG state root after submit")
+            .next()
+            .is_none(),
+        "a no-ledger submit created ambient XDG state"
+    );
 }
 
 #[tokio::test]

@@ -11,6 +11,9 @@
 // and exercising it is the point of the test that calls it.
 #![allow(deprecated)]
 
+#[path = "support/job_diagnostics.rs"]
+mod job_diagnostics_fixture;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -259,6 +262,86 @@ async fn unknown_mutation_fields_refuse_before_count_or_plan() {
     assert!(text.contains("unexpected_safety_field"), "{text}");
     assert!(records(&audit).is_empty(), "{text}");
     assert!(!usage.exists(), "rejected calls must not count: {text}");
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn plan_only_alias_is_accepted_but_not_suggested_for_unknown_fields() {
+    let (deck, audit, _) = deck_with_usage("plan-only-accepted");
+    let client = connect(deck, ProtocolVersion::LATEST, &[]).await;
+    let planned = call_json(
+        &client,
+        "run",
+        serde_json::json!({
+            "hosts": "@work",
+            "command": ["true"],
+            "plan_only": true,
+        }),
+    )
+    .await;
+    assert!(planned["plan_token"].as_str().is_some(), "{planned}");
+    assert_eq!(records(&audit)[0]["plan_only"], true, "{planned}");
+    client.cancel().await.unwrap();
+
+    let (deck, audit, usage) = deck_with_usage("plan-only-diagnostic");
+    let client = connect(deck, ProtocolVersion::LATEST, &[]).await;
+    let text = call(
+        &client,
+        "run",
+        serde_json::json!({
+            "hosts": "@work",
+            "command": ["true"],
+            "plan_only": true,
+            "unexpected_safety_field": true,
+        }),
+    )
+    .await;
+    assert!(text.contains("unexpected_safety_field"), "{text}");
+    assert!(
+        text.contains("plan"),
+        "the canonical field should be named: {text}"
+    );
+    assert!(
+        !text.contains("plan_only"),
+        "the accepted compatibility alias leaked into the unknown-field message: {text}"
+    );
+    assert!(records(&audit).is_empty(), "{text}");
+    assert!(!usage.exists(), "rejected calls must not count: {text}");
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn plan_only_diagnostic_cleanup_preserves_lookalike_text() {
+    let (deck, audit, usage) = deck_with_usage("plan-only-lookalikes");
+    let client = connect(deck, ProtocolVersion::LATEST, &[]).await;
+
+    let field_text = call(
+        &client,
+        "run",
+        serde_json::json!({
+            "hosts": "@work",
+            "command": ["true"],
+            "unexpected, `plan_only`": true,
+        }),
+    )
+    .await;
+    assert!(
+        field_text.contains("unexpected, `plan_only`"),
+        "the unknown field was rewritten: {field_text}"
+    );
+
+    let value_text = call(
+        &client,
+        "ledger",
+        serde_json::json!({"by": "a, `plan_only`"}),
+    )
+    .await;
+    assert!(
+        value_text.contains("a, `plan_only`"),
+        "the invalid value was rewritten: {value_text}"
+    );
+    assert!(records(&audit).is_empty(), "{field_text}; {value_text}");
+    assert!(!usage.exists(), "rejected calls must not count");
     client.cancel().await.unwrap();
 }
 
@@ -563,7 +646,7 @@ async fn every_mutating_tool_answers_a_wide_call_with_a_plan_and_touches_nothing
     client.cancel().await.unwrap();
 }
 
-/// The §12 verbs the agent could not reach, each refusing what the command
+/// The fleet verbs the agent could not reach, each refusing what the command
 /// line refuses and in the same words.
 #[tokio::test]
 async fn the_verbs_that_came_late_refuse_what_the_command_line_refuses() {
@@ -829,11 +912,33 @@ async fn a_wide_copy_is_a_plan_and_a_fetch_into_one_directory_is_refused() {
             "hosts": "@work",
             "sources": ["/etc/hostname"],
             "destination": "~/tmp",
+            "mkpath": true,
         }),
     )
     .await;
     assert_eq!(body["confirmation_required"], true, "{body}");
     assert!(body["plan_token"].as_str().is_some_and(|t| !t.is_empty()));
+    assert!(body["summary"]
+        .as_str()
+        .is_some_and(|summary| summary.contains("Creation mode")));
+
+    // The creation mode is part of the private approval binding. An old wire
+    // omission is false, so it cannot confirm a token minted with mkpath true.
+    let refused = call(
+        &client,
+        "copy",
+        serde_json::json!({
+            "hosts": "@work",
+            "sources": ["/etc/hostname"],
+            "destination": "~/tmp",
+            "plan_token": body["plan_token"].clone(),
+        }),
+    )
+    .await;
+    assert!(
+        refused.contains("does not match") || refused.contains("different copy"),
+        "{refused}"
+    );
 
     // A fetch that would land six hosts in one directory is refused before the
     // gate: there is no confirmation that makes overwriting five of them the
@@ -1055,6 +1160,7 @@ fn stored_job_with_journal(name: &str) -> (Spacedeck, String) {
             + "\n",
     )
     .unwrap();
+    let ring = job_diagnostics_fixture::record(&dir, &job_dir, inventory.get("target").unwrap());
     let deck = Spacedeck::new_with_transport(
         config,
         inventory,
@@ -1062,7 +1168,7 @@ fn stored_job_with_journal(name: &str) -> (Spacedeck, String) {
         PlanStore::at(dir.join("plans")),
         None,
         None,
-        None,
+        Some(ring),
     );
     (deck, JOB.to_owned())
 }
@@ -1100,6 +1206,7 @@ async fn job_status_carries_the_lifecycle_journal_within_its_published_schema() 
         "{body}"
     );
     assert_eq!(body["events_skipped"], 2, "{body}");
+    job_diagnostics_fixture::assert_tail(&body);
     client.cancel().await.unwrap();
 }
 
@@ -1447,6 +1554,51 @@ async fn a_submit_token_minted_without_drain_does_not_confirm_a_drain_and_is_spe
     let records = records(&audit);
     assert_eq!(records.len(), 1, "{records:?}");
     assert_eq!(records[0]["plan_only"], true, "{}", records[0]);
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_gang_submit_plan_exposes_ranked_safe_command_previews() {
+    let (deck, _) = deck("gang-command-previews");
+    let client = connect(deck, ProtocolVersion::LATEST, &[]).await;
+    let manifest = r#"
+[manifest]
+name = "preview-gang"
+kind = "gang"
+on = "@work"
+workers = 2
+min_workers = 2
+
+[job]
+command = ["train", "{rank}", "{role}", "{world_size}", "{job_id}", "{host}", "{coord_addr}", "{{.ID}}"]
+env = { SECRET = "private-gang-value" }
+"#;
+    let body = call_json(
+        &client,
+        "submit",
+        serde_json::json!({
+            "hosts": "@work",
+            "idempotency_token": "preview-gang",
+            "manifest": manifest,
+            "plan": true,
+        }),
+    )
+    .await;
+    let jobs = body["jobs"].as_array().expect("gang preview jobs");
+    assert_eq!(jobs.len(), 2, "{body}");
+    assert_eq!(jobs[0]["rank"], 0, "{body}");
+    assert_eq!(jobs[1]["rank"], 1, "{body}");
+    assert_eq!(jobs[0]["command"][1], "0", "{body}");
+    assert_eq!(jobs[0]["command"][2], "coordinator", "{body}");
+    assert_eq!(jobs[0]["command"][3], "{world_size}", "{body}");
+    assert_eq!(jobs[0]["command"][4], "{job_id}", "{body}");
+    assert_eq!(jobs[0]["command"][5], "{host}", "{body}");
+    assert_eq!(jobs[0]["command"][6], "{coord_addr}", "{body}");
+    assert_eq!(jobs[0]["command"][7], "{.ID}", "{body}");
+    assert_eq!(jobs[0]["brace_escapes"], true, "{body}");
+    let rendered = body.to_string();
+    assert!(!rendered.contains("private-gang-value"), "{body}");
+    assert!(body["summary"].as_str().unwrap().contains("command:"));
     client.cancel().await.unwrap();
 }
 

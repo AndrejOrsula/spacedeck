@@ -216,7 +216,9 @@ pub struct ShellArgs {
 /// face is supposed to give the same answer, and for a while one face could do
 /// something no other could. Both call
 /// [`SshTransport::shell_argv`](spacedeck::ssh::SshTransport::shell_argv), so
-/// they cannot drift.
+/// they cannot drift. Local inventory hosts are refused before a transport is
+/// built: a shell verb means an SSH login and must not silently execute against
+/// the caller's account.
 ///
 /// It contacts nothing first. Reaching a machine that is down is exactly when
 /// somebody wants a shell on it, and a reachability check here would refuse the
@@ -235,8 +237,16 @@ pub fn shell(cli: &crate::Cli, args: &ShellArgs, hosts: &[Host]) -> Result<ExitC
         .iter()
         .find(|h| h.name == args.host)
         .ok_or_else(|| not_in_host_set(&args.host))?;
+    if host.local {
+        return Err(CliError::usage(format!(
+            "shell cannot target local host {}; use a local terminal directly",
+            host.name
+        ))
+        .with_code(spacedeck::contract::ErrorCode::InvalidArguments));
+    }
     let transport = crate::transport_for(cli)?;
-    let line = transport.shell_argv(host);
+    let ssh = transport.ssh();
+    let line = ssh.shell_argv(host);
 
     if cli.json {
         println!(
@@ -374,10 +384,10 @@ pub async fn list(
             );
         }
         if hidden > 0 && !args.all && !rows.is_empty() {
-            println!("{hidden} exited session(s) hidden; --all shows them");
+            eprintln!("{hidden} exited session(s) hidden; --all shows them");
         }
         if unreachable > 0 {
-            println!("{unreachable} host(s) unreachable; their sessions are not listed");
+            eprintln!("{unreachable} host(s) unreachable; their sessions are not listed");
         }
     }
     Ok(code)
@@ -592,10 +602,15 @@ pub async fn attach(
     // The user spacedeck itself would connect as, stated when `ssh` would not
     // arrive at the same one. Without this the printed line logs in as whoever
     // pastes it, whose $HOME holds none of the sessions just listed.
-    let resolved = transport.resolve(host);
-    let local = std::env::var("USER").unwrap_or_default();
-    let user = (resolved.user != local).then(|| resolved.user.clone());
-    let line = session::attach_command(target.backend, &host.addr, &target.name, user.as_deref());
+    let line = if host.local {
+        session::local_attach_argv(&transport, host, target.backend, &target.name).await?
+    } else {
+        let ssh = transport.ssh();
+        let resolved = ssh.resolve(host);
+        let local = std::env::var("USER").unwrap_or_default();
+        let user = (resolved.user != local).then(|| resolved.user.clone());
+        session::attach_command(target.backend, &host.addr, &target.name, user.as_deref())
+    };
     if cli.json {
         println!(
             "{}",
@@ -621,7 +636,14 @@ pub async fn attach(
         // Replaces this process, so the interactive client owns the terminal
         // outright. Anything less — a child, a pipe — is how an attach ends up
         // with a mangled TTY on exit.
-        let error = exec_replacing(&line);
+        let error = if host.local {
+            match exec_replacing_local(&transport, host, &line) {
+                Ok(error) => error,
+                Err(error) => return Err(CliError::from(error)),
+            }
+        } else {
+            exec_replacing(&line)
+        };
         return Err(CliError::total_failure(format!(
             "could not run {}: {error}",
             session::attach_display(&line)
@@ -635,6 +657,33 @@ fn exec_replacing(argv: &[String]) -> std::io::Error {
     use std::os::unix::process::CommandExt as _;
 
     std::process::Command::new(&argv[0]).args(&argv[1..]).exec()
+}
+
+/// Replaces this process with a local attach command under the same sanitized
+/// environment used while discovering local sessions.
+#[cfg(unix)]
+fn exec_replacing_local(
+    transport: &spacedeck::local::HostTransport,
+    host: &Host,
+    argv: &[String],
+) -> Result<std::io::Error, spacedeck::transport::TransportError> {
+    use std::os::unix::process::CommandExt as _;
+
+    let mut command = transport.local_command(host, argv)?;
+    Ok(command.exec())
+}
+
+#[cfg(not(unix))]
+fn exec_replacing_local(
+    transport: &spacedeck::local::HostTransport,
+    host: &Host,
+    argv: &[String],
+) -> Result<std::io::Error, spacedeck::transport::TransportError> {
+    let _ = (transport, argv);
+    Err(spacedeck::transport::TransportError::ExecFailed {
+        host: host.name.clone(),
+        message: "local session attach is unsupported on this platform".to_owned(),
+    })
 }
 
 #[cfg(not(unix))]

@@ -305,10 +305,9 @@ pub trait Transport: Send + Sync {
     /// while the page explaining why streaming exists said an envelope "cannot
     /// express a stream without buffering it to completion".
     ///
-    /// A transport that can do better overrides this. [`SshTransport`] does;
-    /// [`LocalTransport`] does not, because a local process is not the case the
-    /// feature is for and the default keeps the two honest about which is
-    /// which.
+    /// A transport that can do better overrides this. [`SshTransport`] and a
+    /// production [`LocalTransport`] do; the fixture form keeps its historical
+    /// completion-first behavior so existing conformance tests remain stable.
     ///
     /// [`SshTransport`]: crate::ssh::SshTransport
     fn exec_streaming<'a>(
@@ -479,6 +478,74 @@ where
     Ok((output, truncated))
 }
 
+/// Reads a process stream with the same retained-output bound while forwarding
+/// retained bytes as they arrive. A closed consumer never stops the read: the
+/// child still gets drained and reaped, while the sender simply drops chunks.
+async fn read_bounded_streaming<R>(
+    mut reader: R,
+    max_bytes: usize,
+    chunks: tokio::sync::mpsc::Sender<Chunk>,
+    stream: crate::contract::Stream,
+) -> Result<(Vec<u8>, bool), std::io::Error>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut output = Vec::new();
+    let mut scratch = vec![0u8; STREAM_CHUNK_CEILING_BYTES];
+    let mut emitted = 0;
+    let mut truncated = false;
+    loop {
+        let count = reader.read(&mut scratch).await?;
+        if count == 0 {
+            break;
+        }
+        truncated |= retain_bounded_bytes(&mut output, &scratch[..count], max_bytes);
+        emit_valid_prefix(&output, &mut emitted, &chunks, stream).await;
+    }
+    truncated |= finalize_bounded_bytes(&mut output);
+    // `finalize_bounded_bytes` drops an incomplete scalar at EOF. Any complete
+    // prefix left behind is still part of the returned outcome and must reach
+    // the stream before the operation closes.
+    emitted = emitted.min(output.len());
+    emit_valid_prefix(&output, &mut emitted, &chunks, stream).await;
+    Ok((output, truncated))
+}
+
+/// Emits only complete UTF-8 scalars from the retained prefix.
+///
+/// A pipe read may end in the middle of a scalar. Keep that suffix in the
+/// retained buffer until the next read completes it; lossy decoding there
+/// would make streamed text differ from the final bounded outcome.
+async fn emit_valid_prefix(
+    output: &[u8],
+    emitted: &mut usize,
+    chunks: &tokio::sync::mpsc::Sender<Chunk>,
+    stream: crate::contract::Stream,
+) {
+    while *emitted < output.len() {
+        match std::str::from_utf8(&output[*emitted..]) {
+            Ok(text) => {
+                send_bounded_chunks(chunks, stream, text).await;
+                *emitted = output.len();
+            }
+            Err(error) => {
+                let end = *emitted + error.valid_up_to();
+                if end == *emitted {
+                    // Either an incomplete scalar, which may become valid on
+                    // the next read, or an invalid byte, which finalization
+                    // will discard. Do not manufacture a replacement here.
+                    break;
+                }
+                let Ok(text) = std::str::from_utf8(&output[*emitted..end]) else {
+                    break;
+                };
+                send_bounded_chunks(chunks, stream, text).await;
+                *emitted = end;
+            }
+        }
+    }
+}
+
 /// An in-process transport that runs commands through the local shell.
 ///
 /// This is the conformance suite's fast path, and it is genuinely useful beyond
@@ -512,6 +579,12 @@ pub struct LocalTransport {
     pub tmpdir: Option<std::path::PathBuf>,
     /// The private directory used when [`Self::tmpdir`] is `None`.
     scratch: std::sync::Arc<std::sync::OnceLock<Option<ScratchTmp>>>,
+    /// A caller-owned, sanitized process context for production local hosts.
+    ///
+    /// The default remains the fixture transport's inherited process context;
+    /// production routing opts into this field explicitly so existing tests
+    /// keep their exact environment and scratch-directory behavior.
+    process: Option<std::sync::Arc<LocalProcessContext>>,
 }
 
 /// A private temporary directory removed when its last owner is dropped.
@@ -547,6 +620,40 @@ impl Drop for ScratchTmp {
     }
 }
 
+/// The process context used by a production local child.
+///
+/// This is deliberately separate from [`LocalTransport`]'s fixture defaults.
+/// A production local host is the operator's account, so a child gets only
+/// the small set of values a remote login shell would need. In particular,
+/// the caller's `SPACEDECK_*` variables and `SSH_AUTH_SOCK` never cross this
+/// boundary.
+#[derive(Debug, Clone)]
+pub(crate) struct LocalProcessContext {
+    /// The process home and initial working directory.
+    pub(crate) home: std::path::PathBuf,
+    /// The account name presented to the child.
+    pub(crate) user: String,
+    /// The baseline payload path before a rendered job's host path is applied.
+    pub(crate) path: String,
+    /// The locale presented to the child.
+    pub(crate) lang: String,
+    /// Caller-owned temporary root. It is never removed by the transport.
+    pub(crate) tmpdir: std::path::PathBuf,
+    /// A bounded, validated terminal name for foreground attachment only.
+    ///
+    /// Async payload and discovery children deliberately do not receive this
+    /// value; terminal capability lookup is the one foreground exception.
+    pub(crate) term: Option<String>,
+}
+
+impl LocalTransport {
+    /// Returns the cached production process context, when this transport is
+    /// routed through the local production backend.
+    pub(crate) fn process_context(&self) -> Option<&LocalProcessContext> {
+        self.process.as_deref()
+    }
+}
+
 impl LocalTransport {
     /// Creates a transport where every host is reachable.
     #[must_use]
@@ -572,6 +679,37 @@ impl LocalTransport {
         self
     }
 
+    /// Uses a sanitized, caller-owned process context for production routing.
+    ///
+    /// This is crate-visible because the router owns the policy for creating
+    /// the context. Keeping the fixture constructor separate preserves the
+    /// existing `LocalTransport::new()` behavior used by unit and protocol
+    /// tests.
+    #[must_use]
+    pub(crate) fn with_process_context(mut self, context: LocalProcessContext) -> Self {
+        self.process = Some(std::sync::Arc::new(context));
+        self
+    }
+
+    /// Applies the production local process context to a synchronous child.
+    ///
+    /// This is separate from the async transport path because local session
+    /// attachment starts a foreground `std::process::Command`. A production
+    /// context is required; the fixture transport must never silently turn an
+    /// inherited test environment into a production command environment.
+    pub(crate) fn configure_process_command(
+        &self,
+        command: &mut std::process::Command,
+        host_path: Option<&str>,
+    ) -> Result<(), &'static str> {
+        let context = self
+            .process
+            .as_deref()
+            .ok_or("production local process context is unavailable")?;
+        context.configure_process_command(command, host_path);
+        Ok(())
+    }
+
     /// The `TMPDIR` a command runs with, when one could be arranged.
     fn command_tmpdir(&self) -> Option<&std::path::Path> {
         match &self.tmpdir {
@@ -581,6 +719,29 @@ impl LocalTransport {
                 .get_or_init(ScratchTmp::create)
                 .as_ref()
                 .map(|scratch| scratch.0.as_path()),
+        }
+    }
+}
+
+impl LocalProcessContext {
+    /// Configures a synchronous child with the same environment as the async
+    /// production local transport. `host_path` follows the payload renderer:
+    /// when present it replaces the baseline PATH for that host.
+    fn configure_process_command(
+        &self,
+        command: &mut std::process::Command,
+        host_path: Option<&str>,
+    ) {
+        command
+            .env_clear()
+            .current_dir(&self.home)
+            .env("HOME", &self.home)
+            .env("USER", &self.user)
+            .env("PATH", host_path.unwrap_or(&self.path))
+            .env("LANG", &self.lang)
+            .env("TMPDIR", &self.tmpdir);
+        if let Some(term) = &self.term {
+            command.env("TERM", term);
         }
     }
 }
@@ -605,6 +766,16 @@ impl Transport for LocalTransport {
         self.exec_limited(host, command, stdin, max_bytes)
     }
 
+    fn exec_streaming<'a>(
+        &'a self,
+        host: &'a Host,
+        command: &'a str,
+        stdin: Option<&'a [u8]>,
+        chunks: tokio::sync::mpsc::Sender<Chunk>,
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        self.exec_streaming_with_limit(host, command, stdin, chunks, OUTPUT_CEILING_BYTES)
+    }
+
     fn exec_streaming_with_limit<'a>(
         &'a self,
         host: &'a Host,
@@ -613,6 +784,9 @@ impl Transport for LocalTransport {
         chunks: tokio::sync::mpsc::Sender<Chunk>,
         max_bytes: usize,
     ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        if self.process.is_some() {
+            return self.exec_streaming_production(host, command, stdin, chunks, max_bytes);
+        }
         Box::pin(async move {
             let outcome = self.exec_limited(host, command, stdin, max_bytes).await?;
             for (stream, text) in [
@@ -629,6 +803,133 @@ impl Transport for LocalTransport {
 }
 
 impl LocalTransport {
+    fn command(&self, host: &Host, command: &str) -> Command {
+        // `sh -c` here stands in for the login shell an SSH exec would go
+        // through, so the wire command is parsed by a shell exactly as it
+        // would be on a target.
+        let mut child = Command::new("/bin/sh");
+        child.arg("-c").arg(command);
+        if let Some(context) = &self.process {
+            // Production local execution is account-level authority, so
+            // preserve only the values spacedeck deliberately promises.
+            // This also prevents inherited SPACEDECK_* and SSH_AUTH_SOCK
+            // values from becoming ambient child input.
+            child
+                .env_clear()
+                .current_dir(&context.home)
+                .env("HOME", &context.home)
+                .env("USER", &context.user)
+                .env("PATH", host.path.as_deref().unwrap_or(&context.path))
+                .env("LANG", &context.lang)
+                .env("TMPDIR", &context.tmpdir);
+        } else if let Some(tmpdir) = self.command_tmpdir() {
+            child.env("TMPDIR", tmpdir);
+        }
+        child
+    }
+
+    async fn spawn_child(
+        &self,
+        host: &Host,
+        command: &str,
+        stdin: Option<&[u8]>,
+    ) -> Result<tokio::process::Child, TransportError> {
+        let mut child = self
+            .command(host, command)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| TransportError::ExecFailed {
+                host: host.name.clone(),
+                message: e.to_string(),
+            })?;
+
+        if let Some(mut pipe) = child.stdin.take() {
+            if let Some(bytes) = stdin {
+                // The environment payload, including any secrets, travels
+                // here and nowhere else. A failed or partial write
+                // leaves the child's read loop at EOF before its terminator,
+                // so it would run with some or none of its secrets and exit
+                // 0. The child already exists, so this is `PostSpawnFailed`:
+                // never a silent success and never a retry that
+                // starts a second copy.
+                pipe.write_all(bytes)
+                    .await
+                    .map_err(|e| TransportError::PostSpawnFailed {
+                        host: host.name.clone(),
+                        message: format!("could not send the environment payload: {e}"),
+                    })?;
+            }
+            drop(pipe);
+        }
+        Ok(child)
+    }
+
+    fn exec_streaming_production<'a>(
+        &'a self,
+        host: &'a Host,
+        command: &'a str,
+        stdin: Option<&'a [u8]>,
+        chunks: tokio::sync::mpsc::Sender<Chunk>,
+        max_bytes: usize,
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        Box::pin(async move {
+            if self.unreachable.iter().any(|h| h == &host.name) {
+                return Err(TransportError::Unreachable {
+                    host: host.name.clone(),
+                    message: "simulated unreachable host".to_owned(),
+                });
+            }
+
+            let mut child = self.spawn_child(host, command, stdin).await?;
+            // From here on the child exists. A failure is `PostSpawnFailed`,
+            // never `ExecFailed`: the command may be running, and a caller
+            // that read this as "never started" would retry it.
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| TransportError::PostSpawnFailed {
+                    host: host.name.clone(),
+                    message: "local stdout pipe was not available".to_owned(),
+                })?;
+            let stderr = child
+                .stderr
+                .take()
+                .ok_or_else(|| TransportError::PostSpawnFailed {
+                    host: host.name.clone(),
+                    message: "local stderr pipe was not available".to_owned(),
+                })?;
+            let (stdout, stderr) = tokio::try_join!(
+                read_bounded_streaming(
+                    stdout,
+                    max_bytes,
+                    chunks.clone(),
+                    crate::contract::Stream::Stdout,
+                ),
+                read_bounded_streaming(stderr, max_bytes, chunks, crate::contract::Stream::Stderr,),
+            )
+            .map_err(|error| TransportError::PostSpawnFailed {
+                host: host.name.clone(),
+                message: error.to_string(),
+            })?;
+            let status = child
+                .wait()
+                .await
+                .map_err(|e| TransportError::PostSpawnFailed {
+                    host: host.name.clone(),
+                    message: e.to_string(),
+                })?;
+
+            Ok(ExecOutcome {
+                exit: status.code(),
+                stdout: String::from_utf8_lossy(&stdout.0).into_owned(),
+                stderr: String::from_utf8_lossy(&stderr.0).into_owned(),
+                truncated: stdout.1 || stderr.1,
+            })
+        })
+    }
+
     fn exec_limited<'a>(
         &'a self,
         host: &'a Host,
@@ -644,42 +945,7 @@ impl LocalTransport {
                 });
             }
 
-            // `sh -c` here stands in for the login shell an SSH exec would go
-            // through, so the wire command is parsed by a shell exactly as it
-            // would be on a target.
-            let mut child = Command::new("/bin/sh");
-            child.arg("-c").arg(command);
-            if let Some(tmpdir) = self.command_tmpdir() {
-                child.env("TMPDIR", tmpdir);
-            }
-            let mut child = child
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-                .map_err(|e| TransportError::ExecFailed {
-                    host: host.name.clone(),
-                    message: e.to_string(),
-                })?;
-
-            if let Some(mut pipe) = child.stdin.take() {
-                if let Some(bytes) = stdin {
-                    // The environment payload, including any secrets, travels
-                    // here and nowhere else. A failed or partial write
-                    // leaves the child's read loop at EOF before its
-                    // terminator, so it would run with some or none of its
-                    // secrets and exit 0. The child already exists, so this
-                    // is `PostSpawnFailed`: never a silent success and
-                    // never a retry that starts a second copy.
-                    pipe.write_all(bytes)
-                        .await
-                        .map_err(|e| TransportError::PostSpawnFailed {
-                            host: host.name.clone(),
-                            message: format!("could not send the environment payload: {e}"),
-                        })?;
-                }
-                drop(pipe);
-            }
+            let mut child = self.spawn_child(host, command, stdin).await?;
 
             // From here on the child exists. A failure is `PostSpawnFailed`,
             // never `ExecFailed`: the command may be running, and a caller
@@ -814,10 +1080,12 @@ mod tests {
         Host {
             name: name.to_owned(),
             addr: name.to_owned(),
+            local: false,
             peer_addr: None,
             tags: Vec::new(),
             gpus: 0,
             slots: 1,
+            slots_explicit: false,
             strict_gpu: false,
             path: None,
             state_root: None,

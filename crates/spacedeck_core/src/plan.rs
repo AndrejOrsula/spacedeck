@@ -613,19 +613,19 @@ pub enum PlanError {
     /// The two are deliberately one error: a token is one-shot, so "already
     /// used" and "never existed" are the same answer to the only question that
     /// matters — this call is not authorised.
-    #[error("plan token {token:?} is unknown, already used, or revoked")]
+    #[error("plan token is unknown, already used, or revoked")]
     Unknown {
         /// The token that was offered.
         token: String,
     },
     /// The token was valid but is past its lifetime.
-    #[error("plan token {token:?} expired; make the plan again and re-read it")]
+    #[error("plan token expired; make the plan again and re-read it")]
     Expired {
         /// The token that was offered.
         token: String,
     },
     /// The token was minted for a different verb.
-    #[error("plan token {token:?} was minted for {minted_for:?}, not {offered_for:?}")]
+    #[error("plan token was minted for {minted_for:?}, not {offered_for:?}")]
     WrongAction {
         /// The token that was offered.
         token: String,
@@ -636,9 +636,7 @@ pub enum PlanError {
     },
     /// The stored record predates the private approval format or uses a
     /// format this release does not understand.
-    #[error(
-        "plan token {token:?} uses unsupported approval format {format:?}; make the plan again"
-    )]
+    #[error("plan token uses unsupported approval format {format:?}; make the plan again")]
     Unsupported {
         /// The token whose record could not be used.
         token: String,
@@ -647,7 +645,7 @@ pub enum PlanError {
     },
     /// The stored record is valid, but the confirming request differs from
     /// the request that was approved. A confirming call spends this token.
-    #[error("plan token {token:?} does not match the approved request: {difference}")]
+    #[error("plan token does not match the approved request: {difference}")]
     BindingMismatch {
         /// The token that was offered.
         token: String,
@@ -1218,7 +1216,7 @@ pub enum GateError {
     /// usable, or a caller can try variations until one is accepted, which is
     /// the opposite of what one-shot is for.
     #[error(
-        "plan token {token:?} was minted for a different {action}: it approved {approved} \
+        "plan token was minted for a different {action}: it approved {approved} \
          host(s) and this call has {asked} host(s); {difference}. The token is now spent; \
          call {action} again without one to get a plan for what you actually want to do"
     )]
@@ -1239,7 +1237,7 @@ pub enum GateError {
     /// A plan token was supplied to a preview request. Preview never spends a
     /// token and never executes; confirm by sending the token without this
     /// mode enabled.
-    #[error("plan-only request cannot also consume plan token {token:?}")]
+    #[error("plan-only request cannot also consume a plan token")]
     PlanOnlyToken {
         /// The token that was offered.
         token: String,

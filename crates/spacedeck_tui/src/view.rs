@@ -14,8 +14,13 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Row, Table, Tabs, Wrap};
 use ratatui::Frame;
 
-use crate::app::{App, InputKind, Overlay, RunField, View};
+use crate::app::{
+    capacity_policy_summary, display_run_environment, format_gpu_memory, recovery_state_label, App,
+    Face, InputKind, Overlay, RunField, View,
+};
+use spacedeck::capability::JobSupport;
 use spacedeck::inventory::Theme;
+use spacedeck::recovery::CapacityPolicy;
 
 /// The palette, as roles rather than colours.
 ///
@@ -513,6 +518,10 @@ fn draw_fleet(frame: &mut Frame, area: Rect, app: &App) {
     let show_trend = inner >= 88;
     let show_gpu = inner >= 64;
     let show_usage = inner >= 52;
+    // Job support needs eleven cells for the full word `unsupported`. Keep
+    // it beside reachability on a wide table; the selected-host footer below
+    // carries the same fact on a phone where the host name has priority.
+    let show_job_support = inner >= 96;
     // The other columns' share, so the host column gets what is left and cuts
     // its label visibly instead of the table squeezing it without a mark.
     let others = 11
@@ -525,7 +534,8 @@ fn draw_fleet(frame: &mut Frame, area: Rect, app: &App) {
         } else {
             0
         }
-        + if app.show_free { 7 } else { 0 };
+        + if show_job_support { 12 } else { 0 }
+        + if app.show_free { 17 } else { 0 };
     let room = usize::from(inner).saturating_sub(others).max(8);
     let label_width = groups
         .iter()
@@ -556,10 +566,13 @@ fn draw_fleet(frame: &mut Frame, area: Rect, app: &App) {
             let mut cells = vec![
                 ellipsis(&spacedeck::contract::fold_hosts(&hosts), label_width),
                 state.to_owned(),
-                sample
-                    .load
-                    .map_or_else(|| "-".to_owned(), |l| format!("{:.2}", l[0])),
             ];
+            if show_job_support {
+                cells.push(job_support_label(sample.job_support).to_owned());
+            }
+            cells.extend([sample
+                .load
+                .map_or_else(|| "-".to_owned(), |l| format!("{:.2}", l[0]))]);
             if show_usage {
                 cells.push(memory(sample));
                 cells.push(disk(sample));
@@ -586,11 +599,7 @@ fn draw_fleet(frame: &mut Frame, area: Rect, app: &App) {
             if app.show_free {
                 // Slots are a lease fact rather than a telemetry one, so this
                 // column is its own read and is blank until it has answered.
-                cells.push(
-                    app.free_slots
-                        .get(&sample.host)
-                        .map_or_else(|| "-".to_owned(), u32::to_string),
-                );
+                cells.push(free_capacity_cell(app, sample));
             }
             let row = Row::new(cells).style(style);
             if selected_host.is_some_and(|host| hosts.iter().any(|name| name.as_str() == host)) {
@@ -604,9 +613,14 @@ fn draw_fleet(frame: &mut Frame, area: Rect, app: &App) {
     let mut widths = vec![
         Constraint::Length(u16::try_from(label_width).unwrap_or(16)),
         Constraint::Length(11),
-        Constraint::Length(5),
     ];
-    let mut header_cells = vec!["host", "state", "load"];
+    let mut header_cells = vec!["host", "state"];
+    if show_job_support {
+        widths.push(Constraint::Length(11));
+        header_cells.push("jobs");
+    }
+    widths.push(Constraint::Length(5));
+    header_cells.push("load");
     if show_usage {
         widths.push(Constraint::Length(12));
         widths.push(Constraint::Length(12));
@@ -624,7 +638,7 @@ fn draw_fleet(frame: &mut Frame, area: Rect, app: &App) {
         header_cells.push("trend");
     }
     if app.show_free {
-        widths.push(Constraint::Length(6));
+        widths.push(Constraint::Length(16));
         header_cells.push("free");
     }
     // Under a folded row the cursor still names one concrete host, and every
@@ -757,15 +771,19 @@ fn fleet_key(app: &App, sample: &spacedeck::telemetry::HostSample) -> String {
         None => trend,
     };
     let free = if app.show_free {
-        app.free_slots
-            .get(&sample.host)
-            .copied()
-            .map_or_else(|| "-".to_owned(), |slots| slots.to_string())
+        free_capacity_cell(app, sample)
     } else {
         String::new()
     };
+    // Slots are configured capacity, not a telemetry reading. Keep them in
+    // the fold key so two hosts with the same measured state do not hide a
+    // different placement capability.
+    let capability = sample.slots.to_string();
+    // A partial or unread job listing cannot prove zero jobs on any host. The
+    // unknown marker is deliberately distinct from a completed zero count.
+    let jobs = fleet_job_count(app, &sample.host);
     format!(
-        "{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}",
+        "{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}",
         sample.reachable,
         sample
             .load
@@ -775,7 +793,148 @@ fn fleet_key(app: &App, sample: &spacedeck::telemetry::HostSample) -> String {
         gpus(sample),
         trend,
         free,
+        fleet_policy(app, sample).map_or_else(String::new, capacity_policy_key),
+        job_support_label(sample.job_support),
+        capability,
+        jobs,
     )
+}
+
+/// Stable fold identity for the policy facts carried by a Fleet row.
+fn capacity_policy_key(policy: &CapacityPolicy) -> String {
+    let cards = policy
+        .recovery
+        .cards
+        .iter()
+        .map(|card| {
+            format!(
+                "{}:{}:{}",
+                card.id,
+                recovery_state_label(card.state),
+                card.reasons.join("\u{1f}")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\u{1e}");
+    format!(
+        "{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{cards}",
+        policy.configured,
+        policy.effective,
+        recovery_state_label(policy.recovery.state),
+        policy.warning.as_deref().unwrap_or_default(),
+        policy.recovery.error.as_deref().unwrap_or_default(),
+    )
+}
+
+/// The four measured outcomes shown in the table and footer. `None` is an
+/// explicit unknown outcome, so it must never fold with measured unsupported.
+fn job_support_label(support: Option<JobSupport>) -> &'static str {
+    match support {
+        Some(JobSupport::Supported) => "supported",
+        Some(JobSupport::Degraded) => "degraded",
+        Some(JobSupport::Unsupported) => "unsupported",
+        None => "unknown",
+    }
+}
+
+/// Selects the policy with the freshest provenance available to the Fleet
+/// view. A completed free-capacity read outranks the older Fleet sample.
+fn fleet_policy<'a>(
+    app: &'a App,
+    sample: &'a spacedeck::telemetry::HostSample,
+) -> Option<&'a CapacityPolicy> {
+    app.free_slots
+        .get(&sample.host)
+        .and_then(|row| row.capacity_policy.as_ref())
+        .or(sample.capacity_policy.as_deref())
+}
+
+/// Compact Fleet cell retaining effective capacity and recovery state.
+fn free_capacity_cell(app: &App, sample: &spacedeck::telemetry::HostSample) -> String {
+    let Some(row) = app.free_slots.get(&sample.host) else {
+        return fleet_policy(app, sample).map_or_else(
+            || "-".to_owned(),
+            |policy| {
+                format!(
+                    "-/{} {}",
+                    policy.effective,
+                    recovery_state_label(policy.recovery.state)
+                )
+            },
+        );
+    };
+    let Some(policy) = fleet_policy(app, sample) else {
+        return row.free.to_string();
+    };
+    let warning = policy
+        .warning
+        .as_ref()
+        .is_some_and(|warning| !warning.trim().is_empty());
+    format!(
+        "{}/{} {}{}",
+        row.free,
+        policy.effective,
+        recovery_state_label(policy.recovery.state),
+        if warning { " !" } else { "" }
+    )
+}
+
+/// Counts the jobs known for one host without turning a partial listing into
+/// a false zero. A host with returned rows has a known positive count; a host
+/// with no rows is unknown while any host was unreachable.
+fn fleet_job_count(app: &App, host: &str) -> String {
+    if !app.jobs_loaded {
+        return "unknown".to_owned();
+    }
+    let count = app.jobs.iter().filter(|job| job.host == host).count();
+    if count == 0 && app.jobs_unreachable > 0 {
+        "unknown".to_owned()
+    } else {
+        count.to_string()
+    }
+}
+
+/// A selected host's measured jobs fact. The table carries this on wide
+/// screens; the footer keeps it reachable when the phone layout drops columns.
+fn fleet_selection_fact(app: &App) -> Option<String> {
+    let visible = app.visible_hosts();
+    let sample = visible.get(app.host_cursor)?;
+    let mut fact = format!(
+        "selected host {}: jobs {}",
+        sample.host,
+        job_support_label(sample.job_support)
+    );
+    if let Some(error) = sample
+        .job_support_error
+        .as_deref()
+        .filter(|error| !error.trim().is_empty())
+    {
+        let _ = write!(fact, " — {error}");
+    }
+    if let Some(policy) = fleet_policy(app, sample) {
+        let _ = write!(fact, " — {}", capacity_policy_summary(policy));
+    }
+    Some(fact)
+}
+
+/// A selected job's liveness diagnostic. It lives in the status/footer line
+/// so a narrow Jobs table cannot hide it when optional columns fall away.
+fn job_selection_fact(app: &App) -> Option<String> {
+    let job = app.selected_job()?;
+    let error = job
+        .liveness_error
+        .as_deref()
+        .filter(|error| !error.trim().is_empty())?;
+    Some(format!("selected job {}: liveness error {error}", job.id))
+}
+
+fn append_selection_fact(spans: &mut Vec<Span<'static>>, fact: Option<String>, color: Color) {
+    if let Some(fact) = fact {
+        spans.push(Span::styled(
+            format!("  |  {fact}"),
+            Style::default().fg(color),
+        ));
+    }
 }
 
 /// A view's title, with the filter and any toggles that are on.
@@ -824,13 +983,7 @@ fn gpus(sample: &spacedeck::telemetry::HostSample) -> String {
         .gpus
         .iter()
         .map(|gpu| {
-            let memory = match (gpu.memory_used_mb, gpu.memory_total_mb) {
-                (Some(used), Some(total)) if used % 1024 == 0 && total % 1024 == 0 => {
-                    format!("{}/{}GiB", used / 1024, total / 1024)
-                }
-                (Some(used), Some(total)) => format!("{used}/{total}MiB"),
-                _ => "[N/A]".to_owned(),
-            };
+            let memory = format_gpu_memory(gpu);
             format!("{}% {memory} {}C", gpu.utilization_pct, gpu.temperature_c)
         })
         .collect::<Vec<_>>()
@@ -1393,10 +1546,18 @@ fn draw_run_fields(frame: &mut Frame, areas: &[Rect], app: &App) {
         extras[0],
     );
     frame.render_widget(
-        Paragraph::new(text(RunField::Env, &app.run_env)).block(
+        Paragraph::new(display_run_environment(
+            app.face,
+            &text(RunField::Env, &app.run_env),
+        ))
+        .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title("env names")
+                .title(if app.face == Face::Browser {
+                    "env NAME=value"
+                } else {
+                    "env names"
+                })
                 .border_style(focus(RunField::Env)),
         ),
         extras[1],
@@ -1729,9 +1890,13 @@ fn status_line(app: &App, width: usize) -> Line<'static> {
     };
     let mut spans = Vec::new();
     if let Some(input) = &app.input {
+        let buffer = match &input.kind {
+            InputKind::Run(RunField::Env) => display_run_environment(app.face, &input.buffer),
+            _ => input.buffer.clone(),
+        };
         // A newline typed into inline TOML is shown, not swallowed.
         spans.push(Span::styled(
-            format!("{mode}{}▏", input.buffer.replace('\n', "⏎")),
+            format!("{mode}{}▏", buffer.replace('\n', "⏎")),
             Style::default().fg(palette.warn),
         ));
         spans.push(Span::styled(
@@ -1789,6 +1954,12 @@ fn status_line(app: &App, width: usize) -> Line<'static> {
         }
     }
     if app.input.is_none() {
+        if app.view == View::Fleet {
+            append_selection_fact(&mut spans, fleet_selection_fact(app), palette.accent);
+        }
+        if app.view == View::Jobs {
+            append_selection_fact(&mut spans, job_selection_fact(app), palette.warn);
+        }
         // The full reminder when it fits on the line; otherwise the two keys
         // that lead to everything else, so an ordinary status does not take
         // a second row just to repeat the help.
@@ -1884,7 +2055,7 @@ mod tests {
 
     use super::*;
     use crate::app::App;
-    use crate::ops::{JobRow, RunRow, SyncRow};
+    use crate::ops::{JobDetail, JobRow, RunRow, SyncRow};
 
     /// Renders the cockpit and returns what is on the screen, as text.
     fn screen(app: &App) -> String {
@@ -1905,6 +2076,17 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// Counts rendered fleet rows by their state cell.
+    fn fleet_rows(screen: &str) -> usize {
+        screen
+            .lines()
+            .filter(|line| {
+                line.split_whitespace()
+                    .any(|cell| matches!(cell, "up" | "unreachable"))
+            })
+            .count()
     }
 
     /// The colour of the first cell of the row containing `needle`.
@@ -1928,10 +2110,12 @@ mod tests {
         let inventory_host = spacedeck::Host {
             name: host.to_owned(),
             addr: host.to_owned(),
+            local: false,
             peer_addr: None,
             tags: Vec::new(),
             gpus: 0,
             slots: 1,
+            slots_explicit: false,
             strict_gpu: false,
             path: None,
             state_root: None,
@@ -1947,6 +2131,16 @@ mod tests {
         sample
     }
 
+    fn job_support(
+        mut sample: HostSample,
+        support: Option<spacedeck::capability::JobSupport>,
+        error: Option<&str>,
+    ) -> HostSample {
+        sample.job_support = support;
+        sample.job_support_error = error.map(str::to_owned);
+        sample
+    }
+
     fn job(id: &str, status: spacedeck::job::JobStatus) -> JobRow {
         JobRow {
             id: id.to_owned(),
@@ -1955,6 +2149,67 @@ mod tests {
             manifest: Some("sweep".to_owned()),
             gang: None,
             status,
+            liveness_error: None,
+        }
+    }
+
+    #[test]
+    fn selected_job_liveness_error_is_visible_at_wide_and_narrow_widths() {
+        let mut app = App::new(Vec::new());
+        app.view = View::Jobs;
+        app.absorb_jobs(vec![JobRow {
+            id: "sd-liveness".to_owned(),
+            host: "edge".to_owned(),
+            tag: None,
+            manifest: Some("uncertain".to_owned()),
+            gang: None,
+            status: spacedeck::job::JobStatus::Running,
+            liveness_error: Some("process_group_liveness_unknown".to_owned()),
+        }]);
+        for width in [110, 40] {
+            let rendered = screen_sized(&app, width, 20);
+            let flat = rendered.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                flat.contains(
+                    "selected job sd-liveness: liveness error process_group_liveness_unknown"
+                ),
+                "diagnostic disappeared at {width} columns: {rendered}"
+            );
+            assert_eq!(
+                app.selected_job()
+                    .map(|job| job.status.to_string())
+                    .as_deref(),
+                Some("running"),
+                "status changed at {width}: {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn selected_job_detail_liveness_error_is_visible_at_wide_and_narrow_widths() {
+        let mut app = App::new(Vec::new());
+        app.view = View::Jobs;
+        app.show_job_detail(&JobDetail {
+            id: "sd-liveness".to_owned(),
+            host: "edge".to_owned(),
+            status: "running".to_owned(),
+            liveness_error: Some("missing_process_group_id".to_owned()),
+            ..JobDetail::default()
+        });
+        for width in [110, 40] {
+            let rendered = screen_sized(&app, width, 20);
+            assert!(
+                rendered.contains("liveness error")
+                    && rendered.contains("missing_process_group_id"),
+                "detail diagnostic disappeared at {width} columns: {rendered}"
+            );
+            let Overlay::Detail { body, .. } = &app.overlay else {
+                panic!("detail overlay disappeared at {width}: {rendered}");
+            };
+            assert!(
+                body.iter().any(|line| line == "status      running"),
+                "status changed at {width}: {rendered}"
+            );
         }
     }
 
@@ -2101,6 +2356,199 @@ mod tests {
     }
 
     #[test]
+    fn fleet_rows_with_identical_telemetry_but_different_capacity_stay_distinct() {
+        let mut second = sample("node2", true);
+        second.slots = 2;
+        let mut app = App::new(Vec::new());
+        app.absorb_fleet(vec![sample("node1", true), second]);
+
+        let rendered = screen_sized(&app, 110, 20);
+        assert_eq!(fleet_rows(&rendered), 2, "{rendered}");
+        assert_eq!(fleet_groups(&app, &app.visible_hosts()).len(), 2);
+    }
+
+    #[test]
+    fn fleet_rows_with_identical_telemetry_but_different_job_counts_stay_distinct() {
+        let mut first_job = job("sd-node1", spacedeck::job::JobStatus::Running);
+        first_job.host = "node1".to_owned();
+        let mut app = App::new(Vec::new());
+        app.absorb_fleet(vec![sample("node1", true), sample("node2", true)]);
+        app.absorb_jobs(vec![first_job]);
+
+        let rendered = screen_sized(&app, 110, 20);
+        assert_eq!(fleet_rows(&rendered), 2, "{rendered}");
+        assert_eq!(fleet_groups(&app, &app.visible_hosts()).len(), 2);
+    }
+
+    #[test]
+    fn fleet_rows_fold_when_capacity_and_known_job_counts_match() {
+        let mut first_job = job("sd-node1", spacedeck::job::JobStatus::Running);
+        first_job.host = "node1".to_owned();
+        let mut second_job = job("sd-node2", spacedeck::job::JobStatus::Running);
+        second_job.host = "node2".to_owned();
+        let mut app = App::new(Vec::new());
+        app.absorb_fleet(vec![sample("node1", true), sample("node2", true)]);
+        app.absorb_jobs(vec![first_job, second_job]);
+
+        let rendered = screen_sized(&app, 110, 20);
+        assert_eq!(fleet_rows(&rendered), 1, "{rendered}");
+        assert_eq!(fleet_groups(&app, &app.visible_hosts()).len(), 1);
+    }
+
+    #[test]
+    fn measured_job_support_is_full_word_and_reachability_stays_separate() {
+        use spacedeck::capability::JobSupport;
+
+        let unreachable = sample("node4", false);
+        let mut app = App::new(Vec::new());
+        app.absorb_fleet(vec![
+            job_support(sample("node1", true), Some(JobSupport::Supported), None),
+            job_support(sample("node2", true), Some(JobSupport::Degraded), None),
+            job_support(sample("node3", true), Some(JobSupport::Unsupported), None),
+            job_support(unreachable, None, Some("capability probe timed out")),
+        ]);
+
+        let rendered = screen_sized(&app, 110, 20);
+        for status in ["supported", "degraded", "unsupported", "unknown"] {
+            assert!(rendered.contains(status), "{status}: {rendered}");
+        }
+        assert!(rendered.contains("unreachable"), "{rendered}");
+        assert_eq!(fleet_groups(&app, &app.visible_hosts()).len(), 4);
+    }
+
+    #[test]
+    fn narrow_fleet_footer_keeps_each_support_state_accessible() {
+        use spacedeck::capability::JobSupport;
+
+        let mut app = App::new(Vec::new());
+        app.absorb_fleet(vec![
+            job_support(sample("node1", true), Some(JobSupport::Supported), None),
+            job_support(sample("node2", true), Some(JobSupport::Degraded), None),
+            job_support(sample("node3", true), Some(JobSupport::Unsupported), None),
+            job_support(
+                sample("node4", true),
+                None,
+                Some("capability probe timed out"),
+            ),
+        ]);
+
+        for (index, status) in ["supported", "degraded", "unsupported", "unknown"]
+            .into_iter()
+            .enumerate()
+        {
+            app.host_cursor = index;
+            let rendered = screen_sized(&app, 40, 20);
+            let flat = rendered.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                flat.contains(&format!("selected host node{}: jobs {status}", index + 1)),
+                "{status}: {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn narrow_fleet_keeps_long_host_identity_and_wraps_support_fact() {
+        use spacedeck::capability::JobSupport;
+
+        let host = "long-host-name-that-must-remain-identifiable";
+        let mut app = App::new(Vec::new());
+        app.absorb_fleet(vec![job_support(
+            sample(host, true),
+            Some(JobSupport::Degraded),
+            Some("capability probe timed out"),
+        )]);
+
+        let rendered = screen_sized(&app, 40, 20);
+        let flat = rendered.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(rendered.contains("long-host-name-that…"), "{rendered}");
+        assert!(flat.contains("selected host"), "{rendered}");
+        assert!(
+            flat.contains("long-host-name-that-must-remain-identifi"),
+            "{rendered}"
+        );
+        assert!(flat.contains("jobs degraded"), "{rendered}");
+        assert!(flat.contains("capability probe timed out"), "{rendered}");
+    }
+
+    #[test]
+    fn unknown_support_does_not_fold_with_measured_unsupported() {
+        use spacedeck::capability::JobSupport;
+
+        let unknown = job_support(sample("node1", true), None, None);
+        let unsupported = job_support(sample("node2", true), Some(JobSupport::Unsupported), None);
+        let mut app = App::new(Vec::new());
+        app.absorb_fleet(vec![unknown, unsupported]);
+
+        assert_eq!(fleet_groups(&app, &app.visible_hosts()).len(), 2);
+        assert_ne!(
+            fleet_key(&app, &app.hosts[0]),
+            fleet_key(&app, &app.hosts[1])
+        );
+    }
+
+    #[test]
+    fn differing_support_diagnostics_fold_but_selected_original_is_visible_on_phone() {
+        let mut app = App::new(Vec::new());
+        app.absorb_fleet(vec![
+            job_support(
+                sample("node1", true),
+                None,
+                Some("capability probe timed out"),
+            ),
+            job_support(
+                sample("node2", true),
+                None,
+                Some("capability probe refused"),
+            ),
+        ]);
+
+        assert_eq!(fleet_groups(&app, &app.visible_hosts()).len(), 1);
+        let first = screen_sized(&app, 40, 20);
+        let first_flat = first.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            first_flat.contains("selected host node1: jobs unknown"),
+            "{first}"
+        );
+        assert!(first_flat.contains("capability probe timed out"), "{first}");
+
+        app.host_cursor = 1;
+        let second = screen_sized(&app, 40, 20);
+        let second_flat = second.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            second_flat.contains("selected host node2: jobs unknown"),
+            "{second}"
+        );
+        assert!(second_flat.contains("capability probe refused"), "{second}");
+    }
+
+    #[test]
+    fn empty_fleet_keeps_the_read_state_visible() {
+        let mut app = App::new(Vec::new());
+        app.view = View::Fleet;
+        let rendered = screen_sized(&app, 40, 20);
+        assert!(rendered.contains("no hosts sampled yet"), "{rendered}");
+    }
+
+    #[test]
+    fn unknown_and_known_job_counts_have_distinct_fold_facts() {
+        let mut unknown = App::new(Vec::new());
+        unknown.absorb_fleet(vec![sample("node1", true)]);
+        let unknown_rendered = screen_sized(&unknown, 110, 20);
+
+        let mut known = App::new(Vec::new());
+        known.absorb_fleet(vec![sample("node1", true)]);
+        known.absorb_jobs(Vec::new());
+        let known_rendered = screen_sized(&known, 110, 20);
+
+        assert_eq!(fleet_rows(&unknown_rendered), 1, "{unknown_rendered}");
+        assert_eq!(fleet_rows(&known_rendered), 1, "{known_rendered}");
+        assert_ne!(
+            fleet_key(&unknown, &unknown.hosts[0]),
+            fleet_key(&known, &known.hosts[0])
+        );
+    }
+
+    #[test]
     fn fleet_rows_show_disk_gpu_memory_temperature_and_foreign_processes() {
         let mut host = sample("queue1", true);
         host.disk_total_kb = Some(2 * 1024 * 1024);
@@ -2110,6 +2558,7 @@ mod tests {
             name: "A100".to_owned(),
             memory_total_mb: Some(8192),
             memory_used_mb: Some(4096),
+            memory: None,
             utilization_pct: 40,
             temperature_c: 65,
             uuid: None,
@@ -2123,6 +2572,104 @@ mod tests {
         assert!(screen.contains("40%"), "{screen}");
         assert!(screen.contains("65C"), "{screen}");
         assert!(screen.contains("proc:2"), "{screen}");
+    }
+
+    #[test]
+    fn gpu_memory_states_stay_distinct_and_host_detail_reaches_a_phone() {
+        use spacedeck::telemetry::GpuMemoryStatus;
+
+        let mut first = sample("dgx-queue-01", true);
+        first.gpus = vec![
+            GpuSample {
+                index: 0,
+                name: "NVIDIA A100".to_owned(),
+                memory_total_mb: Some(8192),
+                memory_used_mb: Some(4096),
+                memory: None,
+                utilization_pct: 40,
+                temperature_c: 65,
+                uuid: None,
+            },
+            GpuSample {
+                index: 1,
+                name: "NVIDIA GB10".to_owned(),
+                memory_total_mb: None,
+                memory_used_mb: None,
+                memory: Some(GpuMemoryStatus::Unsupported),
+                utilization_pct: 0,
+                temperature_c: 28,
+                uuid: None,
+            },
+            GpuSample {
+                index: 2,
+                name: "NVIDIA GB10".to_owned(),
+                memory_total_mb: None,
+                memory_used_mb: None,
+                memory: Some(GpuMemoryStatus::Unknown),
+                utilization_pct: 1,
+                temperature_c: 29,
+                uuid: None,
+            },
+            GpuSample {
+                index: 3,
+                name: "NVIDIA A100".to_owned(),
+                memory_total_mb: Some(16_384),
+                memory_used_mb: None,
+                memory: Some(GpuMemoryStatus::Unknown),
+                utilization_pct: 2,
+                temperature_c: 30,
+                uuid: None,
+            },
+        ];
+        let mut second = first.clone();
+        second.host = "llm-a100-02".to_owned();
+        // Same telemetry except for one card's availability. These rows must
+        // stay separate even when folding is enabled.
+        second.gpus[1].memory = Some(GpuMemoryStatus::Unknown);
+
+        let mut app = App::new(Vec::new());
+        app.absorb_fleet(vec![first, second]);
+        app.absorb_jobs(Vec::new());
+        app.host_cursor = 0;
+
+        for (width, expected_rows) in [(110, 2), (40, 2)] {
+            let rendered = screen_sized(&app, width, 20);
+            assert_eq!(fleet_rows(&rendered), expected_rows, "{rendered}");
+            assert!(rendered.contains("dgx-queue-01"), "{rendered}");
+            assert!(rendered.contains("llm-a100-02"), "{rendered}");
+            if width >= 64 {
+                assert!(rendered.contains("4/8GiB"), "{rendered}");
+            }
+        }
+
+        app.show_host_detail("dgx-queue-01".to_owned(), Vec::new());
+        let detail = screen_sized(&app, 40, 20);
+        assert!(detail.contains("latest Fleet sample"), "{detail}");
+        assert!(detail.contains("gpu0 memory  4/8GiB"), "{detail}");
+        assert!(detail.contains("gpu1 memory  n/a"), "{detail}");
+        assert!(detail.contains("gpu2 memory  unknown"), "{detail}");
+        assert!(detail.contains("gpu3 memory  unknown"), "{detail}");
+    }
+
+    #[test]
+    fn old_gpu_wire_without_memory_status_keeps_numeric_display() {
+        let sample: HostSample = serde_json::from_value(serde_json::json!({
+            "host": "legacy-gpu-01",
+            "reachable": true,
+            "slots": 1,
+            "gpus": [{
+                "index": 0,
+                "name": "A100",
+                "memory_total_mb": 8192,
+                "memory_used_mb": 4096,
+                "utilization_pct": 40,
+                "temperature_c": 65
+            }]
+        }))
+        .expect("old GPU response decodes");
+        let mut app = App::new(Vec::new());
+        app.absorb_fleet(vec![sample]);
+        assert!(screen_sized(&app, 110, 20).contains("4/8GiB"));
     }
 
     #[test]
@@ -2270,6 +2817,7 @@ mod tests {
             manifest: None,
             gang: None,
             status: spacedeck::job::JobStatus::Running,
+            liveness_error: None,
         }];
         app.view = View::Jobs;
         app.on_key(crate::app::Key::Char('c'));
@@ -2312,6 +2860,45 @@ mod tests {
             app.on_key(crate::app::Key::Char('y')),
             crate::app::Effect::RefreshFleet
         );
+    }
+
+    #[test]
+    fn browser_run_form_masks_private_environment_values() {
+        let mut app = App::new(Vec::new());
+        app.face = crate::app::Face::Browser;
+        app.view = View::Run;
+        app.run_env = "TOKEN='secret value' MODE=fast".to_owned();
+        let rendered = screen_sized(&app, 100, 20);
+        if std::env::var_os("SPACEDECK_PRINT_FRAMES").is_some() {
+            println!("browser run form 100x20\n{rendered}\n");
+        }
+        assert!(rendered.contains("TOKEN=[redacted]"), "{rendered}");
+        assert!(rendered.contains("MODE=[redacted]"), "{rendered}");
+        assert!(!rendered.contains("secret"), "{rendered}");
+        assert!(!rendered.contains("fast"), "{rendered}");
+
+        for input in [
+            "TOKEN='editing secret' MODE=fast",
+            "TOKEN='unfinished secret",
+        ] {
+            app.input = Some(crate::app::Input {
+                kind: InputKind::Run(RunField::Env),
+                buffer: input.to_owned(),
+            });
+            for width in [100, 50] {
+                let rendered = screen_sized(&app, width, 20);
+                assert!(rendered.contains("field:"), "{rendered}");
+                assert!(!rendered.contains("secret"), "{rendered}");
+                assert!(!rendered.contains("fast"), "{rendered}");
+            }
+        }
+
+        app.face = Face::Terminal;
+        app.input = Some(crate::app::Input {
+            kind: InputKind::Run(RunField::Env),
+            buffer: "TOKEN MODE".to_owned(),
+        });
+        assert!(screen_sized(&app, 100, 20).contains("field:TOKEN MODE"));
     }
 
     #[test]
@@ -2419,7 +3006,13 @@ mod tests {
         assert!(!screen(&app).contains("free"));
         app.on_key(crate::app::Key::Char('f'));
         assert!(screen(&app).contains("free"));
-        app.free_slots.insert("edge".to_owned(), 3);
+        app.free_slots.insert(
+            "edge".to_owned(),
+            crate::ops::CapacityRow {
+                free: 3,
+                capacity_policy: None,
+            },
+        );
         assert!(screen(&app).contains('3'));
     }
 
@@ -2515,6 +3108,7 @@ mod tests {
             tag: None,
             manifest: Some("sweep".to_owned()),
             gang: None,
+            liveness_error: None,
         }];
         app.ledger = vec![crate::ops::LedgerRow {
             key: "sweep".to_owned(),

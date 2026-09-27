@@ -24,7 +24,7 @@
 
 use crate::error::{Error, Result};
 use crate::generated_doc::GeneratedDoc;
-use spacedeck_cli::schema::{Argument, OutputKind, Schema, Verb};
+use spacedeck_cli::schema::{Argument, HumanStreamRole, HumanStreams, OutputKind, Schema, Verb};
 use std::fmt::Write as _;
 
 /// Generates the CLI reference page.
@@ -51,6 +51,12 @@ fn render_schema(schema: &Schema) -> Result<String> {
         let output = verb.output.as_ref().ok_or_else(|| {
             Error::unclassifiable("cli", format!("{} has no output metadata", verb.name))
         })?;
+        if output.human.is_none() {
+            return Err(Error::unclassifiable(
+                "cli",
+                format!("{} has no human stream metadata", verb.name),
+            ));
+        }
         if verb
             .example
             .as_ref()
@@ -164,6 +170,9 @@ fn render_section(out: &mut String, verb: &Verb, depth: usize) {
 
     if let Some(output) = &verb.output {
         let _ = writeln!(out, "Prints: {}.\n", describe_output(output.kind));
+        if let Some(human) = output.human {
+            let _ = writeln!(out, "{}\n", describe_human(human));
+        }
     }
     if let Some(example) = &verb.example {
         let _ = writeln!(out, "```console\n$ {example}\n```\n");
@@ -199,7 +208,38 @@ fn describe_output(kind: OutputKind) -> &'static str {
              fields of its own"
         }
         OutputKind::Text => "text for a person or a shell; `--json` does not apply",
-        OutputKind::None => "nothing on stdout; `--json` does not apply",
+        OutputKind::None => "no CLI JSON result mode; stream roles below describe terminal, protocol or listener ownership",
+    }
+}
+
+/// Names the two human streams and the explicit interactive handoffs.
+fn describe_human(streams: HumanStreams) -> String {
+    let mut description = format!(
+        "Human streams: stdout = `{}`; stderr = `{}`.",
+        describe_human_role(streams.stdout),
+        describe_human_role(streams.stderr)
+    );
+
+    if streams.stdout == HumanStreamRole::Terminal {
+        description.push_str(" This command hands the terminal to its interactive client.");
+    } else if streams.terminal_on_exec {
+        description.push_str(
+            " With `--exec`, this command hands stdout and stderr to its interactive client.",
+        );
+    }
+
+    description
+}
+
+/// The role spelling is part of the source-owned schema, so the generated page
+/// uses the same stable words an agent sees in `spacedeck schema`.
+const fn describe_human_role(role: HumanStreamRole) -> &'static str {
+    match role {
+        HumanStreamRole::Answer => "answer",
+        HumanStreamRole::Narration => "narration",
+        HumanStreamRole::Protocol => "protocol",
+        HumanStreamRole::Terminal => "terminal",
+        HumanStreamRole::None => "none",
     }
 }
 
@@ -291,14 +331,15 @@ mod tests {
 
     #[test]
     fn incomplete_cli_metadata_cannot_generate_a_plausible_page() {
-        for missing in ["output", "example", "shape"] {
+        for missing in ["output", "example", "shape", "human"] {
             let mut schema = spacedeck_cli::schema::current();
             schema.verbs.retain(|verb| verb.name == "run");
             let verb = &mut schema.verbs[0];
             match missing {
                 "output" => verb.output = None,
                 "example" => verb.example = None,
-                _ => verb.output.as_mut().unwrap().shape = Some("missing-shape".to_owned()),
+                "shape" => verb.output.as_mut().unwrap().shape = Some("missing-shape".to_owned()),
+                _ => verb.output.as_mut().unwrap().human = None,
             }
             assert!(
                 render_schema(&schema).is_err(),
@@ -348,6 +389,45 @@ mod tests {
         let leaves = spacedeck_cli::schema::current().leaves().len();
         assert_eq!(prints, leaves, "{rendered}");
         assert!(rendered.contains("$ spacedeck run @work uptime"));
+    }
+
+    #[test]
+    fn every_leaf_names_its_human_stream_roles() {
+        let rendered = page();
+        let streams = rendered.matches("Human streams: ").count();
+        let leaves = spacedeck_cli::schema::current().leaves().len();
+        assert_eq!(streams, leaves, "{rendered}");
+        assert!(rendered.contains("Human streams: stdout = `answer`; stderr = `narration`."));
+        assert!(rendered.contains("Human streams: stdout = `none`; stderr = `narration`."));
+        assert!(rendered.contains("Human streams: stdout = `protocol`; stderr = `narration`."));
+    }
+
+    #[test]
+    fn terminal_handoffs_are_named_with_their_condition() {
+        let rendered = page();
+        assert!(rendered.contains(
+            "Human streams: stdout = `terminal`; stderr = `terminal`. This command hands the \
+             terminal to its interactive client."
+        ));
+        assert!(rendered.contains(
+            "With `--exec`, this command hands stdout and stderr to its interactive client."
+        ));
+
+        let mut schema = spacedeck_cli::schema::current();
+        schema.verbs.retain(|verb| verb.name == "attach");
+        schema.verbs[0]
+            .output
+            .as_mut()
+            .unwrap()
+            .human
+            .as_mut()
+            .unwrap()
+            .terminal_on_exec = false;
+        let rendered_without_condition = render_schema(&schema).unwrap();
+        assert!(
+            !rendered_without_condition.contains("With `--exec`"),
+            "generator inferred the handoff from clap instead of metadata"
+        );
     }
 
     /// The number of cells a Markdown renderer would see in one table row.

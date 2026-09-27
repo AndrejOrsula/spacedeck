@@ -38,6 +38,11 @@ const ERROR_CODES: (&str, &str) = ("crates/spacedeck_core/src/contract.rs", "Err
 /// network does.
 const ERROR_ENUMS: &[(&str, &str, &str)] = &[
     (
+        "crates/spacedeck_core/src/audit.rs",
+        "AuditLookupError",
+        "spacedeck_core::audit",
+    ),
+    (
         "crates/spacedeck_core/src/ops.rs",
         "WatchModelError",
         "spacedeck_core::ops",
@@ -86,6 +91,11 @@ const ERROR_ENUMS: &[(&str, &str, &str)] = &[
         "crates/spacedeck_core/src/inventory.rs",
         "InventoryError",
         "spacedeck_core::inventory",
+    ),
+    (
+        "crates/spacedeck_core/src/alias_root.rs",
+        "AliasRootError",
+        "spacedeck_core::alias_root",
     ),
     (
         "crates/spacedeck_core/src/hostset.rs",

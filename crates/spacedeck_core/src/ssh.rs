@@ -2053,7 +2053,7 @@ impl SshTransport {
     }
 
     /// Drops a host's pooled session, so the next exec reconnects.
-    async fn forget(&self, host: &str) {
+    pub(crate) async fn forget(&self, host: &str) {
         let cell = {
             let map = self.sessions.lock().await;
             map.get(host).cloned()
@@ -3712,10 +3712,12 @@ Host *
         Host {
             name: "black-hole".to_owned(),
             addr: "mute".to_owned(),
+            local: false,
             peer_addr: None,
             tags: Vec::new(),
             gpus: 0,
             slots: 1,
+            slots_explicit: false,
             strict_gpu: false,
             path: None,
             state_root: None,
@@ -4057,10 +4059,12 @@ Host *
         Some(Host {
             name: "live".to_owned(),
             addr,
+            local: false,
             peer_addr: None,
             tags: Vec::new(),
             gpus: 0,
             slots: 1,
+            slots_explicit: false,
             strict_gpu: false,
             path: None,
             state_root: None,
@@ -4355,10 +4359,12 @@ Host *
         let host = Host {
             name: "worker".to_owned(),
             addr: "inner".to_owned(),
+            local: false,
             peer_addr: None,
             tags: Vec::new(),
             gpus: 0,
             slots: 1,
+            slots_explicit: false,
             strict_gpu: false,
             path: None,
             state_root: None,
@@ -4429,10 +4435,12 @@ Host *
         let host = Host {
             name: "through-bastion".to_owned(),
             addr: "through-bastion".to_owned(),
+            local: false,
             peer_addr: None,
             tags: Vec::new(),
             gpus: 0,
             slots: 1,
+            slots_explicit: false,
             strict_gpu: false,
             path: None,
             state_root: None,

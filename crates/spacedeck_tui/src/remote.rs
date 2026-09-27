@@ -13,15 +13,16 @@ use std::collections::BTreeMap;
 
 use crate::ops::{OpsError, OpsFuture};
 use spacedeck::job::JobStatus;
+use spacedeck::recovery::CapacityPolicy;
 use spacedeck::telemetry::HostSample;
 
 use crate::ops::{
-    CancelAnswer, CancelRequest, Cancelled, CheckRow, Counted, FleetOps, GangWatchSnapshot, Gated,
-    HistoryRow, JobDetail, JobRow, LedgerRow, Listing, LogChunk, ManifestInput, Plan, PlanRow,
-    ResumeAnswer, ResumeRequest, RunAnswer, RunRow, SessionRow, SubmitAnswer, SubmitRequest,
-    SyncAnswer, SyncRequest, SyncRow, Trends, WakeAnswer, WakeRequest, WatchControlRequest,
-    WatchEvent, WatchHeartbeat, WatchKind, WatchLifecycle, WatchPolicy, WatchStartAnswer,
-    WatchStartRequest, WatchStarted, WatchStatus, WatchStopped, Woken,
+    CancelAnswer, CancelRequest, Cancelled, CapacityRow, CheckRow, Counted, FleetOps,
+    GangWatchSnapshot, Gated, HistoryRow, JobDetail, JobRow, LedgerRow, Listing, LogChunk,
+    ManifestInput, Plan, PlanRow, ResumeAnswer, ResumeRequest, RunAnswer, RunRow, SessionRow,
+    SubmitAnswer, SubmitRequest, SyncAnswer, SyncRequest, SyncRow, Trends, WakeAnswer, WakeRequest,
+    WatchControlRequest, WatchEvent, WatchHeartbeat, WatchKind, WatchLifecycle, WatchPolicy,
+    WatchStartAnswer, WatchStartRequest, WatchStarted, WatchStatus, WatchStopped, Woken,
 };
 
 /// A cockpit data source backed by the REST API.
@@ -259,7 +260,7 @@ impl HttpOps {
     /// token from any other refusal without parsing prose.
     pub const TOKEN_REFUSED: &'static str = TOKEN_REFUSED;
 
-    /// Sends private run context without resolving names in the server environment.
+    /// Sends native run context after resolving names in this client process.
     async fn request_run(
         &self,
         host_set: &str,
@@ -276,6 +277,33 @@ impl HttpOps {
         })?;
         let environment = spacedeck::env::SecretEnvironment::new(carried)
             .map_err(|error| OpsError::refused(error.to_string()))?;
+        self.request_run_with_environment(host_set, command, cwd, environment, plan_token)
+            .await
+    }
+
+    /// Sends browser-supplied values without consulting this process's
+    /// environment. The typed field remains private until the server receives
+    /// it; public plan projections contain names only.
+    async fn request_run_with_explicit_environment(
+        &self,
+        host_set: &str,
+        command: &[String],
+        cwd: Option<&str>,
+        environment: &spacedeck::env::SecretEnvironment,
+        plan_token: Option<&str>,
+    ) -> Result<RunAnswer, OpsError> {
+        self.request_run_with_environment(host_set, command, cwd, environment.clone(), plan_token)
+            .await
+    }
+
+    async fn request_run_with_environment(
+        &self,
+        host_set: &str,
+        command: &[String],
+        cwd: Option<&str>,
+        environment: spacedeck::env::SecretEnvironment,
+        plan_token: Option<&str>,
+    ) -> Result<RunAnswer, OpsError> {
         self.ensure_capabilities().await?;
         let response = self
             .client
@@ -542,6 +570,7 @@ impl HttpOps {
             summary: envelope.summary,
             hosts: envelope.hosts,
             next_step: envelope.next_step,
+            jobs: envelope.jobs,
             request,
         }))
     }
@@ -766,6 +795,8 @@ struct PlanEnvelope {
     summary: String,
     hosts: Vec<String>,
     next_step: String,
+    #[serde(default)]
+    jobs: Option<Vec<spacedeck::manifest::JobPreview>>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -909,6 +940,9 @@ struct JobEnvelopeRow {
     manifest_id: Option<String>,
     #[serde(default)]
     gang_id: Option<String>,
+    /// Additive diagnostic; absent on older servers.
+    #[serde(default)]
+    liveness_error: Option<String>,
 }
 
 /// Required shape of one log response.  Unknown additive fields remain
@@ -942,6 +976,8 @@ enum FreeCandidateEnvelope {
 struct FreeHostEnvelope {
     host: String,
     free: u32,
+    #[serde(default)]
+    capacity_policy: Option<CapacityPolicy>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -967,6 +1003,17 @@ struct JobDetailEnvelope {
     job_id: String,
     host: String,
     status: String,
+    /// Additive diagnostic; absent on older servers.
+    #[serde(default)]
+    liveness_error: Option<String>,
+    /// Additive historical observations; old servers omit the field.
+    #[serde(default)]
+    telemetry_context: Option<spacedeck::job_diagnostics::TelemetryContext>,
+    /// Additive bounded stderr tail; old servers omit both fields.
+    #[serde(default)]
+    stderr_tail: Option<String>,
+    #[serde(default)]
+    stderr_tail_truncated: bool,
     result_line: Option<String>,
     started_at: Option<String>,
     ended_at: Option<String>,
@@ -1159,6 +1206,7 @@ impl FleetOps for HttpOps {
                         manifest: row.manifest_id,
                         gang: row.gang_id,
                         status,
+                        liveness_error: row.liveness_error,
                     })
                 })
                 .collect::<Result<Vec<_>, OpsError>>()?;
@@ -1213,6 +1261,16 @@ impl FleetOps for HttpOps {
         Box::pin(self.request_run(host_set, command, cwd, env, None))
     }
 
+    fn run_with_explicit_environment<'a>(
+        &'a self,
+        host_set: &'a str,
+        command: &'a [String],
+        cwd: Option<&'a str>,
+        env: &'a spacedeck::env::SecretEnvironment,
+    ) -> OpsFuture<'a, Result<RunAnswer, OpsError>> {
+        Box::pin(self.request_run_with_explicit_environment(host_set, command, cwd, env, None))
+    }
+
     fn confirm_run<'a>(
         &'a self,
         host_set: &'a str,
@@ -1238,6 +1296,23 @@ impl FleetOps for HttpOps {
         plan_token: &'a str,
     ) -> OpsFuture<'a, Result<RunAnswer, OpsError>> {
         Box::pin(self.request_run(host_set, command, cwd, env, Some(plan_token)))
+    }
+
+    fn confirm_run_with_explicit_environment<'a>(
+        &'a self,
+        host_set: &'a str,
+        command: &'a [String],
+        cwd: Option<&'a str>,
+        env: &'a spacedeck::env::SecretEnvironment,
+        plan_token: &'a str,
+    ) -> OpsFuture<'a, Result<RunAnswer, OpsError>> {
+        Box::pin(self.request_run_with_explicit_environment(
+            host_set,
+            command,
+            cwd,
+            env,
+            Some(plan_token),
+        ))
     }
 
     fn cancel<'a>(
@@ -1268,7 +1343,7 @@ impl FleetOps for HttpOps {
         })
     }
 
-    fn free_slots(&self) -> OpsFuture<'_, Result<BTreeMap<String, u32>, OpsError>> {
+    fn free_slots(&self) -> OpsFuture<'_, Result<BTreeMap<String, CapacityRow>, OpsError>> {
         Box::pin(async move {
             let envelope: FreeEnvelope = Self::decode(self.get("/api/v1/free").await?, "free")?;
             let mut out = BTreeMap::new();
@@ -1278,7 +1353,13 @@ impl FleetOps for HttpOps {
                     // reporting one as free on the strength of not knowing is
                     // how a job gets placed onto a busy card.
                     FreeCandidateEnvelope::Free(candidate) => {
-                        out.insert(candidate.host, candidate.free);
+                        out.insert(
+                            candidate.host,
+                            CapacityRow {
+                                free: candidate.free,
+                                capacity_policy: candidate.capacity_policy,
+                            },
+                        );
                     }
                     FreeCandidateEnvelope::Unreachable(candidate) => {
                         let _ = (candidate.host, candidate.unreachable);
@@ -1398,6 +1479,7 @@ impl FleetOps for HttpOps {
                     _ => None,
                 },
                 status: status.to_string(),
+                liveness_error: report.liveness_error,
                 tag: report
                     .meta
                     .get("tag")
@@ -1421,6 +1503,9 @@ impl FleetOps for HttpOps {
                 extra,
                 events: report.events,
                 events_skipped: report.events_skipped,
+                telemetry_context: report.telemetry_context,
+                stderr_tail: report.stderr_tail,
+                stderr_tail_truncated: report.stderr_tail_truncated,
             })
         })
     }
@@ -1758,6 +1843,144 @@ mod tests {
     use super::*;
     use crate::ops::{GangWatchMember, GangWatchSpec, WatchControlId, WatchSpec};
     use reqwest::StatusCode;
+
+    #[test]
+    fn fleet_responses_preserve_measured_support_and_old_servers_remain_unknown() {
+        use spacedeck::capability::JobSupport;
+
+        let response = serde_json::json!({
+            "schema": "spacedeck/v1",
+            "ok": true,
+            "results": [
+                {"host": "old-server", "reachable": true, "slots": 4},
+                {"host": "supported", "reachable": true, "slots": 4,
+                 "job_support": "supported"},
+                {"host": "degraded", "reachable": true, "slots": 4,
+                 "job_support": "degraded"},
+                {"host": "unsupported", "reachable": true, "slots": 4,
+                 "job_support": "unsupported"},
+                {"host": "probe-failed", "reachable": true, "slots": 4,
+                 "job_support_error": "capability probe timed out"}
+            ],
+            "trends": {}
+        });
+        let envelope: FleetEnvelope = serde_json::from_value(response).unwrap();
+        assert_eq!(
+            envelope
+                .results
+                .iter()
+                .map(|row| row.job_support)
+                .collect::<Vec<_>>(),
+            vec![
+                None,
+                Some(JobSupport::Supported),
+                Some(JobSupport::Degraded),
+                Some(JobSupport::Unsupported),
+                None
+            ]
+        );
+        assert!(envelope.results[0].job_support_error.is_none());
+        let failed = &envelope.results[4];
+        assert_eq!(
+            failed.job_support_error.as_deref(),
+            Some("capability probe timed out")
+        );
+        assert!(failed.reachable);
+        assert!(failed.error.is_none());
+        assert_eq!(failed.slots, 4);
+    }
+
+    #[test]
+    fn fleet_responses_preserve_per_card_memory_and_decode_old_wire_values() {
+        use spacedeck::telemetry::GpuMemoryStatus;
+
+        let unsupported = serde_json::to_value(GpuMemoryStatus::Unsupported).unwrap();
+        let unknown = serde_json::to_value(GpuMemoryStatus::Unknown).unwrap();
+        let response = serde_json::json!({
+            "schema": "spacedeck/v1",
+            "ok": true,
+            "results": [{
+                "host": "dgx-queue-01",
+                "reachable": true,
+                "slots": 4,
+                "gpus": [
+                    {
+                        "index": 0,
+                        "name": "NVIDIA A100",
+                        "memory_total_mb": 8192,
+                        "memory_used_mb": 4096,
+                        "utilization_pct": 40,
+                        "temperature_c": 65
+                    },
+                    {
+                        "index": 1,
+                        "name": "NVIDIA GB10",
+                        "memory": unsupported,
+                        "utilization_pct": 0,
+                        "temperature_c": 28
+                    },
+                    {
+                        "index": 2,
+                        "name": "NVIDIA GB10",
+                        "memory_total_mb": 16384,
+                        "memory": unknown,
+                        "utilization_pct": 1,
+                        "temperature_c": 29
+                    }
+                ]
+            }],
+            "trends": {}
+        });
+        let envelope: FleetEnvelope = serde_json::from_value(response).unwrap();
+        let gpus = &envelope.results[0].gpus;
+        assert_eq!(gpus[0].memory, None, "old wire has no marker");
+        assert_eq!(
+            gpus[0].memory_status(),
+            GpuMemoryStatus::Supported,
+            "numeric old wire remains supported"
+        );
+        assert_eq!(gpus[1].memory_status(), GpuMemoryStatus::Unsupported);
+        assert_eq!(gpus[2].memory_status(), GpuMemoryStatus::Unknown);
+    }
+
+    #[test]
+    fn free_responses_carry_fresh_capacity_policy_and_old_wire_defaults() {
+        let response = serde_json::json!({
+            "candidates": [
+                {
+                    "host": "healthy",
+                    "free": 3,
+                    "capacity_policy": {
+                        "configured": 4,
+                        "effective": 4,
+                        "recovery": {
+                            "state": "healthy",
+                            "cards": [],
+                        }
+                    }
+                },
+                {"host": "old-server", "free": 1}
+            ]
+        });
+        let envelope: FreeEnvelope = serde_json::from_value(response).unwrap();
+        let FreeCandidateEnvelope::Free(healthy) = &envelope.candidates[0] else {
+            panic!("healthy free row decoded as unreachable");
+        };
+        assert_eq!(
+            healthy
+                .capacity_policy
+                .as_ref()
+                .map(|policy| policy.effective),
+            Some(4)
+        );
+        let FreeCandidateEnvelope::Free(old) = &envelope.candidates[1] else {
+            panic!("old free row decoded as unreachable");
+        };
+        assert!(
+            old.capacity_policy.is_none(),
+            "old wire must remain readable"
+        );
+    }
 
     /// A server that accepts the connection and never answers is a failure
     /// the cockpit hears about, not one it waits on forever.

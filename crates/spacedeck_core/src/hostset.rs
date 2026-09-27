@@ -498,10 +498,12 @@ fn fabricated(name: &str) -> Host {
     Host {
         name: name.to_owned(),
         addr: name.to_owned(),
+        local: false,
         peer_addr: None,
         tags: Vec::new(),
         gpus: 0,
         slots: 1,
+        slots_explicit: false,
         strict_gpu: false,
         path: None,
         state_root: None,
@@ -1245,6 +1247,7 @@ work = ["edge", "relay01"]
         )
         .unwrap_err();
         assert_eq!(error, HostSetError::TooManyHosts { count: 3, cap: 2 });
+        #[cfg(feature = "system")]
         assert_eq!(
             error.to_string(),
             crate::exec::ExecError::TooManyHosts { count: 3, cap: 2 }.to_string()

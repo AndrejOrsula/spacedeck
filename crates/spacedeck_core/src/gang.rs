@@ -37,7 +37,7 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 
 use crate::inventory::{Host, Limits};
-use crate::manifest::{JobSpec, Manifest};
+use crate::manifest::{JobPreview, JobSpec, Manifest};
 
 /// Maximum number of search states explored by the default admission API.
 ///
@@ -487,15 +487,7 @@ fn endpoint(addr: &str, port: u16) -> String {
 }
 
 fn endpoint_u32(addr: &str, port: u32) -> String {
-    let addr = addr
-        .strip_prefix('[')
-        .and_then(|value| value.strip_suffix(']'))
-        .unwrap_or(addr);
-    if addr.contains(':') {
-        format!("[{addr}]:{port}")
-    } else {
-        format!("{addr}:{port}")
-    }
+    format!("{}:{port}", crate::sync::bracket_ipv6(addr))
 }
 
 /// Extracts the host address from an endpoint produced by [`endpoint`].
@@ -524,10 +516,17 @@ fn endpoint_address(value: &str) -> &str {
 /// `edge` is refused, because it is exactly as likely to be an `~/.ssh/config`
 /// alias — which means nothing on another machine — as it is to be a resolvable
 /// hostname, and the failure mode of guessing wrong is a silent hang.
+///
+/// A local inventory host is different: its `addr` is retained only for SSH
+/// compatibility and may be a placeholder. It can participate in a gang only
+/// with an explicit, valid `peer_addr`.
 #[must_use]
 pub fn peer_address(host: &Host) -> Option<String> {
     if let Some(peer) = &host.peer_addr {
         return valid_peer_address(peer).then(|| peer.clone());
+    }
+    if host.local {
+        return None;
     }
     let addr = host.addr.trim();
     let looks_routable = addr.contains('.') || addr.contains(':');
@@ -685,6 +684,49 @@ impl GangPlan {
             on_worker_exit,
             ranks,
         })
+    }
+
+    /// Builds command-only previews for every merged rank without admission.
+    ///
+    /// Rank and role are known from the plan. Job identity, host and all
+    /// rendezvous values remain symbolic because they are supplied only when
+    /// a gang is minted and admitted. No inventory or target query is needed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::manifest::ManifestError`] when a merged rank has no
+    /// command or contains an invalid template.
+    pub fn command_previews(&self) -> Result<Vec<JobPreview>, crate::manifest::ManifestError> {
+        self.ranks
+            .iter()
+            .enumerate()
+            .map(|(index, rank)| {
+                let mut vars = BTreeMap::new();
+                for name in crate::manifest::BUILTIN_VARS {
+                    if *name != "tag" {
+                        vars.insert((*name).to_owned(), format!("{{{name}}}"));
+                    }
+                }
+                for name in crate::manifest::GANG_VARS {
+                    vars.insert((*name).to_owned(), format!("{{{name}}}"));
+                }
+                vars.insert("rank".to_owned(), rank.rank.to_string());
+                vars.insert("role".to_owned(), rank.role.to_string());
+
+                let command = crate::manifest::render_command_preview(&rank.job, &self.name, vars)?;
+                Ok(JobPreview {
+                    index,
+                    axes: BTreeMap::new(),
+                    slots: rank.slots,
+                    require: rank.require.clone(),
+                    rank: Some(rank.rank),
+                    command,
+                    brace_escapes: crate::manifest::command_uses_brace_escapes(
+                        rank.job.command.as_ref(),
+                    ),
+                })
+            })
+            .collect()
     }
 
     /// Places the gang, or explains why it cannot be placed.
@@ -1415,6 +1457,7 @@ fn merge(base: &JobSpec, over: &JobSpec) -> JobSpec {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::manifest::RenderedCommand;
 
     fn host(name: &str, tags: &[&str], peer: Option<&str>) -> Host {
         Host {
@@ -1424,6 +1467,8 @@ mod tests {
             tags: tags.iter().map(|t| (*t).to_owned()).collect(),
             gpus: 1,
             slots: 1,
+            slots_explicit: false,
+            local: false,
             strict_gpu: false,
             path: None,
             state_root: None,
@@ -1477,6 +1522,118 @@ command = ["python", "learner.py"]
             panic!("expected argv")
         };
         assert_eq!(argv, vec!["python", "learner.py"]);
+    }
+
+    #[test]
+    fn command_previews_merge_rank_overrides_and_keep_admission_facts_symbolic() {
+        let text = r#"
+[manifest]
+name = "preview-gang"
+kind = "gang"
+on = "@all"
+workers = 2
+require = ["gpu"]
+
+[job]
+command = ["train", "--rank", "{rank}", "--role", "{role}", "--world", "{world_size}", "--local", "{local_rank}", "--host", "{host}", "--id", "{job_id}", "--coord", "{coord_addr}"]
+env = { SECRET = "never in preview" }
+slots_per_job = 2
+
+[rank.0]
+slots_per_job = 0
+command = ["learner", "--rank", "{rank}", "--role", "{role}", "{{.ID}}"]
+"#;
+        let plan = GangPlan::from_manifest(&Manifest::from_toml(text).unwrap()).unwrap();
+        let previews = plan.command_previews().unwrap();
+        assert_eq!(previews.len(), 2);
+        assert_eq!(previews[0].rank, Some(0));
+        assert_eq!(previews[0].slots, 0);
+        assert_eq!(previews[0].require, vec!["gpu"]);
+        assert!(previews[0].brace_escapes);
+        assert_eq!(previews[1].rank, Some(1));
+        assert_eq!(previews[1].slots, 2);
+        assert!(!previews[1].brace_escapes);
+
+        let RenderedCommand::Argv(rank0) = &previews[0].command else {
+            panic!("expected rank 0 argv preview");
+        };
+        assert_eq!(
+            rank0,
+            &["learner", "--rank", "0", "--role", "coordinator", "{.ID}"]
+        );
+
+        let RenderedCommand::Argv(rank1) = &previews[1].command else {
+            panic!("expected rank 1 argv preview");
+        };
+        assert_eq!(rank1[0], "train");
+        assert_eq!(rank1[2], "1");
+        assert_eq!(rank1[4], "worker");
+        assert_eq!(rank1[6], "{world_size}");
+        assert_eq!(rank1[8], "{local_rank}");
+        assert_eq!(rank1[10], "{host}");
+        assert_eq!(rank1[12], "{job_id}");
+        assert_eq!(rank1[14], "{coord_addr}");
+
+        let json = serde_json::to_value(&previews[1]).unwrap();
+        assert!(json.get("env").is_none());
+        assert!(!json.to_string().contains("never in preview"));
+        assert!(json["rank"].is_number());
+    }
+
+    #[test]
+    fn rank_private_env_is_omitted_from_previews_and_redacted_at_render() {
+        let text = r#"
+[manifest]
+name = "private-rank-env"
+kind = "gang"
+on = "@all"
+workers = 1
+
+[job]
+command = ["run"]
+
+[rank.0]
+env = { TOKEN = "super-secret{" }
+"#;
+        let plan = GangPlan::from_manifest(&Manifest::from_toml(text).unwrap()).unwrap();
+        assert_eq!(plan.command_previews().unwrap().len(), 1);
+
+        let error = crate::manifest::render_job(&plan.ranks[0].job, &plan.name, BTreeMap::new())
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(matches!(
+            error,
+            crate::manifest::ManifestError::UnbalancedBrace { .. }
+        ));
+        assert!(message.contains("env.TOKEN"), "{message}");
+        assert!(!message.contains("super-secret"), "{message}");
+    }
+
+    #[test]
+    fn rank_private_unknown_placeholder_is_redacted_at_render() {
+        let text = r#"
+[manifest]
+name = "private-rank-env"
+kind = "gang"
+on = "@all"
+workers = 1
+
+[job]
+command = ["run"]
+
+[rank.0]
+env = { TOKEN = "{super-secret-placeholder}" }
+"#;
+        let plan = GangPlan::from_manifest(&Manifest::from_toml(text).unwrap()).unwrap();
+        let error = crate::manifest::render_job(&plan.ranks[0].job, &plan.name, BTreeMap::new())
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(matches!(
+            error,
+            crate::manifest::ManifestError::UnknownVariable { .. }
+        ));
+        assert!(message.contains("env.TOKEN"), "{message}");
+        assert!(!message.contains("super-secret-placeholder"), "{message}");
     }
 
     #[test]
@@ -1682,6 +1839,28 @@ command = ["python", "learner.py"]
             peer_address(&host("x", &[], Some("192.0.2.1"))).as_deref(),
             Some("192.0.2.1")
         );
+    }
+
+    #[test]
+    fn a_local_host_never_infers_a_gang_peer_from_its_addr_placeholder() {
+        let mut local = host("local", &[], None);
+        local.local = true;
+        local.addr = "127.0.0.1".to_owned();
+        assert_eq!(peer_address(&local), None);
+
+        local.addr = "local-placeholder".to_owned();
+        assert_eq!(peer_address(&local), None);
+    }
+
+    #[test]
+    fn a_local_host_accepts_only_an_explicit_valid_gang_peer() {
+        let local = host("local", &[], Some("192.0.2.10"));
+        let mut local = local;
+        local.local = true;
+        assert_eq!(peer_address(&local).as_deref(), Some("192.0.2.10"));
+
+        local.peer_addr = Some("bad peer".to_owned());
+        assert_eq!(peer_address(&local), None);
     }
 
     #[test]

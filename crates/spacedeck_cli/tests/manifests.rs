@@ -5,7 +5,26 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
+
+static FIXTURE_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+fn fixture_dir(kind: &str) -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "spacedeck-manifests-{kind}-{}-{}",
+        std::process::id(),
+        FIXTURE_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+fn fixture_path() -> std::ffi::OsString {
+    let mut paths = vec![PathBuf::from("/tmp/spacedeck-features-btnzcb8y/bin")];
+    if let Some(path) = std::env::var_os("PATH") {
+        paths.extend(std::env::split_paths(&path));
+    }
+    std::env::join_paths(paths).expect("fixture PATH")
+}
 
 /// A fleet with the three shapes the manifests ask for: a GPU workstation, four
 /// aarch64 accelerators, and three archive machines with no GPU anywhere near
@@ -41,11 +60,24 @@ slots = 1
 direction = "push"
 sources = ["~/src/example-project"]
 to = "@all:~/src/example-project"
+mkpath = true
 
 [sync.pull-logs]
 direction = "pull"
 from = "@all:~/runs"
 into = "~/fleet/logs/{host}"
+
+[sync.plan-private]
+direction = "push"
+sources = ["/etc/hostname"]
+to = "@all:~/private-target"
+rsync_args = ["--rsh", "PRIVATE_OPTION_VALUE"]
+
+[sync.plan-mkpath]
+direction = "push"
+sources = ["/etc/hostname"]
+to = "@all:~/nested-target"
+mkpath = true
 "#;
 
 fn config_path() -> &'static PathBuf {
@@ -70,15 +102,23 @@ fn manifest(name: &str) -> PathBuf {
 /// Plans a manifest with `--json`, against the fixture fleet and a disposable
 /// state directory.
 fn plan(name: &str, extra: &[&str]) -> serde_json::Value {
-    let dir =
-        std::env::temp_dir().join(format!("spacedeck-manifests-state-{}", std::process::id()));
+    let dir = fixture_dir("state");
     std::fs::create_dir_all(&dir).unwrap();
+    for name in ["home", "config", "cache", "tmp", "state"] {
+        std::fs::create_dir_all(dir.join(name)).unwrap();
+    }
+    let state = dir.join("state");
     let path = manifest(name);
     let mut args = vec!["--json", "submit", "--plan", path.to_str().unwrap()];
     args.extend_from_slice(extra);
     let out: Output = Command::new(env!("CARGO_BIN_EXE_spacedeck"))
         .env("SPACEDECK_CONFIG", config_path())
-        .env("XDG_STATE_HOME", &dir)
+        .env("HOME", dir.join("home"))
+        .env("XDG_STATE_HOME", &state)
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("XDG_CACHE_HOME", dir.join("cache"))
+        .env("TMPDIR", dir.join("tmp"))
+        .env("PATH", fixture_path())
         .args(&args)
         .output()
         .expect("failed to run the spacedeck binary");
@@ -88,7 +128,40 @@ fn plan(name: &str, extra: &[&str]) -> serde_json::Value {
         "planning {name} failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    serde_json::from_slice(&out.stdout).expect("the plan is not JSON")
+    let body = serde_json::from_slice(&out.stdout).expect("the plan is not JSON");
+    let _ = std::fs::remove_dir_all(&dir);
+    body
+}
+
+fn transfer_plan(args: &[&str], paths: &[String]) -> serde_json::Value {
+    let dir = fixture_dir("transfer");
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["home", "config", "cache", "tmp", "state"] {
+        std::fs::create_dir_all(dir.join(name)).unwrap();
+    }
+    let state = dir.join("state");
+    let config = config_path();
+    let out: Output = Command::new(env!("CARGO_BIN_EXE_spacedeck"))
+        .env("SPACEDECK_CONFIG", config)
+        .env("HOME", dir.join("home"))
+        .env("XDG_STATE_HOME", &state)
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("XDG_CACHE_HOME", dir.join("cache"))
+        .env("TMPDIR", dir.join("tmp"))
+        .env("PATH", fixture_path())
+        .args(args)
+        .args(paths)
+        .output()
+        .expect("failed to run the spacedeck binary");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "transfer planning failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body = serde_json::from_slice(&out.stdout).expect("the transfer plan is not JSON");
+    let _ = std::fs::remove_dir_all(&dir);
+    body
 }
 
 fn candidates(plan: &serde_json::Value) -> Vec<String> {
@@ -119,6 +192,78 @@ fn the_seed_sweep_plans_five_seeds_by_three_algorithms_onto_the_gpu_hosts() {
     );
     assert_eq!(plan["sync_after"], serde_json::json!(["pull-logs"]));
     assert_eq!(plan["unknown_sync_profiles"], serde_json::json!([]));
+
+    let command = jobs
+        .iter()
+        .find(|job| job["axes"]["seed"] == "0" && job["axes"]["algo"] == "ppo")
+        .expect("seed 0 ppo point");
+    assert_eq!(
+        command["command"],
+        serde_json::json!([
+            "./train",
+            "run",
+            "--config",
+            "configs/ppo.toml",
+            "--seed",
+            "0",
+            "--run-dir",
+            "~/runs/seed-sweep/{job_id}"
+        ])
+    );
+    assert!(
+        command.get("cwd").is_none(),
+        "cwd is private projection data"
+    );
+    assert!(
+        command.get("env").is_none(),
+        "env is private projection data"
+    );
+}
+
+#[test]
+fn copy_mkpath_and_named_profile_plans_expose_the_effective_boolean() {
+    let source = fixture_dir("transfer-source");
+    std::fs::write(&source, "payload").unwrap();
+    let one_off = transfer_plan(
+        &["--json", "copy", "--plan", "--mkpath"],
+        &[
+            "edge".to_owned(),
+            source.to_string_lossy().into_owned(),
+            "~/nested/destination".to_owned(),
+        ],
+    );
+    assert!(one_off["mkpath"].as_bool().is_some_and(|value| value));
+    assert!(one_off["transfers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|transfer| transfer["mkpath"].as_bool().is_some_and(|value| value)));
+
+    let named = transfer_plan(&["--json", "sync", "push-code", "--plan"], &[]);
+    assert!(named["mkpath"].as_bool().is_some_and(|value| value));
+
+    let private = transfer_plan(&["--json", "sync", "plan-private", "--plan"], &[]);
+    let private_transfer = &private["transfers"][0];
+    assert_eq!(private_transfer["argv_redacted"], serde_json::json!(true));
+    assert!(!private_transfer["argv"]
+        .to_string()
+        .contains("PRIVATE_OPTION_VALUE"));
+
+    let mkpath = transfer_plan(&["--json", "sync", "plan-mkpath", "--plan"], &[]);
+    assert!(!mkpath["transfers"][0]["argv"]
+        .to_string()
+        .contains("--rsync-path"));
+
+    let fetch = transfer_plan(
+        &["--json", "fetch", "--plan"],
+        &[
+            "edge".to_owned(),
+            "~/remote/payload".to_owned(),
+            "./local".to_owned(),
+        ],
+    );
+    assert!(!fetch["mkpath"].as_bool().unwrap_or(true));
+    let _ = std::fs::remove_file(source);
 }
 
 #[test]

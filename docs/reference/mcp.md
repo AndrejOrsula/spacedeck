@@ -84,8 +84,8 @@ Every refusal carries a `code` from `errors.md`. An argument that does not deser
 | [`copy`](#copy) | mutating | Send local files to a host set, without a profile. |
 | [`doctor`](#doctor) | read-only | Why this machine cannot do what it is being asked to do. |
 | [`fetch`](#fetch) | mutating | Bring a path back from each host, without a profile. |
-| [`fleet_status`](#fleet_status) | read-only | Per-host reachability, load, memory, disk and GPU snapshot. |
-| [`free_slots`](#free_slots) | read-only | Placement candidates: hosts and how many capacity slots each has free. |
+| [`fleet_status`](#fleet_status) | read-only | Per-host reachability, load, memory, disk, GPU and measured job-support snapshot. |
+| [`free_slots`](#free_slots) | read-only | Placement candidates: hosts and how many effective capacity slots each has free. |
 | [`gpus_idle`](#gpus_idle) | read-only | The GPUs the telemetry ring saw idle for a whole window. |
 | [`history`](#history) | read-only | What was run against this fleet, newest first. |
 | [`job_cancel`](#job_cancel) | mutating | Stop a job, killing its whole process group. |
@@ -146,6 +146,7 @@ move exactly as a written profile's would.
 | `destination` | `string` | yes | The destination directory on each host. |
 | `exclude` | `array of string` | no | Patterns to skip, as `rsync` spells them. |
 | `hosts` | `string` | yes | Host-set expression: where the files go. |
+| `mkpath` | `boolean` | no | Create missing remote destination parents before a push.  The mode is opt-in and is part of the approval binding. Omitted wire values remain the historical `false` default. |
 | `plan` | `boolean` | no | Preview and mint a confirmation token without transferring files. |
 | `plan_token` | `string` | no | A token from a previous call's plan. |
 | `sources` | `array of string` | yes | Local paths to send. |
@@ -158,9 +159,11 @@ Answers one of these shapes:
 | `confirmation_required` | `boolean` | Always true: it is what distinguishes this from the answer. |
 | `expires_at` | `integer` | Unix seconds after which the token is refused. |
 | `hosts` | `array of string` | Every host the call would reach. |
+| `jobs` | `array of object` | Safe command-only previews for submit and remaining resume work. Empty for operations without a manifest command projection. The core projection excludes environment values, working directories and raw manifest text. |
+| `liveness_errors` | `array of object` | Liveness diagnostics found while preparing a resume plan. Absent for ordinary plans and when every retained job had definite liveness. |
 | `next_step` | `string` | What to do with the token. |
 | `plan_token` | `string` | The one-shot token that authorises the same call again. |
-| `summary` | `string` | What would happen, in a sentence a person reads. |
+| `summary` | `string` | Safe human-readable operation preview; sync includes per-host transfer lines. |
 
 | Field | Type | What it holds |
 |-------|------|---------------|
@@ -218,9 +221,11 @@ Answers one of these shapes:
 | `confirmation_required` | `boolean` | Always true: it is what distinguishes this from the answer. |
 | `expires_at` | `integer` | Unix seconds after which the token is refused. |
 | `hosts` | `array of string` | Every host the call would reach. |
+| `jobs` | `array of object` | Safe command-only previews for submit and remaining resume work. Empty for operations without a manifest command projection. The core projection excludes environment values, working directories and raw manifest text. |
+| `liveness_errors` | `array of object` | Liveness diagnostics found while preparing a resume plan. Absent for ordinary plans and when every retained job had definite liveness. |
 | `next_step` | `string` | What to do with the token. |
 | `plan_token` | `string` | The one-shot token that authorises the same call again. |
-| `summary` | `string` | What would happen, in a sentence a person reads. |
+| `summary` | `string` | Safe human-readable operation preview; sync includes per-host transfer lines. |
 
 | Field | Type | What it holds |
 |-------|------|---------------|
@@ -231,7 +236,12 @@ Answers one of these shapes:
 
 ### `fleet_status`
 
-Per-host reachability, load, memory, disk and GPU snapshot.
+Per-host reachability, load, memory, disk, GPU and measured job-support
+snapshot. Each GPU may carry an optional `memory` marker with
+`supported`, `unsupported` or `unknown`; its numeric memory fields stay
+unchanged. A successful capability probe reports `supported`,
+`degraded` or `unsupported`; a failed or timed-out probe keeps the
+telemetry row and reports the uncertainty in `job_support_error`.
 
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
@@ -242,16 +252,20 @@ Answers:
 
 | Field | Type | What it holds |
 |-------|------|---------------|
-| `hosts` | `array of object` | One sample per host, in inventory order. |
+| `hosts` | `array of object` | One sample per host, in inventory order. Each GPU may carry an optional `memory` marker (`supported`, `unsupported` or `unknown`) beside its unchanged numeric memory fields; `unknown` preserves an unreadable or malformed sample without turning it into zero. A sample may also carry the fresh GPU-recovery capacity policy, including its effective slots and any warning. |
 | `schema` | `string` | The contract version. |
 | `trends` | `object` | The last few activity points per host, as the cockpit draws them. |
 
 ### `free_slots`
 
-Placement candidates: hosts and how many capacity slots each has free.
+Placement candidates: hosts and how many effective capacity slots each
+has free. Reachable rows preserve the fresh GPU-recovery policy and any
+warning beside that count.
 Named for capacity rather than GPUs, so it answers a fleet with none.
 Occupancy is read from the hosts, not remembered here, so a
-second operator's jobs are visible.
+second operator's jobs are visible. Recovery uncertainty remains a
+reachable `Free` row with its policy diagnostic; it is not rewritten as
+`Unreachable`.
 
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
@@ -346,9 +360,11 @@ Answers one of these shapes:
 | `confirmation_required` | `boolean` | Always true: it is what distinguishes this from the answer. |
 | `expires_at` | `integer` | Unix seconds after which the token is refused. |
 | `hosts` | `array of string` | Every host the call would reach. |
+| `jobs` | `array of object` | Safe command-only previews for submit and remaining resume work. Empty for operations without a manifest command projection. The core projection excludes environment values, working directories and raw manifest text. |
+| `liveness_errors` | `array of object` | Liveness diagnostics found while preparing a resume plan. Absent for ordinary plans and when every retained job had definite liveness. |
 | `next_step` | `string` | What to do with the token. |
 | `plan_token` | `string` | The one-shot token that authorises the same call again. |
-| `summary` | `string` | What would happen, in a sentence a person reads. |
+| `summary` | `string` | Safe human-readable operation preview; sync includes per-host transfer lines. |
 
 | Field | Type | What it holds |
 |-------|------|---------------|
@@ -403,7 +419,7 @@ Answers one of these shapes:
 | Field | Type | What it holds |
 |-------|------|---------------|
 | `gang_id` | `string` | The gang asked about. |
-| `ranks` | `array of object` | Every rank found, by rank. |
+| `ranks` | `array of object` | Every rank found, by rank. A row may carry `liveness_error` when the target preserved its state but could not establish process liveness. |
 | `schema` | `string` | The contract version. |
 | `supervision` | `string` | Always `unsupervised` from this face: supervision is a property of a live client, and a conversation ends. |
 | `unreachable` | `integer` | How many hosts could not be polled, so `ranks` may be missing some. Always present, as on the manifest and active answers: a gang of four with two ranks listed beside a nonzero count is "could not look", not a gang that lost two ranks. |
@@ -411,7 +427,7 @@ Answers one of these shapes:
 
 | Field | Type | What it holds |
 |-------|------|---------------|
-| `jobs` | `array of object` | Every job of it that any host still knows about. |
+| `jobs` | `array of object` | Every job of it that any host still knows about. A row may carry `liveness_error` when the target preserved its state but could not establish process liveness. |
 | `manifest_id` | `string` | The manifest asked about. |
 | `schema` | `string` | The contract version. |
 | `unreachable` | `integer` | How many hosts could not be read completely, so `jobs` may be missing some. A count, as `GET /api/v1/jobs` carries: an empty `jobs` beside a nonzero count is "could not look", not "none". |
@@ -426,15 +442,19 @@ Answers one of these shapes:
 | `events_skipped` | `integer` | Journal lines nothing could read: not JSON, not an event, or written for another job. Absent when zero. |
 | `host` | `string` | The host holding it. |
 | `job_id` | `string` | The job asked about. |
+| `liveness_error` | `string` | Why the target could not establish liveness for this job, when known. The diagnostic is observational. Terminal records and valid boot boundaries remain authoritative. |
 | `meta` | `object` | What the target recorded about it at launch. |
 | `result_line` | `string` | The last non-empty line of its stdout, by the ecosystem's convention. |
 | `schema` | `string` | The contract version. |
 | `started_at` | `string` | When it started, as the supervisor wrote it. |
 | `status` | `string` | Its lifecycle state. |
+| `stderr_tail` | `string` | At most 20 logical lines and 4 KiB from the job's stderr. Absent when unavailable; an empty string is a readable empty log. |
+| `stderr_tail_truncated` | `boolean` | Whether source bytes or complete lines were omitted from the tail. |
+| `telemetry_context` | `object` | Historical observations from this server's ring, not job resource attribution. |
 
 | Field | Type | What it holds |
 |-------|------|---------------|
-| `active` | `array of object` | Every job every reachable host is running. |
+| `active` | `array of object` | Every job every reachable host is running. A row may carry `liveness_error` when the target preserved its state but could not establish process liveness. |
 | `code` | `string` | `unreachable` when the listing reached no host; absent otherwise. With it the tool result is `isError`, and the listing fields stay beside it. |
 | `error` | `string` | Why the listing is not an answer, when `code` is set. |
 | `ok` | `boolean` | False when the listing reached no host at all. |
@@ -609,9 +629,11 @@ Answers:
 | `confirmation_required` | `boolean` | Always true: it is what distinguishes this from the answer. |
 | `expires_at` | `integer` | Unix seconds after which the token is refused. |
 | `hosts` | `array of string` | Every host the call would reach. |
+| `jobs` | `array of object` | Safe command-only previews for submit and remaining resume work. Empty for operations without a manifest command projection. The core projection excludes environment values, working directories and raw manifest text. |
+| `liveness_errors` | `array of object` | Liveness diagnostics found while preparing a resume plan. Absent for ordinary plans and when every retained job had definite liveness. |
 | `next_step` | `string` | What to do with the token. |
 | `plan_token` | `string` | The one-shot token that authorises the same call again. |
-| `summary` | `string` | What would happen, in a sentence a person reads. |
+| `summary` | `string` | Safe human-readable operation preview; sync includes per-host transfer lines. |
 
 ### `resume`
 
@@ -642,9 +664,11 @@ Answers:
 | `confirmation_required` | `boolean` | Always true: it is what distinguishes this from the answer. |
 | `expires_at` | `integer` | Unix seconds after which the token is refused. |
 | `hosts` | `array of string` | Every host the call would reach. |
+| `jobs` | `array of object` | Safe command-only previews for submit and remaining resume work. Empty for operations without a manifest command projection. The core projection excludes environment values, working directories and raw manifest text. |
+| `liveness_errors` | `array of object` | Liveness diagnostics found while preparing a resume plan. Absent for ordinary plans and when every retained job had definite liveness. |
 | `next_step` | `string` | What to do with the token. |
 | `plan_token` | `string` | The one-shot token that authorises the same call again. |
-| `summary` | `string` | What would happen, in a sentence a person reads. |
+| `summary` | `string` | Safe human-readable operation preview; sync includes per-host transfer lines. |
 
 ### `run`
 
@@ -670,9 +694,11 @@ Answers one of these shapes:
 | `confirmation_required` | `boolean` | Always true: it is what distinguishes this from the answer. |
 | `expires_at` | `integer` | Unix seconds after which the token is refused. |
 | `hosts` | `array of string` | Every host the call would reach. |
+| `jobs` | `array of object` | Safe command-only previews for submit and remaining resume work. Empty for operations without a manifest command projection. The core projection excludes environment values, working directories and raw manifest text. |
+| `liveness_errors` | `array of object` | Liveness diagnostics found while preparing a resume plan. Absent for ordinary plans and when every retained job had definite liveness. |
 | `next_step` | `string` | What to do with the token. |
 | `plan_token` | `string` | The one-shot token that authorises the same call again. |
-| `summary` | `string` | What would happen, in a sentence a person reads. |
+| `summary` | `string` | Safe human-readable operation preview; sync includes per-host transfer lines. |
 
 | Field | Type | What it holds |
 |-------|------|---------------|
@@ -705,9 +731,11 @@ Answers:
 | `confirmation_required` | `boolean` | Always true: it is what distinguishes this from the answer. |
 | `expires_at` | `integer` | Unix seconds after which the token is refused. |
 | `hosts` | `array of string` | Every host the call would reach. |
+| `jobs` | `array of object` | Safe command-only previews for submit and remaining resume work. Empty for operations without a manifest command projection. The core projection excludes environment values, working directories and raw manifest text. |
+| `liveness_errors` | `array of object` | Liveness diagnostics found while preparing a resume plan. Absent for ordinary plans and when every retained job had definite liveness. |
 | `next_step` | `string` | What to do with the token. |
 | `plan_token` | `string` | The one-shot token that authorises the same call again. |
-| `summary` | `string` | What would happen, in a sentence a person reads. |
+| `summary` | `string` | Safe human-readable operation preview; sync includes per-host transfer lines. |
 
 ### `sync`
 
@@ -728,9 +756,11 @@ Answers one of these shapes:
 | `confirmation_required` | `boolean` | Always true: it is what distinguishes this from the answer. |
 | `expires_at` | `integer` | Unix seconds after which the token is refused. |
 | `hosts` | `array of string` | Every host the call would reach. |
+| `jobs` | `array of object` | Safe command-only previews for submit and remaining resume work. Empty for operations without a manifest command projection. The core projection excludes environment values, working directories and raw manifest text. |
+| `liveness_errors` | `array of object` | Liveness diagnostics found while preparing a resume plan. Absent for ordinary plans and when every retained job had definite liveness. |
 | `next_step` | `string` | What to do with the token. |
 | `plan_token` | `string` | The one-shot token that authorises the same call again. |
-| `summary` | `string` | What would happen, in a sentence a person reads. |
+| `summary` | `string` | Safe human-readable operation preview; sync includes per-host transfer lines. |
 
 | Field | Type | What it holds |
 |-------|------|---------------|
@@ -758,6 +788,7 @@ Answers:
 |-------|------|---------------|
 | `direction` | `string` | `push` or `pull`. |
 | `hosts` | `array of string` | The resolved selected hosts, after an optional narrowing. |
+| `mkpath` | `boolean` | Whether the profile opts into creating missing remote destination parents. Pull profiles retain their historical local-parent behavior. |
 | `profile` | `string` | The profile. |
 | `schema` | `string` | The contract version. |
 | `transfers` | `array of object` | One planned transfer per host. |
@@ -786,9 +817,11 @@ Answers one of these shapes:
 | `confirmation_required` | `boolean` | Always true: it is what distinguishes this from the answer. |
 | `expires_at` | `integer` | Unix seconds after which the token is refused. |
 | `hosts` | `array of string` | Every host the call would reach. |
+| `jobs` | `array of object` | Safe command-only previews for submit and remaining resume work. Empty for operations without a manifest command projection. The core projection excludes environment values, working directories and raw manifest text. |
+| `liveness_errors` | `array of object` | Liveness diagnostics found while preparing a resume plan. Absent for ordinary plans and when every retained job had definite liveness. |
 | `next_step` | `string` | What to do with the token. |
 | `plan_token` | `string` | The one-shot token that authorises the same call again. |
-| `summary` | `string` | What would happen, in a sentence a person reads. |
+| `summary` | `string` | Safe human-readable operation preview; sync includes per-host transfer lines. |
 
 | Field | Type | What it holds |
 |-------|------|---------------|
@@ -851,9 +884,11 @@ Answers one of these shapes:
 | `confirmation_required` | `boolean` | Always true: it is what distinguishes this from the answer. |
 | `expires_at` | `integer` | Unix seconds after which the token is refused. |
 | `hosts` | `array of string` | Every host the call would reach. |
+| `jobs` | `array of object` | Safe command-only previews for submit and remaining resume work. Empty for operations without a manifest command projection. The core projection excludes environment values, working directories and raw manifest text. |
+| `liveness_errors` | `array of object` | Liveness diagnostics found while preparing a resume plan. Absent for ordinary plans and when every retained job had definite liveness. |
 | `next_step` | `string` | What to do with the token. |
 | `plan_token` | `string` | The one-shot token that authorises the same call again. |
-| `summary` | `string` | What would happen, in a sentence a person reads. |
+| `summary` | `string` | Safe human-readable operation preview; sync includes per-host transfer lines. |
 
 | Field | Type | What it holds |
 |-------|------|---------------|
@@ -945,9 +980,11 @@ Answers one of these shapes:
 | `confirmation_required` | `boolean` | Always true: it is what distinguishes this from the answer. |
 | `expires_at` | `integer` | Unix seconds after which the token is refused. |
 | `hosts` | `array of string` | Every host the call would reach. |
+| `jobs` | `array of object` | Safe command-only previews for submit and remaining resume work. Empty for operations without a manifest command projection. The core projection excludes environment values, working directories and raw manifest text. |
+| `liveness_errors` | `array of object` | Liveness diagnostics found while preparing a resume plan. Absent for ordinary plans and when every retained job had definite liveness. |
 | `next_step` | `string` | What to do with the token. |
 | `plan_token` | `string` | The one-shot token that authorises the same call again. |
-| `summary` | `string` | What would happen, in a sentence a person reads. |
+| `summary` | `string` | Safe human-readable operation preview; sync includes per-host transfer lines. |
 
 | Field | Type | What it holds |
 |-------|------|---------------|
@@ -978,9 +1015,11 @@ Answers one of these shapes:
 | `confirmation_required` | `boolean` | Always true: it is what distinguishes this from the answer. |
 | `expires_at` | `integer` | Unix seconds after which the token is refused. |
 | `hosts` | `array of string` | Every host the call would reach. |
+| `jobs` | `array of object` | Safe command-only previews for submit and remaining resume work. Empty for operations without a manifest command projection. The core projection excludes environment values, working directories and raw manifest text. |
+| `liveness_errors` | `array of object` | Liveness diagnostics found while preparing a resume plan. Absent for ordinary plans and when every retained job had definite liveness. |
 | `next_step` | `string` | What to do with the token. |
 | `plan_token` | `string` | The one-shot token that authorises the same call again. |
-| `summary` | `string` | What would happen, in a sentence a person reads. |
+| `summary` | `string` | Safe human-readable operation preview; sync includes per-host transfer lines. |
 
 | Field | Type | What it holds |
 |-------|------|---------------|
@@ -1036,9 +1075,11 @@ Answers one of these shapes:
 | `confirmation_required` | `boolean` | Always true: it is what distinguishes this from the answer. |
 | `expires_at` | `integer` | Unix seconds after which the token is refused. |
 | `hosts` | `array of string` | Every host the call would reach. |
+| `jobs` | `array of object` | Safe command-only previews for submit and remaining resume work. Empty for operations without a manifest command projection. The core projection excludes environment values, working directories and raw manifest text. |
+| `liveness_errors` | `array of object` | Liveness diagnostics found while preparing a resume plan. Absent for ordinary plans and when every retained job had definite liveness. |
 | `next_step` | `string` | What to do with the token. |
 | `plan_token` | `string` | The one-shot token that authorises the same call again. |
-| `summary` | `string` | What would happen, in a sentence a person reads. |
+| `summary` | `string` | Safe human-readable operation preview; sync includes per-host transfer lines. |
 
 | Field | Type | What it holds |
 |-------|------|---------------|
@@ -1065,8 +1106,8 @@ Read with `resources/read`; listed by `resources/list` from the same table.
 | URI | Type | What it holds |
 |-----|------|---------------|
 | `spacedeck://schema` | `application/json` | Every verb of the `spacedeck` binary with its arguments, flags and defaults; which of the two machine-readable shapes each prints and the JSON Schema of those shapes; the exit codes; one example per verb. The same document `spacedeck schema` prints and `GET /api/v1/schema` serves. |
-| `spacedeck://fleet/status` | `application/json` | Per-host reachability, load, memory, disk and GPU snapshot of every host not tagged `no-exec` — what `fleet_status` answers. Subscribed, it updates when a host's reachability changes. |
-| `spacedeck://jobs` | `application/json` | Every job in the active index of every host, with its status — what `job_status` answers with no arguments. Subscribed, it updates when a job reaches a terminal state. |
+| `spacedeck://fleet/status` | `application/json` | Per-host reachability, measured job support, load, memory, disk and GPU snapshot of every host not tagged `no-exec` — what `fleet_status` answers. Subscribed, it updates when a host's reachability changes. |
+| `spacedeck://jobs` | `application/json` | Every job in the active index of every host, with its status — what `job_status` answers with no arguments. Subscribed, it updates when a job reaches a terminal state or its liveness diagnostic changes. |
 
 Templates, read by filling the placeholder:
 

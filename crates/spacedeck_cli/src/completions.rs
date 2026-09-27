@@ -1,81 +1,318 @@
-//! `spacedeck completions <shell>`: the tab-completion script for a shell.
+//! Shell completion generation for the spacedeck command.
 //!
-//! Two halves, for two reasons.
-//!
-//! The **static** half is generated from the `clap` command tree, so it knows
-//! every subcommand and every flag and cannot drift from them — adding a flag
-//! adds its completion. That is most of the typing saved: twenty-two
-//! subcommands, each with its own options.
-//!
-//! The **dynamic** half is the part a generated script cannot know, because it
-//! is not in the command tree at all. `--on` takes a host-set expression whose
-//! valid values live in the user's `config.toml`, and `sync` takes a profile
-//! name from the same file. Those are precisely the arguments nobody
-//! remembers, and they change when the inventory changes rather than when
-//! spacedeck does. So the overlay asks the binary at completion time
-//! (`config sets`, `config profiles`) instead of baking anything in.
-//!
-//! The overlay is fish-only, and that is a limit rather than an oversight.
-//! Fish completions are a list of independent `complete` lines, so an extra one
-//! composes with the generated script by being appended to it. Bash and zsh
-//! generate a single function that dispatches on position, and adding a case to
-//! it means either patching generated text or shipping a second function that
-//! shadows the first — both of which break the moment the generator's output
-//! changes shape. A wrong completion is worse than an absent one, so the other
-//! shells get the static half and are told so.
+//! The static part comes from the clap command tree. Fish also gets a small
+//! dynamic overlay for inventory values and the command line after run.
+//! Inventory values are read at completion time because they belong to the
+//! user's configuration, not to the binary.
 
-use std::io;
+use std::{fmt::Write as _, io};
 
-/// Writes the completion script for `shell` to stdout.
+/// Writes the completion script for the requested shell to stdout.
 pub fn emit(command: &mut clap::Command, shell: clap_complete::Shell) {
     let name = command.get_name().to_string();
     clap_complete::generate(shell, command, &name, &mut io::stdout());
 
     if shell == clap_complete::Shell::Fish {
-        print!("{}", fish_overlay(&name));
+        print!("{}", fish_overlay(command, &name));
     } else {
-        // On stderr, because stdout is being redirected into a completion file.
-        // The module doc above says the other shells "are told so", and until
-        // this existed they were not: the script simply had no `--on` or `sync`
-        // completions and nothing said why.
         eprintln!(
-            "{name}: {shell} gets the static half only. `--on` and `sync` \
+            "{name}: {shell} gets the static half only. --on and sync \
              complete from config.toml under fish, which composes extra \
-             `complete` lines; bash and zsh generate one dispatching function \
+             complete lines; bash and zsh generate one dispatching function \
              that cannot be extended without patching generated text."
         );
     }
 }
 
-/// The fish lines that complete what the command tree cannot describe.
+/// Fish lines for values that the command tree cannot describe.
 ///
-/// `2>/dev/null` on both: a completion attempt on a machine with no inventory
-/// yet must offer nothing, not print an onboarding message into the middle of
-/// the user's prompt.
-fn fish_overlay(name: &str) -> String {
+/// Fish's generated script uses a positional-token helper. That helper counts
+/// values as tokens, so a value-taking option before a host set shifts the
+/// position. These helpers use clap-derived option metadata with fish's
+/// argparse stop-nonoption mode: options and their values are consumed, then
+/// the first ordinary positional is the boundary.
+fn fish_overlay(command: &mut clap::Command, name: &str) -> String {
+    command.build();
+    let function_name = name.replace('-', "_");
+    let root_optspecs = fish_optspecs(command, None);
+    let root_optspec_function = format!("__fish_{function_name}_completion_optspecs");
+    let mut overlay = String::from("\n");
+
+    overlay.push_str(
+        "# --- values that live in config.toml rather than in the command tree ---\n\
+         # Asked of the binary at completion time, so an inventory change is\n\
+         # completable immediately and without regenerating this script.\n",
+    );
+    let _ = writeln!(
+        overlay,
+        "complete -c {name} -l on -x -a \"({name} config sets 2>/dev/null)\""
+    );
+    overlay.push_str(&fish_optspec_function(
+        &root_optspec_function,
+        &root_optspecs,
+    ));
+
+    let mut set_commands = Vec::new();
+    let mut path = Vec::new();
+    collect_set_commands(command, &mut path, &mut set_commands);
+    for (path, leaf, function_suffix) in set_commands {
+        let optspec_function = format!("__fish_{function_name}_{function_suffix}_optspecs");
+        overlay.push_str(&fish_optspec_function(
+            &optspec_function,
+            &fish_optspecs(command, Some(leaf)),
+        ));
+
+        let predicate = format!("__fish_{function_name}_{function_suffix}_set_position");
+        overlay.push_str(&fish_set_position_function(
+            &predicate,
+            &root_optspec_function,
+            &optspec_function,
+            &path,
+        ));
+        let _ = writeln!(
+            overlay,
+            "complete -c {name} -n \"{predicate}\" -f -a \"({name} config sets 2>/dev/null)\""
+        );
+    }
+
+    if let Some(run) = command.find_subcommand("run") {
+        let run_optspec_function = format!("__fish_{function_name}_run_optspecs");
+        overlay.push_str(&fish_optspec_function(
+            &run_optspec_function,
+            &fish_optspecs(command, Some(run)),
+        ));
+
+        let run_has_set = format!("__fish_{function_name}_run_has_set");
+        overlay.push_str(&fish_run_has_set_function(
+            &run_has_set,
+            &root_optspec_function,
+            &run_optspec_function,
+        ));
+        let run_context = format!("__fish_{function_name}_run_context");
+        overlay.push_str(&fish_run_context_function(
+            &run_context,
+            &root_optspec_function,
+        ));
+
+        let run_command = format!("__fish_{function_name}_run_command");
+        overlay.push_str(&fish_run_command_function(
+            &run_command,
+            &root_optspec_function,
+            &run_optspec_function,
+        ));
+        let _ = writeln!(
+            overlay,
+            "complete -c {name} -n \"{run_context}; and not {run_has_set}\" -f -a \"({name} config sets 2>/dev/null)\""
+        );
+        let _ = writeln!(
+            overlay,
+            "complete -c {name} -n \"{run_has_set}\" -x -a \"({run_command})\""
+        );
+    }
+
+    let _ = writeln!(
+        overlay,
+        "complete -c {name} -n \"__fish_seen_subcommand_from sync\" -f \
+         -a \"({name} config profiles 2>/dev/null)\""
+    );
+    overlay
+}
+
+/// Returns fish argparse option specs for a command.
+///
+/// None selects root global options. A leaf adds its local options to those
+/// globals. The source of truth remains clap, so a new value flag is consumed
+/// by completion without a second list to maintain.
+fn fish_optspecs(root: &clap::Command, leaf: Option<&clap::Command>) -> Vec<String> {
+    let mut specs = Vec::new();
+    if let Some(leaf) = leaf {
+        for argument in leaf
+            .get_arguments()
+            .filter(|argument| !argument.is_positional() && !argument.is_global_set())
+        {
+            push_fish_optspec(&mut specs, argument);
+        }
+    }
+    for argument in root
+        .get_arguments()
+        .filter(|argument| !argument.is_positional() && argument.is_global_set())
+    {
+        push_fish_optspec(&mut specs, argument);
+    }
+    specs
+}
+
+fn push_fish_optspec(specs: &mut Vec<String>, argument: &clap::Arg) {
+    let value_suffix = if argument
+        .get_num_args()
+        .is_some_and(|range| range.takes_values())
+    {
+        "="
+    } else {
+        ""
+    };
+    let spec = match (argument.get_short(), argument.get_long()) {
+        (Some(short), Some(long)) => format!("{short}/{long}{value_suffix}"),
+        (None, Some(long)) => format!("{long}{value_suffix}"),
+        (Some(short), None) => format!("{short}{value_suffix}"),
+        (None, None) => return,
+    };
+    if !specs.contains(&spec) {
+        specs.push(spec);
+    }
+}
+
+fn fish_optspec_function(function_name: &str, specs: &[String]) -> String {
+    let specs = specs
+        .iter()
+        .map(|spec| fish_single_quote(spec))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("function {function_name}\n    string join \\n {specs}\nend\n\n")
+}
+
+fn fish_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))
+}
+
+/// Finds leaves whose first positional is the host-set argument.
+fn collect_set_commands<'a>(
+    root: &'a clap::Command,
+    path: &mut Vec<String>,
+    commands: &mut Vec<(Vec<String>, &'a clap::Command, String)>,
+) {
+    for command in root
+        .get_subcommands()
+        .filter(|command| !command.is_hide_set())
+    {
+        path.push(command.get_name().to_owned());
+        if command
+            .get_positionals()
+            .next()
+            .is_some_and(|argument| argument.get_id() == "set")
+        {
+            let suffix = path
+                .iter()
+                .map(|part| part.replace('-', "_"))
+                .collect::<Vec<_>>()
+                .join("_");
+            commands.push((path.clone(), command, suffix));
+        }
+        collect_set_commands(command, path, commands);
+        path.pop();
+    }
+}
+
+fn fish_set_position_function(
+    function_name: &str,
+    root_optspec_function: &str,
+    leaf_optspec_function: &str,
+    path: &[String],
+) -> String {
+    let mut path_checks = String::new();
+    for part in path {
+        let _ = writeln!(
+            path_checks,
+            "    test \"$words[1]\" = {}\n    or return 1\n    set -e words[1]",
+            fish_single_quote(part)
+        );
+    }
     format!(
-        "\n\
-         # --- values that live in config.toml rather than in the command tree ---\n\
-         # Asked of the binary at completion time, so a host added to the\n\
-         # inventory is completable immediately and without regenerating this.\n\
-         complete -c {name} -l on -x -a \"({name} config sets 2>/dev/null)\"\n\
-         # The same values as the first word of the verbs that take one there.\n\
-         # `__fish_is_nth_token` counts tokens that do not start with `-`, so a\n\
-         # flag that takes a value (`--timeout 30s`) written before the set\n\
-         # puts the count off by one and the offer is files instead of sets —\n\
-         # a missed completion, never a wrong one.\n\
-         complete -c {name} -n \"__fish_seen_subcommand_from run status gpus ping jobs sessions; \
-         and __fish_is_nth_token 2\" -f -a \"({name} config sets 2>/dev/null)\"\n\
-         complete -c {name} -n \"__fish_seen_subcommand_from hosts; and __fish_is_nth_token 3\" \
-         -f -a \"({name} config sets 2>/dev/null)\"\n\
-         # After the set, `run` takes a command line, so it completes as one:\n\
-         # `run @work git che<Tab>` offers git's branches, as it would after\n\
-         # `sudo` or `ssh host`. Three tokens are skipped: the binary, the\n\
-         # verb, the set.\n\
-         complete -c {name} -n \"__fish_seen_subcommand_from run; and not __fish_is_nth_token 2\" \
-         -x -a \"(__fish_complete_subcommand --fcs-skip=3)\"\n\
-         complete -c {name} -n \"__fish_seen_subcommand_from sync\" -f \
-         -a \"({name} config profiles 2>/dev/null)\"\n"
+        "function {function_name}\n\
+         set -l words (commandline -opc)\n\
+         test (count $words) -gt 0\n\
+         or return 1\n\
+         set -e words[1]\n\
+         argparse -s ({root_optspec_function}) -- $words 2>/dev/null\n\
+         or return 1\n\
+         set -l words $argv\n\
+         {path_checks}\
+         argparse -s ({leaf_optspec_function}) -- $words 2>/dev/null\n\
+         or return 1\n\
+         set -q _flag_on\n\
+         and return 1\n\
+         test (count $argv) -eq 0\n\
+         end\n\n"
+    )
+}
+
+fn fish_run_has_set_function(
+    function_name: &str,
+    root_optspec_function: &str,
+    run_optspec_function: &str,
+) -> String {
+    format!(
+        "function {function_name}\n\
+         set -l words (commandline -opc)\n\
+         test (count $words) -gt 0\n\
+         or return 1\n\
+         set -e words[1]\n\
+         argparse -s ({root_optspec_function}) -- $words 2>/dev/null\n\
+         or return 1\n\
+         set -l words $argv\n\
+         test \"$words[1]\" = 'run'\n\
+         or return 1\n\
+         set -e words[1]\n\
+         argparse -s ({run_optspec_function}) -- $words 2>/dev/null\n\
+         or return 1\n\
+         set -q _flag_on\n\
+         and return 0\n\
+         test (count $argv) -gt 0\n\
+         end\n\n"
+    )
+}
+
+fn fish_run_context_function(function_name: &str, root_optspec_function: &str) -> String {
+    format!(
+        "function {function_name}\n\
+         set -l words (commandline -opc)\n\
+         test (count $words) -gt 0\n\
+         or return 1\n\
+         set -e words[1]\n\
+         argparse -s ({root_optspec_function}) -- $words 2>/dev/null\n\
+         or return 1\n\
+         set -l words $argv\n\
+         test \"$words[1]\" = 'run'\n\
+         end\n\n"
+    )
+}
+
+fn fish_run_command_function(
+    function_name: &str,
+    root_optspec_function: &str,
+    run_optspec_function: &str,
+) -> String {
+    format!(
+        "function {function_name}\n\
+         set -l words (commandline -opc)\n\
+         test (count $words) -gt 0\n\
+         or return 1\n\
+         set -e words[1]\n\
+         argparse -s ({root_optspec_function}) -- $words 2>/dev/null\n\
+         or return 1\n\
+         set -l words $argv\n\
+         test \"$words[1]\" = 'run'\n\
+         or return 1\n\
+         set -e words[1]\n\
+         argparse -s ({run_optspec_function}) -- $words 2>/dev/null\n\
+         or return 1\n\
+         if not set -q _flag_on\n\
+             test (count $argv) -gt 0\n\
+             or return 1\n\
+             set -e argv[1]\n\
+         end\n\
+         set -l words $argv\n\
+         argparse -s ({run_optspec_function}) -- $words 2>/dev/null\n\
+         or return 1\n\
+         set -l words $argv\n\
+         set -l current (commandline -ct)\n\
+         test (count $current) -gt 0\n\
+         and set -a words $current\n\
+         or set -a words ''\n\
+         set -l escaped (string escape -- $words)\n\
+         set -l command (string join ' ' -- $escaped)\n\
+         complete -C \"$command\"\n\
+         end\n\n"
     )
 }
 
@@ -83,20 +320,26 @@ fn fish_overlay(name: &str) -> String {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use clap::CommandFactory as _;
 
     #[test]
-    fn the_fish_overlay_completes_the_two_arguments_a_generated_script_cannot() {
-        let overlay = fish_overlay("spacedeck");
+    fn the_fish_overlay_uses_generated_argument_metadata() {
+        let mut command = crate::Cli::command();
+        let overlay = fish_overlay(&mut command, "spacedeck");
         assert!(overlay.contains("spacedeck config sets"), "{overlay}");
         assert!(overlay.contains("spacedeck config profiles"), "{overlay}");
-        // A completion that prints an error into the prompt is worse than one
-        // that offers nothing.
-        assert_eq!(overlay.matches("2>/dev/null").count(), 4, "{overlay}");
-        // The command after the set completes as a command line, the way it
-        // does after `sudo`, and it skips exactly the binary, the verb and the
-        // set.
         assert!(
-            overlay.contains("__fish_complete_subcommand --fcs-skip=3"),
+            overlay.contains("cwd=") && overlay.contains("timeout=") && overlay.contains("env="),
+            "{overlay}"
+        );
+        assert!(!overlay.contains("__fish_is_nth_token"), "{overlay}");
+        assert!(!overlay.contains("--fcs-skip="), "{overlay}");
+        assert!(
+            overlay.contains("run_context; and not __fish_spacedeck_run_has_set"),
+            "{overlay}"
+        );
+        assert!(
+            overlay.contains("__fish_spacedeck_run_command"),
             "{overlay}"
         );
     }

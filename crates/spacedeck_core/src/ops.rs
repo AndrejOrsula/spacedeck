@@ -339,6 +339,23 @@ pub struct GangWatchMember {
     pub rank: Option<u32>,
 }
 
+/// The retained gang membership facts used while re-adopting a stored gang.
+///
+/// Unlike a watch snapshot, a resume must preserve the distinction between a
+/// complete admitted world and a partial observation so the face can return
+/// its existing partial-resume refusal. The member metadata is still checked
+/// with the same rules as a watch before that distinction is reported.
+#[cfg(feature = "system")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GangResumeMembers {
+    /// Validated retained members, ordered by rank.
+    pub members: Vec<GangWatchMember>,
+    /// The admitted world size stored with every member.
+    pub world_size: u32,
+    /// A bounded ascending sample of ranks absent from the admitted world.
+    pub missing_ranks: Vec<u32>,
+}
+
 /// A typed response from watch admission/start.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1273,6 +1290,73 @@ pub async fn ping_all(
     crate::fanout::buffered(pending, max_concurrent).await
 }
 
+/// A telemetry sample enriched with the host's measured detached-job support.
+///
+/// Telemetry and capability facts have different failure meanings. A
+/// capability probe that fails or times out leaves `reachable`, `error` and
+/// `slots` exactly as telemetry reported them; only the additive
+/// `job_support_error` becomes set. Successful probes, including a measured
+/// `Unsupported` result caused by a missing machine identity, are cached by
+/// [`crate::jobs::JobClient`] and become `job_support`.
+///
+/// Capability reads use the same bounded host fan-out as telemetry and preserve
+/// input order. The deadline covers the complete cached read, including a
+/// wait on another caller's per-host cold-probe turnstile. Zero keeps the
+/// documented unbounded behavior.
+#[cfg(feature = "system")]
+pub async fn fleet_samples(
+    client: &crate::jobs::JobClient<'_>,
+    sampler: &crate::telemetry::Sampler,
+    hosts: &[crate::Host],
+    concurrency: usize,
+    deadline: std::time::Duration,
+) -> Vec<crate::telemetry::HostSample> {
+    let mut telemetry_samples = sampler.sample(client.transport(), hosts, concurrency).await;
+    let mut pending = Vec::with_capacity(hosts.len());
+    for host in hosts {
+        pending.push(async {
+            let capabilities = client.capabilities(host);
+            let result = if deadline.is_zero() {
+                capabilities.await.map_err(|error| error.to_string())
+            } else {
+                match tokio::time::timeout(deadline, capabilities).await {
+                    Ok(result) => result.map_err(|error| error.to_string()),
+                    Err(_) => Err(format!(
+                        "capability probe timed out after {}",
+                        display_duration(deadline)
+                    )),
+                }
+            };
+            result.map(|capabilities| capabilities.job_support())
+        });
+    }
+    let supports = crate::fanout::buffered(pending, concurrency).await;
+
+    for (sample, support) in telemetry_samples.iter_mut().zip(supports) {
+        match support {
+            Ok(support) => {
+                sample.job_support = Some(support);
+                sample.job_support_error = None;
+            }
+            Err(error) => {
+                sample.job_support = None;
+                sample.job_support_error = Some(error);
+            }
+        }
+    }
+    telemetry_samples
+}
+
+#[cfg(feature = "system")]
+fn display_duration(duration: std::time::Duration) -> String {
+    let millis = duration.as_millis();
+    if millis.is_multiple_of(1000) {
+        format!("{}s", millis / 1000)
+    } else {
+        format!("{millis}ms")
+    }
+}
+
 /// What one host has free, as the host itself reports it.
 #[cfg(feature = "system")]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1331,15 +1415,17 @@ pub async fn capacity(
 #[cfg(all(test, feature = "system", target_os = "linux"))]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
     use std::time::Duration;
 
     use super::{
-        capacity, locate_job, locate_session, lookup_job, ping, ping_all, sessions, FleetErrorKind,
-        JobLookup,
+        capacity, fleet_samples, locate_job, locate_session, lookup_job, ping, ping_all, sessions,
+        FleetErrorKind, JobLookup,
     };
+    use crate::capability::JobSupport;
+    use crate::telemetry::Sampler;
     use crate::transport::LocalTransport;
 
     fn host(name: &str, slots: u32) -> crate::Host {
@@ -1349,10 +1435,12 @@ mod tests {
         crate::Host {
             name: name.to_owned(),
             addr: name.to_owned(),
+            local: false,
             peer_addr: None,
             tags: Vec::new(),
             gpus: 0,
             slots,
+            slots_explicit: true,
             strict_gpu: false,
             path: None,
             state_root: Some(root.to_string_lossy().into_owned()),
@@ -1365,6 +1453,16 @@ mod tests {
         probed: Mutex<HashSet<String>>,
         active: AtomicUsize,
         peak: AtomicUsize,
+    }
+
+    struct ActiveGuard<'a> {
+        counter: &'a AtomicUsize,
+    }
+
+    impl Drop for ActiveGuard<'_> {
+        fn drop(&mut self) {
+            self.counter.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 
     impl crate::transport::Transport for LookupConcurrencyTransport {
@@ -1381,9 +1479,12 @@ mod tests {
             let is_probe = self.probed.lock().unwrap().insert(host_name.clone());
             let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
             self.peak.fetch_max(active, Ordering::SeqCst);
+            let guard = ActiveGuard {
+                counter: &self.active,
+            };
             Box::pin(async move {
+                let _guard = guard;
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                self.active.fetch_sub(1, Ordering::SeqCst);
                 let stdout = if is_probe {
                     format!(
                         "uname=Linux x86_64\nhost={host_name}\nsh=yes\nsetsid=yes\n\
@@ -1391,7 +1492,7 @@ mod tests {
                          boot_id=boot-{host_name}\npath=/usr/bin:/bin\nhome=/tmp\n"
                     )
                 } else {
-                    "boot_id\tboot\n".to_owned()
+                    "boot_id\tboot\npoll_complete\t0\n".to_owned()
                 };
                 Ok(crate::transport::ExecOutcome {
                     exit: Some(0),
@@ -1401,6 +1502,259 @@ mod tests {
                 })
             })
         }
+    }
+
+    #[derive(Debug, Default)]
+    struct FleetTransport {
+        calls: Mutex<HashMap<String, usize>>,
+        active: AtomicUsize,
+        peak: AtomicUsize,
+    }
+
+    impl crate::transport::Transport for FleetTransport {
+        fn exec<'a>(
+            &'a self,
+            host: &'a crate::Host,
+            _command: &'a str,
+            _stdin: Option<&'a [u8]>,
+        ) -> crate::transport::BoxFuture<
+            'a,
+            Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
+        > {
+            let host_name = host.name.clone();
+            let call = {
+                let mut calls = self.calls.lock().unwrap();
+                let call = calls.entry(host_name.clone()).or_default();
+                let current = *call;
+                *call += 1;
+                current
+            };
+            let pending = host_name == "timeout" && call == 1;
+            let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(active, Ordering::SeqCst);
+            let guard = ActiveGuard {
+                counter: &self.active,
+            };
+            Box::pin(async move {
+                let _guard = guard;
+                if pending {
+                    std::future::pending::<()>().await;
+                }
+                if host_name == "failed" && call == 1 {
+                    return Err(crate::transport::TransportError::Unreachable {
+                        host: host_name,
+                        message: "capability unavailable".to_owned(),
+                    });
+                }
+                let machine_id = if host_name == "no-id" {
+                    String::new()
+                } else {
+                    format!("machine-{host_name}")
+                };
+                Ok(crate::transport::ExecOutcome {
+                    exit: Some(0),
+                    stdout: format!(
+                        "uname=Linux x86_64\nhost={host_name}\nsh=yes\nsetsid=yes\n\
+                         setsid_wait=yes\nbase64=-d\nproc=yes\nmachine_id={machine_id}\n\
+                         boot_id=boot-{host_name}\npath=/usr/bin:/bin\nhome=/tmp\n\
+                         uptime=1\nload=0.1 0.2 0.3\n"
+                    ),
+                    stderr: String::new(),
+                    truncated: false,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn fleet_samples_keep_order_and_separate_capability_uncertainty() {
+        let transport = FleetTransport::default();
+        let client = crate::jobs::JobClient::new(&transport);
+        let sampler = Sampler::new(Duration::from_secs(60)).with_deadline(Duration::from_secs(1));
+        let hosts = [
+            host("supported", 4),
+            host("no-id", 4),
+            host("failed", 4),
+            host("timeout", 4),
+        ];
+
+        let result = fleet_samples(&client, &sampler, &hosts, 2, Duration::from_millis(50)).await;
+
+        assert_eq!(
+            result
+                .iter()
+                .map(|sample| sample.host.as_str())
+                .collect::<Vec<_>>(),
+            ["supported", "no-id", "failed", "timeout"]
+        );
+        assert_eq!(result[0].job_support, Some(JobSupport::Supported));
+        assert_eq!(result[1].job_support, Some(JobSupport::Unsupported));
+        assert_eq!(result[2].job_support, None);
+        assert!(result[2]
+            .job_support_error
+            .as_deref()
+            .is_some_and(|error| error.contains("capability unavailable")));
+        assert_eq!(result[3].job_support, None);
+        assert!(result[3]
+            .job_support_error
+            .as_deref()
+            .is_some_and(|error| error.contains("timed out")));
+        for sample in &result {
+            assert!(sample.reachable);
+            assert_eq!(sample.error, None);
+            assert_eq!(sample.slots, 4);
+        }
+        assert!(transport.peak.load(Ordering::SeqCst) <= 2);
+        assert_eq!(transport.active.load(Ordering::SeqCst), 0);
+    }
+
+    #[derive(Debug)]
+    struct HeldCapabilityTransport {
+        calls: AtomicUsize,
+        active: AtomicUsize,
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        held_call: usize,
+    }
+
+    impl HeldCapabilityTransport {
+        fn new(held_call: usize) -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                active: AtomicUsize::new(0),
+                started: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+                held_call,
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl crate::transport::Transport for HeldCapabilityTransport {
+        fn exec<'a>(
+            &'a self,
+            host: &'a crate::Host,
+            _command: &'a str,
+            _stdin: Option<&'a [u8]>,
+        ) -> crate::transport::BoxFuture<
+            'a,
+            Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
+        > {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            self.active.fetch_add(1, Ordering::SeqCst);
+            let guard = ActiveGuard {
+                counter: &self.active,
+            };
+            let held = call == self.held_call;
+            let host_name = host.name.clone();
+            Box::pin(async move {
+                let _guard = guard;
+                if held {
+                    self.started.notify_one();
+                    self.release.notified().await;
+                }
+                Ok(crate::transport::ExecOutcome {
+                    exit: Some(0),
+                    stdout: format!(
+                        "uname=Linux x86_64\nhost={host_name}\nsh=yes\nsetsid=yes\n\
+                         setsid_wait=yes\nbase64=-d\nproc=yes\nmachine_id=machine-{host_name}\n\
+                         boot_id=boot-{host_name}\npath=/usr/bin:/bin\nhome=/tmp\n\
+                         uptime=1\nload=0.1 0.2 0.3\n"
+                    ),
+                    stderr: String::new(),
+                    truncated: false,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn fleet_deadline_covers_a_shared_cold_probe_and_reuses_owner_result() {
+        let transport = HeldCapabilityTransport::new(0);
+        let owner = crate::jobs::JobClient::new(&transport);
+        let target = host("held", 4);
+        let owner_probe = owner.capabilities(&target);
+        tokio::pin!(owner_probe);
+        tokio::select! {
+            result = &mut owner_probe => panic!("owner probe completed early: {result:?}"),
+            () = transport.started.notified() => {}
+        }
+
+        let follower = crate::jobs::JobClient::with_contexts(&transport, owner.contexts());
+        let sampler = Sampler::new(Duration::ZERO).with_deadline(Duration::from_secs(1));
+        let result = fleet_samples(
+            &follower,
+            &sampler,
+            std::slice::from_ref(&target),
+            1,
+            Duration::from_millis(50),
+        )
+        .await;
+        assert_eq!(result[0].job_support, None);
+        assert!(result[0]
+            .job_support_error
+            .as_deref()
+            .is_some_and(|error| error.contains("timed out")));
+        assert!(result[0].reachable);
+        assert_eq!(result[0].error, None);
+        assert_eq!(result[0].slots, target.slots);
+        assert_eq!(
+            transport.calls(),
+            2,
+            "the waiter must not start a duplicate probe"
+        );
+
+        transport.release.notify_waiters();
+        let capabilities = owner_probe.await.expect("owner probe");
+        assert_eq!(capabilities.job_support(), JobSupport::Supported);
+        assert_eq!(transport.active.load(Ordering::SeqCst), 0);
+
+        let sampler = Sampler::new(Duration::ZERO).with_deadline(Duration::from_secs(1));
+        let result = fleet_samples(
+            &follower,
+            &sampler,
+            std::slice::from_ref(&target),
+            1,
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(result[0].job_support, Some(JobSupport::Supported));
+        assert_eq!(result[0].job_support_error, None);
+        assert_eq!(
+            transport.calls(),
+            3,
+            "the eventual read must reuse the owner cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn fleet_zero_deadline_waits_for_a_delayed_capability_probe() {
+        let transport = HeldCapabilityTransport::new(1);
+        let client = crate::jobs::JobClient::new(&transport);
+        let sampler = Sampler::new(Duration::ZERO).with_deadline(Duration::from_secs(1));
+        let target = host("delayed", 4);
+        let fleet = fleet_samples(
+            &client,
+            &sampler,
+            std::slice::from_ref(&target),
+            1,
+            Duration::ZERO,
+        );
+        tokio::pin!(fleet);
+        tokio::select! {
+            result = &mut fleet => panic!("zero deadline returned before delayed probe: {result:?}"),
+            () = transport.started.notified() => {}
+        }
+
+        transport.release.notify_waiters();
+        let result = fleet.await;
+        assert_eq!(result[0].job_support, Some(JobSupport::Supported));
+        assert_eq!(result[0].job_support_error, None);
+        assert_eq!(transport.calls(), 2);
+        assert_eq!(transport.active.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -1939,6 +2293,9 @@ pub struct JobLocation<'h> {
     pub host: &'h crate::Host,
     /// Its status as that host reconciles it against its own boot id.
     pub status: crate::job::JobStatus,
+    /// Why process liveness could not be proven for this observation, when
+    /// the target supplied a complete uncertain poll.
+    pub liveness_error: Option<String>,
 }
 
 /// Maximum number of individual failures retained by one job lookup.
@@ -2135,6 +2492,7 @@ pub async fn lookup_job<'h>(
                         found = Some(JobLocation {
                             host,
                             status: observation.reconcile(&report.boot_id),
+                            liveness_error: observation.liveness_error.clone(),
                         });
                     }
                 }
@@ -2547,11 +2905,11 @@ fn missing_rank_sample(
 
 #[cfg(feature = "system")]
 #[allow(clippy::too_many_lines)]
-fn validate_gang_snapshot_members(
+fn collect_gang_resume_members(
     gang_id: &str,
     plan: &crate::gang::GangPlan,
     records: Vec<(String, crate::job::JobMeta, crate::job::JobStatus)>,
-) -> Result<Vec<GangWatchMember>, GangWatchError> {
+) -> Result<GangResumeMembers, GangWatchError> {
     if records.is_empty() {
         return Err(GangWatchError::EmptyMembership {
             gang_id: gang_id.to_owned(),
@@ -2649,19 +3007,66 @@ fn validate_gang_snapshot_members(
             "no admitted world_size was available",
         ));
     };
-    let expected = usize::try_from(world_size).unwrap_or(usize::MAX);
-    if by_rank.len() != expected {
-        let missing = missing_rank_sample(world_size, &by_rank);
+    let missing_ranks = missing_rank_sample(world_size, &by_rank);
+    Ok(GangResumeMembers {
+        members: by_rank.into_values().collect(),
+        world_size,
+        missing_ranks,
+    })
+}
+
+/// Validates retained gang records while preserving an incomplete admission
+/// for the caller's partial-resume refusal.
+///
+/// Every returned member has a checked optional gang id, source host, rank,
+/// job id and admitted world size. The admitted world size is elastic within
+/// the plan's quorum; [`GangResumeMembers::missing_ranks`] is empty only when
+/// the observed ranks prove the complete admitted world.
+///
+/// # Errors
+///
+/// Returns [`GangWatchError::EmptyMembership`] for an empty record set or
+/// [`GangWatchError::MembershipUncertain`] for malformed, conflicting or
+/// otherwise unsafe metadata.
+#[cfg(feature = "system")]
+pub fn validate_gang_resume_members(
+    gang_id: &str,
+    plan: &crate::gang::GangPlan,
+    records: Vec<(String, crate::job::JobMeta, crate::job::JobStatus)>,
+) -> Result<GangResumeMembers, GangWatchError> {
+    collect_gang_resume_members(gang_id, plan, records)
+}
+
+/// Validates a complete retained gang snapshot for supervision.
+///
+/// This is the strict watch form of [`validate_gang_resume_members`]: an
+/// incomplete admitted world is rejected rather than returned to a caller
+/// that might mistake it for a smaller gang.
+///
+/// # Errors
+///
+/// Returns [`GangWatchError::EmptyMembership`] for an empty record set or
+/// [`GangWatchError::MembershipUncertain`] for incomplete or malformed
+/// membership metadata.
+#[cfg(feature = "system")]
+pub fn validate_gang_snapshot_members(
+    gang_id: &str,
+    plan: &crate::gang::GangPlan,
+    records: Vec<(String, crate::job::JobMeta, crate::job::JobStatus)>,
+) -> Result<Vec<GangWatchMember>, GangWatchError> {
+    let validated = collect_gang_resume_members(gang_id, plan, records)?;
+    if !validated.missing_ranks.is_empty() {
         return Err(uncertain_membership(
             gang_id,
             format!(
-                "observed {} member(s) for admitted world_size {}; missing rank(s) sample (up to {MISSING_RANK_SAMPLE_LIMIT}) {missing:?}",
-                by_rank.len(),
-                world_size
+                "observed {} member(s) for admitted world_size {}; missing rank(s) sample (up to {MISSING_RANK_SAMPLE_LIMIT}) {:?}",
+                validated.members.len(),
+                validated.world_size,
+                validated.missing_ranks
             ),
         ));
     }
-    Ok(by_rank.into_values().collect())
+    Ok(validated.members)
 }
 
 /// Reads the stored gang manifest and member records needed for approval.

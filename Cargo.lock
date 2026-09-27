@@ -3402,14 +3402,14 @@ dependencies = [
 
 [[package]]
 name = "spacedeck"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "spacedeck_core",
 ]
 
 [[package]]
 name = "spacedeck_cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "clap_complete",
@@ -3427,11 +3427,12 @@ dependencies = [
 
 [[package]]
 name = "spacedeck_cockpit"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "critical-section",
  "futures",
  "ratzilla",
+ "serde_json",
  "spacedeck",
  "spacedeck_tui",
  "wasm-bindgen",
@@ -3442,13 +3443,14 @@ dependencies = [
 
 [[package]]
 name = "spacedeck_core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "futures",
  "hmac",
  "notify",
  "russh",
+ "rustix",
  "schemars",
  "serde",
  "serde_json",
@@ -3462,7 +3464,7 @@ dependencies = [
 
 [[package]]
 name = "spacedeck_dev"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "rmcp",
@@ -3478,7 +3480,7 @@ dependencies = [
 
 [[package]]
 name = "spacedeck_server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "futures",
@@ -3500,7 +3502,7 @@ dependencies = [
 
 [[package]]
 name = "spacedeck_tui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "base64 0.23.1",

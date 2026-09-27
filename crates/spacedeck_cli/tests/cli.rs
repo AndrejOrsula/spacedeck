@@ -73,7 +73,12 @@ fn state_dir() -> &'static PathBuf {
 
 fn spacedeck(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_spacedeck"))
+        .env("HOME", state_dir())
+        .env("TMPDIR", state_dir())
         .env("SPACEDECK_CONFIG", config_path())
+        .env("XDG_CONFIG_HOME", state_dir().join("config"))
+        .env("XDG_CACHE_HOME", state_dir().join("cache"))
+        .env("XDG_DATA_HOME", state_dir().join("data"))
         .env("XDG_STATE_HOME", state_dir())
         .args(args)
         .output()
@@ -362,7 +367,12 @@ fn a_script_file_is_sent_as_the_payload_and_the_plan_shows_it() {
 fn a_script_can_come_from_standard_input() {
     use std::io::Write as _;
     let mut child = Command::new(env!("CARGO_BIN_EXE_spacedeck"))
+        .env("HOME", state_dir())
+        .env("TMPDIR", state_dir())
         .env("SPACEDECK_CONFIG", config_path())
+        .env("XDG_CONFIG_HOME", state_dir().join("config"))
+        .env("XDG_CACHE_HOME", state_dir().join("cache"))
+        .env("XDG_DATA_HOME", state_dir().join("data"))
         .env("XDG_STATE_HOME", state_dir())
         .args(["run", "--plan", "--script", "-", "@work"])
         .stdin(std::process::Stdio::piped())
@@ -452,6 +462,26 @@ fn ping_reports_unreachability_in_its_exit_code() {
         Some(3),
         "all hosts unreachable must be exit 3, got {:?}",
         out.status.code()
+    );
+}
+
+#[test]
+fn ping_human_answers_put_unreachable_rows_on_stdout() {
+    let out = spacedeck(&["ping", "--on", "ghost1"]);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let answer = stdout(&out);
+    let narration = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        answer.contains("ghost1: could not reach"),
+        "the unreachable row and reason are the query answer: {answer}"
+    );
+    assert!(
+        !narration.contains("could not reach"),
+        "ping's unreachable row must not be narration: {narration}"
+    );
+    assert!(
+        narration.contains("1 host(s): 0 ok, 0 failed, 1 unreachable"),
+        "the summary remains narration: {narration}"
     );
 }
 
@@ -662,6 +692,53 @@ fn config_init_answers_json_with_an_envelope() {
 }
 
 #[test]
+fn config_init_write_puts_the_written_path_on_stdout() {
+    let dir = scratch("config-write");
+    let config = dir.join("config.toml");
+    let ssh = dir.join("ssh_config");
+    std::fs::write(&ssh, "Host edge\n  HostName edge.example\n").unwrap();
+    let config_arg = config.to_str().unwrap();
+    let ssh_arg = ssh.to_str().unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_spacedeck"))
+        .env("HOME", &dir)
+        .env("TMPDIR", &dir)
+        .env("SPACEDECK_CONFIG", config_path())
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("XDG_CACHE_HOME", dir.join("cache"))
+        .env("XDG_DATA_HOME", dir.join("data"))
+        .env("XDG_STATE_HOME", &dir)
+        .args([
+            "--config",
+            config_arg,
+            "config",
+            "init",
+            "--write",
+            "--ssh-config",
+            ssh_arg,
+        ])
+        .output()
+        .expect("failed to run config init");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let answer = stdout(&out);
+    assert!(
+        answer.contains(&format!("spacedeck: wrote {}", config.display())),
+        "the completed write is the answer: {answer}"
+    );
+    let narration = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        narration.contains("spacedeck: proposed"),
+        "the proposal summary is narration: {narration}"
+    );
+    assert!(
+        !narration.contains("spacedeck: wrote"),
+        "the completed write is not narration: {narration}"
+    );
+    assert!(std::fs::read_to_string(&config).unwrap().contains("edge"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn config_init_never_imports_a_wildcard_as_a_grant() {
     // Its own directory, so it cannot collide with another test's fixture.
     let dir = std::env::temp_dir().join(format!(
@@ -722,7 +799,8 @@ fn revoking_a_token_that_does_not_exist_is_an_error_rather_than_a_shrug() {
     let out = spacedeck_with_state(&dir, &["plans", "revoke", "plan-nosuchtoken"]);
     assert_ne!(out.status.code(), Some(0));
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("plan-nosuchtoken"), "{stderr}");
+    assert!(stderr.contains("plan token is unknown"), "{stderr}");
+    assert!(!stderr.contains("plan-nosuchtoken"), "{stderr}");
 }
 
 /// A configuration with the read-path counter on, in its own directory, with
@@ -1264,6 +1342,14 @@ fn a_run_record_replays_with_its_argv_cwd_env_and_set_and_names_the_original() {
     let out = spacedeck_with_state(&dir, &["history", "--replay", &id[..3], "--plan"]);
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("give more of the id"));
+    let out = spacedeck_with_state(&dir, &["--json", "history", "--replay", &id[..3], "--plan"]);
+    assert_eq!(out.status.code(), Some(2));
+    let body: serde_json::Value = serde_json::from_str(stdout(&out).trim()).unwrap();
+    assert_eq!(body["code"], "invalid_arguments");
+    assert!(body["error"]
+        .as_str()
+        .unwrap()
+        .contains("give more of the id"));
     let out = spacedeck_with_state(&dir, &["history", "--replay", "zzzz", "--plan"]);
     assert_eq!(out.status.code(), Some(2));
 }
@@ -1296,6 +1382,38 @@ fn a_record_that_is_not_there_is_not_found_and_exits_two() {
             .contains("no record with id zzzz"),
         "{body}"
     );
+}
+
+#[test]
+fn an_unreadable_audit_log_is_invalid_arguments_and_exits_two() {
+    let dir = state_dir().join("replay-unreadable");
+    let _ = std::fs::remove_dir_all(&dir);
+    let audit = dir.join("spacedeck").join("audit.jsonl");
+    std::fs::create_dir_all(audit.parent().unwrap()).unwrap();
+    std::fs::create_dir(&audit).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_spacedeck"))
+        .env("HOME", &dir)
+        .env("TMPDIR", &dir)
+        .env("SPACEDECK_CONFIG", config_path())
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("XDG_CACHE_HOME", dir.join("cache"))
+        .env("XDG_DATA_HOME", dir.join("data"))
+        .env("XDG_STATE_HOME", &dir)
+        .args(["--json", "history", "--replay", "zzzz", "--plan"])
+        .output()
+        .expect("failed to run the spacedeck binary");
+    assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
+    let body: serde_json::Value = serde_json::from_str(stdout(&out).trim()).unwrap();
+    assert_eq!(body["code"], "invalid_arguments");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("could not read {}", audit.display())),
+        "{body}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -1955,15 +2073,26 @@ fn a_wait_interrupted_during_its_first_probe_exits_four_with_an_empty_round() {
         .spawn()
         .expect("failed to start the wait");
     let pid = child.id();
-    let watchdog = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(30));
-        let _ = Command::new("kill")
-            .args(["-KILL", &pid.to_string()])
-            .status();
-    });
-
+    listener.set_nonblocking(true).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     // The child is dialling: past configuration, inside the first probe.
-    let (stalled, _) = listener.accept().expect("the probe dialled the listener");
+    let stalled = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the probe did not dial the listener: {error}");
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the first probe did not start within ten seconds");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
 
     let interrupted = Command::new("kill")
         .args(["-INT", &pid.to_string()])
@@ -1971,15 +2100,25 @@ fn a_wait_interrupted_during_its_first_probe_exits_four_with_an_empty_round() {
         .expect("failed to signal the wait");
     assert!(interrupted.success(), "the signal was not delivered");
 
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("inspect ping child") {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the interrupted ping did not exit within five seconds");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
     let mut out = String::new();
     let _ = child
         .stdout
         .take()
         .expect("stdout was piped")
         .read_to_string(&mut out);
-    let status = child.wait().expect("the wait did not exit");
     drop(stalled);
-    drop(watchdog);
     assert_eq!(
         status.code(),
         Some(4),
@@ -1987,12 +2126,14 @@ fn a_wait_interrupted_during_its_first_probe_exits_four_with_an_empty_round() {
     );
     let body: serde_json::Value = serde_json::from_str(out.trim()).expect("an envelope");
     assert_eq!(body["command"], "ping", "{body}");
+    assert_eq!(body["ok"], false, "{body}");
     assert_eq!(
         body["results"].as_array().map(Vec::len),
         Some(0),
         "no round completed, so there is nothing to report: {body}"
     );
     assert_eq!(body["summary"]["total"], 0, "{body}");
+    std::fs::remove_dir_all(home).unwrap();
 }
 
 /// The pause between rounds is covered by the same handler: an interrupt
@@ -2038,8 +2179,8 @@ fn a_wait_interrupted_between_rounds_exits_four_with_the_last_round() {
         .expect("failed to signal the wait");
     assert!(interrupted.success(), "the signal was not delivered");
 
-    // An unreachable row renders on stderr as `host: <why>`; stdout is
-    // drained too so the child cannot block on a full pipe.
+    // Ping answers render on stdout; waiting and summary narration stay on
+    // stderr. Both pipes are drained so the child cannot block on a full pipe.
     let mut rest = String::new();
     let _ = err.read_to_string(&mut rest);
     let mut out = String::new();
@@ -2056,8 +2197,12 @@ fn a_wait_interrupted_between_rounds_exits_four_with_the_last_round() {
         "an interrupted wait is `Cancelled`: {out} {rest}"
     );
     assert!(
-        rest.lines().any(|line| line.starts_with("ghost1: ")),
-        "the last round's row is what an interrupted wait reports: {rest:?}"
+        out.lines().any(|line| line.starts_with("ghost1: ")),
+        "the last round's answer row is on stdout: {out:?}"
+    );
+    assert!(
+        rest.contains("1 host(s): 0 ok, 0 failed, 1 unreachable"),
+        "the ping summary remains stderr narration: {rest:?}"
     );
 }
 
@@ -2626,7 +2771,17 @@ fn a_listing_no_host_answered_does_not_also_claim_an_empty_fleet() {
     assert!(!stderr.contains("could not prune"), "{stderr}");
 
     let out = spacedeck(&["sessions", "--on", "ghost[1-2]"]);
-    assert!(!stdout(&out).contains("no sessions"), "{}", stdout(&out));
+    assert!(
+        stdout(&out).is_empty(),
+        "unreachable footer is narration: {}",
+        stdout(&out)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("2 host(s) unreachable; their sessions are not listed"),
+        "the unreachable footer is stderr narration: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]

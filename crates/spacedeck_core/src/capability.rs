@@ -348,6 +348,20 @@ impl Capabilities {
                  job dies at disconnect; run `loginctl enable-linger` on this host",
             );
         }
+        // Keep this check in step with `jobs::context`: an empty or whitespace
+        // identity cannot select the host-scoped state root, so jobs must be
+        // refused even when the launch and liveness prerequisites are present.
+        if self
+            .machine_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .is_none()
+        {
+            return Some(
+                "no stable machine id (/etc/machine-id, the D-Bus copy and `uname -n` all came \
+                 back empty), so the host-scoped job state root cannot be built",
+            );
+        }
         None
     }
 
@@ -468,7 +482,12 @@ impl Capabilities {
                 self.home_fstype.as_deref().unwrap_or("network filesystem")
             ));
         }
-        if self.machine_id.is_none() {
+        if self
+            .machine_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .is_none()
+        {
             out.push(
                 "no stable machine id: /etc/machine-id, the D-Bus copy and `uname -n` all came \
                  back empty, so this host's job state cannot be scoped. Jobs are refused \
@@ -760,6 +779,42 @@ home=/home/user
     }
 
     #[test]
+    fn a_host_without_machine_id_is_unsupported_and_names_the_refusal() {
+        let c = Capabilities::parse(&format!("{LINUX}machine_id=\n"));
+        assert!(c.machine_id.is_none());
+        assert_eq!(c.job_support(), JobSupport::Unsupported);
+        let reason = c
+            .job_unsupported_reason()
+            .expect("missing machine id must explain the job refusal");
+        assert!(reason.contains("stable machine id"), "{reason}");
+        assert!(
+            c.warnings()
+                .iter()
+                .any(|warning| warning.contains("Jobs are refused here")),
+            "{:?}",
+            c.warnings()
+        );
+
+        for machine_id in ["", " \t"] {
+            let mut explicit = Capabilities::parse(LINUX);
+            explicit.machine_id = Some(machine_id.to_owned());
+            assert_eq!(
+                explicit.job_support(),
+                JobSupport::Unsupported,
+                "machine id {machine_id:?} must not select a state root"
+            );
+            assert!(
+                explicit
+                    .warnings()
+                    .iter()
+                    .any(|warning| warning.contains("Jobs are refused here")),
+                "machine id {machine_id:?}: {:?}",
+                explicit.warnings()
+            );
+        }
+    }
+
+    #[test]
     fn the_no_setsid_warning_does_not_promise_run() {
         // Every face supervises a run and the supervision wrapper
         // refuses with `reason=no_setsid` before the payload starts, so a
@@ -877,7 +932,7 @@ home=/home/user
 
     #[test]
     fn setsid_without_wait_is_degraded_rather_than_unsupported() {
-        let text = "setsid=yes\nsetsid_wait=no\nproc=yes\nbase64=-d\n";
+        let text = "setsid=yes\nsetsid_wait=no\nproc=yes\nbase64=-d\nmachine_id=machine\n";
         let c = Capabilities::parse(text);
         assert_eq!(c.job_support(), JobSupport::Degraded);
     }
@@ -950,10 +1005,12 @@ home=/home/user
         let host = Host {
             name: "local".to_owned(),
             addr: "local".to_owned(),
+            local: false,
             peer_addr: None,
             tags: Vec::new(),
             gpus: 0,
             slots: 1,
+            slots_explicit: false,
             strict_gpu: false,
             path: None,
             state_root: None,

@@ -50,7 +50,8 @@ summary = """
 Resolves `~` in the configuration, `~/.ssh/config` for host resolution, the \
 local side of a sync profile's paths, and the XDG fallbacks above. Nothing is \
 read from `$HOME` when it is unset; the paths that need it are simply \
-unavailable."""
+unavailable. Explicit local hosts require an absolute HOME and start their \
+sanitized child processes there."""
 
 [vars.USER]
 scope = "user"
@@ -59,7 +60,18 @@ summary = """
 The SSH login name, when neither `defaults.user` nor the host's `ssh_config` \
 entry supplies one. Also the actor recorded in the audit log, and what `attach` \
 compares against to decide whether its printed `ssh` line has to state a login \
-name of its own."""
+name of its own. Also copied into the minimal local-host environment; kernel \
+UID and hostname, rather than USER, establish local approval identity."""
+
+[vars.LANG]
+scope = "user"
+origin = "read"
+summary = "Locale copied into sanitized local-host children; defaults to C when absent."
+
+[vars.TERM]
+scope = "user"
+origin = "read"
+summary = "Terminal type retained only for foreground local attachment after length and character validation. Local payloads and discovery do not inherit it."
 
 [vars.LOGNAME]
 scope = "user"
@@ -78,13 +90,12 @@ never read from spacedeck's own environment. Secret values never travel here —
 argv is world-readable through `/proc/<pid>/cmdline`, so they go on stdin."""
 
 [vars.PATH]
-scope = "developer"
+scope = "user"
 origin = "read"
 summary = """
-Read by the job-lifecycle test, which puts a directory of stub binaries in \
-front of the real ones so the launch recipe can be exercised without the \
-programs it drives. spacedeck itself never reads it: the target-side recipe \
-resolves its own tools and the probe reports what it found."""
+Baseline executable search path for sanitized local-host children. A configured \
+host path replaces it. Private local approvals bind the effective value. Also \
+read by fixtures to prepend fake tools while retaining required system tools."""
 
 [vars.SPACEDECK_LIVE_GANG]
 scope = "developer"
@@ -271,3 +282,43 @@ summary = "Synthetic competing contents passed to a private no-clobber publicati
 scope = "developer"
 origin = "read"
 summary = "Enables the child-process test of relative private-file publication in an owned temporary directory."
+
+[vars.SPACEDECK_RECORDER_REGRESSION_CHILD]
+scope = "developer"
+origin = "read"
+summary = "Selects the isolated child of the recorder regression; its real drain must leave private XDG state empty without an injected ledger."
+
+[vars.SPACEDECK_Z5_CHILD]
+scope = "developer"
+origin = "read"
+summary = "Selects the isolated server submission regression child with private HOME/XDG/TMPDIR and no injected ledger."
+
+[vars.TMPDIR]
+scope = "user"
+origin = "read"
+summary = "Caller-owned absolute temporary root for production local-host children; falls back to the platform temporary directory. Transport teardown never removes it. Fixtures set private roots separately from client XDG state."
+
+[vars.SPACEDECK_PRINT_FRAMES]
+scope = "developer"
+origin = "read"
+summary = "Prints deterministic native recovery and command-confirmation TestBackend frames when running their tests with --nocapture."
+
+[vars.SPACEDECK_TUI_NATIVE_LOCAL_CHILD]
+scope = "developer"
+origin = "read"
+summary = "Selects the native local-success test child under its private HOME/XDG/TMPDIR environment."
+
+[vars.SPACEDECK_LOCAL_SUCCESS_CHILD]
+scope = "developer"
+origin = "read"
+summary = "Selects the isolated REST/MCP successful-operation test child with private HOME/XDG/TMPDIR and a scrubbed inherited environment."
+
+[vars.SPACEDECK_LOCAL_REMOTE_CHILD]
+scope = "developer"
+origin = "read"
+summary = "Selects the isolated remote-TUI successful-operation test child with private HOME/XDG/TMPDIR and a scrubbed inherited environment."
+
+[vars.SPACEDECK_LOCAL_SUCCESS_UPDATE]
+scope = "developer"
+origin = "read"
+summary = "Explicitly regenerates the shared success recording after a real isolated LocalTransport job succeeds through HTTP/HttpOps; ordinary tests only compare the recorded facts."

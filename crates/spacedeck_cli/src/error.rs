@@ -262,12 +262,12 @@ impl From<ExecError> for CliError {
 }
 
 impl From<WakeError> for CliError {
-    /// A missing or malformed `mac` is refused before any packet is sent
-    /// (exit 2). A relay failure comes after the local broadcast went out, so
-    /// it is never exit 2, and it names the relay.
+    /// Local targets, missing or malformed `mac` values are refused before
+    /// any packet is sent (exit 2). Relay failures happen after contact and
+    /// name the relay when the core has one.
     fn from(error: WakeError) -> Self {
         match error {
-            WakeError::NoMac { .. } | WakeError::BadMac { .. } => {
+            WakeError::LocalTarget { .. } | WakeError::NoMac { .. } | WakeError::BadMac { .. } => {
                 Self::classified(error.to_string(), ErrorCode::InvalidArguments)
             }
             WakeError::Unreachable { ref host, .. } | WakeError::NoSender { ref host } => {
@@ -305,9 +305,12 @@ impl From<SessionError> for CliError {
     /// be read was found out by asking (exit 3).
     fn from(error: SessionError) -> Self {
         match error {
-            SessionError::MalformedTarget { .. } | SessionError::MalformedName { .. } => {
+            SessionError::MalformedTarget { .. }
+            | SessionError::MalformedName { .. }
+            | SessionError::NotLocal { .. } => {
                 Self::classified(error.to_string(), ErrorCode::InvalidArguments)
             }
+            SessionError::Transport { source, .. } => Self::from(source),
             SessionError::NoSuchSession { ref host, .. } => {
                 let host = host.clone();
                 Self::classified(error.to_string(), ErrorCode::NotFound).with_host(host)

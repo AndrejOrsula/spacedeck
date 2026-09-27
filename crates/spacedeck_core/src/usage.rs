@@ -318,6 +318,12 @@ fn valid_date(date: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn usage_is_disabled_by_default() {
+        assert!(!Usage::default().enabled);
+    }
+
+    #[cfg(feature = "system")]
     fn scratch(name: &str) -> UsageCounter {
         let dir =
             std::env::temp_dir().join(format!("spacedeck-usage-{}-{name}", std::process::id()));
@@ -326,11 +332,12 @@ mod tests {
     }
 
     // 2026-09-04T12:00:00Z
+    #[cfg(feature = "system")]
     const NOW: u64 = 1_788_523_200;
 
+    #[cfg(feature = "system")]
     #[test]
     fn off_by_default_and_a_missing_file_is_an_empty_tally() {
-        assert!(!Usage::default().enabled);
         assert!(UsageCounter::if_enabled(&Usage::default()).is_none());
         let counter = scratch("missing");
         let tally = counter.tally_at(NOW, 30);
@@ -339,6 +346,7 @@ mod tests {
         assert_eq!(tally.since, "2026-08-06");
     }
 
+    #[cfg(feature = "system")]
     #[test]
     fn a_line_is_a_date_a_face_and_a_verb_and_nothing_else() {
         let counter = scratch("shape");
@@ -355,6 +363,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "system")]
     #[test]
     fn the_window_counts_today_and_the_days_before_it_and_no_more() {
         let counter = scratch("window");
@@ -376,6 +385,7 @@ mod tests {
         assert_eq!(counter.tally_at(NOW, 1).total, 2);
     }
 
+    #[cfg(feature = "system")]
     #[test]
     fn a_line_the_reader_does_not_understand_is_counted_as_skipped_not_fatal() {
         let tally = tally_lines(
@@ -387,6 +397,7 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[cfg(feature = "system")]
     #[test]
     fn the_file_is_owner_only() {
         use std::os::unix::fs::PermissionsExt as _;

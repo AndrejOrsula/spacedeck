@@ -180,6 +180,19 @@ impl BlockingAdmission {
     }
 }
 
+/// Whether the driver supplied usable memory measurements for this GPU.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GpuMemoryStatus {
+    /// Both memory cells were numeric.
+    Supported,
+    /// Both memory cells were the driver's exact `[N/A]` marker.
+    Unsupported,
+    /// The memory cells did not prove either supported or unsupported memory.
+    Unknown,
+}
+
 /// One GPU's state.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -190,8 +203,10 @@ pub struct GpuSample {
     pub name: String,
     /// Total memory, in mebibytes.
     ///
-    /// Absent when the driver does not report one. A unified-memory part —
-    /// the GB10 in a DGX Spark, a Jetson — answers `[N/A]` for both memory
+    /// Absent when the driver does not report a valid numeric value; consult
+    /// [`Self::memory_status`] to distinguish unsupported from unknown.
+    /// A unified-memory part — the GB10 in a DGX Spark, a Jetson — answers
+    /// `[N/A]` for both memory
     /// figures because the GPU has no memory of its own to count; it is still
     /// a GPU, and `mem_total_kb` on the host is the pool it draws from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -199,6 +214,12 @@ pub struct GpuSample {
     /// Used memory, in mebibytes; absent under the same condition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_used_mb: Option<u64>,
+    /// Whether the two memory cells were supported, unsupported or unknown.
+    ///
+    /// This is optional so responses written before that change remain readable.
+    /// Call [`Self::memory_status`] when consuming a sample.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<GpuMemoryStatus>,
     /// Utilisation percentage.
     pub utilization_pct: u32,
     /// Temperature in degrees Celsius.
@@ -287,11 +308,19 @@ impl GpuSample {
         if cells.len() < 6 {
             return None;
         }
+        let memory_total_mb = cells[2].parse().ok();
+        let memory_used_mb = cells[3].parse().ok();
+        let memory = Some(match (memory_total_mb, memory_used_mb) {
+            (Some(_), Some(_)) => GpuMemoryStatus::Supported,
+            _ if cells[2] == "[N/A]" && cells[3] == "[N/A]" => GpuMemoryStatus::Unsupported,
+            _ => GpuMemoryStatus::Unknown,
+        });
         Some(Self {
             index: cells[0].parse().ok()?,
             name: cells[1].to_owned(),
-            memory_total_mb: cells[2].parse().ok(),
-            memory_used_mb: cells[3].parse().ok(),
+            memory_total_mb,
+            memory_used_mb,
+            memory,
             utilization_pct: cells[4].parse().unwrap_or(0),
             temperature_c: cells[5].parse().unwrap_or(0),
             uuid: cells
@@ -299,6 +328,25 @@ impl GpuSample {
                 .filter(|uuid| !uuid.is_empty())
                 .map(|uuid| (*uuid).to_owned()),
         })
+    }
+
+    /// Returns the memory availability classification for this sample.
+    ///
+    /// Older wire responses omit [`Self::memory`], so two numeric memory
+    /// fields are the only legacy evidence that proves support. An explicit
+    /// `supported` value is still checked against those fields so a malformed
+    /// response cannot claim support without both figures.
+    #[must_use]
+    pub fn memory_status(&self) -> GpuMemoryStatus {
+        match self.memory {
+            Some(GpuMemoryStatus::Supported) | None
+                if self.memory_total_mb.is_some() && self.memory_used_mb.is_some() =>
+            {
+                GpuMemoryStatus::Supported
+            }
+            Some(GpuMemoryStatus::Supported) | None => GpuMemoryStatus::Unknown,
+            Some(status) => status,
+        }
     }
 }
 
@@ -345,6 +393,26 @@ pub struct HostSample {
     pub processes: Vec<GpuProcess>,
     /// Configured schedulable capacity, carried through for the table.
     pub slots: u32,
+    /// Fresh GPU recovery policy for this sample, when one was observed.
+    ///
+    /// Ordinary telemetry is TTL-cached, but recovery is deliberately read on
+    /// every sample so a card that changes health cannot leave a stale
+    /// capacity answer behind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity_policy: Option<Box<crate::recovery::CapacityPolicy>>,
+    /// Measured detached-job support, when the capability probe answered.
+    ///
+    /// This is intentionally separate from configured slots. A host can have
+    /// capacity and still be unable to carry the supervised job recipe, while
+    /// a probe that failed tells us neither supported nor unsupported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_support: Option<crate::capability::JobSupport>,
+    /// Why the capability probe could not answer, when it failed or timed out.
+    ///
+    /// Probe uncertainty does not rewrite telemetry reachability, its error,
+    /// or configured slots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_support_error: Option<String>,
     /// Why the host did not answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -598,67 +666,78 @@ impl Sampler {
             let permits = Arc::clone(&permits);
             let command = command.clone();
             async move {
-                if let Some(cached) = self.cached(host) {
-                    return (index, cached);
-                }
+                let mut fresh_telemetry = false;
                 // The turnstile is taken before the permit, so a second asker
-                // waits on the first host's probe rather than on a slot it
-                // would only use to repeat it.
+                // with a cold ordinary cache waits on the first host's
+                // ordinary probe rather than repeating it. Recovery remains
+                // per returned sample and can run again once that cache entry
+                // exists.
                 let turnstile = self.turnstile(&host.name);
-                let _turn = turnstile.lock().await;
-                if let Some(cached) = self.cached(host) {
-                    return (index, cached);
-                }
-                let _permit = permits.acquire().await;
-                // The deadline bounds the exec alone — not the wait for the
-                // turnstile or the permit, each of which is held only by a
-                // probe under the same deadline. When it elapses the exec future is
-                // dropped here, and with it the turnstile and the permit, so
-                // the stalled host costs later callers nothing beyond the one
-                // verdict cached below.
-                let probe = transport.exec(host, &command, None);
-                let answered = if self.deadline.is_zero() {
-                    Some(probe.await)
+                let mut sample = if let Some(sample) = self.cached(host) {
+                    sample
                 } else {
-                    tokio::time::timeout(self.deadline, probe).await.ok()
-                };
-                let sample = match answered {
-                    // Stored for the TTL and kept in the ring like any other
-                    // unreachable verdict. Not caching it would make every
-                    // refresh of every face pay the whole deadline again
-                    // against a host that has just shown it will not answer,
-                    // which is the stampede the cache exists to prevent; the
-                    // TTL is seconds, so a host that recovers is seen on the
-                    // next sweep after it.
-                    None => HostSample::unreachable(
-                        host,
-                        format!(
-                            "telemetry probe did not answer within {}",
-                            display_duration(self.deadline)
-                        ),
-                    ),
-                    Some(Ok(out)) if out.exit == Some(0) && !out.truncated => {
-                        HostSample::parse(host, &out.stdout)
+                    let turn = turnstile.lock().await;
+                    if let Some(sample) = self.cached(host) {
+                        drop(turn);
+                        sample
+                    } else {
+                        fresh_telemetry = true;
+                        let _permit = permits.acquire().await;
+                        let probed = self.probe_ordinary(transport, host, &command).await;
+                        self.store(host, &probed);
+                        // Do not serialize this host's fresh recovery reads
+                        // behind another ordinary caller. The turnstile only
+                        // protects the cache fill.
+                        drop(turn);
+                        probed
                     }
-                    Some(Ok(out)) => HostSample::unreachable(
-                        host,
-                        format!(
-                            "telemetry probe did not complete: exit={}, truncated={}",
-                            out.exit
-                                .map_or_else(|| "missing".to_owned(), |exit| exit.to_string()),
-                            out.truncated
-                        ),
-                    ),
-                    Some(Err(e)) => HostSample::unreachable(host, e.to_string()),
                 };
-                self.store(host, &sample);
-                if let Some(ring) = self.ring.clone() {
-                    // Off the async worker: the append may compact, and the
-                    // state root can be a slow or networked `$HOME` —
-                    // which is a stalled runtime thread rather than a slow
-                    // write.
-                    let recorded = sample.clone();
-                    let _ = self.blocking.run(move || ring.record(&recorded)).await;
+
+                // Recovery is fresh even when `sample` came from the ordinary
+                // telemetry cache. Keep both reads under the same bounded
+                // fanout permit so a fleet cannot create a second unbounded
+                // wave of vendor queries.
+                let _permit = permits.acquire().await;
+
+                // GPU-less hosts have no recovery query to make. A non-empty
+                // observed sample still opts in when an older inventory
+                // declared no GPUs.
+                let recovery = if !sample.gpus.is_empty() || host.gpus > 0 {
+                    let recovery_host = if sample.gpus.is_empty() {
+                        host.clone()
+                    } else {
+                        let mut recovery_host = host.clone();
+                        recovery_host.gpus = u32::try_from(sample.gpus.len()).unwrap_or(u32::MAX);
+                        recovery_host
+                    };
+                    let recovery = crate::recovery::probe(transport, &recovery_host);
+                    if self.deadline.is_zero() {
+                        recovery.await
+                    } else {
+                        match tokio::time::timeout(self.deadline, recovery).await {
+                            Ok(recovery) => recovery,
+                            Err(_) => crate::recovery::GpuRecovery::unknown(format!(
+                                "GPU recovery probe did not answer within {}",
+                                display_duration(self.deadline)
+                            )),
+                        }
+                    }
+                } else {
+                    crate::recovery::GpuRecovery::unsupported()
+                };
+                sample.capacity_policy = Some(Box::new(crate::recovery::CapacityPolicy::for_host(
+                    host, recovery,
+                )));
+
+                if fresh_telemetry {
+                    if let Some(ring) = self.ring.clone() {
+                        // Off the async worker: the append may compact, and
+                        // the state root can be a slow or networked `$HOME`
+                        // — which is a stalled runtime thread rather
+                        // than a slow write.
+                        let recorded = sample.clone();
+                        let _ = self.blocking.run(move || ring.record(&recorded)).await;
+                    }
                 }
                 (index, sample)
             }
@@ -683,6 +762,48 @@ impl Sampler {
                 .await;
         }
         samples
+    }
+
+    async fn probe_ordinary(
+        &self,
+        transport: &dyn Transport,
+        host: &Host,
+        command: &str,
+    ) -> HostSample {
+        // The deadline bounds the ordinary exec alone. The recovery probe has
+        // its own fixed ten-second bound.
+        let probe = transport.exec(host, command, None);
+        let answered = if self.deadline.is_zero() {
+            Some(probe.await)
+        } else {
+            tokio::time::timeout(self.deadline, probe).await.ok()
+        };
+        match answered {
+            // Stored for the TTL and kept in the ring like any other
+            // unreachable verdict. Not caching it would make every refresh
+            // pay the whole deadline again against a host that has just shown
+            // it will not answer.
+            None => HostSample::unreachable(
+                host,
+                format!(
+                    "telemetry probe did not answer within {}",
+                    display_duration(self.deadline)
+                ),
+            ),
+            Some(Ok(out)) if out.exit == Some(0) && !out.truncated => {
+                HostSample::parse(host, &out.stdout)
+            }
+            Some(Ok(out)) => HostSample::unreachable(
+                host,
+                format!(
+                    "telemetry probe did not complete: exit={}, truncated={}",
+                    out.exit
+                        .map_or_else(|| "missing".to_owned(), |exit| exit.to_string()),
+                    out.truncated
+                ),
+            ),
+            Some(Err(e)) => HostSample::unreachable(host, e.to_string()),
+        }
     }
 
     /// The turnstile for one host, created on first use.
@@ -775,6 +896,9 @@ pub fn sample_script(deadline: std::time::Duration) -> String {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    #[cfg(feature = "system")]
+    use base64::Engine as _;
+
     use super::*;
     #[cfg(feature = "system")]
     use crate::transport::LocalTransport;
@@ -783,10 +907,12 @@ mod tests {
         Host {
             name: name.to_owned(),
             addr: name.to_owned(),
+            local: false,
             peer_addr: None,
             tags: Vec::new(),
             gpus,
             slots,
+            slots_explicit: slots != if gpus > 0 { gpus } else { 1 },
             strict_gpu: false,
             path: None,
             state_root: None,
@@ -825,8 +951,48 @@ gpu_procs=1
         assert_eq!(gpu.name, "NVIDIA GeForce RTX 4090");
         assert_eq!(gpu.memory_total_mb, Some(24_564));
         assert_eq!(gpu.memory_used_mb, Some(7_242));
+        assert_eq!(gpu.memory_status(), GpuMemoryStatus::Supported);
         assert_eq!(gpu.utilization_pct, 38);
         assert_eq!(gpu.temperature_c, 52);
+    }
+
+    #[test]
+    fn gpu_memory_status_keeps_individual_numeric_cells() {
+        let cases = [
+            (
+                "24564",
+                "7242",
+                GpuMemoryStatus::Supported,
+                Some(24_564),
+                Some(7_242),
+            ),
+            ("[N/A]", "[N/A]", GpuMemoryStatus::Unsupported, None, None),
+            (
+                "24564",
+                "[N/A]",
+                GpuMemoryStatus::Unknown,
+                Some(24_564),
+                None,
+            ),
+            ("garbled", "512", GpuMemoryStatus::Unknown, None, Some(512)),
+            ("", "", GpuMemoryStatus::Unknown, None, None),
+            (
+                "18446744073709551616",
+                "512",
+                GpuMemoryStatus::Unknown,
+                None,
+                Some(512),
+            ),
+        ];
+
+        for (total, used, expected, expected_total, expected_used) in cases {
+            let text = format!("gpu=0, RTX 4090, {total}, {used}, 38, 52\n");
+            let sample = HostSample::parse(&host("edge", 1, 1), &text);
+            let gpu = &sample.gpus[0];
+            assert_eq!(gpu.memory_total_mb, expected_total, "{total:?}/{used:?}");
+            assert_eq!(gpu.memory_used_mb, expected_used, "{total:?}/{used:?}");
+            assert_eq!(gpu.memory_status(), expected, "{total:?}/{used:?}");
+        }
     }
 
     /// A shared machine with two cards and two foreign processes on them.
@@ -920,10 +1086,12 @@ gpu_procs=0
         assert_eq!(gpu.name, "NVIDIA GB10");
         assert_eq!(gpu.memory_total_mb, None);
         assert_eq!(gpu.memory_used_mb, None);
+        assert_eq!(gpu.memory_status(), GpuMemoryStatus::Unsupported);
         assert_eq!(gpu.temperature_c, 28);
         let json = serde_json::to_value(gpu).unwrap();
         assert!(json.get("memory_total_mb").is_none(), "{json}");
         assert!(json.get("memory_used_mb").is_none(), "{json}");
+        assert_eq!(json["memory"], "unsupported");
     }
 
     #[test]
@@ -972,6 +1140,105 @@ gpu_procs=0
         assert_eq!(s.error.as_deref(), Some("timed out"));
     }
 
+    #[test]
+    fn measured_job_support_is_additive_and_old_samples_decode_as_unknown() {
+        let mut sample = HostSample::parse(&host("edge", 4, 0), "uptime=42\n");
+        sample.job_support = Some(crate::capability::JobSupport::Unsupported);
+        let encoded = serde_json::to_value(&sample).unwrap();
+        assert_eq!(encoded["job_support"], "unsupported");
+
+        let old = serde_json::json!({
+            "host": "edge",
+            "reachable": true,
+            "slots": 4
+        });
+        let decoded: HostSample = serde_json::from_value(old).unwrap();
+        assert_eq!(decoded.job_support, None);
+        assert_eq!(decoded.job_support_error, None);
+    }
+
+    #[test]
+    fn gpu_memory_status_preserves_old_and_explicit_wire_values() {
+        let old_numeric: GpuSample = serde_json::from_value(serde_json::json!({
+            "index": 0,
+            "name": "RTX 4090",
+            "memory_total_mb": 24564,
+            "memory_used_mb": 7242,
+            "utilization_pct": 38,
+            "temperature_c": 52
+        }))
+        .unwrap();
+        assert_eq!(old_numeric.memory, None);
+        assert_eq!(old_numeric.memory_status(), GpuMemoryStatus::Supported);
+
+        let old_partial: GpuSample = serde_json::from_value(serde_json::json!({
+            "index": 0,
+            "name": "RTX 4090",
+            "memory_total_mb": 24564,
+            "utilization_pct": 38,
+            "temperature_c": 52
+        }))
+        .unwrap();
+        assert_eq!(old_partial.memory, None);
+        assert_eq!(old_partial.memory_status(), GpuMemoryStatus::Unknown);
+
+        let explicit_unknown: GpuSample = serde_json::from_value(serde_json::json!({
+            "index": 0,
+            "name": "RTX 4090",
+            "memory_total_mb": 24564,
+            "memory_used_mb": 7242,
+            "memory": "unknown",
+            "utilization_pct": 38,
+            "temperature_c": 52
+        }))
+        .unwrap();
+        assert_eq!(explicit_unknown.memory_status(), GpuMemoryStatus::Unknown);
+
+        let explicit_supported_without_figures: GpuSample =
+            serde_json::from_value(serde_json::json!({
+                "index": 0,
+                "name": "RTX 4090",
+                "memory": "supported",
+                "utilization_pct": 38,
+                "temperature_c": 52
+            }))
+            .unwrap();
+        assert_eq!(
+            explicit_supported_without_figures.memory_status(),
+            GpuMemoryStatus::Unknown
+        );
+
+        let serialized = serde_json::to_value(&old_partial).unwrap();
+        assert!(serialized.get("memory").is_none(), "{serialized}");
+    }
+
+    #[cfg(feature = "schema")]
+    #[test]
+    fn gpu_memory_status_is_present_in_the_optional_gpu_schema() {
+        let schema = schemars::schema_for!(GpuSample).to_value();
+        let encoded = serde_json::to_string(&schema).unwrap();
+        assert!(encoded.contains("\"memory\""), "{encoded}");
+        assert!(encoded.contains("\"supported\""), "{encoded}");
+        assert!(encoded.contains("\"unsupported\""), "{encoded}");
+        assert!(encoded.contains("\"unknown\""), "{encoded}");
+        assert!(!schema["required"]
+            .as_array()
+            .is_some_and(|required| required.iter().any(|field| field == "memory")));
+    }
+
+    #[test]
+    fn capability_probe_error_does_not_change_telemetry_facts() {
+        let mut sample = HostSample::parse(
+            &host("edge", 4, 0),
+            "uptime=42\nload=0.1 0.2 0.3\nmem_total=100\nmem_avail=50\n",
+        );
+        sample.job_support_error = Some("capability probe timed out".to_owned());
+        assert!(sample.reachable);
+        assert_eq!(sample.error, None);
+        assert_eq!(sample.slots, 4);
+        assert_eq!(sample.job_support, None);
+    }
+
     /// A transport that counts probes and takes long enough to overlap.
     #[cfg(feature = "system")]
     #[derive(Debug, Default)]
@@ -1018,15 +1285,30 @@ gpu_procs=0
         fn exec<'a>(
             &'a self,
             host: &'a Host,
-            _command: &'a str,
+            command: &'a str,
             _stdin: Option<&'a [u8]>,
         ) -> futures::future::BoxFuture<
             'a,
             Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
         > {
             Box::pin(async move {
-                self.probes
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                // Recovery is bootstrap-encoded too; decode just enough of
+                // the wire command to keep this counter about ordinary
+                // telemetry, which these tests assert remains single-flight.
+                let ordinary = command
+                    .split_whitespace()
+                    .find_map(|word| word.strip_prefix("SPACEDECK_SCRIPT_B64="))
+                    .and_then(|encoded| {
+                        base64::engine::general_purpose::STANDARD
+                            .decode(encoded)
+                            .ok()
+                    })
+                    .and_then(|bytes| String::from_utf8(bytes).ok())
+                    .is_some_and(|script| script.starts_with("gpu_deadline="));
+                if ordinary {
+                    self.probes
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
                 if host.name == "stalled" {
                     futures::future::pending::<()>().await;
                 }
@@ -1073,9 +1355,10 @@ gpu_procs=0
     #[cfg(feature = "system")]
     #[tokio::test]
     async fn a_second_caller_is_not_held_behind_a_stalled_probe() {
-        // The turnstile is held for the probe, so a probe with no end queued
-        // every later caller behind it. Both callers finish at the deadline,
-        // and the second takes the first's verdict rather than repeating it.
+        // The turnstile is held for the ordinary probe, so a probe with no end
+        // queued every later caller behind it. Both callers finish at the
+        // ordinary/recovery bounds, and the second takes the first ordinary
+        // verdict rather than repeating that probe.
         let sampler =
             Sampler::new(Duration::from_secs(60)).with_deadline(Duration::from_millis(200));
         let transport = StallingTransport::default();
@@ -1103,13 +1386,14 @@ gpu_procs=0
             2,
             "the timed-out verdict is cached like any other unreachable sample"
         );
-        // And a later caller inside the TTL is answered at once from cache.
+        // A later caller inside the TTL reuses the ordinary timeout verdict;
+        // recovery is deliberately refreshed and may consume its own bound.
         let again = tokio::time::timeout(
-            Duration::from_millis(100),
+            Duration::from_secs(1),
             sampler.sample(&transport, &hosts, 4),
         )
         .await
-        .expect("a cached timeout is served without probing again");
+        .expect("a cached timeout remains bounded while recovery refreshes");
         assert!(!again[0].reachable);
     }
 
@@ -1244,7 +1528,6 @@ gpu_procs=0
     }
 
     #[cfg(feature = "system")]
-    #[cfg(feature = "system")]
     #[tokio::test]
     async fn streaming_reports_as_hosts_answer_without_reordering_the_result() {
         // The two orders are deliberately different things: the callback is
@@ -1267,6 +1550,7 @@ gpu_procs=0
         assert_eq!(seen, ["alpha", "beta", "gamma"], "{seen:?}");
     }
 
+    #[cfg(feature = "system")]
     #[tokio::test]
     async fn a_second_look_inside_the_ttl_is_served_from_cache() {
         let sampler = Sampler::new(Duration::from_secs(60));

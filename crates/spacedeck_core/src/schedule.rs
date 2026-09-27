@@ -1182,13 +1182,45 @@ where
     }
     let token = options.token.as_deref().filter(|token| !token.is_empty());
     let mut record = claimed.submission_record.clone();
-    if let Some(current) = &record {
-        validate_matrix_admission_selection(current, prepared)?;
-    }
+
+    let submission_id = claimed.submission_id.as_deref().ok_or_else(|| {
+        SubmitError::Fingerprint("submission identity was not captured".to_owned())
+    })?;
+    let mut recovered_matrix_members = Vec::new();
+    let mut excluded_unplaced = Vec::new();
+    let (planned, submission_hosts) = if let Some(current) = &record {
+        // Recovery must establish the immutable candidate boundary and target
+        // evidence before the current selection is applied. A retry may use a
+        // different live resolution of the same expression, but it must never
+        // discard a launched member or authorize a replacement host merely
+        // because that host is outside today's selection.
+        let recovery = recoverable_matrix_planned(client, prepared, inventory, current).await?;
+        recovered_matrix_members = recovery.observed_members;
+        let original_hosts = recovery.original_hosts;
+        let submission_hosts = retry_submission_hosts(
+            current,
+            original_hosts,
+            &prepared.hosts,
+            !recovery.planned.is_empty(),
+        )?;
+        let (planned, unplaced) = narrow_matrix_retry(current, prepared, recovery.planned)?;
+        excluded_unplaced = unplaced;
+        (planned, submission_hosts)
+    } else {
+        (prepared.planned.clone(), prepared.hosts.clone())
+    };
+
+    // Read immutable target evidence before invoking a pending hook. If a
+    // retry's every remaining durable pin is outside today's selection, no
+    // launch can follow and the hook must stay pending for a later, compatible
+    // retry. A pending hook with included work still follows the normal CAS
+    // lifecycle; a running hook remains indeterminate and refuses as before.
     if let (Some(token), Some(owner), Some(current)) =
         (token, claimed.submission_owner.as_ref(), record.as_mut())
     {
         match current.progress.hook {
+            crate::token::SubmissionHookPhase::Pending
+                if planned.is_empty() && recovered_matrix_members.is_empty() => {}
             crate::token::SubmissionHookPhase::Pending => {
                 let expected = current.clone();
                 current.mark_hook_running().map_err(|error| {
@@ -1228,24 +1260,6 @@ where
         before_launch().await?;
     }
 
-    let submission_id = claimed.submission_id.as_deref().ok_or_else(|| {
-        SubmitError::Fingerprint("submission identity was not captured".to_owned())
-    })?;
-    let mut recovered_matrix_members = Vec::new();
-    let (planned, submission_hosts) = if let Some(current) = &record {
-        let recovery = recoverable_matrix_planned(client, prepared, inventory, current).await?;
-        recovered_matrix_members = recovery.observed_members;
-        let original_hosts = recovery.original_hosts;
-        let submission_hosts = retry_submission_hosts(
-            current,
-            original_hosts,
-            &prepared.hosts,
-            !recovery.planned.is_empty(),
-        )?;
-        (recovery.planned, submission_hosts)
-    } else {
-        (prepared.planned.clone(), prepared.hosts.clone())
-    };
     if !recovered_matrix_members.is_empty() {
         if let (Some(token), Some(owner), Some(current)) =
             (token, claimed.submission_owner.as_ref(), record.as_mut())
@@ -1273,10 +1287,12 @@ where
                     })
                 })?;
             }
-            store_submission_progress(
-                client, authority, inventory, token, owner, &expected, current,
-            )
-            .await?;
+            if *current != expected {
+                store_submission_progress(
+                    client, authority, inventory, token, owner, &expected, current,
+                )
+                .await?;
+            }
             if current.is_completed() {
                 return Ok(Submitted::AlreadyDone {
                     owner: owner_display(owner)?,
@@ -1327,6 +1343,15 @@ where
         )
         .await?
     };
+    // A durable pin outside the current explicit selection is a proved
+    // unlaunched point, not a reason to widen placement. It was removed from
+    // the drain queue above, so this report is immediate even when another
+    // point is already in flight. No target submit, admission CAS, repin, or
+    // lease release is performed for it.
+    if !excluded_unplaced.is_empty() {
+        excluded_unplaced.append(&mut report.unplaced);
+        report.unplaced = excluded_unplaced;
+    }
     // Jobs found during recovery were already launched by an earlier client.
     // Include their target-side observations in this caller's final report,
     // but do not replay `DrainObserver` hooks: this client did not place or
@@ -1361,10 +1386,12 @@ where
                 })
             })?;
         }
-        store_submission_progress(
-            client, authority, inventory, token, owner, &expected, &current,
-        )
-        .await?;
+        if current != expected {
+            store_submission_progress(
+                client, authority, inventory, token, owner, &expected, &current,
+            )
+            .await?;
+        }
     }
     Ok(Submitted::Placed(Box::new(SubmitReport {
         report,
@@ -1865,6 +1892,7 @@ async fn capture_submission_host_identities(
 ) -> Result<Vec<crate::token::SubmissionCandidateHost>, SubmitError> {
     let mut identities = Vec::with_capacity(hosts.len());
     for host in hosts {
+        let local_identity = submission_local_identity(client, host)?;
         // A candidate alias can be retargeted without changing its inventory
         // name. Do not trust a cached probe at this identity boundary.
         client.forget(&host.name).await;
@@ -1891,9 +1919,82 @@ async fn capture_submission_host_identities(
                 message: error.to_string(),
             })
         })?;
+        let identity = if let Some(local_identity) = local_identity {
+            identity
+                .with_local_identity(local_identity)
+                .map_err(|error| {
+                    SubmitError::Client(JobClientError::SubmissionRecordProtocol {
+                        host: host.name.clone(),
+                        message: error.to_string(),
+                    })
+                })?
+        } else {
+            identity
+        };
         identities.push(identity);
     }
     Ok(identities)
+}
+
+/// Captures the local backend identity from the transport approval seam.
+///
+/// The local identity is deliberately not derived from the environment or
+/// from an inventory value. A custom transport that does not identify itself
+/// as the local backend therefore cannot authorize a local submission.
+fn submission_local_identity(
+    client: &JobClient<'_>,
+    host: &Host,
+) -> Result<Option<crate::inventory::LocalIdentity>, SubmitError> {
+    let approval = client
+        .transport()
+        .approval_identity(host)
+        .map_err(JobClientError::Transport)
+        .map_err(SubmitError::Client)?;
+    let backend = approval.get("backend").and_then(serde_json::Value::as_str);
+    if !host.local {
+        if backend == Some("local") {
+            return Err(SubmitError::Client(
+                JobClientError::SubmissionRecordProtocol {
+                    host: host.name.clone(),
+                    message: "SSH inventory host resolved to the local transport backend"
+                        .to_owned(),
+                },
+            ));
+        }
+        return Ok(None);
+    }
+    if backend != Some("local") {
+        return Err(SubmitError::Client(
+            JobClientError::SubmissionRecordProtocol {
+                host: host.name.clone(),
+                message: "local inventory host has no local transport approval identity".to_owned(),
+            },
+        ));
+    }
+    let uid = approval
+        .get("uid")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|uid| u32::try_from(uid).ok())
+        .ok_or_else(|| {
+            SubmitError::Client(JobClientError::SubmissionRecordProtocol {
+                host: host.name.clone(),
+                message: "local transport approval identity has no valid uid".to_owned(),
+            })
+        })?;
+    let hostname = approval
+        .get("hostname")
+        .and_then(serde_json::Value::as_str)
+        .filter(|hostname| !hostname.is_empty())
+        .ok_or_else(|| {
+            SubmitError::Client(JobClientError::SubmissionRecordProtocol {
+                host: host.name.clone(),
+                message: "local transport approval identity has no hostname".to_owned(),
+            })
+        })?;
+    Ok(Some(crate::inventory::LocalIdentity {
+        uid,
+        hostname: hostname.to_owned(),
+    }))
 }
 
 /// A claimed token together with its complete durable submission record.
@@ -1995,6 +2096,12 @@ async fn claim_submission_record(
                 members: &request.members,
                 owner: &owner,
             })?;
+            // Resolve and freshly compare the immutable original candidates
+            // before the caller can store a manifest, run a hook, or launch.
+            // This keeps retries safe when the current selection was narrowed
+            // or reordered, while still refusing a backend, endpoint,
+            // machine, root, or local identity change.
+            submission_candidate_hosts(client, &record, request.inventory).await?;
             Ok(DurableSubmission { owner, record })
         }
         crate::token::AuthorityClaim::Pending | crate::token::AuthorityClaim::Absent => {
@@ -2050,6 +2157,16 @@ fn validate_submission_record(
         });
     }
     Ok(())
+}
+
+/// Compares the complete candidate snapshot before any durable manifest or
+/// hook side effect. The optional local field preserves older SSH entries
+/// because both sides carry `None`; a local candidate must carry a value.
+fn submission_candidate_identities_match(
+    stored: &[crate::token::SubmissionCandidateHost],
+    current: &[crate::token::SubmissionCandidateHost],
+) -> bool {
+    stored == current
 }
 
 fn admission_fingerprint(admission: &crate::gang::Admission) -> String {
@@ -2195,7 +2312,10 @@ async fn submission_candidate_hosts(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let current_identities = capture_submission_host_identities(client, &hosts).await?;
-    if current_identities != record.candidate_host_identities {
+    if !submission_candidate_identities_match(
+        &record.candidate_host_identities,
+        &current_identities,
+    ) {
         return Err(SubmitError::TokenExecutionUnknown {
             token: record.submission_id.clone(),
             owner: record.submission_id.clone(),
@@ -2242,35 +2362,75 @@ fn token_execution_unknown(
     }
 }
 
-/// Refuses a retry whose already-pinned matrix member falls outside the
-/// current explicit selection. The original host remains the only safe retry
-/// target, but silently widening the current request to reach it would violate
-/// the caller's selection contract.
-fn validate_matrix_admission_selection(
+type MatrixRetryPlan = (Vec<PlannedJob>, Vec<(usize, String)>);
+
+/// Applies the current selection to recovered matrix work.
+///
+/// A member that was already launched is absent from `planned` after target
+/// recovery and remains accounted for in `observed_members`. A member that has
+/// a durable pin but has not launched yet cannot be moved to satisfy a changed
+/// selection: if that pin is excluded, report it as unplaced and leave the
+/// durable record untouched. Unpinned members, and pins still inside the
+/// selection, remain in the drain queue.
+fn narrow_matrix_retry(
     record: &crate::token::SubmissionRecord,
     prepared: &Prepared,
-) -> Result<(), SubmitError> {
+    planned: Vec<PlannedJob>,
+) -> Result<MatrixRetryPlan, SubmitError> {
     let Some(admission) = &record.admission else {
-        return Ok(());
+        return Ok((planned, Vec::new()));
     };
+
+    // An unlaunched durable member must still be present in the effective
+    // expansion. A missing member here is an identity mismatch, not proof
+    // that its work disappeared; preserve the existing unknown-execution
+    // refusal instead of making the retry look complete.
     for member in &admission.members {
-        let Some(host) = member.host.as_deref() else {
-            return Err(token_execution_unknown(
-                record,
-                format!("matrix member {:?} has no pinned host", member.id),
-            ));
-        };
-        let Some(job) = prepared
-            .planned
+        let launched = record
+            .progress
+            .launched_members
             .iter()
-            .find(|job| format!("matrix:{}", job.index) == member.id)
-        else {
+            .any(|id| id == &member.id);
+        if !launched
+            && !prepared
+                .planned
+                .iter()
+                .any(|job| format!("matrix:{}", job.index) == member.id)
+        {
             return Err(token_execution_unknown(
                 record,
                 format!(
                     "durable admission names unknown matrix member {:?}",
                     member.id
                 ),
+            ));
+        }
+    }
+
+    let mut remaining = Vec::with_capacity(planned.len());
+    let mut unplaced = Vec::new();
+    for job in planned {
+        let member_id = format!("matrix:{}", job.index);
+        if record
+            .progress
+            .launched_members
+            .iter()
+            .any(|member| member == &member_id)
+        {
+            continue;
+        }
+        let Some(member) = admission
+            .members
+            .iter()
+            .find(|member| member.id == member_id)
+        else {
+            remaining.push(job);
+            continue;
+        };
+        let Some(host) = member.host.as_deref() else {
+            return Err(token_execution_unknown(
+                record,
+                format!("matrix member {member_id:?} has no pinned host"),
             ));
         };
         let selected = prepared.host_sets.get(&job.on).is_some_and(|names| {
@@ -2280,17 +2440,19 @@ fn validate_matrix_admission_selection(
                     .iter()
                     .any(|candidate| candidate.name == host)
         });
-        if !selected {
-            return Err(token_execution_unknown(
-                record,
+        if selected {
+            remaining.push(job);
+        } else {
+            unplaced.push((
+                job.index,
                 format!(
-                    "matrix member {:?} is pinned to {host:?}, outside the current host selection",
+                    "matrix member {:?} is durably pinned to {host:?}, outside the current host selection",
                     member.id
                 ),
             ));
         }
     }
-    Ok(())
+    Ok((remaining, unplaced))
 }
 
 /// Refuses a pending or partially admitted gang retry whose durable rank pin
@@ -2897,6 +3059,10 @@ pub struct Resumption {
     pub planned: Vec<PlannedJob>,
     /// The jobs of this manifest already on the fleet, in any state.
     pub existing: Vec<(String, crate::job::JobMeta, JobStatus)>,
+    /// Liveness diagnostics retained for matched jobs, keyed by host and job
+    /// id. The existing job tuple stays unchanged so resume planning keeps
+    /// its compatibility projection while faces can surface uncertainty.
+    pub liveness_errors: BTreeMap<(String, JobId), String>,
     /// The matrix points not yet launched.
     pub remaining: Vec<PlannedJob>,
     /// The candidate pool for what remains.
@@ -3153,7 +3319,11 @@ impl ResumeError {
 /// # Errors
 ///
 /// [`ResumeError`], one variant per stage.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "resume discovery reads, validates, and narrows one durable recovery snapshot"
+)]
 pub async fn find_resumption(
     client: &JobClient<'_>,
     search_hosts: &[Host],
@@ -3259,6 +3429,7 @@ pub async fn find_resumption(
         return Err(error);
     }
     let existing = read.jobs;
+    let liveness_errors = read.liveness_errors;
     let remaining = remaining_after(&planned, &existing);
 
     let (mut candidates, mut host_sets) =
@@ -3279,6 +3450,7 @@ pub async fn find_resumption(
         manifest,
         planned,
         existing,
+        liveness_errors,
         remaining,
         hosts: candidates,
         host_sets,
@@ -3449,12 +3621,16 @@ pub struct Recorder<'a> {
 }
 
 impl<'a> Recorder<'a> {
-    /// A recorder for one manifest, writing to the discovered ledger.
+    /// A recorder for one manifest without an ambient ledger.
+    ///
+    /// Application boundaries may inject their selected ledger with
+    /// [`Self::with_ledger`]. Keeping fieldnode out of this constructor makes
+    /// a library drain independent of the caller's XDG state.
     #[must_use]
     pub fn for_manifest(manifest: &str) -> Self {
         Self {
             manifest: Some(manifest.to_owned()),
-            ledger: crate::ledger::Ledger::discover(),
+            ledger: None,
             job_done: Vec::new(),
             hook_reported: std::sync::atomic::AtomicBool::new(false),
             inner: None,
@@ -3462,10 +3638,14 @@ impl<'a> Recorder<'a> {
         }
     }
 
-    /// The ledger to write to, in place of the discovered one.
+    /// The optional ledger to write to.
+    ///
+    /// Both a [`crate::ledger::Ledger`] and an `Option<Ledger>` are accepted,
+    /// so application boundaries can pass an optional explicitly selected
+    /// store while existing callers can inject a concrete one.
     #[must_use]
-    pub fn with_ledger(mut self, ledger: crate::ledger::Ledger) -> Self {
-        self.ledger = Some(ledger);
+    pub fn with_ledger(mut self, ledger: impl Into<Option<crate::ledger::Ledger>>) -> Self {
+        self.ledger = ledger.into();
         self
     }
 
@@ -4359,6 +4539,7 @@ mod tests {
                 name: "GB10".to_owned(),
                 memory_total_mb: None,
                 memory_used_mb: None,
+                memory: None,
                 utilization_pct: 0,
                 temperature_c: temp,
                 uuid: None,
@@ -4620,10 +4801,12 @@ mod tests {
         let host = Host {
             name: "refresh".to_owned(),
             addr: "refresh".to_owned(),
+            local: false,
             peer_addr: None,
             tags: Vec::new(),
             gpus: 0,
             slots: 2,
+            slots_explicit: true,
             strict_gpu: false,
             path: None,
             state_root: Some(root.to_string_lossy().into_owned()),
@@ -4716,10 +4899,12 @@ command = ["sh", "-c", "if [ \"{seed}\" = own ]; then sleep 3; else true; fi"]
         Host {
             name: name.to_owned(),
             addr: name.to_owned(),
+            local: false,
             peer_addr: None,
             tags: tags.iter().map(|t| (*t).to_owned()).collect(),
             gpus: 0,
             slots,
+            slots_explicit: true,
             strict_gpu: false,
             path: None,
             state_root: None,
@@ -5020,7 +5205,65 @@ seed = ["1", "2", "3"]
     }
 
     #[test]
-    fn a_pinned_matrix_member_cannot_escape_a_narrowed_retry() {
+    fn submission_snapshot_backend_changes_refuse_before_retry_side_effects() {
+        let ssh = crate::token::SubmissionCandidateHost::new(
+            "edge",
+            "edge.example.test",
+            "machine-edge",
+            "/home/user/.local/state/spacedeck/machine-edge",
+        )
+        .unwrap();
+        let local = ssh
+            .clone()
+            .with_local_identity(crate::inventory::LocalIdentity {
+                uid: 1000,
+                hostname: "edge-kernel".to_owned(),
+            })
+            .unwrap();
+
+        assert!(submission_candidate_identities_match(
+            std::slice::from_ref(&ssh),
+            std::slice::from_ref(&ssh)
+        ));
+        assert!(!submission_candidate_identities_match(
+            std::slice::from_ref(&ssh),
+            std::slice::from_ref(&local)
+        ));
+        assert!(!submission_candidate_identities_match(
+            std::slice::from_ref(&local),
+            std::slice::from_ref(&ssh)
+        ));
+        assert!(!submission_candidate_identities_match(
+            &[],
+            std::slice::from_ref(&local)
+        ));
+
+        let mut changed_endpoint = ssh.clone();
+        changed_endpoint.addr = "replacement.example.test".to_owned();
+        assert!(!submission_candidate_identities_match(
+            std::slice::from_ref(&ssh),
+            std::slice::from_ref(&changed_endpoint)
+        ));
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn local_snapshot_rejects_a_fixture_transport_without_approval_identity() {
+        let mut host = host("local", &[], 1);
+        host.local = true;
+        let transport = crate::transport::LocalTransport::new();
+        let client = JobClient::new(&transport);
+        let error = submission_local_identity(&client, &host).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("no local transport approval identity"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn an_unlaunched_pinned_matrix_member_is_reported_when_narrowed_away() {
         let mut record = crate::token::SubmissionRecord::new_with_candidates(
             "a".repeat(64),
             "sweep",
@@ -5065,10 +5308,23 @@ command = ["true"]
             max_parallel: 1,
             text: String::new(),
         };
-        let error = validate_matrix_admission_selection(&record, &prepared).unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("outside the current host selection"));
+        let (remaining, unplaced) =
+            narrow_matrix_retry(&record, &prepared, prepared.planned.clone()).unwrap();
+        assert!(remaining.is_empty());
+        assert_eq!(unplaced.len(), 1);
+        assert_eq!(unplaced[0].0, 0);
+        assert!(unplaced[0].1.contains("outside the current host selection"));
+
+        // A recovered launch is already accounted for and must not become an
+        // unplaced point merely because the current selection leaves its pin
+        // out. Recovery removes it before this helper normally runs; this
+        // direct input keeps the invariant explicit at the seam.
+        let mut launched = record;
+        launched.mark_member_launched("matrix:0").unwrap();
+        let (remaining, unplaced) =
+            narrow_matrix_retry(&launched, &prepared, prepared.planned.clone()).unwrap();
+        assert!(remaining.is_empty());
+        assert!(unplaced.is_empty());
     }
 
     #[cfg(all(feature = "system", target_os = "linux"))]

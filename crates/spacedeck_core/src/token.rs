@@ -26,7 +26,7 @@
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
-use crate::inventory::Host;
+use crate::inventory::{Host, LocalIdentity};
 
 /// Version of the target-side token ownership protocol.
 ///
@@ -548,6 +548,10 @@ pub struct SubmissionCandidateHost {
     pub machine_id: String,
     /// Host-scoped state root derived from the target identity.
     pub state_root: String,
+    /// Effective local process identity, when this candidate uses the local
+    /// backend. SSH records omit this field for compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_identity: Option<LocalIdentity>,
 }
 
 impl SubmissionCandidateHost {
@@ -568,9 +572,29 @@ impl SubmissionCandidateHost {
             addr: addr.into(),
             machine_id: machine_id.into(),
             state_root: state_root.into(),
+            local_identity: None,
         };
         candidate.validate()?;
         Ok(candidate)
+    }
+
+    /// Attaches the identity bound by the local transport.
+    ///
+    /// The identity is captured from the transport approval seam, never from
+    /// environment variables or an inventory field. SSH callers leave it
+    /// absent so old records retain their representation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuthorityError`] when the candidate or local hostname fails
+    /// the submission-record validation rules.
+    pub fn with_local_identity(
+        mut self,
+        local_identity: LocalIdentity,
+    ) -> Result<Self, AuthorityError> {
+        self.local_identity = Some(local_identity);
+        self.validate()?;
+        Ok(self)
     }
 
     pub(crate) fn validate(&self) -> Result<(), AuthorityError> {
@@ -578,6 +602,9 @@ impl SubmissionCandidateHost {
         validate_submission_text("candidate address", &self.addr)?;
         validate_submission_component("candidate machine id", &self.machine_id)?;
         validate_submission_text("candidate state root", &self.state_root)?;
+        if let Some(identity) = &self.local_identity {
+            validate_submission_component("candidate local hostname", &identity.hostname)?;
+        }
         Ok(())
     }
 }
@@ -2138,10 +2165,12 @@ mod tests {
         Host {
             name: name.to_owned(),
             addr: name.to_owned(),
+            local: false,
             peer_addr: None,
             tags: Vec::new(),
             gpus: 0,
             slots: 1,
+            slots_explicit: false,
             strict_gpu: false,
             path: None,
             state_root: None,

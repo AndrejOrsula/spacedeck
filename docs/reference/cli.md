@@ -94,6 +94,8 @@ $ spacedeck status [OPTIONS] [SET]
 
 Prints: a JSON result under `--json`, or NDJSON in machine-readable streaming mode; `run --stream` selects NDJSON without requiring `--json`.
 
+Human streams: stdout = `answer`; stderr = `narration`.
+
 ```console
 $ spacedeck status @work --json
 ```
@@ -124,6 +126,8 @@ $ spacedeck gpus [OPTIONS] [SET]
 | `-h, --help` | Print help (see a summary with '-h') |
 
 Prints: a JSON result under `--json`, or NDJSON in machine-readable streaming mode; `run --stream` selects NDJSON without requiring `--json`.
+
+Human streams: stdout = `answer`; stderr = `narration`.
 
 ```console
 $ spacedeck gpus --free --json
@@ -160,6 +164,8 @@ $ spacedeck run [OPTIONS] [ARGV]...
 
 Prints: a JSON result under `--json`, or NDJSON in machine-readable streaming mode; `run --stream` selects NDJSON without requiring `--json`.
 
+Human streams: stdout = `answer`; stderr = `narration`.
+
 ```console
 $ spacedeck run @work uptime
 ```
@@ -184,6 +190,8 @@ $ spacedeck ping [OPTIONS] [SET]
 | `-h, --help` | Print help (see a summary with '-h') |
 
 Prints: one result envelope under `--json`.
+
+Human streams: stdout = `answer`; stderr = `narration`.
 
 ```console
 $ spacedeck ping @all --accept-new
@@ -214,6 +222,8 @@ $ spacedeck submit [OPTIONS] <MANIFEST>
 
 Prints: a JSON result under `--json`, or NDJSON in machine-readable streaming mode; `run --stream` selects NDJSON without requiring `--json`.
 
+Human streams: stdout = `answer`; stderr = `narration`.
+
 ```console
 $ spacedeck submit sweep.toml --token my-unique-token
 ```
@@ -242,6 +252,8 @@ $ spacedeck jobs [OPTIONS] [SET]
 
 Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
 
+Human streams: stdout = `answer`; stderr = `narration`.
+
 ```console
 $ spacedeck jobs --json
 ```
@@ -264,6 +276,8 @@ $ spacedeck job [OPTIONS] <ID>
 | `-h, --help` | Print help (see a summary with '-h') |
 
 Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
+
+Human streams: stdout = `answer`; stderr = `narration`.
 
 ```console
 $ spacedeck job <id> --json
@@ -291,6 +305,8 @@ $ spacedeck logs [OPTIONS] <ID>
 
 Prints: an NDJSON stream under `--json`; human-oriented output otherwise.
 
+Human streams: stdout = `answer`; stderr = `narration`.
+
 ```console
 $ spacedeck logs <id> --offset 0 --json
 ```
@@ -316,6 +332,8 @@ $ spacedeck tail [OPTIONS] <ID>
 | `-h, --help` | Print help (see a summary with '-h') |
 
 Prints: an NDJSON stream under `--json`; human-oriented output otherwise.
+
+Human streams: stdout = `answer`; stderr = `narration`.
 
 ```console
 $ spacedeck tail <id>
@@ -345,6 +363,8 @@ $ spacedeck cancel [OPTIONS] <ID|--manifest <MANIFEST_ID>|--gang <GANG_ID>|--all
 
 Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
 
+Human streams: stdout = `answer`; stderr = `narration`.
+
 ```console
 $ spacedeck cancel <id>
 ```
@@ -370,6 +390,8 @@ $ spacedeck sync [OPTIONS] <PROFILE>
 
 Prints: a JSON result under `--json`, or NDJSON in machine-readable streaming mode; `run --stream` selects NDJSON without requiring `--json`.
 
+Human streams: stdout = `answer`; stderr = `narration`.
+
 ```console
 $ spacedeck sync checkpoints --plan
 ```
@@ -388,12 +410,15 @@ $ spacedeck copy [OPTIONS] <[SET] SRC...> <DEST>...
 | `<[SET] SRC...> <DEST>...` | The host set unless `--on` named it, then one or more local sources, then the remote destination directory.<br><br>The last path is the destination, which is `cp` and `scp`'s order and `rsync`'s: a shape nobody has to look up. One positional list rather than a set and a list, because the set is optional here: two positionals would have handed the first source to the set whenever `--on` was given.<br><br>Required. |
 | `--exclude <PATTERN>` | Patterns to skip, as `rsync` spells them |
 | `--plan` | Show the `rsync --dry-run` invocations, without moving anything.<br><br>A local source that does not exist is named, because the real run would fail on it.<br><br>Default: `false` |
+| `--mkpath` | Create missing parents of a remote push destination<br><br>Default: `false` |
 | `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
 
 Prints: a JSON result under `--json`, or NDJSON in machine-readable streaming mode; `run --stream` selects NDJSON without requiring `--json`.
+
+Human streams: stdout = `answer`; stderr = `narration`.
 
 ```console
 $ spacedeck copy @queues ~/models/policy.safetensors ~/models
@@ -419,6 +444,8 @@ $ spacedeck fetch [OPTIONS] <[SET] REMOTE> <INTO>...
 | `-h, --help` | Print help (see a summary with '-h') |
 
 Prints: a JSON result under `--json`, or NDJSON in machine-readable streaming mode; `run --stream` selects NDJSON without requiring `--json`.
+
+Human streams: stdout = `answer`; stderr = `narration`.
 
 ```console
 $ spacedeck fetch @work ~/runs ~/fleet/runs/{host}
@@ -446,6 +473,8 @@ $ spacedeck resume [OPTIONS] <MANIFEST-ID>
 
 Prints: a JSON result under `--json`, or NDJSON in machine-readable streaming mode; `run --stream` selects NDJSON without requiring `--json`.
 
+Human streams: stdout = `answer`; stderr = `narration`.
+
 ```console
 $ spacedeck resume <manifest-id>
 ```
@@ -466,7 +495,9 @@ $ spacedeck mcp [OPTIONS]
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
 
-Prints: nothing on stdout; `--json` does not apply.
+Prints: no CLI JSON result mode; stream roles below describe terminal, protocol or listener ownership.
+
+Human streams: stdout = `protocol`; stderr = `narration`.
 
 ```console
 $ spacedeck mcp --stdio
@@ -489,7 +520,9 @@ $ spacedeck tui [OPTIONS]
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
 
-Prints: nothing on stdout; `--json` does not apply.
+Prints: no CLI JSON result mode; stream roles below describe terminal, protocol or listener ownership.
+
+Human streams: stdout = `terminal`; stderr = `terminal`. This command hands the terminal to its interactive client.
 
 ```console
 $ spacedeck tui
@@ -515,7 +548,9 @@ $ spacedeck serve [OPTIONS]
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
 
-Prints: nothing on stdout; `--json` does not apply.
+Prints: no CLI JSON result mode; stream roles below describe terminal, protocol or listener ownership.
+
+Human streams: stdout = `none`; stderr = `narration`.
 
 ```console
 $ spacedeck serve --addr 127.0.0.1:7878
@@ -540,6 +575,8 @@ $ spacedeck watch [OPTIONS] <GANG-ID>
 | `-h, --help` | Print help (see a summary with '-h') |
 
 Prints: an NDJSON stream under `--json`; human-oriented output otherwise.
+
+Human streams: stdout = `answer`; stderr = `narration`.
 
 ```console
 $ spacedeck watch <gang-id>
@@ -588,6 +625,8 @@ $ spacedeck workflow query [OPTIONS] --on <HOST>
 
 Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
 
+Human streams: stdout = `answer`; stderr = `narration`.
+
 ```console
 $ spacedeck workflow query --on <host>
 ```
@@ -612,6 +651,8 @@ $ spacedeck workflow acquire [OPTIONS] --on <HOST> --request <FILE>
 | `-h, --help` | Print help (see a summary with '-h') |
 
 Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
+
+Human streams: stdout = `answer`; stderr = `narration`.
 
 ```console
 $ spacedeck workflow acquire --on <host> --request request.json --plan
@@ -639,6 +680,8 @@ $ spacedeck workflow renew [OPTIONS] --on <HOST> --lease <FILE>
 
 Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
 
+Human streams: stdout = `answer`; stderr = `narration`.
+
 ```console
 $ spacedeck workflow renew --on <host> --lease lease.json --plan
 ```
@@ -664,6 +707,8 @@ $ spacedeck workflow fence [OPTIONS] --on <HOST> --lease <FILE>
 
 Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
 
+Human streams: stdout = `answer`; stderr = `narration`.
+
 ```console
 $ spacedeck workflow fence --on <host> --lease lease.json --plan
 ```
@@ -688,6 +733,8 @@ $ spacedeck workflow release [OPTIONS] --on <HOST> --lease <FILE>
 | `-h, --help` | Print help (see a summary with '-h') |
 
 Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
+
+Human streams: stdout = `answer`; stderr = `narration`.
 
 ```console
 $ spacedeck workflow release --on <host> --lease lease.json --plan
@@ -718,6 +765,8 @@ $ spacedeck workflow submit [OPTIONS] --on <HOST> --lease <FILE> --stage <ID> <A
 
 Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
 
+Human streams: stdout = `answer`; stderr = `narration`.
+
 ```console
 $ spacedeck workflow submit --on <host> --lease lease.json --stage verify --plan -- true
 ```
@@ -746,6 +795,8 @@ $ spacedeck workflow copy [OPTIONS] --on <HOST> --lease <FILE> --stage <ID> --so
 
 Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
 
+Human streams: stdout = `answer`; stderr = `narration`.
+
 ```console
 $ spacedeck workflow copy --on <host> --lease lease.json --stage source --source ./source --destination /tmp/workflow-source --plan
 ```
@@ -769,6 +820,8 @@ $ spacedeck sessions [OPTIONS] [SET]
 | `-h, --help` | Print help (see a summary with '-h') |
 
 Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
+
+Human streams: stdout = `answer`; stderr = `narration`.
 
 ```console
 $ spacedeck sessions @work --json
@@ -794,6 +847,8 @@ $ spacedeck peek [OPTIONS] <HOST/SESSION>
 
 Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
 
+Human streams: stdout = `answer`; stderr = `narration`.
+
 ```console
 $ spacedeck peek <host>/<session> --json
 ```
@@ -818,6 +873,8 @@ $ spacedeck watch-session [OPTIONS] <HOST/SESSION>
 
 Prints: an NDJSON stream under `--json`; human-oriented output otherwise.
 
+Human streams: stdout = `answer`; stderr = `narration`.
+
 ```console
 $ spacedeck watch-session <host>/<session>
 ```
@@ -840,6 +897,8 @@ $ spacedeck attach [OPTIONS] <HOST[/SESSION]>
 | `-h, --help` | Print help (see a summary with '-h') |
 
 Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
+
+Human streams: stdout = `answer`; stderr = `narration`. With `--exec`, this command hands stdout and stderr to its interactive client.
 
 ```console
 $ spacedeck attach <host> --json
@@ -864,6 +923,8 @@ $ spacedeck shell [OPTIONS] <HOST>
 | `-h, --help` | Print help (see a summary with '-h') |
 
 Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
+
+Human streams: stdout = `terminal`; stderr = `terminal`. This command hands the terminal to its interactive client.
 
 ```console
 $ spacedeck shell edge --json
@@ -897,6 +958,8 @@ $ spacedeck history [OPTIONS]
 
 Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
 
+Human streams: stdout = `answer`; stderr = `narration`.
+
 ```console
 $ spacedeck history --limit 10 --json
 ```
@@ -918,6 +981,8 @@ $ spacedeck usage [OPTIONS]
 | `-h, --help` | Print help (see a summary with '-h') |
 
 Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
+
+Human streams: stdout = `answer`; stderr = `narration`.
 
 ```console
 $ spacedeck usage --days 30 --json
@@ -943,6 +1008,8 @@ $ spacedeck ledger [OPTIONS]
 
 Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
 
+Human streams: stdout = `answer`; stderr = `narration`.
+
 ```console
 $ spacedeck ledger --by host --json
 ```
@@ -964,6 +1031,8 @@ $ spacedeck doctor [OPTIONS]
 | `-h, --help` | Print help (see a summary with '-h') |
 
 Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
+
+Human streams: stdout = `answer`; stderr = `narration`.
 
 ```console
 $ spacedeck doctor --no-probe
@@ -989,6 +1058,8 @@ $ spacedeck wake [OPTIONS] [SET]
 
 Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
 
+Human streams: stdout = `answer`; stderr = `narration`.
+
 ```console
 $ spacedeck wake relay01 --via edge
 ```
@@ -1011,6 +1082,8 @@ $ spacedeck schema [OPTIONS]
 | `-h, --help` | Print help (see a summary with '-h') |
 
 Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
+
+Human streams: stdout = `answer`; stderr = `narration`.
 
 ```console
 $ spacedeck schema
@@ -1059,6 +1132,8 @@ $ spacedeck config check [OPTIONS]
 
 Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
 
+Human streams: stdout = `answer`; stderr = `narration`.
+
 ```console
 $ spacedeck config check --no-probe
 ```
@@ -1082,6 +1157,8 @@ $ spacedeck config sets [OPTIONS]
 
 Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
 
+Human streams: stdout = `answer`; stderr = `narration`.
+
 ```console
 $ spacedeck config sets --json
 ```
@@ -1102,6 +1179,8 @@ $ spacedeck config profiles [OPTIONS]
 | `-h, --help` | Print help (see a summary with '-h') |
 
 Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
+
+Human streams: stdout = `answer`; stderr = `narration`.
 
 ```console
 $ spacedeck config profiles --json
@@ -1126,6 +1205,8 @@ $ spacedeck config hosts [OPTIONS] [SET]
 
 Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
 
+Human streams: stdout = `answer`; stderr = `narration`.
+
 ```console
 $ spacedeck config hosts @work --json
 ```
@@ -1146,6 +1227,8 @@ $ spacedeck config print [OPTIONS]
 | `-h, --help` | Print help (see a summary with '-h') |
 
 Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
+
+Human streams: stdout = `answer`; stderr = `narration`.
 
 ```console
 $ spacedeck config print --json
@@ -1170,6 +1253,8 @@ $ spacedeck config init [OPTIONS]
 
 Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
 
+Human streams: stdout = `answer`; stderr = `narration`.
+
 ```console
 $ spacedeck config init --write
 ```
@@ -1193,6 +1278,8 @@ $ spacedeck config token-migration-plan [OPTIONS] --legacy-authority <HOST> --na
 | `-h, --help` | Print help (see a summary with '-h') |
 
 Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
+
+Human streams: stdout = `answer`; stderr = `narration`.
 
 ```console
 $ spacedeck config token-migration-plan --legacy-authority old-a --legacy-authority old-b --namespace fleet --writers-fenced --json
@@ -1235,6 +1322,8 @@ $ spacedeck plans list [OPTIONS]
 
 Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
 
+Human streams: stdout = `answer`; stderr = `narration`.
+
 ```console
 $ spacedeck plans list --json
 ```
@@ -1257,6 +1346,8 @@ $ spacedeck plans revoke [OPTIONS] <TOKEN>
 
 Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
 
+Human streams: stdout = `answer`; stderr = `narration`.
+
 ```console
 $ spacedeck plans revoke <token>
 ```
@@ -1278,6 +1369,8 @@ $ spacedeck completions [OPTIONS] <SHELL>
 | `-h, --help` | Print help (see a summary with '-h') |
 
 Prints: text for a person or a shell; `--json` does not apply.
+
+Human streams: stdout = `answer`; stderr = `narration`.
 
 ```console
 $ spacedeck completions fish

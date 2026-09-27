@@ -3,11 +3,12 @@
 #![cfg(all(feature = "system", target_os = "linux"))]
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
 };
+use std::time::{Duration, Instant};
 
 use spacedeck_core::gang::GangPlan;
 use spacedeck_core::inventory::Host;
@@ -26,10 +27,12 @@ fn host(name: &str, root: &Path) -> Host {
     Host {
         name: name.to_owned(),
         addr: name.to_owned(),
+        local: false,
         peer_addr: None,
         tags: Vec::new(),
         gpus: 0,
         slots: 1,
+        slots_explicit: false,
         strict_gpu: false,
         path: None,
         state_root: Some(root.to_string_lossy().into_owned()),
@@ -59,6 +62,153 @@ fn capability_answer(machine_id: &str) -> String {
          path=/usr/bin:/bin\n\
          home=/tmp\n"
     )
+}
+
+#[derive(Debug, Clone)]
+struct TenantClaimAttempt {
+    elapsed: Duration,
+    outcome: Result<ExecOutcome, TransportError>,
+}
+
+struct TenantRaceTransport {
+    inner: LocalTransport,
+    claims: Arc<Mutex<Vec<TenantClaimAttempt>>>,
+}
+
+fn is_tenant_claim(command: &str) -> bool {
+    decoded_wire_script(command).is_some_and(|script| script.contains("SD_LOCK="))
+}
+
+impl Transport for TenantRaceTransport {
+    fn exec<'a>(
+        &'a self,
+        host: &'a Host,
+        command: &'a str,
+        stdin: Option<&'a [u8]>,
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        let tenant_claim = is_tenant_claim(command);
+        let claims = Arc::clone(&self.claims);
+        let started = Instant::now();
+        Box::pin(async move {
+            let outcome = self.inner.exec(host, command, stdin).await;
+            if tenant_claim {
+                claims
+                    .lock()
+                    .expect("tenant claim log")
+                    .push(TenantClaimAttempt {
+                        elapsed: started.elapsed(),
+                        outcome: outcome.clone(),
+                    });
+            }
+            outcome
+        })
+    }
+}
+
+struct TenantRaceCleanup {
+    root: PathBuf,
+    gate: PathBuf,
+    armed: bool,
+}
+
+impl TenantRaceCleanup {
+    fn new(root: PathBuf, gate: PathBuf) -> Self {
+        Self {
+            root,
+            gate,
+            armed: true,
+        }
+    }
+
+    fn release(&self) {
+        let _ = std::fs::write(&self.gate, b"release\n");
+    }
+
+    fn try_remove(&mut self) -> bool {
+        let quiesced = wait_for_no_active_jobs(&self.root, Duration::from_secs(5));
+        if quiesced {
+            let _ = std::fs::remove_dir_all(&self.root);
+        } else {
+            eprintln!(
+                "tenant race cleanup retained uncertain target state at {}",
+                self.root.display()
+            );
+        }
+        self.armed = false;
+        quiesced
+    }
+
+    fn finish(mut self) {
+        self.release();
+        assert!(
+            self.try_remove(),
+            "tenant race target did not reach terminal cleanup"
+        );
+    }
+}
+
+impl Drop for TenantRaceCleanup {
+    fn drop(&mut self) {
+        if self.armed {
+            self.release();
+            self.try_remove();
+        }
+    }
+}
+
+fn target_has_no_active_jobs(root: &Path) -> Option<bool> {
+    // The launch-owned active index is removed only after the supervisor has
+    // reached terminal state and released the job's leases.
+    let machines = match std::fs::read_dir(root) {
+        Ok(machines) => machines,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(true),
+        Err(_) => return None,
+    };
+    for machine in machines {
+        let machine = machine.ok()?;
+        if !machine.file_type().ok()?.is_dir() {
+            continue;
+        }
+        let active = machine.path().join("active");
+        match std::fs::read_dir(active) {
+            Ok(mut entries) => match entries.next() {
+                None => {}
+                Some(Ok(_)) => return Some(false),
+                Some(Err(_)) => return None,
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    Some(true)
+}
+
+fn wait_for_no_active_jobs(root: &Path, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match target_has_no_active_jobs(root) {
+            Some(true) => return true,
+            None => return false,
+            Some(false) if Instant::now() >= deadline => return false,
+            Some(false) => {}
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn child_names(path: &Path) -> Vec<String> {
+    let mut names = std::fs::read_dir(path)
+        .expect("target state directory")
+        .map(|entry| {
+            entry
+                .expect("target state entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect::<Vec<_>>();
+    names.sort();
+    names
 }
 
 struct Recording {
@@ -1135,12 +1285,28 @@ async fn concurrent_clients_racing_a_zero_slot_tenant_cap_admit_exactly_one() {
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&root);
+    let mut root_builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut root_builder, 0o700);
+    root_builder.create(&root).expect("tenant race root");
+    let gate = root.join("release");
+    let cleanup = TenantRaceCleanup::new(root.clone(), gate.clone());
     let target = host("tenant-race", &root);
-    let transport = LocalTransport::new();
+    let claims = Arc::new(Mutex::new(Vec::new()));
+    let transport = TenantRaceTransport {
+        inner: LocalTransport::new(),
+        claims: Arc::clone(&claims),
+    };
     let client_a = JobClient::new(&transport);
     let client_b = JobClient::new(&transport);
     let request = SubmitRequest {
-        command: RenderedCommand::Argv(vec!["sleep".to_owned(), "3".to_owned()]),
+        command: RenderedCommand::Argv(vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            "i=0; while [ ! -e \"$1\" ] && [ \"$i\" -lt 12000 ]; do i=$((i + 1)); sleep 0.01; done; [ -e \"$1\" ]".to_owned(),
+            "tenant-race-payload".to_owned(),
+            gate.to_string_lossy().into_owned(),
+        ]),
         slots: 0,
         max_tenants: Some(1),
         log_cap_bytes: 0,
@@ -1157,29 +1323,57 @@ async fn concurrent_clients_racing_a_zero_slot_tenant_cap_admit_exactly_one() {
         (Ok(_), Ok(_)) => panic!("both racing clients were admitted past max_tenants=1"),
         (Err(a), Err(b)) => panic!("neither racing client was admitted: {a} / {b}"),
     };
+    let loser_was_bounded_lock_timeout =
+        matches!(&loser, JobClientError::TenantLeaseIndeterminate { .. });
     assert!(
-        matches!(loser, JobClientError::TooManyTenants { .. }),
+        matches!(&loser, JobClientError::TooManyTenants { .. }) || loser_was_bounded_lock_timeout,
         "{loser}"
     );
 
-    // Exactly one lease directory exists, and it belongs to the winner; the
-    // refused client left nothing behind under the shared tenant root.
-    let mut leases = Vec::new();
-    for machine in std::fs::read_dir(&root).expect("state root") {
-        let tenants = machine.expect("machine dir").path().join("tenants");
-        let Ok(entries) = std::fs::read_dir(&tenants) else {
-            continue;
-        };
-        for entry in entries {
-            let entry = entry.expect("lease entry");
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name != ".lock" {
-                leases.push(name);
-            }
-        }
+    let attempts = claims.lock().expect("tenant claim log").clone();
+    assert_eq!(attempts.len(), 2, "{attempts:?}");
+    if loser_was_bounded_lock_timeout {
+        let indeterminate = attempts
+            .iter()
+            .find(|attempt| {
+                attempt.outcome.as_ref().is_ok_and(|outcome| {
+                    outcome.exit == Some(0)
+                        && !outcome.truncated
+                        && outcome.stderr.is_empty()
+                        && outcome.stdout == "result=indeterminate\n"
+                })
+            })
+            .expect("bounded lock timeout response");
+        assert!(
+            indeterminate.elapsed >= Duration::from_secs(4),
+            "indeterminate tenant claim was not the six-attempt lock bound: {indeterminate:?}"
+        );
     }
+
+    // Under target load, the winning claim's durable sync can keep `.lock`
+    // busy through all six one-second attempts. The client then fails closed
+    // with TenantLeaseIndeterminate. Accept that variant only with target
+    // evidence proving one admission and one launch; a parser or transport
+    // failure cannot satisfy the observed five-second indeterminate response.
+    let state_root = client_a
+        .context(&target)
+        .await
+        .expect("tenant race context")
+        .state_root
+        .clone();
+    let tenants = Path::new(state_root.path()).join("tenants");
+    let leases = child_names(&tenants)
+        .into_iter()
+        .filter(|name| name != ".lock")
+        .collect::<Vec<_>>();
     assert_eq!(leases, vec![winner.as_str().to_owned()], "{leases:?}");
+    assert!(!tenants.join(".lock").exists(), "tenant lock leaked");
+
+    let jobs = child_names(&Path::new(state_root.path()).join("jobs"));
+    assert_eq!(jobs, vec![winner.as_str().to_owned()], "{jobs:?}");
+    let active = child_names(Path::new(&state_root.active_dir()));
+    assert_eq!(active, vec![winner.as_str().to_owned()], "{active:?}");
 
     let _ = client_a.cancel(&target, &winner, 2).await;
-    let _ = std::fs::remove_dir_all(root);
+    cleanup.finish();
 }

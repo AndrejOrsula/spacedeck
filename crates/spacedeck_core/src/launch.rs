@@ -61,6 +61,18 @@ pub const DEFAULT_LOG_CAP_BYTES: u64 = 256 * 1024 * 1024;
 /// How much of the log tail is read to find the result line.
 const RESULT_TAIL_BYTES: u64 = 64 * 1024;
 
+/// Maximum source bytes read for the diagnostic stderr tail.
+const STDERR_TAIL_SOURCE_BYTES: usize = 4097;
+
+/// Maximum UTF-8 bytes retained in the diagnostic stderr tail.
+const STDERR_TAIL_OUTPUT_BYTES: usize = 4096;
+
+/// Maximum logical lines retained in the diagnostic stderr tail.
+const STDERR_TAIL_MAX_LINES: usize = 20;
+
+/// Base64 output for the bounded stderr source read cannot exceed this size.
+const STDERR_TAIL_MAX_ENCODED_BYTES: usize = STDERR_TAIL_SOURCE_BYTES.div_ceil(3) * 4;
+
 /// How often the supervisor checks log size, in seconds.
 const LOG_CHECK_INTERVAL_SECS: u32 = 30;
 
@@ -320,7 +332,10 @@ pub fn launch(spec: &LaunchSpec) -> Result<Launch, LaunchError> {
     let _ = writeln!(s, "  [ \"$SD_CLEANUP_DONE\" = no ] || return 0");
     let _ = writeln!(s, "  SD_CLEANUP_DONE=yes");
     let _ = writeln!(s, "  if [ -d \"$SD_DIR\" ]; then");
-    let _ = writeln!(s, "    printf 'lost\\n' >\"$SD_DIR/status.failed.$$\" 2>/dev/null && mv \"$SD_DIR/status.failed.$$\" \"$SD_DIR/status\" 2>/dev/null || :");
+    let _ = writeln!(
+        s,
+        "    printf 'lost\\n' >\"$SD_DIR/status.failed.$$\" 2>/dev/null && mv \"$SD_DIR/status.failed.$$\" \"$SD_DIR/status\" 2>/dev/null || :"
+    );
     let _ = writeln!(s, "    : >\"$SD_DIR/ended\" 2>/dev/null || :");
     let _ = writeln!(
         s,
@@ -518,8 +533,14 @@ pub fn launch(spec: &LaunchSpec) -> Result<Launch, LaunchError> {
     let _ = writeln!(s, "        fi");
     let _ = writeln!(s, "        ;;");
     let _ = writeln!(s, "    esac");
-    let _ = writeln!(s, "    if [ ! -s \"$SD_DIR/pgid\" ] && [ ! -s \"$SD_DIR/supervisor_pgid\" ] && [ \"$SD_SUPERVISOR_ALIVE\" = no ] && [ -n \"$SD_SUPERVISOR_STATUS\" ] && [ \"$SD_SUPERVISOR_STATUS\" -ne 0 ]; then");
-    let _ = writeln!(s, "      printf 'lost\\n' >\"$SD_DIR/status.failed.$$\" 2>/dev/null && mv \"$SD_DIR/status.failed.$$\" \"$SD_DIR/status\" 2>/dev/null || :");
+    let _ = writeln!(
+        s,
+        "    if [ ! -s \"$SD_DIR/pgid\" ] && [ ! -s \"$SD_DIR/supervisor_pgid\" ] && [ \"$SD_SUPERVISOR_ALIVE\" = no ] && [ -n \"$SD_SUPERVISOR_STATUS\" ] && [ \"$SD_SUPERVISOR_STATUS\" -ne 0 ]; then"
+    );
+    let _ = writeln!(
+        s,
+        "      printf 'lost\\n' >\"$SD_DIR/status.failed.$$\" 2>/dev/null && mv \"$SD_DIR/status.failed.$$\" \"$SD_DIR/status\" 2>/dev/null || :"
+    );
     let _ = writeln!(s, "      : >\"$SD_DIR/ended\" 2>/dev/null || :");
     let _ = writeln!(
         s,
@@ -653,9 +674,10 @@ fn write_heredoc(out: &mut String, path: &str, terminator: &str, body: &str) {
 
 /// Appends one fixed lifecycle event and keeps the journal bounded.
 fn append_lifecycle_event(s: &mut String, event: &str) {
+    let schema = crate::job::LIFECYCLE_EVENT_SCHEMA;
     let _ = writeln!(
         s,
-        "printf '{{\"schema\":\"spacedeck/lifecycle-v1\",\"event\":\"{event}\",\"job_id\":\"%s\"}}\\n' \"$SD_JOB\" >>\"$SD_DIR/events.jsonl\" 2>/dev/null || true"
+        "printf '{{\"schema\":\"{schema}\",\"event\":\"{event}\",\"job_id\":\"%s\"}}\\n' \"$SD_JOB\" >>\"$SD_DIR/events.jsonl\" 2>/dev/null || true"
     );
     let _ = writeln!(s, "chmod 600 \"$SD_DIR/events.jsonl\" 2>/dev/null || true");
     let _ = writeln!(
@@ -667,7 +689,10 @@ fn append_lifecycle_event(s: &mut String, event: &str) {
         "if [ \"$SD_EVENT_SIZE\" -gt {} ] 2>/dev/null; then",
         crate::job::LIFECYCLE_EVENT_CAP_BYTES
     );
-    let _ = writeln!(s, "  tail -n 256 \"$SD_DIR/events.jsonl\" >\"$SD_DIR/events.jsonl.tmp.$$\" 2>/dev/null && chmod 600 \"$SD_DIR/events.jsonl.tmp.$$\" 2>/dev/null && mv \"$SD_DIR/events.jsonl.tmp.$$\" \"$SD_DIR/events.jsonl\" 2>/dev/null || rm -f \"$SD_DIR/events.jsonl.tmp.$$\" 2>/dev/null || true");
+    let _ = writeln!(
+        s,
+        "  tail -n 256 \"$SD_DIR/events.jsonl\" >\"$SD_DIR/events.jsonl.tmp.$$\" 2>/dev/null && chmod 600 \"$SD_DIR/events.jsonl.tmp.$$\" 2>/dev/null && mv \"$SD_DIR/events.jsonl.tmp.$$\" \"$SD_DIR/events.jsonl\" 2>/dev/null || rm -f \"$SD_DIR/events.jsonl.tmp.$$\" 2>/dev/null || true"
+    );
     let _ = writeln!(s, "fi");
 }
 
@@ -722,7 +747,10 @@ fn payload_script(spec: &LaunchSpec) -> Result<String, LaunchError> {
     let _ = writeln!(s, "SD_DONE=\"$SD_DIR/payload_done\"");
     let _ = writeln!(s, "SD_STATE=\"$SD_DIR/controller_state\"");
     let _ = writeln!(s, "SD_EVENTS=\"$SD_DIR/events.jsonl\"");
-    let _ = writeln!(s, "rm -f \"$SD_CONTROLLER\" \"$SD_READY\" \"$SD_ACK\" \"$SD_DONE\" \"$SD_STATE\" 2>/dev/null || true");
+    let _ = writeln!(
+        s,
+        "rm -f \"$SD_CONTROLLER\" \"$SD_READY\" \"$SD_ACK\" \"$SD_DONE\" \"$SD_STATE\" 2>/dev/null || true"
+    );
     // The payload shell remains the session leader while it waits for the
     // foreground command. Passing its pid lets the controller exclude this
     // bookkeeping process from group liveness while still seeing every
@@ -731,7 +759,7 @@ fn payload_script(spec: &LaunchSpec) -> Result<String, LaunchError> {
     let _ = writeln!(
         s,
         "sh -c {} spacedeck-controller \"$SD_CONTROL\" \"$SD_JOB\" \"$SD_READY\" \"$SD_CONTROLLER\" \"$SD_ACK\" \"$SD_DONE\" \"$SD_STATE\" \"$SD_EVENTS\" \"$SD_JOB\" \"$$\" >/dev/null 2>&1 &",
-        sh_quote(crate::render::controller_script())
+        sh_quote(&crate::render::controller_script())
     );
     append_lifecycle_event(&mut s, "payload_started");
     // The env file is data, never code. `export \"$k=$v\"` does not re-scan the
@@ -1058,7 +1086,10 @@ fn write_supervisor_epilogue(s: &mut String, has_watcher: bool) {
     let _ = writeln!(s, "SD_NATURAL=no");
     let _ = writeln!(s, "[ -f \"$SD_DIR/payload_done\" ] && SD_NATURAL=yes");
     let _ = writeln!(s, "SD_CANCEL_ACCEPTED=no");
-    let _ = writeln!(s, "case \"$SD_CONTROLLER_STATE\" in term_sent|terminated|kill_sent|killed) SD_CANCEL_ACCEPTED=yes ;; esac");
+    let _ = writeln!(
+        s,
+        "case \"$SD_CONTROLLER_STATE\" in term_sent|terminated|kill_sent|killed) SD_CANCEL_ACCEPTED=yes ;; esac"
+    );
     let _ = writeln!(s, "case \"$SD_CUR\" in");
     // Older clients published `killing` before the controller read their
     // frame. Keep that record readable, but let the accepted controller state
@@ -1076,7 +1107,10 @@ fn write_supervisor_epilogue(s: &mut String, has_watcher: bool) {
         "    if [ \"$SD_NATURAL\" = yes ] && [ -n \"$SD_CODE\" ]; then SD_ST=\"exited:$SD_CODE\""
     );
     let _ = writeln!(s, "    else");
-    let _ = writeln!(s, "      case \"$SD_CONTROLLER_STATE\" in term_sent|terminated|kill_sent|killed) SD_ST=killed ;; *) SD_ST=lost ;; esac");
+    let _ = writeln!(
+        s,
+        "      case \"$SD_CONTROLLER_STATE\" in term_sent|terminated|kill_sent|killed) SD_ST=killed ;; *) SD_ST=lost ;; esac"
+    );
     let _ = writeln!(s, "    fi ;;");
     let _ = writeln!(s, "  unkillable) SD_ST=unkillable ;;");
     // The launcher can publish `lost` when no payload process group appeared
@@ -1232,15 +1266,21 @@ pub fn poll_script(state_root: &StateRoot, extra: &[JobId], scope: PollScope) ->
         "SD_BOOT=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)"
     );
     let _ = writeln!(s, "printf 'boot_id\\t%s\\n' \"$SD_BOOT\"");
-    let _ = writeln!(s, "SD_UNAVAILABLE=no");
+    let _ = writeln!(s, "SD_ANY_UNKNOWN=no");
+    let _ = writeln!(s, "SD_COUNT=0");
     let _ = writeln!(s, "sd_report() {{");
     let _ = writeln!(s, "  SD_JOB=\"$1\"");
     let _ = writeln!(s, "  SD_D=\"$SD_STATE/jobs/$SD_JOB\"");
     let _ = writeln!(s, "  [ -d \"$SD_D\" ] || return 0");
-    let _ = writeln!(s, "  SD_PG=$(cat \"$SD_D/pgid\" 2>/dev/null || echo '')");
+    // Marker contents are untrusted target data. Keep raw values for
+    // classification, but only validated values reach the tab-delimited wire.
     let _ = writeln!(
         s,
-        "  SD_SP=$(cat \"$SD_D/supervisor_pgid\" 2>/dev/null || echo '')"
+        "  SD_PG_RAW=$(cat \"$SD_D/pgid\" 2>/dev/null || echo '')"
+    );
+    let _ = writeln!(
+        s,
+        "  SD_SP_RAW=$(cat \"$SD_D/supervisor_pgid\" 2>/dev/null || echo '')"
     );
     let _ = writeln!(
         s,
@@ -1248,7 +1288,7 @@ pub fn poll_script(state_root: &StateRoot, extra: &[JobId], scope: PollScope) ->
     );
     let _ = writeln!(
         s,
-        "  SD_KEY=$(cat \"$SD_D/start_key\" 2>/dev/null || echo '')"
+        "  SD_KEY_RAW=$(cat \"$SD_D/start_key\" 2>/dev/null || echo '')"
     );
     // Liveness is a property of the *group*, not of the leader. A
     // `train.sh` ending in `tensorboard --logdir . &` outlives its leader, and
@@ -1257,20 +1297,50 @@ pub fn poll_script(state_root: &StateRoot, extra: &[JobId], scope: PollScope) ->
     // Keep the probe result separate from the wire booleans. The old shell
     // check made every malformed marker and every EPERM look like `no`, which
     // let reconcile call a live job lost and let the scheduler reclaim it.
+    let _ = writeln!(s, "  SD_PG=");
+    let _ = writeln!(s, "  SD_PG_VALID=no");
     let _ = writeln!(s, "  SD_GROUP_RESULT=missing");
-    let _ = writeln!(s, "  case \"$SD_PG\" in");
+    let _ = writeln!(s, "  case \"$SD_PG_RAW\" in");
     let _ = writeln!(s, "    '') SD_GROUP_RESULT=missing ;;");
     let _ = writeln!(s, "    0*|*[!0-9]*) SD_GROUP_RESULT=malformed ;;");
     let _ = writeln!(s, "    *)");
-    append_process_group_probe(&mut s, "SD_GROUP_RESULT", "SD_PG", "      ");
+    let _ = writeln!(s, "      case \"${{#SD_PG_RAW}}\" in");
+    let _ = writeln!(s, "        1|2|3|4|5|6|7|8|9) SD_PG_VALID=yes ;;");
+    let _ = writeln!(
+        s,
+        "        10) [ \"$SD_PG_RAW\" -le 4294967295 ] 2>/dev/null && SD_PG_VALID=yes ;;"
+    );
+    let _ = writeln!(s, "        *) : ;;");
+    let _ = writeln!(s, "      esac");
+    let _ = writeln!(s, "      if [ \"$SD_PG_VALID\" = yes ]; then");
+    let _ = writeln!(s, "        SD_PG=\"$SD_PG_RAW\"");
+    append_process_group_probe(&mut s, "SD_GROUP_RESULT", "SD_PG", "        ");
+    let _ = writeln!(s, "      else");
+    let _ = writeln!(s, "        SD_GROUP_RESULT=malformed");
+    let _ = writeln!(s, "      fi");
     let _ = writeln!(s, "      ;;");
     let _ = writeln!(s, "  esac");
+    let _ = writeln!(s, "  SD_SP=");
+    let _ = writeln!(s, "  SD_SP_VALID=no");
     let _ = writeln!(s, "  SD_SUPERVISOR_RESULT=missing");
-    let _ = writeln!(s, "  case \"$SD_SP\" in");
+    let _ = writeln!(s, "  case \"$SD_SP_RAW\" in");
     let _ = writeln!(s, "    '') SD_SUPERVISOR_RESULT=missing ;;");
     let _ = writeln!(s, "    0*|*[!0-9]*) SD_SUPERVISOR_RESULT=malformed ;;");
     let _ = writeln!(s, "    *)");
-    append_process_group_probe(&mut s, "SD_SUPERVISOR_RESULT", "SD_SP", "      ");
+    let _ = writeln!(s, "      case \"${{#SD_SP_RAW}}\" in");
+    let _ = writeln!(s, "        1|2|3|4|5|6|7|8|9) SD_SP_VALID=yes ;;");
+    let _ = writeln!(
+        s,
+        "        10) [ \"$SD_SP_RAW\" -le 4294967295 ] 2>/dev/null && SD_SP_VALID=yes ;;"
+    );
+    let _ = writeln!(s, "        *) : ;;");
+    let _ = writeln!(s, "      esac");
+    let _ = writeln!(s, "      if [ \"$SD_SP_VALID\" = yes ]; then");
+    let _ = writeln!(s, "        SD_SP=\"$SD_SP_RAW\"");
+    append_process_group_probe(&mut s, "SD_SUPERVISOR_RESULT", "SD_SP", "        ");
+    let _ = writeln!(s, "      else");
+    let _ = writeln!(s, "        SD_SUPERVISOR_RESULT=malformed");
+    let _ = writeln!(s, "      fi");
     let _ = writeln!(s, "      ;;");
     let _ = writeln!(s, "  esac");
     // The status is read *last*, and the order is the whole point.
@@ -1295,29 +1365,48 @@ pub fn poll_script(state_root: &StateRoot, extra: &[JobId], scope: PollScope) ->
     );
     // A terminal status is authoritative even if an old or damaged record no
     // longer has liveness markers. `launching` without a payload group is the
-    // expected pre-publication window. Every other unknown result must fail
-    // the whole poll, because the existing client parser intentionally maps
-    // only the literal `yes` to true and would otherwise turn uncertainty into
-    // a false liveness answer.
+    // expected pre-publication window. Unknown liveness is retained on this
+    // job only; the row still goes to stdout and the footer still counts it.
     let _ = writeln!(s, "  SD_A=no");
     let _ = writeln!(s, "  SD_B=no");
+    let _ = writeln!(s, "  SD_ERROR=");
+    let _ = writeln!(s, "  SD_LIVENESS=liveness=ok");
     let _ = writeln!(s, "  SD_OLD_BOOT=no");
+    let _ = writeln!(s, "  SD_KEY=");
     let _ = writeln!(s, "  SD_KEY_VALID=no");
-    let _ = writeln!(s, "  SD_KEY_BOOT=${{SD_KEY%% *}}");
-    let _ = writeln!(s, "  SD_KEY_TICKS=${{SD_KEY#* }}");
+    let _ = writeln!(s, "  SD_TICKS_VALID=no");
+    let _ = writeln!(s, "  SD_KEY_BOOT=${{SD_KEY_RAW%% *}}");
+    let _ = writeln!(s, "  SD_KEY_TICKS=${{SD_KEY_RAW#* }}");
     // Only a complete start key can prove that a record belongs to a prior
     // boot. A damaged value such as `garbage` must leave a missing PGID
     // unavailable; otherwise the prefix before the absent space looks like a
     // boot mismatch and turns uncertainty into positive absence.
-    let _ = writeln!(s, "  case \"$SD_KEY\" in");
-    let _ = writeln!(s, "    *\" \"*)");
-    let _ = writeln!(s, "      case \"$SD_KEY_BOOT\" in");
-    let _ = writeln!(s, "        ''|*[![:print:]]*) : ;; ");
     let _ = writeln!(
         s,
-        "        *) case \"$SD_KEY_TICKS\" in ''|*[!0-9]*) : ;; *) SD_KEY_VALID=yes ;; esac ;;"
+        "  case \"$SD_KEY_TICKS\" in \
+         ''|*[!0-9]*) : ;; \
+         0) SD_TICKS_VALID=yes ;; \
+         [1-9]*) case \"${{#SD_KEY_TICKS}}\" in \
+           1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16|17|18|19) SD_TICKS_VALID=yes ;; \
+           20) SD_TICKS_OK=$(python3 -c 'import sys; print(\"yes\" if int(sys.argv[1]) <= 18446744073709551615 else \"no\")' \"$SD_KEY_TICKS\" 2>/dev/null || echo no); [ \"$SD_TICKS_OK\" = yes ] && SD_TICKS_VALID=yes ;; \
+           *) : ;; \
+         esac ;; \
+       esac"
     );
-    let _ = writeln!(s, "      esac ;; ");
+    // A start key is two fields, even when the first field happens to be
+    // numeric. Without this explicit boundary check, raw `123` would make
+    // both `${raw%% *}` and `${raw#* }` equal `123`, pass the numeric tick
+    // check, and reach the wire as an invalid key.
+    let _ = writeln!(s, "  case \"$SD_KEY_RAW\" in");
+    let _ = writeln!(s, "    *\" \"*)");
+    let _ = writeln!(s, "      case \"$SD_KEY_BOOT\" in");
+    let _ = writeln!(s, "        ''|*[![:print:]]*) : ;;");
+    let _ = writeln!(
+        s,
+        "        *) [ \"$SD_TICKS_VALID\" = yes ] && SD_KEY_VALID=yes && SD_KEY=\"$SD_KEY_RAW\" ;;"
+    );
+    let _ = writeln!(s, "      esac ;;");
+    let _ = writeln!(s, "    *) : ;;");
     let _ = writeln!(s, "  esac");
     let _ = writeln!(
         s,
@@ -1334,30 +1423,92 @@ pub fn poll_script(state_root: &StateRoot, extra: &[JobId], scope: PollScope) ->
     // payload may already have published its PGID while its status is still
     // `launching`; clearing `SD_A` here makes reconcile call that live group
     // lost when the supervisor has not yet reached `running`.
-    let _ = writeln!(s, "      case \"$SD_KEY\" in '') : ;; *) [ \"$SD_KEY_VALID\" = yes ] || {{ printf 'poll_unavailable\\tjob=%s\\treason=malformed_start_key\\n' \"$SD_JOB\" >&2; SD_UNAVAILABLE=yes; }} ;; esac");
-    let _ = writeln!(s, "      case \"$SD_GROUP_RESULT\" in alive|absent|missing) : ;; *) printf 'poll_unavailable\\tjob=%s\\treason=process_group_liveness_unknown\\n' \"$SD_JOB\" >&2; SD_UNAVAILABLE=yes ;; esac");
-    let _ = writeln!(s, "      case \"$SD_SUPERVISOR_RESULT\" in alive|absent) : ;; missing) [ \"$SD_GROUP_RESULT\" = missing ] || {{ printf 'poll_unavailable\\tjob=%s\\treason=missing_supervisor_process_group_id\\n' \"$SD_JOB\" >&2; SD_UNAVAILABLE=yes; }} ;; *) printf 'poll_unavailable\\tjob=%s\\treason=supervisor_liveness_unknown\\n' \"$SD_JOB\" >&2; SD_UNAVAILABLE=yes ;; esac ;;");
+    let _ = writeln!(
+        s,
+        "      if [ -n \"$SD_KEY_RAW\" ] && [ \"$SD_KEY_VALID\" != yes ]; then SD_ERROR=malformed_start_key; fi"
+    );
+    let _ = writeln!(s, "      case \"$SD_GROUP_RESULT\" in");
+    let _ = writeln!(s, "        alive|absent|missing) : ;;");
+    let _ = writeln!(
+        s,
+        "        malformed) [ -n \"$SD_ERROR\" ] || SD_ERROR=malformed_process_group_id ;;"
+    );
+    let _ = writeln!(
+        s,
+        "        *) [ -n \"$SD_ERROR\" ] || SD_ERROR=process_group_liveness_unknown ;;"
+    );
+    let _ = writeln!(s, "      esac");
+    let _ = writeln!(s, "      case \"$SD_SUPERVISOR_RESULT\" in");
+    let _ = writeln!(s, "        alive|absent) : ;;");
+    let _ = writeln!(
+        s,
+        "        missing) if [ \"$SD_GROUP_RESULT\" != missing ] && [ -z \"$SD_ERROR\" ]; then SD_ERROR=missing_supervisor_process_group_id; fi ;;"
+    );
+    let _ = writeln!(
+        s,
+        "        malformed) [ -n \"$SD_ERROR\" ] || SD_ERROR=malformed_supervisor_process_group_id ;;"
+    );
+    let _ = writeln!(
+        s,
+        "        *) [ -n \"$SD_ERROR\" ] || SD_ERROR=supervisor_liveness_unknown ;;"
+    );
+    let _ = writeln!(s, "      esac ;;");
     let _ = writeln!(s, "    exited:*|killed|unkillable|lost)");
     let _ = writeln!(s, "      : ;;");
     let _ = writeln!(s, "    *)");
+    let _ = writeln!(
+        s,
+        "      if [ -n \"$SD_KEY_RAW\" ] && [ \"$SD_KEY_VALID\" != yes ]; then SD_ERROR=malformed_start_key; fi"
+    );
     let _ = writeln!(s, "      if [ \"$SD_OLD_BOOT\" = yes ]; then");
     let _ = writeln!(s, "        SD_A=no; SD_B=no");
     let _ = writeln!(s, "      else");
     let _ = writeln!(s, "        case \"$SD_GROUP_RESULT\" in");
     let _ = writeln!(s, "          alive|absent) : ;;");
-    let _ = writeln!(s, "          missing) printf 'poll_unavailable\\tjob=%s\\treason=missing_process_group_id\\n' \"$SD_JOB\" >&2; SD_UNAVAILABLE=yes ;;" );
-    let _ = writeln!(s, "          malformed) printf 'poll_unavailable\\tjob=%s\\treason=malformed_process_group_id\\n' \"$SD_JOB\" >&2; SD_UNAVAILABLE=yes ;;" );
-    let _ = writeln!(s, "          *) printf 'poll_unavailable\\tjob=%s\\treason=process_group_liveness_unknown\\n' \"$SD_JOB\" >&2; SD_UNAVAILABLE=yes ;;" );
+    let _ = writeln!(
+        s,
+        "          missing) [ -n \"$SD_ERROR\" ] || SD_ERROR=missing_process_group_id ;;"
+    );
+    let _ = writeln!(
+        s,
+        "          malformed) [ -n \"$SD_ERROR\" ] || SD_ERROR=malformed_process_group_id ;;"
+    );
+    let _ = writeln!(
+        s,
+        "          *) [ -n \"$SD_ERROR\" ] || SD_ERROR=process_group_liveness_unknown ;;"
+    );
     let _ = writeln!(s, "        esac");
     let _ = writeln!(s, "        case \"$SD_SUPERVISOR_RESULT\" in");
     let _ = writeln!(s, "          alive|absent) : ;;");
-    let _ = writeln!(s, "          missing) printf 'poll_unavailable\\tjob=%s\\treason=missing_supervisor_process_group_id\\n' \"$SD_JOB\" >&2; SD_UNAVAILABLE=yes ;;" );
-    let _ = writeln!(s, "          malformed) printf 'poll_unavailable\\tjob=%s\\treason=malformed_supervisor_process_group_id\\n' \"$SD_JOB\" >&2; SD_UNAVAILABLE=yes ;;" );
-    let _ = writeln!(s, "          *) printf 'poll_unavailable\\tjob=%s\\treason=supervisor_liveness_unknown\\n' \"$SD_JOB\" >&2; SD_UNAVAILABLE=yes ;;" );
+    let _ = writeln!(
+        s,
+        "          missing) [ -n \"$SD_ERROR\" ] || SD_ERROR=missing_supervisor_process_group_id ;;"
+    );
+    let _ = writeln!(
+        s,
+        "          malformed) [ -n \"$SD_ERROR\" ] || SD_ERROR=malformed_supervisor_process_group_id ;;"
+    );
+    let _ = writeln!(
+        s,
+        "          *) [ -n \"$SD_ERROR\" ] || SD_ERROR=supervisor_liveness_unknown ;;"
+    );
     let _ = writeln!(s, "        esac");
+    // A running job must have published its identity key. Keep this as a
+    // fallback after the group probes so a record missing both markers gets
+    // the more direct missing-process-group diagnostic; a nonempty malformed
+    // key was already diagnosed above and keeps its existing precedence.
+    let _ = writeln!(
+        s,
+        "      if [ -z \"$SD_KEY_RAW\" ] && [ \"$SD_KEY_VALID\" != yes ] && [ -z \"$SD_ERROR\" ]; then SD_ERROR=malformed_start_key; fi"
+    );
     let _ = writeln!(s, "      fi ;;");
     let _ = writeln!(s, "  esac");
-    let _ = writeln!(s, "  [ \"$SD_UNAVAILABLE\" = yes ] && return 0");
+    let _ = writeln!(s, "  if [ -n \"$SD_ERROR\" ]; then");
+    let _ = writeln!(
+        s,
+        "    SD_A=yes; SD_B=yes; SD_LIVENESS=liveness=unknown:$SD_ERROR; SD_ANY_UNKNOWN=yes"
+    );
+    let _ = writeln!(s, "  fi");
     // The label is stripped of anything that would forge a field boundary. A
     // tag is user-authored, and one containing a tab would otherwise turn one
     // line into two fields the parser reads as something else.
@@ -1385,11 +1536,12 @@ pub fn poll_script(state_root: &StateRoot, extra: &[JobId], scope: PollScope) ->
         s,
         "  SD_TAG=$(tr -d '\\t\\r\\n' <\"$SD_D/tag\" 2>/dev/null || echo '')"
     );
+    let _ = writeln!(s, "  SD_COUNT=$((SD_COUNT + 1))");
     let _ = writeln!(
         s,
-        "  printf 'job\\t%s\\t%s\\t%s\\t%s,%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \
+        "  printf 'job\\t%s\\t%s\\t%s\\t%s,%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \
          \"$SD_JOB\" \"$SD_ST\" \"$SD_PG\" \"$SD_A\" \"$SD_B\" \"$SD_KEY\" \
-         \"$SD_MF\" \"$SD_GG\" \"$SD_TN\" \"$SD_TAG\""
+         \"$SD_MF\" \"$SD_GG\" \"$SD_TN\" \"$SD_TAG\" \"$SD_LIVENESS\""
     );
     let _ = writeln!(s, "}}");
     // The index for the cheap case, the retained job directories for the
@@ -1411,10 +1563,10 @@ pub fn poll_script(state_root: &StateRoot, extra: &[JobId], scope: PollScope) ->
         // the exit code.
         let _ = writeln!(s, "sd_report {}", sh_quote(id.as_str()));
     }
-    // A partial answer is unsafe for a nonterminal job. Make the transport
-    // carry an explicit failed command so `JobClient::exec` cannot hand the
-    // old parser a successful line whose unknown liveness became `no`.
-    let _ = writeln!(s, "if [ \"$SD_UNAVAILABLE\" = yes ]; then exit 75; fi");
+    // The footer proves that every requested row was emitted. The transport
+    // uses exit 75 only when at least one complete row carries uncertainty.
+    let _ = writeln!(s, "printf 'poll_complete\\t%s\\n' \"$SD_COUNT\"");
+    let _ = writeln!(s, "if [ \"$SD_ANY_UNKNOWN\" = yes ]; then exit 75; fi");
     s
 }
 
@@ -2221,6 +2373,47 @@ pub fn outcome_script(state_root: &StateRoot, id: &JobId) -> String {
         );
         let _ = writeln!(s, "printf '\\n'");
     }
+    // Keep the diagnostic read optional: an old job may have no stderr.log,
+    // and a read failure must not turn an otherwise valid outcome into one.
+    // A fresh private directory keeps the read path outside the job tree. The
+    // shell never writes to a guessed target path, even if an old job contains
+    // a planted symlink. The temporary files let it observe tail/base64
+    // failures without putting arbitrary log bytes in a shell variable.
+    let _ = writeln!(
+        s,
+        "SD_ET=$(umask 077 && mktemp -d \"${{TMPDIR:-/tmp}}/spacedeck-outcome.XXXXXXXX\" 2>/dev/null) || SD_ET=''"
+    );
+    let _ = writeln!(s, "if [ -n \"$SD_ET\" ] && [ -d \"$SD_ET\" ]; then");
+    let _ = writeln!(s, "  SD_ER=\"$SD_ET/raw\"");
+    let _ = writeln!(s, "  SD_EB=\"$SD_ET/tail.b64\"");
+    let _ = writeln!(
+        s,
+        "  trap 'rm -f \"$SD_ER\" \"$SD_EB\" 2>/dev/null || true; rmdir \"$SD_ET\" 2>/dev/null || true' 0"
+    );
+    let _ = writeln!(s, "  trap 'exit 143' 1 2 3 15");
+    let _ = writeln!(
+        s,
+        "  if [ -f \"$SD_D/stderr.log\" ] && [ -r \"$SD_D/stderr.log\" ] && tail -c {STDERR_TAIL_SOURCE_BYTES} \"$SD_D/stderr.log\" >\"$SD_ER\" 2>/dev/null && base64 <\"$SD_ER\" >\"$SD_EB\" 2>/dev/null; then"
+    );
+    let _ = writeln!(
+        s,
+        "    SD_EN=$(wc -c <\"$SD_ER\" 2>/dev/null | tr -d '[:space:]')"
+    );
+    // A full 4097-byte read is conservatively treated as having an omitted
+    // prefix. This avoids treating a raced rotation or truncation as a known
+    // complete line, and leaves the parser one byte of source beyond its
+    // 4096-byte output budget.
+    let _ = writeln!(s, "    SD_ETR=0");
+    let _ = writeln!(
+        s,
+        "    [ \"$SD_EN\" = {STDERR_TAIL_SOURCE_BYTES} ] && SD_ETR=1"
+    );
+    let _ = writeln!(s, "    printf 'stderr_tail='");
+    let _ = writeln!(s, "    tr -d '\\n' <\"$SD_EB\"");
+    let _ = writeln!(s, "    printf '\\n'");
+    let _ = writeln!(s, "    printf 'stderr_tail_truncated=%s\\n' \"$SD_ETR\"");
+    let _ = writeln!(s, "  fi");
+    let _ = writeln!(s, "fi");
     s
 }
 
@@ -2238,6 +2431,94 @@ pub struct JobOutcomeRecord {
     /// Empty when the target wrote none; never a reason to distrust the
     /// fields above.
     pub events: crate::job::LifecycleJournal,
+    /// The bounded trailing stderr diagnostic, when the target could read it.
+    pub stderr_tail: Option<String>,
+    /// Whether source bytes, lines, or output bytes were omitted from the tail.
+    pub stderr_tail_truncated: bool,
+}
+
+/// Parses the optional bounded stderr diagnostic from an outcome response.
+fn parse_stderr_tail(stdout: &str) -> (Option<String>, bool) {
+    use base64::Engine as _;
+
+    let encoded = stdout
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("stderr_tail="));
+    let Some(encoded) = encoded else {
+        return (None, false);
+    };
+    let encoded = encoded.trim();
+    if encoded.len() > STDERR_TAIL_MAX_ENCODED_BYTES {
+        return (None, false);
+    }
+    let mut bytes = [0_u8; STDERR_TAIL_SOURCE_BYTES];
+    let Ok(length) =
+        base64::engine::general_purpose::STANDARD.decode_slice(encoded.as_bytes(), &mut bytes)
+    else {
+        return (None, false);
+    };
+    let source_truncated = stdout.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("stderr_tail_truncated=")
+            .map(|value| matches!(value.trim(), "1" | "true" | "yes"))
+    }) == Some(true)
+        || length == STDERR_TAIL_SOURCE_BYTES;
+    let (tail, locally_truncated) = retain_stderr_tail(&bytes[..length], source_truncated);
+    (Some(tail), source_truncated || locally_truncated)
+}
+
+/// Retains a bounded suffix of complete, lossily decoded UTF-8 lines.
+fn retain_stderr_tail(source: &[u8], source_truncated: bool) -> (String, bool) {
+    let mut truncated = false;
+    let source = if source_truncated {
+        truncated = true;
+        match source.iter().position(|byte| *byte == b'\n') {
+            Some(index) => &source[index + 1..],
+            None => &[],
+        }
+    } else {
+        source
+    };
+
+    let mut lines = Vec::new();
+    let mut start = 0;
+    for (index, byte) in source.iter().enumerate() {
+        if *byte == b'\n' {
+            lines.push(String::from_utf8_lossy(&source[start..=index]).into_owned());
+            start = index + 1;
+        }
+    }
+    if start < source.len() {
+        lines.push(String::from_utf8_lossy(&source[start..]).into_owned());
+    }
+
+    if lines.len() > STDERR_TAIL_MAX_LINES {
+        truncated = true;
+        let first = lines.len() - STDERR_TAIL_MAX_LINES;
+        lines.drain(..first);
+    }
+
+    let mut retained = Vec::new();
+    let mut bytes_left = STDERR_TAIL_OUTPUT_BYTES;
+    for line in lines.iter().rev() {
+        if retained.len() == STDERR_TAIL_MAX_LINES {
+            truncated = true;
+            break;
+        }
+        if line.len() > bytes_left {
+            truncated = true;
+            break;
+        }
+        bytes_left -= line.len();
+        retained.push(line);
+    }
+    retained.reverse();
+
+    let mut output = String::new();
+    for line in retained {
+        output.push_str(line);
+    }
+    (output, truncated)
 }
 
 /// Parses [`outcome_script`] output for job `id`.
@@ -2258,6 +2539,7 @@ pub fn parse_outcome(stdout: &str, id: &JobId) -> JobOutcomeRecord {
         let text = String::from_utf8_lossy(&bytes).trim_end().to_owned();
         (!text.is_empty()).then_some(text)
     };
+    let (stderr_tail, stderr_tail_truncated) = parse_stderr_tail(stdout);
     JobOutcomeRecord {
         result_line: read("result_line"),
         started_at: read("started_at"),
@@ -2265,6 +2547,8 @@ pub fn parse_outcome(stdout: &str, id: &JobId) -> JobOutcomeRecord {
         events: read("events")
             .map(|text| crate::job::LifecycleJournal::parse(&text, id))
             .unwrap_or_default(),
+        stderr_tail,
+        stderr_tail_truncated,
     }
 }
 
@@ -2532,8 +2816,9 @@ mod tests {
         let line = "result: 0.42\tcheckpoint=/tmp/a=b";
         let encoded = base64::engine::general_purpose::STANDARD.encode(line);
         let id = job_id();
+        let schema = crate::job::LIFECYCLE_EVENT_SCHEMA;
         let journal = format!(
-            "{{\"schema\":\"spacedeck/lifecycle-v1\",\"event\":\"supervisor_started\",\"job_id\":\"{id}\"}}\n\
+            "{{\"schema\":\"{schema}\",\"event\":\"supervisor_started\",\"job_id\":\"{id}\"}}\n\
              garbage\n"
         );
         let parsed = parse_outcome(
@@ -2557,6 +2842,148 @@ mod tests {
         let empty = parse_outcome("", &id);
         assert_eq!(empty.result_line, None);
         assert_eq!(empty.events, crate::job::LifecycleJournal::default());
+        assert_eq!(empty.stderr_tail, None);
+        assert!(!empty.stderr_tail_truncated);
+    }
+
+    #[test]
+    fn the_stderr_tail_parser_keeps_complete_bounded_lines() {
+        use base64::Engine as _;
+
+        let id = job_id();
+        let response = |bytes: &[u8], source_truncated: bool| {
+            format!(
+                "stderr_tail={}\nstderr_tail_truncated={}\n",
+                base64::engine::general_purpose::STANDARD.encode(bytes),
+                usize::from(source_truncated)
+            )
+        };
+
+        let old = parse_outcome("started_at=\n", &id);
+        assert_eq!(old.stderr_tail, None);
+        assert!(!old.stderr_tail_truncated);
+
+        let empty = parse_outcome(&response(b"", false), &id);
+        assert_eq!(empty.stderr_tail.as_deref(), Some(""));
+        assert!(!empty.stderr_tail_truncated);
+
+        let source: String = (0..21).fold(String::new(), |mut text, index| {
+            writeln!(text, "diagnostic-{index}").unwrap();
+            text
+        });
+        let parsed = parse_outcome(&response(source.as_bytes(), false), &id);
+        let expected: String = (1..21).fold(String::new(), |mut text, index| {
+            writeln!(text, "diagnostic-{index}").unwrap();
+            text
+        });
+        assert_eq!(parsed.stderr_tail.as_deref(), Some(expected.as_str()));
+        assert!(parsed.stderr_tail_truncated);
+
+        let exact = vec![b'x'; STDERR_TAIL_OUTPUT_BYTES];
+        let parsed = parse_outcome(&response(&exact, false), &id);
+        let expected_exact = "x".repeat(STDERR_TAIL_OUTPUT_BYTES);
+        assert_eq!(parsed.stderr_tail.as_deref(), Some(expected_exact.as_str()));
+        assert!(!parsed.stderr_tail_truncated);
+
+        let over = vec![b'x'; STDERR_TAIL_SOURCE_BYTES];
+        let parsed = parse_outcome(&response(&over, false), &id);
+        assert_eq!(parsed.stderr_tail.as_deref(), Some(""));
+        assert!(parsed.stderr_tail_truncated);
+
+        let mut invalid = vec![0xff; 1400];
+        invalid.extend_from_slice(b"\nlast\n");
+        let parsed = parse_outcome(&response(&invalid, false), &id);
+        assert_eq!(parsed.stderr_tail.as_deref(), Some("last\n"));
+        assert!(parsed.stderr_tail_truncated);
+        assert!(parsed
+            .stderr_tail
+            .as_ref()
+            .is_some_and(|tail| tail.len() <= STDERR_TAIL_OUTPUT_BYTES));
+
+        let parsed = parse_outcome(&response(b"partial-leading\nknown\n", true), &id);
+        assert_eq!(parsed.stderr_tail.as_deref(), Some("known\n"));
+        assert!(parsed.stderr_tail_truncated);
+
+        let oversized = format!(
+            "stderr_tail={}\nstderr_tail_truncated=0\n",
+            "A".repeat(STDERR_TAIL_MAX_ENCODED_BYTES + 1)
+        );
+        let parsed = parse_outcome(&oversized, &id);
+        assert_eq!(parsed.stderr_tail, None);
+        assert!(!parsed.stderr_tail_truncated);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_isolated_outcome_script_reads_a_bounded_stderr_tail() {
+        use crate::render::WireCommand;
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::PathBuf;
+
+        let base = std::env::temp_dir().join(format!(
+            "spacedeck-outcome-stderr-tail-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = StateRoot::new(base.to_str().unwrap(), "machine");
+        let id = job_id();
+        let directory = PathBuf::from(root.job_dir(&id));
+        std::fs::create_dir_all(&directory).unwrap();
+        let tmp = base.join("tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let source: String = (0..25).fold(String::new(), |mut text, index| {
+            writeln!(text, "diagnostic-{index}").unwrap();
+            text
+        });
+        std::fs::write(directory.join("stderr.log"), source).unwrap();
+        let sentinel = base.join("sentinel");
+        std::fs::write(&sentinel, b"untouched").unwrap();
+        let planted = directory.join(format!(
+            ".spacedeck-outcome-stderr-tail.{}",
+            std::process::id()
+        ));
+        std::os::unix::fs::symlink(&sentinel, &planted).unwrap();
+        std::fs::set_permissions(&directory, PermissionsExt::from_mode(0o555)).unwrap();
+
+        let run = || {
+            let wire = WireCommand::default().render(&outcome_script(&root, &id));
+            let output = Command::new("sh")
+                .arg("-c")
+                .arg(wire)
+                .env("TMPDIR", &tmp)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let stdout = run();
+        let parsed = parse_outcome(&stdout, &id);
+        let expected: String = (5..25).fold(String::new(), |mut text, index| {
+            writeln!(text, "diagnostic-{index}").unwrap();
+            text
+        });
+        assert_eq!(parsed.stderr_tail.as_deref(), Some(expected.as_str()));
+        assert!(parsed.stderr_tail_truncated);
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"untouched");
+        assert!(planted.exists());
+        std::fs::set_permissions(&directory, PermissionsExt::from_mode(0o755)).unwrap();
+
+        std::fs::remove_file(directory.join("stderr.log")).unwrap();
+        let missing = parse_outcome(&run(), &id);
+        assert_eq!(missing.stderr_tail, None);
+        assert!(!missing.stderr_tail_truncated);
+
+        std::fs::write(directory.join("stderr.log"), b"").unwrap();
+        let empty = parse_outcome(&run(), &id);
+        assert_eq!(empty.stderr_tail.as_deref(), Some(""));
+        assert!(!empty.stderr_tail_truncated);
+        assert!(std::fs::read_dir(&tmp).unwrap().next().is_none());
+
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]

@@ -24,10 +24,12 @@ fn host(name: &str) -> Host {
     Host {
         name: name.to_owned(),
         addr: name.to_owned(),
+        local: false,
         peer_addr: None,
         tags: Vec::new(),
         gpus: 0,
         slots: 1,
+        slots_explicit: false,
         strict_gpu: false,
         path: None,
         state_root: None,

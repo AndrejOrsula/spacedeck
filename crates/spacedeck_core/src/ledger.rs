@@ -258,7 +258,7 @@ impl Ledger {
     /// As [`Ledger::read`], and says how many lines it could not parse.
     ///
     /// A skipped line is not nothing: the ledger is what `usage` and the
-    /// re-rank in §6.2 are computed from, so silently dropping records makes
+    /// usage-based priorities are computed from, so silently dropping records makes
     /// every number derived from them quietly smaller. Counting them is what
     /// lets a verb say so.
     ///

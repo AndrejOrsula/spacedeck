@@ -33,6 +33,7 @@ use spacedeck::contract::{Summary, SCHEMA};
 use spacedeck::doctor::{Check, Verdict};
 use spacedeck::job::{JobId, JobMeta, LifecycleEvent};
 use spacedeck::ledger::TallyRow;
+use spacedeck::recovery::CapacityPolicy;
 use spacedeck::ring::IdleHost;
 use spacedeck::telemetry::HostSample;
 
@@ -182,12 +183,23 @@ pub struct PlanRequired {
     pub expires_at: u64,
     /// The verb this plan is for.
     pub action: String,
-    /// What would happen, in a sentence a person reads.
+    /// Safe human-readable operation preview; sync includes per-host transfer lines.
     pub summary: String,
     /// Every host the call would reach.
     pub hosts: Vec<String>,
     /// What to do with the token.
     pub next_step: String,
+    /// Liveness diagnostics found while preparing a resume plan. Absent for
+    /// ordinary plans and when every retained job had definite liveness.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub liveness_errors: Vec<ResumeLivenessError>,
+    /// Safe command-only previews for submit and remaining resume work.
+    ///
+    /// Empty for operations without a manifest command projection. The core
+    /// projection excludes environment values, working directories and raw
+    /// manifest text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jobs: Vec<spacedeck::manifest::JobPreview>,
 }
 
 /// Safe public projection of a pending approval.
@@ -221,7 +233,12 @@ pub struct PlanSummary {
 pub struct FleetStatus {
     /// The contract version.
     pub schema: &'static str,
-    /// One sample per host, in inventory order.
+    /// One sample per host, in inventory order. Each GPU may carry an
+    /// optional `memory` marker (`supported`, `unsupported` or `unknown`)
+    /// beside its unchanged numeric memory fields; `unknown` preserves an
+    /// unreadable or malformed sample without turning it into zero. A sample
+    /// may also carry the fresh GPU-recovery capacity policy, including its
+    /// effective slots and any warning.
     pub hosts: Vec<HostSample>,
     /// The last few activity points per host, as the cockpit draws them.
     pub trends: BTreeMap<String, Vec<Option<u64>>>,
@@ -298,8 +315,15 @@ pub struct FreeHost {
     pub host: String,
     /// Slots not currently leased.
     pub free: u32,
-    /// Slots the inventory believes it has.
+    /// Effective slots available to this host's policy.
     pub capacity: u32,
+    /// The observed capacity policy, when recovery facts were available.
+    ///
+    /// This is optional so older responses remain readable and so an
+    /// unreachable host remains represented by [`UnreachableHost`]. The
+    /// `capacity` field is the policy's effective value when this is present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity_policy: Option<CapacityPolicy>,
     /// Its tags, for a caller deciding between candidates.
     pub tags: Vec<String>,
     /// How many GPUs the inventory declares.
@@ -424,6 +448,12 @@ pub struct RankRow {
     pub tag: Option<String>,
     /// Its lifecycle state.
     pub status: String,
+    /// Why the target could not establish liveness for this job, when known.
+    ///
+    /// The diagnostic preserves the recorded nonterminal state and occupancy;
+    /// it never turns an uncertain observation into a terminal answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub liveness_error: Option<String>,
 }
 
 /// `job_status` for a gang.
@@ -434,7 +464,8 @@ pub struct GangStatus {
     pub schema: &'static str,
     /// The gang asked about.
     pub gang_id: String,
-    /// Every rank found, by rank.
+    /// Every rank found, by rank. A row may carry `liveness_error` when the
+    /// target preserved its state but could not establish process liveness.
     pub ranks: Vec<RankRow>,
     /// Always `unsupervised` from this face: supervision is a property of a
     /// live client, and a conversation ends.
@@ -465,6 +496,12 @@ pub struct ManifestJobRow {
     pub axes: BTreeMap<String, String>,
     /// Its lifecycle state.
     pub status: String,
+    /// Why the target could not establish liveness for this job, when known.
+    ///
+    /// Older responses omit this additive field; an uncertain observation
+    /// keeps the recorded status and occupancy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub liveness_error: Option<String>,
 }
 
 /// `job_status` for a manifest.
@@ -475,7 +512,9 @@ pub struct ManifestStatus {
     pub schema: &'static str,
     /// The manifest asked about.
     pub manifest_id: String,
-    /// Every job of it that any host still knows about.
+    /// Every job of it that any host still knows about. A row may carry
+    /// `liveness_error` when the target preserved its state but could not
+    /// establish process liveness.
     pub jobs: Vec<ManifestJobRow>,
     /// How many hosts could not be read completely, so `jobs` may be missing
     /// some.
@@ -525,6 +564,12 @@ pub struct JobDetail {
     pub host: String,
     /// Its lifecycle state.
     pub status: String,
+    /// Why the target could not establish liveness for this job, when known.
+    ///
+    /// The diagnostic is observational. Terminal records and valid boot
+    /// boundaries remain authoritative.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub liveness_error: Option<String>,
     /// The last non-empty line of its stdout, by the ecosystem's convention.
     pub result_line: Option<String>,
     /// When it started, as the supervisor wrote it.
@@ -533,6 +578,17 @@ pub struct JobDetail {
     pub ended_at: Option<String>,
     /// What the target recorded about it at launch.
     pub meta: Option<JobMeta>,
+    /// Historical observations from this server's ring, not job resource attribution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry_context: Option<spacedeck::job_diagnostics::TelemetryContext>,
+    /// At most 20 logical lines and 4 KiB from the job's stderr.
+    ///
+    /// Absent when unavailable; an empty string is a readable empty log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stderr_tail: Option<String>,
+    /// Whether source bytes or complete lines were omitted from the tail.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stderr_tail_truncated: bool,
     /// The job's lifecycle journal, in file order.
     ///
     /// A diagnostic trail, never an authority: `status`, `result_line` and
@@ -563,6 +619,11 @@ pub struct ActiveJobRow {
     pub job_id: JobId,
     /// Its lifecycle state.
     pub status: String,
+    /// Why the target could not establish liveness for this job, when known.
+    ///
+    /// The row remains visible with its recorded status and occupancy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub liveness_error: Option<String>,
 }
 
 /// `job_status` with no selector: what is active.
@@ -580,7 +641,9 @@ pub struct ActiveJobs {
     /// Why the listing is not an answer, when `code` is set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// Every job every reachable host is running.
+    /// Every job every reachable host is running. A row may carry
+    /// `liveness_error` when the target preserved its state but could not
+    /// establish process liveness.
     pub active: Vec<ActiveJobRow>,
     /// How many hosts could not be polled.
     ///
@@ -653,6 +716,10 @@ pub struct SyncPlan {
     pub profile: String,
     /// `push` or `pull`.
     pub direction: String,
+    /// Whether the profile opts into creating missing remote destination
+    /// parents. Pull profiles retain their historical local-parent behavior.
+    #[serde(default)]
+    pub mkpath: bool,
     /// The resolved selected hosts, after an optional narrowing.
     pub hosts: Vec<String>,
     /// One planned transfer per host.
@@ -1030,6 +1097,21 @@ pub struct PlansRevoke {
     pub note: String,
 }
 
+/// Liveness uncertainty found while reading a retained resume job.
+///
+/// The host and job id keep this diagnostic tied to the existing-job count;
+/// uncertainty never changes resume status or placement accounting.
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(title = "ResumeLivenessError")]
+pub struct ResumeLivenessError {
+    /// The host retaining the job.
+    pub host: String,
+    /// The retained job.
+    pub job_id: JobId,
+    /// Why process liveness could not be established.
+    pub liveness_error: String,
+}
+
 /// `resume` with `plan`, or with nothing left to place.
 #[derive(Debug, Serialize, JsonSchema)]
 #[schemars(title = "ResumePreview")]
@@ -1054,6 +1136,13 @@ pub struct ResumePreview {
     /// caller's `hosts` narrowing, so their points were not counted. Empty
     /// without a narrowing: then an unanswered host refuses the resume.
     pub unread_excluded: Vec<String>,
+    /// Liveness diagnostics for already placed jobs. Absent when every
+    /// retained job had a definite liveness observation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub liveness_errors: Vec<ResumeLivenessError>,
+    /// Safe command-only previews for jobs still selected for resume.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jobs: Vec<spacedeck::manifest::JobPreview>,
 }
 
 /// `resume`, which either shows the queue or places from it.
@@ -1094,6 +1183,10 @@ pub struct Resume {
     /// Hosts that could hold a point, did not answer, and were left out by the
     /// caller's `hosts` narrowing, so their points were not counted.
     pub unread_excluded: Vec<String>,
+    /// Liveness diagnostics for already placed jobs. Absent when every
+    /// retained job had a definite liveness observation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub liveness_errors: Vec<ResumeLivenessError>,
 }
 
 /// One job this call signalled.

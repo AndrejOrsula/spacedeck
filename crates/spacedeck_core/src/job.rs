@@ -797,6 +797,12 @@ pub struct JobObservation {
     /// is the only cap on them, and counting them needs the poll to say which
     /// they are.
     pub tenant: bool,
+    /// Why process liveness could not be established for this observation.
+    ///
+    /// A diagnostic belongs to this job only.  It never changes the recorded
+    /// status or authorizes lease release, and a complete poll can still carry
+    /// other jobs whose liveness was answered normally.
+    pub liveness_error: Option<String>,
 }
 
 impl JobObservation {
@@ -812,9 +818,14 @@ impl JobObservation {
         // A boot boundary settles it outright: whatever that pgid names today,
         // it is not this job.
         if let Some(key) = &self.start_key {
-            if !boot_id.is_empty() && key.boot_id != boot_id {
+            if valid_boot_id(&key.boot_id) && valid_boot_id(boot_id) && key.boot_id != boot_id {
                 return JobStatus::Lost;
             }
+        }
+        // An uncertain probe is not evidence of a dead group.  Preserve the
+        // target's raw state and let the caller surface the diagnostic.
+        if self.liveness_error.is_some() {
+            return self.status.clone();
         }
         // A job that has not yet recorded a process group has nothing to check.
         // Between the job directory appearing and the payload writing its pgid
@@ -837,6 +848,13 @@ impl JobObservation {
         }
         JobStatus::Lost
     }
+}
+
+/// Whether a boot id is a usable observed boundary rather than an unavailable
+/// placeholder from a target that could not read `/proc`.
+pub(crate) fn valid_boot_id(boot_id: &str) -> bool {
+    let boot_id = boot_id.trim();
+    !boot_id.is_empty() && boot_id != "unknown"
 }
 
 /// A slice of one job's log, as `tail` and `logs` return it.
@@ -1065,9 +1083,16 @@ impl PollReport {
             let manifest = optional(5);
             let gang = optional(6);
             let tenant = fields.get(7).is_some_and(|f| f.trim() == "yes");
-            // The label is last, because it is the one a person writes: a tab
-            // inside it can only be itself rather than shifting a field.
+            // Keep the historical label position; appends its diagnostic
+            // after this field. The writer strips label framing characters.
             let tag = optional(8);
+            let liveness_error = fields.get(9).and_then(|field| {
+                field
+                    .trim()
+                    .strip_prefix("liveness=unknown:")
+                    .filter(|reason| !reason.is_empty())
+                    .map(ToOwned::to_owned)
+            });
             report.jobs.push(JobObservation {
                 id,
                 status,
@@ -1079,10 +1104,206 @@ impl PollReport {
                 manifest,
                 gang,
                 tenant,
+                liveness_error,
             });
         }
         Ok(report)
     }
+
+    /// Parses the complete, counted poll protocol.
+    ///
+    /// Unlike [`Self::parse`], this decoder accepts only the current framing:
+    /// one boot record first, ten fields on every job row, and one counted
+    /// completion record last.  It is the only poll decoder that may be used
+    /// with an exit-75 response; the generic command path must continue to
+    /// reject that exit for ordinary commands.
+    ///
+    /// # Errors
+    ///
+    /// [`JobError::MalformedPoll`] when framing, fields, diagnostics, or the
+    /// final row count are incomplete or inconsistent.
+    pub fn parse_complete(stdout: &str) -> Result<Self, JobError> {
+        if !stdout.ends_with('\n') {
+            return Err(malformed_poll(
+                "complete poll is missing its terminating newline",
+            ));
+        }
+        let mut lines: Vec<&str> = stdout.split('\n').collect();
+        if lines.last() == Some(&"") {
+            lines.pop();
+        }
+        if lines.is_empty() || lines.iter().any(|line| line.is_empty()) {
+            return Err(malformed_poll("complete poll is empty or has a blank line"));
+        }
+
+        let boot = lines[0]
+            .strip_prefix("boot_id\t")
+            .ok_or_else(|| malformed_poll("complete poll must begin with boot_id"))?;
+        if boot.is_empty()
+            || boot.contains('\t')
+            || boot
+                .chars()
+                .any(|character| character.is_control() || character.is_whitespace())
+        {
+            return Err(malformed_poll("complete poll has an invalid boot id"));
+        }
+        let mut report = Self {
+            boot_id: boot.to_owned(),
+            jobs: Vec::new(),
+        };
+        let mut completed = None;
+        for (index, line) in lines.iter().enumerate().skip(1) {
+            if let Some(rest) = line.strip_prefix("job\t") {
+                let fields: Vec<&str> = rest.split('\t').collect();
+                if fields.len() != 10 {
+                    return Err(malformed_poll(format!(
+                        "complete job line has {} fields, expected 10",
+                        fields.len()
+                    )));
+                }
+                report.jobs.push(parse_complete_job(&fields)?);
+                continue;
+            }
+            let Some(rest) = line.strip_prefix("poll_complete\t") else {
+                return Err(malformed_poll(format!(
+                    "unexpected complete poll line {line:?}"
+                )));
+            };
+            if completed.is_some() || index + 1 != lines.len() {
+                return Err(malformed_poll("poll_complete is not the final frame"));
+            }
+            let count = parse_decimal(rest, "poll_complete count")?;
+            completed = Some(count);
+        }
+        let count = completed.ok_or_else(|| malformed_poll("complete poll is missing footer"))?;
+        if count != report.jobs.len() {
+            return Err(malformed_poll(format!(
+                "poll_complete count {count} does not match {} job rows",
+                report.jobs.len()
+            )));
+        }
+        Ok(report)
+    }
+}
+
+/// The closed diagnostic vocabulary carried by a complete poll frame.
+const POLL_LIVENESS_REASONS: &[&str] = &[
+    "missing_process_group_id",
+    "malformed_process_group_id",
+    "process_group_liveness_unknown",
+    "missing_supervisor_process_group_id",
+    "malformed_supervisor_process_group_id",
+    "supervisor_liveness_unknown",
+    "malformed_start_key",
+];
+
+fn malformed_poll(reason: impl Into<String>) -> JobError {
+    JobError::MalformedPoll {
+        reason: reason.into(),
+    }
+}
+
+fn parse_decimal(text: &str, field: &str) -> Result<usize, JobError> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(malformed_poll(format!("{field} is not a decimal integer")));
+    }
+    text.parse::<usize>()
+        .map_err(|_| malformed_poll(format!("{field} overflows usize")))
+}
+
+fn parse_complete_job(fields: &[&str]) -> Result<JobObservation, JobError> {
+    let id = JobId::parse(fields[0])?;
+    let status = if fields[1] == fields[1].trim() {
+        JobStatus::parse(fields[1])?
+    } else {
+        return Err(malformed_poll("job status has surrounding whitespace"));
+    };
+
+    let pgid = if fields[2].is_empty() {
+        None
+    } else {
+        if fields[2].starts_with('0') || !fields[2].bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(malformed_poll("job process-group id is malformed"));
+        }
+        let value = fields[2]
+            .parse::<u32>()
+            .map_err(|_| malformed_poll("job process-group id overflows u32"))?;
+        if value == 0 {
+            return Err(malformed_poll("job process-group id is zero"));
+        }
+        Some(value)
+    };
+
+    let (group_alive, supervisor_alive) = match fields[3] {
+        "yes,yes" => (true, true),
+        "yes,no" => (true, false),
+        "no,yes" => (false, true),
+        "no,no" => (false, false),
+        _ => return Err(malformed_poll("job liveness booleans are malformed")),
+    };
+
+    let start_key = if fields[4].is_empty() {
+        None
+    } else {
+        if fields[4] != fields[4].trim()
+            || fields[4].chars().any(char::is_control)
+            || !fields[4].contains(' ')
+        {
+            return Err(malformed_poll("job start key is malformed"));
+        }
+        let key = StartKey::parse(fields[4])?;
+        if key.boot_id.is_empty() {
+            return Err(malformed_poll("job start key has no boot id"));
+        }
+        if !fields[4].split_once(' ').is_some_and(|(_, ticks)| {
+            !ticks.is_empty() && ticks.bytes().all(|byte| byte.is_ascii_digit())
+        }) {
+            return Err(malformed_poll("job start key has malformed start time"));
+        }
+        Some(key)
+    };
+
+    let manifest = poll_label(fields[5]);
+    let gang = poll_label(fields[6]);
+    let tenant = match fields[7] {
+        "yes" => true,
+        "no" => false,
+        _ => return Err(malformed_poll("job tenant field is malformed")),
+    };
+    let liveness_error = match fields[9] {
+        "liveness=ok" => None,
+        value => {
+            let reason = value
+                .strip_prefix("liveness=unknown:")
+                .filter(|reason| POLL_LIVENESS_REASONS.contains(reason))
+                .ok_or_else(|| malformed_poll("job liveness diagnostic is not closed"))?;
+            if (group_alive, supervisor_alive) != (true, true) {
+                return Err(malformed_poll(
+                    "unknown liveness must use conservative yes,yes booleans",
+                ));
+            }
+            if status.is_terminal() {
+                return Err(malformed_poll(
+                    "terminal job cannot carry an unknown liveness diagnostic",
+                ));
+            }
+            Some((*reason).to_owned())
+        }
+    };
+
+    Ok(JobObservation {
+        id,
+        status,
+        pgid,
+        group_alive,
+        supervisor_alive,
+        start_key,
+        tag: poll_label(fields[8]),
+        manifest,
+        gang,
+        tenant,
+        liveness_error,
+    })
 }
 
 #[cfg(test)]
@@ -1334,6 +1555,7 @@ mod tests {
             manifest: None,
             gang: None,
             tenant: false,
+            liveness_error: None,
         };
         // Alive *and* supervised, yet still lost: whatever holds pgid 4711
         // after a reboot, it is not this job. Signalling it would kill a
@@ -1358,6 +1580,7 @@ mod tests {
             manifest: None,
             gang: None,
             tenant: false,
+            liveness_error: None,
         };
         assert_eq!(observation.reconcile("boot"), JobStatus::Launching);
     }
@@ -1378,6 +1601,7 @@ mod tests {
             manifest: None,
             gang: None,
             tenant: false,
+            liveness_error: None,
         };
         // The supervisor is between `wait` returning and the status write.
         // Calling this lost would replace a real exit code with a guess.
@@ -1400,6 +1624,7 @@ mod tests {
             manifest: None,
             gang: None,
             tenant: false,
+            liveness_error: None,
         };
         assert_eq!(observation.reconcile("boot"), JobStatus::Lost);
     }
@@ -1420,6 +1645,7 @@ mod tests {
             manifest: None,
             gang: None,
             tenant: false,
+            liveness_error: None,
         };
         // Even across a reboot: the job finished and said what it returned.
         assert_eq!(observation.reconcile("new"), JobStatus::Exited(7));
@@ -1432,6 +1658,7 @@ mod tests {
         assert!(report.jobs[0].group_alive);
         assert!(!report.jobs[0].supervisor_alive);
         assert!(report.jobs[0].start_key.is_none());
+        assert!(report.jobs[0].liveness_error.is_none());
     }
 
     #[test]
@@ -1441,6 +1668,87 @@ mod tests {
             PollReport::parse(out),
             Err(JobError::MalformedPoll { .. })
         ));
+    }
+
+    #[test]
+    fn an_unknown_liveness_keeps_raw_status_after_boot_validation() {
+        let observation = JobObservation {
+            id: JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap(),
+            status: JobStatus::Running,
+            pgid: None,
+            group_alive: true,
+            supervisor_alive: true,
+            start_key: Some(StartKey {
+                boot_id: "boot".to_owned(),
+                start_time: 1,
+            }),
+            tag: None,
+            manifest: None,
+            gang: None,
+            tenant: false,
+            liveness_error: Some("missing_process_group_id".to_owned()),
+        };
+        assert_eq!(observation.reconcile("boot"), JobStatus::Running);
+        assert_eq!(observation.reconcile("unknown"), JobStatus::Running);
+        assert_eq!(observation.reconcile("other-boot"), JobStatus::Lost);
+
+        let terminal = JobObservation {
+            status: JobStatus::Exited(0),
+            liveness_error: Some("missing_process_group_id".to_owned()),
+            ..observation
+        };
+        assert_eq!(terminal.reconcile("other-boot"), JobStatus::Exited(0));
+    }
+
+    #[test]
+    fn complete_poll_requires_counted_current_rows() {
+        let id = "sd-01JTESTTESTTESTTESTTESTTES";
+        let out = format!(
+            "boot_id\tboot\n\
+             job\t{id}\trunning\t123\tyes,yes\tboot 1\t\t\tno\tlabel\t\
+             liveness=unknown:process_group_liveness_unknown\n\
+             poll_complete\t1\n"
+        );
+        let report = PollReport::parse_complete(&out).unwrap();
+        assert_eq!(report.jobs.len(), 1);
+        assert_eq!(
+            report.jobs[0].liveness_error.as_deref(),
+            Some("process_group_liveness_unknown")
+        );
+        assert_eq!(report.jobs[0].reconcile("boot"), JobStatus::Running);
+
+        for malformed in [
+            out.replace("poll_complete\t1", "poll_complete\t2"),
+            out.replace("poll_complete\t1\n", ""),
+            format!("{out}tail\n"),
+            out.trim_end_matches('\n').to_owned(),
+            out.replace("boot_id\tboot", "boot_id\t boot"),
+            out.replace("boot_id\tboot\n", "boot_id\tboot\nboot_id\tother\n"),
+            format!(
+                "boot_id\tboot\npoll_complete\t1\n\
+                 job\t{id}\trunning\t123\tyes,yes\tboot 1\t\t\tno\tlabel\t\
+                 liveness=ok\n"
+            ),
+            out.replace("poll_complete\t1", "poll_complete\t1x"),
+            out.replace(
+                "poll_complete\t1",
+                "poll_complete\t999999999999999999999999999999",
+            ),
+            out.replace("\njob\t", "\n\njob\t"),
+            out.replace(
+                "liveness=unknown:process_group_liveness_unknown",
+                "liveness=unknown:made_up",
+            ),
+            out.replace("yes,yes", "yes,no"),
+        ] {
+            assert!(
+                matches!(
+                    PollReport::parse_complete(&malformed),
+                    Err(JobError::MalformedPoll { .. })
+                ),
+                "accepted malformed poll: {malformed:?}"
+            );
+        }
     }
 
     #[test]

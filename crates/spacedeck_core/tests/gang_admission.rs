@@ -12,10 +12,12 @@ fn host(name: &str, tags: &[&str], peer_addr: &str, slots: u32) -> Host {
     Host {
         name: name.to_owned(),
         addr: name.to_owned(),
+        local: false,
         peer_addr: Some(peer_addr.to_owned()),
         tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
         gpus: slots,
         slots,
+        slots_explicit: false,
         strict_gpu: false,
         path: None,
         state_root: None,

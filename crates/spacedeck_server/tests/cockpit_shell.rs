@@ -51,14 +51,44 @@ fn deck(name: &str) -> (Spacedeck, std::path::PathBuf) {
 
 /// One public GET: status, headers and body.
 async fn fetch(router: axum::Router, path: &str) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
-    let response = router
-        .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    fetch_request(
+        router,
+        Request::builder()
+            .method("GET")
+            .uri(path)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+}
+
+async fn fetch_request(
+    router: axum::Router,
+    request: Request<Body>,
+) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+    let response = router.oneshot(request).await.unwrap();
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     (status, headers, bytes.to_vec())
+}
+
+async fn fetch_with_validator(
+    router: axum::Router,
+    method: &str,
+    path: &str,
+    validator: &str,
+) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+    fetch_request(
+        router,
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .header("If-None-Match", validator)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
 }
 
 async fn page() -> String {
@@ -95,7 +125,117 @@ async fn every_shell_and_bundle_file_is_revalidated_so_an_upgrade_reaches_the_pa
             Some("no-cache"),
             "{path}"
         );
+        assert!(headers.get("etag").is_some(), "{path}");
     }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn compiled_shell_etags_follow_http_conditional_request_rules() {
+    let (deck, dir) = deck("shell-etag");
+    let app = router(deck, TOKEN.to_owned());
+    let (status, headers, body) = fetch(app.clone(), "/").await;
+    assert_eq!(status, StatusCode::OK);
+    let etag = headers
+        .get("etag")
+        .and_then(|value| value.to_str().ok())
+        .expect("compiled shell has an ETag")
+        .to_owned();
+    assert!(etag.starts_with('"') && etag.ends_with('"'), "{etag}");
+    assert_eq!(headers.get("cache-control").unwrap(), "no-cache");
+
+    for validator in [
+        etag.clone(),
+        format!("W/{etag}"),
+        format!("\"different\", {etag}"),
+        "*".to_owned(),
+    ] {
+        let (status, headers, body) =
+            fetch_with_validator(app.clone(), "GET", "/", &validator).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED, "{validator}");
+        assert!(body.is_empty(), "{validator}");
+        assert_eq!(headers.get("etag").unwrap().to_str().unwrap(), etag);
+        assert_eq!(headers.get("cache-control").unwrap(), "no-cache");
+    }
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/")
+                .header("If-None-Match", "\"different\"")
+                .header("If-None-Match", &etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+    assert!(response
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .is_empty());
+
+    let (status, headers, changed_body) =
+        fetch_with_validator(app.clone(), "GET", "/", "\"different\"").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(changed_body, body);
+    assert_eq!(headers.get("etag").unwrap().to_str().unwrap(), etag);
+
+    let (status, headers, body) = fetch_with_validator(app.clone(), "HEAD", "/", &etag).await;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
+    assert!(body.is_empty());
+    assert_eq!(headers.get("etag").unwrap().to_str().unwrap(), etag);
+
+    // Conditional headers cannot turn an API request into a public shell read.
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/fleet")
+                .header("If-None-Match", &etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn disk_bundle_etags_change_with_the_file_and_keep_conditional_headers() {
+    let (deck, dir) = deck("disk-etag");
+    std::fs::write(dir.join("cockpit.js"), "old bundle").unwrap();
+    let app = router_with_cockpit(deck, TOKEN.to_owned(), Some(dir.clone()));
+    let (status, headers, _body) = fetch(app.clone(), "/cockpit.js").await;
+    assert_eq!(status, StatusCode::OK);
+    let etag = headers
+        .get("etag")
+        .and_then(|value| value.to_str().ok())
+        .expect("disk bundle has an ETag")
+        .to_owned();
+    assert_eq!(headers.get("cache-control").unwrap(), "no-cache");
+
+    let (status, headers, unchanged) =
+        fetch_with_validator(app.clone(), "GET", "/cockpit.js", &format!("W/{etag}")).await;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
+    assert!(unchanged.is_empty());
+    assert_eq!(headers.get("etag").unwrap().to_str().unwrap(), etag);
+
+    std::fs::write(dir.join("cockpit.js"), "new bundle bytes").unwrap();
+    let (status, headers, changed) =
+        fetch_with_validator(app.clone(), "GET", "/cockpit.js", &etag).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(changed, b"new bundle bytes");
+    assert_ne!(headers.get("etag").unwrap().to_str().unwrap(), etag);
+    assert_eq!(headers.get("cache-control").unwrap(), "no-cache");
+
+    let (status, _, body) = fetch_with_validator(app, "HEAD", "/cockpit.js", "*").await;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
+    assert!(body.is_empty());
     let _ = std::fs::remove_dir_all(dir);
 }
 

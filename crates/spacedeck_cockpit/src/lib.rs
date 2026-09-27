@@ -927,6 +927,7 @@ struct SelectionSnapshot {
     run_cwd: String,
     run_env: String,
     submit_token: String,
+    submit_text: String,
     input: Option<spacedeck_tui::app::Input>,
     overlay: spacedeck_tui::app::OverlayKind,
 }
@@ -967,6 +968,7 @@ impl SelectionSnapshot {
             run_cwd: app.run_cwd.clone(),
             run_env: app.run_env.clone(),
             submit_token: app.submit_token.clone(),
+            submit_text: app.submit_text.clone(),
             input: app.input.clone(),
             overlay: match app.overlay {
                 spacedeck_tui::app::Overlay::None => spacedeck_tui::app::OverlayKind::None,
@@ -980,6 +982,45 @@ impl SelectionSnapshot {
                 spacedeck_tui::app::Overlay::Submit => spacedeck_tui::app::OverlayKind::Submit,
             },
         }
+    }
+
+    /// Removes browser-private Run and submit input from a retained fence.
+    fn clear_private(&mut self) {
+        self.run_cwd.clear();
+        self.run_env.clear();
+        self.submit_token.clear();
+        self.submit_text.clear();
+        if self.input.as_ref().is_some_and(|input| {
+            matches!(
+                &input.kind,
+                spacedeck_tui::app::InputKind::Run(
+                    spacedeck_tui::app::RunField::Cwd | spacedeck_tui::app::RunField::Env
+                ) | spacedeck_tui::app::InputKind::SubmitToken
+                    | spacedeck_tui::app::InputKind::SubmitText
+            )
+        }) {
+            self.input = None;
+        }
+    }
+
+    /// The effective private Run values, with an open field's buffer taking
+    /// precedence over its committed value. Focus changes alone do not count
+    /// as edits; typing away and back to the same text does.
+    fn private_run_values(&self) -> (&str, &str) {
+        let mut cwd = self.run_cwd.as_str();
+        let mut env = self.run_env.as_str();
+        if let Some(input) = &self.input {
+            match &input.kind {
+                spacedeck_tui::app::InputKind::Run(spacedeck_tui::app::RunField::Cwd) => {
+                    cwd = input.buffer.as_str();
+                }
+                spacedeck_tui::app::InputKind::Run(spacedeck_tui::app::RunField::Env) => {
+                    env = input.buffer.as_str();
+                }
+                _ => {}
+            }
+        }
+        (cwd, env)
     }
 
     /// Whether the data a slot returns still belongs to the visible request.
@@ -1095,6 +1136,7 @@ struct RequestTicket {
     slot: RequestSlot,
     selection: SelectionSnapshot,
     selection_generation: u64,
+    private_generation: u64,
     mutation_generation: u64,
     mutation: bool,
     /// The shared TUI fence, when this ticket was started by the executor.
@@ -1113,6 +1155,7 @@ struct RequestBook {
     deferred: BTreeMap<RequestSlot, Effect>,
     last_selection: Option<SelectionSnapshot>,
     selection_generations: BTreeMap<RequestSlot, u64>,
+    private_generation: u64,
     mutation_generation: u64,
     enabled: bool,
     visible: bool,
@@ -1127,6 +1170,7 @@ impl RequestBook {
             deferred: BTreeMap::new(),
             last_selection: None,
             selection_generations: BTreeMap::new(),
+            private_generation: 0,
             mutation_generation: 0,
             enabled,
             visible: true,
@@ -1135,6 +1179,13 @@ impl RequestBook {
 
     fn observe(&mut self, app: &App) -> SelectionSnapshot {
         let selection = SelectionSnapshot::from_app(app);
+        if self
+            .last_selection
+            .as_ref()
+            .is_some_and(|previous| previous.private_run_values() != selection.private_run_values())
+        {
+            self.private_generation = self.private_generation.saturating_add(1);
+        }
         if self.last_selection.as_ref() != Some(&selection) {
             if let Some(previous) = &self.last_selection {
                 for slot in RequestSlot::ALL {
@@ -1176,6 +1227,7 @@ impl RequestBook {
                 .get(&slot)
                 .copied()
                 .unwrap_or_default(),
+            private_generation: self.private_generation,
             mutation_generation: self.mutation_generation,
             mutation,
             shared: None,
@@ -1272,15 +1324,45 @@ impl RequestBook {
 
     fn forget(&mut self) -> (Vec<RequestTicket>, Vec<futures::future::AbortHandle>) {
         self.enabled = false;
-        let active = self.active.values().cloned().collect();
+        let mut active = self.active.values().cloned().collect::<Vec<_>>();
+        for ticket in &mut active {
+            ticket.selection.clear_private();
+            if let Some(shared) = ticket.shared.as_mut() {
+                shared.clear_private();
+            }
+        }
         let abort_handles = self.abort_handles.values().cloned().collect();
         self.active.clear();
         self.abort_handles.clear();
         self.deferred.clear();
+        self.last_selection = None;
         for generation in self.selection_generations.values_mut() {
             *generation = generation.saturating_add(1);
         }
         (active, abort_handles)
+    }
+
+    /// Drops browser-private Run copies held by retry fencing.
+    fn clear_private(&mut self) {
+        self.deferred
+            .retain(|_, effect| !effect_contains_private_input(effect));
+        for ticket in self.active.values_mut() {
+            ticket.selection.clear_private();
+            if let Some(shared) = ticket.shared.as_mut() {
+                shared.clear_private();
+            }
+        }
+        if let Some(selection) = self.last_selection.as_mut() {
+            selection.clear_private();
+        }
+    }
+}
+
+fn effect_contains_private_input(effect: &Effect) -> bool {
+    match effect {
+        Effect::Run { .. } | Effect::ConfirmRun { .. } | Effect::Submit { .. } => true,
+        Effect::Confirm { then, .. } => effect_contains_private_input(then),
+        _ => false,
     }
 }
 
@@ -1325,7 +1407,9 @@ enum BrowserAnswer {
         result: Result<spacedeck_tui::ops::CancelAnswer, spacedeck_tui::ops::OpsError>,
     },
     Ping(Result<String, spacedeck_tui::ops::OpsError>),
-    FreeSlots(Result<BTreeMap<String, u32>, spacedeck_tui::ops::OpsError>),
+    FreeSlots(
+        Result<BTreeMap<String, spacedeck_tui::ops::CapacityRow>, spacedeck_tui::ops::OpsError>,
+    ),
     IdleGpus(Result<BTreeMap<String, usize>, spacedeck_tui::ops::OpsError>),
     Wake {
         result: Result<spacedeck_tui::ops::WakeAnswer, spacedeck_tui::ops::OpsError>,
@@ -1377,7 +1461,6 @@ enum BrowserAnswer {
         >,
     },
     Resume {
-        request: spacedeck_tui::ops::ResumeRequest,
         result: Result<
             spacedeck_tui::ops::Gated<
                 spacedeck_tui::ops::ResumeAnswer,
@@ -1568,12 +1651,35 @@ impl EffectExecutor {
             return;
         }
         let overlay = self.app.borrow().overlay.clone();
+        let plan_expired = self.app.borrow().confirmation_expired();
         // `q` on a view is the shared app's: with `Face::Browser` it says a
         // tab has nothing to quit (`app::BROWSER_QUIT*`) and returns no effect.
         // A focused inline field takes Esc and `q` for itself: Esc leaves the
         // field (the terminal keeps the typed TOML) and `q` is a letter. Only
         // a key that reaches the modal itself dismisses it.
         let had_field = self.app.borrow().input.is_some();
+        let scroll = matches!(key, Key::Up | Key::Down | Key::Char('j' | 'k' | 'u' | 'd'));
+        let discard_plan = match &overlay {
+            spacedeck_tui::app::Overlay::Confirm { .. } => !(key == Key::Char('y') || scroll),
+            // A submit plan remains valid only while the modal is untouched.
+            // Enter moves it to the ordinary confirmation overlay; every other
+            // key edits or dismisses the modal and must discard its token.
+            // Leaving a field without typing edits nothing.
+            spacedeck_tui::app::Overlay::Submit => {
+                !(key == Key::Enter || (had_field && key == Key::Esc))
+            }
+            _ => false,
+        };
+        // `App::on_key` clears a dismissed confirmation before the browser can
+        // dispatch its effect. Keep the server token here so a cancelled wake
+        // is revoked after the local pending plan is cleared. Compare the
+        // shared confirmation and browser request so a stale confirmation
+        // cannot revoke a different plan.
+        let cancelled_wake_token = if discard_plan {
+            self.cancelled_wake_token(&overlay)
+        } else {
+            None
+        };
         let effect = self.app.borrow_mut().on_key(key);
         // `App::on_key` observes the shared native fence, but the browser has
         // its own per-slot book. Record even keys that return `Effect::None`:
@@ -1587,18 +1693,6 @@ impl EffectExecutor {
         // Scrolling a confirmation keeps it — plan, token and expiry — as the
         // terminal does. Discarding on `j` meant a long plan could not be read
         // and then approved: the `y` after it re-planned or found no plan.
-        let scroll = matches!(key, Key::Up | Key::Down | Key::Char('j' | 'k' | 'u' | 'd'));
-        let discard_plan = match overlay {
-            spacedeck_tui::app::Overlay::Confirm { .. } => !(key == Key::Char('y') || scroll),
-            // A submit plan remains valid only while the modal is untouched.
-            // Enter moves it to the ordinary confirmation overlay; every other
-            // key edits or dismisses the modal and must discard its token.
-            // Leaving a field without typing edits nothing.
-            spacedeck_tui::app::Overlay::Submit => {
-                !(key == Key::Enter || (had_field && key == Key::Esc))
-            }
-            _ => false,
-        };
         let dismisses_private = match overlay {
             spacedeck_tui::app::Overlay::Confirm { .. } => !(key == Key::Char('y') || scroll),
             spacedeck_tui::app::Overlay::Submit => {
@@ -1606,13 +1700,41 @@ impl EffectExecutor {
             }
             _ => false,
         };
-        if discard_plan {
+        if discard_plan || plan_expired {
             self.clear_pending_plans();
         }
-        if dismisses_private {
+        if dismisses_private || plan_expired {
             self.clear_private_inputs();
         }
+        if matches!(&effect, Effect::None) {
+            if let Some(token) = cancelled_wake_token {
+                self.dispatch(Effect::RevokePlan { token });
+                return;
+            }
+        }
         self.dispatch(effect);
+    }
+
+    fn cancelled_wake_token(&self, overlay: &spacedeck_tui::app::Overlay) -> Option<String> {
+        let token = {
+            let app = self.app.borrow();
+            let spacedeck_tui::app::Overlay::Confirm { then, .. } = overlay else {
+                return None;
+            };
+            if !matches!(then.as_ref(), Effect::Wake { .. }) {
+                return None;
+            }
+            app.confirmation.as_ref()?.plan_token.clone()?
+        };
+        let pending = self.pending.borrow();
+        let matches = pending.wake.as_ref().is_some_and(|plan| {
+            matches!(
+                plan,
+                PendingPlan::Wake { request, .. }
+                    if request.plan_token.as_deref() == Some(token.as_str())
+            )
+        });
+        matches.then_some(token)
     }
 
     fn clear_pending_plans(&self) {
@@ -1625,23 +1747,75 @@ impl EffectExecutor {
         app.submit_plan_expires_at = None;
     }
 
-    /// Clears browser-owned fields that may contain secrets and asks the page
-    /// shell to clear its native controls too. The shell owns the file input
-    /// and soft-keyboard element; keeping this as one event makes logout,
-    /// dismissal, expiry, and successful completion use the same wipe path.
-    fn clear_private_inputs(&self) {
+    /// Drops retained private Run/Submit state while preserving other plans.
+    fn clear_private_state(&self) {
+        {
+            let mut pending = self.pending.borrow_mut();
+            pending.run = None;
+            pending.submit = None;
+        }
+        self.book.borrow_mut().clear_private();
         {
             let mut app = self.app.borrow_mut();
-            app.run_cwd.clear();
-            app.run_env.clear();
+            app.clear_private_run_state();
             app.submit_text.clear();
             app.submit_token.clear();
+            app.submit_plan_lines.clear();
+            app.submit_plan_token = None;
+            app.submit_plan_expires_at = None;
+            if matches!(
+                &app.overlay,
+                spacedeck_tui::app::Overlay::Confirm { then, .. }
+                    if effect_contains_private_input(then)
+            ) {
+                app.overlay = spacedeck_tui::app::Overlay::None;
+                app.confirmation = None;
+                app.confirmation_scroll = 0;
+            }
+            if matches!(
+                &app.pending_plan,
+                Some(spacedeck_tui::PendingPlan::Submit(_))
+            ) || app.confirmation.as_ref().is_some_and(|confirmation| {
+                matches!(confirmation.action.as_deref(), Some("run" | "submit"))
+            }) {
+                app.pending_plan = None;
+                app.confirmation = None;
+            }
         }
+    }
+
+    /// Also clears the shell's file and soft-keyboard controls through the
+    /// shared logout, dismissal, expiry and completion event.
+    fn clear_private_inputs(&self) {
+        self.clear_private_state();
         if let Some(document) = web_sys::window().and_then(|window| window.document()) {
             if let Ok(event) = web_sys::Event::new("spacedeck-clear-private") {
                 let _ = document.dispatch_event(&event);
             }
         }
+    }
+
+    /// Clears an old completed Run without touching a newer form edit.
+    fn clear_stale_run_private(&self, ticket: &RequestTicket, answer: &BrowserAnswer) {
+        let Some((cwd, env)) = completed_run_fields(answer) else {
+            return;
+        };
+        let same_private_generation = {
+            let app = self.app.borrow();
+            let mut book = self.book.borrow_mut();
+            book.observe(&app);
+            book.private_generation == ticket.private_generation
+        };
+        let mut app = self.app.borrow_mut();
+        if same_private_generation {
+            let current_input = app.input.clone();
+            app.clear_private_run_form_if_matches(
+                &ticket.selection.run_cwd,
+                &ticket.selection.run_env,
+                current_input.as_ref(),
+            );
+        }
+        app.clear_private_run_replay_if_matches(cwd, env);
     }
 
     fn dispatch(&self, effect: Effect) {
@@ -2184,20 +2358,29 @@ impl EffectExecutor {
         // A completed mutation keeps its own result even if the operator moved
         // to another view while it was running. Every plan, failure and read
         // still needs both fences to match the state on screen.
-        let accepted =
-            (accepted_private && accepted_shared) || (ticket.mutation && mutation_completed);
+        let fences_match = accepted_private && accepted_shared;
+        let accepted = fences_match || (ticket.mutation && mutation_completed);
+        let private_run_completed = run_private_completed(&answer);
         self.app.borrow_mut().busy = busy;
-        if accepted {
+        if private_run_completed && !fences_match {
+            self.clear_stale_run_private(ticket, &answer);
+        }
+        let refused = if accepted {
             self.remember_plan(&answer, &ticket.selection);
             absorb_browser_answer(&mut self.app.borrow_mut(), answer);
-            let refused = self.app.borrow().failure.as_deref() == Some(HttpOps::TOKEN_REFUSED);
-            if refused {
-                self.token_refused();
-                return;
-            }
-        }
-        if mutation_completed {
+            self.app.borrow().failure.as_deref() == Some(HttpOps::TOKEN_REFUSED)
+        } else {
+            false
+        };
+        if mutation_completed && !private_run_completed {
             self.clear_private_inputs();
+        }
+        if private_run_completed && fences_match {
+            self.clear_private_inputs();
+        }
+        if refused {
+            self.token_refused();
+            return;
         }
         // Absorb first. A plan response can install a confirmation overlay;
         // draining a queued refresh before that step would start it underneath
@@ -2568,7 +2751,7 @@ async fn execute_effect(
             on,
             plan,
         } => execute_submit(ops, &context, manifest, token, on, plan).await,
-        Effect::Resume { manifest } => execute_resume(ops, &context, manifest).await,
+        Effect::Resume { manifest, on } => execute_resume(ops, &context, manifest, on).await,
         Effect::Plans => BrowserAnswer::Plans(ops.plans().await),
         Effect::RevokePlan { token } => {
             let result = ops.revoke_plan(&token).await;
@@ -2607,7 +2790,17 @@ async fn execute_run(
     cwd: Option<String>,
     env: Vec<String>,
 ) -> BrowserAnswer {
-    let result = ops.run(&host_set, &command, cwd.as_deref(), &env).await;
+    let result = if env.is_empty() {
+        ops.run(&host_set, &command, cwd.as_deref(), &env).await
+    } else {
+        match browser_environment(&env) {
+            Ok(environment) => {
+                ops.run_with_explicit_environment(&host_set, &command, cwd.as_deref(), &environment)
+                    .await
+            }
+            Err(error) => Err(error),
+        }
+    };
     BrowserAnswer::Run {
         result,
         outcomes: ops.take_run_outcomes(),
@@ -2645,9 +2838,24 @@ async fn execute_confirm_run(
             env,
         };
     }
-    let result = ops
-        .confirm_run_with_context(&host_set, &command, cwd.as_deref(), &env, &plan_token)
-        .await;
+    let result = if env.is_empty() {
+        ops.confirm_run_with_context(&host_set, &command, cwd.as_deref(), &env, &plan_token)
+            .await
+    } else {
+        match browser_environment(&env) {
+            Ok(environment) => {
+                ops.confirm_run_with_explicit_environment(
+                    &host_set,
+                    &command,
+                    cwd.as_deref(),
+                    &environment,
+                    &plan_token,
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        }
+    };
     BrowserAnswer::Run {
         result,
         outcomes: ops.take_run_outcomes(),
@@ -2656,6 +2864,26 @@ async fn execute_confirm_run(
         cwd,
         env,
     }
+}
+
+/// Decodes the canonical private entries produced by the browser Run form.
+/// Values never enter an error string or a public plan projection.
+fn browser_environment(
+    entries: &[String],
+) -> Result<spacedeck::env::SecretEnvironment, spacedeck_tui::ops::OpsError> {
+    let assignments = entries
+        .iter()
+        .map(|entry| {
+            entry
+                .split_once('=')
+                .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                .ok_or_else(|| {
+                    spacedeck_tui::ops::OpsError::refused(spacedeck_tui::BROWSER_ENV_INVALID)
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    spacedeck::env::SecretEnvironment::new(assignments)
+        .map_err(|_| spacedeck_tui::ops::OpsError::refused(spacedeck_tui::BROWSER_ENV_INVALID))
 }
 
 async fn execute_cancel(
@@ -2910,20 +3138,19 @@ async fn execute_resume(
     ops: Rc<dyn FleetOps>,
     context: &EffectContext,
     manifest: String,
+    on: Option<String>,
 ) -> BrowserAnswer {
     let mut request = spacedeck_tui::ops::ResumeRequest::new(manifest);
+    request.on = on;
     match take_resume_plan(&context.pending, &request, &context.selection) {
         Ok(Some(token)) => request.plan_token = Some(token),
         Ok(None) => request.plan_only = true,
         Err(error) => {
-            return BrowserAnswer::Resume {
-                request,
-                result: Err(error),
-            };
+            return BrowserAnswer::Resume { result: Err(error) };
         }
     }
     let result = ops.resume(&request).await;
-    BrowserAnswer::Resume { request, result }
+    BrowserAnswer::Resume { result }
 }
 
 fn plan_is_live(expires_at: u64) -> bool {
@@ -3180,6 +3407,32 @@ fn answer_mutation_completed(answer: &BrowserAnswer) -> bool {
     }
 }
 
+/// A browser run's private values are no longer useful after its final answer,
+/// including a typed refusal. A held plan is the one exception: its exact
+/// request remains until confirmation or dismissal.
+fn run_private_completed(answer: &BrowserAnswer) -> bool {
+    matches!(
+        answer,
+        BrowserAnswer::Run {
+            result: Ok(spacedeck_tui::ops::RunAnswer::Rows(_)) | Err(_),
+            ..
+        }
+    )
+}
+
+fn completed_run_fields(answer: &BrowserAnswer) -> Option<(Option<&str>, &[String])> {
+    let BrowserAnswer::Run {
+        result: _,
+        cwd,
+        env,
+        ..
+    } = answer
+    else {
+        return None;
+    };
+    run_private_completed(answer).then_some((cwd.as_deref(), env.as_slice()))
+}
+
 /// The manifest text a browser submits.
 ///
 /// In the modal's inline mode the effect carries the TOML typed into the grid,
@@ -3227,9 +3480,14 @@ fn browser_manifest(manifest: &str, inline: bool) -> Result<String, spacedeck_tu
     ))
 }
 
-/// A server plan as a person reads it — the one sentence every face writes.
+/// A server plan as a person reads it — the safe summary and resolved hosts
+/// every face confirms.
 fn plan_text<R>(plan: &spacedeck_tui::ops::Plan<R>) -> String {
-    spacedeck_tui::app::plan_text(&plan.summary, &plan.hosts)
+    spacedeck_tui::app::plan_text_with_jobs(
+        &plan.summary,
+        &plan.hosts,
+        plan.jobs.as_deref().unwrap_or(&[]),
+    )
 }
 
 fn submit_message(answer: &spacedeck_tui::ops::SubmitAnswer) -> String {
@@ -3247,7 +3505,7 @@ fn submit_message(answer: &spacedeck_tui::ops::SubmitAnswer) -> String {
 }
 
 fn resume_message(answer: &spacedeck_tui::ops::ResumeAnswer) -> String {
-    match answer {
+    let status = match answer {
         spacedeck_tui::ops::ResumeAnswer::Preview(answer) => format!(
             "{}: {} left, {} already placed",
             answer.manifest_id, answer.remaining, answer.already_placed
@@ -3258,6 +3516,15 @@ fn resume_message(answer: &spacedeck_tui::ops::ResumeAnswer) -> String {
             answer.remaining,
             answer.running.len()
         ),
+    };
+    let errors = match answer {
+        spacedeck_tui::ops::ResumeAnswer::Preview(answer) => &answer.liveness_errors,
+        spacedeck_tui::ops::ResumeAnswer::Placed(answer) => &answer.liveness_errors,
+    };
+    if let Some(detail) = spacedeck_tui::ops::resume_liveness_detail(errors) {
+        format!("{status}; liveness error {detail}")
+    } else {
+        status
     }
 }
 
@@ -3433,14 +3700,15 @@ fn absorb_browser_answer(app: &mut App, answer: BrowserAnswer) {
                 app.fail(error);
             }
         },
-        BrowserAnswer::Resume { request, result } => match result {
+        BrowserAnswer::Resume { result, .. } => match result {
             Ok(spacedeck_tui::ops::Gated::Plan(plan)) => {
-                let then = Effect::Resume {
-                    manifest: request.manifest_id,
-                };
                 let mut request = plan.request.clone();
                 request.plan_only = false;
                 request.plan_token = Some(plan.token.clone());
+                let then = Effect::Resume {
+                    manifest: request.manifest_id.clone(),
+                    on: request.on.clone(),
+                };
                 app.set_pending_plan(spacedeck_tui::PendingPlan::Resume(request));
                 app.show_confirmation(
                     plan_text(&plan),
@@ -3510,7 +3778,7 @@ fn absorb_browser_answer(app: &mut App, answer: BrowserAnswer) {
         },
         BrowserAnswer::FreeSlots(result) => match result {
             Ok(slots) => {
-                let free: u32 = slots.values().sum();
+                let free: u32 = slots.values().map(|row| row.free).sum();
                 app.free_slots = slots;
                 app.status = format!("{free} slot(s) free across the fleet");
             }
@@ -3551,13 +3819,7 @@ fn absorb_browser_answer(app: &mut App, answer: BrowserAnswer) {
             Err(error) => app.fail(error),
         },
         BrowserAnswer::HostDetail { host, result } => match result {
-            Ok(facts) => app.show_detail(
-                host,
-                facts
-                    .into_iter()
-                    .map(|(label, value)| format!("{label:<16} {value}"))
-                    .collect(),
-            ),
+            Ok(facts) => app.show_host_detail(host, facts),
             Err(error) => app.fail(error),
         },
         BrowserAnswer::JobDetail(result) => match result {
@@ -3791,12 +4053,16 @@ mod tests {
     use super::{
         absorb_browser_answer, browser_manifest, browser_watch_control_id, eink_requested,
         execute_effect, page_credentials, paint, query_value, translate, BrowserAnswer,
-        EinkThrottle, PendingPlans, SelectionSnapshot, EINK_REPAINT_MS, NO_TOKEN_STATUS,
-        PENDING_TOKEN_ATTRIBUTE, THEME_KEY, TOKEN_KEY,
+        EffectExecutor, EinkThrottle, PendingPlan, PendingPlans, SelectionSnapshot,
+        EINK_REPAINT_MS, NO_TOKEN_STATUS, PENDING_TOKEN_ATTRIBUTE, THEME_KEY, TOKEN_KEY,
     };
     use ratzilla::event::{KeyCode, KeyEvent};
-    use spacedeck_tui::ops::CannedOps;
-    use spacedeck_tui::{App, Effect, FleetOps, Key};
+    use spacedeck::telemetry::{GpuSample, HostSample};
+    use spacedeck_tui::ops::{
+        CannedOps, Gated, Plan, ResumeAnswer, ResumeRequest, WatchControlRequest, WatchLifecycle,
+        WatchStopped,
+    };
+    use spacedeck_tui::{App, Effect, FleetOps, Key, View};
     use std::cell::RefCell;
     use std::rc::Rc;
     use wasm_bindgen::{closure::Closure, JsCast as _};
@@ -3852,6 +4118,425 @@ mod tests {
         let app = Rc::new(RefCell::new(initial));
         let runtime = super::EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(None)));
         (app, runtime)
+    }
+
+    #[derive(Clone)]
+    struct RecordingOps {
+        canned: CannedOps,
+        revoked: Rc<RefCell<Vec<String>>>,
+        revoke_error: Option<String>,
+        stopped: Rc<RefCell<Vec<WatchControlRequest>>>,
+        resumes: Rc<RefCell<Vec<ResumeRequest>>>,
+    }
+
+    impl RecordingOps {
+        fn new(revoke_error: Option<&str>) -> (Rc<Self>, Rc<RefCell<Vec<String>>>) {
+            let revoked = Rc::new(RefCell::new(Vec::new()));
+            let stopped = Rc::new(RefCell::new(Vec::new()));
+            let resumes = Rc::new(RefCell::new(Vec::new()));
+            let canned = CannedOps {
+                plans_wakes: false,
+                ..CannedOps::default()
+            };
+            (
+                Rc::new(Self {
+                    canned,
+                    revoked: Rc::clone(&revoked),
+                    revoke_error: revoke_error.map(str::to_owned),
+                    stopped,
+                    resumes,
+                }),
+                revoked,
+            )
+        }
+    }
+
+    impl FleetOps for RecordingOps {
+        fn fleet(
+            &self,
+        ) -> spacedeck_tui::ops::OpsFuture<
+            '_,
+            Result<Vec<spacedeck::telemetry::HostSample>, spacedeck_tui::ops::OpsError>,
+        > {
+            self.canned.fleet()
+        }
+
+        fn jobs(
+            &self,
+            all: bool,
+        ) -> spacedeck_tui::ops::OpsFuture<
+            '_,
+            Result<
+                spacedeck_tui::ops::Listing<spacedeck_tui::ops::JobRow>,
+                spacedeck_tui::ops::OpsError,
+            >,
+        > {
+            self.canned.jobs(all)
+        }
+
+        fn logs<'a>(
+            &'a self,
+            job: &'a str,
+            offset: u64,
+            stderr: bool,
+        ) -> spacedeck_tui::ops::OpsFuture<
+            'a,
+            Result<spacedeck_tui::ops::LogChunk, spacedeck_tui::ops::OpsError>,
+        > {
+            self.canned.logs(job, offset, stderr)
+        }
+
+        fn sync_profiles(&self) -> Vec<spacedeck_tui::ops::SyncRow> {
+            self.canned.sync_profiles()
+        }
+
+        fn run<'a>(
+            &'a self,
+            host_set: &'a str,
+            command: &'a [String],
+            cwd: Option<&'a str>,
+            env: &'a [String],
+        ) -> spacedeck_tui::ops::OpsFuture<
+            'a,
+            Result<spacedeck_tui::ops::RunAnswer, spacedeck_tui::ops::OpsError>,
+        > {
+            self.canned.run(host_set, command, cwd, env)
+        }
+
+        fn cancel<'a>(
+            &'a self,
+            request: &'a spacedeck_tui::ops::CancelRequest,
+        ) -> spacedeck_tui::ops::OpsFuture<
+            'a,
+            Result<spacedeck_tui::ops::CancelAnswer, spacedeck_tui::ops::OpsError>,
+        > {
+            self.canned.cancel(request)
+        }
+
+        fn ssh_target(&self, host: &str) -> Option<String> {
+            self.canned.ssh_target(host)
+        }
+
+        fn resume<'a>(
+            &'a self,
+            request: &'a ResumeRequest,
+        ) -> spacedeck_tui::ops::OpsFuture<
+            'a,
+            Result<Gated<ResumeAnswer, ResumeRequest>, spacedeck_tui::ops::OpsError>,
+        > {
+            let request = request.clone();
+            let resumes = Rc::clone(&self.resumes);
+            Box::pin(async move {
+                resumes.borrow_mut().push(request.clone());
+                if request.plan_only {
+                    Ok(Gated::Plan(Plan {
+                        token: "resume-plan".to_owned(),
+                        expires_at: u64::MAX,
+                        action: "resume".to_owned(),
+                        summary: "resume narrowed manifest\nLiveness uncertain for retained \
+                            job(s):\n  sd-01JQZ000000000000000000000 on work-1: \
+                            process_group_liveness_unknown"
+                            .to_owned(),
+                        hosts: vec!["work-1".to_owned()],
+                        next_step: "press y".to_owned(),
+                        jobs: None,
+                        request,
+                    }))
+                } else {
+                    Ok(Gated::Completed(ResumeAnswer::Preview(
+                        spacedeck_tui::ops::ResumePreview {
+                            schema: "spacedeck/v1".to_owned(),
+                            ok: true,
+                            manifest_id: request.manifest_id,
+                            found_on: "work-1".to_owned(),
+                            total: 1,
+                            already_placed: 1,
+                            remaining: 0,
+                            placed_now: 0,
+                            unread_excluded: Vec::new(),
+                            liveness_errors: vec![spacedeck_tui::ops::ResumeLivenessError {
+                                host: "work-1".to_owned(),
+                                job_id: "sd-01JQZ000000000000000000000".to_owned(),
+                                liveness_error: "process_group_liveness_unknown".to_owned(),
+                            }],
+                        },
+                    )))
+                }
+            })
+        }
+
+        fn wake<'a>(
+            &'a self,
+            request: &'a spacedeck_tui::ops::WakeRequest,
+        ) -> spacedeck_tui::ops::OpsFuture<
+            'a,
+            Result<spacedeck_tui::ops::WakeAnswer, spacedeck_tui::ops::OpsError>,
+        > {
+            self.canned.wake(request)
+        }
+
+        fn revoke_plan<'a>(
+            &'a self,
+            token: &'a str,
+        ) -> spacedeck_tui::ops::OpsFuture<'a, Result<String, spacedeck_tui::ops::OpsError>>
+        {
+            let token = token.to_owned();
+            let revoked = Rc::clone(&self.revoked);
+            let error = self.revoke_error.clone();
+            Box::pin(async move {
+                revoked.borrow_mut().push(token.clone());
+                match error {
+                    Some(error) => Err(spacedeck_tui::ops::OpsError::refused(error)),
+                    None => Ok(format!("revoked {token}")),
+                }
+            })
+        }
+
+        fn watch_stop<'a>(
+            &'a self,
+            request: &'a WatchControlRequest,
+        ) -> spacedeck_tui::ops::OpsFuture<'a, Result<WatchStopped, spacedeck_tui::ops::OpsError>>
+        {
+            let request = request.clone();
+            let stopped = Rc::clone(&self.stopped);
+            Box::pin(async move {
+                stopped.borrow_mut().push(request.clone());
+                Ok(WatchStopped {
+                    operation_id: request.operation_id,
+                    lifecycle: WatchLifecycle::Cancelled,
+                    detached: false,
+                    summary: "watch stopped".to_owned(),
+                })
+            })
+        }
+    }
+
+    fn planned_wake_runtime(source: &Rc<RecordingOps>) -> (Rc<RefCell<App>>, EffectExecutor) {
+        let mut initial = App::new(Vec::new());
+        initial.face = spacedeck_tui::app::Face::Browser;
+        initial.view = View::Config;
+        let app = Rc::new(RefCell::new(initial));
+        let ops: Rc<dyn FleetOps> = source.clone();
+        let runtime = EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(Some(ops))));
+        {
+            let mut app = app.borrow_mut();
+            app.show_confirmation(
+                "wake 1 host(s): refused".to_owned(),
+                Effect::Wake {
+                    host: "refused".to_owned(),
+                },
+                Some("wake-plan".to_owned()),
+                Some(u64::MAX),
+                Some("wake".to_owned()),
+            );
+        }
+        let selection = SelectionSnapshot::from_app(&app.borrow());
+        let mut request = spacedeck_tui::ops::WakeRequest::new("refused");
+        request.plan_token = Some("wake-plan".to_owned());
+        runtime.pending.borrow_mut().wake = Some(PendingPlan::Wake {
+            request,
+            selection,
+            expires_at: u64::MAX,
+        });
+        (app, runtime)
+    }
+
+    fn planned_resume_runtime(source: &Rc<RecordingOps>) -> (Rc<RefCell<App>>, EffectExecutor) {
+        let mut initial = App::new(Vec::new());
+        initial.face = spacedeck_tui::app::Face::Browser;
+        initial.view = View::Jobs;
+        let app = Rc::new(RefCell::new(initial));
+        let ops: Rc<dyn FleetOps> = source.clone();
+        let runtime = EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(Some(ops))));
+        (app, runtime)
+    }
+
+    #[wasm_bindgen_test]
+    async fn browser_resume_preserves_narrowing_through_plan_and_approval() {
+        let (source, _) = RecordingOps::new(None);
+        let (app, runtime) = planned_resume_runtime(&source);
+        runtime.dispatch(Effect::Resume {
+            manifest: "sweep".to_owned(),
+            on: Some("@work".to_owned()),
+        });
+        settle().await;
+
+        {
+            let requests = source.resumes.borrow();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].on, Some("@work".to_owned()));
+            assert!(requests[0].plan_only);
+            assert!(requests[0].plan_token.is_none());
+        }
+        let then = match &app.borrow().overlay {
+            spacedeck_tui::app::Overlay::Confirm { then, plan } => {
+                assert!(plan.contains("process_group_liveness_unknown"), "{plan}");
+                then.clone()
+            }
+            overlay => panic!("resume plan did not ask for confirmation: {overlay:?}"),
+        };
+        assert_eq!(
+            *then,
+            Effect::Resume {
+                manifest: "sweep".to_owned(),
+                on: Some("@work".to_owned()),
+            }
+        );
+
+        runtime.key(Key::Char('y'));
+        settle().await;
+        let requests = source.resumes.borrow();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].on, Some("@work".to_owned()));
+        assert!(!requests[1].plan_only);
+        assert_eq!(requests[1].plan_token.as_deref(), Some("resume-plan"));
+        assert!(app.borrow().pending_plan.is_none());
+    }
+
+    #[wasm_bindgen_test]
+    fn browser_resume_result_status_includes_liveness_diagnostic() {
+        let mut app = App::new(Vec::new());
+        app.face = spacedeck_tui::app::Face::Browser;
+        super::absorb_browser_answer(
+            &mut app,
+            BrowserAnswer::Resume {
+                result: Ok(Gated::Completed(ResumeAnswer::Preview(
+                    spacedeck_tui::ops::ResumePreview {
+                        schema: "spacedeck/v1".to_owned(),
+                        ok: true,
+                        manifest_id: "sweep".to_owned(),
+                        found_on: "work-1".to_owned(),
+                        total: 1,
+                        already_placed: 1,
+                        remaining: 0,
+                        placed_now: 0,
+                        unread_excluded: Vec::new(),
+                        liveness_errors: vec![spacedeck_tui::ops::ResumeLivenessError {
+                            host: "work-1".to_owned(),
+                            job_id: "sd-01JQZ000000000000000000000".to_owned(),
+                            liveness_error: "process_group_liveness_unknown".to_owned(),
+                        }],
+                    },
+                ))),
+            },
+        );
+        assert!(app.status.contains("work-1"), "{}", app.status);
+        assert!(
+            app.status.contains("process_group_liveness_unknown"),
+            "{}",
+            app.status
+        );
+    }
+
+    #[wasm_bindgen_test]
+    async fn cancelling_a_resume_confirmation_does_not_execute_again() {
+        let (source, _) = RecordingOps::new(None);
+        let (app, runtime) = planned_resume_runtime(&source);
+        runtime.dispatch(Effect::Resume {
+            manifest: "sweep".to_owned(),
+            on: Some("@work".to_owned()),
+        });
+        settle().await;
+        runtime.key(Key::Esc);
+        settle().await;
+
+        assert_eq!(source.resumes.borrow().len(), 1);
+        assert!(runtime.pending.borrow().resume.is_none());
+        assert_eq!(app.borrow().overlay, spacedeck_tui::app::Overlay::None);
+    }
+
+    #[wasm_bindgen_test]
+    async fn cancelling_a_wake_confirmation_revokes_its_server_plan() {
+        let (source, revoked) = RecordingOps::new(None);
+        let (app, runtime) = planned_wake_runtime(&source);
+
+        runtime.key(Key::Esc);
+        assert!(runtime.pending.borrow().wake.is_none());
+        settle().await;
+
+        assert_eq!(revoked.borrow().as_slice(), ["wake-plan"]);
+        assert!(source.canned.wakes.lock().unwrap().is_empty());
+        assert!(app.borrow().failure.is_none(), "{}", app.borrow().status);
+        assert_eq!(app.borrow().status, "revoked wake-plan");
+    }
+
+    #[wasm_bindgen_test]
+    async fn wake_confirmation_scroll_and_approval_do_not_revoke() {
+        let (source, revoked) = RecordingOps::new(None);
+        let (app, runtime) = planned_wake_runtime(&source);
+        for key in [Key::Char('j'), Key::Down, Key::Char('d'), Key::Char('u')] {
+            runtime.key(key);
+        }
+        assert!(revoked.borrow().is_empty());
+        assert!(runtime.pending.borrow().wake.is_some());
+        assert!(matches!(
+            app.borrow().overlay,
+            spacedeck_tui::app::Overlay::Confirm { .. }
+        ));
+
+        runtime.key(Key::Char('y'));
+        settle().await;
+
+        assert!(revoked.borrow().is_empty());
+        let wakes = source.canned.wakes.lock().unwrap();
+        assert_eq!(wakes.len(), 1);
+        assert!(!wakes[0].plan_only);
+        assert_eq!(wakes[0].plan_token.as_deref(), Some("wake-plan"));
+    }
+
+    #[wasm_bindgen_test]
+    async fn a_failed_cancelled_wake_revoke_stays_visible() {
+        let (source, revoked) = RecordingOps::new(Some("revoke failed"));
+        let (app, runtime) = planned_wake_runtime(&source);
+        runtime.key(Key::Esc);
+        settle().await;
+
+        assert_eq!(revoked.borrow().as_slice(), ["wake-plan"]);
+        assert!(app
+            .borrow()
+            .failure
+            .as_deref()
+            .is_some_and(|failure| failure.contains("revoke failed")));
+        assert!(source.canned.wakes.lock().unwrap().is_empty());
+    }
+
+    #[wasm_bindgen_test]
+    async fn explicit_plan_revoke_and_watch_stop_keep_their_own_actions() {
+        let (source, revoked) = RecordingOps::new(None);
+        let mut initial = App::new(Vec::new());
+        initial.face = spacedeck_tui::app::Face::Browser;
+        initial.view = View::Config;
+        initial.config_pane = 2;
+        initial.config_plans.push(spacedeck_tui::ops::PlanRow {
+            token: "explicit-plan".to_owned(),
+            action: "wake".to_owned(),
+            summary: "wake refused".to_owned(),
+            expires_in: 10,
+        });
+        let app = Rc::new(RefCell::new(initial));
+        let ops: Rc<dyn FleetOps> = source.clone();
+        let runtime = EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(Some(ops))));
+        runtime.key(Key::Char('x'));
+        settle().await;
+        assert_eq!(revoked.borrow().as_slice(), ["explicit-plan"]);
+
+        let control_id = spacedeck_tui::ops::WatchControlId::new("browser-watch-control")
+            .expect("valid browser watch id");
+        {
+            let mut app = app.borrow_mut();
+            app.view = View::Sync;
+            app.watch_operation = Some("watch-operation".to_owned());
+            app.watch_control_id = Some(control_id);
+            app.watch_lifecycle = Some(WatchLifecycle::Running);
+        }
+        runtime.dispatch(Effect::WatchStop);
+        settle().await;
+        let stopped = source.stopped.borrow();
+        assert_eq!(stopped.len(), 1);
+        assert_eq!(stopped[0].operation_id, "watch-operation");
+        assert!(app.borrow().watch_operation.is_none());
+        assert!(app.borrow().status.contains("watch stopped"));
+        assert_eq!(revoked.borrow().as_slice(), ["explicit-plan"]);
     }
 
     #[wasm_bindgen_test]
@@ -4718,6 +5403,101 @@ mod tests {
             )
             .expect("the document removes the private-input listener");
     }
+
+    #[wasm_bindgen_test]
+    fn an_expired_run_plan_wipes_private_form_and_pending_copies() {
+        let mut initial = App::new(Vec::new());
+        initial.face = spacedeck_tui::app::Face::Browser;
+        initial.view = View::Run;
+        initial.now_ms = Some(2_000);
+        "TOKEN=private-value".clone_into(&mut initial.run_env);
+        let app = Rc::new(RefCell::new(initial));
+        let runtime = super::EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(None)));
+        let selection = SelectionSnapshot::from_app(&app.borrow());
+        runtime.pending.borrow_mut().run = Some(PendingPlan::Run {
+            host_set: "@all".to_owned(),
+            command: vec!["true".to_owned()],
+            cwd: None,
+            env: vec!["TOKEN=private-value".to_owned()],
+            token: "expired-plan".to_owned(),
+            selection,
+            expires_at: 1,
+        });
+        app.borrow_mut().show_confirmation(
+            "run on @all".to_owned(),
+            Effect::ConfirmRun {
+                host_set: "@all".to_owned(),
+                command: vec!["true".to_owned()],
+                cwd: None,
+                env: vec!["TOKEN=private-value".to_owned()],
+                plan_token: "expired-plan".to_owned(),
+            },
+            Some("expired-plan".to_owned()),
+            Some(1),
+            Some("run".to_owned()),
+        );
+
+        runtime.key(Key::Char('y'));
+
+        let app = app.borrow();
+        assert!(app.run_env.is_empty());
+        assert!(app.confirmation.is_none());
+        assert!(matches!(app.overlay, spacedeck_tui::app::Overlay::None));
+        assert!(runtime.pending.borrow().run.is_none());
+    }
+
+    #[wasm_bindgen_test]
+    fn browser_environment_adapter_keeps_values_private_and_does_not_lookup_names() {
+        let environment = super::browser_environment(&[
+            "TOKEN=secret value".to_owned(),
+            "LITERAL=$(printf nope)".to_owned(),
+        ])
+        .expect("canonical browser assignments");
+        assert_eq!(
+            environment.names().collect::<Vec<_>>(),
+            vec!["LITERAL", "TOKEN"]
+        );
+        let debug = format!("{environment:?}");
+        assert!(!debug.contains("secret"));
+        assert!(!debug.contains("printf"));
+
+        let error = super::browser_environment(&["TOKEN".to_owned()]).unwrap_err();
+        assert_eq!(error.message, spacedeck_tui::BROWSER_ENV_INVALID);
+        assert!(!error.message.contains("TOKEN"));
+    }
+
+    #[wasm_bindgen_test]
+    fn browser_host_detail_answer_uses_latest_fleet_memory_before_capabilities() {
+        let mut sample = HostSample {
+            host: "dgx-queue-01".to_owned(),
+            ..HostSample::default()
+        };
+        sample.gpus = vec![GpuSample {
+            index: 0,
+            name: "NVIDIA A100".to_owned(),
+            memory_total_mb: Some(8192),
+            memory_used_mb: Some(4096),
+            memory: None,
+            utilization_pct: 0,
+            temperature_c: 40,
+            uuid: None,
+        }];
+        let mut app = App::new(Vec::new());
+        app.absorb_fleet(vec![sample]);
+        absorb_browser_answer(
+            &mut app,
+            BrowserAnswer::HostDetail {
+                host: "dgx-queue-01".to_owned(),
+                result: Ok(vec![("jobs".to_owned(), "Supported".to_owned())]),
+            },
+        );
+        let spacedeck_tui::app::Overlay::Detail { body, .. } = app.overlay else {
+            panic!("host detail answer did not open a detail overlay");
+        };
+        assert_eq!(body[0], "latest Fleet sample");
+        assert_eq!(body[1], "gpu0 memory  4/8GiB");
+        assert!(body[2].starts_with("jobs"), "{body:?}");
+    }
 }
 
 /// The parsing this file does, tested where the gate runs it.
@@ -4745,6 +5525,7 @@ mod parsing_tests {
             expires_at: 1,
             next_step: "read the summary, then call wake again with plan_token to execute"
                 .to_owned(),
+            jobs: None,
             request: (),
         };
         let text = super::plan_text(&plan);
@@ -4849,16 +5630,16 @@ mod parsing_tests {
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod executor_tests {
     use super::{
-        browser_manifest, request_kind, take_cancel_plan, take_run_plan, take_submit_plan,
-        take_wake_plan, take_watch_plan, EinkThrottle, PendingPlan, PendingPlans, RequestBook,
-        RequestSlot, SelectionSnapshot,
+        browser_manifest, request_kind, take_cancel_plan, take_resume_plan, take_run_plan,
+        take_submit_plan, take_wake_plan, take_watch_plan, BrowserAnswer, EinkThrottle,
+        PendingPlan, PendingPlans, RequestBook, RequestSlot, SelectionSnapshot,
     };
     use spacedeck_tui::app::Overlay;
     use spacedeck_tui::ops::{
-        CancelRequest, SubmitRequest, SyncRow, WakeRequest, WatchControlId, WatchKind,
-        WatchLifecycle, WatchSpec, WatchStartRequest, WatchStopped,
+        CancelRequest, CannedOps, ResumeRequest, RunAnswer, SubmitRequest, SyncRow, WakeRequest,
+        WatchControlId, WatchKind, WatchLifecycle, WatchSpec, WatchStartRequest, WatchStopped,
     };
-    use spacedeck_tui::{App, Effect, ExecTarget, Placement, View};
+    use spacedeck_tui::{App, Effect, ExecTarget, FleetOps, Key, Placement, View};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -4874,6 +5655,21 @@ mod executor_tests {
         assert!(!book.is_current(&app, &ticket));
         assert!(book.finish(&ticket));
         assert!(!book.busy());
+    }
+
+    #[test]
+    fn inline_submit_text_is_part_of_the_preview_selection_fence() {
+        let mut app = App::new(Vec::new());
+        app.view = View::Jobs;
+        app.overlay = Overlay::Submit;
+        app.submit_text = "old".to_owned();
+        let mut book = RequestBook::new(true);
+        let ticket = book
+            .begin(&app, RequestSlot::Preview, false)
+            .expect("the submit preview starts");
+
+        app.submit_text = "new".to_owned();
+        assert!(!book.is_current(&app, &ticket));
     }
 
     #[test]
@@ -4909,6 +5705,363 @@ mod executor_tests {
         assert!(book.busy(), "the jobs request is still active");
         assert!(book.finish(&jobs));
         assert!(!book.busy());
+    }
+
+    #[test]
+    fn stale_completed_run_keeps_a_newer_private_form_edit() {
+        let mut initial = App::new(Vec::new());
+        initial.face = spacedeck_tui::app::Face::Browser;
+        initial.view = View::Run;
+        initial.run_command = "true".to_owned();
+        initial.run_env = "TOKEN=old".to_owned();
+        let app = Rc::new(RefCell::new(initial));
+        assert!(matches!(
+            app.borrow_mut().on_key(Key::Enter),
+            Effect::Run { .. }
+        ));
+        let ops = Rc::new(CannedOps::default()) as Rc<dyn FleetOps>;
+        let runtime = super::EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(Some(ops))));
+        let mut ticket = runtime
+            .book
+            .borrow_mut()
+            .begin(&app.borrow(), RequestSlot::Action, true)
+            .expect("the original run starts");
+        let shared = app
+            .borrow_mut()
+            .begin_request(spacedeck_tui::app::RequestKind::Action, true);
+        assert!(runtime
+            .book
+            .borrow_mut()
+            .attach_shared(&ticket, shared.clone()));
+        ticket.shared = Some(shared);
+        app.borrow_mut().run_env = "TOKEN=new".to_owned();
+
+        runtime.finish(
+            &ticket,
+            BrowserAnswer::Run {
+                result: Ok(RunAnswer::Rows(Vec::new())),
+                outcomes: Vec::new(),
+                host_set: "@all".to_owned(),
+                command: vec!["true".to_owned()],
+                cwd: None,
+                env: vec!["TOKEN=old".to_owned()],
+            },
+        );
+
+        let mut app = app.borrow_mut();
+        assert_eq!(app.run_env, "TOKEN=new");
+        match app.on_key(Key::Char('!')) {
+            Effect::Run { env, .. } => assert!(env.is_empty(), "stale replay: {env:?}"),
+            effect => panic!("expected replay effect, got {effect:?}"),
+        }
+    }
+
+    #[test]
+    fn stale_completed_run_keeps_a_same_text_private_form_after_an_aba_edit() {
+        let mut initial = App::new(Vec::new());
+        initial.face = spacedeck_tui::app::Face::Browser;
+        initial.view = View::Run;
+        initial.run_command = "true".to_owned();
+        initial.run_env = "TOKEN=old".to_owned();
+        let app = Rc::new(RefCell::new(initial));
+        assert!(matches!(
+            app.borrow_mut().on_key(Key::Enter),
+            Effect::Run { .. }
+        ));
+        let ops = Rc::new(CannedOps::default()) as Rc<dyn FleetOps>;
+        let runtime = super::EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(Some(ops))));
+        let mut ticket = runtime
+            .book
+            .borrow_mut()
+            .begin(&app.borrow(), RequestSlot::Action, true)
+            .expect("the original run starts");
+        let shared = app
+            .borrow_mut()
+            .begin_request(spacedeck_tui::app::RequestKind::Action, true);
+        assert!(runtime
+            .book
+            .borrow_mut()
+            .attach_shared(&ticket, shared.clone()));
+        ticket.shared = Some(shared);
+
+        app.borrow_mut().input = Some(spacedeck_tui::app::Input {
+            kind: spacedeck_tui::app::InputKind::Run(spacedeck_tui::app::RunField::Env),
+            buffer: "TOKEN=old".to_owned(),
+        });
+        runtime.book.borrow_mut().observe(&app.borrow());
+        app.borrow_mut()
+            .input
+            .as_mut()
+            .expect("the environment editor stays open")
+            .buffer = "TOKEN=new".to_owned();
+        runtime.book.borrow_mut().observe(&app.borrow());
+        app.borrow_mut()
+            .input
+            .as_mut()
+            .expect("the environment editor stays open")
+            .buffer = "TOKEN=old".to_owned();
+        runtime.book.borrow_mut().observe(&app.borrow());
+        app.borrow_mut().input = None;
+        runtime.book.borrow_mut().observe(&app.borrow());
+
+        runtime.finish(
+            &ticket,
+            BrowserAnswer::Run {
+                result: Err(spacedeck_tui::ops::OpsError::transport(
+                    "stale completion",
+                    false,
+                )),
+                outcomes: Vec::new(),
+                host_set: "@all".to_owned(),
+                command: vec!["true".to_owned()],
+                cwd: None,
+                env: vec!["TOKEN=old".to_owned()],
+            },
+        );
+
+        assert_eq!(app.borrow().run_env, "TOKEN=old");
+        let replay = app.borrow_mut().on_key(Key::Char('!'));
+        match replay {
+            Effect::Run { env, .. } => assert!(env.is_empty(), "stale replay: {env:?}"),
+            effect => panic!("expected replay effect, got {effect:?}"),
+        }
+    }
+
+    #[test]
+    fn stale_completed_run_clears_unchanged_private_form_after_navigation() {
+        let mut initial = App::new(Vec::new());
+        initial.face = spacedeck_tui::app::Face::Browser;
+        initial.view = View::Run;
+        initial.run_command = "true".to_owned();
+        initial.run_env = "TOKEN=old".to_owned();
+        let app = Rc::new(RefCell::new(initial));
+        assert!(matches!(
+            app.borrow_mut().on_key(Key::Enter),
+            Effect::Run { .. }
+        ));
+        let ops = Rc::new(CannedOps::default()) as Rc<dyn FleetOps>;
+        let runtime = super::EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(Some(ops))));
+        let mut ticket = runtime
+            .book
+            .borrow_mut()
+            .begin(&app.borrow(), RequestSlot::Action, true)
+            .expect("the original run starts");
+        let shared = app
+            .borrow_mut()
+            .begin_request(spacedeck_tui::app::RequestKind::Action, true);
+        assert!(runtime
+            .book
+            .borrow_mut()
+            .attach_shared(&ticket, shared.clone()));
+        ticket.shared = Some(shared);
+
+        app.borrow_mut().view = View::Jobs;
+        runtime.book.borrow_mut().observe(&app.borrow());
+        runtime.finish(
+            &ticket,
+            BrowserAnswer::Run {
+                result: Err(spacedeck_tui::ops::OpsError::transport(
+                    "stale completion",
+                    false,
+                )),
+                outcomes: Vec::new(),
+                host_set: "@all".to_owned(),
+                command: vec!["true".to_owned()],
+                cwd: None,
+                env: vec!["TOKEN=old".to_owned()],
+            },
+        );
+
+        assert!(app.borrow().run_env.is_empty());
+    }
+
+    #[test]
+    fn stale_completed_run_keeps_an_unrelated_command_edit() {
+        let mut initial = App::new(Vec::new());
+        initial.face = spacedeck_tui::app::Face::Browser;
+        initial.view = View::Run;
+        initial.run_command = "true".to_owned();
+        initial.run_env = "TOKEN=old".to_owned();
+        let app = Rc::new(RefCell::new(initial));
+        assert!(matches!(
+            app.borrow_mut().on_key(Key::Enter),
+            Effect::Run { .. }
+        ));
+        let ops = Rc::new(CannedOps::default()) as Rc<dyn FleetOps>;
+        let runtime = super::EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(Some(ops))));
+        let mut ticket = runtime
+            .book
+            .borrow_mut()
+            .begin(&app.borrow(), RequestSlot::Action, true)
+            .expect("the original run starts");
+        let shared = app
+            .borrow_mut()
+            .begin_request(spacedeck_tui::app::RequestKind::Action, true);
+        assert!(runtime
+            .book
+            .borrow_mut()
+            .attach_shared(&ticket, shared.clone()));
+        ticket.shared = Some(shared);
+
+        app.borrow_mut().input = Some(spacedeck_tui::app::Input {
+            kind: spacedeck_tui::app::InputKind::Run(spacedeck_tui::app::RunField::Command),
+            buffer: "new command".to_owned(),
+        });
+        runtime.book.borrow_mut().observe(&app.borrow());
+        runtime.finish(
+            &ticket,
+            BrowserAnswer::Run {
+                result: Err(spacedeck_tui::ops::OpsError::transport(
+                    "stale completion",
+                    false,
+                )),
+                outcomes: Vec::new(),
+                host_set: "@all".to_owned(),
+                command: vec!["true".to_owned()],
+                cwd: None,
+                env: vec!["TOKEN=old".to_owned()],
+            },
+        );
+
+        let app = app.borrow();
+        assert!(app.run_env.is_empty());
+        assert!(matches!(
+            app.input.as_ref().map(|input| &input.kind),
+            Some(spacedeck_tui::app::InputKind::Run(
+                spacedeck_tui::app::RunField::Command
+            ))
+        ));
+        assert_eq!(
+            app.input.as_ref().map(|input| input.buffer.as_str()),
+            Some("new command")
+        );
+    }
+
+    #[test]
+    fn private_wipe_drops_submit_plans_and_private_deferred_effects_only() {
+        let mut initial = App::new(Vec::new());
+        initial.face = spacedeck_tui::app::Face::Browser;
+        initial.view = View::Jobs;
+        initial.overlay = Overlay::Submit;
+        initial.submit_text = "[job]\ncommand = [\"true\"]\n".to_owned();
+        initial.submit_token = "submit-secret".to_owned();
+        initial.submit_plan_lines = vec!["preview".to_owned()];
+        initial.submit_plan_token = Some("plan-secret".to_owned());
+        initial.submit_plan_expires_at = Some(u64::MAX);
+        initial.confirmation = Some(spacedeck_tui::app::ConfirmationMeta {
+            plan_token: Some("plan-secret".to_owned()),
+            expires_at: Some(u64::MAX),
+            action: Some("submit".to_owned()),
+        });
+        initial.pending_plan = Some(spacedeck_tui::PendingPlan::Submit(SubmitRequest::text(
+            initial.submit_text.clone(),
+            initial.submit_token.clone(),
+        )));
+        let app = Rc::new(RefCell::new(initial));
+        let runtime = super::EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(None)));
+        runtime.pending.borrow_mut().submit = Some(PendingPlan::Submit {
+            request: SubmitRequest::text("[job]\ncommand = [\"true\"]\n", "submit-secret"),
+            selection: SelectionSnapshot::from_app(&app.borrow()),
+            expires_at: u64::MAX,
+        });
+        runtime.book.borrow_mut().defer(Effect::Submit {
+            manifest: "[job]\ncommand = [\"true\"]\n".to_owned(),
+            token: "submit-secret".to_owned(),
+            on: None,
+            plan: true,
+        });
+        runtime.book.borrow_mut().defer(Effect::RefreshJobs);
+
+        runtime.clear_private_state();
+
+        let app = app.borrow();
+        assert!(app.submit_text.is_empty());
+        assert!(app.submit_token.is_empty());
+        assert!(app.submit_plan_lines.is_empty());
+        assert!(app.submit_plan_token.is_none());
+        assert!(app.submit_plan_expires_at.is_none());
+        assert!(app.pending_plan.is_none());
+        assert!(app.confirmation.is_none());
+        let book = runtime.book.borrow();
+        assert!(!book
+            .deferred
+            .values()
+            .any(|effect| matches!(effect, Effect::Submit { .. })));
+        assert!(book
+            .deferred
+            .values()
+            .any(|effect| matches!(effect, Effect::RefreshJobs)));
+        assert!(runtime.pending.borrow().submit.is_none());
+    }
+
+    #[test]
+    fn private_wipe_removes_run_and_submit_confirmation_effects() {
+        for effect in [
+            Effect::ConfirmRun {
+                host_set: "@all".to_owned(),
+                command: vec!["true".to_owned()],
+                cwd: None,
+                env: vec!["TOKEN=private-confirmation".to_owned()],
+                plan_token: "run-plan".to_owned(),
+            },
+            Effect::Submit {
+                manifest: "[env]\nTOKEN='private-confirmation'".to_owned(),
+                token: "submit-token".to_owned(),
+                on: None,
+                plan: false,
+            },
+        ] {
+            let mut initial = App::new(Vec::new());
+            initial.show_confirmation(
+                "private request".to_owned(),
+                effect,
+                Some("private-plan".to_owned()),
+                Some(u64::MAX),
+                None,
+            );
+            let app = Rc::new(RefCell::new(initial));
+            let runtime = super::EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(None)));
+
+            runtime.clear_private_state();
+
+            let app = app.borrow();
+            assert!(matches!(app.overlay, Overlay::None));
+            assert!(app.confirmation.is_none());
+        }
+    }
+
+    #[test]
+    fn private_wipe_preserves_a_non_submit_confirmation() {
+        let mut initial = App::new(Vec::new());
+        initial.confirmation = Some(spacedeck_tui::app::ConfirmationMeta {
+            plan_token: Some("sync-plan".to_owned()),
+            expires_at: Some(u64::MAX),
+            action: Some("sync".to_owned()),
+        });
+        initial.pending_plan = Some(spacedeck_tui::PendingPlan::Sync(
+            spacedeck_tui::ops::SyncRequest {
+                profile: "code".to_owned(),
+                on: None,
+                plan_only: false,
+                plan_token: Some("sync-plan".to_owned()),
+            },
+        ));
+        let app = Rc::new(RefCell::new(initial));
+        let runtime = super::EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(None)));
+
+        runtime.clear_private_state();
+
+        let app = app.borrow();
+        assert!(matches!(
+            &app.pending_plan,
+            Some(spacedeck_tui::PendingPlan::Sync(_))
+        ));
+        assert_eq!(
+            app.confirmation
+                .as_ref()
+                .and_then(|confirmation| confirmation.action.as_deref()),
+            Some("sync")
+        );
     }
 
     #[test]
@@ -5060,6 +6213,65 @@ mod executor_tests {
     }
 
     #[test]
+    fn clearing_private_request_fences_drops_active_input_copies() {
+        let mut initial = App::new(Vec::new());
+        initial.view = View::Run;
+        initial.run_cwd = "/private".to_owned();
+        initial.run_env = "TOKEN=secret".to_owned();
+        initial.submit_text = "[job]\ncommand = [\"true\"]\n".to_owned();
+        initial.submit_token = "submit-secret".to_owned();
+        initial.input = Some(spacedeck_tui::app::Input {
+            kind: spacedeck_tui::app::InputKind::Run(spacedeck_tui::app::RunField::Env),
+            buffer: "TOKEN=secret".to_owned(),
+        });
+        let app = Rc::new(RefCell::new(initial));
+        let ops = Rc::new(CannedOps::default()) as Rc<dyn FleetOps>;
+        let runtime = super::EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(Some(ops))));
+        let ticket = runtime
+            .book
+            .borrow_mut()
+            .begin(&app.borrow(), RequestSlot::Fleet, false)
+            .expect("the read starts");
+        let shared = app
+            .borrow_mut()
+            .begin_request(spacedeck_tui::app::RequestKind::Fleet, false);
+        let ticket_id = ticket.id;
+        let ticket_generation = ticket.selection_generation;
+        let shared_id = shared.id;
+        let shared_generation = shared.selection_generation;
+        assert!(runtime.book.borrow_mut().attach_shared(&ticket, shared));
+
+        runtime.book.borrow_mut().clear_private();
+        app.borrow_mut().clear_private_run_state();
+
+        let book = runtime.book.borrow();
+        let ticket = book
+            .active
+            .get(&RequestSlot::Fleet)
+            .expect("the request remains fenced");
+        assert_eq!(ticket.id, ticket_id);
+        assert_eq!(ticket.selection_generation, ticket_generation);
+        let selection = &ticket.selection;
+        assert!(selection.run_cwd.is_empty());
+        assert!(selection.run_env.is_empty());
+        assert!(selection.submit_text.is_empty());
+        assert!(selection.submit_token.is_empty());
+        assert!(selection.input.is_none());
+        let shared = ticket
+            .shared
+            .as_ref()
+            .expect("the shared request remains fenced");
+        assert_eq!(shared.id, shared_id);
+        assert_eq!(shared.selection_generation, shared_generation);
+        assert!(shared
+            .selection
+            .run_form
+            .as_ref()
+            .is_some_and(|form| { form.2.is_empty() && form.3.is_empty() }));
+        assert!(shared.selection.input.is_none());
+    }
+
+    #[test]
     fn browser_never_treats_a_native_manifest_path_as_request_text() {
         // Host tests have no DOM, so the fallback must be refused. In the
         // browser the only accepted source is the explicit textarea/file text.
@@ -5172,6 +6384,7 @@ mod executor_tests {
             Effect::WatchStop,
             Effect::Resume {
                 manifest: "manifest-id".to_owned(),
+                on: None,
             },
             Effect::RevokePlan {
                 token: "plan".to_owned(),
@@ -5356,6 +6569,51 @@ mod executor_tests {
         let pending = Rc::new(RefCell::new(changed));
         let error = take_cancel_plan(&pending, &CancelRequest::new("job-1"), &selection)
             .expect_err("changed job must refuse the old plan");
+        assert!(error.message.contains("fresh plan"), "{}", error.message);
+    }
+
+    #[test]
+    fn a_resume_confirmation_is_bound_to_its_narrowing() {
+        let app = App::new(Vec::new());
+        let selection = SelectionSnapshot::from_app(&app);
+        let mut planned = ResumeRequest::new("manifest-id");
+        planned.on = Some("@work".to_owned());
+        planned.plan_only = false;
+        planned.plan_token = Some("resume-token".to_owned());
+        let pending = Rc::new(RefCell::new(PendingPlans {
+            resume: Some(PendingPlan::Resume {
+                request: planned,
+                selection: selection.clone(),
+                expires_at: u64::MAX,
+            }),
+            ..PendingPlans::default()
+        }));
+
+        let mut request = ResumeRequest::new("manifest-id");
+        request.on = Some("@work".to_owned());
+        assert_eq!(
+            super::take_resume_plan(&pending, &request, &selection),
+            Ok(Some("resume-token".to_owned()))
+        );
+
+        let mut changed = ResumeRequest::new("manifest-id");
+        changed.on = Some("@other".to_owned());
+        let pending = Rc::new(RefCell::new(PendingPlans {
+            resume: Some(PendingPlan::Resume {
+                request: {
+                    let mut request = ResumeRequest::new("manifest-id");
+                    request.on = Some("@work".to_owned());
+                    request.plan_only = false;
+                    request.plan_token = Some("must-not-spend".to_owned());
+                    request
+                },
+                selection,
+                expires_at: u64::MAX,
+            }),
+            ..PendingPlans::default()
+        }));
+        let error = take_resume_plan(&pending, &changed, &SelectionSnapshot::from_app(&app))
+            .expect_err("changed narrowing must refuse the old plan");
         assert!(error.message.contains("fresh plan"), "{}", error.message);
     }
 

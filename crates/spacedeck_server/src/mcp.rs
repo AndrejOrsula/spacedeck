@@ -42,6 +42,7 @@ use spacedeck::audit::{AuditEntry, Face};
 use spacedeck::contract::Summary;
 use spacedeck::job::JobId;
 use spacedeck::schedule::{self};
+use std::collections::BTreeMap;
 
 use crate::answers;
 use crate::state::{FaceError, Spacedeck};
@@ -445,6 +446,12 @@ pub struct CopyArgs {
     pub destination: String,
     /// Patterns to skip, as `rsync` spells them.
     pub exclude: Option<Vec<String>>,
+    /// Create missing remote destination parents before a push.
+    ///
+    /// The mode is opt-in and is part of the approval binding. Omitted wire
+    /// values remain the historical `false` default.
+    #[serde(default)]
+    pub mkpath: bool,
     /// Preview and mint a confirmation token without transferring files.
     #[serde(alias = "plan_only")]
     pub plan: Option<bool>,
@@ -543,9 +550,11 @@ pub struct ResumeArgs {
 /// accidentally expanded and launched with a different admission.
 struct GangResume {
     found_on: String,
-    prepared: schedule::PreparedGang,
     existing: Vec<(String, spacedeck::job::JobMeta, spacedeck::job::JobStatus)>,
+    liveness_errors: BTreeMap<(String, JobId), String>,
+    admitted_world_size: usize,
     remaining: Vec<spacedeck::gang::RankRequirement>,
+    unread_excluded: Vec<String>,
 }
 
 /// What `resume` found stored under a manifest id, before it takes the
@@ -627,21 +636,28 @@ impl Spacedeck {
         crate::workflow::copy(self, args).await
     }
 
-    /// Per-host reachability, load, memory, disk and GPU snapshot.
+    /// Per-host reachability, load, memory, disk, GPU and measured job-support
+    /// snapshot. Each GPU may carry an optional `memory` marker with
+    /// `supported`, `unsupported` or `unknown`; its numeric memory fields stay
+    /// unchanged. A successful capability probe reports `supported`,
+    /// `degraded` or `unsupported`; a failed or timed-out probe keeps the
+    /// telemetry row and reports the uncertainty in `job_support_error`.
     #[rmcp::tool(annotations(read_only_hint = true))]
     pub(crate) async fn fleet_status(
         &self,
         Parameters(args): Parameters<HostsArgs>,
     ) -> Result<Json<answers::FleetStatus>, ErrorData> {
         let hosts = self.hosts(args.hosts.as_deref().unwrap_or("@all"))?;
+        let client = self.job_client();
         let sampler = self.sampler();
-        let samples = sampler
-            .sample(
-                self.transport(),
-                &hosts,
-                self.config().defaults.max_concurrent.max(1),
-            )
-            .await;
+        let samples = spacedeck::ops::fleet_samples(
+            &client,
+            &sampler,
+            &hosts,
+            self.config().defaults.max_concurrent.max(1),
+            self.config().defaults.telemetry_timeout,
+        )
+        .await;
         // The trend series beside the sample, as `GET /api/v1/fleet` already
         // answers it: the operator's cockpit shows a host's last few points
         // and the agent's `fleet_status` did not, so the two faces described
@@ -859,11 +875,15 @@ impl Spacedeck {
         }))
     }
 
-    /// Placement candidates: hosts and how many capacity slots each has free.
+    /// Placement candidates: hosts and how many effective capacity slots each
+    /// has free. Reachable rows preserve the fresh GPU-recovery policy and any
+    /// warning beside that count.
     ///
     /// Named for capacity rather than GPUs, so it answers a fleet with none.
     /// Occupancy is read from the hosts, not remembered here, so a
-    /// second operator's jobs are visible.
+    /// second operator's jobs are visible. Recovery uncertainty remains a
+    /// reachable `Free` row with its policy diagnostic; it is not rewritten as
+    /// `Unreachable`.
     #[rmcp::tool(annotations(read_only_hint = true))]
     pub(crate) async fn free_slots(
         &self,
@@ -932,6 +952,7 @@ impl Spacedeck {
                     host: host.name.clone(),
                     free: occupancy.free(),
                     capacity: occupancy.capacity,
+                    capacity_policy: occupancy.capacity_policy,
                     tags: host.tags.clone(),
                     gpus: host.gpus,
                     mem_available_mb: memory
@@ -1089,6 +1110,7 @@ impl Spacedeck {
 
             let mut ranks = Vec::new();
             let mut unreachable_hosts = Vec::new();
+            let gang_label = spacedeck::job::poll_label(gang_id);
             for (host, result) in hosts.iter().zip(polled) {
                 // Counted, not skipped: a rank list with the down host's ranks
                 // silently missing read as the whole gang.
@@ -1097,9 +1119,11 @@ impl Spacedeck {
                     continue;
                 };
                 for observation in &report.jobs {
-                    if observation.gang.as_deref() != Some(gang_id.as_str())
-                        && observation.manifest.as_deref() != Some(gang_id.as_str())
-                    {
+                    let matches = gang_label.as_deref().is_some_and(|gang| {
+                        observation.gang.as_deref() == Some(gang)
+                            || observation.manifest.as_deref() == Some(gang)
+                    });
+                    if !matches {
                         continue;
                     }
                     let meta = client.meta(host, &observation.id).await.ok();
@@ -1109,6 +1133,7 @@ impl Spacedeck {
                         rank: meta.as_ref().and_then(|m| m.rank),
                         tag: observation.tag.clone(),
                         status: observation.reconcile(&report.boot_id).to_string(),
+                        liveness_error: observation.liveness_error.clone(),
                     });
                 }
             }
@@ -1168,6 +1193,9 @@ impl Spacedeck {
                             tag: meta.tag.clone(),
                             axes: meta.axes.clone(),
                             status: status.to_string(),
+                            liveness_error: read
+                                .liveness_error(host, &meta.job_id)
+                                .map(str::to_owned),
                         })
                         .collect(),
                 },
@@ -1193,18 +1221,29 @@ impl Spacedeck {
                     // them, and the architecture names this return alongside `job --json`
                     // as where the result line is surfaced.
                     let outcome = client.outcome(host, &id).await.unwrap_or_default();
+                    let telemetry_context = self
+                        .job_telemetry_context(
+                            &host.name,
+                            outcome.started_at.clone(),
+                            outcome.ended_at.clone(),
+                        )
+                        .await;
                     return Ok(Json(answers::JobStatus::One(Box::new(
                         answers::JobDetail {
                             schema: answers::schema(),
                             job_id: id.clone(),
                             host: host.name.clone(),
                             status: location.status.to_string(),
+                            liveness_error: location.liveness_error.clone(),
                             result_line: outcome.result_line,
                             started_at: outcome.started_at,
                             ended_at: outcome.ended_at,
                             meta,
                             events: outcome.events.events,
                             events_skipped: outcome.events.skipped,
+                            telemetry_context: Some(telemetry_context),
+                            stderr_tail: outcome.stderr_tail,
+                            stderr_tail_truncated: outcome.stderr_tail_truncated,
                         },
                     ))));
                 }
@@ -1231,7 +1270,7 @@ impl Spacedeck {
             }
         }
 
-        // The core listing, like every other face (§15 S2). This branch asked
+        // The core listing, like every other face. This branch asked
         // the hosts one at a time, so a fleet with nine machines down paid nine
         // connect timeouts in sequence before an agent got an answer — and it
         // returned them unsorted, where the CLI sorted by id. The retention
@@ -1252,6 +1291,7 @@ impl Spacedeck {
                 host: row.host.clone(),
                 job_id: row.job_id.clone(),
                 status: row.status.to_string(),
+                liveness_error: row.liveness_error.clone(),
             })
             .collect();
         let (ok, code, error) = listing_verdict("job", hosts.len(), listing.unreachable);
@@ -1351,7 +1391,7 @@ impl Spacedeck {
         for host in &hosts {
             planned.push(
                 profile
-                    .transfer(&args.profile, &host.name, &host.addr, true)
+                    .transfer_for_host(&args.profile, host, true)
                     .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?,
             );
         }
@@ -1373,13 +1413,14 @@ impl Spacedeck {
                 destination: transfer.destination.clone(),
                 would_transfer: outcome.files_transferred(),
                 truncated: outcome.truncated,
-                argv: transfer.argv.clone(),
+                argv: public_transfer_argv(profile, transfer, true),
             });
         }
         Ok(Json(answers::SyncPlan {
             schema: answers::schema(),
             profile: args.profile.clone(),
             direction: profile.direction.to_string(),
+            mkpath: profile.mkpath,
             hosts: hosts.iter().map(|host| host.name.clone()).collect(),
             transfers,
         }))
@@ -1545,6 +1586,7 @@ impl Spacedeck {
             &args.destination,
         );
         profile.exclude = args.exclude.clone().unwrap_or_default();
+        profile.mkpath = args.mkpath;
         let mut argv = args.sources.clone();
         argv.push(args.destination.clone());
         self.transfer_once(TransferRequest {
@@ -1559,6 +1601,7 @@ impl Spacedeck {
                 "sources": args.sources,
                 "destination": args.destination,
                 "exclude": args.exclude,
+                "mkpath": args.mkpath,
             }),
         })
         .await
@@ -1720,7 +1763,7 @@ impl Spacedeck {
             .run_blocking(move || spacedeck::audit::find_record(&log, &record_id, ""))
             .await
             .map_err(|error| ErrorData::internal_error(error, None))?
-            .map_err(replay_lookup_error)?;
+            .map_err(|error| replay_lookup_error(&error))?;
         let replay =
             spacedeck::audit::replay_of(&entry).map_err(|e| ErrorData::invalid_params(e, None))?;
 
@@ -1839,12 +1882,25 @@ impl Spacedeck {
             .check_one_destination_per_host(hosts.len())
             .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
 
-        let summary = format!(
-            "{verb} ({}) across {} host(s): {}",
-            profile.direction,
-            names.len(),
-            names.join(", ")
-        );
+        // Construct the exact transfers before the approval gate. Besides
+        // making the later execution reuse one construction, this binds the
+        // local/SSH route and the canonical local paths into the private
+        // approval payload. A host alias or backend change cannot confirm a
+        // token for a different rsync invocation.
+        let mut transfers = Vec::with_capacity(hosts.len());
+        for host in &hosts {
+            transfers.push(
+                profile
+                    .transfer_for_host(verb, host, false)
+                    .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?,
+            );
+        }
+        let mut summary = profile.plan_summary(verb, &transfers);
+        if profile.mkpath {
+            // Preserve the established one-off plan wording alongside the
+            // concrete route and paths from the shared formatter.
+            summary.push_str(" Creation mode: create missing destination parents.");
+        }
         // Bind the complete normalized transfer request. This value is used
         // only by the private approval fingerprint; public plan and audit
         // answers carry the safe host and argv projections.
@@ -1858,11 +1914,13 @@ impl Spacedeck {
             "include": profile.include.clone(),
             "exclude": profile.exclude.clone(),
             "prune_empty_dirs": profile.prune_empty_dirs,
+            "mkpath": profile.mkpath,
             "delete": profile.delete,
             "verify": profile.verify.clone(),
             "rsync_args": profile.rsync_args.clone(),
             "hosts": names.clone(),
             "argv": argv.clone(),
+            "transfers": transfers.iter().map(transfer_binding).collect::<Vec<_>>(),
             "max_concurrent": self.config().defaults.max_concurrent,
         });
         if let Some(plan) = self.gate_with_plan(
@@ -1882,14 +1940,6 @@ impl Spacedeck {
             return Ok(Json(answers::Gated::Plan(plan)));
         }
 
-        let mut transfers = Vec::with_capacity(hosts.len());
-        for host in &hosts {
-            transfers.push(
-                profile
-                    .transfer(verb, &host.name, &host.addr, false)
-                    .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?,
-            );
-        }
         let outcomes = spacedeck::sync::execute_all(
             &transfers,
             &profile.verify,
@@ -2114,6 +2164,8 @@ impl Spacedeck {
             schedule::PreparedSubmission::Matrix(matrix) => matrix.planned.len(),
             schedule::PreparedSubmission::Gang(gang) => gang.plan.workers as usize,
         };
+        let command_previews = submission_command_previews(&prepared)
+            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
         let drain_all = args.drain.unwrap_or(false);
         let submit_options = self.submit_options(Some(args.idempotency_token.clone()), drain_all);
         let effective_manifest_fingerprint = prepared
@@ -2138,7 +2190,7 @@ impl Spacedeck {
         // The plan names the job set, not the placement: placement is
         // recomputed at drain time by design, and implying host-level approval
         // would be a promise this cannot keep.
-        let summary = format!(
+        let mut summary = format!(
             "submit {} manifest {:?}: {} job(s), placed among {} candidate host(s) ({}). \
              Placement is chosen at drain time, so this approves the job set rather \
              than a host assignment.",
@@ -2151,6 +2203,7 @@ impl Spacedeck {
             names.len(),
             names.join(", ")
         );
+        spacedeck::manifest::append_command_previews(&mut summary, &command_previews);
         if let Some(plan) = self.gate_with_plan(
             &crate::state::Gate {
                 face: self.face(),
@@ -2183,6 +2236,8 @@ impl Spacedeck {
             },
             args.plan.unwrap_or(false),
         )? {
+            let mut plan = plan;
+            plan.jobs = command_previews;
             return Ok(Json(answers::Gated::Plan(plan)));
         }
 
@@ -2195,6 +2250,7 @@ impl Spacedeck {
             &authority,
             self.inventory().hosts(),
             &schedule::Recorder::for_manifest(&prepared.manifest().manifest.name)
+                .with_ledger(self.ledger_store().cloned())
                 .with_job_done(self.config().hooks.job_done.clone()),
         )
         .await
@@ -2495,7 +2551,7 @@ impl Spacedeck {
         // kind first so a partial gang resume is refused rather than falling
         // through the matrix-only resumption API.
         if let StoredResume::Gang(gang) = self
-            .find_gang_resume(&client, &search, &args.manifest_id)
+            .find_gang_resume(&client, &search, &args.manifest_id, args.hosts.as_deref())
             .await?
         {
             return Self::resume_gang(&args, *gang);
@@ -2550,6 +2606,10 @@ impl Spacedeck {
             other => resume_error(&other),
         })?;
 
+        let command_previews =
+            spacedeck::manifest::preview_matrix(&found.manifest, &found.remaining)
+                .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+
         if found.remaining.is_empty() && !args.plan.unwrap_or(false) && args.plan_token.is_none() {
             return Ok(Json(answers::Gated::Done(answers::ResumeAnswer::Preview(
                 answers::ResumePreview {
@@ -2562,6 +2622,8 @@ impl Spacedeck {
                     remaining: found.remaining.len(),
                     placed_now: 0,
                     unread_excluded: found.unread_excluded.clone(),
+                    liveness_errors: resume_liveness_errors(&found.liveness_errors),
+                    jobs: command_previews,
                 },
             ))));
         }
@@ -2621,11 +2683,13 @@ impl Spacedeck {
             names.len(),
             names.join(", ")
         );
+        spacedeck::manifest::append_command_previews(&mut summary, &command_previews);
         if !found.unread_excluded.is_empty() {
             summary.push_str(&unread_excluded_note(&found.unread_excluded));
         }
+        append_resume_liveness_summary(&mut summary, &found.liveness_errors);
         let resume_options = self.submit_options(None, false);
-        if let Some(plan) = self.gate_with_plan(
+        if let Some(mut plan) = self.gate_with_plan(
             &crate::state::Gate {
                 face: self.face(),
                 action: "resume",
@@ -2653,6 +2717,9 @@ impl Spacedeck {
             },
             args.plan.unwrap_or(false),
         )? {
+            plan.liveness_errors = resume_liveness_errors(&found.liveness_errors);
+            let mut plan = plan;
+            plan.jobs = command_previews;
             return Ok(Json(answers::Gated::Plan(plan)));
         }
 
@@ -2663,6 +2730,7 @@ impl Spacedeck {
             &found,
             &resume_options,
             &schedule::Recorder::for_manifest(&found.manifest.manifest.name)
+                .with_ledger(self.ledger_store().cloned())
                 .with_job_done(self.config().hooks.job_done.clone()),
         )
         .await
@@ -2687,6 +2755,7 @@ impl Spacedeck {
                 unplaced: unplaced_jobs(&report.unplaced),
                 note: "what fitted now was placed; call resume again for the rest".to_owned(),
                 unread_excluded: found.unread_excluded.clone(),
+                liveness_errors: resume_liveness_errors(&found.liveness_errors),
             }),
         ))))
     }
@@ -2698,15 +2767,18 @@ impl Spacedeck {
     /// explicit `hosts` narrows it.
     ///
     /// The manifest itself comes from the configured authority when one is
-    /// present, while existing rank state is reconciled across the complete
-    /// inventory. A worker set is one unit: every retained job must carry valid
-    /// rank metadata before the server can call the set complete. Status is
-    /// retained for the preview, but does not change rank completeness.
+    /// present, while existing rank state is reconciled across every host on
+    /// which the stored gang could have placed a rank. A worker set is one
+    /// unit: every retained job must carry valid rank metadata before the
+    /// server can call the set complete. Status is retained for the preview,
+    /// but does not change rank completeness.
+    #[allow(clippy::too_many_lines)]
     async fn find_gang_resume(
         &self,
         client: &spacedeck::jobs::JobClient<'_>,
         search: &[spacedeck::Host],
         manifest_id: &str,
+        narrowing: Option<&str>,
     ) -> Result<StoredResume, ErrorData> {
         // Counted, not lenient: a stored gang whose only copy is on a host that
         // did not answer was "no gang here", and the matrix path then called it
@@ -2728,11 +2800,23 @@ impl Spacedeck {
         if manifest.manifest.kind != spacedeck::manifest::ManifestKind::Gang {
             return Ok(StoredResume::NotGang);
         }
-        let prepared =
-            schedule::prepare_submission(&text, None, None, &self.config().limits, &|on| {
-                self.exec_hosts(on).map_err(|error| error.to_string())
-            })
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        // The stored manifest's default set is required for a complete read,
+        // but a rank-specific `on` may have disappeared since admission. CLI
+        // resume treats that historical set as adding no hosts, so keep the
+        // shared gang plan while making only the default expression strict.
+        let manifest_on = manifest.manifest.on.clone();
+        let prepared = schedule::prepare_submission(
+            &text,
+            None,
+            None,
+            &self.config().limits,
+            &|on| match self.exec_hosts(on) {
+                Ok(hosts) => Ok(hosts),
+                Err(_error) if on != manifest_on => Ok(Vec::new()),
+                Err(error) => Err(error.to_string()),
+            },
+        )
+        .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
         let schedule::PreparedSubmission::Gang(prepared) = prepared else {
             return Err(ErrorData::internal_error(
                 "stored gang manifest was prepared as a matrix",
@@ -2740,7 +2824,45 @@ impl Spacedeck {
             ));
         };
 
-        // Complete or refused, naming every host. The strict read
+        let narrowed = narrowing
+            .map(|expression| {
+                self.exec_hosts(expression).map(|hosts| {
+                    hosts
+                        .into_iter()
+                        .map(|host| host.name)
+                        .collect::<std::collections::BTreeSet<_>>()
+                })
+            })
+            .transpose()?;
+
+        // Read every host on which this gang could have placed a rank: the
+        // stored default set, each resolvable rank-specific set, and the
+        // manifest-search hosts. This matches CLI resume and avoids unrelated
+        // inventory outages changing the answer.
+        let mut read_hosts = prepared.hosts.clone();
+        for rank in &prepared.plan.ranks {
+            let Some(on) = rank.on.as_deref() else {
+                continue;
+            };
+            let Ok(hosts) = self.exec_hosts(on) else {
+                continue;
+            };
+            for host in hosts {
+                if !read_hosts.iter().any(|existing| existing.name == host.name) {
+                    read_hosts.push(host);
+                }
+            }
+        }
+        for host in search {
+            if !read_hosts.iter().any(|existing| existing.name == host.name) {
+                read_hosts.push(host.clone());
+            }
+        }
+
+        // Read every retained rank, including healthy excluded hosts.
+        // Explicit narrowing may tolerate unanswered excluded hosts, but never
+        // removes observed ranks or relaxes the completeness check below.
+        // The strict read
         // stopped at the first failure and named one host, and it treated a
         // job directory the retention sweep removed mid-read as missing, so a
         // prune race answered `not_found`. A host that did not answer is
@@ -2748,51 +2870,81 @@ impl Spacedeck {
         // own refusal naming the directory.
         let mut read = client
             .jobs_of_manifest_counted(
-                self.inventory().hosts(),
+                &read_hosts,
                 manifest_id,
                 self.config().defaults.max_concurrent.max(1),
             )
             .await;
+        let mut unread_excluded = Vec::new();
+        if let Some(narrowed) = &narrowed {
+            read.unreachable.retain(|(host, _)| {
+                if narrowed.contains(host) {
+                    true
+                } else {
+                    unread_excluded.push(host.clone());
+                    false
+                }
+            });
+        }
+        unread_excluded.sort();
         if let Some(error) = schedule::ResumeError::incomplete_read(manifest_id, &mut read) {
             return Err(resume_error(&error));
         }
         let existing = read.jobs;
-        let mut by_rank = std::collections::BTreeSet::<u32>::new();
-        for (_host, meta, _status) in &existing {
-            let Some(rank) = meta.rank else {
-                return Err(ErrorData::internal_error(
+        let liveness_errors = read.liveness_errors;
+        let validated = match spacedeck::ops::validate_gang_resume_members(
+            manifest_id,
+            &prepared.plan,
+            existing.clone(),
+        ) {
+            Ok(validated) => validated,
+            Err(spacedeck::ops::GangWatchError::EmptyMembership { .. }) => {
+                let message = if unread_excluded.is_empty() {
                     format!(
-                        "stored gang {manifest_id:?} has job {:?} without rank metadata",
-                        meta.job_id
-                    ),
-                    None,
-                ));
-            };
-            if rank >= prepared.plan.workers {
-                return Err(ErrorData::internal_error(
-                    format!("stored gang {manifest_id:?} has out-of-range rank {rank}"),
-                    None,
-                ));
-            }
-            if !by_rank.insert(rank) {
-                return Err(ErrorData::internal_error(
-                    format!("stored gang {manifest_id:?} has duplicate rank {rank}"),
-                    None,
+                        "gang {manifest_id:?} has no retained ranks to resume; submit it again with a new --token"
+                    )
+                } else {
+                    format!(
+                        "gang {manifest_id:?} has no retained ranks on the hosts that answered; {} outside `hosts` did not answer and may still hold ranks",
+                        unread_excluded.join(", ")
+                    )
+                };
+                return Err(ErrorData::invalid_params(
+                    message,
+                    Some(json!({
+                        "code": "not_found",
+                        "unread_excluded": unread_excluded,
+                    })),
                 ));
             }
-        }
-        let remaining = prepared
-            .plan
-            .ranks
-            .iter()
-            .filter(|rank| !by_rank.contains(&rank.rank))
-            .cloned()
-            .collect();
+            Err(error) => return Err(ErrorData::internal_error(error.to_string(), None)),
+        };
+        let remaining = if validated.missing_ranks.is_empty() {
+            // An elastic admission may be smaller than the requested worker
+            // count. Once every admitted rank is present, there is no rank to
+            // add to that co-scheduled world.
+            Vec::new()
+        } else {
+            let observed = validated
+                .members
+                .iter()
+                .filter_map(|member| member.rank)
+                .collect::<std::collections::BTreeSet<_>>();
+            prepared
+                .plan
+                .ranks
+                .iter()
+                .filter(|rank| rank.rank < validated.world_size && !observed.contains(&rank.rank))
+                .cloned()
+                .collect()
+        };
         Ok(StoredResume::Gang(Box::new(GangResume {
             found_on,
-            prepared,
             existing,
+            liveness_errors,
+            admitted_world_size: usize::try_from(validated.world_size).unwrap_or(usize::MAX),
             remaining,
+            unread_excluded,
         })))
     }
 
@@ -2803,18 +2955,32 @@ impl Spacedeck {
     ) -> Result<Json<answers::Gated<answers::ResumeAnswer>>, ErrorData> {
         let GangResume {
             found_on,
-            prepared,
             existing,
+            liveness_errors,
+            admitted_world_size,
             remaining,
+            unread_excluded,
+            ..
         } = gang;
         if !remaining.is_empty() {
+            let excluded = if unread_excluded.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "; unanswered hosts excluded by narrowing: {} (they may still hold ranks)",
+                    unread_excluded.join(", ")
+                )
+            };
             return Err(ErrorData::invalid_params(
                 format!(
-                    "gang manifest {:?} has {} rank(s) without the original admission; partial gang resume is refused, rerun the complete submission after reconciling its target state",
+                    "gang manifest {:?} has {} rank(s) without the original admission; partial gang resume is refused, rerun the complete submission after reconciling its target state{excluded}",
                     args.manifest_id,
                     remaining.len(),
                 ),
-                None,
+                Some(json!({
+                    "code": "invalid_arguments",
+                    "unread_excluded": unread_excluded,
+                })),
             ));
         }
         Ok(Json(answers::Gated::Done(answers::ResumeAnswer::Preview(
@@ -2823,13 +2989,13 @@ impl Spacedeck {
                 ok: true,
                 manifest_id: args.manifest_id.clone(),
                 found_on,
-                total: prepared.plan.workers as usize,
+                total: admitted_world_size,
                 already_placed: existing.len(),
                 remaining: 0,
                 placed_now: 0,
-                // A gang's retained ranks are read on the whole inventory with
-                // no narrowing, so nothing is left out unread.
-                unread_excluded: Vec::new(),
+                unread_excluded,
+                liveness_errors: resume_liveness_errors(&liveness_errors),
+                jobs: Vec::new(),
             },
         ))))
     }
@@ -2997,14 +3163,16 @@ impl Spacedeck {
             .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
         let (expression, hosts) = self.sync_hosts(&profile_expression, args.on.as_deref())?;
         let names: Vec<String> = hosts.iter().map(|h| h.name.clone()).collect();
+        let mut transfers = Vec::with_capacity(hosts.len());
+        for host in &hosts {
+            transfers.push(
+                profile
+                    .transfer_for_host(&args.profile, host, false)
+                    .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?,
+            );
+        }
 
-        let summary = format!(
-            "sync profile {:?} ({}) across {} host(s): {}",
-            args.profile,
-            profile.direction,
-            names.len(),
-            names.join(", ")
-        );
+        let summary = profile.plan_summary(&args.profile, &transfers);
         if let Some(plan) = self.gate_with_plan(
             &crate::state::Gate {
                 face: self.face(),
@@ -3031,9 +3199,11 @@ impl Spacedeck {
                     "include": profile.include.clone(),
                     "exclude": profile.exclude.clone(),
                     "prune_empty_dirs": profile.prune_empty_dirs,
+                    "mkpath": profile.mkpath,
                     "delete": profile.delete,
                     "verify": profile.verify.clone(),
                     "rsync_args": profile.rsync_args.clone(),
+                    "transfers": transfers.iter().map(transfer_binding).collect::<Vec<_>>(),
                     "max_concurrent": self.config().defaults.max_concurrent,
                 }),
                 plan_only: false,
@@ -3043,14 +3213,6 @@ impl Spacedeck {
             return Ok(Json(answers::Gated::Plan(plan)));
         }
 
-        let mut transfers = Vec::with_capacity(hosts.len());
-        for host in &hosts {
-            transfers.push(
-                profile
-                    .transfer(&args.profile, &host.name, &host.addr, false)
-                    .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?,
-            );
-        }
         let outcomes = spacedeck::sync::execute_all(
             &transfers,
             &profile.verify,
@@ -3143,16 +3305,16 @@ pub(crate) fn profile_lookup_error(error: &spacedeck::sync::SyncError) -> ErrorD
 /// A replay whose record could not be picked, classified as the command line
 /// classifies it.
 ///
-/// The core's lookup answers in prose. A record that is not there is
-/// `not_found`; an ambiguous prefix stays `invalid_arguments`, because giving
-/// more of the id is the caller's fix; an unreadable log is `internal`.
-fn replay_lookup_error(message: String) -> ErrorData {
-    let code = if message.starts_with("no record with id ") {
-        spacedeck::contract::ErrorCode::NotFound
-    } else if message.starts_with("could not read ") {
-        return FaceError::internal(message).into();
-    } else {
-        spacedeck::contract::ErrorCode::InvalidArguments
+/// A missing record is `not_found`; an ambiguous prefix is
+/// `invalid_arguments`, because more of the id is the caller's fix; an
+/// unreadable log is `internal`. Classification never parses display text.
+fn replay_lookup_error(error: &spacedeck::audit::AuditLookupError) -> ErrorData {
+    use spacedeck::audit::AuditLookupError;
+    let message = error.to_string();
+    let code = match error {
+        AuditLookupError::NotFound { .. } => spacedeck::contract::ErrorCode::NotFound,
+        AuditLookupError::Ambiguous { .. } => spacedeck::contract::ErrorCode::InvalidArguments,
+        AuditLookupError::Read { .. } => return FaceError::internal(message).into(),
     };
     FaceError::coded(code, message).into()
 }
@@ -3273,6 +3435,55 @@ fn resume_error(error: &schedule::ResumeError) -> ErrorData {
         _ => {}
     }
     ErrorData::internal_error(error.to_string(), Some(data))
+}
+
+fn resume_liveness_errors(
+    errors: &BTreeMap<(String, JobId), String>,
+) -> Vec<answers::ResumeLivenessError> {
+    errors
+        .iter()
+        .map(
+            |((host, job_id), liveness_error)| answers::ResumeLivenessError {
+                host: host.clone(),
+                job_id: job_id.clone(),
+                liveness_error: liveness_error.clone(),
+            },
+        )
+        .collect()
+}
+
+/// Builds the command-only projection for a prepared submission.
+///
+/// This deliberately consumes no inventory facts beyond the preparation that
+/// already happened. Matrix points and merged gang ranks remain symbolic where
+/// admission has not supplied a host, job id or rendezvous value.
+fn submission_command_previews(
+    prepared: &schedule::PreparedSubmission,
+) -> Result<Vec<spacedeck::manifest::JobPreview>, spacedeck::manifest::ManifestError> {
+    match prepared {
+        schedule::PreparedSubmission::Matrix(matrix) => {
+            spacedeck::manifest::preview_matrix(&matrix.manifest, &matrix.planned)
+        }
+        schedule::PreparedSubmission::Gang(gang) => gang.plan.command_previews(),
+    }
+}
+
+fn append_resume_liveness_summary(
+    summary: &mut String,
+    errors: &BTreeMap<(String, JobId), String>,
+) {
+    if errors.is_empty() {
+        return;
+    }
+    summary.push_str("\nLiveness uncertain for retained job(s):");
+    for ((host, job_id), error) in errors {
+        summary.push_str("\n  ");
+        summary.push_str(&job_id.to_string());
+        summary.push_str(" on ");
+        summary.push_str(host);
+        summary.push_str(": ");
+        summary.push_str(error);
+    }
 }
 
 /// The sentence a resume plan adds for hosts its narrowing left out unread.
@@ -3396,6 +3607,78 @@ fn sync_counts(results: &[answers::SyncResult]) -> answers::SyncCounts {
             .filter(|row| row.status == spacedeck::contract::HostStatus::Unreachable)
             .count(),
     }
+}
+
+/// Private approval projection of one concrete transfer.
+///
+/// The public plan path is intentionally separate. This projection may carry
+/// canonical local paths and the complete argv because it is nested under the
+/// server's HMAC-bound approval payload; it never becomes an answer or audit
+/// field. `destination_is_remote` is the route bit that prevents a local
+/// placeholder address from being mistaken for an SSH endpoint.
+fn transfer_binding(transfer: &spacedeck::sync::Transfer) -> Value {
+    json!({
+        "host": transfer.host,
+        "argv": transfer.argv,
+        "destination": transfer.destination,
+        "destination_is_remote": transfer.destination_is_remote,
+        "mkpath": transfer.mkpath,
+        "parent_guarded": transfer
+            .local
+            .as_ref()
+            .is_some_and(|local| local.parent_guarded),
+    })
+}
+
+/// Keeps the compatibility `argv` field useful in a public plan without
+/// exposing profile escape hatches or a generated remote wrapper. Paths remain
+/// concrete for review; arbitrary rsync options stay represented by bounded
+/// placeholders.
+fn public_transfer_argv(
+    profile: &spacedeck::sync::SyncProfile,
+    transfer: &spacedeck::sync::Transfer,
+    dry_run: bool,
+) -> Vec<String> {
+    let path_count = match profile.direction {
+        spacedeck::sync::Direction::Push => profile.sources.len().checked_add(1),
+        spacedeck::sync::Direction::Pull => Some(2),
+    };
+    let Some(path_count) = path_count else {
+        return vec!["<redacted-transfer-argv>".to_owned()];
+    };
+    let Some(suffix_count) = path_count.checked_add(1) else {
+        return vec!["<redacted-transfer-argv>".to_owned()];
+    };
+    let Some(separator) = transfer.argv.len().checked_sub(suffix_count) else {
+        return vec!["<redacted-transfer-argv>".to_owned()];
+    };
+    if transfer.argv.get(separator).map(String::as_str) != Some("--") {
+        return vec!["<redacted-transfer-argv>".to_owned()];
+    }
+    let private_count = profile.rsync_args.len();
+    if private_count > separator
+        || transfer.argv[separator - private_count..separator] != profile.rsync_args
+    {
+        return vec!["<redacted-transfer-argv>".to_owned()];
+    }
+    let mut argv = transfer.argv.clone();
+    for argument in &mut argv[separator - private_count..separator] {
+        "<redacted-rsync-arg>".clone_into(argument);
+    }
+    let wrapper_expected =
+        profile.mkpath && profile.direction == spacedeck::sync::Direction::Push && !dry_run;
+    if wrapper_expected {
+        let wrapper_index = separator.saturating_sub(private_count + 1);
+        if argv
+            .get(wrapper_index)
+            .is_some_and(|argument| argument.starts_with("--rsync-path="))
+        {
+            "<redacted-rsync-path>".clone_into(&mut argv[wrapper_index]);
+        } else {
+            return vec!["<redacted-transfer-argv>".to_owned()];
+        }
+    }
+    argv
 }
 
 /// What a finished transfer's row says about why.
@@ -3523,12 +3806,14 @@ pub use crate::resources::template_manifest;
 /// The URI of the schema resource.
 pub use crate::resources::SCHEMA_URI as SCHEMA_RESOURCE_URI;
 
-/// Every tool this face advertises, without starting a server or touching a
+/// The complete MCP tool catalog, without starting a server or touching a
 /// fleet.
 ///
-/// The point is that a reference page can be generated from the same router the
-/// server answers `tools/list` from, rather than from a list somebody keeps up
-/// to date by hand.
+/// A reference page can be generated from the same router as the full-grant and
+/// stdio `tools/list` responses, rather than from a list somebody keeps up to
+/// date by hand. An HTTP read-only grant filters this catalog at
+/// runtime by each tool's `read_only_hint`; generated references still describe
+/// the complete contract.
 #[must_use]
 pub fn tool_manifest() -> Vec<rmcp::model::Tool> {
     Spacedeck::tool_router().list_all()
@@ -3587,12 +3872,12 @@ impl ServerHandler for Spacedeck {
             ));
         }
         // What the client declared when it connected, in scope for the
-        // audit record of whatever this call does (§12 A0).
+        // audit record of whatever this call does.
         let client = context.peer.peer_info().map(|info| client_record(&info));
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         // Both: this crate's `CLIENT`, which tool bodies read, and the core's
         // `ACTOR`, which is what `AuditLog::append` stamps every record with
-        // whatever face wrote it (§15 S4).
+        // whatever face wrote it.
         let call = spacedeck::audit::ACTOR.scope(
             client.clone(),
             crate::state::CLIENT.scope(client, router.call(tcc)),
@@ -3616,6 +3901,47 @@ impl ServerHandler for Spacedeck {
             self.note_usage(Face::Mcp, &tool_name);
         }
         result
+    }
+
+    /// Lists the complete catalog for stdio and full grants, and only tools
+    /// annotated as read-only for an HTTP read-only grant. The generated
+    /// reference still describes the complete catalog returned by
+    /// [`tool_manifest`].
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::ListToolsResult, ErrorData> {
+        let grant = require_http_grant(self, &context)?;
+        let supports_cache_hints = context
+            .protocol_version()
+            .is_some_and(|version| version >= rmcp::model::ProtocolVersion::V_2026_07_28);
+        let mut tools = tool_manifest();
+        if !self.may_mutate_with(grant) {
+            tools.retain(|tool| {
+                tool.annotations
+                    .as_ref()
+                    .and_then(|annotations| annotations.read_only_hint)
+                    .unwrap_or(false)
+            });
+        }
+        // Full-grant and stdio callers receive the complete catalog. A
+        // read-only HTTP grant receives only tools whose annotations say they
+        // read; sharing that filtered response could give another caller the
+        // wrong tool set, so an HTTP catalog is private to its client.
+        let cache_scope = if self.is_http() {
+            supports_cache_hints.then_some(rmcp::model::CacheScope::Private)
+        } else {
+            supports_cache_hints.then_some(rmcp::model::CacheScope::Public)
+        };
+        Ok(rmcp::model::ListToolsResult {
+            result_type: Some(rmcp::model::ResultType::COMPLETE),
+            tools,
+            meta: None,
+            next_cursor: None,
+            ttl_ms: supports_cache_hints.then_some(0),
+            cache_scope,
+        })
     }
 
     // The prompts. A client that turns them into typed commands — Claude
@@ -3991,7 +4317,36 @@ fn argument_refusal(answer: &rmcp::model::CallToolResult) -> Option<String> {
     };
     let text = content.as_text()?.text.as_str();
     text.starts_with("failed to deserialize parameters:")
-        .then(|| text.to_owned())
+        .then(|| omit_compatibility_aliases(text))
+}
+
+/// Serde includes accepted aliases in the expected-field suffix of an
+/// unknown-field diagnostic even though they are input compatibility spellings.
+/// Keep the alias accepted by the wire contract, while naming only the
+/// canonical field in that correction. Restrict the rewrite to this suffix so
+/// user-provided field names and invalid values keep their original text.
+fn omit_compatibility_aliases(text: &str) -> String {
+    const UNKNOWN_FIELD_PREFIX: &str = "failed to deserialize parameters: unknown field ";
+    const EXPECTED_FIELDS: &str = ", expected one of ";
+
+    if !text.starts_with(UNKNOWN_FIELD_PREFIX) {
+        return text.to_owned();
+    }
+    let Some((prefix, expected)) = text.rsplit_once(EXPECTED_FIELDS) else {
+        return text.to_owned();
+    };
+    let fields: Vec<&str> = expected.split(", ").collect();
+    if !fields.contains(&"`plan_only`") {
+        return text.to_owned();
+    }
+    let fields = fields
+        .into_iter()
+        .filter(|field| *field != "`plan_only`")
+        .collect::<Vec<_>>();
+    if fields.is_empty() {
+        return text.to_owned();
+    }
+    format!("{prefix}{EXPECTED_FIELDS}{}", fields.join(", "))
 }
 
 /// A JSON-RPC error with the `data.code` its class implies, when it had none.
@@ -4120,7 +4475,10 @@ mod schema_check;
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::fmt::Write as _;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    };
 
     use rmcp::handler::server::wrapper::Parameters;
     use spacedeck::job::{JobId, JobMeta};
@@ -4129,6 +4487,41 @@ mod tests {
     use spacedeck::{Host, Inventory};
 
     use super::{client_record, declared_capabilities, tool_is_read_only, tool_manifest};
+
+    #[test]
+    fn replay_lookup_variants_preserve_served_error_codes() {
+        use spacedeck::audit::AuditLookupError;
+        let cases = [
+            (
+                AuditLookupError::NotFound {
+                    id: "missing".to_owned(),
+                    path: "audit.jsonl".into(),
+                },
+                "not_found",
+            ),
+            (
+                AuditLookupError::Ambiguous {
+                    id: "prefix".to_owned(),
+                    count: 2,
+                    ids: "prefix-a, prefix-b".to_owned(),
+                },
+                "invalid_arguments",
+            ),
+            (
+                AuditLookupError::Read {
+                    path: "audit.jsonl".into(),
+                    source: std::io::Error::other("fixture read failure"),
+                },
+                "internal",
+            ),
+        ];
+        for (error, code) in cases {
+            let message = error.to_string();
+            let mapped = super::replay_lookup_error(&error);
+            assert_eq!(mapped.message, message);
+            assert_eq!(mapped.data.as_ref().unwrap()["code"], code);
+        }
+    }
 
     const GANG_MANIFEST: &str = r#"
 [manifest]
@@ -4143,6 +4536,35 @@ command = ["true"]
 slots_per_job = 1
 "#;
 
+    const ELASTIC_GANG_MANIFEST: &str = r#"
+[manifest]
+name = "resume-elastic"
+kind = "gang"
+on = "h1"
+workers = 4
+min_workers = 2
+
+[job]
+command = ["true"]
+slots_per_job = 1
+"#;
+
+    const HISTORICAL_RANK_ON_MANIFEST: &str = r#"
+[manifest]
+name = "resume-historical"
+kind = "gang"
+on = "h1"
+workers = 2
+min_workers = 2
+
+[job]
+command = ["true"]
+slots_per_job = 1
+
+[rank."1"]
+on = "gone"
+"#;
+
     /// A local transport with deterministic capability answers and a call log.
     ///
     /// `LocalTransport` is still used for the operation itself, so these tests
@@ -4155,6 +4577,8 @@ slots_per_job = 1
         local: LocalTransport,
         probed: Arc<Mutex<BTreeSet<String>>>,
         calls: Arc<Mutex<Vec<String>>>,
+        uncertain_poll: Arc<AtomicBool>,
+        synthetic_poll: Arc<AtomicBool>,
     }
 
     impl ResumeTransport {
@@ -4167,11 +4591,21 @@ slots_per_job = 1
                     }),
                 probed: Arc::new(Mutex::new(BTreeSet::new())),
                 calls: Arc::new(Mutex::new(Vec::new())),
+                uncertain_poll: Arc::new(AtomicBool::new(false)),
+                synthetic_poll: Arc::new(AtomicBool::new(false)),
             }
         }
 
         fn calls(&self) -> Vec<String> {
             self.calls.lock().unwrap().clone()
+        }
+
+        fn set_uncertain_poll(&self, uncertain: bool) {
+            self.uncertain_poll.store(uncertain, Ordering::Release);
+        }
+
+        fn set_synthetic_poll(&self, synthetic: bool) {
+            self.synthetic_poll.store(synthetic, Ordering::Release);
         }
     }
 
@@ -4188,6 +4622,8 @@ slots_per_job = 1
             let local = self.local.clone();
             let probed = Arc::clone(&self.probed);
             let calls = Arc::clone(&self.calls);
+            let uncertain_poll = Arc::clone(&self.uncertain_poll);
+            let synthetic_poll = Arc::clone(&self.synthetic_poll);
             Box::pin(async move {
                 calls.lock().unwrap().push(host.name.clone());
                 if local.unreachable.iter().any(|name| name == &host.name) {
@@ -4208,7 +4644,35 @@ slots_per_job = 1
                         truncated: false,
                     });
                 }
-                local.exec(&host, &command, stdin.as_deref()).await
+                let mut outcome = local.exec(&host, &command, stdin.as_deref()).await?;
+                if synthetic_poll.load(Ordering::Acquire)
+                    && (outcome.stdout.contains("poll_complete") || outcome.exit == Some(2))
+                {
+                    let liveness = if uncertain_poll.load(Ordering::Acquire) {
+                        "liveness=unknown:process_group_liveness_unknown"
+                    } else {
+                        "liveness=ok"
+                    };
+                    outcome.stdout = format!(
+                        "boot_id\tresume-test-machine\njob\tsd-01JTESTTESTTESTTESTTESTTAB\trunning\t\tyes,yes\t\tresume-matrix\t\tno\t\t{liveness}\npoll_complete\t1\n"
+                    );
+                    outcome.stderr.clear();
+                    outcome.exit = Some(if uncertain_poll.load(Ordering::Acquire) {
+                        75
+                    } else {
+                        0
+                    });
+                }
+                if uncertain_poll.load(Ordering::Acquire)
+                    && outcome.stdout.contains("poll_complete")
+                {
+                    outcome.stdout = outcome.stdout.replace(
+                        "liveness=ok",
+                        "liveness=unknown:process_group_liveness_unknown",
+                    );
+                    outcome.exit = Some(75);
+                }
+                Ok(outcome)
             })
         }
     }
@@ -4250,6 +4714,26 @@ slots_per_job = 1
     }
 
     fn write_rank(base: &std::path::Path, state_host: &str, rank: u32, host: &str) {
+        write_rank_for(
+            base,
+            state_host,
+            rank,
+            host,
+            "resume-gang",
+            "resume-gang",
+            2,
+        );
+    }
+
+    fn write_rank_for(
+        base: &std::path::Path,
+        state_host: &str,
+        rank: u32,
+        host: &str,
+        manifest_id: &str,
+        gang_id: &str,
+        world_size: u32,
+    ) {
         let id = JobId::parse(if rank == 0 {
             "sd-01JTESTTESTTESTTESTTESTTES"
         } else {
@@ -4262,8 +4746,8 @@ slots_per_job = 1
         let meta = JobMeta {
             schema: spacedeck::contract::SCHEMA.to_owned(),
             job_id: id,
-            manifest_id: Some("resume-gang".to_owned()),
-            gang_id: Some("stored-gang".to_owned()),
+            manifest_id: Some(manifest_id.to_owned()),
+            gang_id: Some(gang_id.to_owned()),
             rank: Some(rank),
             tag: None,
             host: host.to_owned(),
@@ -4271,7 +4755,32 @@ slots_per_job = 1
             submitted_at: "2026-09-08T00:00:00Z".to_owned(),
             slots: Vec::new(),
             log_cap_bytes: 1024,
-            axes: BTreeMap::new(),
+            axes: BTreeMap::from([("world_size".to_owned(), world_size.to_string())]),
+            workflow: None,
+            workflow_stage: None,
+            workflow_external_work: None,
+        };
+        std::fs::write(path.join("meta.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+    }
+
+    fn write_matrix_job(base: &std::path::Path, state_host: &str, seed: &str) {
+        let id = JobId::parse("sd-01JTESTTESTTESTTESTTESTTAB").unwrap();
+        let path = resume_root(base, state_host).join(format!("jobs/{id}"));
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("status"), "running\n").unwrap();
+        let meta = JobMeta {
+            schema: spacedeck::contract::SCHEMA.to_owned(),
+            job_id: id,
+            manifest_id: Some("resume-matrix".to_owned()),
+            gang_id: None,
+            rank: None,
+            tag: None,
+            host: state_host.to_owned(),
+            owner: "test".to_owned(),
+            submitted_at: "2026-09-08T00:00:00Z".to_owned(),
+            slots: Vec::new(),
+            log_cap_bytes: 1024,
+            axes: BTreeMap::from([("seed".to_owned(), seed.to_owned())]),
             workflow: None,
             workflow_stage: None,
             workflow_external_work: None,
@@ -4421,6 +4930,21 @@ slots_per_job = 1
             "sources": ["source"],
             "destination": "destination"
         }));
+        let legacy = serde_json::from_value::<super::CopyArgs>(serde_json::json!({
+            "hosts": "@all",
+            "sources": ["source"],
+            "destination": "destination"
+        }))
+        .unwrap();
+        assert!(!legacy.mkpath, "omitted mkpath keeps the old wire default");
+        let enabled = serde_json::from_value::<super::CopyArgs>(serde_json::json!({
+            "hosts": "@all",
+            "sources": ["source"],
+            "destination": "destination",
+            "mkpath": true
+        }))
+        .unwrap();
+        assert!(enabled.mkpath);
         assert_unknown_field_is_rejected::<super::FetchArgs>(serde_json::json!({
             "hosts": "@all",
             "remote": "remote",
@@ -4761,6 +5285,163 @@ slots_per_job = 1
         let _ = std::fs::remove_dir_all(base);
     }
 
+    #[tokio::test]
+    async fn elastic_admitted_gang_is_complete_below_requested_workers() {
+        let base = scratch("resume-gang-elastic");
+        let deck = resume_deck(&base, ResumeTransport::new(&[]), &["h1"]);
+        write_named_manifest(&base, "h1", "resume-elastic", ELASTIC_GANG_MANIFEST);
+        write_rank_for(&base, "h1", 0, "h1", "resume-elastic", "resume-elastic", 2);
+        write_rank_for(&base, "h1", 1, "h1", "resume-elastic", "resume-elastic", 2);
+
+        let answer = deck
+            .resume(Parameters(super::ResumeArgs {
+                manifest_id: "resume-elastic".to_owned(),
+                hosts: Some("h1".to_owned()),
+                plan: None,
+                plan_token: None,
+            }))
+            .await
+            .expect("the complete admitted quorum should preview");
+        let super::answers::Gated::Done(super::answers::ResumeAnswer::Preview(preview)) = answer.0
+        else {
+            panic!("elastic gang resume was not a preview");
+        };
+        assert_eq!(preview.total, 2);
+        assert_eq!(preview.already_placed, 2);
+        assert_eq!(preview.remaining, 0);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn partial_elastic_gang_counts_only_admitted_missing_ranks() {
+        let base = scratch("resume-gang-elastic-partial");
+        let deck = resume_deck(&base, ResumeTransport::new(&[]), &["h1"]);
+        write_named_manifest(&base, "h1", "resume-elastic", ELASTIC_GANG_MANIFEST);
+        write_rank_for(&base, "h1", 0, "h1", "resume-elastic", "resume-elastic", 2);
+
+        let result = deck
+            .resume(Parameters(super::ResumeArgs {
+                manifest_id: "resume-elastic".to_owned(),
+                hosts: Some("h1".to_owned()),
+                plan: None,
+                plan_token: None,
+            }))
+            .await;
+        let Err(error) = result else {
+            panic!("an incomplete admitted quorum must refuse resume");
+        };
+
+        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert!(error.message.contains("partial gang resume is refused"));
+        assert!(error.message.contains("1 rank(s) without"), "{error}");
+        assert!(!error.message.contains("3 rank(s) without"), "{error}");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn narrowed_gang_read_ignores_unrelated_unreachable_inventory_hosts() {
+        let base = scratch("resume-gang-unrelated-unreachable");
+        let transport = ResumeTransport::new(&["down"]);
+        let observed = transport.clone();
+        let deck = resume_deck(&base, transport, &["h1", "down"]);
+        write_named_manifest(&base, "h1", "resume-elastic", ELASTIC_GANG_MANIFEST);
+        write_rank_for(&base, "h1", 0, "h1", "resume-elastic", "resume-elastic", 2);
+        write_rank_for(&base, "h1", 1, "h1", "resume-elastic", "resume-elastic", 2);
+
+        let answer = deck
+            .resume(Parameters(super::ResumeArgs {
+                manifest_id: "resume-elastic".to_owned(),
+                hosts: Some("h1".to_owned()),
+                plan: None,
+                plan_token: None,
+            }))
+            .await
+            .expect("an unrelated unreachable host must not block a narrowed read");
+        assert!(matches!(
+            answer.0,
+            super::answers::Gated::Done(super::answers::ResumeAnswer::Preview(_))
+        ));
+        assert!(!observed.calls().iter().any(|host| host == "down"));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn missing_historical_rank_host_set_does_not_block_gang_resume() {
+        let base = scratch("resume-gang-historical-rank-on");
+        let deck = resume_deck(&base, ResumeTransport::new(&[]), &["h1"]);
+        write_named_manifest(
+            &base,
+            "h1",
+            "resume-historical",
+            HISTORICAL_RANK_ON_MANIFEST,
+        );
+        write_rank_for(
+            &base,
+            "h1",
+            0,
+            "h1",
+            "resume-historical",
+            "resume-historical",
+            2,
+        );
+        write_rank_for(
+            &base,
+            "h1",
+            1,
+            "h1",
+            "resume-historical",
+            "resume-historical",
+            2,
+        );
+
+        let answer = deck
+            .resume(Parameters(super::ResumeArgs {
+                manifest_id: "resume-historical".to_owned(),
+                hosts: Some("h1".to_owned()),
+                plan: None,
+                plan_token: None,
+            }))
+            .await
+            .expect("an unresolved historical rank set is ignored for reads");
+        assert!(matches!(
+            answer.0,
+            super::answers::Gated::Done(super::answers::ResumeAnswer::Preview(_))
+        ));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn conflicting_legacy_rank_metadata_refuses_gang_resume() {
+        let base = scratch("resume-gang-corrupt-rank");
+        let deck = resume_deck(&base, ResumeTransport::new(&[]), &["h1"]);
+        write_manifest(&base, "h1");
+        write_rank(&base, "h1", 0, "h1");
+        write_rank(&base, "h1", 1, "h1");
+
+        let path = resume_root(&base, "h1").join("jobs/sd-01JTESTTESTTESTTESTTESTTES/meta.json");
+        let mut meta: JobMeta = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        meta.axes.insert("rank".to_owned(), "1".to_owned());
+        std::fs::write(&path, serde_json::to_vec(&meta).unwrap()).unwrap();
+
+        let Err(error) = deck
+            .resume(Parameters(super::ResumeArgs {
+                manifest_id: "resume-gang".to_owned(),
+                hosts: Some("h1".to_owned()),
+                plan: None,
+                plan_token: None,
+            }))
+            .await
+        else {
+            panic!("conflicting rank metadata must refuse");
+        };
+        assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+        assert!(
+            error.message.contains("conflicting rank metadata"),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
     const MATRIX_MANIFEST: &str = r#"
 [manifest]
 name = "resume-matrix"
@@ -4785,6 +5466,28 @@ slots_per_job = 1
             std::env::temp_dir().join(format!("spacedeck-mcp-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         base
+    }
+
+    struct ScratchRoot(std::path::PathBuf);
+
+    impl ScratchRoot {
+        fn new(name: &str) -> Self {
+            Self(scratch(name))
+        }
+    }
+
+    impl std::ops::Deref for ScratchRoot {
+        type Target = std::path::Path;
+
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl Drop for ScratchRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     fn cancel_args(manifest_id: &str) -> super::JobCancelArgs {
@@ -5222,6 +5925,83 @@ slots_per_job = 1
         let _ = std::fs::remove_dir_all(base);
     }
 
+    #[tokio::test]
+    async fn matrix_resume_plan_surfaces_liveness_without_binding_it() {
+        let base = ScratchRoot::new("resume-matrix-liveness-plan");
+        let transport = ResumeTransport::new(&[]);
+        let observed = transport.clone();
+        let deck = resume_deck(&base, transport, &["h1"]);
+        write_named_manifest(&base, "h1", "resume-matrix", MATRIX_MANIFEST);
+        write_matrix_job(&base, "h1", "1");
+        observed.set_synthetic_poll(true);
+        observed.set_uncertain_poll(true);
+
+        let answer = deck
+            .resume(Parameters(super::ResumeArgs {
+                manifest_id: "resume-matrix".to_owned(),
+                hosts: None,
+                plan: Some(true),
+                plan_token: None,
+            }))
+            .await
+            .expect("a resume plan with one retained job should answer");
+        let crate::answers::Gated::Plan(plan) = answer.0 else {
+            panic!("a plan-only resume answers with a plan");
+        };
+        assert_eq!(plan.liveness_errors.len(), 1, "{}", plan.summary);
+        assert_eq!(plan.liveness_errors[0].host, "h1");
+        assert_eq!(
+            plan.liveness_errors[0].job_id,
+            JobId::parse("sd-01JTESTTESTTESTTESTTESTTAB").unwrap()
+        );
+        assert_eq!(
+            plan.liveness_errors[0].liveness_error,
+            "process_group_liveness_unknown"
+        );
+        assert!(
+            plan.summary
+                .contains("Liveness uncertain for retained job(s):"),
+            "{}",
+            plan.summary
+        );
+        assert!(
+            plan.summary
+                .contains("sd-01JTESTTESTTESTTESTTESTTAB on h1: process_group_liveness_unknown"),
+            "{}",
+            plan.summary
+        );
+        assert_eq!(plan.jobs.len(), 1, "{}", plan.summary);
+        assert_eq!(plan.jobs[0].axes["seed"], "2", "{}", plan.summary);
+        let serde_json::Value::Array(command) =
+            serde_json::to_value(&plan.jobs[0].command).expect("matrix command preview serializes")
+        else {
+            panic!("matrix resume preview should preserve argv form");
+        };
+        assert_eq!(command[0], "true", "{}", plan.summary);
+        let plan_json = serde_json::to_string(&plan).unwrap();
+        assert!(!plan_json.contains("/private"), "{plan_json}");
+        assert!(!plan_json.contains("SECRET"), "{plan_json}");
+
+        // The next read is definite and therefore has a different public
+        // summary. The same token must still confirm: liveness is diagnostic
+        // output, never part of the approval binding or payload.
+        observed.set_uncertain_poll(false);
+        let confirmed = deck
+            .resume(Parameters(super::ResumeArgs {
+                manifest_id: "resume-matrix".to_owned(),
+                hosts: None,
+                plan: None,
+                plan_token: Some(plan.plan_token),
+            }))
+            .await
+            .expect("volatile liveness diagnostics must not invalidate approval");
+        let crate::answers::Gated::Done(crate::answers::ResumeAnswer::Placed(placed)) = confirmed.0
+        else {
+            panic!("confirmed resume should place the remaining point");
+        };
+        assert_eq!(placed.already_placed, 1);
+    }
+
     /// A finished job whose own `on` names a host no longer in the
     /// inventory does not fail a resume plan. Core reads past it; the MCP
     /// approval pool resolved every planned job's `on` strictly, so the plan
@@ -5316,20 +6096,83 @@ slots_per_job = 1
         );
         write_manifest(&base, "h1");
         write_rank(&base, "h1", 0, "h1");
+        for hosts in [None, Some("@all".to_owned())] {
+            let Err(error) = deck
+                .resume(Parameters(super::ResumeArgs {
+                    manifest_id: "resume-gang".to_owned(),
+                    hosts,
+                    plan: None,
+                    plan_token: None,
+                }))
+                .await
+            else {
+                panic!("unanswered hosts inside the selection must refuse");
+            };
+            assert_unreachable(&error, &["down1", "down2"]);
+        }
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn excluded_unanswered_hosts_do_not_make_a_partial_gang_complete() {
+        let base = scratch("resume-gang-excluded-partial");
+        let deck = resume_deck(
+            &base,
+            ResumeTransport::new(&["down2", "down1"]),
+            &["h1", "down2", "down1"],
+        );
+        write_manifest(&base, "h1");
+        write_rank(&base, "h1", 0, "h1");
         let Err(error) = deck
             .resume(Parameters(super::ResumeArgs {
                 manifest_id: "resume-gang".to_owned(),
-                // The manifest is searched on h1 alone; the ranks are read
-                // across the inventory, where two hosts are down.
                 hosts: Some("h1".to_owned()),
                 plan: None,
                 plan_token: None,
             }))
             .await
         else {
-            panic!("a gang resume that could not read every rank host must refuse");
+            panic!("missing original rank remains a refusal");
         };
-        assert_unreachable(&error, &["down1", "down2"]);
+        assert!(error.message.contains("partial gang resume is refused"));
+        assert!(error.message.contains("down1, down2"));
+        let data = error.data.as_ref().unwrap();
+        assert_eq!(data["code"], "invalid_arguments");
+        assert_eq!(
+            data["unread_excluded"],
+            serde_json::json!(["down1", "down2"])
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn gang_resume_narrowing_counts_answered_excluded_ranks() {
+        let base = scratch("resume-gang-excluded-unanswered");
+        let deck = resume_deck(
+            &base,
+            ResumeTransport::new(&["down"]),
+            &["h1", "h2", "down"],
+        );
+        write_manifest(&base, "h1");
+        write_rank(&base, "h1", 0, "h1");
+        write_rank(&base, "h2", 1, "h2");
+        let answer = deck
+            .resume(Parameters(super::ResumeArgs {
+                manifest_id: "resume-gang".to_owned(),
+                hosts: Some("h1".to_owned()),
+                plan: Some(true),
+                plan_token: None,
+            }))
+            .await
+            .expect("excluded unanswered host does not hide the two observed ranks");
+        let crate::answers::Gated::Done(crate::answers::ResumeAnswer::Preview(preview)) = answer.0
+        else {
+            panic!("complete gang is an observed preview, not a new placement");
+        };
+        assert_eq!(preview.already_placed, 2);
+        assert_eq!(preview.remaining, 0);
+        assert_eq!(preview.placed_now, 0);
+        assert_eq!(preview.unread_excluded, ["down"]);
         let _ = std::fs::remove_dir_all(base);
     }
 
@@ -5444,6 +6287,36 @@ slots_per_job = 1
         let json = serde_json::to_value(&gang).unwrap();
         assert_eq!(json["unreachable"], 0, "{json}");
         assert!(json.get("unreachable_hosts").is_none(), "{json}");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// The poll writer and parser trim surrounding label whitespace. MCP
+    /// keeps the caller's raw gang id in its answer while matching that
+    /// normalized poll label, so a copied id with trailing whitespace still
+    /// finds the rank.
+    #[tokio::test]
+    async fn job_status_for_a_gang_matches_a_normalized_poll_label() {
+        let base = scratch("status-gang-normalized-label");
+        let deck = resume_deck(&base, ResumeTransport::new(&[]), &["h1"]);
+        write_launching(&base, "h1", "resume-gang", Some("stored-gang"));
+        let id = "sd-01JTESTTESTTESTTESTTESTTAB";
+        let gang_path = resume_root(&base, "h1").join(format!("jobs/{id}/gang"));
+        std::fs::write(gang_path, "stored-gang \n").unwrap();
+
+        let answer = deck
+            .job_status(Parameters(super::JobStatusArgs {
+                job_id: None,
+                manifest_id: None,
+                gang_id: Some("stored-gang ".to_owned()),
+                hosts: Some("@all".to_owned()),
+            }))
+            .await
+            .unwrap()
+            .0;
+        let json = serde_json::to_value(&answer).unwrap();
+        assert_eq!(json["gang_id"], "stored-gang ", "{json}");
+        assert_eq!(json["ranks"].as_array().unwrap().len(), 1, "{json}");
+        assert_eq!(json["ranks"][0]["job_id"], id, "{json}");
         let _ = std::fs::remove_dir_all(base);
     }
 

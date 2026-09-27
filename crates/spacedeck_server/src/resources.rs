@@ -1,24 +1,25 @@
 //! The MCP resources: the fleet, the jobs and a job's log as things a client
 //! reads and subscribes to, rather than tools it polls.
 //!
-//! Four URIs. `spacedeck://schema` is the command line's description.
-//! `spacedeck://fleet/status` is the telemetry sweep,
+//! Four URIs. `spacedeck://schema` is the command line's description
+//! (see the MCP reference). `spacedeck://fleet/status` is the telemetry sweep,
 //! `spacedeck://jobs` the active jobs across the fleet, and
 //! `spacedeck://jobs/<id>/log` one job's standard output — the same bytes
 //! `logs` prints. Each read is the tool of the same name with its defaults,
 //! so the two faces of one fact cannot disagree.
 //!
 //! A subscription turns two polls into notifications: a job reaching a
-//! terminal state updates `spacedeck://jobs` and that job's log, a host
-//! changing reachability updates `spacedeck://fleet/status`, and a
-//! subscribed log that grew updates itself. There is no daemon, so the
+//! terminal state or changing its liveness diagnostic updates
+//! `spacedeck://jobs`, a terminal state also updates that job's log, a host
+//! changing reachability updates `spacedeck://fleet/status`, and a subscribed
+//! log that grew updates itself. There is no daemon, so the
 //! watching is done by the connection that asked — over stdio it ends with
 //! the conversation, over `serve` with the session — on a fixed cadence that
 //! is one cheap active-index read per host and one telemetry sweep.
 //! A client speaking 2026-07-28 asks through `subscriptions/listen`; an older
 //! one through `resources/subscribe`; both drive the same watcher.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::hash::Hash;
 use std::pin::Pin;
@@ -29,7 +30,7 @@ use std::time::Duration;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{Resource, ResourceTemplate};
 use rmcp::ErrorData;
-use spacedeck::job::{JobId, JobStatus, LogSlice, PollReport};
+use spacedeck::job::{JobId, JobObservation, JobStatus, LogSlice, PollReport};
 use spacedeck::jobs::JobClientError;
 use spacedeck::Host;
 
@@ -780,8 +781,8 @@ pub fn resource_manifest() -> Vec<Resource> {
         Resource::new(FLEET_URI, "fleet")
             .with_title("The fleet, sampled")
             .with_description(
-                "Per-host reachability, load, memory, disk and GPU snapshot of every host \
-                 not tagged `no-exec` — what `fleet_status` answers. Subscribed, it updates \
+                "Per-host reachability, measured job support, load, memory, disk and GPU snapshot \
+                 of every host not tagged `no-exec` — what `fleet_status` answers. Subscribed, it updates \
                  when a host's reachability changes.",
             )
             .with_mime_type("application/json"),
@@ -790,7 +791,7 @@ pub fn resource_manifest() -> Vec<Resource> {
             .with_description(
                 "Every job in the active index of every host, with its status — what \
                  `job_status` answers with no arguments. Subscribed, it updates when a job \
-                 reaches a terminal state.",
+                 reaches a terminal state or its liveness diagnostic changes.",
             )
             .with_mime_type("application/json"),
     ]
@@ -883,6 +884,81 @@ pub fn transitions(
     out
 }
 
+/// The part of a poll row that can change what a subscribed jobs resource
+/// says. Terminal transitions deliberately use the status projection below;
+/// a liveness diagnostic must not make a job's log look finished.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct JobWatchState {
+    host: String,
+    status: JobStatus,
+    liveness_error: Option<String>,
+}
+
+impl JobWatchState {
+    fn from_observation(observation: &JobObservation, boot_id: &str, host: &Host) -> Self {
+        Self {
+            host: host.name.clone(),
+            status: observation.reconcile(boot_id),
+            liveness_error: observation.liveness_error.clone(),
+        }
+    }
+}
+
+fn status_projection(jobs: &BTreeMap<String, JobWatchState>) -> BTreeMap<String, JobStatus> {
+    jobs.iter()
+        .map(|(id, state)| (id.clone(), state.status.clone()))
+        .collect()
+}
+
+fn job_changes(
+    prev: &BTreeMap<String, JobWatchState>,
+    next: &BTreeMap<String, JobWatchState>,
+) -> (bool, Vec<String>) {
+    let prev_status = status_projection(prev);
+    let next_status = status_projection(next);
+    (prev != next, transitions(&prev_status, &next_status))
+}
+
+fn collect_job_observations(
+    samples: Vec<HostJobSample>,
+) -> (
+    BTreeMap<String, JobWatchState>,
+    BTreeMap<String, Host>,
+    BTreeSet<String>,
+) {
+    let mut jobs = BTreeMap::new();
+    let mut homes = BTreeMap::new();
+    let mut failed_hosts = BTreeSet::new();
+    for sample in samples {
+        let host_name = sample.host.name.clone();
+        let Ok(report) = sample.result else {
+            failed_hosts.insert(host_name);
+            continue;
+        };
+        for observation in &report.jobs {
+            let id = observation.id.to_string();
+            jobs.insert(
+                id.clone(),
+                JobWatchState::from_observation(observation, &report.boot_id, &sample.host),
+            );
+            homes.insert(id, sample.host.clone());
+        }
+    }
+    (jobs, homes, failed_hosts)
+}
+
+fn retain_failed_host_jobs(
+    previous: &BTreeMap<String, JobWatchState>,
+    current: &mut BTreeMap<String, JobWatchState>,
+    failed_hosts: &BTreeSet<String>,
+) {
+    for (id, state) in previous {
+        if failed_hosts.contains(&state.host) {
+            current.entry(id.clone()).or_insert_with(|| state.clone());
+        }
+    }
+}
+
 /// What one subscribed connection remembers between looks.
 #[derive(Debug, Default)]
 pub struct Watch {
@@ -893,8 +969,8 @@ pub struct Watch {
     poller: Arc<ResourcePoller>,
     /// Authorization and host-selection boundary for cached answers.
     scope: ResourceScope,
-    /// The last active index, job id to status.
-    jobs: Option<BTreeMap<String, JobStatus>>,
+    /// The last active index, job id to status and liveness diagnostic.
+    jobs: Option<BTreeMap<String, JobWatchState>>,
     /// The last sweep, host to reachable.
     reach: Option<BTreeMap<String, bool>>,
     /// The last known size of each subscribed log.
@@ -952,8 +1028,6 @@ impl Watch {
             return changed;
         };
         if self.watches_jobs() {
-            let mut now: BTreeMap<String, JobStatus> = BTreeMap::new();
-            let mut homes: BTreeMap<String, Host> = BTreeMap::new();
             let samples = self
                 .poller
                 .poll_jobs(
@@ -963,21 +1037,11 @@ impl Watch {
                     deck.config().defaults.max_concurrent.max(1),
                 )
                 .await;
-            for sample in samples {
-                let Ok(report) = sample.result else {
-                    continue;
-                };
-                for observation in &report.jobs {
-                    now.insert(
-                        observation.id.to_string(),
-                        observation.reconcile(&report.boot_id),
-                    );
-                    homes.insert(observation.id.to_string(), sample.host.clone());
-                }
-            }
+            let (mut now, homes, failed_hosts) = collect_job_observations(samples);
             if let Some(prev) = &self.jobs {
-                let ended = transitions(prev, &now);
-                if !ended.is_empty() && self.uris.iter().any(|u| u == JOBS_URI) {
+                retain_failed_host_jobs(prev, &mut now, &failed_hosts);
+                let (jobs_changed, ended) = job_changes(prev, &now);
+                if jobs_changed && self.uris.iter().any(|u| u == JOBS_URI) {
                     changed.push(JOBS_URI.to_owned());
                 }
                 for id in &ended {
@@ -1153,6 +1217,157 @@ mod tests {
         later.insert("c".to_owned(), JobStatus::Exited(0));
         assert_eq!(transitions(&next, &later), vec!["b".to_owned()]);
         assert!(transitions(&later, &later).is_empty());
+    }
+
+    fn watched_job(status: JobStatus, liveness_error: Option<&str>) -> JobWatchState {
+        watched_job_on("host", status, liveness_error)
+    }
+
+    fn watched_job_on(
+        host: &str,
+        status: JobStatus,
+        liveness_error: Option<&str>,
+    ) -> JobWatchState {
+        JobWatchState {
+            host: host.to_owned(),
+            status,
+            liveness_error: liveness_error.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn liveness_diagnostic_changes_update_jobs_without_ending_a_log() {
+        for (before, after) in [
+            (None, Some("process_group_liveness_unknown")),
+            (Some("process_group_liveness_unknown"), None),
+            (
+                Some("process_group_liveness_unknown"),
+                Some("supervisor_liveness_unknown"),
+            ),
+        ] {
+            let prev =
+                BTreeMap::from([("job".to_owned(), watched_job(JobStatus::Running, before))]);
+            let next = BTreeMap::from([("job".to_owned(), watched_job(JobStatus::Running, after))]);
+            let (jobs_changed, ended) = job_changes(&prev, &next);
+            assert!(jobs_changed, "diagnostic change was not retained");
+            assert!(ended.is_empty(), "diagnostic change fabricated an end");
+        }
+    }
+
+    #[test]
+    fn repeated_liveness_diagnostic_does_not_notify_again() {
+        let prev = BTreeMap::from([(
+            "job".to_owned(),
+            watched_job(JobStatus::Running, Some("process_group_liveness_unknown")),
+        )]);
+        let next = prev.clone();
+        let (jobs_changed, ended) = job_changes(&prev, &next);
+        assert!(!jobs_changed);
+        assert!(ended.is_empty());
+    }
+
+    #[test]
+    fn terminal_transition_with_unchanged_diagnostic_ends_once() {
+        let prev = BTreeMap::from([(
+            "job".to_owned(),
+            watched_job(JobStatus::Running, Some("process_group_liveness_unknown")),
+        )]);
+        let next = BTreeMap::from([(
+            "job".to_owned(),
+            watched_job(JobStatus::Exited(1), Some("process_group_liveness_unknown")),
+        )]);
+        let (jobs_changed, ended) = job_changes(&prev, &next);
+        assert!(jobs_changed);
+        assert_eq!(ended, vec!["job".to_owned()]);
+
+        let (jobs_changed, ended) = job_changes(&next, &next);
+        assert!(!jobs_changed);
+        assert!(ended.is_empty());
+    }
+
+    #[test]
+    fn terminal_job_with_unchanged_diagnostic_has_no_transition() {
+        let prev = BTreeMap::from([(
+            "job".to_owned(),
+            watched_job(JobStatus::Exited(1), Some("process_group_liveness_unknown")),
+        )]);
+        let next = prev.clone();
+        let (jobs_changed, ended) = job_changes(&prev, &next);
+        assert!(!jobs_changed);
+        assert!(ended.is_empty());
+    }
+
+    #[test]
+    fn failed_host_is_retained_while_a_healthy_host_ends() {
+        let previous = BTreeMap::from([
+            (
+                "failed-job".to_owned(),
+                watched_job_on("failed", JobStatus::Running, None),
+            ),
+            (
+                "healthy-job".to_owned(),
+                watched_job_on("healthy", JobStatus::Running, None),
+            ),
+        ]);
+        let mut current = BTreeMap::from([(
+            "healthy-job".to_owned(),
+            watched_job_on("healthy", JobStatus::Exited(0), None),
+        )]);
+        retain_failed_host_jobs(
+            &previous,
+            &mut current,
+            &BTreeSet::from(["failed".to_owned()]),
+        );
+
+        let (jobs_changed, ended) = job_changes(&previous, &current);
+        assert!(jobs_changed);
+        assert_eq!(ended, vec!["healthy-job".to_owned()]);
+        assert!(current.contains_key("failed-job"));
+    }
+
+    #[test]
+    fn failed_host_recovery_allows_a_real_disappearance_to_end() {
+        let previous = BTreeMap::from([(
+            "job".to_owned(),
+            watched_job_on("host", JobStatus::Running, None),
+        )]);
+        let mut current = BTreeMap::new();
+        retain_failed_host_jobs(&previous, &mut current, &BTreeSet::new());
+
+        let (jobs_changed, ended) = job_changes(&previous, &current);
+        assert!(jobs_changed);
+        assert_eq!(ended, vec!["job".to_owned()]);
+    }
+
+    #[test]
+    fn failed_host_retention_does_not_hide_an_answered_diagnostic_change() {
+        let previous = BTreeMap::from([
+            (
+                "failed-job".to_owned(),
+                watched_job_on("failed", JobStatus::Running, None),
+            ),
+            (
+                "healthy-job".to_owned(),
+                watched_job_on("healthy", JobStatus::Running, None),
+            ),
+        ]);
+        let mut current = BTreeMap::from([(
+            "healthy-job".to_owned(),
+            watched_job_on(
+                "healthy",
+                JobStatus::Running,
+                Some("process_group_liveness_unknown"),
+            ),
+        )]);
+        retain_failed_host_jobs(
+            &previous,
+            &mut current,
+            &BTreeSet::from(["failed".to_owned()]),
+        );
+
+        let (jobs_changed, ended) = job_changes(&previous, &current);
+        assert!(jobs_changed);
+        assert!(ended.is_empty());
     }
 
     #[test]

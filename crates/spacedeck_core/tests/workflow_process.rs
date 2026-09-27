@@ -36,10 +36,12 @@ impl Scratch {
         Host {
             name: "workflow-fixture".into(),
             addr: "local-fixture.invalid".into(),
+            local: false,
             peer_addr: None,
             tags: Vec::new(),
             gpus: 0,
             slots: 1,
+            slots_explicit: false,
             strict_gpu: false,
             path: None,
             state_root: Some(self.0.join("state").to_string_lossy().into_owned()),
@@ -218,4 +220,95 @@ async fn directory_copy_creates_parents_only_under_current_authority() {
     for destination in ["", "~another-user/tree", "contains\0nul"] {
         assert!(workflow::rsync_path_for_directory(&context, "invalid", destination).is_err());
     }
+}
+
+#[tokio::test]
+async fn guarded_local_directory_copy_creates_nested_tree_and_stale_copy_does_not() {
+    let scratch = Scratch::new();
+    let host = scratch.host();
+    let transport = LocalTransport::default();
+    let absent = workflow::query(&transport, &host).await.unwrap();
+    let acquired = workflow::acquire(
+        &transport,
+        &host,
+        &Acquire {
+            machine_id: absent.machine_id,
+            boot_id: absent.boot_id,
+            owner: "local-copy-fixture".into(),
+            operation_id: "local-copy-operation".into(),
+            attempt_id: "local-copy-attempt".into(),
+            source_digest: "1".repeat(64),
+            parameters_digest: "2".repeat(64),
+            token_digest: "5".repeat(64),
+            ttl_seconds: 300,
+        },
+    )
+    .await
+    .unwrap();
+    let context = acquired.lease.unwrap().context;
+    let bin = scratch.0.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let rsync = bin.join("rsync");
+    std::fs::write(
+        &rsync,
+        "#!/usr/bin/env python3\nimport pathlib,sys\ndestination=pathlib.Path(sys.argv[-1])\nassert destination.parent.is_dir()\ndestination.mkdir()\n(destination / 'payload.txt').write_text('nested-copy\\n')\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&rsync, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let destination = scratch.0.join("nested/target/tree");
+    let argv = workflow::guarded_argv_for_directory(
+        &context,
+        "local-copy",
+        &destination.to_string_lossy(),
+        &[
+            "rsync".to_owned(),
+            "-a".to_owned(),
+            scratch.0.join("source").to_string_lossy().into_owned(),
+            destination.to_string_lossy().into_owned(),
+        ],
+    )
+    .unwrap();
+    let command = format!(
+        "PATH={}:\"$PATH\" {}",
+        sh_quote(&bin.to_string_lossy()),
+        argv.iter()
+            .map(|arg| sh_quote(arg))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let output = transport.exec(&host, &command, None).await.unwrap();
+    assert_eq!(output.exit, Some(0), "{}", output.stderr);
+    assert_eq!(
+        std::fs::read_to_string(destination.join("payload.txt")).unwrap(),
+        "nested-copy\n"
+    );
+
+    workflow::release(&transport, &host, &context)
+        .await
+        .unwrap();
+    let stale = scratch.0.join("stale/nested/target");
+    let argv = workflow::guarded_argv_for_directory(
+        &context,
+        "stale-copy",
+        &stale.to_string_lossy(),
+        &[
+            "rsync".to_owned(),
+            "-a".to_owned(),
+            scratch.0.join("source").to_string_lossy().into_owned(),
+            stale.to_string_lossy().into_owned(),
+        ],
+    )
+    .unwrap();
+    let command = format!(
+        "PATH={}:\"$PATH\" {}",
+        sh_quote(&bin.to_string_lossy()),
+        argv.iter()
+            .map(|arg| sh_quote(arg))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let output = transport.exec(&host, &command, None).await.unwrap();
+    assert_ne!(output.exit, Some(0), "stale workflow copy ran");
+    assert!(!stale.parent().unwrap().exists());
 }

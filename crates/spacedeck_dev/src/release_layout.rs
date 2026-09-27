@@ -15,6 +15,44 @@ mod tests {
     const TARGET: &str = "aarch64-unknown-linux-musl";
 
     #[test]
+    fn release_preparation_checks_version_and_renders_revision_links() {
+        let guard = RELEASE_WORKFLOW
+            .find("python3 .github/scripts/check-release-version.py")
+            .expect("release version must be checked before the shared gate");
+        let gate = RELEASE_WORKFLOW
+            .find("bash .github/scripts/ci-gates.sh all")
+            .expect("release uses the shared gate");
+        assert!(
+            guard < gate,
+            "a mismatched release must refuse before building"
+        );
+        assert!(RELEASE_WORKFLOW.contains("needs: gate"));
+
+        let render = RELEASE_WORKFLOW
+            .find("python3 .github/scripts/package-docs.py")
+            .expect("packaged documentation must render revision-bound links");
+        let archive = RELEASE_WORKFLOW
+            .find("tar czf")
+            .expect("release creates an archive");
+        assert!(render < archive);
+        assert!(RELEASE_WORKFLOW.contains("git rev-parse HEAD"));
+        assert!(RELEASE_WORKFLOW.contains("--revision \"$revision\""));
+        assert!(RELEASE_WORKFLOW.contains("--destination \"$staging\""));
+        assert!(
+            !RELEASE_WORKFLOW.contains("cp README.md CHANGELOG.md"),
+            "raw source documentation must not overwrite rendered copies"
+        );
+    }
+
+    #[test]
+    fn shared_native_gate_runs_release_fixtures_and_exposes_skip_diagnostics() {
+        assert!(GATE_SCRIPT.contains("python3 -B -m unittest discover -s .github/scripts/tests"));
+        assert!(
+            GATE_SCRIPT.contains("cargo test --workspace --all-features --locked -- --show-output")
+        );
+    }
+
+    #[test]
     fn binstall_templates_match_the_workflow_archive_layout() {
         let manifest: toml::Value = toml::from_str(CLI_MANIFEST).expect("valid CLI manifest");
         let package = manifest

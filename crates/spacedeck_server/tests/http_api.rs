@@ -8,6 +8,9 @@
 #![cfg(feature = "http")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "support/job_diagnostics.rs"]
+mod job_diagnostics_fixture;
+
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt as _;
@@ -126,6 +129,7 @@ fn stored_job_with_journal(name: &str) -> (Spacedeck, String) {
             + "\n",
     )
     .unwrap();
+    let ring = job_diagnostics_fixture::record(&dir, &job_dir, inventory.get("target").unwrap());
     let deck = Spacedeck::new_with_transport(
         config,
         inventory,
@@ -133,7 +137,7 @@ fn stored_job_with_journal(name: &str) -> (Spacedeck, String) {
         PlanStore::at(dir.join("plans")),
         None,
         None,
-        None,
+        Some(ring),
     );
     (deck, JOB.to_owned())
 }
@@ -150,6 +154,35 @@ work = ["h[1-6]"]
     let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
         "spacedeck-http-expired-{}-{name}-{serial}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let transport = CountingTransport {
+        calls: Arc::clone(&calls),
+    };
+    let deck = Spacedeck::new_with_transport(
+        config,
+        inventory,
+        Arc::new(transport),
+        PlanStore::at(dir),
+        None,
+        None,
+        None,
+    );
+    (deck, calls)
+}
+
+fn tagged_counting_deck(name: &str) -> (Spacedeck, Arc<AtomicUsize>) {
+    let text = r#"
+[hosts.h1]
+addr = "h1.example"
+tags = ["gpu"]
+"#;
+    let (config, inventory) = Inventory::from_toml(text).unwrap();
+    let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "spacedeck-http-free-{}-{name}-{serial}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
@@ -608,6 +641,7 @@ addr = "h[1-6].example"
 
 [sync.push-code]
 direction = "push"
+mkpath = true
 sources = ["~/ws/"]
 to = "@work:~/ws"
 
@@ -644,6 +678,8 @@ work = ["h[1-6]"]
     assert_eq!(body["results"][0]["host_set"], "%gpu");
     assert_eq!(body["results"][1]["name"], "push-code");
     assert_eq!(body["results"][1]["direction"], "push");
+    assert_eq!(body["results"][1]["mkpath"], true, "{body}");
+    assert_eq!(body["results"][0]["mkpath"], false, "{body}");
     assert_eq!(body["results"][1]["host_set"], "@work");
 
     // Listing declarations moves nothing, which is why this is a GET and why
@@ -786,6 +822,177 @@ async fn a_wide_run_answers_with_a_plan_rather_than_acting() {
     let summary = body["summary"].as_str().unwrap();
     assert!(summary.contains("6 host(s)"), "{summary}");
     assert!(summary.contains("rm -rf /tmp/x"), "{summary}");
+}
+
+#[tokio::test]
+async fn a_submit_plan_exposes_safe_matrix_and_shell_command_previews() {
+    let deck = deck("submit-command-previews");
+    let matrix = r#"
+[manifest]
+name = "preview-matrix"
+on = "@work"
+
+[matrix]
+seed = ["one", "two"]
+
+[job]
+cwd = "/private/worktree"
+command = ["train", "{seed}", "{job_id}", "{host}", "{{.ID}}", "{{{{"]
+env = { SECRET = "private-value" }
+"#;
+    let (status, body) = call(
+        deck.clone(),
+        post(
+            "/api/v1/submit",
+            &serde_json::json!({
+                "hosts": "@work",
+                "idempotency_token": "preview-matrix",
+                "manifest": matrix,
+                "plan": true,
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let jobs = body["jobs"].as_array().expect("matrix preview jobs");
+    assert_eq!(jobs.len(), 2, "{body}");
+    assert_eq!(jobs[0]["axes"]["seed"], "one", "{body}");
+    assert_eq!(jobs[0]["command"][0], "train", "{body}");
+    assert_eq!(jobs[0]["command"][1], "one", "{body}");
+    assert_eq!(jobs[0]["command"][2], "{job_id}", "{body}");
+    assert_eq!(jobs[0]["command"][3], "{host}", "{body}");
+    assert_eq!(jobs[0]["command"][4], "{.ID}", "{body}");
+    assert_eq!(jobs[0]["command"][5], "{{", "{body}");
+    assert_eq!(jobs[0]["brace_escapes"], true, "{body}");
+    assert!(jobs[0].get("rank").is_none(), "{body}");
+    let rendered = body.to_string();
+    assert!(!rendered.contains("private-value"), "{body}");
+    assert!(!rendered.contains("private/worktree"), "{body}");
+    assert!(body["summary"].as_str().unwrap().contains("command:"));
+    let (status, listed) = call(deck.clone(), get("/api/v1/plans", Some(TOKEN))).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert!(
+        listed["plans"][0]["summary"]
+            .as_str()
+            .is_some_and(|summary| summary.contains("command:")),
+        "{listed}"
+    );
+    let listed_text = listed.to_string();
+    assert!(!listed_text.contains("private-value"), "{listed}");
+    assert!(!listed_text.contains("private/worktree"), "{listed}");
+
+    let shell = r#"
+[manifest]
+name = "preview-shell"
+on = "@work"
+
+[job]
+cwd = "/private/shell"
+command = "printf '%s' '{job_id}' | sed 's/{host}/x/'"
+env = { SECRET = "private-shell-value" }
+"#;
+    let (status, body) = call(
+        deck,
+        post(
+            "/api/v1/submit",
+            &serde_json::json!({
+                "hosts": "@work",
+                "idempotency_token": "preview-shell",
+                "manifest": shell,
+                "plan": true,
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(
+        body["jobs"][0]["command"], "printf '%s' '{job_id}' | sed 's/{host}/x/'",
+        "{body}"
+    );
+    let rendered = body.to_string();
+    assert!(!rendered.contains("private-shell-value"), "{body}");
+    assert!(!rendered.contains("private/shell"), "{body}");
+}
+
+#[tokio::test]
+async fn an_http_copy_plan_exposes_and_binds_mkpath() {
+    let deck = deck("copy-mkpath");
+    let (status, body) = call(
+        deck,
+        post(
+            "/api/v1/copy",
+            &serde_json::json!({
+                "hosts": "@work",
+                "sources": ["/etc/hostname"],
+                "destination": "~/tmp",
+                "mkpath": true,
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert!(
+        body["summary"]
+            .as_str()
+            .is_some_and(|summary| summary.contains("Creation mode")),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn an_http_local_sync_and_copy_plans_use_bare_paths_without_ssh() {
+    let source = "/tmp/spacedeck-http-local-source";
+    let destination = "/tmp/spacedeck-http-local-destination";
+    let text = format!(
+        "[hosts.local]\nlocal = true\n\n[groups]\nwork = [\"local\"]\n\n[sync.local-push]\ndirection = \"push\"\nsources = [\"{source}\"]\nto = \"@work:{destination}\"\n"
+    );
+    let make_deck = || {
+        let (config, inventory) = Inventory::from_toml(&text).unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("spacedeck-http-local-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        Spacedeck::new(
+            config,
+            inventory,
+            SshTransport::from_user_config("nobody".to_owned()),
+            PlanStore::at(dir.clone()),
+            Some(AuditLog::at(dir.join("audit.jsonl"))),
+            None,
+        )
+    };
+
+    let (status, body) = call(
+        make_deck(),
+        post(
+            "/api/v1/sync",
+            &serde_json::json!({"profile": "local-push", "plan": true}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let summary = body["summary"].as_str().expect("sync plan summary");
+    assert!(summary.contains(source), "{summary}");
+    assert!(summary.contains(destination), "{summary}");
+    assert!(!summary.contains("local:/tmp"), "{summary}");
+
+    let (status, body) = call(
+        make_deck(),
+        post(
+            "/api/v1/copy",
+            &serde_json::json!({
+                "hosts": "@work",
+                "sources": [source],
+                "destination": destination,
+                "plan": true,
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let summary = body["summary"].as_str().expect("copy plan summary");
+    assert!(summary.contains(source), "{summary}");
+    assert!(summary.contains(destination), "{summary}");
+    assert!(!summary.contains("local:/tmp"), "{summary}");
 }
 
 #[tokio::test]
@@ -990,7 +1197,7 @@ async fn the_audit_trail_a_test_writes_is_the_fixture_s_and_not_the_operator_s()
 
 /// A plan record and a completed record carry the same identifying fields.
 ///
-/// The golden test  §4.2 asks for. Without it, "the plan record is
+/// The plan-audit golden regression. Without it, "the plan record is
 /// missing `on` and `argv`" is a thing someone has to notice again.
 #[tokio::test]
 async fn a_plan_record_and_a_completed_record_identify_the_same_call() {
@@ -1908,6 +2115,7 @@ async fn a_job_detail_carries_its_lifecycle_journal_and_counts_what_it_could_not
     );
     // One garbage line and one line another job wrote: counted, not shown.
     assert_eq!(body["events_skipped"], 2, "{body}");
+    job_diagnostics_fixture::assert_tail(&body);
 }
 
 /// Every client error under `/api/v1` is the JSON envelope with a
@@ -2111,8 +2319,7 @@ async fn a_mutation_with_a_query_string_is_refused_before_it_runs() {
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
-/// REV1-S2: `require` is a comma-separated list, the one way a query string
-/// carries a sequence here; a repeated key is refused, not half-read.
+/// `require` accepts comma-separated values and merges repeated keys in order.
 #[tokio::test]
 async fn free_takes_its_required_tags_as_a_comma_separated_list() {
     for path in ["/api/v1/free?require=gpu", "/api/v1/free?require=gpu,fast"] {
@@ -2123,14 +2330,31 @@ async fn free_takes_its_required_tags_as_a_comma_separated_list() {
         // dialled: the filter was read, not ignored.
         assert_eq!(calls.load(Ordering::SeqCst), 0, "{path}: {body}");
     }
-    let (deck, _) = counting_deck("free-require-repeated");
-    let (status, body) = call(
-        deck,
-        get("/api/v1/free?require=gpu&require=fast", Some(TOKEN)),
-    )
-    .await;
+    // The fixture host has only `gpu`; both spellings ask for `gpu` and
+    // `fast`, so either must filter it out before the transport is called.
+    for path in [
+        "/api/v1/free?require=gpu,fast",
+        "/api/v1/free?require=gpu&require=fast",
+    ] {
+        let (deck, calls) = tagged_counting_deck("free-require-merged");
+        let (status, body) = call(deck, get(path, Some(TOKEN))).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "{path}: {body}");
+    }
+
+    // The CLI spelling remains an alias, while naming both spellings is still
+    // a duplicate rather than an order-dependent choice.
+    for path in ["/api/v1/free?hosts=h1", "/api/v1/free?on=h1"] {
+        let (deck, calls) = counting_deck("free-require-alias");
+        let (status, body) = call(deck, get(path, Some(TOKEN))).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "{path}: {body}");
+    }
+    let (deck, calls) = counting_deck("free-require-alias-duplicate");
+    let (status, body) = call(deck, get("/api/v1/free?hosts=h1&on=h1", Some(TOKEN))).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["code"], "invalid_arguments", "{body}");
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "{body}");
 }
 
 /// REV1-S6: a ping that did not answer carries the refusal `code` beside its

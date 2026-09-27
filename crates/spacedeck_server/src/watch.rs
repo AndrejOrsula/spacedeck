@@ -1314,6 +1314,10 @@ struct PreparedWatchParts {
     on: String,
     hosts: Vec<spacedeck::Host>,
     snapshot: Option<GangWatchSnapshot>,
+    /// Concrete sync argv and canonical paths bound into the private approval.
+    transfer_bindings: Vec<serde_json::Value>,
+    /// Effective sync destination-creation mode, when applicable.
+    mkpath: Option<bool>,
     runner: WatchRunner,
     summary: String,
 }
@@ -1332,8 +1336,21 @@ async fn prepare(
     canonical.plan = false;
     canonical.plan_token = None;
     canonical.snapshot.clone_from(&parts.snapshot);
-    let fingerprint =
+    let mut fingerprint =
         serde_json::to_value(canonical).map_err(|error| FaceError::internal(error.to_string()))?;
+    if let Some(mkpath) = parts.mkpath {
+        if let Some(object) = fingerprint.as_object_mut() {
+            object.insert("effective_mkpath".to_owned(), serde_json::json!(mkpath));
+        }
+    }
+    if !parts.transfer_bindings.is_empty() {
+        if let Some(object) = fingerprint.as_object_mut() {
+            object.insert(
+                "transfer_bindings".to_owned(),
+                serde_json::Value::Array(parts.transfer_bindings.clone()),
+            );
+        }
+    }
     Ok(PreparedWatch {
         kind: parts.kind,
         summary: parts.summary,
@@ -1374,7 +1391,7 @@ fn prepare_sync(
     for host in &hosts {
         transfers.push(
             profile
-                .transfer(profile_name, &host.name, &host.addr, false)
+                .transfer_for_host(profile_name, host, false)
                 .map_err(|error| FaceError::refused(error.to_string()))?,
         );
     }
@@ -1383,16 +1400,8 @@ fn prepare_sync(
         .iter()
         .map(|source| local_path(source))
         .collect();
-    let summary = format!(
-        "watch sync push profile {:?} across {} host(s): {}",
-        profile_name,
-        hosts.len(),
-        hosts
-            .iter()
-            .map(|host| host.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
+    let summary = format!("watch {}", profile.plan_summary(profile_name, &transfers));
+    let transfer_bindings = transfers.iter().map(transfer_binding).collect();
     let max_concurrent = deck.config().defaults.max_concurrent.max(1);
     let runner = sync_watch_runner(paths, transfers, profile.verify, max_concurrent);
     Ok(PreparedWatchParts {
@@ -1400,6 +1409,8 @@ fn prepare_sync(
         on,
         hosts,
         snapshot: None,
+        transfer_bindings,
+        mkpath: Some(profile.mkpath),
         runner,
         summary,
     })
@@ -1536,6 +1547,8 @@ async fn prepare_gang(
         on,
         hosts,
         snapshot: Some(snapshot),
+        transfer_bindings: Vec::new(),
+        mkpath: None,
         runner,
         summary,
     })
@@ -1610,6 +1623,19 @@ fn local_path(source: &str) -> std::path::PathBuf {
         }
     }
     std::path::PathBuf::from(source)
+}
+
+/// Private approval projection for a concrete sync transfer. Local canonical
+/// paths and the route bit stay inside the fingerprint; watch status and
+/// events never expose this value.
+fn transfer_binding(transfer: &spacedeck::sync::Transfer) -> serde_json::Value {
+    serde_json::json!({
+        "host": transfer.host,
+        "argv": transfer.argv,
+        "destination": transfer.destination,
+        "destination_is_remote": transfer.destination_is_remote,
+        "mkpath": transfer.mkpath,
+    })
 }
 
 fn core_gang_error(error: spacedeck::ops::GangWatchError) -> FaceError {

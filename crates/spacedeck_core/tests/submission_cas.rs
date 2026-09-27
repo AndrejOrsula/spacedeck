@@ -17,7 +17,7 @@ use spacedeck_core::jobs::{JobClient, JobClientError};
 use spacedeck_core::manifest::ManifestKind;
 use spacedeck_core::schedule::{
     prepare_submit, submit_manifest_with_authority_and_hook, SilentObserver, SubmitError,
-    SubmitOptions,
+    SubmitOptions, Submitted,
 };
 use spacedeck_core::token::{
     AuthorityClaim, SubmissionMember, SubmissionOptions, SubmissionRecord, TokenAuthority,
@@ -30,10 +30,12 @@ fn host(name: &str, root: &Path) -> Host {
     Host {
         name: name.to_owned(),
         addr: name.to_owned(),
+        local: false,
         peer_addr: None,
         tags: Vec::new(),
         gpus: 0,
         slots: 1,
+        slots_explicit: false,
         strict_gpu: false,
         path: None,
         state_root: Some(root.to_string_lossy().into_owned()),
@@ -537,6 +539,165 @@ seed = ["one"]
         ["authority", "worker"].contains(&jobs[0].0.as_str()),
         "{jobs:?}"
     );
+    let _ = std::fs::remove_dir_all(authority_root);
+    let _ = std::fs::remove_dir_all(worker_root);
+}
+
+#[tokio::test]
+async fn an_excluded_unlaunched_pin_is_unplaced_without_target_mutation() {
+    let authority_root = std::env::temp_dir().join(format!(
+        "spacedeck-submission-excluded-authority-{}",
+        std::process::id()
+    ));
+    let worker_root = std::env::temp_dir().join(format!(
+        "spacedeck-submission-excluded-worker-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&authority_root);
+    let _ = std::fs::remove_dir_all(&worker_root);
+    let authority_host = host("authority", &authority_root);
+    let worker_host = host("worker", &worker_root);
+    let inventory = vec![authority_host.clone(), worker_host.clone()];
+    let machine_id = std::fs::read_to_string("/etc/machine-id")
+        .expect("machine id")
+        .trim()
+        .to_owned();
+    let authority = TokenAuthority::new("authority", machine_id, "excluded-pin").unwrap();
+    let setup_transport = LocalTransport::new();
+    let manifest_text = r#"
+[manifest]
+name = "excluded-pin"
+on = "@all"
+
+[matrix]
+seed = ["one"]
+
+[job]
+command = ["true"]
+"#;
+    let full = prepare_submit(
+        manifest_text,
+        None,
+        None,
+        &spacedeck_core::inventory::Limits::default(),
+        &|_| Ok(inventory.clone()),
+    )
+    .unwrap();
+    let authority_only = prepare_submit(
+        manifest_text,
+        None,
+        None,
+        &spacedeck_core::inventory::Limits::default(),
+        &|_| Ok(vec![authority_host.clone()]),
+    )
+    .unwrap();
+    let options = SubmitOptions {
+        token: Some("excluded-pin-token".to_owned()),
+        drain_to_completion: true,
+        concurrency: 1,
+        ..SubmitOptions::default()
+    };
+
+    let setup_client = JobClient::new(&setup_transport);
+    let claimed = spacedeck_core::schedule::claim_store_and_prune_with_authority(
+        &setup_client,
+        &full,
+        &options,
+        &authority,
+        &inventory,
+    )
+    .await
+    .expect("initial claim");
+    let owner = claimed.submission_owner.expect("owner");
+    let expected = claimed.submission_record.expect("record");
+
+    // Keep the hook pending while its durable member is already pinned. The
+    // retry below has no work it can legally launch, so it must not run this
+    // caller-owned side effect merely to produce an unplaced answer.
+    let mut next = expected.clone();
+    next.mark_member_admitted(
+        "matrix:0",
+        "worker",
+        &["authority".to_owned(), "worker".to_owned()],
+    )
+    .unwrap();
+    setup_client
+        .store_submission_record_cas(
+            &authority,
+            &inventory,
+            "excluded-pin-token",
+            &owner,
+            &expected,
+            &next,
+        )
+        .await
+        .expect("durable pin");
+    let pinned_record = next;
+
+    // The setup CAS above is not part of the retry under test.
+    let transport = AdmissionBarrierTransport::new();
+    transport.member_cas_calls.store(0, Ordering::SeqCst);
+    transport.launch_calls.store(0, Ordering::SeqCst);
+
+    let retry_client = JobClient::new(&transport);
+    let hook_called = Arc::new(AtomicBool::new(false));
+    let hook_called_by_retry = Arc::clone(&hook_called);
+    let submitted = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        submit_manifest_with_authority_and_hook(
+            &retry_client,
+            &authority_only,
+            &options,
+            &authority,
+            &inventory,
+            &SilentObserver,
+            move || async move {
+                hook_called_by_retry.store(true, Ordering::SeqCst);
+                Ok::<(), SubmitError>(())
+            },
+        ),
+    )
+    .await
+    .expect("excluded pin retry did not return promptly")
+    .expect("retry");
+    let report = match submitted {
+        Submitted::Placed(report) => report.report,
+        Submitted::AlreadyDone { owner } => panic!("unexpected completed owner {owner}"),
+    };
+    assert_eq!(report.finished.len(), 0, "{report:?}");
+    assert_eq!(report.running.len(), 0, "{report:?}");
+    assert_eq!(report.unplaced.len(), 1, "{report:?}");
+    assert_eq!(report.unplaced[0].0, 0);
+    assert!(
+        report.unplaced[0]
+            .1
+            .contains("outside the current host selection"),
+        "{report:?}"
+    );
+    assert_eq!(transport.member_cas_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(transport.launch_calls.load(Ordering::SeqCst), 0);
+    assert!(
+        !hook_called.load(Ordering::SeqCst),
+        "excluded retry ran its hook"
+    );
+
+    let stored = retry_client
+        .read_submission_record(&authority, &inventory, "excluded-pin-token", &owner)
+        .await
+        .expect("read retry record")
+        .expect("retry record");
+    assert_eq!(
+        stored, pinned_record,
+        "excluded retry changed durable record"
+    );
+    let member = stored
+        .admission
+        .as_ref()
+        .and_then(|admission| admission.members.first())
+        .expect("durable member");
+    assert_eq!(member.host.as_deref(), Some("worker"));
+    assert!(stored.progress.launched_members.is_empty(), "{stored:?}");
+
     let _ = std::fs::remove_dir_all(authority_root);
     let _ = std::fs::remove_dir_all(worker_root);
 }

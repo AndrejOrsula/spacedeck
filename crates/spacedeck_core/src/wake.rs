@@ -99,6 +99,14 @@ pub fn send_broadcast(packet: &[u8]) -> std::io::Result<()> {
 /// What a wake refused to do, before anything was sent.
 #[derive(Debug, thiserror::Error)]
 pub enum WakeError {
+    /// A local inventory host was selected as a wake target.
+    #[error(
+        "cannot wake local host(s) as targets: {hosts}; local hosts have no separate LAN target"
+    )]
+    LocalTarget {
+        /// The local hosts that made delivery unsafe or meaningless.
+        hosts: String,
+    },
     /// A host in the set has no `mac` in the inventory.
     #[error("no mac for {hosts}: `wake` needs `mac = \"..\"` on the host in the inventory")]
     NoMac {
@@ -143,11 +151,25 @@ pub type Packet = (String, Vec<u8>);
 /// Every host is checked before any packet is built: half a fleet woken is a
 /// surprise rather than a result, so a set containing one host without a `mac`
 /// is refused whole and names the ones it could not do.
+/// Local inventory hosts are refused before MAC validation, regardless of
+/// whether the caller plans to send locally or through a relay. A local relay
+/// remains valid because it belongs to the peer set and is not included in
+/// `hosts`.
 ///
 /// # Errors
 ///
-/// A host without a `mac`, or with one that is not a MAC address.
+/// A local target, a host without a `mac`, or a host with an invalid MAC.
 pub fn packets_for(hosts: &[crate::Host]) -> Result<Vec<Packet>, WakeError> {
+    let local: Vec<&str> = hosts
+        .iter()
+        .filter(|host| host.local)
+        .map(|host| host.name.as_str())
+        .collect();
+    if !local.is_empty() {
+        return Err(WakeError::LocalTarget {
+            hosts: local.join(", "),
+        });
+    }
     let missing: Vec<&str> = hosts
         .iter()
         .filter(|h| h.mac.is_none())
@@ -242,6 +264,23 @@ pub async fn through_relays(
 mod tests {
     use super::*;
 
+    fn host(name: &str, local: bool, mac: Option<&str>) -> crate::Host {
+        crate::Host {
+            name: name.to_owned(),
+            addr: name.to_owned(),
+            local,
+            peer_addr: None,
+            tags: Vec::new(),
+            gpus: 0,
+            slots: 1,
+            slots_explicit: false,
+            strict_gpu: false,
+            path: None,
+            state_root: None,
+            mac: mac.map(str::to_owned),
+        }
+    }
+
     #[test]
     fn the_packet_is_six_ff_then_the_address_sixteen_times() {
         let mac = parse_mac("02:aa:bb:12:34:56").unwrap();
@@ -271,5 +310,27 @@ mod tests {
         assert_eq!(script.argv[0], "python3");
         assert_eq!(script.argv[3].len(), 204);
         assert_eq!(script.argv[4], "9");
+    }
+
+    #[test]
+    fn packet_construction_rejects_local_targets_before_mac_work() {
+        let hosts = [
+            host("workstation", true, None),
+            host("remote", false, Some("not-a-mac")),
+        ];
+        // This is the core seam used by both direct and relay faces. The local
+        // target cannot get as far as the unrelated malformed MAC.
+        let error = packets_for(&hosts).unwrap_err();
+        assert!(matches!(error, WakeError::LocalTarget { ref hosts } if hosts == "workstation"));
+    }
+
+    #[test]
+    fn a_local_relay_is_not_a_packet_target() {
+        // Relay faces keep the local relay in their peer list. Packet
+        // construction receives only the nonlocal target list.
+        let _local_relay = host("workstation", true, None);
+        let packets = packets_for(&[host("remote", false, Some("02:aa:bb:12:34:56"))]).unwrap();
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].0, "remote");
     }
 }

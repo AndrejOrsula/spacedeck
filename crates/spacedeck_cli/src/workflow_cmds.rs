@@ -481,6 +481,16 @@ async fn copy(cli: &crate::Cli, args: &WorkflowCopyArgs) -> Result<ExitCode, Cli
             "source": args.source.clone(),
             "destination": args.destination.clone(),
             "transfer_argv": transfer.argv.clone(),
+            "transfer": {
+                "argv": transfer.argv.clone(),
+                "destination": transfer.destination.clone(),
+                "destination_is_remote": transfer.destination_is_remote,
+                "mkpath": transfer.mkpath,
+                "parent_guarded": transfer
+                    .local
+                    .as_ref()
+                    .is_some_and(|local| local.parent_guarded),
+            },
         }),
         args.plan,
         args.plan_token.as_deref(),
@@ -522,19 +532,34 @@ fn prepare_workflow_copy(
     source: &str,
     destination: &str,
 ) -> Result<spacedeck::sync::Transfer, String> {
-    let guarded_path = spacedeck::workflow::rsync_path_for_directory(context, stage, destination)
-        .map_err(|error| error.to_string())?;
-    let mut profile =
+    let profile =
         spacedeck::sync::SyncProfile::copy(&host.name, vec![source.to_owned()], destination);
     // `SyncProfile::copy` has delete disabled.  This is the only extra rsync
     // argument: the target-side workflow controller owns the remote command.
-    profile.rsync_args = vec!["--rsync-path".to_owned(), guarded_path];
     profile
         .validate("workflow copy")
         .map_err(|error| error.to_string())?;
-    profile
-        .transfer(&host.name, &host.name, &host.addr, false)
-        .map_err(|error| error.to_string())
+    let mut transfer = profile
+        .transfer_for_host("workflow copy", host, false)
+        .map_err(|error| error.to_string())?;
+    if host.local {
+        transfer.argv = spacedeck::workflow::guarded_argv_for_directory(
+            context,
+            stage,
+            &transfer.destination,
+            &transfer.argv,
+        )
+        .map_err(|error| error.to_string())?;
+        transfer.mark_local_parent_guarded();
+    } else {
+        let guarded_path =
+            spacedeck::workflow::rsync_path_for_directory(context, stage, destination)
+                .map_err(|error| error.to_string())?;
+        transfer
+            .argv
+            .insert(1, format!("--rsync-path={guarded_path}"));
+    }
+    Ok(transfer)
 }
 
 fn finish_workflow_copy(
@@ -578,7 +603,7 @@ fn finish_workflow_copy(
             host.name, outcome.exit
         );
     } else {
-        eprintln!(
+        println!(
             "{}: workflow copy failed (exit {})",
             host.name, outcome.exit
         );
@@ -767,7 +792,7 @@ fn after_gate(error: spacedeck::workflow::WorkflowError) -> CliError {
 fn gate(
     cli: &crate::Cli,
     config: &spacedeck::Config,
-    transport: &spacedeck::ssh::SshTransport,
+    transport: &dyn Transport,
     host: &Host,
     action: &str,
     summary: &str,
@@ -933,10 +958,12 @@ mod tests {
         spacedeck::inventory::Host {
             name: name.to_owned(),
             addr: name.to_owned(),
+            local: false,
             peer_addr: None,
             tags: Vec::new(),
             gpus: 0,
             slots: 1,
+            slots_explicit: false,
             strict_gpu: false,
             path: None,
             state_root: None,

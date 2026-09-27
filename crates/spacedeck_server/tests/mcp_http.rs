@@ -12,7 +12,8 @@
 
 use rmcp::model::{
     CacheScope, CallToolRequestParams, ClientCapabilities, ClientInfo, Implementation,
-    ProtocolVersion, ReadResourceRequestParams, SubscriptionFilter,
+    PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams, ResultType,
+    SubscriptionFilter,
 };
 use rmcp::service::ClientLifecycleMode;
 use rmcp::transport::StreamableHttpClientTransport;
@@ -411,6 +412,90 @@ async fn the_read_only_token_calls_a_read_only_tool_and_no_other() {
         records(&audit)
     );
 
+    server.abort();
+}
+
+#[tokio::test]
+async fn the_read_only_mcp_catalog_lists_only_allowed_tools() {
+    let (uri, _audit, server) = served("readonly-catalog").await;
+    let client = connect(&uri, Some(READONLY))
+        .await
+        .expect("the read-only handshake");
+
+    // Ask through the paginated protocol shape, as list_all_tools does. The
+    // filtered page must retain the same complete-page and schema metadata,
+    // while its cache cannot be public because a full-grant caller sees a
+    // different catalog.
+    let listed = client
+        .list_tools(Some(PaginatedRequestParams::default()))
+        .await
+        .unwrap();
+    assert_eq!(listed.result_type, Some(ResultType::COMPLETE));
+    assert_eq!(listed.next_cursor, None);
+    assert_eq!(listed.ttl_ms, Some(0));
+    assert_eq!(listed.cache_scope, Some(CacheScope::Private));
+
+    let mut names: Vec<&str> = listed.tools.iter().map(|tool| tool.name.as_ref()).collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "config_check",
+            "doctor",
+            "fleet_status",
+            "free_slots",
+            "gpus_idle",
+            "history",
+            "job_logs",
+            "job_status",
+            "ledger",
+            "list_sessions",
+            "peek_session",
+            "ping",
+            "plans_list",
+            "sync_plan",
+            "watch_status",
+            "workflow_query",
+        ]
+    );
+    for tool in &listed.tools {
+        assert_eq!(
+            tool.annotations
+                .as_ref()
+                .and_then(|annotations| annotations.read_only_hint),
+            Some(true),
+            "read-only catalog exposed an unclassified tool: {}",
+            tool.name
+        );
+        assert_eq!(
+            tool.input_schema.get("type"),
+            Some(&serde_json::json!("object"))
+        );
+        assert_eq!(
+            tool.output_schema
+                .as_ref()
+                .and_then(|schema| schema.get("type")),
+            Some(&serde_json::json!("object")),
+            "{} has no object output schema",
+            tool.name
+        );
+    }
+    for name in [
+        "run",
+        "submit",
+        "job_cancel",
+        "plans_revoke",
+        "workflow_control",
+        "workflow_submit",
+        "workflow_copy",
+    ] {
+        assert!(
+            !names.contains(&name),
+            "mutating tool leaked into catalog: {name}"
+        );
+    }
+
+    client.cancel().await.ok();
     server.abort();
 }
 

@@ -16,7 +16,15 @@ default = []
 # OS-dependent code — russh, tokio networking, process handling — lives behind
 # this feature, so the crate without it is wasm32-unknown-unknown-clean and can
 # still supply the model types a WASM frontend renders.
-system = ["dep:tokio", "dep:russh", "dep:futures", "dep:ulid", "dep:notify", "dep:hmac"]
+system = [
+    "dep:tokio",
+    "dep:russh",
+    "dep:futures",
+    "dep:ulid",
+    "dep:notify",
+    "dep:hmac",
+    "dep:rustix",
+]
 # JSON Schema for the machine-readable contracts, for `spacedeck schema`. A
 # derive rather than a hand-written document, so the shape an agent validates
 # against is the serde type itself. Off by default: the browser build
@@ -45,6 +53,9 @@ tokio = { workspace = true, optional = true }
 # builds the core for wasm is what found it. A browser renders job IDs it
 # received as strings; it never mints one.
 ulid = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, optional = true }
 
 [lints]
 workspace = true

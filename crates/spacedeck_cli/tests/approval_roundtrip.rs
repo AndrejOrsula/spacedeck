@@ -77,6 +77,10 @@ command_timeout = "50ms"
         let mut command = Command::new(env!("CARGO_BIN_EXE_spacedeck"));
         command
             .env("HOME", &self.root)
+            .env("TMPDIR", self.root.join("tmp"))
+            .env("XDG_CONFIG_HOME", self.root.join("config"))
+            .env("XDG_CACHE_HOME", self.root.join("cache"))
+            .env("XDG_DATA_HOME", self.root.join("data"))
             .env("XDG_STATE_HOME", self.root.join("state"))
             .env("SPACEDECK_CONFIG", self.root.join("config.toml"));
         command
@@ -252,6 +256,58 @@ fn mcp_inline_script_approval_accepts_the_same_cli_stdin_body() {
         "{}",
         String::from_utf8_lossy(&output.stdout)
     );
+}
+
+#[test]
+fn cli_revoke_does_not_persist_the_plan_token_in_audit_or_history() {
+    let fixture = Fixture::new("revoke-audit");
+    let token = fixture.mint(None);
+
+    let mut revoke = fixture.command();
+    revoke.args(["plans", "revoke", token.as_str()]);
+    let output = revoke.output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        format!("revoked {token}")
+    );
+
+    let audit_path = fixture.root.join("state/spacedeck/audit.jsonl");
+    let audit = std::fs::read_to_string(&audit_path).unwrap();
+    assert!(
+        !audit.contains(&token),
+        "token leaked into {audit_path:?}: {audit}"
+    );
+    let revoke_record = audit
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|record| record["action"] == "plans revoke")
+        .expect("CLI revoke must be audited");
+    assert_eq!(revoke_record["argv"], serde_json::json!(["revoke"]));
+
+    let mut history = fixture.command();
+    history.args(["--json", "history", "--all-actors", "--plans"]);
+    let output = history.output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(!body.to_string().contains(&token));
+    let history_record = body["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|record| record["action"] == "plans revoke")
+        .expect("history must include CLI revoke");
+    assert_eq!(history_record["argv"], serde_json::json!(["revoke"]));
 }
 
 #[test]

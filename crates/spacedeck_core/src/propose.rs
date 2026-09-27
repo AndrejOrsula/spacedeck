@@ -67,6 +67,10 @@ pub fn propose_from_config(parsed: &SshConfigFile) -> Proposal {
          # commented out with the reason. Read them before uncommenting.\n\n",
     );
 
+    out.push_str(
+        "# Local execution is opt-in. Add a separate block, omit addr, and review its\n# account-level filesystem and process authority before uncommenting:\n# [hosts.\"local\"]\n# local = true\n\n",
+    );
+
     for diagnostic in &parsed.diagnostics {
         if let SshConfigDiagnostic::Include(error) = diagnostic {
             let _ = writeln!(
@@ -318,6 +322,27 @@ Host access-cluster
 Host queue1
     HostName queue1
 ";
+
+    #[test]
+    fn local_execution_is_proposed_only_as_a_commented_block() {
+        let proposal = propose_inventory("Host edge\n    HostName edge.example\n");
+        assert!(
+            proposal.rendered.contains("# [hosts.\"local\"]"),
+            "{}",
+            proposal.rendered
+        );
+        assert!(
+            proposal.rendered.contains("# local = true"),
+            "{}",
+            proposal.rendered
+        );
+        assert!(
+            !proposal.rendered.contains("\nlocal = true\n"),
+            "{}",
+            proposal.rendered
+        );
+        toml::from_str::<toml::Value>(&proposal.rendered).unwrap();
+    }
 
     /// A wildcard in an allowlist is not an allowlist: it is proposed commented
     /// out, with the reason attached.

@@ -36,6 +36,10 @@ pub struct JobRecord {
     pub gang_id: Option<String>,
     /// Its state, reconciled against the host's boot id.
     pub status: JobStatus,
+    /// Why process liveness could not be proven for this observation, when
+    /// the target supplied a complete uncertain poll.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub liveness_error: Option<String>,
 }
 
 /// What one listing found.
@@ -142,6 +146,7 @@ pub async fn list_jobs(
                 manifest_id: observation.manifest.clone(),
                 gang_id: observation.gang.clone(),
                 status,
+                liveness_error: observation.liveness_error.clone(),
             });
         }
     }

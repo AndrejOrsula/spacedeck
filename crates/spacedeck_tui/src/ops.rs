@@ -18,6 +18,7 @@
 use std::collections::BTreeMap;
 
 use spacedeck::job::JobStatus;
+use spacedeck::recovery::CapacityPolicy;
 use spacedeck::telemetry::HostSample;
 
 /// One row of the jobs view.
@@ -35,6 +36,11 @@ pub struct JobRow {
     pub gang: Option<String>,
     /// Where it is in its life.
     pub status: JobStatus,
+    /// Why liveness could not be confirmed, when the poll still answered.
+    ///
+    /// This is diagnostic evidence only.  The status above remains the
+    /// recorded/reconciled job state, including when the reason is present.
+    pub liveness_error: Option<String>,
 }
 
 /// One row of the sync view.
@@ -183,7 +189,7 @@ pub struct HistoryRow {
 }
 
 /// One job, in full — everything `job --json` returns.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct JobDetail {
     /// The job.
     pub id: String,
@@ -191,6 +197,11 @@ pub struct JobDetail {
     pub host: String,
     /// Where it is in its life.
     pub status: String,
+    /// Why liveness could not be confirmed, when the poll still answered.
+    ///
+    /// Additive so a server response from before that change still decodes.
+    #[serde(default)]
+    pub liveness_error: Option<String>,
     /// Its label.
     pub tag: Option<String>,
     /// The manifest it came from.
@@ -217,6 +228,21 @@ pub struct JobDetail {
     /// Journal lines nothing could read.
     #[serde(default)]
     pub events_skipped: usize,
+    /// Historical observations from this face's selected telemetry ring.
+    ///
+    /// This is diagnostic context only: it does not attribute host usage to
+    /// this job or change the recorded lifecycle state.
+    #[serde(default)]
+    pub telemetry_context: Option<spacedeck::job_diagnostics::TelemetryContext>,
+    /// The bounded trailing stderr diagnostic, when the target could read it.
+    ///
+    /// An absent value means unreadable or unavailable; an empty value means
+    /// a readable empty log.
+    #[serde(default)]
+    pub stderr_tail: Option<String>,
+    /// Whether source bytes, lines, or output bytes were omitted.
+    #[serde(default)]
+    pub stderr_tail_truncated: bool,
 }
 
 /// A slice of a job's log, plus where to read from next.
@@ -424,8 +450,8 @@ impl SyncRequest {
 /// A safe plan returned before a mutation executes.
 ///
 /// `request` is the exact canonical request the caller must retain for
-/// confirmation.  The server's summary and host names are the only public
-/// preview; raw manifest and environment values do not belong here.
+/// confirmation. The summary, host names and safe command previews are the
+/// public view; raw manifest and environment values do not belong here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan<R> {
     /// One-shot confirmation token, backed by the native or server plan store.
@@ -440,6 +466,12 @@ pub struct Plan<R> {
     pub hosts: Vec<String>,
     /// Confirmation instruction.
     pub next_step: String,
+    /// Safe command previews, when the backend can expand the planned jobs.
+    ///
+    /// Older backends may omit this additive field. Keeping it optional lets
+    /// the shared face preserve their plan response while newer native and
+    /// HTTP paths show the same redacted command matrix.
+    pub jobs: Option<Vec<spacedeck::manifest::JobPreview>>,
     /// Canonical request to send on confirmation.
     pub request: R,
 }
@@ -648,6 +680,20 @@ pub struct UnplacedJob {
     pub reason: String,
 }
 
+/// Liveness uncertainty found while reading a retained resume job.
+///
+/// The host and job id keep this diagnostic tied to the existing-job count;
+/// uncertainty never changes resume status or placement accounting.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ResumeLivenessError {
+    /// Host retaining the job.
+    pub host: String,
+    /// Retained job identity.
+    pub job_id: String,
+    /// Why process liveness could not be established.
+    pub liveness_error: String,
+}
+
 /// The idempotency token had already been used by an earlier submit.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AlreadySubmitted {
@@ -717,6 +763,9 @@ pub struct ResumePreview {
     /// were not counted; empty without a narrowing.
     #[serde(default)]
     pub unread_excluded: Vec<String>,
+    /// Liveness diagnostics for already placed jobs. Absent on older servers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub liveness_errors: Vec<ResumeLivenessError>,
 }
 
 /// A resume result after placing what fits.
@@ -746,6 +795,21 @@ pub struct Resumed {
     /// were not counted; empty without a narrowing.
     #[serde(default)]
     pub unread_excluded: Vec<String>,
+    /// Liveness diagnostics for already placed jobs. Absent on older servers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub liveness_errors: Vec<ResumeLivenessError>,
+}
+
+/// Stable detail text for retained-job liveness diagnostics.
+#[must_use]
+pub fn resume_liveness_detail(errors: &[ResumeLivenessError]) -> Option<String> {
+    (!errors.is_empty()).then(|| {
+        errors
+            .iter()
+            .map(|error| format!("{} {}: {}", error.host, error.job_id, error.liveness_error))
+            .collect::<Vec<_>>()
+            .join("; ")
+    })
 }
 
 /// Typed resume result.
@@ -849,6 +913,21 @@ impl<T> Threadsafe for T {}
 /// the host was down.
 pub type Trends = BTreeMap<String, Vec<Option<u64>>>;
 
+/// One host's free lease capacity and the fresh GPU-recovery policy that
+/// produced it.
+///
+/// The policy is optional for compatibility with old servers and old native
+/// answers. When present it belongs to this capacity read, so a caller must
+/// prefer it over an older policy carried by the Fleet sample.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CapacityRow {
+    /// Slots currently free according to target-side leases.
+    pub free: u32,
+    /// Fresh capacity policy, when the source supplied one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity_policy: Option<CapacityPolicy>,
+}
+
 /// A run's events as they arrive, for the Run view to fold line by line.
 ///
 /// A standard-library channel rather than an async one, so the event loop can
@@ -924,6 +1003,27 @@ pub trait FleetOps: Threadsafe {
         env: &'a [String],
     ) -> OpsFuture<'a, Result<RunAnswer, OpsError>>;
 
+    /// Runs with explicit private environment values supplied by a browser.
+    ///
+    /// Native callers use the ordinary run method so names retain their
+    /// existing process-environment lookup. A browser must send the already
+    /// validated values; a backend that cannot carry this typed field refuses
+    /// rather than looking names up somewhere else.
+    fn run_with_explicit_environment<'a>(
+        &'a self,
+        host_set: &'a str,
+        command: &'a [String],
+        cwd: Option<&'a str>,
+        env: &'a spacedeck::env::SecretEnvironment,
+    ) -> OpsFuture<'a, Result<RunAnswer, OpsError>> {
+        let _ = (host_set, command, cwd, env);
+        Box::pin(async {
+            Err(OpsError::unsupported(
+                "this backend does not support explicit browser environments",
+            ))
+        })
+    }
+
     /// Re-sends a run the face's gate held, with the token it minted.
     ///
     /// Defaulted to a plain run, because a backend that never holds one has
@@ -960,6 +1060,23 @@ pub trait FleetOps: Threadsafe {
             });
         }
         self.confirm_run(host_set, command, plan_token)
+    }
+
+    /// Confirms a browser run while preserving its explicit private values.
+    fn confirm_run_with_explicit_environment<'a>(
+        &'a self,
+        host_set: &'a str,
+        command: &'a [String],
+        cwd: Option<&'a str>,
+        env: &'a spacedeck::env::SecretEnvironment,
+        plan_token: &'a str,
+    ) -> OpsFuture<'a, Result<RunAnswer, OpsError>> {
+        let _ = (host_set, command, cwd, env, plan_token);
+        Box::pin(async {
+            Err(OpsError::unsupported(
+                "this backend does not support explicit browser environments",
+            ))
+        })
     }
 
     /// The hosts of the last run answered with rows that did not run, taken.
@@ -1016,7 +1133,7 @@ pub trait FleetOps: Threadsafe {
 
     /// Counts one use of `verb`, when the read-path counter is on.
     ///
-    /// The cockpit's half of `.md` §6.1. The event loop calls this when
+    /// The event loop calls this when
     /// a keystroke changes the view and for a `peek`, never for a timer
     /// refresh — the question is what the person opened, not how often the
     /// screen redrew. The default counts nothing: the canned backend has no
@@ -1034,8 +1151,9 @@ pub trait FleetOps: Threadsafe {
     // in a sentence, the view renders the sentence, and both faces stay honest.
 
     /// Free capacity per host, which is a lease fact rather than a telemetry
-    /// one and therefore its own read.
-    fn free_slots(&self) -> OpsFuture<'_, Result<BTreeMap<String, u32>, OpsError>> {
+    /// one and therefore its own read. Each row may also carry the fresh
+    /// recovery policy used to compute effective capacity.
+    fn free_slots(&self) -> OpsFuture<'_, Result<BTreeMap<String, CapacityRow>, OpsError>> {
         Box::pin(async move { Err(OpsError::unsupported("free slots")) })
     }
 
@@ -1089,6 +1207,42 @@ pub trait FleetOps: Threadsafe {
     fn attach_argv(&self, host: &str, session: &str, backend: &str) -> Option<Vec<String>> {
         let _ = (host, session, backend);
         None
+    }
+
+    /// Resolves an attach command when a local multiplexer needs a bounded
+    /// session lookup. The default keeps remote and HTTP adapters synchronous.
+    #[cfg(feature = "native")]
+    fn attach_argv_async<'a>(
+        &'a self,
+        host: &'a str,
+        session: &'a str,
+        backend: &'a str,
+    ) -> OpsFuture<'a, Result<Option<Vec<String>>, OpsError>> {
+        let argv = self.attach_argv(host, session, backend);
+        Box::pin(async move { Ok(argv) })
+    }
+
+    /// Builds the command handed to the foreground terminal.
+    ///
+    /// Native local hosts override this to apply the same sanitized process
+    /// environment used by local transport execution. Remote and HTTP faces
+    /// retain the ordinary argv path.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the command cannot be constructed.
+    #[cfg(feature = "native")]
+    fn foreground_command(
+        &self,
+        _host: &str,
+        argv: &[String],
+    ) -> Result<std::process::Command, String> {
+        let executable = argv
+            .first()
+            .ok_or_else(|| "cannot start an empty foreground command".to_owned())?;
+        let mut command = std::process::Command::new(executable);
+        command.args(&argv[1..]);
+        Ok(command)
     }
 
     /// What was run against this fleet, newest first.
@@ -1444,6 +1598,7 @@ impl FleetOps for CannedOps {
                 summary: format!("wake host {}", request.host),
                 hosts: vec![request.host.clone()],
                 next_step: "press y to wake it".to_owned(),
+                jobs: None,
                 request: request.clone(),
             }))
         })
@@ -1481,20 +1636,21 @@ mod native {
 
     use spacedeck::hostset::Allowlist;
     use spacedeck::jobs::JobClient;
-    use spacedeck::ssh::SshTransport;
     use spacedeck::telemetry::Sampler;
+    use spacedeck::transport::Transport;
     use spacedeck::{Config, Host, HostSet, Inventory};
 
     use super::{
         AlreadySubmitted, CancelAnswer, CancelRequest, CancelSummary, CancelUnreachable, Cancelled,
-        CancelledJob, CheckRow, ConfigHostRow, FinishedJob, FleetOps, GangWatchSnapshot, Gated,
-        HistoryRow, JobDetail, JobRow, LedgerRow, Listing, LogChunk, ManifestInput, OpsFuture,
-        Plan, PlanRow, ResumeAnswer, ResumePreview, ResumeRequest, Resumed, RunAnswer, RunRow,
-        RunningJob, SessionRow, SetRow, SubmitAnswer, SubmitRequest, Submitted, SyncAnswer,
-        SyncRequest, SyncResult, SyncRow, SyncSummary, Synced, UnplacedJob, WakeAnswer,
-        WakeRequest, WakeSent, WatchControlId, WatchControlRequest, WatchEventLog, WatchHeartbeat,
-        WatchKind, WatchLifecycle, WatchSpec, WatchStartAnswer, WatchStartRequest, WatchStatus,
-        WatchStopped, Woken, IDLE_WINDOW_MS, WATCH_ACTIVE_HARD_CAP, WATCH_LEASE_SECS,
+        CancelledJob, CapacityRow, CheckRow, ConfigHostRow, FinishedJob, FleetOps,
+        GangWatchSnapshot, Gated, HistoryRow, JobDetail, JobRow, LedgerRow, Listing, LogChunk,
+        ManifestInput, OpsFuture, Plan, PlanRow, ResumeAnswer, ResumeLivenessError, ResumePreview,
+        ResumeRequest, Resumed, RunAnswer, RunRow, RunningJob, SessionRow, SetRow, SubmitAnswer,
+        SubmitRequest, Submitted, SyncAnswer, SyncRequest, SyncResult, SyncRow, SyncSummary,
+        Synced, UnplacedJob, WakeAnswer, WakeRequest, WakeSent, WatchControlId,
+        WatchControlRequest, WatchEventLog, WatchHeartbeat, WatchKind, WatchLifecycle, WatchSpec,
+        WatchStartAnswer, WatchStartRequest, WatchStatus, WatchStopped, Woken, IDLE_WINDOW_MS,
+        WATCH_ACTIVE_HARD_CAP, WATCH_LEASE_SECS,
     };
 
     /// Maximum manifest paths retained by the native picker.
@@ -1548,7 +1704,7 @@ mod native {
     pub struct NativeOps {
         config: Config,
         inventory: Inventory,
-        transport: Arc<SshTransport>,
+        transport: Arc<spacedeck::HostTransport>,
         hosts: Vec<Host>,
         /// Capability and wire context shared by every job operation in this
         /// cockpit session. A fresh `JobClient` may borrow the same cache, so
@@ -1569,6 +1725,12 @@ mod native {
         plans: Option<spacedeck::plan::PlanStore>,
         /// The audit log, read back as history and as the Run view's recall.
         audit: Option<spacedeck::audit::AuditLog>,
+        /// The observed-job ledger selected at this cockpit's boundary.
+        ///
+        /// Keeping the selection here makes submit, resume, the ledger pane
+        /// and doctor inspect the same store. Tests can pass `None` without
+        /// discovering the operator's ledger.
+        ledger: Option<spacedeck::ledger::Ledger>,
         /// The configuration file, for `e` and for the host proposer.
         config_path: Option<std::path::PathBuf>,
         /// The read-path counter, when `[usage] enabled = true`.
@@ -1616,6 +1778,7 @@ mod native {
 
     struct PreparedWatch {
         request: WatchStartRequest,
+        plan_token: Option<String>,
         hosts: Vec<Host>,
         sync_data: Option<SyncWatchData>,
         snapshot: Option<GangWatchSnapshot>,
@@ -1627,6 +1790,7 @@ mod native {
         expression: String,
         hosts: Vec<Host>,
         names: Vec<String>,
+        transfers: Vec<spacedeck::sync::Transfer>,
         summary: String,
     }
 
@@ -1634,6 +1798,7 @@ mod native {
         request: SubmitRequest,
         prepared: spacedeck::schedule::Prepared,
         names: Vec<String>,
+        jobs: Vec<spacedeck::manifest::JobPreview>,
         summary: String,
     }
 
@@ -1642,7 +1807,37 @@ mod native {
         found: spacedeck::schedule::Resumption,
         search_expression: String,
         names: Vec<String>,
+        jobs: Vec<spacedeck::manifest::JobPreview>,
         summary: String,
+    }
+
+    struct NativePlanBinding {
+        action: String,
+        summary: String,
+        on: String,
+        argv: Vec<String>,
+        hosts: Vec<String>,
+        payload: serde_json::Value,
+    }
+
+    impl NativePlanBinding {
+        fn gate<'a>(
+            &'a self,
+            token: Option<&'a str>,
+            plan_only: bool,
+        ) -> spacedeck::plan::Gate<'a> {
+            spacedeck::plan::Gate {
+                face: spacedeck::audit::Face::Tui,
+                action: &self.action,
+                token,
+                summary: &self.summary,
+                on: &self.on,
+                argv: self.argv.clone(),
+                hosts: &self.hosts,
+                payload: self.payload.clone(),
+                plan_only,
+            }
+        }
     }
 
     /// Waits for the private cancellation channel to carry a stop request.
@@ -1664,7 +1859,7 @@ mod native {
         request: WatchStartRequest,
         sync_data: Option<SyncWatchData>,
         snapshot: Option<GangWatchSnapshot>,
-        transport: Arc<SshTransport>,
+        transport: Arc<spacedeck::HostTransport>,
         contexts: spacedeck::jobs::ContextCache,
         hosts: Vec<Host>,
         max_concurrent: usize,
@@ -1781,7 +1976,7 @@ mod native {
         }
 
         async fn run_gang(
-            transport: Arc<SshTransport>,
+            transport: Arc<spacedeck::HostTransport>,
             contexts: spacedeck::jobs::ContextCache,
             hosts: Vec<Host>,
             snapshot: GangWatchSnapshot,
@@ -1871,11 +2066,39 @@ mod native {
         ///
         /// When `@all` does not resolve — an inventory with no usable hosts is
         /// worth refusing at start-up rather than showing as an empty grid.
-        pub fn new(
+        pub fn new<T>(config: Config, inventory: Inventory, transport: T) -> Result<Self, String>
+        where
+            T: Into<spacedeck::HostTransport>,
+        {
+            Self::new_with_ledger(
+                config,
+                inventory,
+                transport,
+                spacedeck::ledger::Ledger::discover(),
+            )
+        }
+
+        /// Builds a data source with an explicitly selected ledger.
+        ///
+        /// The native application boundary uses [`Self::new`], which selects
+        /// the operator's conventional ledger once. Fixture callers use this
+        /// constructor to avoid ambient ledger discovery; other stores still
+        /// need their own fixture isolation.
+        ///
+        /// # Errors
+        ///
+        /// When `@all` does not resolve — an inventory with no usable hosts is
+        /// worth refusing at start-up rather than showing as an empty grid.
+        pub fn new_with_ledger<T>(
             config: Config,
             inventory: Inventory,
-            transport: SshTransport,
-        ) -> Result<Self, String> {
+            transport: T,
+            ledger: Option<spacedeck::ledger::Ledger>,
+        ) -> Result<Self, String>
+        where
+            T: Into<spacedeck::HostTransport>,
+        {
+            let transport = transport.into();
             let set = HostSet::resolve("@all", &inventory, Allowlist::Enforced)
                 .map_err(|e| e.to_string())?;
             let hosts: Vec<Host> = set
@@ -1893,7 +2116,8 @@ mod native {
                         .to_owned(),
                 );
             }
-            let ring = spacedeck::ring::Ring::discover(config.defaults.ring_samples);
+            let ring = spacedeck::ring::Ring::discover(config.defaults.ring_samples)
+                .map(|ring| ring.with_sampled_by("native"));
             let blocking = spacedeck::telemetry::BlockingAdmission::new(
                 spacedeck::telemetry::DEFAULT_BLOCKING_READS,
             );
@@ -1917,6 +2141,7 @@ mod native {
                 blocking,
                 plans: spacedeck::plan::PlanStore::discover(),
                 audit: spacedeck::audit::AuditLog::discover(),
+                ledger,
                 config_path: None,
                 counted: std::sync::Mutex::new(std::collections::BTreeSet::new()),
                 watches: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
@@ -2121,12 +2346,10 @@ mod native {
             Ok((text, identity))
         }
 
-        /// Mints the same one-shot plan token the other faces use.
-        ///
-        /// Native confirmation is still shown by this cockpit, but the token
-        /// now survives the modal and a process restart.  The private store
-        /// only needs the action and public expansion here; the request keeps
-        /// the native file identity in memory so a changed file is refused.
+        /// Mints a compatibility one-shot token for actions whose effective
+        /// request is already checked before this adapter reaches the gate.
+        /// Submit, resume, sync and watch use [`Self::make_bound_plan`] so
+        /// their request and target bindings survive confirmation.
         fn make_plan<R>(
             &self,
             action: &str,
@@ -2156,6 +2379,7 @@ mod native {
                 summary,
                 hosts,
                 next_step: format!("confirm this {action} in the cockpit to execute"),
+                jobs: None,
                 request,
             })
         }
@@ -2171,6 +2395,373 @@ mod native {
                 .consume(token, action, spacedeck::plan::now_secs())
                 .map(|_| ())
                 .map_err(|error| OpsError::refused(error.to_string()))
+        }
+
+        /// Adds the selected inventory and transport facts to a private
+        /// approval payload. Public plan summaries never include this value.
+        fn approval_payload(
+            &self,
+            request: &serde_json::Value,
+            hosts: &[Host],
+        ) -> Result<serde_json::Value, OpsError> {
+            let mut targets = Vec::with_capacity(hosts.len());
+            for host in hosts {
+                let transport = self
+                    .transport
+                    .approval_identity(host)
+                    .map_err(|error| OpsError::new(OpsErrorKind::Other, error.to_string()))?;
+                targets.push(serde_json::json!({
+                    "name": host.name,
+                    "inventory": {
+                        "addr": host.addr,
+                        "local": host.local,
+                        "peer_addr": host.peer_addr,
+                        "state_root": host.state_root,
+                        "slots": host.slots,
+                        "gpus": host.gpus,
+                        "slots_explicit": host.slots_explicit,
+                        "path": host.path,
+                        "strict_gpu": host.strict_gpu,
+                        "tags": host.tags,
+                    },
+                    "transport": transport,
+                }));
+            }
+            Ok(serde_json::json!({
+                "approval_version": 1,
+                "request": request,
+                "config": {
+                    "max_concurrent": self.config.defaults.max_concurrent,
+                    "max_hosts_per_op": self.config.limits.max_hosts_per_op,
+                    "max_jobs_per_manifest": self.config.limits.max_jobs_per_manifest,
+                    "max_running_per_manifest": self.config.limits.max_running_per_manifest,
+                    "max_tenants": self.config.limits.max_tenants,
+                    "max_event_connections": self.config.limits.max_event_connections,
+                    "max_watch_operations": self.config.limits.max_watch_operations,
+                },
+                "defaults": {
+                    "user": self.config.defaults.user,
+                    "max_concurrent": self.config.defaults.max_concurrent,
+                    "connect_timeout_secs": self.config.defaults.connect_timeout.as_secs(),
+                    "connect_timeout_nanos": self.config.defaults.connect_timeout.subsec_nanos(),
+                    "handshake_timeout_secs": self.config.defaults.handshake_timeout.as_secs(),
+                    "handshake_timeout_nanos": self.config.defaults.handshake_timeout.subsec_nanos(),
+                    "command_timeout_secs": self.config.defaults.command_timeout.as_secs(),
+                    "command_timeout_nanos": self.config.defaults.command_timeout.subsec_nanos(),
+                    "sampler_ttl_secs": self.config.defaults.sampler_ttl.as_secs(),
+                    "sampler_ttl_nanos": self.config.defaults.sampler_ttl.subsec_nanos(),
+                    "ring_samples": self.config.defaults.ring_samples,
+                    "job_retention_days": self.config.defaults.job_retention_days,
+                    "env_passthrough": self.config.defaults.env_passthrough,
+                    "env_passthrough_values": spacedeck::env::lift(
+                        &self.config.defaults.env_passthrough,
+                    ),
+                    "state_root": self.config.defaults.state_root,
+                },
+                "hooks": {
+                    "job_done": self.config.hooks.job_done,
+                },
+                "token_authority": self.config.token_authority.as_ref().map(|authority| {
+                    serde_json::json!({
+                        "locator": authority.locator,
+                        "machine_id": authority.machine_id,
+                        "namespace": authority.namespace,
+                    })
+                }),
+                "targets": targets,
+            }))
+        }
+
+        /// Uses the shared binding-aware gate for native plans whose effective
+        /// request and target inputs must survive the confirmation round trip.
+        fn make_bound_plan<R>(
+            &self,
+            binding: &NativePlanBinding,
+            request: R,
+        ) -> Result<Plan<R>, OpsError> {
+            let Some(store) = &self.plans else {
+                return Err(OpsError::refused(
+                    "cannot create a native plan without a plan store",
+                ));
+            };
+            let gate = binding.gate(None, true);
+            let decision = spacedeck::plan::check(
+                store,
+                &gate,
+                self.config.limits.autoconfirm_max_hosts,
+                spacedeck::plan::now_secs(),
+            )
+            .map_err(|error| OpsError::new(OpsErrorKind::Other, error.to_string()))?;
+            let spacedeck::plan::Gated::Confirm { plan, .. } = decision else {
+                return Err(OpsError::new(
+                    OpsErrorKind::Other,
+                    "native plan gate did not return a confirmation",
+                ));
+            };
+            Ok(Plan {
+                token: plan.token,
+                expires_at: plan.expires_at,
+                action: binding.action.clone(),
+                summary: binding.summary.clone(),
+                hosts: binding.hosts.clone(),
+                next_step: format!("confirm this {} in the cockpit to execute", binding.action),
+                jobs: None,
+                request,
+            })
+        }
+
+        /// Recomputes the exact private binding before consuming a native
+        /// token. A changed profile, narrowing, transfer route or inventory
+        /// identity spends and refuses the token through the shared gate.
+        fn consume_bound_plan(
+            &self,
+            token: &str,
+            binding: &NativePlanBinding,
+        ) -> Result<(), OpsError> {
+            let Some(store) = &self.plans else {
+                return Err(OpsError::refused(
+                    "cannot confirm a native plan without a plan store",
+                ));
+            };
+            let gate = binding.gate(Some(token), false);
+            let decision = spacedeck::plan::check(
+                store,
+                &gate,
+                self.config.limits.autoconfirm_max_hosts,
+                spacedeck::plan::now_secs(),
+            )
+            .map_err(|error| OpsError::refused(error.to_string()))?;
+            match decision {
+                spacedeck::plan::Gated::Proceed { .. } => Ok(()),
+                spacedeck::plan::Gated::Confirm { .. } => Err(OpsError::new(
+                    OpsErrorKind::Other,
+                    "native confirmation gate returned a new plan",
+                )),
+            }
+        }
+
+        fn sync_gate_argv(request: &SyncRequest, expression: &str) -> Vec<String> {
+            if request.on.is_some() {
+                vec![
+                    request.profile.clone(),
+                    "--on".to_owned(),
+                    expression.to_owned(),
+                ]
+            } else {
+                vec![request.profile.clone()]
+            }
+        }
+
+        fn submit_gate_argv(request: &SubmitRequest, manifest_name: &str) -> Vec<String> {
+            let mut argv = vec![manifest_name.to_owned()];
+            if let Some(on) = &request.on {
+                argv.extend(["--on".to_owned(), on.clone()]);
+            }
+            if request.drain {
+                argv.push("--drain".to_owned());
+            }
+            argv
+        }
+
+        fn resume_gate_argv(request: &ResumeRequest, search_expression: &str) -> Vec<String> {
+            let mut argv = vec![request.manifest_id.clone()];
+            if request.on.is_some() {
+                argv.extend(["--on".to_owned(), search_expression.to_owned()]);
+            }
+            argv
+        }
+
+        fn planned_binding(planned: &[spacedeck::manifest::PlannedJob]) -> Vec<serde_json::Value> {
+            planned
+                .iter()
+                .map(|job| {
+                    serde_json::json!({
+                        "index": job.index,
+                        "axes": job.axes,
+                        "slots": job.slots,
+                        "require": job.require,
+                        "on": job.on,
+                    })
+                })
+                .collect()
+        }
+
+        fn submit_approval_payload(
+            &self,
+            request: &SubmitRequest,
+            prepared: &PreparedSubmit,
+        ) -> Result<serde_json::Value, OpsError> {
+            let manifest_fingerprint = prepared
+                .prepared
+                .manifest
+                .effective_fingerprint()
+                .map_err(|error| OpsError::refused(error.to_string()))?;
+            let source = match &request.manifest {
+                ManifestInput::File(path) => serde_json::json!({
+                    "kind": "file",
+                    "path": path,
+                }),
+                ManifestInput::Text(_) => serde_json::json!({ "kind": "text" }),
+            };
+            self.approval_payload(
+                &serde_json::json!({
+                    "kind": "submit",
+                    "manifest": source,
+                    "manifest_fingerprint": manifest_fingerprint,
+                    "content_identity": request.content_identity,
+                    "idempotency_token": request.idempotency_token,
+                    "on": request.on,
+                    "effective_on": prepared.prepared.expression,
+                    "drain": request.drain,
+                    "planned": Self::planned_binding(&prepared.prepared.planned),
+                    "jobs": prepared.jobs,
+                    "submit_options": {
+                        "allow_degraded": false,
+                        "retention_days": self.config.defaults.job_retention_days,
+                        "concurrency": self.config.defaults.max_concurrent,
+                        "env_passthrough": self.config.defaults.env_passthrough,
+                        "max_tenants": self.config.limits.max_tenants,
+                    },
+                }),
+                &prepared.prepared.hosts,
+            )
+        }
+
+        fn resume_approval_payload(
+            &self,
+            request: &ResumeRequest,
+            prepared: &PreparedResume,
+        ) -> Result<serde_json::Value, OpsError> {
+            let manifest_fingerprint = prepared
+                .found
+                .manifest
+                .effective_fingerprint()
+                .map_err(|error| OpsError::refused(error.to_string()))?;
+            let remaining = prepared
+                .found
+                .remaining
+                .iter()
+                .map(|job| job.index as u64)
+                .collect::<Vec<_>>();
+            self.approval_payload(
+                &serde_json::json!({
+                    "kind": "resume",
+                    "manifest_id": request.manifest_id,
+                    "on": request.on,
+                    "search_expression": prepared.search_expression,
+                    "found_on": prepared.found.found_on,
+                    "manifest_fingerprint": manifest_fingerprint,
+                    "planned": Self::planned_binding(&prepared.found.planned),
+                    "remaining": remaining,
+                    "host_sets": prepared.found.host_sets,
+                    "unread_excluded": prepared.found.unread_excluded,
+                    "submit_options": {
+                        "allow_degraded": false,
+                        "retention_days": self.config.defaults.job_retention_days,
+                        "concurrency": self.config.defaults.max_concurrent,
+                        "env_passthrough": self.config.defaults.env_passthrough,
+                        "max_tenants": self.config.limits.max_tenants,
+                    },
+                }),
+                &prepared.found.hosts,
+            )
+        }
+
+        fn sync_approval_payload(
+            &self,
+            request: &SyncRequest,
+            prepared: &PreparedSync,
+        ) -> Result<serde_json::Value, OpsError> {
+            self.approval_payload(
+                &serde_json::json!({
+                    "profile": request.profile,
+                    "profile_hosts": prepared.expression,
+                    "on": request.on,
+                    "direction": prepared.profile.direction,
+                    "sources": prepared.profile.sources,
+                    "to": prepared.profile.to,
+                    "from": prepared.profile.from,
+                    "into": prepared.profile.into,
+                    "include": prepared.profile.include,
+                    "exclude": prepared.profile.exclude,
+                    "prune_empty_dirs": prepared.profile.prune_empty_dirs,
+                    "mkpath": prepared.profile.mkpath,
+                    "delete": prepared.profile.delete,
+                    "verify": prepared.profile.verify,
+                    "rsync_args": prepared.profile.rsync_args,
+                    "hosts": prepared.names,
+                    "transfers": prepared
+                        .transfers
+                        .iter()
+                        .map(Self::transfer_binding)
+                        .collect::<Vec<_>>(),
+                    "max_concurrent": self.config.defaults.max_concurrent,
+                }),
+                &prepared.hosts,
+            )
+        }
+
+        fn transfer_binding(transfer: &spacedeck::sync::Transfer) -> serde_json::Value {
+            serde_json::json!({
+                "host": transfer.host,
+                "argv": transfer.argv,
+                "destination": transfer.destination,
+                "destination_is_remote": transfer.destination_is_remote,
+                "mkpath": transfer.mkpath,
+                "local": transfer.local.as_ref().map(|local| serde_json::json!({
+                    "profile": local.profile,
+                    "direction": local.direction.to_string(),
+                    "sources": local.sources,
+                    "delete": local.delete,
+                    "parent_guarded": local.parent_guarded,
+                })),
+            })
+        }
+
+        fn watch_gate_argv(request: &WatchStartRequest) -> (String, Vec<String>) {
+            match &request.spec {
+                WatchSpec::Sync(spec) => {
+                    let on = spec.on.as_deref().unwrap_or("@all").to_owned();
+                    (
+                        on.clone(),
+                        vec![spec.profile.clone(), "--on".to_owned(), on],
+                    )
+                }
+                WatchSpec::Gang(spec) => (
+                    spec.on.clone(),
+                    vec![spec.gang_id.clone(), "--on".to_owned(), spec.on.clone()],
+                ),
+            }
+        }
+
+        fn watch_approval_payload(
+            &self,
+            request: &WatchStartRequest,
+            hosts: &[Host],
+            sync_data: Option<&SyncWatchData>,
+            snapshot: Option<&GangWatchSnapshot>,
+        ) -> Result<serde_json::Value, OpsError> {
+            let mut payload = serde_json::json!({
+                "kind": "watch",
+                "request": request,
+                "hosts": hosts.iter().map(|host| host.name.clone()).collect::<Vec<_>>(),
+            });
+            if let Some((profile, _profile_hosts, paths, transfers)) = sync_data {
+                payload["sync"] = serde_json::json!({
+                    "profile": profile,
+                    "paths": paths,
+                    "transfers": transfers
+                        .iter()
+                        .map(Self::transfer_binding)
+                        .collect::<Vec<_>>(),
+                    "max_concurrent": self.config.defaults.max_concurrent,
+                });
+            }
+            if let Some(snapshot) = snapshot {
+                payload["snapshot"] = serde_json::to_value(snapshot)
+                    .map_err(|error| OpsError::new(OpsErrorKind::Other, error.to_string()))?;
+            }
+            self.approval_payload(&payload, hosts)
         }
 
         /// Resolves the configured push profile and its local source paths.
@@ -2229,7 +2820,7 @@ mod native {
             for host in &hosts {
                 transfers.push(
                     profile
-                        .transfer(&spec.profile, &host.name, &host.addr, false)
+                        .transfer_for_host(&spec.profile, host, false)
                         .map_err(|error| OpsError::refused(error.to_string()))?,
                 );
             }
@@ -2362,18 +2953,21 @@ mod native {
                 )));
             }
             let names: Vec<String> = hosts.iter().map(|host| host.name.clone()).collect();
-            let summary = format!(
-                "sync profile {:?} ({}) across {} host(s): {}",
-                request.profile,
-                profile.direction,
-                names.len(),
-                names.join(", ")
-            );
+            let transfers = hosts
+                .iter()
+                .map(|host| {
+                    profile
+                        .transfer_for_host(&request.profile, host, false)
+                        .map_err(|error| OpsError::refused(error.to_string()))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let summary = profile.plan_summary(&request.profile, &transfers);
             Ok(PreparedSync {
                 profile,
                 expression,
                 hosts,
                 names,
+                transfers,
                 summary,
             })
         }
@@ -2381,7 +2975,7 @@ mod native {
         fn plan_sync(
             &self,
             request: &SyncRequest,
-            prepared: PreparedSync,
+            prepared: &PreparedSync,
         ) -> Result<Gated<SyncAnswer, SyncRequest>, OpsError> {
             let mut entry = spacedeck::audit::AuditEntry::new(spacedeck::audit::Face::Tui, "sync")
                 .on(&prepared.expression)
@@ -2396,12 +2990,22 @@ mod native {
                 ]);
             }
             self.record(&entry);
-            Ok(Gated::Plan(self.make_plan(
-                "sync",
-                prepared.summary,
-                prepared.names,
+            let payload = self.sync_approval_payload(request, prepared)?;
+            let mut plan = self.make_bound_plan(
+                &NativePlanBinding {
+                    action: "sync".to_owned(),
+                    summary: prepared.summary.clone(),
+                    on: prepared.expression.clone(),
+                    argv: Self::sync_gate_argv(request, &prepared.expression),
+                    hosts: prepared.names.clone(),
+                    payload,
+                },
                 request.clone(),
-            )?))
+            )?;
+            // Sync plans have no job matrix, but retain the optional field as
+            // an explicit empty value for adapters that inspect the DTO.
+            plan.jobs = Some(Vec::new());
+            Ok(Gated::Plan(plan))
         }
 
         async fn execute_sync(
@@ -2410,19 +3014,21 @@ mod native {
             prepared: PreparedSync,
         ) -> Result<Gated<SyncAnswer, SyncRequest>, OpsError> {
             if let Some(token) = request.plan_token.as_deref() {
-                self.consume_plan(token, "sync")?;
-            }
-            let mut transfers = Vec::with_capacity(prepared.hosts.len());
-            for host in &prepared.hosts {
-                transfers.push(
-                    prepared
-                        .profile
-                        .transfer(&request.profile, &host.name, &host.addr, false)
-                        .map_err(|error| OpsError::refused(error.to_string()))?,
-                );
+                let payload = self.sync_approval_payload(request, &prepared)?;
+                self.consume_bound_plan(
+                    token,
+                    &NativePlanBinding {
+                        action: "sync".to_owned(),
+                        summary: prepared.summary.clone(),
+                        on: prepared.expression.clone(),
+                        argv: Self::sync_gate_argv(request, &prepared.expression),
+                        hosts: prepared.names.clone(),
+                        payload,
+                    },
+                )?;
             }
             let outcomes = spacedeck::sync::execute_all(
-                &transfers,
+                &prepared.transfers,
                 &prepared.profile.verify,
                 self.config.defaults.max_concurrent,
             )
@@ -2493,11 +3099,6 @@ mod native {
                         "watch control identity or effective inputs differ from the approved plan",
                     ));
                 }
-                self.consume_plan(token, "watch")?;
-                self.watch_plans
-                    .lock()
-                    .map_err(|_| OpsError::new(OpsErrorKind::Other, "watch plan lock poisoned"))?
-                    .remove(token);
             }
             Ok(effective)
         }
@@ -2506,6 +3107,7 @@ mod native {
             &self,
             request: &WatchStartRequest,
         ) -> Result<PreparedWatch, OpsError> {
+            let plan_token = request.plan_token.clone();
             let mut effective_request = self.effective_watch_request(request)?;
             let (hosts, sync_data, snapshot, summary) = match &request.spec {
                 WatchSpec::Sync(spec) => {
@@ -2556,6 +3158,7 @@ mod native {
             }
             Ok(PreparedWatch {
                 request: effective_request,
+                plan_token,
                 hosts,
                 sync_data,
                 snapshot,
@@ -2566,14 +3169,29 @@ mod native {
         fn plan_watch(&self, prepared: PreparedWatch) -> Result<WatchStartAnswer, OpsError> {
             let PreparedWatch {
                 request,
+                sync_data,
+                snapshot,
                 hosts,
                 summary,
                 ..
             } = prepared;
-            let plan = self.make_plan(
-                "watch",
-                summary.clone(),
-                hosts.iter().map(|host| host.name.clone()).collect(),
+            let names: Vec<String> = hosts.iter().map(|host| host.name.clone()).collect();
+            let (on, argv) = Self::watch_gate_argv(&request);
+            let payload = self.watch_approval_payload(
+                &request,
+                &hosts,
+                sync_data.as_ref(),
+                snapshot.as_ref(),
+            )?;
+            let plan = self.make_bound_plan(
+                &NativePlanBinding {
+                    action: "watch".to_owned(),
+                    summary: summary.clone(),
+                    on,
+                    argv,
+                    hosts: names,
+                    payload,
+                },
                 request.clone(),
             )?;
             self.watch_plans
@@ -2588,32 +3206,35 @@ mod native {
             })
         }
 
-        fn admit_watch(&self, prepared: PreparedWatch) -> Result<WatchStartAnswer, OpsError> {
-            let PreparedWatch {
-                request,
-                hosts,
-                sync_data,
-                snapshot,
-                summary,
-            } = prepared;
-            let mut watches = self
-                .watches
-                .lock()
-                .map_err(|_| OpsError::new(OpsErrorKind::Other, "watch registry lock poisoned"))?;
-            for (operation_id, entry) in watches.iter() {
-                if entry.control_id == request.control_id {
-                    let mut prior = entry.request.clone();
-                    prior.plan_only = false;
-                    prior.plan_token = None;
-                    if prior == request {
-                        return Self::public_watch_started(operation_id, entry)
-                            .map(WatchStartAnswer::Started);
-                    }
-                    return Err(OpsError::refused(
-                        "watch control identity is already bound to different effective inputs",
-                    ));
-                }
-            }
+        fn consume_watch_plan(
+            &self,
+            token: &str,
+            request: &WatchStartRequest,
+            hosts: &[Host],
+            sync_data: Option<&SyncWatchData>,
+            snapshot: Option<&GangWatchSnapshot>,
+            summary: &str,
+        ) -> Result<(), OpsError> {
+            let (on, argv) = Self::watch_gate_argv(request);
+            let payload = self.watch_approval_payload(request, hosts, sync_data, snapshot)?;
+            let names: Vec<String> = hosts.iter().map(|host| host.name.clone()).collect();
+            self.consume_bound_plan(
+                token,
+                &NativePlanBinding {
+                    action: "watch".to_owned(),
+                    summary: summary.to_owned(),
+                    on,
+                    argv,
+                    hosts: names,
+                    payload,
+                },
+            )
+        }
+
+        fn check_watch_capacity(
+            &self,
+            watches: &BTreeMap<String, NativeWatch>,
+        ) -> Result<(), OpsError> {
             let active = watches
                 .values()
                 .filter(|entry| {
@@ -2642,6 +3263,51 @@ mod native {
                     "active watch limit reached ({cap})"
                 )));
             }
+            Ok(())
+        }
+
+        fn admit_watch(&self, prepared: PreparedWatch) -> Result<WatchStartAnswer, OpsError> {
+            let PreparedWatch {
+                request,
+                plan_token,
+                hosts,
+                sync_data,
+                snapshot,
+                summary,
+            } = prepared;
+            if let Some(token) = plan_token.as_deref() {
+                self.consume_watch_plan(
+                    token,
+                    &request,
+                    &hosts,
+                    sync_data.as_ref(),
+                    snapshot.as_ref(),
+                    &summary,
+                )?;
+                self.watch_plans
+                    .lock()
+                    .map_err(|_| OpsError::new(OpsErrorKind::Other, "watch plan lock poisoned"))?
+                    .remove(token);
+            }
+            let mut watches = self
+                .watches
+                .lock()
+                .map_err(|_| OpsError::new(OpsErrorKind::Other, "watch registry lock poisoned"))?;
+            for (operation_id, entry) in watches.iter() {
+                if entry.control_id == request.control_id {
+                    let mut prior = entry.request.clone();
+                    prior.plan_only = false;
+                    prior.plan_token = None;
+                    if prior == request {
+                        return Self::public_watch_started(operation_id, entry)
+                            .map(WatchStartAnswer::Started);
+                    }
+                    return Err(OpsError::refused(
+                        "watch control identity is already bound to different effective inputs",
+                    ));
+                }
+            }
+            self.check_watch_capacity(&watches)?;
             let operation_id = spacedeck::job::JobId::mint().to_string();
             let (cancel, _receiver) = tokio::sync::watch::channel(false);
             let kind = request.spec.kind();
@@ -2771,10 +3437,15 @@ mod native {
                 names.len(),
                 names.join(", ")
             );
+            let jobs = spacedeck::manifest::preview_matrix(&prepared.manifest, &prepared.planned)
+                .map_err(|error| OpsError::refused(error.to_string()))?;
+            let mut summary = summary;
+            spacedeck::manifest::append_command_previews(&mut summary, &jobs);
             Ok(PreparedSubmit {
                 request: canonical,
                 prepared,
                 names,
+                jobs,
                 summary,
             })
         }
@@ -2783,10 +3454,12 @@ mod native {
             &self,
             prepared: PreparedSubmit,
         ) -> Result<Gated<SubmitAnswer, SubmitRequest>, OpsError> {
+            let payload = self.submit_approval_payload(&prepared.request, &prepared)?;
             let PreparedSubmit {
                 request,
                 prepared,
                 names,
+                jobs,
                 summary,
             } = prepared;
             self.record(
@@ -2796,28 +3469,58 @@ mod native {
                     .argv([prepared.manifest.manifest.name.clone()])
                     .plan_only(),
             );
-            Ok(Gated::Plan(
-                self.make_plan("submit", summary, names, request)?,
-            ))
+            let on = prepared.expression.clone();
+            let argv = Self::submit_gate_argv(&request, &prepared.manifest.manifest.name);
+            let mut plan = self.make_bound_plan(
+                &NativePlanBinding {
+                    action: "submit".to_owned(),
+                    summary,
+                    on,
+                    argv,
+                    hosts: names,
+                    payload,
+                },
+                request,
+            )?;
+            plan.jobs = Some(jobs);
+            Ok(Gated::Plan(plan))
         }
 
         async fn execute_submit(
             &self,
             prepared: PreparedSubmit,
         ) -> Result<Gated<SubmitAnswer, SubmitRequest>, OpsError> {
+            let token = prepared.request.plan_token.clone();
+            let payload = token
+                .as_deref()
+                .map(|_| self.submit_approval_payload(&prepared.request, &prepared))
+                .transpose()?;
             let PreparedSubmit {
                 request,
                 prepared,
                 names,
                 ..
             } = prepared;
-            if let Some(token) = request.plan_token.as_deref() {
-                self.consume_plan(token, "submit")?;
+            if let (Some(token), Some(payload)) = (token.as_deref(), payload) {
+                let on = prepared.expression.clone();
+                let argv = Self::submit_gate_argv(&request, &prepared.manifest.manifest.name);
+                self.consume_bound_plan(
+                    token,
+                    &NativePlanBinding {
+                        action: "submit".to_owned(),
+                        summary: "native submit confirmation".to_owned(),
+                        on,
+                        argv,
+                        hosts: names.clone(),
+                        payload,
+                    },
+                )?;
             }
             let options =
                 self.submit_options(Some(request.idempotency_token.clone()), request.drain);
             let recorder =
                 spacedeck::schedule::Recorder::for_manifest(&prepared.manifest.manifest.name)
+                    .with_ledger(self.ledger.clone())
                     .with_job_done(self.config.hooks.job_done.clone());
             // Placed, not drained, unless the request explicitly asks for
             // the bounded drain path. A tokened submission is claimed at the
@@ -2963,6 +3666,9 @@ mod native {
                 names.len(),
                 names.join(", ")
             );
+            let jobs = spacedeck::manifest::preview_matrix(&found.manifest, &found.remaining)
+                .map_err(|error| OpsError::refused(error.to_string()))?;
+            spacedeck::manifest::append_command_previews(&mut summary, &jobs);
             if !found.unread_excluded.is_empty() {
                 use std::fmt::Write as _;
                 let _ = write!(
@@ -2973,11 +3679,24 @@ mod native {
                     found.unread_excluded.join(", ")
                 );
             }
+            let liveness_errors = resume_liveness_errors(&found.liveness_errors);
+            if !liveness_errors.is_empty() {
+                use std::fmt::Write as _;
+                summary.push_str("\nLiveness uncertain for retained job(s):");
+                for error in &liveness_errors {
+                    let _ = write!(
+                        summary,
+                        "\n  {} on {}: {}",
+                        error.job_id, error.host, error.liveness_error
+                    );
+                }
+            }
             Ok(PreparedResume {
                 request: request.clone(),
                 found,
                 search_expression: search_expression.to_owned(),
                 names,
+                jobs,
                 summary,
             })
         }
@@ -2986,10 +3705,12 @@ mod native {
             &self,
             prepared: PreparedResume,
         ) -> Result<Gated<ResumeAnswer, ResumeRequest>, OpsError> {
+            let payload = self.resume_approval_payload(&prepared.request, &prepared)?;
             let PreparedResume {
                 request,
                 search_expression,
                 names,
+                jobs,
                 summary,
                 ..
             } = prepared;
@@ -3000,23 +3721,51 @@ mod native {
                     .argv([request.manifest_id.clone()])
                     .plan_only(),
             );
-            Ok(Gated::Plan(
-                self.make_plan("resume", summary, names, request)?,
-            ))
+            let argv = Self::resume_gate_argv(&request, &search_expression);
+            let mut plan = self.make_bound_plan(
+                &NativePlanBinding {
+                    action: "resume".to_owned(),
+                    summary,
+                    on: search_expression,
+                    argv,
+                    hosts: names,
+                    payload,
+                },
+                request,
+            )?;
+            plan.jobs = Some(jobs);
+            Ok(Gated::Plan(plan))
         }
 
         async fn execute_resume(
             &self,
             prepared: PreparedResume,
         ) -> Result<Gated<ResumeAnswer, ResumeRequest>, OpsError> {
+            let token = prepared.request.plan_token.clone();
+            let payload = token
+                .as_deref()
+                .map(|_| self.resume_approval_payload(&prepared.request, &prepared))
+                .transpose()?;
             let PreparedResume {
                 request,
                 found,
+                search_expression,
                 names,
                 ..
             } = prepared;
-            if let Some(token) = request.plan_token.as_deref() {
-                self.consume_plan(token, "resume")?;
+            if let (Some(token), Some(payload)) = (token.as_deref(), payload) {
+                let argv = Self::resume_gate_argv(&request, &search_expression);
+                self.consume_bound_plan(
+                    token,
+                    &NativePlanBinding {
+                        action: "resume".to_owned(),
+                        summary: "native resume confirmation".to_owned(),
+                        on: search_expression,
+                        argv,
+                        hosts: names.clone(),
+                        payload,
+                    },
+                )?;
             }
             if found.remaining.is_empty() {
                 return Ok(Gated::Completed(ResumeAnswer::Preview(ResumePreview {
@@ -3029,6 +3778,7 @@ mod native {
                     remaining: 0,
                     placed_now: 0,
                     unread_excluded: found.unread_excluded.clone(),
+                    liveness_errors: resume_liveness_errors(&found.liveness_errors),
                 })));
             }
             let client = self.job_client();
@@ -3037,6 +3787,7 @@ mod native {
                 &found,
                 &self.submit_options(None, false),
                 &spacedeck::schedule::Recorder::for_manifest(&found.manifest.manifest.name)
+                    .with_ledger(self.ledger.clone())
                     .with_job_done(self.config.hooks.job_done.clone()),
             )
             .await
@@ -3076,8 +3827,22 @@ mod native {
                 unplaced,
                 note: "what fitted now was placed; call resume again for the rest".to_owned(),
                 unread_excluded: found.unread_excluded,
+                liveness_errors: resume_liveness_errors(&found.liveness_errors),
             })))
         }
+    }
+
+    fn resume_liveness_errors(
+        errors: &std::collections::BTreeMap<(String, spacedeck::job::JobId), String>,
+    ) -> Vec<ResumeLivenessError> {
+        errors
+            .iter()
+            .map(|((host, job_id), liveness_error)| ResumeLivenessError {
+                host: host.clone(),
+                job_id: job_id.to_string(),
+                liveness_error: liveness_error.clone(),
+            })
+            .collect()
     }
 
     /// A deterministic identity for native file content.
@@ -3302,14 +4067,18 @@ mod native {
     impl FleetOps for NativeOps {
         fn fleet(&self) -> OpsFuture<'_, Result<Vec<spacedeck::telemetry::HostSample>, OpsError>> {
             Box::pin(async move {
-                Ok(self
-                    .sampler
-                    .sample(
-                        self.transport.as_ref(),
-                        &self.hosts,
-                        self.read_concurrency(),
-                    )
-                    .await)
+                // Telemetry and the measured job capability share this
+                // session's context cache, so a refresh does not probe a host
+                // twice and an uncertain capability cannot remove its row.
+                let client = self.job_client();
+                Ok(spacedeck::ops::fleet_samples(
+                    &client,
+                    &self.sampler,
+                    &self.hosts,
+                    self.read_concurrency(),
+                    self.config.defaults.telemetry_timeout,
+                )
+                .await)
             })
         }
 
@@ -3348,7 +4117,7 @@ mod native {
                 } else {
                     spacedeck::launch::PollScope::Active
                 };
-                // The core listing, like every other face (§15 S2). What this
+                // The core listing, like every other face. What this
                 // loses along with the duplication: a `meta.json` read per job,
                 // which cost one round trip each for a label the poll line
                 // already carries — sixteen jobs on a loopback host took 1.10 s
@@ -3389,6 +4158,7 @@ mod native {
                         manifest: row.manifest_id,
                         gang: row.gang_id,
                         status: row.status,
+                        liveness_error: row.liveness_error,
                     })
                     .collect();
                 Ok(Listing {
@@ -3436,8 +4206,34 @@ mod native {
             // drift. Everything subtle about it — why the user is resolved
             // here rather than left to OpenSSH, why the alias is passed rather
             // than the hostname — is documented on `SshTransport::shell_argv`.
-            let argv = self.transport.shell_argv(entry);
+            if entry.local {
+                return None;
+            }
+            let argv = self.transport.ssh().shell_argv(entry);
             argv.into_iter().nth(1)
+        }
+
+        fn foreground_command(
+            &self,
+            host: &str,
+            argv: &[String],
+        ) -> Result<std::process::Command, String> {
+            let entry = self
+                .inventory
+                .get(host)
+                .ok_or_else(|| format!("unknown host {host}"))?;
+            if entry.local {
+                self.transport
+                    .local_command(entry, argv)
+                    .map_err(|error| error.to_string())
+            } else {
+                let executable = argv
+                    .first()
+                    .ok_or_else(|| "cannot start an empty foreground command".to_owned())?;
+                let mut command = std::process::Command::new(executable);
+                command.args(&argv[1..]);
+                Ok(command)
+            }
         }
 
         fn sync_profiles(&self) -> Vec<SyncRow> {
@@ -3652,7 +4448,8 @@ mod native {
 
         fn free_slots(
             &self,
-        ) -> OpsFuture<'_, Result<std::collections::BTreeMap<String, u32>, OpsError>> {
+        ) -> OpsFuture<'_, Result<std::collections::BTreeMap<String, CapacityRow>, OpsError>>
+        {
             Box::pin(async move {
                 let client = self.job_client();
                 // Leases, which is what capacity means. This pane used
@@ -3663,7 +4460,19 @@ mod native {
                     spacedeck::ops::capacity(&client, &self.hosts, self.read_concurrency()).await;
                 Ok(capacity
                     .iter()
-                    .map(|host| (host.host.clone(), host.free()))
+                    .map(|host| {
+                        let (free, capacity_policy) =
+                            host.occupancy.as_ref().map_or((0, None), |occupancy| {
+                                (occupancy.free(), occupancy.capacity_policy.clone())
+                            });
+                        (
+                            host.host.clone(),
+                            CapacityRow {
+                                free,
+                                capacity_policy,
+                            },
+                        )
+                    })
                     .collect())
             })
         }
@@ -3752,15 +4561,37 @@ mod native {
                 let client = self.job_client();
                 let meta = client.meta(host, &id).await?;
                 let report = client.poll(host, std::slice::from_ref(&id)).await?;
-                let status = report
-                    .jobs
-                    .iter()
-                    .find(|j| j.id == id)
-                    .map(|j| j.reconcile(&report.boot_id));
+                let observation = report.jobs.iter().find(|j| j.id == id);
+                let status = observation.map(|j| j.reconcile(&report.boot_id));
+                let liveness_error = observation.and_then(|j| j.liveness_error.clone());
                 // The supervisor's own record, which is where `result_line`
                 // lives — the ecosystem's result convention, and until now
                 // reachable only through `job --json`.
                 let outcome = client.outcome(host, &id).await.unwrap_or_default();
+                // Historical context belongs to this native application's
+                // selected ring. Keep the filesystem read behind the same
+                // bounded admission as sampler writes; a diagnostic read
+                // cannot stall the async worker or rewrite job state.
+                let ring = self.ring.clone();
+                let host_name = host.name.clone();
+                let started_at = outcome.started_at.clone();
+                let ended_at = outcome.ended_at.clone();
+                let now_ms = spacedeck::ring::now_unix_ms();
+                let telemetry_context = self
+                    .run_blocking(move || {
+                        spacedeck::job_diagnostics::from_ring(
+                            ring.as_ref(),
+                            &host_name,
+                            started_at.as_deref(),
+                            ended_at.as_deref(),
+                            now_ms,
+                            "native",
+                        )
+                    })
+                    .await
+                    .unwrap_or_else(|error| {
+                        spacedeck::job_diagnostics::TelemetryContext::unavailable("native", error)
+                    });
                 let mut extra: Vec<(String, String)> = vec![
                     ("owner".to_owned(), meta.owner.clone()),
                     ("submitted".to_owned(), meta.submitted_at.clone()),
@@ -3781,6 +4612,7 @@ mod native {
                     status: status
                         .as_ref()
                         .map_or_else(|| "unknown".to_owned(), ToString::to_string),
+                    liveness_error,
                     tag: meta.tag.clone(),
                     manifest: meta.manifest_id.clone(),
                     gang: meta.gang_id.clone(),
@@ -3796,6 +4628,9 @@ mod native {
                     extra,
                     events: outcome.events.events.clone(),
                     events_skipped: outcome.events.skipped,
+                    telemetry_context: Some(telemetry_context),
+                    stderr_tail: outcome.stderr_tail.clone(),
+                    stderr_tail_truncated: outcome.stderr_tail_truncated,
                 })
             })
         }
@@ -3859,7 +4694,22 @@ mod native {
             // client.
             let backend = spacedeck::session::Backend::parse(backend)?;
             let entry = self.inventory.get(host)?;
-            let resolved = self.transport.resolve(entry);
+            if entry.local {
+                return Some(match backend {
+                    spacedeck::session::Backend::Tmux => {
+                        vec![
+                            "tmux".to_owned(),
+                            "attach".to_owned(),
+                            "-t".to_owned(),
+                            session.to_owned(),
+                        ]
+                    }
+                    spacedeck::session::Backend::Zellij => {
+                        vec!["zellij".to_owned(), "attach".to_owned(), session.to_owned()]
+                    }
+                });
+            }
+            let resolved = self.transport.ssh().resolve(entry);
             let local = std::env::var("USER").unwrap_or_default();
             // The user spacedeck itself would connect as, stated only when
             // `ssh` would not arrive at the same one — otherwise the printed
@@ -3872,6 +4722,40 @@ mod native {
                 session,
                 user.as_deref(),
             ))
+        }
+
+        fn attach_argv_async<'a>(
+            &'a self,
+            host: &'a str,
+            session: &'a str,
+            backend: &'a str,
+        ) -> OpsFuture<'a, Result<Option<Vec<String>>, OpsError>> {
+            let Some(entry) = self.inventory.get(host).cloned() else {
+                return Box::pin(async move {
+                    Err(OpsError::not_found(format!(
+                        "{host} is not in the inventory"
+                    )))
+                });
+            };
+            let Some(backend) = spacedeck::session::Backend::parse(backend) else {
+                return Box::pin(async { Ok(None) });
+            };
+            if entry.local {
+                let transport = Arc::clone(&self.transport);
+                let session = session.to_owned();
+                return Box::pin(async move {
+                    spacedeck::session::local_attach_argv(
+                        transport.as_ref(),
+                        &entry,
+                        backend,
+                        &session,
+                    )
+                    .await
+                    .map(Some)
+                    .map_err(|error| OpsError::refused(error.to_string()).on_host(&entry.name))
+                });
+            }
+            Box::pin(async move { Ok(self.attach_argv(host, session, &backend.to_string())) })
         }
 
         fn history(&self) -> OpsFuture<'_, Result<Counted<HistoryRow>, OpsError>> {
@@ -3950,7 +4834,7 @@ mod native {
                 }
                 let prepared = self.prepare_sync(request)?;
                 if request.plan_only {
-                    return self.plan_sync(request, prepared);
+                    return self.plan_sync(request, &prepared);
                 }
                 self.execute_sync(request, prepared).await
             })
@@ -4251,7 +5135,7 @@ mod native {
 
         fn ledger(&self) -> OpsFuture<'_, Result<Counted<LedgerRow>, OpsError>> {
             Box::pin(async move {
-                let Some(ledger) = spacedeck::ledger::Ledger::discover() else {
+                let Some(ledger) = self.ledger.clone() else {
                     return Ok(Counted::default());
                 };
                 let read = self
@@ -4283,14 +5167,23 @@ mod native {
                 // This machine only: probing the fleet is a connection per
                 // host, and the Config view is a description of what was
                 // configured rather than a sweep.
-                Ok(spacedeck::doctor::local_checks(Some(&self.config))
-                    .into_iter()
-                    .map(|check| CheckRow {
-                        name: check.name,
-                        verdict: check.verdict.to_string(),
-                        detail: check.detail,
-                    })
-                    .collect())
+                let stores = spacedeck::doctor::LocalStores {
+                    audit: self.audit.clone(),
+                    usage: self.usage.clone(),
+                    ring: self.ring.clone(),
+                    ledger: self.ledger.clone(),
+                    plans: self.plans.clone(),
+                };
+                Ok(
+                    spacedeck::doctor::local_checks_with_stores(Some(&self.config), &stores)
+                        .into_iter()
+                        .map(|check| CheckRow {
+                            name: check.name,
+                            verdict: check.verdict.to_string(),
+                            detail: check.detail,
+                        })
+                        .collect(),
+                )
             })
         }
 
@@ -4494,7 +5387,7 @@ mod native {
                 return Err(OpsError::from(format!(
                     "could not read {}: {e}; nothing was written",
                     path.display()
-                )))
+                )));
             }
         };
         let header = format!("[hosts.{alias:?}]");
@@ -4557,12 +5450,13 @@ mod native {
     mod tests {
         use super::{
             CancelRequest, CancelSummary, CancelUnreachable, Cancelled, CancelledJob, Inventory,
-            JobHostCache, NativeOps, NativeWatch, NativeWatchStatus, NativeWatchWorker,
-            PreparedResume, PreparedSync, ResumeRequest, SshTransport, SubmitRequest, SyncRequest,
-            MAX_JOB_HOST_CACHE_ENTRIES,
+            JobHostCache, NativeOps, NativePlanBinding, NativeWatch, NativeWatchStatus,
+            NativeWatchWorker, PreparedResume, PreparedSync, ResumeRequest, SubmitRequest,
+            SyncRequest, MAX_JOB_HOST_CACHE_ENTRIES,
         };
         use crate::FleetOps;
         use spacedeck::ssh::SshConfigFile;
+        use spacedeck::ssh::SshTransport;
 
         fn scratch_config(label: &str) -> std::path::PathBuf {
             use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4697,12 +5591,177 @@ command = ["true"]
                 "push".to_owned(),
                 spacedeck::sync::SyncProfile::copy("edge", vec!["/tmp".to_owned()], "/tmp"),
             );
-            let mut ops = NativeOps::new(config, inventory, transport).unwrap();
+            let mut ops = NativeOps::new_with_ledger(config, inventory, transport, None).unwrap();
             ops.plans = Some(spacedeck::plan::PlanStore::at(&state));
             // These tests inspect the adapter's plan and transport boundaries;
             // no audit or operator-state record belongs to their fixture.
             ops.audit = None;
             (ops, state)
+        }
+
+        #[derive(Clone, Default)]
+        struct NativeFleetTransport {
+            calls: std::sync::Arc<std::sync::Mutex<Vec<(String, bool)>>>,
+        }
+
+        impl NativeFleetTransport {
+            fn calls(&self) -> Vec<(String, bool)> {
+                self.calls.lock().unwrap().clone()
+            }
+        }
+
+        impl spacedeck::transport::Transport for NativeFleetTransport {
+            fn exec<'a>(
+                &'a self,
+                host: &'a spacedeck::Host,
+                command: &'a str,
+                _stdin: Option<&'a [u8]>,
+            ) -> spacedeck::transport::BoxFuture<
+                'a,
+                Result<spacedeck::transport::ExecOutcome, spacedeck::transport::TransportError>,
+            > {
+                let host_name = host.name.clone();
+                let telemetry = command.contains("Z3B1X2RlYWRsaW5l");
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((host_name.clone(), telemetry));
+                Box::pin(async move {
+                    let stdout = if telemetry {
+                        "uptime=42\nload=0.1 0.2 0.3\nmem_total=100\nmem_avail=80\n".to_owned()
+                    } else {
+                        let machine_id = if host_name == "native_noid" {
+                            ""
+                        } else {
+                            "native-machine"
+                        };
+                        format!(
+                            "uname=Linux x86_64\nhost={host_name}\nsh=yes\nsetsid=yes\n\
+                             setsid_wait=yes\nbase64=-d\nproc=yes\nmachine_id={machine_id}\n\
+                             boot_id=boot-{host_name}\nhas_python3=yes\npath=/usr/bin:/bin\n\
+                             home=/tmp\n"
+                        )
+                    };
+                    Ok(spacedeck::transport::ExecOutcome {
+                        exit: Some(0),
+                        stdout,
+                        stderr: String::new(),
+                        truncated: false,
+                    })
+                })
+            }
+        }
+
+        fn native_fleet_host(name: &str) -> spacedeck::Host {
+            spacedeck::Host {
+                name: name.to_owned(),
+                addr: format!("{name}.example"),
+                local: false,
+                peer_addr: None,
+                tags: Vec::new(),
+                gpus: 0,
+                slots: 2,
+                slots_explicit: true,
+                strict_gpu: false,
+                path: None,
+                state_root: None,
+                mac: None,
+            }
+        }
+
+        #[test]
+        fn native_local_sessions_use_direct_argv_and_refuse_ssh_shells() {
+            let (config, inventory) =
+                Inventory::from_toml("[hosts.localhost]\nlocal = true\n").unwrap();
+            let transport = spacedeck::HostTransport::from_ssh(SshTransport::from_user_config(
+                "nobody".to_owned(),
+            ));
+            let ops = NativeOps::new_with_ledger(config, inventory, transport, None).unwrap();
+            assert_eq!(ops.ssh_target("localhost"), None);
+            assert_eq!(
+                ops.attach_argv("localhost", "work run", "tmux"),
+                Some(vec![
+                    "tmux".to_owned(),
+                    "attach".to_owned(),
+                    "-t".to_owned(),
+                    "work run".to_owned(),
+                ])
+            );
+        }
+
+        #[tokio::test]
+        async fn native_fleet_uses_shared_core_cache_and_keeps_telemetry_rows() {
+            // NativeOps stores the production routing transport, so this deterministic
+            // seam test uses the exact fleet_samples composition and shared
+            // ContextCache that NativeOps::fleet uses for each refresh.
+            let transport = NativeFleetTransport::default();
+            let contexts = spacedeck::jobs::ContextCache::default();
+            let first_client = spacedeck::jobs::JobClient::with_contexts(
+                &transport,
+                std::sync::Arc::clone(&contexts),
+            );
+            let second_client = spacedeck::jobs::JobClient::with_contexts(&transport, contexts);
+            let sampler = spacedeck::telemetry::Sampler::new(std::time::Duration::from_secs(60));
+            let hosts = [
+                native_fleet_host("native_supported"),
+                native_fleet_host("native_noid"),
+            ];
+
+            let first = spacedeck::ops::fleet_samples(
+                &first_client,
+                &sampler,
+                &hosts,
+                2,
+                std::time::Duration::from_secs(5),
+            )
+            .await;
+            let second = spacedeck::ops::fleet_samples(
+                &second_client,
+                &sampler,
+                &hosts,
+                2,
+                std::time::Duration::from_secs(5),
+            )
+            .await;
+
+            for samples in [&first, &second] {
+                assert_eq!(samples.len(), 2);
+                assert!(samples[0].reachable);
+                assert_eq!(samples[0].load, Some([0.1, 0.2, 0.3]));
+                assert_eq!(samples[0].mem_total_kb, Some(100));
+                assert_eq!(samples[0].mem_available_kb, Some(80));
+                assert_eq!(
+                    samples[0].job_support,
+                    Some(spacedeck::capability::JobSupport::Supported)
+                );
+                assert!(samples[0].job_support_error.is_none());
+                assert!(samples[1].reachable);
+                assert_eq!(
+                    samples[1].job_support,
+                    Some(spacedeck::capability::JobSupport::Unsupported)
+                );
+                assert!(samples[1].job_support_error.is_none());
+            }
+
+            let calls = transport.calls();
+            for host in ["native_supported", "native_noid"] {
+                assert_eq!(
+                    calls
+                        .iter()
+                        .filter(|(called, telemetry)| called == host && *telemetry)
+                        .count(),
+                    1,
+                    "telemetry for {host} must be shared across native refreshes"
+                );
+                assert_eq!(
+                    calls
+                        .iter()
+                        .filter(|(called, telemetry)| called == host && !*telemetry)
+                        .count(),
+                    1,
+                    "measured support for {host} must be shared across native refreshes"
+                );
+            }
         }
 
         #[tokio::test]
@@ -4944,6 +6003,59 @@ command = ["true"]
             )
         }
 
+        #[tokio::test]
+        async fn native_ledger_reads_the_boundary_selected_store() {
+            let (config, inventory) = Inventory::from_toml("[hosts.edge]\n").unwrap();
+            let dir = std::env::temp_dir().join(format!(
+                "spacedeck-tui-native-ledger-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let ledger = spacedeck::ledger::Ledger::at(dir.join("ledger.jsonl"));
+            let now = spacedeck::ring::now_unix_ms();
+            let outcome = spacedeck::schedule::JobOutcome {
+                index: 0,
+                id: spacedeck::job::JobId::parse("sd-01M0Q9KG24AKFRJAP7M14T8P3F").unwrap(),
+                host: "edge".to_owned(),
+                tag: Some("fixture".to_owned()),
+                status: spacedeck::job::JobStatus::Exited(0),
+                slots: 1,
+                placed_at_unix_ms: now.saturating_sub(1_000),
+            };
+            ledger
+                .append(&spacedeck::ledger::LedgerEntry::of(
+                    &outcome,
+                    Some("native-ledger"),
+                    now,
+                ))
+                .unwrap();
+            let mut ops = NativeOps::new_with_ledger(
+                config,
+                inventory,
+                SshTransport::from_user_config("nobody".to_owned()),
+                Some(ledger.clone()),
+            )
+            .unwrap();
+            ops.audit = None;
+            ops.plans = None;
+            ops.ring = None;
+            ops.usage = None;
+
+            let read = ops.ledger().await.unwrap();
+            assert_eq!(read.rows.len(), 1, "{read:?}");
+            assert_eq!(read.rows[0].key, "native-ledger");
+            let checks = ops.checks().await.unwrap();
+            let ledger_check = checks
+                .iter()
+                .find(|check| check.name == "ledger")
+                .expect("selected ledger is checked");
+            assert!(
+                ledger_check.detail.starts_with(&dir.display().to_string()),
+                "{ledger_check:?}"
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
         fn expired_plan(store: &spacedeck::plan::PlanStore, action: &str) -> spacedeck::plan::Plan {
             store
                 .mint(
@@ -4993,10 +6105,11 @@ command = ["true"]
         #[test]
         fn an_empty_inventory_refusal_names_the_next_step() {
             let (config, inventory) = Inventory::from_toml("").unwrap();
-            let Err(message) = NativeOps::new(
+            let Err(message) = NativeOps::new_with_ledger(
                 config,
                 inventory,
                 SshTransport::new(SshConfigFile::default(), "nobody".to_owned()),
+                None,
             ) else {
                 panic!("an empty inventory started a cockpit");
             };
@@ -5008,7 +6121,7 @@ command = ["true"]
         async fn native_expired_plans_refuse_submit_resume_and_sync_before_transport() {
             let (ops, state) = native_plan_ops("expiry");
             let store = ops.plans.clone().unwrap();
-            let opened = ops.transport.connections_opened();
+            let opened = ops.transport.ssh().connections_opened();
 
             let submit_plan = expired_plan(&store, "submit");
             let mut submit = SubmitRequest::text(PLAN_MANIFEST, "");
@@ -5043,14 +6156,16 @@ command = ["true"]
                     manifest,
                     planned,
                     existing: Vec::new(),
+                    liveness_errors: std::collections::BTreeMap::new(),
                     remaining: Vec::new(),
-                    hosts: Vec::new(),
+                    hosts: ops.hosts.clone(),
                     host_sets: std::collections::BTreeMap::new(),
                     max_parallel: 1,
                     unread_excluded: Vec::new(),
                 },
                 search_expression: "edge".to_owned(),
                 names: vec!["edge".to_owned()],
+                jobs: Vec::new(),
                 summary: "native plan fixture".to_owned(),
             };
             let error = ops.execute_resume(prepared).await.unwrap_err();
@@ -5058,7 +6173,7 @@ command = ["true"]
             assert!(error.message.contains("expired"), "{error}");
 
             assert_eq!(
-                ops.transport.connections_opened(),
+                ops.transport.ssh().connections_opened(),
                 opened,
                 "an expired confirmation must stop before transport work"
             );
@@ -5087,6 +6202,8 @@ command = ["true"]
             assert_eq!(plan.request.plan_only, request.plan_only);
             assert_eq!(plan.request.plan_token, request.plan_token);
             assert!(plan.request.content_identity.is_some());
+            assert!(plan.summary.contains("command:"), "{}", plan.summary);
+            assert!(plan.jobs.as_ref().is_some_and(|jobs| !jobs.is_empty()));
 
             // The confirmation carries the digest captured by preparation.
             // Re-reading a changed allowed file must refuse before consuming
@@ -5106,7 +6223,7 @@ command = ["true"]
                 .unwrap()
                 .peek(&token, spacedeck::plan::now_secs())
                 .is_ok());
-            assert_eq!(ops.transport.connections_opened(), 0);
+            assert_eq!(ops.transport.ssh().connections_opened(), 0);
             let _ = std::fs::remove_dir_all(state);
         }
 
@@ -5186,7 +6303,7 @@ command = ["true"]
             );
             assert!(error.message.contains("no claim was attempted"), "{error}");
             assert_eq!(
-                ops.transport.connections_opened(),
+                ops.transport.ssh().connections_opened(),
                 0,
                 "a refused token claim must not open a connection or launch anything"
             );
@@ -5236,11 +6353,7 @@ command = ["true"]
             let _ = std::fs::remove_dir_all(state);
         }
 
-        #[tokio::test]
-        async fn native_resume_and_sync_duplicate_confirmations_are_refused() {
-            let (ops, state) = native_plan_ops("duplicate-empty");
-            let store = ops.plans.clone().unwrap();
-            let now = spacedeck::plan::now_secs();
+        async fn assert_duplicate_resume(ops: &NativeOps) {
             let manifest = spacedeck::manifest::Manifest::from_toml(PLAN_MANIFEST).unwrap();
             let planned = manifest.expand(16).unwrap();
             let make_resume = |token: String| PreparedResume {
@@ -5255,6 +6368,7 @@ command = ["true"]
                     manifest: manifest.clone(),
                     planned: planned.clone(),
                     existing: Vec::new(),
+                    liveness_errors: std::collections::BTreeMap::new(),
                     remaining: Vec::new(),
                     hosts: Vec::new(),
                     host_sets: std::collections::BTreeMap::new(),
@@ -5263,16 +6377,24 @@ command = ["true"]
                 },
                 search_expression: "edge".to_owned(),
                 names: vec!["edge".to_owned()],
+                jobs: Vec::new(),
                 summary: "native plan fixture".to_owned(),
             };
-            let resume_token = store
-                .mint(
-                    "resume",
-                    "native plan fixture",
-                    &["edge".to_owned()],
-                    serde_json::Value::Null,
-                    spacedeck::plan::DEFAULT_TTL_SECS,
-                    now,
+            let resume_prepared = make_resume(String::new());
+            let resume_payload = ops
+                .resume_approval_payload(&resume_prepared.request, &resume_prepared)
+                .unwrap();
+            let resume_token = ops
+                .make_bound_plan(
+                    &NativePlanBinding {
+                        action: "resume".to_owned(),
+                        summary: "native plan fixture".to_owned(),
+                        on: "edge".to_owned(),
+                        argv: vec!["native-plan".to_owned()],
+                        hosts: vec!["edge".to_owned()],
+                        payload: resume_payload,
+                    },
+                    resume_prepared.request.clone(),
                 )
                 .unwrap()
                 .token;
@@ -5287,13 +6409,16 @@ command = ["true"]
                 .await
                 .unwrap_err();
             assert_eq!(error.kind, super::super::OpsErrorKind::Refused);
+        }
 
+        async fn assert_duplicate_sync(ops: &NativeOps) {
             let profile = ops.config.sync.get("push").unwrap().clone();
             let make_sync = || PreparedSync {
                 profile: profile.clone(),
                 expression: "edge".to_owned(),
                 hosts: Vec::new(),
                 names: Vec::new(),
+                transfers: Vec::new(),
                 summary: "native plan fixture".to_owned(),
             };
             let make_sync_request = |token: String| SyncRequest {
@@ -5302,14 +6427,22 @@ command = ["true"]
                 plan_only: false,
                 plan_token: Some(token),
             };
-            let sync_token = store
-                .mint(
-                    "sync",
-                    "native plan fixture",
-                    &["edge".to_owned()],
-                    serde_json::Value::Null,
-                    spacedeck::plan::DEFAULT_TTL_SECS,
-                    now,
+            let sync_prepared = make_sync();
+            let sync_request = SyncRequest::new("push");
+            let sync_payload = ops
+                .sync_approval_payload(&sync_request, &sync_prepared)
+                .unwrap();
+            let sync_token = ops
+                .make_bound_plan(
+                    &NativePlanBinding {
+                        action: "sync".to_owned(),
+                        summary: "native plan fixture".to_owned(),
+                        on: "edge".to_owned(),
+                        argv: vec!["push".to_owned()],
+                        hosts: Vec::new(),
+                        payload: sync_payload,
+                    },
+                    sync_request,
                 )
                 .unwrap()
                 .token;
@@ -5324,7 +6457,14 @@ command = ["true"]
                 .await
                 .unwrap_err();
             assert_eq!(error.kind, super::super::OpsErrorKind::Refused);
-            assert_eq!(ops.transport.connections_opened(), 0);
+        }
+
+        #[tokio::test]
+        async fn native_resume_and_sync_duplicate_confirmations_are_refused() {
+            let (ops, state) = native_plan_ops("duplicate-empty");
+            assert_duplicate_resume(&ops).await;
+            assert_duplicate_sync(&ops).await;
+            assert_eq!(ops.transport.ssh().connections_opened(), 0);
             let _ = std::fs::remove_dir_all(state);
         }
 
@@ -5388,10 +6528,11 @@ max_concurrent = 2
 ",
             )
             .unwrap();
-            let ops = NativeOps::new(
+            let ops = NativeOps::new_with_ledger(
                 config,
                 inventory,
                 SshTransport::from_user_config("nobody".to_owned()),
+                None,
             )
             .unwrap();
             let current = Arc::new(AtomicUsize::new(0));
@@ -5430,7 +6571,7 @@ tags = ["no-exec"]
             // No connection is opened by construction, and none should be
             // opened by the calls below — the refusals happen first.
             let transport = SshTransport::from_user_config("nobody".to_owned());
-            NativeOps::new(config, inventory, transport).unwrap()
+            NativeOps::new_with_ledger(config, inventory, transport, None).unwrap()
         }
 
         #[test]
@@ -5473,16 +6614,48 @@ tags = ["no-exec"]
             );
         }
 
+        async fn wait_for_pid_file(path: &std::path::Path) -> u32 {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !path.exists() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "native watch did not start its transfer"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            std::fs::read_to_string(path)
+                .unwrap()
+                .trim()
+                .parse::<u32>()
+                .unwrap()
+        }
+
+        async fn wait_for_pid_exit(pid: u32) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .status()
+                .is_ok_and(|status| status.success())
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "native watch stop returned while its transfer was still alive"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
+
         #[tokio::test]
         async fn stopping_a_native_sync_watch_reaps_its_active_transfer() {
             use std::sync::Arc;
             use std::time::{Duration, Instant};
 
             let (config, inventory) = Inventory::from_toml("[hosts.edge]\n").unwrap();
-            let ops = NativeOps::new(
+            let ops = NativeOps::new_with_ledger(
                 config,
                 inventory,
                 SshTransport::from_user_config("nobody".to_owned()),
+                None,
             )
             .unwrap();
             let operation_id = "native-watch-cancel".to_owned();
@@ -5511,6 +6684,8 @@ tags = ["no-exec"]
                 argv: vec!["sh".to_owned(), "-c".to_owned(), command],
                 destination: String::new(),
                 destination_is_remote: true,
+                mkpath: false,
+                local: None,
             };
             let profile = spacedeck::sync::SyncProfile::copy(
                 "@all",
@@ -5544,15 +6719,7 @@ tags = ["no-exec"]
                 None,
             );
 
-            let started_deadline = Instant::now() + Duration::from_secs(2);
-            while !pid_file.exists() {
-                assert!(
-                    Instant::now() < started_deadline,
-                    "native watch did not start its transfer"
-                );
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            let pid = std::fs::read_to_string(&pid_file).unwrap();
+            let pid = wait_for_pid_file(&pid_file).await;
             let stop = ops
                 .watch_stop(&super::WatchControlRequest {
                     operation_id,
@@ -5562,19 +6729,7 @@ tags = ["no-exec"]
                 .unwrap();
             assert_eq!(stop.lifecycle, super::WatchLifecycle::Detached);
 
-            let pid = pid.trim().parse::<u32>().unwrap();
-            let reap_deadline = Instant::now() + Duration::from_secs(3);
-            while std::process::Command::new("kill")
-                .args(["-0", &pid.to_string()])
-                .status()
-                .is_ok_and(|status| status.success())
-            {
-                assert!(
-                    Instant::now() < reap_deadline,
-                    "native watch stop returned while its transfer was still alive"
-                );
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+            wait_for_pid_exit(pid).await;
             let _ = std::fs::remove_dir_all(dir);
         }
 
@@ -5584,10 +6739,11 @@ tags = ["no-exec"]
             use std::time::{Duration, Instant};
 
             let (config, inventory) = Inventory::from_toml("[hosts.edge]\n").unwrap();
-            let ops = NativeOps::new(
+            let ops = NativeOps::new_with_ledger(
                 config,
                 inventory,
                 SshTransport::from_user_config("nobody".to_owned()),
+                None,
             )
             .unwrap();
             let snapshot = super::GangWatchSnapshot {
@@ -5699,7 +6855,14 @@ mod tests {
         source[trait_start..trait_end]
             .split("\n    fn ")
             .skip(1)
-            .filter(|method| method.contains("OpsError::unsupported("))
+            .filter(|method| {
+                method.contains("OpsError::unsupported(")
+                    // Explicit browser values are a separate capability. The
+                    // native backend deliberately keeps the name-only path,
+                    // so these defaults are not part of its refusal census.
+                    && !method.starts_with("run_with_explicit_environment")
+                    && !method.starts_with("confirm_run_with_explicit_environment")
+            })
             .map(|method| {
                 method
                     .split(['<', '('])

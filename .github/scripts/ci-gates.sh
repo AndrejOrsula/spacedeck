@@ -105,6 +105,7 @@ plant_state_sentinels() {
     mkdir -p "$CI_STATE_DIR/spacedeck"
     : > "$CI_STATE_DIR/spacedeck/audit.jsonl"
     : > "$CI_STATE_DIR/spacedeck/usage.tsv"
+    : > "$CI_STATE_DIR/spacedeck/ledger.jsonl"
     export XDG_STATE_HOME="$CI_STATE_DIR"
 }
 
@@ -112,7 +113,8 @@ check_state_sentinels() {
     local status=0
     local file
 
-    for file in "$XDG_STATE_HOME"/spacedeck/audit.jsonl "$XDG_STATE_HOME"/spacedeck/usage.tsv; do
+    for file in "$XDG_STATE_HOME"/spacedeck/audit.jsonl "$XDG_STATE_HOME"/spacedeck/usage.tsv \
+        "$XDG_STATE_HOME"/spacedeck/ledger.jsonl; do
         if [[ ! -f "$file" ]]; then
             printf 'state sentinel disappeared: %s\n' "$file" >&2
             status=1
@@ -126,15 +128,20 @@ check_state_sentinels() {
     if (( status != 0 )); then
         return "$status"
     fi
-    printf 'audit and usage state sentinels untouched\n'
+    printf 'audit, usage and ledger state sentinels untouched\n'
 }
 
 run_native_gate() {
+    python3 -B -m unittest discover -s .github/scripts/tests
     cargo fmt --all --check
+    cargo test -p spacedeck_core --no-default-features --no-run --locked
     cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
     plant_state_sentinels
-    cargo test --workspace --all-features --locked
+    # Successful fixtures may diagnose unavailable prerequisites before returning.
+    # Keep those diagnostics visible; a green aggregate is not runtime evidence
+    # for a fixture whose prerequisite was absent.
+    cargo test --workspace --all-features --locked -- --show-output
     check_state_sentinels
 
     RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked

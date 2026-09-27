@@ -541,6 +541,95 @@ fn gate_debug_does_not_expose_private_material_or_bearer_token() {
     assert!(!debug.contains("fixture-private"));
 }
 
+#[test]
+fn approval_error_display_never_echoes_bearer_tokens() {
+    let sentinel = "plan-display-sentinel-token";
+    let plan_errors = [
+        PlanError::Unknown {
+            token: sentinel.to_owned(),
+        },
+        PlanError::Expired {
+            token: sentinel.to_owned(),
+        },
+        PlanError::WrongAction {
+            token: sentinel.to_owned(),
+            minted_for: "run".to_owned(),
+            offered_for: "submit".to_owned(),
+        },
+        PlanError::Unsupported {
+            token: sentinel.to_owned(),
+            format: "legacy".to_owned(),
+        },
+        PlanError::BindingMismatch {
+            token: sentinel.to_owned(),
+            approved: 3,
+            asked: 2,
+            difference: "the public request differs".to_owned(),
+        },
+    ];
+    for error in plan_errors {
+        let display = error.to_string();
+        assert!(!display.contains(sentinel), "{display}");
+    }
+
+    let gate_errors = [
+        GateError::WrongCall {
+            token: sentinel.to_owned(),
+            action: "run".to_owned(),
+            approved: 3,
+            asked: 2,
+            difference: "the public request differs".to_owned(),
+        },
+        GateError::PlanOnlyToken {
+            token: sentinel.to_owned(),
+        },
+    ];
+    for error in gate_errors {
+        let display = error.to_string();
+        assert!(!display.contains(sentinel), "{display}");
+    }
+
+    let store = store("display-plan-only-live");
+    let hosts = vec!["queue1".to_owned()];
+    let payload = serde_json::json!({"command": ["true"]});
+    let planned = gate(
+        &hosts,
+        None,
+        "queue1",
+        vec!["true".to_owned()],
+        payload.clone(),
+    )
+    .force_plan();
+    let Gated::Confirm { plan, .. } = plan::check(&store, &planned, 10, 1_000).unwrap() else {
+        panic!("explicit plan-only mode must mint a plan");
+    };
+    let token = plan.token.clone();
+    let preview_again = gate(
+        &hosts,
+        Some(&token),
+        "queue1",
+        vec!["true".to_owned()],
+        payload.clone(),
+    )
+    .force_plan();
+    let error = plan::check(&store, &preview_again, 10, 1_001).unwrap_err();
+    let display = error.to_string();
+    assert!(!display.contains(&token), "{display}");
+    assert!(store.peek(&token, 1_001).is_ok());
+
+    let confirmed = gate(
+        &hosts,
+        Some(&token),
+        "queue1",
+        vec!["true".to_owned()],
+        payload,
+    );
+    assert!(matches!(
+        plan::check(&store, &confirmed, 10, 1_001),
+        Ok(Gated::Proceed { entry: Some(_) })
+    ));
+}
+
 #[cfg(unix)]
 #[test]
 fn a_fifo_plan_record_cannot_pin_a_state_reader() {

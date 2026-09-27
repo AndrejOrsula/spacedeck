@@ -479,6 +479,13 @@ pub struct HostSpec {
     /// (`n[1-3].lab`, not `[1-3].lab`).
     #[serde(default)]
     pub addr: Option<String>,
+    /// Execute on this client account instead of opening SSH.
+    ///
+    /// A local host keeps its inventory name as the address-shaped projection
+    /// used by older SSH records and by shared contracts. That value is a
+    /// placeholder for local routing, never an SSH endpoint.
+    #[serde(default)]
+    pub local: bool,
     /// How other targets reach the host for gang rendezvous.
     ///
     /// The target address can differ from the client's address. IPv6 literals
@@ -518,6 +525,20 @@ pub struct HostSpec {
     pub state_root: Option<String>,
 }
 
+/// Non-probing identity of the account and kernel hosting a local backend.
+///
+/// Transport supplies this value from its native backend as JSON. Keeping the
+/// model here makes approval and submission contracts available to WASM
+/// consumers without exposing OS calls to the shared crate.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalIdentity {
+    /// Effective user ID of the process running the local backend.
+    pub uid: u32,
+    /// Kernel hostname of the local machine.
+    pub hostname: String,
+}
+
 /// One concrete host, after pattern expansion.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Host {
@@ -525,6 +546,8 @@ pub struct Host {
     pub name: String,
     /// How this client connects.
     pub addr: String,
+    /// Whether this host executes through the local account.
+    pub local: bool,
     /// How other targets connect, when it differs.
     pub peer_addr: Option<String>,
     /// Labels.
@@ -533,6 +556,8 @@ pub struct Host {
     pub gpus: u32,
     /// Schedulable slots.
     pub slots: u32,
+    /// Whether `slots` was explicitly configured rather than derived from GPUs.
+    pub slots_explicit: bool,
     /// Whether a foreign GPU process blocks placement.
     pub strict_gpu: bool,
     /// Payload PATH, when set.
@@ -673,6 +698,14 @@ pub enum InventoryError {
         /// The refused value.
         value: String,
     },
+    /// A local host cannot also configure an explicit SSH address.
+    #[error(
+        "[hosts.{pattern:?}] local = true cannot be combined with an explicit addr; omit addr for local hosts"
+    )]
+    LocalWithAddress {
+        /// The host pattern.
+        pattern: String,
+    },
     /// An `addr` or `peer_addr` written in brackets that is not an IPv6
     /// literal.
     ///
@@ -734,6 +767,11 @@ impl Inventory {
 
         for (pattern, spec) in &config.hosts {
             let names = expand_rangeset(pattern)?;
+            if spec.local && spec.addr.is_some() {
+                return Err(InventoryError::LocalWithAddress {
+                    pattern: pattern.clone(),
+                });
+            }
             if spec.mac.is_some() && names.len() > 1 {
                 return Err(InventoryError::MacOnPattern {
                     pattern: pattern.clone(),
@@ -789,10 +827,12 @@ impl Inventory {
                 hosts.push(Host {
                     name,
                     addr,
+                    local: spec.local,
                     peer_addr: peer,
                     tags: spec.tags.clone(),
                     gpus,
                     slots,
+                    slots_explicit: spec.slots.is_some(),
                     strict_gpu: spec.strict_gpu,
                     path: spec.path.clone(),
                     state_root: spec
@@ -1163,6 +1203,7 @@ mod tests {
     }
 
     /// A substituted value is data, not template.
+    #[cfg(feature = "system")]
     #[test]
     fn a_hook_value_containing_a_placeholder_is_not_expanded_again() {
         let vars = [("host", "edge"), ("tag", "{status}"), ("status", "exited")];
@@ -1234,6 +1275,43 @@ work = ["edge"]
     fn a_host_without_an_address_addresses_itself_by_name() {
         let inv = sample();
         assert_eq!(inv.get("hpc1-cluster").unwrap().addr, "hpc1-cluster");
+    }
+
+    #[test]
+    fn local_hosts_parse_with_a_false_default_and_an_alias_placeholder() {
+        let (config, inv) =
+            Inventory::from_toml("[hosts.remote]\n[hosts.local]\nlocal = true\n").unwrap();
+        assert!(!config.hosts["remote"].local);
+        assert!(config.hosts["local"].local);
+        let host = inv.get("local").unwrap();
+        assert!(host.local);
+        assert_eq!(host.addr, "local");
+    }
+
+    #[test]
+    fn local_hosts_reject_an_explicit_address() {
+        let error = Inventory::from_toml("[hosts.local]\nlocal = true\naddr = \"127.0.0.1\"\n")
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            InventoryError::LocalWithAddress { ref pattern } if pattern == "local"
+        ));
+        assert!(error.to_string().contains("explicit addr"));
+    }
+
+    #[test]
+    fn local_identity_is_a_wire_safe_typed_value() {
+        let identity = LocalIdentity {
+            uid: 1001,
+            hostname: "edge".to_owned(),
+        };
+        let value = serde_json::to_value(&identity).unwrap();
+        assert_eq!(value["uid"], 1001);
+        assert_eq!(value["hostname"], "edge");
+        assert_eq!(
+            serde_json::from_value::<LocalIdentity>(value).unwrap(),
+            identity
+        );
     }
 
     #[test]
@@ -1349,11 +1427,28 @@ addr = "queue[1-2].net"
     }
 
     #[test]
+    fn explicit_slots_equal_to_gpu_count_keep_their_provenance() {
+        let text = "[hosts.edge]\ngpus = 2\nslots = 2\n";
+        let inv = Inventory::from_toml(text).unwrap().1;
+        let host = inv.get("edge").unwrap();
+        assert_eq!(host.slots, 2);
+        assert!(host.slots_explicit);
+    }
+
+    #[test]
+    fn derived_slots_are_not_marked_explicit() {
+        let inv = sample();
+        assert!(!inv.get("edge").unwrap().slots_explicit);
+    }
+
+    #[test]
     fn a_gpu_less_host_is_first_class_with_plain_concurrency_slots() {
         let inv = sample();
         let nas = inv.get("nas").unwrap();
         assert_eq!(nas.gpus, 0);
         assert_eq!(nas.slots, 2);
+        assert!(nas.slots_explicit);
+        assert!(!inv.get("hpc1-cluster").unwrap().slots_explicit);
     }
 
     #[test]

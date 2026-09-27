@@ -48,8 +48,8 @@ This table covers API routes registered with a literal path and a named function
 | `GET` | `/api/v1/doctor` | `doctor` | Why this machine cannot do what it is being asked to do. |
 | `GET` | `/api/v1/events` | `events` | The event stream the cockpit subscribes to. |
 | `POST` | `/api/v1/fetch` | `fetch` | Bring a path back from each host, without a profile. |
-| `GET` | `/api/v1/fleet` | `fleet` | A telemetry sweep of a host set: reachability, load, memory, disk and GPUs. |
-| `GET` | `/api/v1/free` | `free` | Free capacity per host: a lease fact, not a telemetry one. |
+| `GET` | `/api/v1/fleet` | `fleet` | A telemetry sweep of a host set: reachability, load, memory, disk, GPUs and measured detached-job support and the fresh GPU-recovery capacity policy. Each GPU keeps an optional wire memory marker (`supported`, `unsupported` or `unknown`); human output renders the exact unsupported pair as `n/a` and malformed or mixed readings as `unknown`. A reachable row preserves the recovery state and warning beside its configured slots. |
+| `GET` | `/api/v1/free` | `free` | Free capacity per host: a lease fact, with the effective capacity policy carried beside it when the host answered. A failed recovery probe remains a normal candidate with an `unknown` policy; only an occupancy transport failure becomes an unreachable row. |
 | `GET` | `/api/v1/gpus/idle` | `gpus_idle` | The cards the telemetry ring saw idle for a whole window. |
 | `GET` | `/api/v1/history` | `history` | What was run against this fleet, newest first. |
 | `GET` | `/api/v1/hosts/{host}` | `host_detail` | What the capability probe says about one host. |
@@ -85,7 +85,7 @@ A route reads only the keys listed for it and refuses any other with 400 and `in
 | `GET` | `/api/v1/doctor` | `probe` | no | Probe every host as well, one connection each. Defaults to true. |
 | `GET` | `/api/v1/fleet` | `hosts` (or `on`) | no | Host-set expression to sweep. Defaults to `@all`. |
 | `GET` | `/api/v1/free` | `hosts` (or `on`) | no | Host-set expression to read. Defaults to `@all`. |
-| `GET` | `/api/v1/free` | `require` | no | Tags every free-slot candidate must carry, comma-separated (`gpu,fast`). |
+| `GET` | `/api/v1/free` | `require` | no | Tags every free-slot candidate must carry. Each value may be comma-separated (`gpu,fast`), and repeated `require` keys are merged. |
 | `GET` | `/api/v1/free` | `min_free_mem_mb` | no | Minimum free memory, in MiB, for every free-slot candidate. |
 | `GET` | `/api/v1/gpus/idle` | `hosts` (or `on`) | no | Host-set expression to read. Defaults to `@all`. |
 | `GET` | `/api/v1/gpus/idle` | `window` | no | How far back to look, such as `30m` or `2h`. Defaults to `1h`. |

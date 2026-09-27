@@ -28,7 +28,7 @@ doc = true
 # depends on `spacedeck_cli` — but with a version requirement even so: a
 # path-only dependency is a wildcard, and `cargo deny` refuses those because a
 # wildcard is a dependency nobody has decided the bounds of.
-spacedeck_cli = { path = "../spacedeck_cli", version = "0.1.0" }
+spacedeck_cli = { path = "../spacedeck_cli", version = "0.2.0" }
 
 # The configuration reference serialises `Config::default()` rather than
 # transcribing the numbers, so it needs the type itself. Types only — the
@@ -52,7 +52,7 @@ spacedeck = { workspace = true }
 # on every build of this crate. The version requirement is here for the same
 # reason as `spacedeck_cli`'s above: a path-only dependency is a wildcard and
 # `cargo deny` refuses those.
-spacedeck_server = { path = "../spacedeck_server", version = "0.1.0", default-features = false, features = [
+spacedeck_server = { path = "../spacedeck_server", version = "0.2.0", default-features = false, features = [
     "mcp",
 ] }
 # Reading the `schemars`-derived argument schemas out of that manifest.

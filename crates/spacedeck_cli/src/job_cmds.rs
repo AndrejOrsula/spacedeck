@@ -15,6 +15,7 @@ use spacedeck::jobs::{
     CancelOutcome, JobClient, JobClientError, LogFollowEnd, LogFollowRecord, LogFollowReport,
 };
 use spacedeck::manifest::{Command as ManifestCommand, Manifest};
+use spacedeck::recovery::CapacityPolicy;
 use spacedeck::schedule::{self, DrainObserver, JobOutcome};
 use spacedeck::Host;
 
@@ -273,7 +274,14 @@ fn classify_sync(error: &spacedeck::sync::SyncError) -> CliError {
         | E::DeleteIntoSharedPath { .. }
         | E::FetchIntoSharedPath { .. }
         | E::UnsafeRemotePath { .. }
-        | E::EmptyCommand { .. } => CliError::usage(message),
+        | E::MkpathNamedUserTilde { .. }
+        | E::MkpathRsyncPathOverride { .. }
+        | E::MkpathInvalidDestination { .. }
+        | E::RsyncArgsOptionTerminator { .. }
+        | E::LocalPathInvalid { .. }
+        | E::LocalPathOverlap { .. }
+        | E::LocalPathResolution { .. }
+        | E::EmptyCommand { .. } => CliError::usage(message).with_code(ErrorCode::InvalidArguments),
         E::NotRunnable { .. }
         | E::DestinationCreate { .. }
         | E::Cancelled { .. }
@@ -727,7 +735,7 @@ fn resolve_prefix_matches(
         ..spacedeck::ops::JobLookupEvidence::default()
     };
 
-    let mut matches: Vec<(String, JobId, JobStatus)> = Vec::new();
+    let mut matches: Vec<(String, JobId, JobStatus, Option<String>)> = Vec::new();
     for (host, report) in hosts.iter().zip(reports) {
         let report = match report {
             Ok(report) => {
@@ -750,6 +758,7 @@ fn resolve_prefix_matches(
                     host.name.clone(),
                     observation.id.clone(),
                     observation.reconcile(&report.boot_id),
+                    observation.liveness_error.clone(),
                 ));
             }
         }
@@ -778,7 +787,7 @@ fn resolve_prefix_matches(
             "no job on {scope_expression} has an id starting {JOB_ID_PREFIX}{prefix}"
         ))),
         1 => {
-            let (host, id, _) = matches.remove(0);
+            let (host, id, _, _) = matches.remove(0);
             // On stderr, and only for a person: a machine reader gets the
             // whole id in the result and has no use for this, while a person
             // is about to see an id they did not type and should be told it
@@ -840,7 +849,7 @@ fn truncate_lookup_failure_message(message: &mut String) -> bool {
 /// one over a fifty-point sweep matches fifty jobs — a screen of them buries
 /// the sentence saying what to do about it. The first few are enough to see
 /// which character would tell them apart.
-fn ambiguous(prefix: &str, matches: &[(String, JobId, JobStatus)]) -> String {
+fn ambiguous(prefix: &str, matches: &[(String, JobId, JobStatus, Option<String>)]) -> String {
     use std::fmt::Write as _;
 
     /// How many candidates are worth showing before the count says the rest.
@@ -849,12 +858,15 @@ fn ambiguous(prefix: &str, matches: &[(String, JobId, JobStatus)]) -> String {
     let width = matches
         .iter()
         .take(SHOWN)
-        .map(|(host, _, _)| host.len())
+        .map(|(host, _, _, _)| host.len())
         .max()
         .unwrap_or(0);
     let mut message = format!("{JOB_ID_PREFIX}{prefix} names {} jobs:", matches.len());
-    for (host, id, status) in matches.iter().take(SHOWN) {
-        let _ = write!(message, "\n  {id}  {host:<width$}  {status}");
+    for (host, id, status, liveness_error) in matches.iter().take(SHOWN) {
+        let diagnostic = liveness_error.as_deref().map_or_else(String::new, |error| {
+            format!("  [liveness unknown: {error}]")
+        });
+        let _ = write!(message, "\n  {id}  {host:<width$}  {status}{diagnostic}");
     }
     if let Some(rest) = matches.len().checked_sub(SHOWN).filter(|n| *n > 0) {
         let _ = write!(message, "\n  ...and {rest} more");
@@ -1078,7 +1090,7 @@ impl DrainObserver for Printer {
                 })
             );
         } else {
-            println!(
+            eprintln!(
                 "placed  {}  {}  {}",
                 outcome.id,
                 outcome.host,
@@ -1101,7 +1113,7 @@ impl DrainObserver for Printer {
                 })
             );
         } else {
-            println!(
+            eprintln!(
                 "done    {}  {}  {}",
                 outcome.id, outcome.host, outcome.status
             );
@@ -1110,14 +1122,16 @@ impl DrainObserver for Printer {
 }
 
 /// The observer a drain gets: the printer, wrapped by the core recorder that
-/// writes the ledger line and fires `job_done`.
+/// writes the explicitly selected ledger and fires `job_done`.
 fn recorder<'a>(
     printer: &'a Printer,
+    ledger: Option<spacedeck::ledger::Ledger>,
     manifest: &str,
     config: &spacedeck::Config,
     warn: &'a (dyn Fn(&str) + Send + Sync),
 ) -> spacedeck::schedule::Recorder<'a> {
     spacedeck::schedule::Recorder::for_manifest(manifest)
+        .with_ledger(ledger)
         .with_job_done(config.hooks.job_done.clone())
         .with_inner(printer)
         .reporting_to(warn)
@@ -1208,6 +1222,7 @@ pub async fn submit(
         hosts_for,
         config,
         inventory,
+        ledger: spacedeck::ledger::Ledger::discover(),
     };
 
     match &prepared {
@@ -1238,12 +1253,12 @@ async fn plan_submission(
                 &prepared.hosts,
                 &prepared.expression,
                 config,
-            );
+            )?;
         }
         spacedeck::schedule::PreparedSubmission::Gang(prepared) => {
             let transport = crate::transport_for(cli)?;
             let client = JobClient::new(&transport);
-            let (candidates, unreachable) =
+            let (candidates, unreachable, capacity_policies) =
                 gang_candidates(&client, &prepared.hosts, config.defaults.max_concurrent).await;
             let constrained = |expression: &str, host: &Host| {
                 prepared
@@ -1263,7 +1278,14 @@ async fn plan_submission(
                     admission_failure(&error.to_string(), &unreachable, prepared.hosts.len())
                 })?;
             warn_about_unreachable(cli, &unreachable);
-            show_admission(cli, &prepared.manifest, &prepared.plan, &admission);
+            show_admission(
+                cli,
+                &prepared.manifest,
+                &prepared.plan,
+                &admission,
+                Some(&capacity_policies),
+                true,
+            )?;
         }
     }
     Ok(())
@@ -1371,6 +1393,7 @@ async fn drain_matrix(
     };
     let observer = recorder(
         &printer,
+        context.ledger.clone(),
         &prepared.manifest.manifest.name,
         context.config,
         &warn_to_stderr,
@@ -1482,6 +1505,7 @@ async fn submit_matrix_at_authority(
     };
     let observer = recorder(
         &printer,
+        context.ledger.clone(),
         &prepared.manifest.manifest.name,
         context.config,
         &warn_to_stderr,
@@ -1612,7 +1636,7 @@ async fn after_the_drain(
         // job reaches a terminal state, and this path returns with the queue
         // live, so it cannot fire here — but a manifest that declares one was
         // written by somebody expecting their results to be fetched.
-        println!(
+        eprintln!(
             "  sync_after ({}) runs when the queue finishes: `submit --drain`, or `resume`",
             hooks.join(", ")
         );
@@ -1757,7 +1781,9 @@ async fn finish_gang_submission(
         &prepared.manifest,
         &prepared.plan,
         &report.admission,
-    );
+        None,
+        false,
+    )?;
     warn_prune_failures(&report.prune_failed);
 
     if context.cli.json {
@@ -1781,13 +1807,15 @@ async fn finish_gang_submission(
             })
         );
     } else {
+        // The rank rows are the gang's only human result; the supervision
+        // warning below is guidance for what to do next.
         for (rank, host, id) in &report.launched {
             println!("placed  rank {rank}  {host}  {id}");
         }
         if prepared.plan.on_worker_exit == spacedeck::gang::OnWorkerExit::Kill
             && !context.args.drain
         {
-            println!(
+            eprintln!(
                 "warning: on_worker_exit = \"kill\" needs a live client to enforce it. \
                  This gang is unsupervised until someone runs `spacedeck watch {}`.",
                 prepared.manifest.manifest.name
@@ -1883,10 +1911,9 @@ fn interrupted(cli: &crate::Cli, verb: &str, printer: &Printer, manifest: &str) 
             })
         );
     } else {
-        println!(
-            "interrupted: {placed} job(s) were placed and are still running; \
-             `spacedeck resume {manifest}` picks the queue up"
-        );
+        // The count is the returned outcome; the resume command is guidance.
+        println!("interrupted: {placed} job(s) were placed and are still running");
+        eprintln!("  `spacedeck resume {manifest}` picks the queue up");
     }
     ExitCode::Cancelled
 }
@@ -1910,9 +1937,10 @@ fn submit_options(
         sampler: Some(std::sync::Arc::new(
             spacedeck::telemetry::Sampler::new(config.defaults.sampler_ttl)
                 .with_deadline(config.defaults.telemetry_timeout)
-                .with_ring(spacedeck::ring::Ring::discover(
-                    config.defaults.ring_samples,
-                ))
+                .with_ring(
+                    spacedeck::ring::Ring::discover(config.defaults.ring_samples)
+                        .map(|ring| ring.with_sampled_by("cli")),
+                )
                 .with_blocking_admission(crate::blocking_reads().clone()),
         )),
     }
@@ -1962,13 +1990,19 @@ fn report_idempotent(cli: &crate::Cli, token: &str, owner: &str) {
 ///
 /// Its own function only because `resume` reached the line limit; the listing
 /// is what makes a resume readable — it says what it is *not* going to do.
-fn print_already_placed(existing: &[(String, spacedeck::job::JobMeta, spacedeck::job::JobStatus)]) {
+fn print_already_placed(
+    existing: &[(String, spacedeck::job::JobMeta, spacedeck::job::JobStatus)],
+    liveness_errors: &std::collections::BTreeMap<(String, JobId), String>,
+) {
     for (host, meta, status) in existing {
         println!(
             "  have  {}  {host:<12}  {status}  {}",
             meta.job_id,
             meta.tag.as_deref().unwrap_or("-")
         );
+        if let Some(error) = liveness_errors.get(&(host.clone(), meta.job_id.clone())) {
+            println!("        liveness unknown: {error}");
+        }
     }
 }
 
@@ -2007,6 +2041,7 @@ struct SubmitContext<'a> {
     hosts_for: &'a dyn Fn(&str) -> Result<Vec<Host>, CliError>,
     config: &'a spacedeck::Config,
     inventory: &'a [Host],
+    ledger: Option<spacedeck::ledger::Ledger>,
 }
 
 /// A resolver as the core's preparation seams take it: the sentence alone.
@@ -2028,29 +2063,31 @@ fn core_resolver(
 /// used to live here, which is why the server never got it.
 pub(crate) use spacedeck::fanout::for_each_host;
 
+/// Classifies a failed command-preview render as invalid manifest input.
+fn preview_error(error: &spacedeck::manifest::ManifestError) -> CliError {
+    CliError::classified(
+        format!("cannot render manifest command preview: {error}"),
+        ErrorCode::InvalidManifest,
+    )
+}
+
+fn preview_json(preview: &spacedeck::manifest::JobPreview) -> serde_json::Value {
+    serde_json::json!(preview)
+}
+
 /// The `--plan` envelope for a matrix manifest.
 ///
 /// Split out from the prose form because the two say the same things in two
 /// languages and neither is short.
 fn plan_json(
     manifest: &Manifest,
-    planned: &[spacedeck::PlannedJob],
+    previews: &[spacedeck::manifest::JobPreview],
     hosts: &[Host],
     expression: &str,
     shell_form: bool,
     unknown: &[&String],
 ) {
-    let jobs: Vec<_> = planned
-        .iter()
-        .map(|job| {
-            serde_json::json!({
-                "index": job.index,
-                "axes": job.axes,
-                "slots": job.slots,
-                "require": job.require,
-            })
-        })
-        .collect();
+    let jobs: Vec<_> = previews.iter().map(preview_json).collect();
     println!(
         "{}",
         serde_json::json!({
@@ -2080,7 +2117,9 @@ fn plan(
     hosts: &[Host],
     expression: &str,
     config: &spacedeck::Config,
-) {
+) -> Result<(), CliError> {
+    let previews = spacedeck::manifest::preview_matrix(manifest, planned)
+        .map_err(|error| preview_error(&error))?;
     let shell_form = manifest
         .job
         .command
@@ -2098,8 +2137,8 @@ fn plan(
         .filter(|name| spacedeck::sync::lookup(&config.sync, name).is_err())
         .collect();
     if json {
-        plan_json(manifest, planned, hosts, expression, shell_form, &unknown);
-        return;
+        plan_json(manifest, &previews, hosts, expression, shell_form, &unknown);
+        return Ok(());
     }
 
     println!(
@@ -2151,6 +2190,12 @@ fn plan(
         };
         println!("  [{:>3}] {axes}  slots={}", job.index, job.slots);
     }
+    if !previews.is_empty() {
+        println!("  commands:");
+        let mut commands = String::new();
+        spacedeck::manifest::append_command_previews(&mut commands, &previews);
+        print!("{commands}");
+    }
     let eligible: Vec<&str> = hosts
         .iter()
         .filter(|h| {
@@ -2174,6 +2219,7 @@ fn plan(
         Some(prefer) => println!("  prefer: {prefer} — among equally free hosts only"),
         None => {}
     }
+    Ok(())
 }
 
 /// Closes a drain: the last line of the stream `submit` and `resume` emit.
@@ -2199,7 +2245,7 @@ fn report_resume_state(
     cli: &crate::Cli,
     args: &ResumeArgs,
     found: &spacedeck::schedule::Resumption,
-) {
+) -> Result<(), CliError> {
     let total = found.planned.len();
     let remaining = found.remaining.len();
     let existing = &found.existing;
@@ -2213,8 +2259,8 @@ fn report_resume_state(
     // same rule.
     let will_drain = !args.plan && remaining > 0;
     if cli.json {
-        println!("{}", resume_head_json(args, found, will_drain));
-        return;
+        println!("{}", resume_head_json(args, found, will_drain)?);
+        return Ok(());
     }
 
     println!(
@@ -2228,8 +2274,17 @@ fn report_resume_state(
             existing.len()
         );
     }
-    print_already_placed(existing);
+    print_already_placed(existing, &found.liveness_errors);
     warn_unread_excluded(&found.unread_excluded);
+    if !found.remaining.is_empty() {
+        let previews = spacedeck::manifest::preview_matrix(&found.manifest, &found.remaining)
+            .map_err(|error| preview_error(&error))?;
+        println!("  remaining commands:");
+        let mut commands = String::new();
+        spacedeck::manifest::append_command_previews(&mut commands, &previews);
+        print!("{commands}");
+    }
+    Ok(())
 }
 
 /// The `--json` line `resume` prints before it decides whether to drain.
@@ -2242,9 +2297,11 @@ fn resume_head_json(
     args: &ResumeArgs,
     found: &spacedeck::schedule::Resumption,
     will_drain: bool,
-) -> serde_json::Value {
+) -> Result<serde_json::Value, CliError> {
     let total = found.planned.len();
     let remaining = found.remaining.len();
+    let previews = spacedeck::manifest::preview_matrix(&found.manifest, &found.remaining)
+        .map_err(|error| preview_error(&error))?;
     let mut body = serde_json::json!({
         "schema": spacedeck::contract::SCHEMA,
         "ok": true,
@@ -2258,13 +2315,28 @@ fn resume_head_json(
         "plan": args.plan,
         "candidates": found.hosts.iter().map(|host| host.name.as_str()).collect::<Vec<_>>(),
         "unread_excluded": found.unread_excluded,
+        "jobs": previews.iter().map(preview_json).collect::<Vec<_>>(),
     });
+    if !found.liveness_errors.is_empty() {
+        let diagnostics: Vec<_> = found
+            .liveness_errors
+            .iter()
+            .map(|((host, job_id), error)| {
+                serde_json::json!({
+                    "host": host,
+                    "job_id": job_id,
+                    "liveness_error": error,
+                })
+            })
+            .collect();
+        body["liveness_errors"] = serde_json::json!(diagnostics);
+    }
     if will_drain {
         if let Some(map) = body.as_object_mut() {
             map.insert("type".to_owned(), serde_json::json!("manifest"));
         }
     }
-    body
+    Ok(body)
 }
 
 /// Names the hosts a narrowed resume could not read and left out by choice.
@@ -2412,14 +2484,21 @@ async fn foreign_rows(
 /// listing every face now calls; this is only the JSON shape the CLI publishes,
 /// which is a wire contract and stays where it is written down.
 fn row_as_json(row: &spacedeck::listing::JobRecord) -> serde_json::Value {
-    serde_json::json!({
+    let mut body = serde_json::json!({
         "job_id": row.job_id,
         "host": row.host,
         "tag": row.tag,
         "manifest_id": row.manifest_id,
         "gang_id": row.gang_id,
         "status": row.status.to_string(),
-    })
+    });
+    // Liveness uncertainty is evidence about this row, not a host-wide
+    // failure. Keep it additive and omit it for old/healthy observations so
+    // readers that compare the historical shape still see the same object.
+    if let Some(error) = row.liveness_error.as_deref() {
+        body["liveness_error"] = serde_json::json!(error);
+    }
+    body
 }
 
 pub async fn list(
@@ -2470,9 +2549,9 @@ async fn list_once(
 
     // The fan-out, the reconciliation, the order and the retention sweep are
     // one function in the core now, because four faces had four copies of them
-    // and two had already diverged (§15 S2). The architecture's "collected on next contact"
+    // and two had already diverged. The architecture's "collected on next contact"
     // is part of the listing rather than of this face, so an operator who never
-    // opens a terminal collects too (§15 S3).
+    // opens a terminal collects too.
     let scope = if args.all {
         spacedeck::launch::PollScope::All
     } else {
@@ -2622,6 +2701,9 @@ fn print_job_listing(
             age_column(row.job_id.age_seconds(now_ms)),
             row.tag.as_deref().unwrap_or("-")
         );
+        if let Some(error) = row.liveness_error.as_deref() {
+            println!("  liveness unknown: {error}");
+        }
     }
     for (host, job) in foreign {
         // Another user's id is text this client has never validated, so it is
@@ -2666,6 +2748,7 @@ pub async fn show(
     args: &JobArgs,
     hosts: &[Host],
     concurrency: usize,
+    ring: Option<spacedeck::ring::Ring>,
 ) -> Result<ExitCode, CliError> {
     let transport = crate::transport_for(cli)?;
     let client = JobClient::new(&transport);
@@ -2673,8 +2756,10 @@ pub async fn show(
         .await
         .map_err(classify_fleet)?;
 
-    let (host, status) = match locate(&client, hosts, &id, concurrency).await {
-        spacedeck::ops::JobLookup::Found { location, .. } => (location.host, location.status),
+    let (host, status, liveness_error) = match locate(&client, hosts, &id, concurrency).await {
+        spacedeck::ops::JobLookup::Found { location, .. } => {
+            (location.host, location.status, location.liveness_error)
+        }
         spacedeck::ops::JobLookup::NotFound { .. } => {
             return Err(CliError::not_found(format!(
                 "no job {id} on any host matching {}",
@@ -2691,13 +2776,26 @@ pub async fn show(
     // lifecycle journal rides on the same exec, so the found host
     // pays one round trip for all of it and the others pay nothing more.
     let outcome = client.outcome(host, &id).await.unwrap_or_default();
+    // Historical context is a local read of the answering face's selected
+    // ring. Keep it behind the same bounded blocking admission as sampler
+    // writes; a diagnostic read must never occupy an async runtime worker or
+    // turn a ring failure into a changed job state.
+    let telemetry_context = read_telemetry_context(
+        ring,
+        &host.name,
+        outcome.started_at.as_deref(),
+        outcome.ended_at.as_deref(),
+    )
+    .await;
 
     let detail = JobDetailView {
         id: &id,
         host: &host.name,
         status: &status,
+        liveness_error: liveness_error.as_deref(),
         outcome: &outcome,
         meta: meta.as_ref(),
+        telemetry_context: Some(&telemetry_context),
     };
     if cli.json {
         println!("{}", detail.json());
@@ -2724,8 +2822,10 @@ struct JobDetailView<'a> {
     id: &'a JobId,
     host: &'a str,
     status: &'a JobStatus,
+    liveness_error: Option<&'a str>,
     outcome: &'a spacedeck::launch::JobOutcomeRecord,
     meta: Option<&'a spacedeck::job::JobMeta>,
+    telemetry_context: Option<&'a spacedeck::job_diagnostics::TelemetryContext>,
 }
 
 impl JobDetailView<'_> {
@@ -2748,12 +2848,24 @@ impl JobDetailView<'_> {
             "ended_at": self.outcome.ended_at,
             "meta": self.meta,
         });
+        if let Some(error) = self.liveness_error {
+            body["liveness_error"] = serde_json::json!(error);
+        }
         let journal = &self.outcome.events;
         if !journal.events.is_empty() {
             body["events"] = serde_json::json!(journal.events);
         }
         if journal.skipped > 0 {
             body["events_skipped"] = serde_json::json!(journal.skipped);
+        }
+        if let Some(context) = self.telemetry_context {
+            body["telemetry_context"] = serde_json::json!(context);
+        }
+        if let Some(tail) = &self.outcome.stderr_tail {
+            body["stderr_tail"] = serde_json::json!(tail);
+        }
+        if self.outcome.stderr_tail_truncated {
+            body["stderr_tail_truncated"] = serde_json::json!(true);
         }
         body
     }
@@ -2765,6 +2877,9 @@ impl JobDetailView<'_> {
             format!("host   {}", self.host),
             format!("status {}", self.status),
         ];
+        if let Some(error) = self.liveness_error {
+            lines.push(format!("liveness unknown: {error}"));
+        }
         if let Some(started) = &self.outcome.started_at {
             lines.push(format!("began  {started}"));
         }
@@ -2794,8 +2909,50 @@ impl JobDetailView<'_> {
             lines.push(format!("since  {}", meta.submitted_at));
         }
         lines.extend(lifecycle_lines(&self.outcome.events));
+        if let Some(context) = self.telemetry_context {
+            lines.extend(context.text_lines());
+        }
+        if let Some(tail) = &self.outcome.stderr_tail {
+            lines.push("stderr tail".to_owned());
+            if tail.is_empty() {
+                lines.push("  (empty)".to_owned());
+            } else {
+                lines.extend(tail.lines().map(|line| format!("  {line}")));
+            }
+            if self.outcome.stderr_tail_truncated {
+                lines.push("stderr tail truncated".to_owned());
+            }
+        }
         lines
     }
+}
+
+/// Reads the CLI's selected ring without probing a target for fresh data.
+async fn read_telemetry_context(
+    ring: Option<spacedeck::ring::Ring>,
+    host: &str,
+    started_at: Option<&str>,
+    ended_at: Option<&str>,
+) -> spacedeck::job_diagnostics::TelemetryContext {
+    let host = host.to_owned();
+    let started_at = started_at.map(str::to_owned);
+    let ended_at = ended_at.map(str::to_owned);
+    let now_ms = spacedeck::ring::now_unix_ms();
+    crate::blocking_reads()
+        .run(move || {
+            spacedeck::job_diagnostics::from_ring(
+                ring.as_ref(),
+                &host,
+                started_at.as_deref(),
+                ended_at.as_deref(),
+                now_ms,
+                "cli",
+            )
+        })
+        .await
+        .unwrap_or_else(|error| {
+            spacedeck::job_diagnostics::TelemetryContext::unavailable("cli", error)
+        })
 }
 
 /// The `events` section of a job detail: a header saying how much
@@ -2841,8 +2998,8 @@ fn lifecycle_lines(journal: &spacedeck::job::LifecycleJournal) -> Vec<String> {
 /// job that is running — the bytes are the evidence — so the status is worth a
 /// round trip only once the log has gone quiet, which is also the moment it
 /// decides whether to stop. The architecture is a single
-/// long-lived channel and that is still the right end state (`.md` §15,
-/// T3); this halves the cost of the loop that exists, in the place the loop is.
+/// long-lived channel where supported; this bounds the cost of its polling
+/// fallback without interpreting an idle stream as proof of completion.
 fn status_worth_reading(progressed: bool) -> bool {
     !progressed
 }
@@ -3723,8 +3880,7 @@ fn print_cancel_results(cli: &crate::Cli, results: &[CancelResult], unanswered: 
 /// The `result` word of a row for a host the selector could not be resolved on.
 const UNANSWERED_WORD: &str = "unreachable";
 /// What such a row means for the jobs it could not name.
-const UNANSWERED_EXPLANATION: &str =
-    "the host could not be asked which jobs to cancel, so jobs the selector names may still be running there";
+const UNANSWERED_EXPLANATION: &str = "the host could not be asked which jobs to cancel, so jobs the selector names may still be running there";
 
 /// The `--json` row for a host the selector could not be resolved on.
 ///
@@ -3933,6 +4089,10 @@ pub struct CopyArgs {
     /// would fail on it.
     #[arg(long)]
     pub plan: bool,
+
+    /// Create missing parents of a remote push destination.
+    #[arg(long)]
+    pub mkpath: bool,
 }
 
 impl CopyArgs {
@@ -4040,6 +4200,7 @@ pub async fn copy(
         .ok_or_else(|| "copy needs at least one source and a destination".to_owned())?;
     let mut profile = spacedeck::sync::SyncProfile::copy(on, sources.to_vec(), destination);
     profile.exclude.clone_from(&args.exclude);
+    profile.mkpath = args.mkpath;
     transfer_once(cli, "copy", &profile, on, args.plan, config, hosts_for).await
 }
 
@@ -4179,7 +4340,7 @@ pub async fn sync(
             .map(|s| std::path::PathBuf::from(expand_tilde(s)))
             .collect();
         if !cli.json {
-            println!(
+            eprintln!(
                 "watching {} path(s) for {} host(s); Ctrl-C to stop",
                 paths.len(),
                 hosts.len()
@@ -4359,7 +4520,7 @@ fn watch_failed(cli: &crate::Cli, total: usize, error: &CliError) -> ExitCode {
 /// expand their own", and only the second half of that was true: the remote
 /// shell rsync starts does expand `edge:~/ws`, but rsync itself expands
 /// nothing, and spacedeck spawns it without a shell. A local path therefore has
-/// to arrive expanded, which `SyncProfile::transfer` now does.
+/// to arrive expanded, which `SyncProfile::transfer_for_host` now does.
 fn expand_tilde(path: &str) -> String {
     let rest = if path == "~" {
         Some("")
@@ -4416,7 +4577,7 @@ async fn run_sync_hooks(
             continue;
         }
         if !cli.json {
-            println!("{when}: sync {name} on {} host(s)", hosts.len());
+            eprintln!("{when}: sync {name} on {} host(s)", hosts.len());
         }
         let code = run_profile(
             cli,
@@ -4476,7 +4637,6 @@ fn print_transfer_plan(
     verb: &str,
     name: &str,
     profile: &spacedeck::sync::SyncProfile,
-    hosts: &[Host],
     transfers: &[spacedeck::sync::Transfer],
 ) {
     // A push reads its sources from this machine, so the plan can check them
@@ -4494,6 +4654,22 @@ fn print_transfer_plan(
     };
 
     if cli.json {
+        let transfers = transfers
+            .iter()
+            .map(|transfer| {
+                let (argv, argv_redacted) = safe_transfer_argv(profile, transfer, true);
+                let mut body = serde_json::json!({
+                    "host": transfer.host,
+                    "argv": argv,
+                    "destination": transfer.destination,
+                    "mkpath": transfer.mkpath,
+                });
+                if argv_redacted {
+                    body["argv_redacted"] = serde_json::json!(true);
+                }
+                body
+            })
+            .collect::<Vec<_>>();
         let mut body = serde_json::json!({
             "schema": spacedeck::contract::SCHEMA,
             "ok": true,
@@ -4501,11 +4677,8 @@ fn print_transfer_plan(
             "plan": true,
             "profile": name,
             "direction": profile.direction.to_string(),
-            "transfers": transfers.iter().map(|t| serde_json::json!({
-                "host": t.host,
-                "argv": t.argv,
-                "destination": t.destination,
-            })).collect::<Vec<_>>(),
+            "mkpath": profile.mkpath,
+            "transfers": transfers,
         });
         // Additive, and present only when there is something to say.
         if !missing_sources.is_empty() {
@@ -4514,23 +4687,7 @@ fn print_transfer_plan(
         println!("{body}");
         return;
     }
-    let heading = if name == verb {
-        verb.to_owned()
-    } else {
-        format!("{verb} {name}")
-    };
-    println!(
-        "{heading} ({}) on {} host(s)",
-        profile.direction,
-        hosts.len()
-    );
-    for transfer in transfers {
-        println!(
-            "  {}: {}",
-            transfer.host,
-            spacedeck::render::sh_display(&transfer.argv)
-        );
-    }
+    println!("{}", profile.plan_summary(name, transfers));
     println!(
         "  --plan ran nothing; these are rsync --dry-run invocations, and the real \
          transfer is the same line without --dry-run"
@@ -4538,6 +4695,74 @@ fn print_transfer_plan(
     for source in &missing_sources {
         eprintln!("warning: local source {source} does not exist; the transfer would fail");
     }
+}
+
+/// Keeps the historical `argv` field useful without exposing profile escape
+/// hatches or the generated remote-parent wrapper in a public plan.
+fn safe_transfer_argv(
+    profile: &spacedeck::sync::SyncProfile,
+    transfer: &spacedeck::sync::Transfer,
+    dry_run: bool,
+) -> (Vec<String>, bool) {
+    let mut argv = transfer.argv.clone();
+    let path_count = match profile.direction {
+        spacedeck::sync::Direction::Push => profile.sources.len().checked_add(1),
+        spacedeck::sync::Direction::Pull => Some(2),
+    };
+    let Some(path_count) = path_count else {
+        return (vec!["<redacted-transfer-argv>".to_owned()], true);
+    };
+    let Some(suffix_count) = path_count.checked_add(1) else {
+        return (vec!["<redacted-transfer-argv>".to_owned()], true);
+    };
+    let Some(separator) = argv
+        .len()
+        .checked_sub(suffix_count)
+        .filter(|index| argv.get(*index).is_some_and(|argument| argument == "--"))
+    else {
+        // A malformed transfer must never fall back to its opaque argv: the
+        // caller may have put a secret in an option or a path-like argument.
+        return (vec!["<redacted-transfer-argv>".to_owned()], true);
+    };
+    let mut option_end = separator;
+    let mut redacted = false;
+
+    // The wrapper is generated by core after profile options. Replace the
+    // whole token, including its shell payload, so a path or private value
+    // cannot escape through the plan's compatibility `argv` field.
+    let wrapper_expected =
+        profile.mkpath && profile.direction == spacedeck::sync::Direction::Push && !dry_run;
+    if wrapper_expected {
+        if option_end > 0
+            && argv
+                .get(option_end.saturating_sub(1))
+                .is_some_and(|argument| argument.starts_with("--rsync-path="))
+        {
+            "<redacted-rsync-path>".clone_into(&mut argv[option_end - 1]);
+            option_end -= 1;
+            redacted = true;
+        } else {
+            return (vec!["<redacted-transfer-argv>".to_owned()], true);
+        }
+    }
+
+    // `rsync_args` are appended as an opaque escape hatch immediately before
+    // the final path separator. Preserve their count for review while hiding
+    // every configured token, including split option values.
+    let private_count = profile.rsync_args.len();
+    if private_count > 0 {
+        let Some(private_start) = option_end.checked_sub(private_count) else {
+            return (vec!["<redacted-transfer-argv>".to_owned()], true);
+        };
+        if argv[private_start..option_end] != profile.rsync_args {
+            return (vec!["<redacted-transfer-argv>".to_owned()], true);
+        }
+        for argument in &mut argv[private_start..option_end] {
+            "<redacted-rsync-arg>".clone_into(argument);
+        }
+        redacted = true;
+    }
+    (argv, redacted)
 }
 
 /// Runs a profile while sharing the watch cancellation token with every
@@ -4556,11 +4781,11 @@ async fn run_profile_with_cancel(
 ) -> Result<ExitCode, spacedeck::sync::SyncError> {
     let mut transfers = Vec::with_capacity(hosts.len());
     for host in hosts {
-        transfers.push(profile.transfer(name, &host.name, &host.addr, plan_only)?);
+        transfers.push(profile.transfer_for_host(name, host, plan_only)?);
     }
 
     if plan_only {
-        print_transfer_plan(cli, verb, name, profile, hosts, &transfers);
+        print_transfer_plan(cli, verb, name, profile, &transfers);
         return Ok(ExitCode::Success);
     }
 
@@ -4773,12 +4998,18 @@ async fn resume_gang(
                     "kind": "gang",
                     "manifest": manifest.manifest.name,
                     "plan": true,
-                    "ranks": existing.iter().map(|(host, meta, status)| serde_json::json!({
-                        "rank": meta.rank.or_else(|| meta.axes.get("rank").and_then(|rank| rank.parse().ok())),
-                        "host": host,
-                        "job_id": meta.job_id,
-                        "status": status.to_string(),
-                    })).collect::<Vec<_>>(),
+                    "ranks": existing.iter().map(|(host, meta, status, liveness_error)| {
+                        let mut row = serde_json::json!({
+                            "rank": meta.rank.or_else(|| meta.axes.get("rank").and_then(|rank| rank.parse().ok())),
+                            "host": host,
+                            "job_id": meta.job_id,
+                            "status": status.to_string(),
+                        });
+                        if let Some(error) = liveness_error.as_deref() {
+                            row["liveness_error"] = serde_json::json!(error);
+                        }
+                        row
+                    }).collect::<Vec<_>>(),
                     "unread_excluded": unread_excluded,
                     "note": "resume re-attaches supervision; it does not add ranks to a co-scheduled gang",
                 })
@@ -4789,7 +5020,7 @@ async fn resume_gang(
                 manifest.manifest.name,
                 existing.len()
             );
-            for (host, meta, status) in &existing {
+            for (host, meta, status, liveness_error) in &existing {
                 println!(
                     "  rank {:>2}  {host:<12}  {}  {status}",
                     meta.rank
@@ -4797,6 +5028,9 @@ async fn resume_gang(
                         .map_or_else(|| "?".to_owned(), |rank| rank.to_string()),
                     meta.job_id
                 );
+                if let Some(error) = liveness_error.as_deref() {
+                    println!("    liveness unknown: {error}");
+                }
             }
         }
         return Ok(ExitCode::Success);
@@ -4831,8 +5065,8 @@ async fn resume_gang(
 /// What a gang resume read: the retained ranks, the hosts that were read
 /// and answered, and the unanswered hosts an explicit `--on` left out.
 struct GangRead {
-    /// `(host, meta, status)` for every retained rank.
-    ranks: Vec<(String, spacedeck::job::JobMeta, JobStatus)>,
+    /// `(host, meta, status, liveness_error)` for every retained rank.
+    ranks: Vec<(String, spacedeck::job::JobMeta, JobStatus, Option<String>)>,
     /// Every host read, minus [`GangRead::unread_excluded`]: where `watch`
     /// looks for the manifest and the ranks.
     read_hosts: Vec<Host>,
@@ -4937,7 +5171,17 @@ fn retained_gang_ranks(
     if let Some(error) = spacedeck::schedule::ResumeError::incomplete_read(manifest_id, &mut read) {
         return Err(classify_resume(error, on));
     }
-    let jobs = read.jobs;
+    let liveness_errors = read.liveness_errors;
+    let jobs: Vec<(String, spacedeck::job::JobMeta, JobStatus, Option<String>)> = read
+        .jobs
+        .into_iter()
+        .map(|(host, meta, status)| {
+            let liveness_error = liveness_errors
+                .get(&(host.clone(), meta.job_id.clone()))
+                .cloned();
+            (host, meta, status, liveness_error)
+        })
+        .collect();
     if jobs.is_empty() {
         if !unread_excluded.is_empty() {
             return Err(CliError::not_found(format!(
@@ -4955,7 +5199,7 @@ fn retained_gang_ranks(
 
 /// Retained ranks and the unanswered hosts a narrowing left out.
 type GangRanks = (
-    Vec<(String, spacedeck::job::JobMeta, JobStatus)>,
+    Vec<(String, spacedeck::job::JobMeta, JobStatus, Option<String>)>,
     Vec<String>,
 );
 
@@ -5065,6 +5309,7 @@ async fn resume_matrix(
     config: &spacedeck::Config,
     search_hosts: &[Host],
     hosts_for: &(dyn Fn(&str) -> Result<Vec<Host>, CliError> + Sync),
+    ledger: Option<spacedeck::ledger::Ledger>,
 ) -> Result<ExitCode, CliError> {
     // Find, parse, expand, subtract what is already on the fleet, resolve —
     // all of it in core, so a resume from the cockpit decides the same
@@ -5085,7 +5330,7 @@ async fn resume_matrix(
     .await
     .map_err(|e| classify_resume(e, args.search_expression()))?;
 
-    report_resume_state(cli, args, &found);
+    report_resume_state(cli, args, &found)?;
 
     if args.plan || found.remaining.is_empty() {
         if found.remaining.is_empty() && !cli.json {
@@ -5094,7 +5339,7 @@ async fn resume_matrix(
         return Ok(ExitCode::Success);
     }
 
-    drain_resume(cli, args, client, config, hosts_for, &found).await
+    drain_resume(cli, args, client, config, hosts_for, &found, ledger).await
 }
 
 /// Drains the points a matrix resume found, then runs its post-drain hook.
@@ -5105,6 +5350,7 @@ async fn drain_resume(
     config: &spacedeck::Config,
     hosts_for: &(dyn Fn(&str) -> Result<Vec<Host>, CliError> + Sync),
     found: &spacedeck::schedule::Resumption,
+    ledger: Option<spacedeck::ledger::Ledger>,
 ) -> Result<ExitCode, CliError> {
     let printer = Printer {
         json: cli.json,
@@ -5112,6 +5358,7 @@ async fn drain_resume(
     };
     let observer = recorder(
         &printer,
+        ledger,
         &found.manifest.manifest.name,
         config,
         &warn_to_stderr,
@@ -5218,7 +5465,20 @@ pub async fn resume(
         )
         .await;
     }
-    resume_matrix(cli, args, &client, config, &search_hosts, hosts_for).await
+    let ledger = (!args.plan)
+        .then(spacedeck::ledger::Ledger::discover)
+        .flatten();
+    resume_matrix(cli, args, &client, config, &search_hosts, hosts_for, ledger).await
+}
+
+/// A fresh capacity policy observed while preparing a gang plan.
+///
+/// This stays a presentation sidecar. Admission still receives the existing
+/// `(Host, free_slots)` tuples, and execution's core report remains unchanged.
+#[derive(Debug, Clone)]
+struct CapacityObservation {
+    host: String,
+    policy: CapacityPolicy,
 }
 
 /// A stable key for one matrix point.
@@ -5232,7 +5492,12 @@ fn show_admission(
     manifest: &Manifest,
     plan: &spacedeck::gang::GangPlan,
     admission: &spacedeck::gang::Admission,
-) {
+    capacity_policies: Option<&[CapacityObservation]>,
+    is_plan: bool,
+) -> Result<(), CliError> {
+    let previews = plan
+        .command_previews()
+        .map_err(|error| preview_error(&error))?;
     // Reuse the core's endpoint formatter so an IPv6 peer is shown as
     // `[addr]:port`, exactly as the launched ranks receive it.
     let coord = admission
@@ -5241,29 +5506,40 @@ fn show_admission(
         .cloned()
         .unwrap_or_else(|| format!("{}:{}", admission.coord_addr, admission.coord_port));
     if cli.json {
-        println!(
-            "{}",
-            serde_json::json!({
-                "schema": spacedeck::contract::SCHEMA,
-                "ok": true,
-                "command": "submit",
-                "kind": "gang",
-                "gang": manifest.manifest.name,
-                "world_size": admission.world_size,
-                "asked_for": plan.workers,
-                "coord": coord,
-                "peers": admission.peers,
-                "assignments": admission.assignments.iter().map(|a| serde_json::json!({
-                    "rank": a.rank,
-                    "host": a.host,
-                    "local_rank": a.local_rank,
-                    "slots": a.slots,
-                })).collect::<Vec<_>>(),
-                "sync_before": manifest.manifest.sync_before,
-                "sync_after": manifest.manifest.sync_after,
-            })
-        );
-        return;
+        let mut body = serde_json::json!({
+            "schema": spacedeck::contract::SCHEMA,
+            "ok": true,
+            "command": "submit",
+            "kind": "gang",
+            "gang": manifest.manifest.name,
+            "world_size": admission.world_size,
+            "asked_for": plan.workers,
+            "coord": coord,
+            "peers": admission.peers,
+            "assignments": admission.assignments.iter().map(|a| serde_json::json!({
+                "rank": a.rank,
+                "host": a.host,
+                "local_rank": a.local_rank,
+                "slots": a.slots,
+            })).collect::<Vec<_>>(),
+            "jobs": previews.iter().map(preview_json).collect::<Vec<_>>(),
+            "sync_before": manifest.manifest.sync_before,
+            "sync_after": manifest.manifest.sync_after,
+        });
+        if is_plan {
+            body["plan"] = serde_json::json!(true);
+        }
+        if let Some(policies) = capacity_policies {
+            body["capacity_policies"] = serde_json::json!(policies
+                .iter()
+                .map(|observation| serde_json::json!({
+                    "host": &observation.host,
+                    "policy": &observation.policy,
+                }))
+                .collect::<Vec<_>>());
+        }
+        println!("{body}");
+        return Ok(());
     }
     println!(
         "gang {} — {} rank(s) admitted of {} asked for",
@@ -5275,8 +5551,19 @@ fn show_admission(
             assignment.rank, assignment.host, assignment.local_rank, assignment.slots
         );
     }
+    if let Some(policies) = capacity_policies {
+        for observation in policies {
+            println!("  {}", capacity_observation_line(observation));
+        }
+    }
     println!("  coord {coord}");
     println!("  peers {}", admission.peers.join(", "));
+    if !previews.is_empty() {
+        println!("  commands:");
+        let mut commands = String::new();
+        spacedeck::manifest::append_command_previews(&mut commands, &previews);
+        print!("{commands}");
+    }
     // The matrix plan has always named these, and `--plan` promises "exactly
     // what would happen": a plan that omits a file transfer to every host does
     // not keep that promise.
@@ -5292,6 +5579,43 @@ fn show_admission(
             manifest.manifest.sync_after.join(", ")
         );
     }
+    Ok(())
+}
+
+/// Formats one plan-time capacity observation without classifying it in the
+/// CLI. The recovery module owns the state; this line only exposes its facts,
+/// including an unknown diagnostic and an explicit-slot warning.
+fn capacity_observation_line(observation: &CapacityObservation) -> String {
+    let state = serde_json::to_value(observation.policy.recovery.state)
+        .ok()
+        .and_then(|value| value.as_str().map(ToOwned::to_owned))
+        .unwrap_or_else(|| {
+            format!("{:?}", &observation.policy.recovery.state).to_ascii_lowercase()
+        });
+    let mut line = format!(
+        "capacity {} slots={}/{} recovery={state}",
+        observation.host, observation.policy.effective, observation.policy.configured
+    );
+    if let Some(warning) = observation.policy.warning.as_deref() {
+        line.push_str("; warning: ");
+        line.push_str(warning);
+    }
+    if let Some(error) = observation.policy.recovery.error.as_deref() {
+        line.push_str("; diagnostic: ");
+        line.push_str(error);
+    }
+    let reasons: Vec<&str> = observation
+        .policy
+        .recovery
+        .cards
+        .iter()
+        .flat_map(|card| card.reasons.iter().map(String::as_str))
+        .collect();
+    if !reasons.is_empty() {
+        line.push_str("; recovery detail: ");
+        line.push_str(&reasons.join(", "));
+    }
+    line
 }
 
 /// An admission refusal, with the network's share of the blame attached.
@@ -5350,15 +5674,22 @@ async fn gang_candidates<'h>(
     client: &JobClient<'_>,
     hosts: &'h [Host],
     concurrency: usize,
-) -> (Vec<(Host, u32)>, Vec<&'h str>) {
+) -> (Vec<(Host, u32)>, Vec<&'h str>, Vec<CapacityObservation>) {
     let mut candidates = Vec::with_capacity(hosts.len());
     let mut unreachable = Vec::new();
+    let mut capacity_policies = Vec::new();
     let seen = for_each_host(hosts, concurrency, move |host| async move {
         client.occupancy(host).await
     })
     .await;
     for (host, occupancy) in hosts.iter().zip(seen) {
         let free = if let Ok(occupancy) = occupancy {
+            if let Some(policy) = occupancy.capacity_policy.clone() {
+                capacity_policies.push(CapacityObservation {
+                    host: host.name.clone(),
+                    policy,
+                });
+            }
             occupancy.free()
         } else {
             unreachable.push(host.name.as_str());
@@ -5366,7 +5697,7 @@ async fn gang_candidates<'h>(
         };
         candidates.push((host.clone(), free));
     }
-    (candidates, unreachable)
+    (candidates, unreachable, capacity_policies)
 }
 
 /// Supervises a launched gang until it settles, then runs its `sync_after`.
@@ -5655,6 +5986,31 @@ mod tests {
     use clap::Parser as _;
 
     #[test]
+    fn gang_capacity_plan_line_keeps_explicit_warning_and_unknown_diagnostic() {
+        let observation = super::CapacityObservation {
+            host: "gpu".to_owned(),
+            policy: spacedeck::recovery::CapacityPolicy {
+                configured: 2,
+                effective: 2,
+                recovery: spacedeck::recovery::GpuRecovery {
+                    state: spacedeck::recovery::RecoveryState::Unknown,
+                    cards: Vec::new(),
+                    error: Some("recovery probe failed".to_owned()),
+                },
+                warning: Some("explicit slots remain configured".to_owned()),
+            },
+        };
+        let line = super::capacity_observation_line(&observation);
+        assert!(line.contains("slots=2/2"), "{line}");
+        assert!(line.contains("recovery=unknown"), "{line}");
+        assert!(
+            line.contains("warning: explicit slots remain configured"),
+            "{line}"
+        );
+        assert!(line.contains("diagnostic: recovery probe failed"), "{line}");
+    }
+
+    #[test]
     fn jobs_default_to_configured_retention() {
         let cli = crate::Cli::try_parse_from(["spacedeck", "jobs"]).unwrap();
         let Some(crate::Command::Jobs(args)) = cli.command else {
@@ -5762,10 +6118,12 @@ mod tests {
         let host = spacedeck::Host {
             name: "edge".to_owned(),
             addr: "edge".to_owned(),
+            local: false,
             peer_addr: None,
             tags: Vec::new(),
             gpus: 0,
             slots: 1,
+            slots_explicit: false,
             strict_gpu: false,
             path: None,
             state_root: None,
@@ -5840,7 +6198,7 @@ mod tests {
                         "uname=Linux x86_64\nhost={host_name}\nsetsid=yes\nsetsid_wait=yes\nbase64=-d\nmachine_id={host_name}\nboot_id=boot-{host_name}\nhome=/tmp\n"
                     )
                 } else {
-                    format!("boot_id\tboot-{host_name}\n")
+                    format!("boot_id\tboot-{host_name}\npoll_complete\t0\n")
                 };
                 Ok(spacedeck::transport::ExecOutcome {
                     exit: Some(0),
@@ -5865,10 +6223,12 @@ mod tests {
             .map(|index| spacedeck::Host {
                 name: format!("host-{index}"),
                 addr: format!("host-{index}"),
+                local: false,
                 peer_addr: None,
                 tags: Vec::new(),
                 gpus: 0,
                 slots: 1,
+                slots_explicit: false,
                 strict_gpu: false,
                 path: None,
                 state_root: None,
@@ -5894,6 +6254,7 @@ mod tests {
                 .map(|raw| spacedeck::job::JobObservation {
                     id: spacedeck::job::JobId::parse(raw).expect("test job id"),
                     status: spacedeck::job::JobStatus::Running,
+                    liveness_error: None,
                     pgid: None,
                     group_alive: true,
                     supervisor_alive: true,
@@ -5924,10 +6285,12 @@ mod tests {
             spacedeck::Host {
                 name: "down".to_owned(),
                 addr: "down".to_owned(),
+                local: false,
                 peer_addr: None,
                 tags: Vec::new(),
                 gpus: 0,
                 slots: 1,
+                slots_explicit: false,
                 strict_gpu: false,
                 path: None,
                 state_root: None,
@@ -5936,10 +6299,12 @@ mod tests {
             spacedeck::Host {
                 name: "answer".to_owned(),
                 addr: "answer".to_owned(),
+                local: false,
                 peer_addr: None,
                 tags: Vec::new(),
                 gpus: 0,
                 slots: 1,
+                slots_explicit: false,
                 strict_gpu: false,
                 path: None,
                 state_root: None,
@@ -5976,10 +6341,12 @@ mod tests {
             spacedeck::Host {
                 name: "first".to_owned(),
                 addr: "first".to_owned(),
+                local: false,
                 peer_addr: None,
                 tags: Vec::new(),
                 gpus: 0,
                 slots: 1,
+                slots_explicit: false,
                 strict_gpu: false,
                 path: None,
                 state_root: None,
@@ -5988,10 +6355,12 @@ mod tests {
             spacedeck::Host {
                 name: "second".to_owned(),
                 addr: "second".to_owned(),
+                local: false,
                 peer_addr: None,
                 tags: Vec::new(),
                 gpus: 0,
                 slots: 1,
+                slots_explicit: false,
                 strict_gpu: false,
                 path: None,
                 state_root: None,
@@ -6300,7 +6669,12 @@ mod tests {
 
     #[test]
     fn an_ambiguous_prefix_names_candidates_without_filling_the_screen() {
-        let matches: Vec<(String, spacedeck::job::JobId, spacedeck::job::JobStatus)> = (0..21)
+        let matches: Vec<(
+            String,
+            spacedeck::job::JobId,
+            spacedeck::job::JobStatus,
+            Option<String>,
+        )> = (0..21)
             .map(|n| {
                 // Six characters of shared prefix, then twenty that differ.
                 let id =
@@ -6310,6 +6684,7 @@ mod tests {
                     "fieldnode".to_owned(),
                     id,
                     spacedeck::job::JobStatus::Exited(0),
+                    None,
                 )
             })
             .collect();
@@ -6329,10 +6704,50 @@ mod tests {
     }
 
     #[test]
+    fn an_ambiguous_prefix_names_a_candidate_liveness_diagnostic() {
+        let id = spacedeck::job::JobId::parse(FOLLOW_JOB_ID).expect("fixture id");
+        let matches = vec![(
+            "edge".to_owned(),
+            id,
+            spacedeck::job::JobStatus::Running,
+            Some("supervisor_liveness_unknown".to_owned()),
+        )];
+        let message = super::ambiguous("01M0Q9", &matches);
+        assert!(
+            message.contains("liveness unknown: supervisor_liveness_unknown"),
+            "{message}"
+        );
+    }
+
+    #[test]
     fn an_age_cell_says_unknown_rather_than_guessing() {
         assert_eq!(super::age_column(Some(0)), "0s");
         assert_eq!(super::age_column(Some(3600)), "1h");
         assert_eq!(super::age_column(None), "-");
+    }
+
+    #[test]
+    fn job_listing_json_omits_old_optional_diagnostics_and_carries_unknown_liveness() {
+        let id = spacedeck::job::JobId::parse(FOLLOW_JOB_ID).expect("fixture id");
+        let healthy = spacedeck::listing::JobRecord {
+            host: "edge".to_owned(),
+            job_id: id.clone(),
+            tag: None,
+            manifest_id: None,
+            gang_id: None,
+            status: spacedeck::job::JobStatus::Running,
+            liveness_error: None,
+        };
+        let body = super::row_as_json(&healthy);
+        assert!(body.get("liveness_error").is_none(), "{body}");
+
+        let uncertain = spacedeck::listing::JobRecord {
+            liveness_error: Some("process_group_liveness_unknown".to_owned()),
+            ..healthy
+        };
+        let body = super::row_as_json(&uncertain);
+        assert_eq!(body["liveness_error"], "process_group_liveness_unknown");
+        assert_eq!(body["status"], "running");
     }
 
     // A gang where every rank exited zero used to announce "killing the gang"
@@ -6368,10 +6783,12 @@ mod tests {
         Host {
             name: name.to_string(),
             addr: name.to_string(),
+            local: false,
             peer_addr: None,
             tags: Vec::new(),
             gpus: 0,
             slots: 1,
+            slots_explicit: false,
             strict_gpu: false,
             path: None,
             state_root: None,
@@ -6450,8 +6867,10 @@ mod tests {
             id: &id,
             host: "local",
             status: &status,
+            liveness_error: None,
             outcome: &outcome,
             meta: None,
+            telemetry_context: None,
         };
 
         let body = view.json();
@@ -6501,8 +6920,10 @@ mod tests {
             id: &id,
             host: "local",
             status: &status,
+            liveness_error: None,
             outcome: &outcome,
             meta: None,
+            telemetry_context: None,
         };
 
         let body = view.json();
@@ -6516,6 +6937,70 @@ mod tests {
         assert_eq!(text.last().map(String::as_str), Some("result loss=0.5"));
 
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn job_detail_carries_liveness_unknown_without_rewriting_status() {
+        let id = JobId::parse(FOLLOW_JOB_ID).expect("fixture id");
+        let status = JobStatus::Running;
+        let outcome = spacedeck::launch::JobOutcomeRecord::default();
+        let view = JobDetailView {
+            id: &id,
+            host: "local",
+            status: &status,
+            liveness_error: Some("missing_process_group_id"),
+            outcome: &outcome,
+            meta: None,
+            telemetry_context: None,
+        };
+
+        let body = view.json();
+        assert_eq!(body["status"], "running");
+        assert_eq!(body["liveness_error"], "missing_process_group_id");
+        let lines = view.text_lines();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "liveness unknown: missing_process_group_id"),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn job_detail_adds_diagnostic_context_and_bounded_stderr_without_changing_status() {
+        let id = JobId::parse(FOLLOW_JOB_ID).expect("fixture id");
+        let status = JobStatus::Exited(17);
+        let context =
+            spacedeck::job_diagnostics::TelemetryContext::unavailable("cli", "ring unavailable");
+        let outcome = spacedeck::launch::JobOutcomeRecord {
+            stderr_tail: Some("first\nsecond\n".to_owned()),
+            stderr_tail_truncated: true,
+            ..spacedeck::launch::JobOutcomeRecord::default()
+        };
+        let view = JobDetailView {
+            id: &id,
+            host: "local",
+            status: &status,
+            liveness_error: None,
+            outcome: &outcome,
+            meta: None,
+            telemetry_context: Some(&context),
+        };
+
+        let body = view.json();
+        assert_eq!(body["status"], "exited:17");
+        assert_eq!(
+            body["telemetry_context"],
+            serde_json::to_value(&context).expect("context serialises")
+        );
+        assert_eq!(body["stderr_tail"], "first\nsecond\n");
+        assert_eq!(body["stderr_tail_truncated"], true);
+
+        let lines = view.text_lines();
+        assert!(lines.iter().any(|line| line.contains("ring unavailable")));
+        assert!(lines.iter().any(|line| line == "stderr tail"));
+        assert!(lines.iter().any(|line| line == "  first"));
+        assert!(lines.iter().any(|line| line == "stderr tail truncated"));
     }
 
     /// The tail is bounded the way the cockpit bounds it: the header says how
@@ -6635,7 +7120,7 @@ mod tests {
                 2 | 4 | 6 => "generation=2\nsize=3\ndata=\n".to_owned(),
                 3 => "generation=2\nsize=3\ndata=WFla\n".to_owned(),
                 5 => format!(
-                    "boot_id\tboot-{}\njob\t{}\texited:0\t\tno,no\t\n",
+                    "boot_id\tboot-{}\njob\t{}\texited:0\t\tno,no\t\t\t\tno\t\tliveness=ok\npoll_complete\t1\n",
                     host.name, FOLLOW_JOB_ID
                 ),
 
@@ -7073,6 +7558,7 @@ command = ["true"]
                 include: Vec::new(),
                 exclude: Vec::new(),
                 prune_empty_dirs: false,
+                mkpath: false,
                 delete: false,
                 verify: Vec::new(),
                 rsync_args: vec![format!("--rsh={}", fake_ssh.display())],
@@ -7121,6 +7607,7 @@ command = ["true"]
             hosts_for: &hosts_for,
             config: &config,
             inventory: &inventory,
+            ledger: Some(spacedeck::ledger::Ledger::at(root.join("ledger.jsonl"))),
         };
         let options = spacedeck::schedule::SubmitOptions {
             token: args.token.clone(),
@@ -7154,6 +7641,18 @@ command = ["true"]
             std::fs::read_to_string(&launch_marker).expect("job launch marker"),
             "x",
             "the completed token replay launched the matrix job again"
+        );
+        let ledger = context.ledger.as_ref().expect("fixture ledger");
+        let entries = ledger
+            .read(
+                spacedeck::ring::now_unix_ms(),
+                spacedeck::ledger::DEFAULT_DAYS,
+            )
+            .expect("recorded completion");
+        assert_eq!(
+            entries.len(),
+            1,
+            "replay must not duplicate the ledger entry"
         );
 
         let _ = std::fs::remove_dir_all(root);
@@ -7222,6 +7721,7 @@ command = ["true"]
                 include: Vec::new(),
                 exclude: Vec::new(),
                 prune_empty_dirs: false,
+                mkpath: false,
                 delete: false,
                 verify: Vec::new(),
                 // A remote shell that always fails: the push cannot complete.
@@ -7273,6 +7773,7 @@ command = ["true"]
             hosts_for: &hosts_for,
             config: &config,
             inventory: &inventory,
+            ledger: Some(spacedeck::ledger::Ledger::at(root.join("ledger.jsonl"))),
         };
         let options = submit_options(&config, args.token.clone(), false, true);
         let transport = spacedeck::transport::LocalTransport::new();
@@ -7383,6 +7884,7 @@ command = ["true"]
             hosts_for: &hosts_for,
             config: &config,
             inventory: &inventory,
+            ledger: Some(spacedeck::ledger::Ledger::at(root.join("ledger.jsonl"))),
         };
         let options = spacedeck::schedule::SubmitOptions {
             token: args.token.clone(),
@@ -7751,7 +8253,11 @@ command = ["true"]
             "g",
             "a",
             spacedeck::jobs::ManifestJobs {
-                jobs: read.ranks.clone(),
+                jobs: read
+                    .ranks
+                    .iter()
+                    .map(|(host, meta, status, _)| (host.clone(), meta.clone(), status.clone()))
+                    .collect(),
                 unreachable: vec![(
                     "b".to_owned(),
                     spacedeck::jobs::JobClientError::Transport(
@@ -7792,6 +8298,11 @@ command = ["true"]
         )
         .expect("matrix manifest");
         let planned = manifest.expand(16).expect("expands");
+        let diagnostic_id = JobId::parse(FOLLOW_JOB_ID).expect("fixture id");
+        let liveness_errors = std::collections::BTreeMap::from([(
+            ("a".to_owned(), diagnostic_id.clone()),
+            "process_group_liveness_unknown".to_owned(),
+        )]);
         let found = spacedeck::schedule::Resumption {
             found_on: "a".to_owned(),
             max_parallel: 1,
@@ -7799,6 +8310,7 @@ command = ["true"]
             planned,
             manifest,
             existing: Vec::new(),
+            liveness_errors,
             hosts: vec![test_host("a")],
             host_sets: std::collections::BTreeMap::new(),
             unread_excluded: vec!["b".to_owned()],
@@ -7808,17 +8320,28 @@ command = ["true"]
         let Some(crate::Command::Resume(args)) = cli.command else {
             panic!("expected resume command");
         };
-        let head = resume_head_json(&args, &found, true);
+        let head = resume_head_json(&args, &found, true).expect("resume preview");
         assert_eq!(head["unread_excluded"], serde_json::json!(["b"]));
         assert_eq!(head["candidates"], serde_json::json!(["a"]));
         assert_eq!(head["type"], "manifest");
         assert_eq!(head["remaining"], 2);
+        assert_eq!(head["jobs"].as_array().map(Vec::len), Some(2));
+        assert_eq!(head["jobs"][0]["command"], serde_json::json!(["true"]));
+        assert!(head["jobs"][0].get("env").is_none());
+        assert_eq!(
+            head["liveness_errors"],
+            serde_json::json!([{
+                "host": "a",
+                "job_id": diagnostic_id,
+                "liveness_error": "process_group_liveness_unknown",
+            }])
+        );
 
         let found = spacedeck::schedule::Resumption {
             unread_excluded: Vec::new(),
             ..found
         };
-        let head = resume_head_json(&args, &found, false);
+        let head = resume_head_json(&args, &found, false).expect("resume preview");
         assert_eq!(head["unread_excluded"], serde_json::json!([]));
         assert!(head.get("type").is_none());
     }
@@ -7901,6 +8424,46 @@ command = ["true"]
             "{error}"
         );
         assert!(!error.message.contains("--token"), "{error}");
+    }
+
+    #[test]
+    fn a_gang_resume_carries_the_manifest_liveness_sidecar_to_its_rows() {
+        let id = JobId::parse(FOLLOW_JOB_ID).expect("fixture id");
+        let meta = spacedeck::JobMeta {
+            schema: "spacedeck.job/1".to_owned(),
+            job_id: id.clone(),
+            manifest_id: Some("llm".to_owned()),
+            workflow: None,
+            workflow_stage: None,
+            workflow_external_work: None,
+            gang_id: Some("llm".to_owned()),
+            rank: Some(0),
+            tag: None,
+            host: "queue1".to_owned(),
+            owner: "alice".to_owned(),
+            submitted_at: "2026-09-20T00:00:00Z".to_owned(),
+            slots: Vec::new(),
+            log_cap_bytes: 1 << 20,
+            axes: std::collections::BTreeMap::new(),
+        };
+        let mut liveness_errors = std::collections::BTreeMap::new();
+        liveness_errors.insert(
+            ("queue1".to_owned(), id.clone()),
+            "supervisor_liveness_unknown".to_owned(),
+        );
+        let read = spacedeck::jobs::ManifestJobs {
+            jobs: vec![("queue1".to_owned(), meta, JobStatus::Running)],
+            liveness_errors,
+            ..spacedeck::jobs::ManifestJobs::default()
+        };
+
+        let (rows, excluded) =
+            super::retained_gang_ranks("llm", "@all", read, None).expect("complete retained read");
+        assert!(excluded.is_empty());
+        assert_eq!(rows[0].0, "queue1");
+        assert_eq!(rows[0].1.job_id, id);
+        assert_eq!(rows[0].2, JobStatus::Running);
+        assert_eq!(rows[0].3.as_deref(), Some("supervisor_liveness_unknown"));
     }
 
     #[tokio::test]
@@ -8146,6 +8709,158 @@ command = ["true"]
         );
         assert_eq!(hosts.exit, ExitCode::Usage);
         assert_eq!(hosts.code, Some(ErrorCode::InvalidHostSet));
+    }
+
+    #[test]
+    fn command_preview_json_resolves_axes_and_shell_form_without_private_fields() {
+        let manifest = Manifest::from_toml(
+            r#"
+[manifest]
+name = "preview-matrix"
+on = "edge"
+[matrix]
+algo = ["ppo"]
+[job]
+cwd = "/private/work"
+env = { SECRET = "do-not-project" }
+command = "run --algo {algo} --id {job_id} --host {host}"
+"#,
+        )
+        .expect("matrix manifest");
+        let planned = manifest.expand(8).expect("matrix expansion");
+        let previews =
+            spacedeck::manifest::preview_matrix(&manifest, &planned).expect("command preview");
+        let body = preview_json(&previews[0]);
+
+        assert_eq!(body["axes"]["algo"], "ppo");
+        assert_eq!(
+            body["command"],
+            "run --algo ppo --id {job_id} --host {host}"
+        );
+        assert!(body.get("env").is_none(), "secret environment leaked");
+        assert!(body.get("cwd").is_none(), "working directory leaked");
+        assert!(body.get("brace_escapes").is_none());
+    }
+
+    #[test]
+    fn gang_command_preview_keeps_rank_and_rendezvous_symbolic() {
+        let manifest = Manifest::from_toml(
+            r#"
+[manifest]
+name = "preview-gang"
+kind = "gang"
+on = "edge"
+workers = 2
+require = ["gpu"]
+[job]
+env = { SECRET = "do-not-project" }
+command = ["train", "{rank}", "{role}", "{host}", "{job_id}", "{coord}", "{{.ID}}"]
+"#,
+        )
+        .expect("gang manifest");
+        let plan = spacedeck::gang::GangPlan::from_manifest(&manifest).expect("gang plan");
+        let previews = plan.command_previews().expect("gang previews");
+        let body = preview_json(&previews[1]);
+
+        assert_eq!(body["rank"], 1);
+        assert_eq!(body["require"], serde_json::json!(["gpu"]));
+        assert_eq!(
+            body["command"],
+            serde_json::json!(["train", "1", "worker", "{host}", "{job_id}", "{coord}", "{.ID}"])
+        );
+        assert_eq!(body["brace_escapes"], true);
+        assert!(body.get("env").is_none(), "secret environment leaked");
+    }
+
+    #[test]
+    fn copy_mkpath_is_a_one_off_flag_and_fetch_keeps_default() {
+        let cli = crate::Cli::try_parse_from([
+            "spacedeck",
+            "copy",
+            "--mkpath",
+            "edge",
+            "source",
+            "destination",
+        ])
+        .expect("copy arguments");
+        let Some(crate::Command::Copy(args)) = cli.command else {
+            panic!("expected copy command");
+        };
+        assert!(args.mkpath);
+
+        let cli = crate::Cli::try_parse_from(["spacedeck", "fetch", "edge", "remote", "local"])
+            .expect("fetch arguments");
+        let Some(crate::Command::Fetch(args)) = cli.command else {
+            panic!("expected fetch command");
+        };
+        assert!(!args.plan);
+    }
+
+    #[test]
+    fn transfer_plan_redacts_private_options_and_mkpath_wrapper() {
+        let mut profile = spacedeck::sync::SyncProfile::copy(
+            "edge",
+            vec!["/private/source".to_owned()],
+            "~/nested/destination",
+        );
+        profile.mkpath = true;
+        profile.rsync_args = vec!["--rsh".to_owned(), "PRIVATE_OPTION_VALUE".to_owned()];
+        let transfer = profile
+            .transfer("copy", "edge", "edge.example", false)
+            .expect("transfer");
+
+        let (argv, redacted) = safe_transfer_argv(&profile, &transfer, false);
+        assert!(redacted);
+        assert!(argv
+            .iter()
+            .any(|argument| argument == "<redacted-rsync-arg>"));
+        assert!(argv
+            .iter()
+            .any(|argument| argument == "<redacted-rsync-path>"));
+        let rendered = argv.join(" ");
+        assert!(!rendered.contains("PRIVATE_OPTION_VALUE"));
+        assert!(!rendered.contains("--rsync-path"));
+
+        let summary = profile.plan_summary("copy", &[transfer]);
+        assert!(summary.contains("configured mkpath=on"));
+        assert!(!summary.contains("PRIVATE_OPTION_VALUE"));
+        assert!(!summary.contains("--rsync-path"));
+    }
+
+    #[test]
+    fn transfer_plan_redacts_private_options_when_source_is_separator_token() {
+        let mut profile = spacedeck::sync::SyncProfile::copy(
+            "edge",
+            vec!["--".to_owned()],
+            "~/nested/destination",
+        );
+        profile.rsync_args = vec!["--rsh".to_owned(), "PRIVATE_OPTION_VALUE".to_owned()];
+        let transfer = profile
+            .transfer("copy", "edge", "edge.example", true)
+            .expect("transfer");
+
+        let (argv, redacted) = safe_transfer_argv(&profile, &transfer, true);
+        assert!(redacted);
+        assert!(!argv.join(" ").contains("PRIVATE_OPTION_VALUE"));
+        assert!(argv
+            .iter()
+            .any(|argument| argument == "<redacted-rsync-arg>"));
+        assert_eq!(argv[argv.len() - 3], "--");
+        assert_eq!(argv[argv.len() - 2], "--");
+    }
+
+    #[test]
+    fn transfer_plan_fails_closed_for_malformed_argv() {
+        let profile =
+            spacedeck::sync::SyncProfile::copy("edge", vec!["source".to_owned()], "~/destination");
+        let mut transfer = profile
+            .transfer("copy", "edge", "edge.example", true)
+            .expect("transfer");
+        transfer.argv.pop();
+
+        let (argv, redacted) = safe_transfer_argv(&profile, &transfer, true);
+        assert!(redacted);
+        assert_eq!(argv, vec!["<redacted-transfer-argv>"]);
     }
 }
 

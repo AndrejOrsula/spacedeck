@@ -34,10 +34,11 @@ use crossterm::terminal::{
 };
 
 pub use app::{
-    App, ConfirmationMeta, Effect, ExecTarget, Key, OverlayKind, PendingPlan, Placement,
-    RequestKind, RequestState, RequestTicket, SelectionIdentity, View,
+    display_run_environment, parse_browser_environment, App, ConfirmationMeta, Effect, ExecTarget,
+    Key, OverlayKind, PendingPlan, Placement, RequestKind, RequestState, RequestTicket,
+    SelectionIdentity, View, BROWSER_ENV_INVALID,
 };
-pub use ops::{FleetOps, JobRow, Listing, LogChunk, RunAnswer, RunRow, SyncRow};
+pub use ops::{CapacityRow, FleetOps, JobRow, Listing, LogChunk, RunAnswer, RunRow, SyncRow};
 
 #[cfg(feature = "native")]
 pub use ops::NativeOps;
@@ -300,7 +301,7 @@ enum Answer {
         jobs: Option<Listing<JobRow>>,
     },
     Ping(Result<String, ops::OpsError>),
-    FreeSlots(Result<std::collections::BTreeMap<String, u32>, ops::OpsError>),
+    FreeSlots(Result<std::collections::BTreeMap<String, ops::CapacityRow>, ops::OpsError>),
     IdleGpus(Result<std::collections::BTreeMap<String, usize>, ops::OpsError>),
     Wake {
         result: Result<crate::ops::WakeAnswer, ops::OpsError>,
@@ -311,7 +312,7 @@ enum Answer {
         host: String,
         result: Result<Vec<(String, String)>, ops::OpsError>,
     },
-    JobDetail(Result<ops::JobDetail, ops::OpsError>),
+    JobDetail(Box<Result<ops::JobDetail, ops::OpsError>>),
     History(Result<ops::Counted<ops::HistoryRow>, ops::OpsError>),
     Sync {
         result: Result<
@@ -731,7 +732,7 @@ fn start<'a>(app: &mut App, ops: &'a dyn FleetOps, effect: Effect) -> Option<Ans
             Answer::HostDetail { host, result }
         }),
         Effect::JobDetail { job } => {
-            Box::pin(async move { Answer::JobDetail(ops.job_detail(&job).await) })
+            Box::pin(async move { Answer::JobDetail(Box::new(ops.job_detail(&job).await)) })
         }
         Effect::History => Box::pin(async move { Answer::History(ops.history().await) }),
         Effect::Peek { host, session } => Box::pin(async move {
@@ -865,8 +866,9 @@ fn start<'a>(app: &mut App, ops: &'a dyn FleetOps, effect: Effect) -> Option<Ans
                 Answer::Submit { result }
             })
         }
-        Effect::Resume { manifest } => {
+        Effect::Resume { manifest, on } => {
             let mut request = crate::ops::ResumeRequest::new(manifest);
+            request.on = on;
             if let Some(pending) = app.take_pending_resume() {
                 request = pending;
             } else {
@@ -1008,13 +1010,23 @@ impl Freshness {
 ///
 /// The summary and hosts only: the plan's `next_step` is an agent's
 /// instruction, and the modal says which key goes ahead.
-fn plan_lines(summary: &str, hosts: &[String]) -> Vec<String> {
+fn plan_lines(
+    summary: &str,
+    hosts: &[String],
+    jobs: &[spacedeck::manifest::JobPreview],
+) -> Vec<String> {
     let host_line = if hosts.is_empty() {
         "hosts: (none)".to_owned()
     } else {
         format!("hosts: {}", hosts.join(", "))
     };
-    vec![summary.to_owned(), host_line]
+    let mut lines = vec![summary.to_owned(), host_line];
+    if !jobs.is_empty() && !summary.contains("command:") {
+        let mut commands = String::new();
+        spacedeck::manifest::append_command_previews(&mut commands, jobs);
+        lines.push(commands);
+    }
+    lines
 }
 
 /// A status line for rows read from a state file, naming what did not parse.
@@ -1079,7 +1091,7 @@ fn submit_status(answer: &crate::ops::SubmitAnswer) -> String {
 
 #[cfg(feature = "native")]
 fn resume_status(answer: &crate::ops::ResumeAnswer) -> String {
-    match answer {
+    let status = match answer {
         crate::ops::ResumeAnswer::Preview(answer) => format!(
             "resume {}: {} remaining, {} already placed",
             answer.manifest_id, answer.remaining, answer.already_placed
@@ -1096,7 +1108,26 @@ fn resume_status(answer: &crate::ops::ResumeAnswer) -> String {
                 format!(" — {}", answer.note)
             }
         ),
+    };
+    append_resume_liveness(
+        status,
+        match answer {
+            crate::ops::ResumeAnswer::Preview(answer) => &answer.liveness_errors,
+            crate::ops::ResumeAnswer::Placed(answer) => &answer.liveness_errors,
+        },
+    )
+}
+
+#[cfg(feature = "native")]
+fn append_resume_liveness(
+    mut status: String,
+    errors: &[crate::ops::ResumeLivenessError],
+) -> String {
+    if let Some(detail) = crate::ops::resume_liveness_detail(errors) {
+        status.push_str("; liveness error ");
+        status.push_str(&detail);
     }
+    status
 }
 
 #[cfg(feature = "native")]
@@ -1290,7 +1321,11 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
                 let job = request.job.clone();
                 app.set_pending_plan(crate::app::PendingPlan::Cancel(request));
                 app.show_confirmation(
-                    crate::app::plan_text(&plan.summary, &plan.hosts),
+                    crate::app::plan_text_with_jobs(
+                        &plan.summary,
+                        &plan.hosts,
+                        plan.jobs.as_deref().unwrap_or(&[]),
+                    ),
                     crate::app::Effect::Cancel { job },
                     token,
                     expires_at,
@@ -1322,7 +1357,11 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
                 let host = request.host.clone();
                 app.set_pending_plan(crate::app::PendingPlan::Wake(request));
                 app.show_confirmation(
-                    crate::app::plan_text(&plan.summary, &plan.hosts),
+                    crate::app::plan_text_with_jobs(
+                        &plan.summary,
+                        &plan.hosts,
+                        plan.jobs.as_deref().unwrap_or(&[]),
+                    ),
                     crate::app::Effect::Wake { host },
                     token,
                     expires_at,
@@ -1471,8 +1510,16 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
                         text.clone()
                     }
                 };
-                let plan_text = crate::app::plan_text(&plan.summary, &plan.hosts);
-                app.submit_plan_lines = plan_lines(&plan.summary, &plan.hosts);
+                let plan_text = crate::app::plan_text_with_jobs(
+                    &plan.summary,
+                    &plan.hosts,
+                    plan.jobs.as_deref().unwrap_or(&[]),
+                );
+                app.submit_plan_lines = plan_lines(
+                    &plan.summary,
+                    &plan.hosts,
+                    plan.jobs.as_deref().unwrap_or(&[]),
+                );
                 app.submit_plan_token.clone_from(&token);
                 app.submit_plan_expires_at = expires_at;
                 app.set_pending_plan(crate::app::PendingPlan::Submit(request.clone()));
@@ -1506,10 +1553,15 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
                 request.plan_only = false;
                 request.plan_token.clone_from(&token);
                 let manifest = request.manifest_id.clone();
+                let on = request.on.clone();
                 app.set_pending_plan(crate::app::PendingPlan::Resume(request.clone()));
                 app.show_confirmation(
-                    crate::app::plan_text(&plan.summary, &plan.hosts),
-                    Effect::Resume { manifest },
+                    crate::app::plan_text_with_jobs(
+                        &plan.summary,
+                        &plan.hosts,
+                        plan.jobs.as_deref().unwrap_or(&[]),
+                    ),
+                    Effect::Resume { manifest, on },
                     token,
                     expires_at,
                     Some(plan.action),
@@ -1554,21 +1606,18 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
             app.checks = rows;
         }
         Answer::FreeSlots(Ok(slots)) => {
-            let free: u32 = slots.values().sum();
+            let free: u32 = slots.values().map(|row| row.free).sum();
             app.free_slots = slots;
             app.status = format!("{free} slot(s) free across the fleet");
         }
         Answer::HostDetail { host, result } => match result {
-            Ok(facts) => {
-                let body = facts
-                    .into_iter()
-                    .map(|(label, value)| format!("{label:<16} {value}"))
-                    .collect();
-                app.show_detail(host, body);
-            }
+            Ok(facts) => app.show_host_detail(host, facts),
             Err(error) => app.fail(error),
         },
-        Answer::JobDetail(Ok(detail)) => app.show_job_detail(&detail),
+        Answer::JobDetail(result) => match *result {
+            Ok(detail) => app.show_job_detail(&detail),
+            Err(error) => app.fail(error),
+        },
         Answer::History(Ok(read)) => {
             app.status = counted_status(
                 format!("{} record(s) of history", read.rows.len()),
@@ -1590,7 +1639,11 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
                 let on = request.on.clone();
                 app.set_pending_plan(crate::app::PendingPlan::Sync(request));
                 app.show_confirmation(
-                    crate::app::plan_text(&plan.summary, &plan.hosts),
+                    crate::app::plan_text_with_jobs(
+                        &plan.summary,
+                        &plan.hosts,
+                        plan.jobs.as_deref().unwrap_or(&[]),
+                    ),
                     Effect::Sync {
                         profile,
                         on,
@@ -1631,7 +1684,6 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
         | Answer::IdleGpus(Err(error))
         | Answer::Ledger(Err(error))
         | Answer::Checks(Err(error))
-        | Answer::JobDetail(Err(error))
         | Answer::History(Err(error)) => app.fail(error),
         Answer::ProposeHost { alias, result } => match result {
             Ok(block) => {
@@ -1748,7 +1800,7 @@ async fn event_loop(
         };
         if event::poll(std::time::Duration::from_millis(poll_for))? {
             if let Event::Key(key) = event::read()? {
-                if handle_key_event(terminal, app, ops, &mut action, &mut sweep, key)? {
+                if handle_key_event(terminal, app, ops, &mut action, &mut sweep, key).await? {
                     return Ok(());
                 }
             }
@@ -1786,7 +1838,7 @@ async fn event_loop(
 }
 
 #[cfg(feature = "native")]
-fn handle_key_event<'a>(
+async fn handle_key_event<'a>(
     terminal: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
     app: &mut App,
     ops: &'a dyn FleetOps,
@@ -1839,7 +1891,7 @@ fn handle_key_event<'a>(
         // The one effect the event loop performs itself: it needs the
         // terminal, which `start` does not hold.
         if let Effect::Exec { what, how } = &effect {
-            hand_over(terminal, app, ops, what, *how)?;
+            hand_over(terminal, app, ops, what, *how).await?;
         } else if (action.is_some() || app.live.is_some())
             && !matches!(effect, Effect::None)
             && request_spec(&effect).0 != RequestKind::Action
@@ -1921,14 +1973,14 @@ async fn poll_slot(slot: &mut Option<InFlight<'_>>) -> Answer {
 /// cockpit has to come back to a usable one, so raw mode and the alternate
 /// screen are re-entered even when the command could not be started at all.
 #[cfg(feature = "native")]
-fn hand_over(
+async fn hand_over(
     terminal: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
     app: &mut App,
     ops: &dyn FleetOps,
     what: &ExecTarget,
     how: Placement,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (inner, label) = match resolve_exec(app, ops, what) {
+    let (inner, label) = match resolve_exec(app, ops, what).await {
         Ok(pair) => pair,
         Err(message) => {
             app.status = message;
@@ -1936,13 +1988,20 @@ fn hand_over(
         }
     };
     let argv = placed_argv(&inner, how, &label);
+    let host = match what {
+        ExecTarget::Shell { host } | ExecTarget::Attach { host, .. } => Some(host.as_str()),
+        _ => None,
+    };
 
     // A zellij pane runs beside the cockpit, so the terminal never changes
     // hands and there is nothing to restore.
     if !matches!(how, Placement::Suspend) {
-        app.status = match std::process::Command::new(&argv[0])
-            .args(&argv[1..])
-            .status()
+        let command = host.map_or_else(
+            || ops.foreground_command("", &argv),
+            |host| ops.foreground_command(host, &argv),
+        );
+        app.status = match command
+            .and_then(|mut command| command.status().map_err(|error| error.to_string()))
         {
             Ok(status) if status.success() => format!("{label}: opened"),
             Ok(status) => format!("{label}: zellij exited {status}"),
@@ -1956,9 +2015,12 @@ fn hand_over(
     terminal.show_cursor()?;
 
     println!("spacedeck: {label}  (exit to return to the cockpit)");
-    let outcome = std::process::Command::new(&argv[0])
-        .args(&argv[1..])
-        .status();
+    let outcome = host
+        .map_or_else(
+            || ops.foreground_command("", &argv),
+            |host| ops.foreground_command(host, &argv),
+        )
+        .and_then(|mut command| command.status().map_err(|error| error.to_string()));
 
     enable_raw_mode()?;
     execute!(terminal.backend_mut(), EnterAlternateScreen)?;
@@ -1977,7 +2039,7 @@ fn hand_over(
 /// This is where the inventory, the environment and the filesystem are allowed
 /// to matter, and the state machine deliberately has none of them.
 #[cfg(feature = "native")]
-fn resolve_exec(
+async fn resolve_exec(
     app: &App,
     ops: &dyn FleetOps,
     what: &ExecTarget,
@@ -1999,9 +2061,13 @@ fn resolve_exec(
             session,
             backend,
         } => {
-            let argv = ops.attach_argv(host, session, backend).ok_or_else(|| {
-                format!("cannot attach to {backend} session {host}/{session} from this backend")
-            })?;
+            let argv = ops
+                .attach_argv_async(host, session, backend)
+                .await
+                .map_err(|error| error.message)?
+                .ok_or_else(|| {
+                    format!("cannot attach to {backend} session {host}/{session} from this backend")
+                })?;
             Ok((argv, format!("{host}/{session}")))
         }
         ExecTarget::EditConfig => {
@@ -2319,8 +2385,111 @@ mod theme_tests {
 mod sweep_tests {
     use super::{absorb, Answer, Freshness};
     use crate::app::App;
-    use crate::ops::{CannedOps, JobRow, Listing, LogChunk};
+    use crate::ops::{
+        CancelAnswer, CancelRequest, CannedOps, FleetOps, Gated, JobRow, Listing, LogChunk,
+        OpsError, OpsFuture, Plan, ResumeAnswer, ResumeRequest, RunAnswer,
+    };
     use crate::View;
+    use spacedeck::telemetry::{GpuSample, HostSample};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct ResumeRecordingOps {
+        canned: CannedOps,
+        requests: Arc<Mutex<Vec<ResumeRequest>>>,
+    }
+
+    impl FleetOps for ResumeRecordingOps {
+        fn fleet(&self) -> OpsFuture<'_, Result<Vec<spacedeck::telemetry::HostSample>, OpsError>> {
+            self.canned.fleet()
+        }
+
+        fn jobs(&self, all: bool) -> OpsFuture<'_, Result<Listing<JobRow>, OpsError>> {
+            self.canned.jobs(all)
+        }
+
+        fn logs<'a>(
+            &'a self,
+            job: &'a str,
+            offset: u64,
+            stderr: bool,
+        ) -> OpsFuture<'a, Result<LogChunk, OpsError>> {
+            self.canned.logs(job, offset, stderr)
+        }
+
+        fn sync_profiles(&self) -> Vec<crate::ops::SyncRow> {
+            self.canned.sync_profiles()
+        }
+
+        fn run<'a>(
+            &'a self,
+            host_set: &'a str,
+            command: &'a [String],
+            cwd: Option<&'a str>,
+            env: &'a [String],
+        ) -> OpsFuture<'a, Result<RunAnswer, OpsError>> {
+            self.canned.run(host_set, command, cwd, env)
+        }
+
+        fn cancel<'a>(
+            &'a self,
+            request: &'a CancelRequest,
+        ) -> OpsFuture<'a, Result<CancelAnswer, OpsError>> {
+            self.canned.cancel(request)
+        }
+
+        fn ssh_target(&self, host: &str) -> Option<String> {
+            self.canned.ssh_target(host)
+        }
+
+        fn resume<'a>(
+            &'a self,
+            request: &'a ResumeRequest,
+        ) -> OpsFuture<'a, Result<Gated<ResumeAnswer, ResumeRequest>, OpsError>> {
+            let request = request.clone();
+            let requests = Arc::clone(&self.requests);
+            Box::pin(async move {
+                requests
+                    .lock()
+                    .expect("resume request lock")
+                    .push(request.clone());
+                if request.plan_only {
+                    Ok(Gated::Plan(Plan {
+                        token: "resume-plan".to_owned(),
+                        expires_at: u64::MAX,
+                        action: "resume".to_owned(),
+                        summary: "resume narrowed manifest\nLiveness uncertain for retained \
+                            job(s):\n  sd-01JQZ000000000000000000000 on work-1: \
+                            process_group_liveness_unknown"
+                            .to_owned(),
+                        hosts: vec!["work-1".to_owned()],
+                        next_step: "press y".to_owned(),
+                        jobs: None,
+                        request,
+                    }))
+                } else {
+                    Ok(Gated::Completed(ResumeAnswer::Preview(
+                        crate::ops::ResumePreview {
+                            schema: "spacedeck/v1".to_owned(),
+                            ok: true,
+                            manifest_id: request.manifest_id,
+                            found_on: "work-1".to_owned(),
+                            total: 1,
+                            already_placed: 1,
+                            remaining: 0,
+                            placed_now: 0,
+                            unread_excluded: Vec::new(),
+                            liveness_errors: vec![crate::ops::ResumeLivenessError {
+                                host: "work-1".to_owned(),
+                                job_id: "sd-01JQZ000000000000000000000".to_owned(),
+                                liveness_error: "process_group_liveness_unknown".to_owned(),
+                            }],
+                        },
+                    )))
+                }
+            })
+        }
+    }
 
     fn job(id: &str) -> JobRow {
         JobRow {
@@ -2330,7 +2499,54 @@ mod sweep_tests {
             manifest: None,
             gang: None,
             status: spacedeck::job::JobStatus::Running,
+            liveness_error: None,
         }
+    }
+
+    #[tokio::test]
+    async fn native_resume_preserves_narrowing_through_plan_and_confirmation() {
+        let ops = ResumeRecordingOps {
+            canned: CannedOps::default(),
+            requests: Arc::new(Mutex::new(Vec::new())),
+        };
+        let mut app = App::new(Vec::new());
+        let mut fresh = Freshness::default();
+        let effect = crate::Effect::Resume {
+            manifest: "sweep".to_owned(),
+            on: Some("@work".to_owned()),
+        };
+        let first = super::start(&mut app, &ops, effect).expect("resume plan request");
+        absorb(&mut app, &mut fresh, &ops, first.await);
+        assert_eq!(
+            ops.requests.lock().expect("resume request lock")[0].on,
+            Some("@work".to_owned())
+        );
+        let crate::app::Overlay::Confirm { plan, then } = app.overlay.clone() else {
+            panic!("resume plan did not ask for confirmation")
+        };
+        assert!(plan.contains("process_group_liveness_unknown"), "{plan}");
+        assert_eq!(
+            *then,
+            crate::Effect::Resume {
+                manifest: "sweep".to_owned(),
+                on: Some("@work".to_owned()),
+            }
+        );
+
+        let approved = app.on_key(crate::Key::Char('y'));
+        let second = super::start(&mut app, &ops, approved).expect("approved resume");
+        absorb(&mut app, &mut fresh, &ops, second.await);
+        let requests = ops.requests.lock().expect("resume request lock");
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].on, Some("@work".to_owned()));
+        assert!(!requests[1].plan_only);
+        assert_eq!(requests[1].plan_token.as_deref(), Some("resume-plan"));
+        assert!(app.status.contains("work-1"), "{}", app.status);
+        assert!(
+            app.status.contains("process_group_liveness_unknown"),
+            "{}",
+            app.status
+        );
     }
 
     /// The read-path counter hears about a view the person opened and about a
@@ -2682,6 +2898,41 @@ mod sweep_tests {
             app.status,
             "1 host(s): 1 ok, 0 failed, 0 unreachable — 1 distinct answer(s)"
         );
+    }
+
+    #[test]
+    fn native_host_detail_answer_uses_latest_fleet_memory_before_capabilities() {
+        let mut sample = HostSample {
+            host: "dgx-queue-01".to_owned(),
+            ..HostSample::default()
+        };
+        sample.gpus = vec![GpuSample {
+            index: 0,
+            name: "NVIDIA A100".to_owned(),
+            memory_total_mb: Some(8192),
+            memory_used_mb: Some(4096),
+            memory: None,
+            utilization_pct: 0,
+            temperature_c: 40,
+            uuid: None,
+        }];
+        let mut app = App::new(Vec::new());
+        app.absorb_fleet(vec![sample]);
+        absorb(
+            &mut app,
+            &mut Freshness::default(),
+            &CannedOps::default(),
+            Answer::HostDetail {
+                host: "dgx-queue-01".to_owned(),
+                result: Ok(vec![("jobs".to_owned(), "Supported".to_owned())]),
+            },
+        );
+        let crate::app::Overlay::Detail { body, .. } = app.overlay else {
+            panic!("host detail answer did not open a detail overlay");
+        };
+        assert_eq!(body[0], "latest Fleet sample");
+        assert_eq!(body[1], "gpu0 memory  4/8GiB");
+        assert!(body[2].starts_with("jobs"), "{body:?}");
     }
 
     #[test]

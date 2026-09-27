@@ -56,6 +56,18 @@ A machine-readable classification of a refusal.<br><br>The exit code classifies 
 | `unreachable` | A host could not be reached, or the command could not be run on it. Retryable when the transport says so — MCP `internal_error` with `retryable` in `data`, or an `isError` result for a listing no host answered; HTTP 503, beside the row for a ping; command-line exit 3 (or 1 when some hosts answered). |
 | `internal` | Something went wrong that is not the caller's fault. |
 
+## `AuditLookupError`
+
+Why an audit record prefix could not be resolved for replay.
+
+Declared in `spacedeck_core::audit` (`crates/spacedeck_core/src/audit.rs`).
+
+| Variant | Message | When it fires |
+|---------|---------|---------------|
+| `NotFound { id, path }` | `no record with id {id} in {path}` | No record matched the requested id prefix. |
+| `Ambiguous { id, count, ids }` | `{id} names {count} records; give more of the id: {ids}` | More than one record matched the requested id prefix. |
+| `Read { path, source }` | `could not read {path}: {source}` | The audit log could not be read. |
+
 ## `WatchModelError`
 
 Errors in the shared watch request model.
@@ -221,11 +233,23 @@ Declared in `spacedeck_core::inventory` (`crates/spacedeck_core/src/inventory.rs
 | `GroupNamesUnknownHost { group, host }` | `group {group:?} names host {host:?}, which is not defined in [hosts.*]` | A group names a host that no `[hosts.*]` block defines.<br><br>The inventory is the allowlist, so this fails `config check` rather than silently refusing the host at run time. |
 | `MacOnPattern { pattern, count }` | `[hosts.{pattern:?}] names {count} hosts and one mac; a MAC address is one NIC's, so give each host its own block` | A host pattern naming several hosts carries a `mac`, which is one NIC's address and cannot belong to all of them. |
 | `OptionLikeAddress { pattern, field, value }` | `[hosts.{pattern:?}] {field} {value:?} begins with '-', which an SSH client reads as an option rather than as a host; an address that starts with a dash cannot be distinguished from `-oProxyCommand=…` and is refused` | An `addr` or `peer_addr` that an SSH client would read as an option.<br><br>`addr = "-oProxyCommand=…"` is a host that runs a command on the *operator's* machine the first time anything reaches for it. The inventory is the allowlist and adding a host to it is already a grant of access, but a grant of access to a remote machine is not a grant to execute locally, and the two must not be spelled the same way. |
+| `LocalWithAddress { pattern }` | `[hosts.{pattern:?}] local = true cannot be combined with an explicit addr; omit addr for local hosts` | A local host cannot also configure an explicit SSH address. |
 | `NotAnIpv6Literal { pattern, field, value }` | `[hosts.{pattern:?}] {field} {value:?} is bracketed but is not an IPv6 literal; brackets around an address are only for IPv6 literals such as "[2001:db8::1]" or "[fe80::1%eth0]", with no port, while a numeric rangeset is written inside a name such as "node[1-4]"` | An `addr` or `peer_addr` written in brackets that is not an IPv6 literal.<br><br>Brackets around an address mean exactly one thing: an IPv6 literal, optionally with a `%zone`, as in `[2001:db8::1]` or `[fe80::1%eth0]`. A value that is bracketed but does not parse as one is neither an address nor a rangeset, and guessing which was meant would be worse than saying what the brackets mean. |
 | `BadMac { pattern, reason }` | `[hosts.{pattern:?}] mac: {reason}` | A `mac` that is not a MAC address. |
 | `InvalidTokenAuthority { message }` | `invalid token authority: {message}` | The configured token authority is malformed, absent, or non-executable. |
 | `Pattern(…)` | `in host pattern: {0}` | A pattern in the inventory could not be expanded. |
 | `Parse { message }` | `could not parse configuration: {message}` | The configuration file could not be parsed. |
+
+## `AliasRootError`
+
+A read-only alias-root consistency failure.
+
+Declared in `spacedeck_core::alias_root` (`crates/spacedeck_core/src/alias_root.rs`).
+
+| Variant | Message | When it fires |
+|---------|---------|---------------|
+| `MissingMachineId { host }` | `host {host:?} has no measured machine id; its state root cannot be compared` | A successful capability answer did not contain a stable machine id. |
+| `ConflictingRoots { machine_id, hosts, roots }` | `machine {machine_id:?} has aliases {hosts:?} with differing derived state roots {roots:?}` | Aliases measured the same machine but derived different roots. |
 
 ## `HostSetError`
 
@@ -318,6 +342,7 @@ Declared in `spacedeck_core::wake` (`crates/spacedeck_core/src/wake.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
+| `LocalTarget { hosts }` | `cannot wake local host(s) as targets: {hosts}; local hosts have no separate LAN target` | A local inventory host was selected as a wake target. |
 | `NoMac { hosts }` | `no mac for {hosts}: `wake` needs `mac = ".."` on the host in the inventory` | A host in the set has no `mac` in the inventory. |
 | `BadMac { host, detail }` | `{host}: {detail}` | A host has a `mac` that is not one. |
 | `Unreachable { host, detail }` | `{host}: {detail}` | A relay could not be reached to ask what it can run. |
@@ -348,11 +373,11 @@ Declared in `spacedeck_core::plan` (`crates/spacedeck_core/src/plan.rs`).
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
-| `Unknown { token }` | `plan token {token:?} is unknown, already used, or revoked` | No such token, or it has already been spent.<br><br>The two are deliberately one error: a token is one-shot, so "already used" and "never existed" are the same answer to the only question that matters — this call is not authorised. |
-| `Expired { token }` | `plan token {token:?} expired; make the plan again and re-read it` | The token was valid but is past its lifetime. |
-| `WrongAction { token, minted_for, offered_for }` | `plan token {token:?} was minted for {minted_for:?}, not {offered_for:?}` | The token was minted for a different verb. |
-| `Unsupported { token, format }` | `plan token {token:?} uses unsupported approval format {format:?}; make the plan again` | The stored record predates the private approval format or uses a format this release does not understand. |
-| `BindingMismatch { token, approved, asked, difference }` | `plan token {token:?} does not match the approved request: {difference}` | The stored record is valid, but the confirming request differs from the request that was approved. A confirming call spends this token. |
+| `Unknown { token }` | `plan token is unknown, already used, or revoked` | No such token, or it has already been spent.<br><br>The two are deliberately one error: a token is one-shot, so "already used" and "never existed" are the same answer to the only question that matters — this call is not authorised. |
+| `Expired { token }` | `plan token expired; make the plan again and re-read it` | The token was valid but is past its lifetime. |
+| `WrongAction { token, minted_for, offered_for }` | `plan token was minted for {minted_for:?}, not {offered_for:?}` | The token was minted for a different verb. |
+| `Unsupported { token, format }` | `plan token uses unsupported approval format {format:?}; make the plan again` | The stored record predates the private approval format or uses a format this release does not understand. |
+| `BindingMismatch { token, approved, asked, difference }` | `plan token does not match the approved request: {difference}` | The stored record is valid, but the confirming request differs from the request that was approved. A confirming call spends this token. |
 | `Io { path, message }` | `cannot use the plan store at {path}: {message}` | The store could not be read or written. |
 
 ## `GateError`
@@ -364,8 +389,8 @@ Declared in `spacedeck_core::plan` (`crates/spacedeck_core/src/plan.rs`).
 | Variant | Message | When it fires |
 |---------|---------|---------------|
 | `Token(…)` | *(the wrapped error's own message)* | The token is unknown, spent, expired, or minted for another verb. |
-| `WrongCall { token, action, approved, asked, difference }` | `plan token {token:?} was minted for a different {action}: it approved {approved} host(s) and this call has {asked} host(s); {difference}. The token is now spent; call {action} again without one to get a plan for what you actually want to do` | The token was valid but was minted for a different call.<br><br>Spent either way: a token offered for the wrong call must not stay usable, or a caller can try variations until one is accepted, which is the opposite of what one-shot is for. |
-| `PlanOnlyToken { token }` | `plan-only request cannot also consume plan token {token:?}` | A plan token was supplied to a preview request. Preview never spends a token and never executes; confirm by sending the token without this mode enabled. |
+| `WrongCall { token, action, approved, asked, difference }` | `plan token was minted for a different {action}: it approved {approved} host(s) and this call has {asked} host(s); {difference}. The token is now spent; call {action} again without one to get a plan for what you actually want to do` | The token was valid but was minted for a different call.<br><br>Spent either way: a token offered for the wrong call must not stay usable, or a caller can try variations until one is accepted, which is the opposite of what one-shot is for. |
+| `PlanOnlyToken { token }` | `plan-only request cannot also consume a plan token` | A plan token was supplied to a preview request. Preview never spends a token and never executes; confirm by sending the token without this mode enabled. |
 
 ## `SyncError`
 
@@ -383,6 +408,13 @@ Declared in `spacedeck_core::sync` (`crates/spacedeck_core/src/sync.rs`).
 | `DeleteIntoSharedPath { name, into }` | `sync profile {name:?} pulls into {into:?} with delete = true, and that path is the same for every host — each host would delete the files the previous one just fetched. Put {{host}} in `into`, or drop `delete`` | A pull sets `delete` into a directory every host shares.<br><br>`{host}` is what keeps a fleet-wide pull from having ten hosts overwrite each other. With `delete` on and without it, they do worse than overwrite: each host in turn removes everything the previous ones brought, and the profile ends having collected one host's files and destroyed the rest. Refused, because there is no reading of that configuration under which it is what someone meant. |
 | `FetchIntoSharedPath { into, hosts }` | `fetching from {hosts} hosts into {into:?} would put them all in one directory, and files with the same name would overwrite each other; put {{host}} in the destination` | A one-off `fetch` would land several hosts in one directory.<br><br>A written profile may pull many hosts into one path: an operator who typed that block chose it, and there are trees where the files are disjoint and accumulating them is the point. A `fetch` is typed once, at a prompt, about a directory whose contents nobody has looked at yet — and the shape it is used for is `~/runs` from every host, where the file names are identical on every one of them. The last host would win and nothing would say so.<br><br>Refused rather than serialised, because "which host did this come from" is not a question the result can answer afterwards. |
 | `UnsafeRemotePath { name, path, character }` | `sync profile {name:?}: the remote path {path:?} contains {character:?}, which the remote shell would read as syntax rather than as part of a path` | A remote path contains a character the remote shell would read as syntax.<br><br>`rsync` hands the remote path to a shell on the far side — that is how `~` expands — so a path containing `;`, `$(…)` or a backtick is a command on a machine the operator reached with an SSH key. |
+| `MkpathNamedUserTilde { name, path }` | `sync profile {name:?}: mkpath cannot create named-user remote path {path:?}; use ~ or ~/...` | `mkpath` cannot safely prepare a named-user tilde path. |
+| `MkpathRsyncPathOverride { name }` | `sync profile {name:?}: mkpath cannot be combined with an rsync-path override in rsync_args` | `rsync_args` attempted to replace the destination-parent guard. |
+| `RsyncArgsOptionTerminator { name }` | `sync profile {name:?}: rsync_args cannot contain the standalone option terminator --` | `rsync_args` attempted to take ownership of the option terminator. |
+| `MkpathInvalidDestination { name, path, reason }` | `sync profile {name:?}: cannot prepare mkpath destination {path:?}: {reason}` | The shared parent-wrapper renderer rejected a destination. |
+| `LocalPathInvalid { name, path, reason }` | `sync profile {name:?}: local path {path:?} is invalid: {reason}` | A local transfer path is empty, unsafe, or cannot be resolved locally. |
+| `LocalPathOverlap { name, source_path, destination }` | `sync profile {name:?}: local source {source_path:?} overlaps destination {destination:?} with delete = true` | A local transfer would let `delete` remove its source tree. |
+| `LocalPathResolution { name, path, reason }` | `sync profile {name:?}: local path {path:?} could not be resolved: {reason}` | Existing local ancestors could not be resolved safely. |
 | `NotRunnable { message }` | `could not run rsync: {message}` | `rsync` itself could not be started. |
 | `DestinationCreate { path, message }` | `could not create local sync destination {path:?}: {message}; create the parent directory first or check its permissions` | The local destination for a pull could not be prepared.<br><br>This is reported before `rsync` starts. Otherwise an inaccessible parent is misreported as a generic transfer failure, which leaves the operator guessing whether the remote host, `rsync`, or the local filesystem was at fault. |
 | `EmptyCommand { command }` | `could not run {command}: command argv is empty` | A process command was empty and therefore could not be started. |
@@ -454,7 +486,7 @@ Declared in `spacedeck_core::jobs` (`crates/spacedeck_core/src/jobs.rs`).
 | `SubmissionRecordUnavailable { host, message }` | `submission record on {host} is unavailable: {message}` | The target could not publish or read the durable submission record. |
 | `SubmissionRecordConflict { host, expected, actual }` | `submission record on {host} changed concurrently (expected {expected}, found {actual}); reread before retrying` | A concurrent writer advanced the durable submission record after this caller read its expected version. |
 | `SubmissionRecordProtocol { host, message }` | `submission record helper on {host} returned an invalid answer: {message}` | A submission-record helper returned a malformed answer. |
-| `JobsDegraded { host, reason }` | `host {host} runs detached jobs with a weaker guarantee ({reason}); pass --allow-degraded to accept it` | The host carries jobs with a weaker guarantee, and the caller did not opt in.<br><br>`setsid` without `--wait`: the supervisor cannot be told when the payload has started, so it waits on the payload's own readiness signal instead. `--allow-degraded` accepts that trade knowingly. |
+| `JobsDegraded { host, reason }` | `host {host} runs detached jobs with a weaker guarantee ({reason}); pass --allow-degraded to accept it` | The host carries jobs with a weaker guarantee, and the caller did not opt in.<br><br>`setsid` without `--wait`: the supervisor cannot be told when the payload has started, so it waits on the payload's own readiness signal instead. A host without `python3` cannot answer the process-group liveness probe while a job is running. `--allow-degraded` accepts either trade knowingly. |
 | `NoMachineId { host }` | `host {host} reports no stable machine id (/etc/machine-id, the D-Bus copy and `uname -n` all came back empty), so its job state root cannot be scoped to it. Two hosts sharing a $HOME would then share one slot tree. Run, ping, status and sync still work here` | The host has no stable machine id, so its state root cannot be scoped to it.<br><br>Keys the job state root on the machine id precisely because the reference inventory contains hosts with a shared `$HOME`: without it, five machines collapse into one slot tree and every remote job is declared `lost`. Falling back to a constant — which is what `unwrap_or("unknown")` did — recreates that collision for exactly the hosts that cannot supply an id, silently, under a name that reads like a placeholder rather than like a shared root.<br><br>The probe tries `/etc/machine-id`, then D-Bus's copy, then `uname -n`, so reaching this means all three failed. Read-only verbs are unaffected: this refusal is only for the ones that keep state. |
 | `JobsUnsupported { host, reason }` | `host {host} cannot run detached jobs ({reason}). --allow-degraded does not cover this: without a second session a cancel would destroy the job's own status writer. ping, status and sync still work here` | The host cannot carry detached jobs at all.<br><br>Not something to try harder at, and not something a flag opens: without a second session the supervisor shares the payload's process group, so an escalated cancel destroys the status writer and the job is pinned `running` forever. Opting in would be opting into a confirmed defect, which is why `--allow-degraded` does not reach this case — it said it did for a while, and following that advice produced the identical refusal a second time.<br><br>The message does not promise `run`: when the missing piece is `setsid`, a supervised run is refused too, and the same text covers that host. |
 | `TooManyTenants { host, running, cap }` | `host {host} already runs {running} zero-slot job(s), which is limits.max_tenants = {cap}; those take no capacity lease, so this is the only thing counting them` | The host already carries as many zero-slot jobs as the caps allow.<br><br>A zero-slot job takes no lease, so the mutex that stops slots being double-booked never sees it — the CLI spec says as much, that `slots_per_job = 0` is otherwise unbounded. `limits.max_tenants` was the answer to that and was read by nothing, so the answer did not apply. |
@@ -542,6 +574,8 @@ Declared in `spacedeck_core::session` (`crates/spacedeck_core/src/session.rs`).
 | `MalformedTarget { text }` | `{text:?} is not <host>/<session>; peek and watch-session need both halves` | A `<host>/<session>` argument had no slash. |
 | `MalformedName { name }` | `session name {name:?} contains a control character, which no multiplexer produces` | A session name could not be used.<br><br>Names reach this layer from agents and HTTP requests, and they become arguments to a command on a target. They are quoted rather than interpolated, so this refuses only what a multiplexer could not have produced in the first place. |
 | `NoSuchSession { name, host }` | `no session {name:?} on {host}; `spacedeck sessions --on {host}` lists what is there` | The named session is not on that host. |
+| `NotLocal { host }` | `{host} is an SSH host; direct session attach requires `local = true`` | A direct multiplexer attach was requested for an SSH host. |
+| `Transport { host, name, source }` | `could not resolve local session {name:?} on {host}: {source}` | A local tmux-name lookup could not be completed. |
 | `MalformedPeek { host, reason }` | `cannot read the pane dump from {host}: {reason}` | The peek produced something that was not the expected shape. |
 
 ## `WorkflowError`

@@ -48,10 +48,12 @@ fn host() -> Host {
     Host {
         name: "target".into(),
         addr: "target.example".into(),
+        local: false,
         peer_addr: None,
         tags: Vec::new(),
         gpus: 0,
         slots: 1,
+        slots_explicit: false,
         strict_gpu: false,
         path: None,
         state_root: Some("/tmp/workflow-protocol-state".into()),

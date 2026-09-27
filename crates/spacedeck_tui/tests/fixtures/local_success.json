@@ -1,0 +1,100 @@
+{
+  "detail": {
+    "argv": [],
+    "events": [
+      {
+        "event": "supervisor_started",
+        "schema": "spacedeck/lifecycle-v1"
+      },
+      {
+        "event": "payload_started",
+        "schema": "spacedeck/lifecycle-v1"
+      },
+      {
+        "event": "controller_ready",
+        "schema": "spacedeck/lifecycle-v1"
+      },
+      {
+        "event": "payload_drained",
+        "schema": "spacedeck/lifecycle-v1"
+      },
+      {
+        "event": "status_written",
+        "schema": "spacedeck/lifecycle-v1"
+      }
+    ],
+    "events_skipped": 0,
+    "exit": 0,
+    "extra": [
+      [
+        "owner",
+        ""
+      ],
+      [
+        "submitted",
+        "2026-09-19T14:48:05Z"
+      ],
+      [
+        "started",
+        "2026-09-19T14:48:05Z"
+      ],
+      [
+        "ended",
+        "2026-09-19T14:48:06Z"
+      ]
+    ],
+    "gang": null,
+    "host": "target",
+    "id": "sd-01M2X271480A1EEHRFCC6KN705",
+    "manifest": "x4-success",
+    "result_line": "result: x4-success",
+    "status": "exited:0",
+    "tag": null
+  },
+  "jobs": {
+    "rows": [
+      {
+        "gang": null,
+        "host": "target",
+        "id": "sd-01M2X26Y6GBX80EEFYSZ0K9TH5",
+        "manifest": "x2-success",
+        "status": "exited:0",
+        "tag": null
+      },
+      {
+        "gang": null,
+        "host": "target",
+        "id": "sd-01M2X271480A1EEHRFCC6KN705",
+        "manifest": "x4-success",
+        "status": "exited:0",
+        "tag": null
+      }
+    ],
+    "unreachable": 0
+  },
+  "logs": {
+    "stderr": {
+      "generation": 0,
+      "next_offset": 10,
+      "text": "x4-stderr\n"
+    },
+    "stdout": {
+      "generation": 0,
+      "next_offset": 30,
+      "text": "x4-success\nresult: x4-success\n"
+    }
+  },
+  "provenance": {
+    "command": "sh -c printf 'x4-success\\nresult: x4-success\\n'; printf 'x4-stderr\\n' >&2",
+    "generated_at": "1789829286",
+    "generator": "local_http_remote_tui_covers_successful_operations",
+    "source": "crates/spacedeck_tui/tests/local_remote.rs",
+    "transport": "LocalTransport -> axum HTTP -> HttpOps"
+  },
+  "run": {
+    "exit": 0,
+    "host": "target",
+    "output": "x4-success\nresult: x4-success\n"
+  },
+  "schema_version": 1
+}

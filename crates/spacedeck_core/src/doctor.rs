@@ -773,6 +773,27 @@ mod tests {
         assert!(check.detail.contains("jobs: degraded"), "{}", check.detail);
     }
 
+    #[test]
+    fn missing_machine_id_is_reported_as_unsupported_by_doctor() {
+        let capabilities = Capabilities::parse(
+            "uname=Linux x86_64\nsetsid=yes\nsetsid_wait=yes\nbase64=-d\nproc=yes\nmachine_id=\n",
+        );
+        let warnings = capabilities.warnings();
+        let check = host_check(&HostCapabilities {
+            host: "nameless".to_owned(),
+            jobs: Some(capabilities.job_support()),
+            warnings,
+            capabilities: Some(capabilities),
+            error: None,
+        });
+        assert_eq!(check.verdict, Verdict::Warn, "{}", check.detail);
+        assert!(
+            check.detail.contains("jobs: unsupported"),
+            "{}",
+            check.detail
+        );
+    }
+
     /// What is missing is named, because that is the part an operator can act
     /// on — and `python3` gets its own clause naming what breaks, because
     /// without it the job liveness probe answers `unknown` on every poll and

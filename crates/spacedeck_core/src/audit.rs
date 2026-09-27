@@ -587,7 +587,7 @@ impl AuditLog {
         // recorded by the cockpit or the CLI carried no client and no token
         // name, and "what does an audit line contain" had a different answer
         // depending on who asked. The trail is the security record; the one
-        // thing it must not be is inconsistent about what it says (§15 S4).
+        // thing it must not be is inconsistent about what it says.
         //
         // Behind the feature because the task-locals it reads are tokio's, and
         // a browser build has neither a runtime nor a listener to be
@@ -744,6 +744,39 @@ pub enum Replay {
     },
 }
 
+/// Why an audit record prefix could not be resolved for replay.
+#[cfg(feature = "system")]
+#[derive(Debug, thiserror::Error)]
+pub enum AuditLookupError {
+    /// No record matched the requested id prefix.
+    #[error("no record with id {id} in {path}")]
+    NotFound {
+        /// The id or prefix the caller supplied.
+        id: String,
+        /// The audit log that was searched.
+        path: PathBuf,
+    },
+    /// More than one record matched the requested id prefix.
+    #[error("{id} names {count} records; give more of the id: {ids}")]
+    Ambiguous {
+        /// The id or prefix the caller supplied.
+        id: String,
+        /// The total number of matching records.
+        count: usize,
+        /// The first few matching ids, joined for the human diagnostic.
+        ids: String,
+    },
+    /// The audit log could not be read.
+    #[error("could not read {path}: {source}")]
+    Read {
+        /// The audit log that could not be read.
+        path: PathBuf,
+        /// The underlying read failure.
+        #[source]
+        source: std::io::Error,
+    },
+}
+
 /// Reads a record back into the call that produced it, or says why it cannot.
 ///
 /// Pure, so the refusals can be tested without a log: a record with no id, a
@@ -821,14 +854,19 @@ pub fn replay_of(entry: &AuditEntry) -> Result<Replay, String> {
 ///
 /// # Errors
 ///
-/// No record with that id, or a prefix that names more than one — which says
-/// how many and shows the first few, because the answer is to give more of the
-/// id rather than to guess.
+/// Returns [`AuditLookupError::NotFound`] when no record has that id prefix,
+/// [`AuditLookupError::Ambiguous`] when more than one record matches, or
+/// [`AuditLookupError::Read`] when the audit log cannot be read. An ambiguous
+/// result says how many records matched and shows the first few, because the
+/// answer is to give more of the id rather than to guess.
 #[cfg(feature = "system")]
-pub fn find_record(log: &AuditLog, id: &str, actor: &str) -> Result<AuditEntry, String> {
+pub fn find_record(log: &AuditLog, id: &str, actor: &str) -> Result<AuditEntry, AuditLookupError> {
     let text = log
         .snapshot()
-        .map_err(|e| format!("could not read {}: {e}", log.path().display()))?
+        .map_err(|source| AuditLookupError::Read {
+            path: log.path().to_owned(),
+            source,
+        })?
         .unwrap_or_default();
     let mut matches = Vec::new();
     let mut count = 0usize;
@@ -850,17 +888,18 @@ pub fn find_record(log: &AuditLog, id: &str, actor: &str) -> Result<AuditEntry, 
         }
     }
     match count {
-        0 => Err(format!(
-            "no record with id {id} in {}",
-            log.path().display()
-        )),
+        0 => Err(AuditLookupError::NotFound {
+            id: id.to_owned(),
+            path: log.path().to_owned(),
+        }),
         1 => Ok(matches.remove(0)),
         count => {
             let ids: Vec<&str> = matches.iter().map(|e| e.id.as_str()).collect();
-            Err(format!(
-                "{id} names {count} records; give more of the id: {}",
-                ids.join(", ")
-            ))
+            Err(AuditLookupError::Ambiguous {
+                id: id.to_owned(),
+                count,
+                ids: ids.join(", "),
+            })
         }
     }
 }
@@ -870,6 +909,7 @@ pub fn find_record(log: &AuditLog, id: &str, actor: &str) -> Result<AuditEntry, 
 mod from_tests {
     use super::*;
 
+    #[cfg(feature = "system")]
     #[test]
     fn an_entry_records_the_machine_it_was_issued_from() {
         // Keys job state on machine id because `lab[01-05]` share a
@@ -881,6 +921,7 @@ mod from_tests {
         assert_eq!(entry.from, local_hostname());
     }
 
+    #[cfg(feature = "system")]
     #[test]
     fn the_hostname_is_read_from_the_kernel_and_never_guessed() {
         let name = local_hostname();
@@ -891,7 +932,7 @@ mod from_tests {
 
     #[test]
     fn the_field_survives_the_round_trip_through_json() {
-        let entry = AuditEntry::new(Face::Mcp, "submit");
+        let entry = super::tests::model_entry(Face::Mcp, "submit");
         let text = serde_json::to_string(&entry).unwrap();
         let back: AuditEntry = serde_json::from_str(&text).unwrap();
         assert_eq!(back.from, entry.from);
@@ -902,7 +943,23 @@ mod from_tests {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
 
+    pub(super) fn model_entry(face: Face, action: &str) -> AuditEntry {
+        serde_json::from_value(serde_json::json!({
+            "schema": "spacedeck/v1",
+            "id": "fixture-record",
+            "at_unix_ms": 0,
+            "at": "1970-01-01T00:00:00Z",
+            "face": face,
+            "actor": "fixture-user",
+            "from": "fixture-host",
+            "action": action,
+            "hosts": [],
+        }))
+        .unwrap()
+    }
+
     /// A prune keeps what it keeps exactly as it was.
+    #[cfg(feature = "system")]
     #[test]
     fn pruning_a_trail_keeps_every_newer_record_byte_for_byte() {
         let dir = std::env::temp_dir().join(format!("spacedeck-prune-{}", std::process::id()));
@@ -958,12 +1015,73 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "system")]
+    #[test]
+    fn finding_a_missing_record_keeps_the_not_found_text_and_type() {
+        let log = temp_log();
+        let error = find_record(&log, "missing", "fixture-user").unwrap_err();
+        assert!(matches!(
+            &error,
+            AuditLookupError::NotFound { id, path }
+                if id == "missing" && path == log.path()
+        ));
+        assert_eq!(
+            error.to_string(),
+            format!("no record with id missing in {}", log.path().display())
+        );
+        let _ = std::fs::remove_dir_all(log.path().parent().unwrap());
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn finding_an_ambiguous_record_keeps_the_ids_and_type() {
+        let log = temp_log();
+        let mut first = model_entry(Face::Cli, "run");
+        first.id = "prefix-one".to_owned();
+        let mut second = model_entry(Face::Cli, "run");
+        second.id = "prefix-two".to_owned();
+        log.append(&first).unwrap();
+        log.append(&second).unwrap();
+
+        let error = find_record(&log, "prefix", "fixture-user").unwrap_err();
+        assert!(matches!(
+            &error,
+            AuditLookupError::Ambiguous { id, count, ids }
+                if id == "prefix" && *count == 2 && ids == "prefix-one, prefix-two"
+        ));
+        assert_eq!(
+            error.to_string(),
+            "prefix names 2 records; give more of the id: prefix-one, prefix-two"
+        );
+        let _ = std::fs::remove_dir_all(log.path().parent().unwrap());
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn an_unreadable_audit_log_keeps_the_read_error_type_and_text() {
+        let log = temp_log();
+        std::fs::create_dir_all(log.path().parent().unwrap()).unwrap();
+        std::fs::create_dir(log.path()).unwrap();
+
+        let error = find_record(&log, "anything", "fixture-user").unwrap_err();
+        let AuditLookupError::Read { path, source } = &error else {
+            panic!("expected a typed read error, got {error:?}");
+        };
+        assert_eq!(path, log.path());
+        assert_eq!(source.kind(), std::io::ErrorKind::IsADirectory);
+        assert_eq!(
+            error.to_string(),
+            format!("could not read {}: {source}", log.path().display())
+        );
+        let _ = std::fs::remove_dir_all(log.path().parent().unwrap());
+    }
+
     // Replaying a record, moved here with `replay_of` from the command
     // line, where it lived while the CLI was the only face that could replay.
 
     #[test]
     fn a_run_record_replays_with_everything_it_carried() {
-        let entry = AuditEntry::new(Face::Cli, "run")
+        let entry = model_entry(Face::Cli, "run")
             .on("@work")
             .argv(["uname", "-m"])
             .cwd(Some("/tmp".to_owned()))
@@ -984,6 +1102,7 @@ mod tests {
     /// argv, so replaying one from `history` re-ran it in the wrong directory
     /// and without the credentials it was given. `AuditEntry::for_run` names
     /// every field a replay needs, so a face has to say `None` on purpose.
+    #[cfg(feature = "system")]
     #[test]
     fn a_cockpit_run_replays_with_its_directory_and_its_environment() {
         let hosts = vec!["edge".to_owned()];
@@ -1016,7 +1135,7 @@ mod tests {
 
     #[test]
     fn a_script_from_a_file_replays_by_path_and_a_body_is_refused_by_name() {
-        let from_file = AuditEntry::new(Face::Cli, "run")
+        let from_file = model_entry(Face::Cli, "run")
             .on("edge")
             .argv(["--script", "deploy.sh"])
             .script(Some("deploy.sh".to_owned()));
@@ -1027,7 +1146,7 @@ mod tests {
             }
             other @ Replay::Submit { .. } => panic!("{other:?}"),
         }
-        let inline = AuditEntry::new(Face::Mcp, "run")
+        let inline = model_entry(Face::Mcp, "run")
             .on("edge")
             .argv(["--script", "inline"]);
         let why = replay_of(&inline).unwrap_err();
@@ -1039,7 +1158,7 @@ mod tests {
 
     #[test]
     fn a_submit_needs_its_digest_and_other_verbs_do_not_replay() {
-        let old = AuditEntry::new(Face::Cli, "submit")
+        let old = model_entry(Face::Cli, "submit")
             .on("@queues")
             .argv(["sweep.toml"]);
         assert!(replay_of(&old)
@@ -1054,11 +1173,11 @@ mod tests {
                 digest: "abc".to_owned(),
             }
         );
-        let cancel = AuditEntry::new(Face::Cli, "cancel").argv(["sd-1"]);
+        let cancel = model_entry(Face::Cli, "cancel").argv(["sd-1"]);
         assert!(replay_of(&cancel)
             .unwrap_err()
             .contains("only `run` and `submit`"));
-        let mut unnamed = AuditEntry::new(Face::Cli, "run").on("edge").argv(["true"]);
+        let mut unnamed = model_entry(Face::Cli, "run").on("edge").argv(["true"]);
         unnamed.id.clear();
         assert!(replay_of(&unnamed)
             .unwrap_err()
@@ -1066,6 +1185,7 @@ mod tests {
     }
     use super::*;
 
+    #[cfg(feature = "system")]
     fn temp_log() -> AuditLog {
         let dir = std::env::temp_dir().join(format!(
             "spacedeck-audit-{}-{:?}",
@@ -1076,6 +1196,7 @@ mod tests {
         AuditLog::at(dir.join("audit.jsonl"))
     }
 
+    #[cfg(feature = "system")]
     #[test]
     fn a_record_is_one_line_of_json() {
         let log = temp_log();
@@ -1099,6 +1220,7 @@ mod tests {
         assert_eq!(parsed.on.as_deref(), Some("@work"));
     }
 
+    #[cfg(feature = "system")]
     #[test]
     fn every_record_has_an_id_and_two_in_one_millisecond_differ() {
         let a = AuditEntry::new(Face::Cli, "run");
@@ -1113,6 +1235,7 @@ mod tests {
         assert!(parsed.cwd.is_none() && parsed.env.is_empty() && parsed.replay_of.is_none());
     }
 
+    #[cfg(feature = "system")]
     #[test]
     fn appending_never_rewrites_what_is_already_there() {
         let log = temp_log();
@@ -1126,6 +1249,7 @@ mod tests {
         assert!(text.contains("action4"));
     }
 
+    #[cfg(feature = "system")]
     #[test]
     fn the_argv_is_recorded_as_an_array_because_that_is_what_ran() {
         let log = temp_log();
@@ -1139,7 +1263,7 @@ mod tests {
 
     #[test]
     fn a_plan_is_recorded_as_having_executed_nothing() {
-        let entry = AuditEntry::new(Face::Cli, "run").plan_only();
+        let entry = model_entry(Face::Cli, "run").plan_only();
         let value = serde_json::to_value(&entry).unwrap();
         assert_eq!(value["plan_only"], true);
     }
@@ -1153,6 +1277,7 @@ mod tests {
         assert_eq!(rfc3339_utc(1_735_689_599), "2024-12-31T23:59:59Z");
     }
 
+    #[cfg(feature = "system")]
     #[test]
     fn every_record_carries_the_schema_key_like_the_rest_of_the_surface() {
         let entry = AuditEntry::new(Face::Mcp, "submit");
@@ -1166,7 +1291,7 @@ mod tests {
         // who wrote it: the server stamped the client and the token, and the
         // CLI and the cockpit — which append to the same file — stamped
         // neither. The stamping is at the one place a record is written now, so
-        // a face cannot forget it (§15 S4).
+        // a face cannot forget it.
         let client = ClientRecord {
             name: "claude-code".to_owned(),
             version: "1.0".to_owned(),

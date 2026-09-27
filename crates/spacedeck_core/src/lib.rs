@@ -12,12 +12,15 @@
 //! types only, which keeps it clean for `wasm32-unknown-unknown` so a browser
 //! frontend can render the same model types it would receive over HTTP.
 
+pub mod alias_root;
 pub mod audit;
 pub mod contract;
 pub mod diff;
 pub mod env;
 pub mod hostset;
 pub mod inventory;
+pub mod job_diagnostics;
+pub mod recovery;
 pub mod render;
 pub mod ring;
 pub mod wake;
@@ -63,7 +66,9 @@ pub mod exec;
 pub mod fanout;
 #[cfg(feature = "system")]
 pub mod jobs;
-// One listing for every face (§15 S2/S3): the fan-out, the reconciliation, the
+#[cfg(feature = "system")]
+pub mod local;
+// One listing for every face: the fan-out, the reconciliation, the
 // order and the retention sweep, in the place all four faces can reach.
 #[cfg(feature = "system")]
 pub mod ledger;
@@ -84,8 +89,11 @@ pub mod ssh;
 pub mod transport;
 
 pub use hostset::{Allowlist, HostCatalog, HostSet, HostSetError};
-pub use inventory::{Config, Host, Inventory, InventoryError};
+pub use inventory::{Config, Host, Inventory, InventoryError, LocalIdentity};
 pub use job::{JobError, JobId, JobMeta, JobStatus, LogSlice, PollReport, StateRoot};
+pub use job_diagnostics::{summarize, TelemetryContext};
 pub use launch::{Launch, LaunchError, LaunchSpec};
+#[cfg(feature = "system")]
+pub use local::HostTransport;
 pub use manifest::{Manifest, ManifestError, PlannedJob, Prefer, RenderedCommand, RenderedJob};
 pub use render::{RenderError, Script, WireCommand};

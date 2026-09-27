@@ -73,10 +73,12 @@ fn host() -> Host {
     Host {
         name: "decoder-fixture".to_owned(),
         addr: "unused-local-transport".to_owned(),
+        local: false,
         peer_addr: None,
         tags: Vec::new(),
         gpus: 0,
         slots: 1,
+        slots_explicit: false,
         strict_gpu: false,
         path: None,
         state_root: None,
@@ -193,6 +195,10 @@ async fn a_timeout_that_rejects_the_numeric_syntax_leaves_the_gpu_tool_unwrapped
     assert!(sample.reachable);
     assert_eq!(sample.gpus.len(), 1, "{sample:?}");
     assert_eq!(sample.gpus[0].name, "NVIDIA GB10");
+    assert_eq!(
+        sample.gpus[0].memory_status(),
+        spacedeck_core::telemetry::GpuMemoryStatus::Supported
+    );
 }
 
 #[tokio::test]

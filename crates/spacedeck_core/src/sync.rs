@@ -24,8 +24,11 @@
 //! a final `--exclude=*`.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
+
+use crate::inventory::Host;
 
 /// Which way a profile moves data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -73,6 +76,16 @@ pub struct SyncProfile {
     /// Drop directories that end up empty after filtering.
     #[serde(default)]
     pub prune_empty_dirs: bool,
+    /// Create missing parents of a push destination.
+    ///
+    /// For SSH pushes, the parent is created by a quoted `--rsync-path` wrapper
+    /// in the same rsync/ssh connection. For local pushes, spacedeck prepares
+    /// only the local parent before starting rsync. The final destination
+    /// component remains owned by rsync, so its file-versus-directory and
+    /// trailing-slash rules do not change. Pull destinations already receive
+    /// the historical local parent preparation regardless of this flag.
+    #[serde(default)]
+    pub mkpath: bool,
     /// Remove destination files the source no longer has.
     ///
     /// Off by default, and deliberately so: `rsync --delete` is the one flag in
@@ -106,8 +119,9 @@ pub struct SyncProfile {
     pub verify: Vec<String>,
     /// Extra flags handed to `rsync` verbatim.
     ///
-    /// An escape hatch, deliberately last in the argument list so it can
-    /// override what the profile generated.
+    /// Appended after the profile's ordinary flags so they can override those
+    /// settings, but before generated safety guards and the owned path operands.
+    /// A standalone `--` is refused because spacedeck owns the option separator.
     #[serde(default)]
     pub rsync_args: Vec<String>,
 }
@@ -146,7 +160,9 @@ pub enum SyncError {
         value: String,
     },
     /// A pull profile's `into` uses a variable that does not exist.
-    #[error("sync profile {name:?}: into = {value:?} uses {{{variable}}}, which is not a variable here (only {{host}} is)")]
+    #[error(
+        "sync profile {name:?}: into = {value:?} uses {{{variable}}}, which is not a variable here (only {{host}} is)"
+    )]
     UnknownVariable {
         /// The profile.
         name: String,
@@ -166,7 +182,9 @@ pub enum SyncError {
     /// Refused rather than skipped. Silently ignoring the key gives an operator
     /// a profile that reports every transfer verified and verifies nothing,
     /// which is worse than the check being unavailable.
-    #[error("sync profile {name:?} is a push and sets verify, which runs as a local process in the destination — and a push's destination is on another machine; run the check as a separate `submit`, or drop the key")]
+    #[error(
+        "sync profile {name:?} is a push and sets verify, which runs as a local process in the destination — and a push's destination is on another machine; run the check as a separate `submit`, or drop the key"
+    )]
     VerifyOnPush {
         /// The profile.
         name: String,
@@ -179,7 +197,9 @@ pub enum SyncError {
     /// brought, and the profile ends having collected one host's files and
     /// destroyed the rest. Refused, because there is no reading of that
     /// configuration under which it is what someone meant.
-    #[error("sync profile {name:?} pulls into {into:?} with delete = true, and that path is the same for every host — each host would delete the files the previous one just fetched. Put {{host}} in `into`, or drop `delete`")]
+    #[error(
+        "sync profile {name:?} pulls into {into:?} with delete = true, and that path is the same for every host — each host would delete the files the previous one just fetched. Put {{host}} in `into`, or drop `delete`"
+    )]
     DeleteIntoSharedPath {
         /// The profile.
         name: String,
@@ -198,7 +218,9 @@ pub enum SyncError {
     ///
     /// Refused rather than serialised, because "which host did this come
     /// from" is not a question the result can answer afterwards.
-    #[error("fetching from {hosts} hosts into {into:?} would put them all in one directory, and files with the same name would overwrite each other; put {{host}} in the destination")]
+    #[error(
+        "fetching from {hosts} hosts into {into:?} would put them all in one directory, and files with the same name would overwrite each other; put {{host}} in the destination"
+    )]
     FetchIntoSharedPath {
         /// The destination, as typed.
         into: String,
@@ -211,7 +233,9 @@ pub enum SyncError {
     /// `rsync` hands the remote path to a shell on the far side — that is how
     /// `~` expands — so a path containing `;`, `$(…)` or a backtick is a
     /// command on a machine the operator reached with an SSH key.
-    #[error("sync profile {name:?}: the remote path {path:?} contains {character:?}, which the remote shell would read as syntax rather than as part of a path")]
+    #[error(
+        "sync profile {name:?}: the remote path {path:?} contains {character:?}, which the remote shell would read as syntax rather than as part of a path"
+    )]
     UnsafeRemotePath {
         /// The profile.
         name: String,
@@ -219,6 +243,74 @@ pub enum SyncError {
         path: String,
         /// The first character that made it unsafe.
         character: char,
+    },
+    /// `mkpath` cannot safely prepare a named-user tilde path.
+    #[error(
+        "sync profile {name:?}: mkpath cannot create named-user remote path {path:?}; use ~ or ~/..."
+    )]
+    MkpathNamedUserTilde {
+        /// The profile.
+        name: String,
+        /// The path as written.
+        path: String,
+    },
+    /// `rsync_args` attempted to replace the destination-parent guard.
+    #[error(
+        "sync profile {name:?}: mkpath cannot be combined with an rsync-path override in rsync_args"
+    )]
+    MkpathRsyncPathOverride {
+        /// The profile.
+        name: String,
+    },
+    /// `rsync_args` attempted to take ownership of the option terminator.
+    #[error(
+        "sync profile {name:?}: rsync_args cannot contain the standalone option terminator --"
+    )]
+    RsyncArgsOptionTerminator {
+        /// The profile name.
+        name: String,
+    },
+    /// The shared parent-wrapper renderer rejected a destination.
+    #[error("sync profile {name:?}: cannot prepare mkpath destination {path:?}: {reason}")]
+    MkpathInvalidDestination {
+        /// The profile.
+        name: String,
+        /// The path as written.
+        path: String,
+        /// The renderer's reason.
+        reason: String,
+    },
+    /// A local transfer path is empty, unsafe, or cannot be resolved locally.
+    #[error("sync profile {name:?}: local path {path:?} is invalid: {reason}")]
+    LocalPathInvalid {
+        /// The profile.
+        name: String,
+        /// The path as written or expanded.
+        path: String,
+        /// Why the path cannot be used by a local rsync.
+        reason: String,
+    },
+    /// A local transfer would let `delete` remove its source tree.
+    #[error(
+        "sync profile {name:?}: local source {source_path:?} overlaps destination {destination:?} with delete = true"
+    )]
+    LocalPathOverlap {
+        /// The profile.
+        name: String,
+        /// The source path that overlaps.
+        source_path: String,
+        /// The destination path that overlaps.
+        destination: String,
+    },
+    /// Existing local ancestors could not be resolved safely.
+    #[error("sync profile {name:?}: local path {path:?} could not be resolved: {reason}")]
+    LocalPathResolution {
+        /// The profile.
+        name: String,
+        /// The path that could not be resolved.
+        path: String,
+        /// The operating-system or symlink failure.
+        reason: String,
     },
     /// `rsync` itself could not be started.
     #[error("could not run rsync: {message}")]
@@ -329,13 +421,57 @@ impl Endpoint {
 pub struct Transfer {
     /// Inventory name of the host.
     pub host: String,
-    /// The full argv, `rsync` included at index zero.
+    /// The full argv, normally with `rsync` at index zero. Workflow faces may
+    /// replace that executable with a target-owned guard wrapper before run.
     pub argv: Vec<String>,
     /// Where the bytes land — a local directory for a pull, a remote one for a
     /// push.
     pub destination: String,
     /// Whether `destination` is on the target rather than on this machine.
     pub destination_is_remote: bool,
+    /// The effective profile creation mode, retained for approval bindings.
+    ///
+    /// A dry-run transfer still carries the requested mode for previews, even
+    /// though its argv deliberately has no creation wrapper.
+    pub mkpath: bool,
+    /// Local execution metadata, omitted for SSH transfers and public plans.
+    pub local: Option<LocalTransfer>,
+}
+
+/// Private execution metadata for a local transfer.
+///
+/// The effective paths are captured at planning time and checked again before
+/// rsync starts. This prevents a symlink or source tree change after approval
+/// from bypassing the overlap rule used while planning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalTransfer {
+    /// The profile name for typed revalidation errors.
+    pub profile: String,
+    /// Push or pull.
+    pub direction: Direction,
+    /// Expanded local source paths.
+    pub sources: Vec<String>,
+    /// Whether deletion is enabled for this transfer.
+    pub delete: bool,
+    /// Whether an enclosing workflow guard owns destination-parent creation.
+    ///
+    /// A guarded workflow copy must perform `mkdir -p` only after the target
+    /// lease has been checked. The normal local pull path keeps this false so
+    /// the sync executor can prepare its destination before rsync.
+    pub parent_guarded: bool,
+}
+
+impl Transfer {
+    /// Marks local destination-parent preparation as owned by the argv guard.
+    ///
+    /// Workflow faces use this after wrapping rsync in the target-owned guard;
+    /// the executor must not create a parent before that guard validates the
+    /// lease and stage.
+    pub fn mark_local_parent_guarded(&mut self) {
+        if let Some(local) = &mut self.local {
+            local.parent_guarded = true;
+        }
+    }
 }
 
 impl SyncProfile {
@@ -357,6 +493,7 @@ impl SyncProfile {
             include: Vec::new(),
             exclude: Vec::new(),
             prune_empty_dirs: false,
+            mkpath: false,
             // Never on a one-off. `delete` removes files on the far side, and
             // a command typed once at a prompt is not where that belongs; a
             // profile is a considered document and can say so.
@@ -378,6 +515,7 @@ impl SyncProfile {
             include: Vec::new(),
             exclude: Vec::new(),
             prune_empty_dirs: false,
+            mkpath: false,
             delete: false,
             verify: Vec::new(),
             rsync_args: Vec::new(),
@@ -454,11 +592,46 @@ impl SyncProfile {
     /// thrown away.
     fn checked_endpoint(&self, name: &str) -> Result<Endpoint, SyncError> {
         let endpoint = self.endpoint(name)?;
+        self.checked_endpoint_fields(name, endpoint)
+    }
+
+    /// Checks the endpoint rules that apply after an SSH backend is selected.
+    fn checked_remote_endpoint(&self, name: &str) -> Result<Endpoint, SyncError> {
+        let endpoint = self.checked_endpoint(name)?;
+        if self.mkpath && is_named_user_tilde(&endpoint.path) {
+            return Err(SyncError::MkpathNamedUserTilde {
+                name: name.to_owned(),
+                path: endpoint.path.clone(),
+            });
+        }
         if let Some(character) = unsafe_remote_character(&endpoint.path) {
             return Err(SyncError::UnsafeRemotePath {
                 name: name.to_owned(),
                 path: endpoint.path.clone(),
                 character,
+            });
+        }
+        Ok(endpoint)
+    }
+
+    fn checked_local_endpoint(&self, name: &str) -> Result<Endpoint, SyncError> {
+        let endpoint = self.endpoint(name)?;
+        self.checked_endpoint_fields(name, endpoint)
+    }
+
+    fn checked_endpoint_fields(
+        &self,
+        name: &str,
+        endpoint: Endpoint,
+    ) -> Result<Endpoint, SyncError> {
+        if self.mkpath && has_rsync_path_override(&self.rsync_args) {
+            return Err(SyncError::MkpathRsyncPathOverride {
+                name: name.to_owned(),
+            });
+        }
+        if has_rsync_option_terminator(&self.rsync_args) {
+            return Err(SyncError::RsyncArgsOptionTerminator {
+                name: name.to_owned(),
             });
         }
         match self.direction {
@@ -492,7 +665,7 @@ impl SyncProfile {
                         variable: unknown,
                     });
                 }
-                if self.delete && !into.contains("{host}") {
+                if self.effective_delete() && !into.contains("{host}") {
                     return Err(SyncError::DeleteIntoSharedPath {
                         name: name.to_owned(),
                         into: into.clone(),
@@ -515,7 +688,7 @@ impl SyncProfile {
     ///
     /// # Errors
     ///
-    /// As [`Self::validate`].
+    /// Structural validation plus the SSH-specific remote path checks.
     pub fn transfer(
         &self,
         name: &str,
@@ -523,8 +696,151 @@ impl SyncProfile {
         addr: &str,
         dry_run: bool,
     ) -> Result<Transfer, SyncError> {
-        let endpoint = self.checked_endpoint(name)?;
+        let endpoint = self.checked_remote_endpoint(name)?;
+        self.remote_transfer(name, host, addr, &endpoint, dry_run)
+    }
 
+    /// Builds one transfer using the inventory host's selected backend.
+    ///
+    /// SSH hosts retain [`Self::transfer`] byte-for-byte. A `local = true`
+    /// host never uses its compatibility `addr` projection: both endpoint
+    /// sides are passed as direct local filesystem paths to rsync.
+    ///
+    /// # Errors
+    ///
+    /// Returns the profile validation, local path, overlap, or parent-wrapper
+    /// errors that apply to the selected backend.
+    pub fn transfer_for_host(
+        &self,
+        name: &str,
+        host: &Host,
+        dry_run: bool,
+    ) -> Result<Transfer, SyncError> {
+        if host.local {
+            let endpoint = self.checked_local_endpoint(name)?;
+            self.local_transfer(name, host, &endpoint, dry_run)
+        } else {
+            let endpoint = self.checked_remote_endpoint(name)?;
+            self.remote_transfer(name, &host.name, &host.addr, &endpoint, dry_run)
+        }
+    }
+
+    fn remote_transfer(
+        &self,
+        name: &str,
+        host: &str,
+        addr: &str,
+        endpoint: &Endpoint,
+        dry_run: bool,
+    ) -> Result<Transfer, SyncError> {
+        let mut argv = self.rsync_argv(dry_run);
+        if self.mkpath && self.direction == Direction::Push && !is_dry_run(&argv) {
+            let rsync_path = crate::workflow::rsync_path_for_directory_command(&endpoint.path)
+                .map_err(|error| SyncError::MkpathInvalidDestination {
+                    name: name.to_owned(),
+                    path: endpoint.path.clone(),
+                    reason: error.to_string(),
+                })?;
+            // Keep the generated guard after profile options. The conflicting
+            // option is refused above, and placing the effective value last
+            // makes that invariant obvious in the argv consumed by rsync.
+            argv.push(format!("--rsync-path={rsync_path}"));
+        }
+        // Everything after this is a path or a `host:path`, never an option.
+        // The inventory already refuses an address that begins with a dash
+        // (`InventoryError::OptionLikeAddress`), and a source path is the
+        // operator's own text; `--` is what makes both true at the argv rather
+        // than only at the file that supplied them.
+        argv.push("--".to_owned());
+
+        let remote = format!("{}:{}", bracket_ipv6(addr), endpoint.path);
+        let (destination, destination_is_remote) = match self.direction {
+            Direction::Push => {
+                argv.extend(self.sources.iter().map(|source| expand_home(source)));
+                argv.push(remote);
+                (endpoint.path.clone(), true)
+            }
+            Direction::Pull => {
+                argv.push(remote);
+                let into = self
+                    .into
+                    .as_ref()
+                    .map(|template| expand_home(&template.replace("{host}", host)))
+                    .unwrap_or_default();
+                argv.push(into.clone());
+                (into, false)
+            }
+        };
+
+        Ok(Transfer {
+            host: host.to_owned(),
+            argv,
+            destination,
+            destination_is_remote,
+            mkpath: self.mkpath,
+            local: None,
+        })
+    }
+
+    fn local_transfer(
+        &self,
+        name: &str,
+        host: &Host,
+        endpoint: &Endpoint,
+        dry_run: bool,
+    ) -> Result<Transfer, SyncError> {
+        let (sources, destination) = match self.direction {
+            Direction::Push => {
+                let sources = self
+                    .sources
+                    .iter()
+                    .map(|source| local_path(name, source))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let destination = local_path(name, &endpoint.path)?;
+                (sources, destination)
+            }
+            Direction::Pull => {
+                let source = local_path(name, &endpoint.path)?;
+                let into = self
+                    .into
+                    .as_ref()
+                    .map(|template| template.replace("{host}", &host.name))
+                    .unwrap_or_default();
+                let destination = local_path(name, &into)?;
+                (vec![source], destination)
+            }
+        };
+        validate_local_transfer(name, &sources, &destination, self.effective_delete())?;
+
+        let mut argv = self.rsync_argv(dry_run);
+        argv.push("--".to_owned());
+        match self.direction {
+            Direction::Push => {
+                argv.extend(sources.iter().cloned());
+                argv.push(destination.clone());
+            }
+            Direction::Pull => {
+                argv.push(sources[0].clone());
+                argv.push(destination.clone());
+            }
+        }
+        Ok(Transfer {
+            host: host.name.clone(),
+            argv,
+            destination,
+            destination_is_remote: false,
+            mkpath: self.mkpath,
+            local: Some(LocalTransfer {
+                profile: name.to_owned(),
+                direction: self.direction,
+                sources,
+                delete: self.effective_delete(),
+                parent_guarded: false,
+            }),
+        })
+    }
+
+    fn rsync_argv(&self, dry_run: bool) -> Vec<String> {
         let mut argv = vec!["rsync".to_owned(), "-a".to_owned(), "--compress".to_owned()];
         // Partial transfers are the norm on a fleet link that drops, and
         // resuming beats restarting a checkpoint directory from zero.
@@ -565,38 +881,83 @@ impl SyncProfile {
             argv.push("--exclude=*".to_owned());
         }
         argv.extend(self.rsync_args.iter().cloned());
-        // Everything after this is a path or a `host:path`, never an option.
-        // The inventory already refuses an address that begins with a dash
-        // (`InventoryError::OptionLikeAddress`), and a source path is the
-        // operator's own text; `--` is what makes both true at the argv rather
-        // than only at the file that supplied them.
-        argv.push("--".to_owned());
+        argv
+    }
 
-        let remote = format!("{}:{}", bracket_ipv6(addr), endpoint.path);
-        let (destination, destination_is_remote) = match self.direction {
-            Direction::Push => {
-                argv.extend(self.sources.iter().map(|source| expand_home(source)));
-                argv.push(remote);
-                (endpoint.path, true)
+    fn effective_delete(&self) -> bool {
+        self.delete || has_rsync_delete_option(&self.rsync_args)
+    }
+
+    /// Formats the safe human-readable part of a sync approval.
+    ///
+    /// The transfer list is built by [`Self::transfer`], so the paths here are
+    /// the concrete argv suffix the execution phase will use, including local
+    /// home expansion and IPv6 spelling. The option portion of argv is kept
+    /// out of this summary because arbitrary `rsync_args` may contain private
+    /// values. Their count and possible effect remain explicit for review.
+    #[must_use]
+    pub fn plan_summary(&self, name: &str, transfers: &[Transfer]) -> String {
+        let delete = if self.delete { "on" } else { "off" };
+        let verify = if self.verify.is_empty() { "off" } else { "on" };
+        let mkpath = if self.mkpath { "on" } else { "off" };
+        let direction = self.direction.to_string();
+        let mut summary = format!(
+            "sync profile {name:?} ({direction}) across {} host(s); configured delete={delete}, configured verify={verify}, configured mkpath={mkpath}:",
+            transfers.len()
+        );
+        if !self.rsync_args.is_empty() {
+            let _ = write!(
+                summary,
+                " Additional rsync options configured: {} (not shown; may alter transfer behavior).",
+                self.rsync_args.len()
+            );
+        }
+
+        for transfer in transfers {
+            let _ = write!(summary, "\n  {}: {direction} ", transfer.host);
+            if let Some((sources, destination)) = self.plan_paths(transfer) {
+                let _ = write!(summary, "{sources} -> {destination}");
+            } else {
+                // This is unreachable for a transfer returned by `transfer`,
+                // but a safe marker is preferable to exposing arbitrary argv
+                // if a caller hands the formatter a malformed fixture.
+                summary.push_str("(path construction unavailable)");
             }
-            Direction::Pull => {
-                argv.push(remote);
-                let into = self
-                    .into
-                    .as_ref()
-                    .map(|template| expand_home(&template.replace("{host}", host)))
-                    .unwrap_or_default();
-                argv.push(into.clone());
-                (into, false)
-            }
+        }
+        summary
+    }
+
+    /// Extracts only the final path arguments from a transfer argv.
+    ///
+    /// `rsync_args` is allowed to contain `--`, so locating the separator by
+    /// searching argv would mistake an operator option for the final path
+    /// boundary. The direction and source count give the suffix length
+    /// exactly.
+    fn plan_paths(&self, transfer: &Transfer) -> Option<(String, String)> {
+        let path_count = match self.direction {
+            Direction::Push => self.sources.len().checked_add(1)?,
+            Direction::Pull => 2,
         };
-
-        Ok(Transfer {
-            host: host.to_owned(),
-            argv,
-            destination,
-            destination_is_remote,
-        })
+        if transfer.argv.len() < path_count {
+            return None;
+        }
+        let start = transfer.argv.len() - path_count;
+        let paths = &transfer.argv[start..];
+        match self.direction {
+            Direction::Push => {
+                let destination = paths.last()?;
+                let sources = paths[..paths.len() - 1]
+                    .iter()
+                    .map(|path| format!("{path:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Some((format!("[{sources}]"), format!("{destination:?}")))
+            }
+            Direction::Pull => Some((
+                format!("{source:?}", source = paths.first()?),
+                format!("{destination:?}", destination = paths.get(1)?),
+            )),
+        }
     }
 }
 
@@ -683,6 +1044,271 @@ fn unsafe_remote_character(path: &str) -> Option<char> {
                 | '\\'
         )
     })
+}
+
+/// Whether a profile-supplied option can replace the generated remote rsync
+/// path. Rsync accepts the documented long spelling with either a separate
+/// value or `=value`; older parsers also accepted unambiguous long prefixes,
+/// so those prefixes are refused too when the guard is enabled.
+fn has_rsync_path_override(args: &[String]) -> bool {
+    args.iter().any(|argument| {
+        let Some(option) = argument.strip_prefix("--") else {
+            return false;
+        };
+        let name = option.split_once('=').map_or(option, |(name, _)| name);
+        "rsync-path".starts_with(name) && name.starts_with("rsync")
+    })
+}
+
+/// Whether profile arguments attempt to terminate rsync's option list.
+///
+/// Spacedeck appends its own separator after generated options, including the
+/// guarded `--rsync-path` value. A user separator would make those generated
+/// values positional operands, so it is refused without echoing any opaque
+/// option or value.
+fn has_rsync_option_terminator(args: &[String]) -> bool {
+    args.iter().any(|argument| argument == "--")
+}
+
+/// Whether profile arguments enable any rsync deletion mode.
+///
+/// Long options have accepted unambiguous prefixes for years, so a local
+/// transfer must treat `--del`, `--delete-b`, and the other prefixes as
+/// destructive too. Stop at `--`: arguments after it are paths, not options.
+fn has_rsync_delete_option(args: &[String]) -> bool {
+    for argument in args {
+        if argument == "--" {
+            break;
+        }
+        let Some(option) = argument.strip_prefix("--") else {
+            continue;
+        };
+        let name = option.split_once('=').map_or(option, |(name, _)| name);
+        if name.starts_with("delete") || (name.starts_with("del") && "delete".starts_with(name)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_named_user_tilde(path: &str) -> bool {
+    path.starts_with('~') && path != "~" && !path.starts_with("~/")
+}
+
+/// Whether the effective rsync invocation is read-only.
+///
+/// Rsync accepts the long spelling, `-n`, and `-n` combined with other short
+/// flags such as `-an`. Stop at the profile's `--` separator so a source path
+/// containing `-n` cannot change transfer side effects.
+pub(crate) fn is_dry_run(argv: &[String]) -> bool {
+    for argument in argv.iter().skip(1) {
+        if argument == "--" {
+            break;
+        }
+        if let Some(option) = argument.strip_prefix("--") {
+            let name = option.split_once('=').map_or(option, |(name, _)| name);
+            // Rsync accepts the unambiguous long prefixes --dry, --dry-r, and
+            // --dry-run. The minimum three characters avoid treating --d as
+            // dry-run when another long option could also match it.
+            if name.len() >= 3 && "dry-run".starts_with(name) {
+                return true;
+            }
+        }
+        if argument == "-n"
+            || (argument.starts_with('-')
+                && !argument.starts_with("--")
+                && argument[1..].contains('n'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn local_path(name: &str, raw: &str) -> Result<String, SyncError> {
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(SyncError::LocalPathInvalid {
+            name: name.to_owned(),
+            path: raw.to_owned(),
+            reason: "path must be non-empty and contain no NUL".to_owned(),
+        });
+    }
+    if is_named_user_tilde(raw) {
+        return Err(SyncError::LocalPathInvalid {
+            name: name.to_owned(),
+            path: raw.to_owned(),
+            reason: "named-user ~ expansion is not supported; use ~ or ~/...".to_owned(),
+        });
+    }
+    let expanded = expand_home(raw);
+    if expanded.starts_with('~') {
+        return Err(SyncError::LocalPathInvalid {
+            name: name.to_owned(),
+            path: raw.to_owned(),
+            reason: "HOME is unavailable for ~ expansion".to_owned(),
+        });
+    }
+    let path = std::path::Path::new(&expanded);
+    if !path.is_absolute() {
+        if expanded.contains(':') {
+            return Err(SyncError::LocalPathInvalid {
+                name: name.to_owned(),
+                path: raw.to_owned(),
+                reason: "relative paths containing ':' would be interpreted as remote by rsync"
+                    .to_owned(),
+            });
+        }
+        return resolve_local_relative_path(name, raw, path);
+    }
+    Ok(expanded)
+}
+
+#[cfg(feature = "system")]
+fn resolve_local_relative_path(
+    name: &str,
+    raw: &str,
+    path: &std::path::Path,
+) -> Result<String, SyncError> {
+    let current = std::env::current_dir().map_err(|error| SyncError::LocalPathResolution {
+        name: name.to_owned(),
+        path: raw.to_owned(),
+        reason: error.to_string(),
+    })?;
+    current
+        .join(path)
+        .to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| SyncError::LocalPathResolution {
+            name: name.to_owned(),
+            path: raw.to_owned(),
+            reason: "current directory or path is not valid UTF-8".to_owned(),
+        })
+}
+
+#[cfg(not(feature = "system"))]
+fn resolve_local_relative_path(
+    name: &str,
+    raw: &str,
+    _path: &std::path::Path,
+) -> Result<String, SyncError> {
+    Err(SyncError::LocalPathResolution {
+        name: name.to_owned(),
+        path: raw.to_owned(),
+        reason: "resolving a relative local path requires system support".to_owned(),
+    })
+}
+
+fn validate_local_transfer(
+    name: &str,
+    sources: &[String],
+    destination: &str,
+    delete: bool,
+) -> Result<(), SyncError> {
+    // Re-run syntax validation on the effective paths at execution time. The
+    // paths are already expanded, so this does not perform a second HOME
+    // substitution.
+    for path in sources {
+        local_path(name, path)?;
+    }
+    local_path(name, destination)?;
+    if !delete {
+        return Ok(());
+    }
+    let destination_identity = canonicalize_local_path(name, destination)?;
+    for source in sources {
+        let source_identity = canonicalize_local_path(name, source)?;
+        if source_identity == destination_identity
+            || source_identity.starts_with(&destination_identity)
+            || destination_identity.starts_with(&source_identity)
+        {
+            return Err(SyncError::LocalPathOverlap {
+                name: name.to_owned(),
+                source_path: source.clone(),
+                destination: destination.to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "system")]
+fn canonicalize_local_path(name: &str, path: &str) -> Result<std::path::PathBuf, SyncError> {
+    let mut probe = std::path::PathBuf::from(path);
+    let mut missing = Vec::new();
+    loop {
+        match std::fs::symlink_metadata(&probe) {
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let Some(component) = probe.components().next_back() else {
+                    break;
+                };
+                if matches!(
+                    component,
+                    std::path::Component::Prefix(_) | std::path::Component::RootDir
+                ) {
+                    break;
+                }
+                missing.push(component.as_os_str().to_owned());
+                if !probe.pop() {
+                    break;
+                }
+            }
+            Err(error) => {
+                return Err(SyncError::LocalPathResolution {
+                    name: name.to_owned(),
+                    path: path.to_owned(),
+                    reason: error.to_string(),
+                });
+            }
+        }
+    }
+    let mut canonical = probe
+        .canonicalize()
+        .map_err(|error| SyncError::LocalPathResolution {
+            name: name.to_owned(),
+            path: path.to_owned(),
+            reason: error.to_string(),
+        })?;
+    for component in missing.iter().rev() {
+        canonical.push(component);
+    }
+    Ok(normalize_lexical_path(&canonical))
+}
+
+#[cfg(not(feature = "system"))]
+fn canonicalize_local_path(name: &str, path: &str) -> Result<std::path::PathBuf, SyncError> {
+    Err(SyncError::LocalPathResolution {
+        name: name.to_owned(),
+        path: path.to_owned(),
+        reason: "local filesystem resolution requires system support".to_owned(),
+    })
+}
+
+#[cfg(feature = "system")]
+fn normalize_lexical_path(path: &std::path::Path) -> std::path::PathBuf {
+    let mut normalized = std::path::PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            std::path::Component::RootDir => normalized.push(component.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                let _ = normalized.pop();
+            }
+            std::path::Component::Normal(part) => normalized.push(part),
+        }
+    }
+    normalized
+}
+
+#[cfg(feature = "system")]
+fn local_destination_parent(path: &str) -> std::path::PathBuf {
+    let trimmed = path.trim_end_matches(std::path::MAIN_SEPARATOR);
+    let trimmed = if trimmed.is_empty() { "/" } else { trimmed };
+    std::path::Path::new(trimmed)
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("/"))
+        .to_path_buf()
 }
 
 fn expand_home(path: &str) -> String {
@@ -845,7 +1471,7 @@ mod run {
 
     use futures::stream::StreamExt as _;
 
-    use super::{SyncCancellation, SyncError, Transfer};
+    use super::{is_dry_run, validate_local_transfer, SyncCancellation, SyncError, Transfer};
 
     /// Maximum output retained for either stream of one local process.
     pub const OUTPUT_CEILING_BYTES: usize = crate::transport::OUTPUT_CEILING_BYTES;
@@ -1124,25 +1750,6 @@ mod run {
         fn drop(&mut self) {
             self.cleanup();
         }
-    }
-
-    /// Whether the exact rsync invocation is read-only.
-    fn is_dry_run(argv: &[String]) -> bool {
-        for argument in argv.iter().skip(1) {
-            if argument == "--" {
-                break;
-            }
-            if argument == "--dry-run"
-                || argument.starts_with("--dry-run=")
-                || argument == "-n"
-                || (argument.starts_with('-')
-                    && !argument.starts_with("--")
-                    && argument[1..].contains('n'))
-            {
-                return true;
-            }
-        }
-        false
     }
 
     /// Starts one local process with pipes owned by this operation.
@@ -1457,6 +2064,53 @@ mod run {
         execute_with_cancel_limited(transfer, verify, cancellation, OUTPUT_CEILING_BYTES).await
     }
 
+    fn prepare_local_destination(
+        transfer: &Transfer,
+        dry_run: bool,
+        local_push: bool,
+    ) -> Result<Option<DestinationGuard>, SyncError> {
+        // rsync creates the last component of a destination but not its
+        // parents, so a pull into `~/fleet/logs/{host}` fails with a bare
+        // "No such file or directory" the first time each host is seen — which
+        // is every host, on the first run. `--mkpath` would fix it, but only on
+        // rsync 3.2.3 and later; creating the directory here works everywhere
+        // and needs no version test. A push's remote root is the operator's own
+        // declared destination and is left alone.
+        if let Some(local) = &transfer.local {
+            validate_local_transfer(
+                &local.profile,
+                &local.sources,
+                &transfer.destination,
+                local.delete,
+            )?;
+        }
+        let local_parent_guarded = transfer
+            .local
+            .as_ref()
+            .is_some_and(|local| local.parent_guarded);
+        if !dry_run
+            && !transfer.destination_is_remote
+            && !transfer.destination.is_empty()
+            && (!local_push || transfer.mkpath)
+            && !local_parent_guarded
+        {
+            // `std::fs` rather than `tokio::fs`: one `mkdir -p` before spawning a
+            // process is not worth a filesystem feature on the tokio dependency.
+            let destination_path = if local_push {
+                super::local_destination_parent(&transfer.destination)
+            } else {
+                Path::new(&transfer.destination).to_path_buf()
+            };
+            return Ok(Some(DestinationGuard::prepare(&destination_path).map_err(
+                |error| SyncError::DestinationCreate {
+                    path: transfer.destination.clone(),
+                    message: error.to_string(),
+                },
+            )?));
+        }
+        Ok(None)
+    }
+
     async fn execute_with_cancel_limited(
         transfer: &Transfer,
         verify: &[String],
@@ -1468,27 +2122,12 @@ mod run {
                 remote_state_unknown: false,
             });
         }
-        // rsync creates the last component of a destination but not its
-        // parents, so a pull into `~/fleet/logs/{host}` fails with a bare
-        // "No such file or directory" the first time each host is seen — which
-        // is every host, on the first run. `--mkpath` would fix it, but only on
-        // rsync 3.2.3 and later; creating the directory here works everywhere
-        // and needs no version test. A push's remote root is the operator's own
-        // declared destination and is left alone.
         let dry_run = is_dry_run(&transfer.argv);
-        let mut destination = None;
-        if !dry_run && !transfer.destination_is_remote && !transfer.destination.is_empty() {
-            // `std::fs` rather than `tokio::fs`: one `mkdir -p` before spawning a
-            // process is not worth a filesystem feature on the tokio dependency.
-            destination = Some(
-                DestinationGuard::prepare(Path::new(&transfer.destination)).map_err(|error| {
-                    SyncError::DestinationCreate {
-                        path: transfer.destination.clone(),
-                        message: error.to_string(),
-                    }
-                })?,
-            );
-        }
+        let local_push = transfer
+            .local
+            .as_ref()
+            .is_some_and(|local| local.direction == super::Direction::Push);
+        let mut destination = prepare_local_destination(transfer, dry_run, local_push)?;
         let ProcessOutput {
             status,
             stdout,
@@ -1515,7 +2154,12 @@ mod run {
 
         // A verify hook on a failed transfer would check a tree that is
         // knowingly incomplete, and report a second failure for the same cause.
-        if !dry_run && !verify.is_empty() && outcome.exit == 0 && !transfer.destination_is_remote {
+        if !dry_run
+            && !verify.is_empty()
+            && outcome.exit == 0
+            && !transfer.destination_is_remote
+            && !local_push
+        {
             if cancellation.is_cancelled() {
                 return Err(SyncError::Cancelled {
                     remote_state_unknown: false,
@@ -1630,7 +2274,15 @@ mod watch {
             return Ok(());
         }
         on_change().await?;
-        while !cancellation.is_cancelled() && receiver.changed().await.is_ok() {
+        loop {
+            tokio::select! {
+                () = cancellation.cancelled() => return Ok(()),
+                changed = receiver.changed() => {
+                    if changed.is_err() {
+                        return Ok(());
+                    }
+                }
+            }
             // Keep waiting for a quiet period. `changed` already marked the
             // first dirty version as seen, and `borrow_and_update` marks any
             // versions that arrived during this quiet period. A closed
@@ -1652,7 +2304,6 @@ mod watch {
             }
             on_change().await?;
         }
-        Ok(())
     }
 
     /// Watches `paths` and calls `on_change` after each quiet period.
@@ -1783,6 +2434,45 @@ mod watch {
             let error = Err(notify::Error::generic("event queue overflow"));
             signal(&tx, &error);
             assert!(receiver.has_changed().unwrap());
+        }
+
+        #[tokio::test]
+        async fn an_idle_watch_stops_without_another_filesystem_event() {
+            let (_sender, mut receiver) = tokio::sync::watch::channel(());
+            let cancellation = super::SyncCancellation::new();
+            let worker_cancellation = cancellation.clone();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let mut task = tokio::spawn(async move {
+                let mut started = Some(started);
+                let mut callback = || {
+                    let started = started.take();
+                    async move {
+                        if let Some(started) = started {
+                            let _ = started.send(());
+                        }
+                        Ok(())
+                    }
+                };
+                run_until_stopped(
+                    &mut receiver,
+                    &mut callback,
+                    &worker_cancellation,
+                    Duration::ZERO,
+                )
+                .await
+            });
+            wait_for(ready).await;
+            cancellation.cancel();
+            let stopped = tokio::time::timeout(Duration::from_secs(1), &mut task).await;
+            if stopped.is_err() {
+                task.abort();
+                let _ = task.await;
+            }
+            assert!(
+                stopped.is_ok(),
+                "idle cancellation waited for a filesystem event"
+            );
+            stopped.unwrap().unwrap().unwrap();
         }
 
         #[tokio::test]
@@ -1939,6 +2629,7 @@ pub use watch::{watch, watch_with_cancel, DEBOUNCE};
 mod tests {
     use super::*;
 
+    #[cfg(feature = "system")]
     fn outcome(exit: i32, stderr: &str) -> TransferOutcome {
         TransferOutcome {
             host: "relay01".to_owned(),
@@ -1952,11 +2643,13 @@ mod tests {
 
     // Captured verbatim from `spacedeck sync push-dotfiles --plan` against a
     // fleet with three machines switched off.
+    #[cfg(feature = "system")]
     const UNREACHABLE_STDERR: &str = "\
 ssh: connect to host relay01 port 22: No route to host\n\
 rsync: connection unexpectedly closed (0 bytes received so far) [sender]\n\
 rsync error: unexplained error (code 255) at io.c(232) [sender=3.2.7]\n";
 
+    #[cfg(feature = "system")]
     #[test]
     fn a_host_that_is_off_is_told_apart_from_a_transfer_that_failed() {
         let off = outcome(255, UNREACHABLE_STDERR);
@@ -1971,11 +2664,13 @@ rsync error: unexplained error (code 255) at io.c(232) [sender=3.2.7]\n";
     // reads. Captured from a container reached by every other verb through an
     // ssh_config that OpenSSH did not read, because OpenSSH roots the path at
     // the passwd home and spacedeck roots it at `$HOME`.
+    #[cfg(feature = "system")]
     const UNRESOLVED_STDERR: &str = "\
 ssh: Could not resolve hostname bare-box: Name or service not known\n\
 rsync: connection unexpectedly closed (0 bytes received so far) [sender]\n\
 rsync error: unexplained error (code 255) at io.c(232) [sender=3.2.7]\n";
 
+    #[cfg(feature = "system")]
     #[test]
     fn a_name_ssh_could_not_resolve_is_told_apart_from_a_machine_that_is_off() {
         let unresolved = outcome(255, UNRESOLVED_STDERR);
@@ -2005,6 +2700,7 @@ rsync error: unexplained error (code 255) at io.c(232) [sender=3.2.7]\n";
         assert_eq!(alias_resolution_hint("typo", &ssh, path), None);
     }
 
+    #[cfg(feature = "system")]
     #[test]
     fn exit_255_alone_is_not_an_unreachable_host() {
         // 255 is rsync's catch-all, so the ssh diagnostic has to be there too
@@ -2017,12 +2713,14 @@ rsync error: unexplained error (code 255) at io.c(232) [sender=3.2.7]\n";
         assert!(!other.unreachable());
     }
 
+    #[cfg(feature = "system")]
     #[test]
     fn an_unrecognised_failure_is_shown_whole_rather_than_paraphrased() {
         let odd = outcome(255, "something nobody has seen before\n");
         assert_eq!(odd.unreachable_reason(), "something nobody has seen before");
     }
 
+    #[cfg(feature = "system")]
     #[test]
     fn a_source_that_is_not_there_is_not_the_same_as_a_transfer_that_went_wrong() {
         // What rsync 3.2.7 actually says for a pull whose source root is
@@ -2038,6 +2736,7 @@ rsync error: unexplained error (code 255) at io.c(232) [sender=3.2.7]\n";
         assert!(!absent.ok());
     }
 
+    #[cfg(feature = "system")]
     #[test]
     fn exit_23_on_its_own_is_still_a_failure() {
         // 23 also covers a transfer that genuinely lost files. Treating the
@@ -2110,6 +2809,8 @@ rsync error: unexplained error (code 255) at io.c(232) [sender=3.2.7]\n";
             argv,
             destination: destination.display().to_string(),
             destination_is_remote: false,
+            mkpath: false,
+            local: None,
         };
         let outcome = execute(&transfer, &stub_rsync(0, false)).await.unwrap();
         assert_eq!(outcome.exit, 0);
@@ -2135,6 +2836,8 @@ rsync error: unexplained error (code 255) at io.c(232) [sender=3.2.7]\n";
             argv,
             destination: destination.display().to_string(),
             destination_is_remote: false,
+            mkpath: false,
+            local: None,
         };
         let outcome = execute(&transfer, &[]).await.unwrap();
         assert_eq!(outcome.exit, 30);
@@ -2163,6 +2866,8 @@ rsync error: unexplained error (code 255) at io.c(232) [sender=3.2.7]\n";
             argv,
             destination: destination.display().to_string(),
             destination_is_remote: false,
+            mkpath: false,
+            local: None,
         };
         let outcome = execute(&transfer, &[]).await.unwrap();
         assert!(!outcome.ok());
@@ -2190,6 +2895,8 @@ rsync error: unexplained error (code 255) at io.c(232) [sender=3.2.7]\n";
             argv,
             destination: destination.display().to_string(),
             destination_is_remote: false,
+            mkpath: false,
+            local: None,
         };
         let outcome = execute(&transfer, &verify).await.unwrap();
         assert_eq!(outcome.verify_exit, None);
@@ -2207,6 +2914,8 @@ rsync error: unexplained error (code 255) at io.c(232) [sender=3.2.7]\n";
             argv: vec![dir.join("no-such-rsync").display().to_string()],
             destination: String::new(),
             destination_is_remote: true,
+            mkpath: false,
+            local: None,
         };
         let error = execute(&transfer, &[]).await.unwrap_err();
         assert!(matches!(error, SyncError::NotRunnable { .. }), "{error}");
@@ -2235,6 +2944,8 @@ rsync error: unexplained error (code 255) at io.c(232) [sender=3.2.7]\n";
             ],
             destination: destination.display().to_string(),
             destination_is_remote: false,
+            mkpath: false,
+            local: None,
         };
 
         let error = execute(&transfer, &[]).await.unwrap_err();
@@ -2256,6 +2967,7 @@ rsync error: unexplained error (code 255) at io.c(232) [sender=3.2.7]\n";
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[cfg(feature = "system")]
     #[test]
     fn an_unreachable_host_is_not_reported_as_an_absent_source() {
         let down = outcome(
@@ -2281,6 +2993,7 @@ exclude = ["__pycache__/", ".git/"]
     ///
     /// Nothing forbids writing this, which is why the concurrency decision has
     /// to be made from the transfers rather than from the direction.
+    #[cfg(feature = "system")]
     fn collapsing_pull() -> SyncProfile {
         toml::from_str(
             r#"
@@ -2303,6 +3016,87 @@ prune_empty_dirs = true
 "#,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_push_plan_summary_uses_transfer_order_and_hides_rsync_options() {
+        let mut profile = push();
+        profile.sources = vec!["/source one".to_owned(), "/source-two".to_owned()];
+        profile.to = Some("@work:/remote path".to_owned());
+        profile.delete = true;
+        profile.rsync_args = vec!["--private-sentinel".to_owned()];
+        let transfers = [
+            profile
+                .transfer("push", "h2", "2001:db8::2", false)
+                .unwrap(),
+            profile
+                .transfer("push", "h1", "2001:db8::1", false)
+                .unwrap(),
+        ];
+
+        let summary = profile.plan_summary("push", &transfers);
+        assert!(summary
+            .contains("(push) across 2 host(s); configured delete=on, configured verify=off"));
+        let h2 = summary.find("  h2: push").unwrap();
+        let h1 = summary.find("  h1: push").unwrap();
+        assert!(
+            h2 < h1,
+            "the selected host order must be preserved: {summary}"
+        );
+        assert!(summary.contains("\"/source one\", \"/source-two\""));
+        assert!(summary.contains("\"[2001:db8::2]:/remote path\""));
+        assert!(!summary.contains("--private-sentinel"), "{summary}");
+    }
+
+    #[test]
+    fn a_pull_plan_summary_shows_concrete_paths_and_modes_without_hook_argv() {
+        let profile: SyncProfile = toml::from_str(
+            r#"
+direction = "pull"
+from = "@work:/remote path"
+into = "/tmp/fleet/{host}"
+delete = true
+verify = ["sha256sum", "-c", "private-manifest"]
+rsync_args = ["--private-sentinel"]
+"#,
+        )
+        .unwrap();
+        let transfers = [
+            profile
+                .transfer("pull", "h2", "[2001:db8::2]", false)
+                .unwrap(),
+            profile
+                .transfer("pull", "h1", "2001:db8::1", false)
+                .unwrap(),
+        ];
+
+        let summary = profile.plan_summary("pull", &transfers);
+        assert!(
+            summary.contains("(pull) across 2 host(s); configured delete=on, configured verify=on")
+        );
+        assert!(summary.contains("\"[2001:db8::2]:/remote path\" -> \"/tmp/fleet/h2\""));
+        assert!(summary.contains("\"[2001:db8::1]:/remote path\" -> \"/tmp/fleet/h1\""));
+        assert!(!summary.contains("sha256sum"), "{summary}");
+        assert!(!summary.contains("private-manifest"), "{summary}");
+        assert!(!summary.contains("--private-sentinel"), "{summary}");
+    }
+
+    #[test]
+    fn a_delete_option_in_hidden_rsync_args_does_not_look_like_delete_is_off() {
+        let mut profile = push();
+        profile.rsync_args = vec!["--delete".to_owned(), "--private-sentinel".to_owned()];
+        let transfer = profile.transfer("push", "h1", "h1.example", false).unwrap();
+
+        let summary = profile.plan_summary("push", &[transfer]);
+        assert!(summary.contains("configured delete=off"), "{summary}");
+        assert!(
+            summary.contains(
+                "Additional rsync options configured: 2 (not shown; may alter transfer behavior)."
+            ),
+            "{summary}"
+        );
+        assert!(!summary.contains("--delete"), "{summary}");
+        assert!(!summary.contains("--private-sentinel"), "{summary}");
     }
 
     #[test]
@@ -2770,6 +3564,53 @@ to = "@queues:~/models"
                 "{path} was accepted"
             );
         }
+    }
+
+    #[test]
+    fn inventory_free_validation_is_structural_but_remote_transfer_stays_restricted() {
+        let profile: SyncProfile = toml::from_str(
+            r#"
+direction = "push"
+sources = ["/tmp/source"]
+to = "@all:/tmp/a$b"
+"#,
+        )
+        .unwrap();
+
+        // Backend selection has not happened yet, so validation must not apply
+        // an SSH shell rule to a path that may be a literal local argv value.
+        profile.validate("mixed").unwrap();
+        assert!(matches!(
+            profile.transfer("mixed", "remote", "remote.example", true),
+            Err(SyncError::UnsafeRemotePath { character: '$', .. })
+        ));
+    }
+
+    #[test]
+    fn rsync_args_cannot_supply_an_option_terminator_but_keep_other_tokens() {
+        let mut profile = push();
+        profile.rsync_args = vec!["--rsh".to_owned(), "ssh -o BatchMode=yes".to_owned()];
+        let transfer = profile.transfer("push", "h1", "h1.example", false).unwrap();
+        let separator = transfer
+            .argv
+            .iter()
+            .rposition(|argument| argument == "--")
+            .unwrap();
+        assert_eq!(
+            &transfer.argv[separator - 2..separator],
+            ["--rsh", "ssh -o BatchMode=yes"]
+        );
+
+        profile.rsync_args.push("--".to_owned());
+        let error = profile.validate("push").unwrap_err();
+        assert!(matches!(
+            error,
+            SyncError::RsyncArgsOptionTerminator { ref name } if name == "push"
+        ));
+        assert_eq!(
+            error.to_string(),
+            "sync profile \"push\": rsync_args cannot contain the standalone option terminator --"
+        );
     }
 
     #[test]

@@ -8,14 +8,14 @@
 //!
 //! # What is cached, and why that is safe
 //!
-//! A host's capabilities are probed once per client process and kept. They
-//! describe the machine (`setsid`, `base64`, `/proc`, `$HOME`, the machine id),
+//! A host's capabilities are probed once per shared client cache and kept.
+//! They describe the machine (`setsid`, `base64`, `/proc`, `$HOME`, the machine id),
 //! not its load, so a stale answer would mean the host was reinstalled
 //! mid-session. The boot id *is* volatile, and is therefore taken from each
 //! poll's own response rather than from the cache — reconciliation depends on
 //! it being current, and a cached boot id would make a reboot invisible.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -290,7 +290,9 @@ pub enum JobClientError {
     ///
     /// `setsid` without `--wait`: the supervisor cannot be told when the
     /// payload has started, so it waits on the payload's own readiness signal
-    /// instead. `--allow-degraded` accepts that trade knowingly.
+    /// instead. A host without `python3` cannot answer the process-group
+    /// liveness probe while a job is running. `--allow-degraded` accepts either
+    /// trade knowingly.
     #[error(
         "host {host} runs detached jobs with a weaker guarantee ({reason}); pass --allow-degraded to accept it"
     )]
@@ -729,6 +731,8 @@ pub struct Occupancy {
     /// claiming slot 3 on a one-GPU host is permitted. `config check` is what
     /// keeps inventories honest; the lease is not.
     pub capacity: u32,
+    /// Fresh GPU-derived capacity policy, when the host has a GPU inventory.
+    pub capacity_policy: Option<crate::recovery::CapacityPolicy>,
 }
 
 impl Occupancy {
@@ -918,16 +922,29 @@ pub struct JobClient<'a> {
 #[derive(Debug)]
 pub struct ContextEntry {
     host: Host,
-    value: Mutex<Option<Arc<HostContext>>>,
+    value: Mutex<ContextValue>,
 }
 
 impl ContextEntry {
     fn new(host: Host) -> Self {
         Self {
             host,
-            value: Mutex::new(None),
+            value: Mutex::new(ContextValue::default()),
         }
     }
+}
+
+/// A host's raw probe and the stateful context derived from it.
+///
+/// The raw capability answer is useful to read-only fleet views even when a
+/// host has no stable machine identity. The state root is deliberately kept
+/// separate: only a capability answer with an identity may become a job
+/// context. Both values share this one lock so a cold probe is single-flight
+/// across `capabilities` and `context` callers.
+#[derive(Debug, Default)]
+struct ContextValue {
+    capabilities: Option<Arc<Capabilities>>,
+    context: Option<Arc<HostContext>>,
 }
 
 /// The private line protocol emitted by [`log_follow_script`].
@@ -1246,7 +1263,7 @@ fn log_follow_script(
     script
 }
 
-/// A per-host capability cache that outlives any one [`JobClient`].
+/// A per-host capability/context cache that outlives any one [`JobClient`].
 ///
 /// A `JobClient` borrows its transport, so a long-lived process cannot simply
 /// keep one: `serve` builds a client per request, and for a long time that
@@ -1355,11 +1372,67 @@ impl<'a> JobClient<'a> {
         self.contexts.lock().await.remove(host);
     }
 
+    /// The raw capabilities measured on `host`.
+    ///
+    /// Successful probe answers are cached even when they cannot authorize a
+    /// job state root, such as a host with no machine identity. Transport and
+    /// parse failures are left uncached so a later caller may retry. The same
+    /// per-host lock as [`Self::context`] covers the cold probe, including
+    /// callers that share this cache through another `JobClient`.
+    ///
+    /// # Errors
+    ///
+    /// [`JobClientError::Transport`] when the host could not be probed.
+    pub async fn capabilities(&self, host: &Host) -> Result<Arc<Capabilities>, JobClientError> {
+        let entry = self.context_entry(host).await;
+        self.capabilities_for_entry(entry, host).await
+    }
+
     /// The transport this client reaches hosts through, for a sampler that
     /// rides the same connections.
     #[must_use]
     pub fn transport(&self) -> &'a dyn Transport {
         self.transport
+    }
+
+    /// Reads a fresh GPU recovery observation and applies the host's capacity
+    /// policy. Recovery is intentionally independent from the cached context:
+    /// a card may enter or leave recovery while all ordinary host capability
+    /// facts remain unchanged. An inventory that omitted its GPU count still
+    /// gets a recovery read when the cached capability probe measured GPUs;
+    /// the returned policy always applies to the original inventory host so a
+    /// measured count cannot silently change configured capacity.
+    pub async fn capacity_policy(&self, host: &Host) -> crate::recovery::CapacityPolicy {
+        let recovery = if host.gpus > 0 {
+            crate::recovery::probe(self.transport, host).await
+        } else {
+            let capabilities = match self.capabilities(host).await {
+                Ok(capabilities) => capabilities,
+                Err(error) => {
+                    return crate::recovery::CapacityPolicy::for_host(
+                        host,
+                        crate::recovery::GpuRecovery::unknown(format!(
+                            "GPU count capability probe failed: {error}"
+                        )),
+                    );
+                }
+            };
+            match capabilities.gpu_count {
+                Some(count) if count > 0 => {
+                    let mut measured = host.clone();
+                    measured.gpus = count;
+                    crate::recovery::probe(self.transport, &measured).await
+                }
+                Some(_) => crate::recovery::GpuRecovery::unsupported(),
+                None if capabilities.gpu_tool.is_none() => {
+                    crate::recovery::GpuRecovery::unsupported()
+                }
+                None => crate::recovery::GpuRecovery::unknown(
+                    "GPU count capability probe did not establish a count",
+                ),
+            }
+        };
+        crate::recovery::CapacityPolicy::for_host(host, recovery)
     }
 
     /// The per-host context, probing on first use.
@@ -1368,30 +1441,16 @@ impl<'a> JobClient<'a> {
     ///
     /// [`JobClientError::Transport`] when the host cannot be reached.
     pub async fn context(&self, host: &Host) -> Result<Arc<HostContext>, JobClientError> {
-        // Keep the cache map lock out of every await below. Replacing an entry
-        // when its host configuration changes gives the new configuration an
-        // independent turnstile, so a probe for an old destination cannot
-        // stall or populate the new one.
-        let entry = {
-            let mut contexts = self.contexts.lock().await;
-            match contexts.get(&host.name) {
-                Some(entry) if entry.host == *host => Arc::clone(entry),
-                _ => {
-                    let entry = Arc::new(ContextEntry::new(host.clone()));
-                    contexts.insert(host.name.clone(), Arc::clone(&entry));
-                    entry
-                }
-            }
-        };
+        let entry = self.context_entry(host).await;
+        let capabilities = self
+            .capabilities_for_entry(Arc::clone(&entry), host)
+            .await?;
 
-        // This is the per-host cold-probe turnstile. Failed or cancelled
-        // initialisers leave `None` behind, so the next waiter can retry.
         let mut value = entry.value.lock().await;
-        if let Some(cached) = value.as_ref() {
+        if let Some(cached) = value.context.as_ref() {
             return Ok(Arc::clone(cached));
         }
 
-        let capabilities = capability::probe(self.transport, host).await?;
         // Refused rather than pooled under a constant: see `NoMachineId`.
         let machine_id = capabilities
             .machine_id
@@ -1406,11 +1465,47 @@ impl<'a> JobClient<'a> {
         };
         let context = Arc::new(HostContext {
             wire: capabilities.wire_command(),
-            capabilities,
+            capabilities: (*capabilities).clone(),
             state_root,
         });
-        *value = Some(Arc::clone(&context));
+        value.context = Some(Arc::clone(&context));
         Ok(context)
+    }
+
+    /// Finds the cache entry for the exact host configuration.
+    ///
+    /// Replacing an entry when any host setting changes gives the new
+    /// configuration an independent turnstile. A probe for an old destination
+    /// therefore cannot stall or populate the new one.
+    async fn context_entry(&self, host: &Host) -> Arc<ContextEntry> {
+        let mut contexts = self.contexts.lock().await;
+        match contexts.get(&host.name) {
+            Some(entry) if entry.host == *host => Arc::clone(entry),
+            _ => {
+                let entry = Arc::new(ContextEntry::new(host.clone()));
+                contexts.insert(host.name.clone(), Arc::clone(&entry));
+                entry
+            }
+        }
+    }
+
+    /// Reads or fills the raw capability half of one cache entry.
+    async fn capabilities_for_entry(
+        &self,
+        entry: Arc<ContextEntry>,
+        host: &Host,
+    ) -> Result<Arc<Capabilities>, JobClientError> {
+        let mut value = entry.value.lock().await;
+        if let Some(cached) = value.capabilities.as_ref() {
+            return Ok(Arc::clone(cached));
+        }
+
+        // Failed or cancelled initialisers leave `capabilities` empty, so the
+        // next caller retries. The guard is also the shared turnstile between
+        // raw capability readers and context builders.
+        let capabilities = Arc::new(capability::probe(self.transport, host).await?);
+        value.capabilities = Some(Arc::clone(&capabilities));
+        Ok(capabilities)
     }
 
     /// Resolves and freshly probes the configured authority host.
@@ -1814,7 +1909,7 @@ impl<'a> JobClient<'a> {
             JobSupport::Degraded if request.allow_degraded => Ok(()),
             JobSupport::Degraded => Err(JobClientError::JobsDegraded {
                 host: host.name.clone(),
-                reason: "setsid cannot wait, so an exit code is recovered indirectly".to_owned(),
+                reason: Self::job_degraded_reason(&context.capabilities),
             }),
             JobSupport::Unsupported => Err(JobClientError::JobsUnsupported {
                 host: host.name.clone(),
@@ -1826,6 +1921,30 @@ impl<'a> JobClient<'a> {
                     .unwrap_or("no setsid")
                     .to_owned(),
             }),
+        }
+    }
+
+    /// Names every measured degradation that made a submit require consent.
+    ///
+    /// `JobSupport` intentionally remains a small wire enum, so the details
+    /// stay in the capability facts. Keep both findings when a host has both:
+    /// the caller needs to know that allowing the weaker launch still leaves
+    /// liveness status unavailable without Python 3.
+    fn job_degraded_reason(capabilities: &Capabilities) -> String {
+        let mut reasons = Vec::new();
+        if !capabilities.setsid_wait {
+            reasons.push("setsid cannot wait, so an exit code is recovered indirectly");
+        }
+        if capabilities.lacks("python3") {
+            reasons.push(crate::capability::PYTHON3_LIVENESS_WARNING);
+        }
+        if reasons.is_empty() {
+            // `JobSupport::Degraded` currently has exactly the two branches
+            // above. Keep a stable answer if a future branch is added before
+            // its user-facing wording reaches this match.
+            "job capability probe reported degraded support".to_owned()
+        } else {
+            reasons.join("; ")
         }
     }
 
@@ -1853,12 +1972,14 @@ impl<'a> JobClient<'a> {
             };
         }
 
+        let policy = self.capacity_policy(host).await;
+        let capacity = policy.effective;
         let out = match self
             .exec(
                 host,
                 context,
                 "slot claim",
-                &claim_slots_script(&context.state_root, id, request.slots, host.slots),
+                &claim_slots_script(&context.state_root, id, request.slots, capacity),
                 None,
             )
             .await
@@ -1873,7 +1994,7 @@ impl<'a> JobClient<'a> {
                 });
             }
         };
-        match parse_slot_claim(&out, &context.state_root, request.slots, host.slots) {
+        match parse_slot_claim(&out, &context.state_root, request.slots, capacity) {
             Ok(Some(claim)) => Ok(claim),
             Ok(None) => Err(JobClientError::NoCapacity {
                 host: host.name.clone(),
@@ -2182,28 +2303,67 @@ impl<'a> JobClient<'a> {
         scope: PollScope,
     ) -> Result<PollReport, JobClientError> {
         let context = self.context(host).await?;
-        let out = self
+        // Poll is the one protocol with a typed, complete exit-75 answer.
+        // Keep this exception here rather than weakening `exec`: exit 75 from
+        // an ordinary command is still a command failure, while a complete
+        // poll uses it to say that one or more rows could not prove liveness.
+        let outcome = self
+            .transport
             .exec(
                 host,
-                &context,
-                "poll",
-                &poll_script(&context.state_root, extra, scope),
+                &context
+                    .wire
+                    .render(&poll_script(&context.state_root, extra, scope)),
                 None,
             )
             .await?;
-        let report = PollReport::parse(&out)?;
+        if outcome.truncated {
+            return Err(JobClientError::RemoteFailed {
+                operation: "poll".to_owned(),
+                host: host.name.clone(),
+                exit: outcome.exit.unwrap_or(-1),
+                stderr: "the remote response exceeded the output ceiling and may be incomplete"
+                    .to_owned(),
+            });
+        }
+        let exit = outcome.exit.ok_or_else(|| JobClientError::RemoteFailed {
+            operation: "poll".to_owned(),
+            host: host.name.clone(),
+            exit: -1,
+            stderr:
+                "the remote command ended without an exit status, so its output may be incomplete"
+                    .to_owned(),
+        })?;
+        if exit != 0 && exit != 75 {
+            return Err(JobClientError::RemoteFailed {
+                operation: "poll".to_owned(),
+                host: host.name.clone(),
+                exit,
+                stderr: outcome.stderr.trim().to_owned(),
+            });
+        }
+        let report = PollReport::parse_complete(&outcome.stdout)?;
+        let has_unknown = report
+            .jobs
+            .iter()
+            .any(|observation| observation.liveness_error.is_some());
+        if (exit == 0 && has_unknown) || (exit == 75 && !has_unknown) {
+            return Err(JobClientError::Job(crate::job::JobError::MalformedPoll {
+                reason: format!("poll exit {exit} is inconsistent with liveness diagnostics"),
+            }));
+        }
         // A poll is the one call that returns the target's current boot id, so
         // it is where a cache shared across requests learns that the machine it
         // remembers has restarted. Everything in the context — the state root,
         // the wire encoding, what the host can do — was probed on the machine
         // before the reboot, and a `serve` that keeps one cache for its whole
         // life would otherwise hold that answer forever.
-        if !report.boot_id.is_empty()
+        if crate::job::valid_boot_id(&report.boot_id)
             && context
                 .capabilities
                 .boot_id
                 .as_deref()
-                .is_some_and(|known| known != report.boot_id)
+                .is_some_and(|known| crate::job::valid_boot_id(known) && known != report.boot_id)
         {
             self.forget(&host.name).await;
         }
@@ -3338,9 +3498,10 @@ impl<'a> JobClient<'a> {
             .zip(crate::fanout::buffered(reads, concurrency.max(1)).await)
         {
             match read {
-                Ok((jobs, unreadable)) => {
-                    out.jobs.extend(jobs);
-                    out.unreadable.extend(unreadable);
+                Ok(host_jobs) => {
+                    out.jobs.extend(host_jobs.jobs);
+                    out.unreadable.extend(host_jobs.unreadable);
+                    out.liveness_errors.extend(host_jobs.liveness_errors);
                 }
                 Err(error) => out.unreachable.push((host.name.clone(), error)),
             }
@@ -3358,10 +3519,11 @@ impl<'a> JobClient<'a> {
         &self,
         host: &Host,
         manifest_id: &str,
-    ) -> Result<(Vec<(String, JobMeta, JobStatus)>, Vec<UnreadableJob>), JobClientError> {
+    ) -> Result<ManifestHostJobs, JobClientError> {
         let report = self.poll_scoped(host, &[], PollScope::All).await?;
         let mut out = Vec::new();
         let mut unreadable = Vec::new();
+        let mut liveness_errors = BTreeMap::new();
         // The poll line carries the name as `poll_label` leaves it, so that is
         // what it is compared with; the raw name is compared with `meta.json`.
         let label = crate::job::poll_label(manifest_id);
@@ -3404,7 +3566,9 @@ impl<'a> JobClient<'a> {
                     if observation.status == JobStatus::Launching
                         && !observation.group_alive
                         && observation.start_key.as_ref().is_some_and(|key| {
-                            !report.boot_id.is_empty() && key.boot_id != report.boot_id
+                            crate::job::valid_boot_id(&report.boot_id)
+                                && crate::job::valid_boot_id(&key.boot_id)
+                                && key.boot_id != report.boot_id
                         }) =>
                 {
                     continue;
@@ -3434,6 +3598,10 @@ impl<'a> JobClient<'a> {
                 Err(error) => return Err(error),
             };
             if meta.manifest_id.as_deref() == Some(manifest_id) {
+                if let Some(error) = &observation.liveness_error {
+                    liveness_errors
+                        .insert((host.name.clone(), observation.id.clone()), error.clone());
+                }
                 out.push((
                     host.name.clone(),
                     meta,
@@ -3441,7 +3609,11 @@ impl<'a> JobClient<'a> {
                 ));
             }
         }
-        Ok((out, unreadable))
+        Ok(ManifestHostJobs {
+            jobs: out,
+            unreadable,
+            liveness_errors,
+        })
     }
 
     /// Names a retained record that could not be read, with the directory an
@@ -4107,9 +4279,11 @@ impl<'a> JobClient<'a> {
             }
         }
         held.sort_unstable();
+        let capacity_policy = self.capacity_policy(host).await;
         Ok(Occupancy {
             held,
-            capacity: host.slots,
+            capacity: capacity_policy.effective,
+            capacity_policy: Some(capacity_policy),
         })
     }
 }
@@ -5518,7 +5692,10 @@ fn submission_record_store_script(
         s,
         "  if [ ! -e \"$SD_FILE\" ]; then sd_cas_mismatch absent; fi"
     );
-    let _ = writeln!(s, "  SD_CURRENT=$(python3 -c {helper} digest \"$SD_FILE\" 2>/dev/null) || sd_fail current_digest");
+    let _ = writeln!(
+        s,
+        "  SD_CURRENT=$(python3 -c {helper} digest \"$SD_FILE\" 2>/dev/null) || sd_fail current_digest"
+    );
     let _ = writeln!(
         s,
         "  case \"$SD_CURRENT\" in ''|*[!0-9a-f]*) sd_fail current_digest ;; esac"
@@ -6621,8 +6798,15 @@ pub enum CancelError {
     Job(#[from] crate::job::JobError),
 }
 
+#[derive(Debug, Default)]
+struct ManifestHostJobs {
+    jobs: Vec<(String, JobMeta, JobStatus)>,
+    unreadable: Vec<UnreadableJob>,
+    liveness_errors: BTreeMap<(String, JobId), String>,
+}
+
 /// Every retained job from one manifest, the hosts that could not be read, and
-/// the records that could not be.
+/// the records that could not be read.
 ///
 /// Returned by [`JobClient::jobs_of_manifest_counted`]. A face that shows or
 /// acts on these jobs has to know whether the list is complete: an empty
@@ -6644,6 +6828,11 @@ pub struct ManifestJobs {
     /// this manifest's are here — one whose poll line names another manifest
     /// is never read.
     pub unreadable: Vec<UnreadableJob>,
+    /// Liveness diagnostics for records whose metadata confirmed membership
+    /// in the requested manifest, keyed by host and job id. The public job
+    /// tuple remains unchanged for compatibility; callers that need the
+    /// diagnostic use [`Self::liveness_error`].
+    pub liveness_errors: BTreeMap<(String, JobId), String>,
 }
 
 /// A retained job directory whose `meta.json` could not be read.
@@ -6678,6 +6867,15 @@ impl ManifestJobs {
             .iter()
             .map(|(host, _)| host.clone())
             .collect()
+    }
+
+    /// Returns the liveness diagnostic for one matched manifest job, if the
+    /// complete poll reported uncertain process liveness for it.
+    #[must_use]
+    pub fn liveness_error(&self, host: &str, id: &JobId) -> Option<&str> {
+        self.liveness_errors
+            .get(&(host.to_owned(), id.clone()))
+            .map(String::as_str)
     }
 }
 
@@ -6782,6 +6980,10 @@ pub async fn resolve_cancel<'h>(
         polls.push(client.poll_scoped(host, &[], crate::launch::PollScope::Active));
     }
     let reports = crate::fanout::buffered(polls, concurrency).await;
+    let selector_label = match selector {
+        CancelSelector::Manifest(name) | CancelSelector::Gang(name) => crate::job::poll_label(name),
+        CancelSelector::Job(_) | CancelSelector::AllMine => None,
+    };
 
     let mut targets: Vec<(&Host, JobId)> = Vec::new();
     let mut unreachable: Vec<(&Host, JobClientError)> = Vec::new();
@@ -6803,13 +7005,18 @@ pub async fn resolve_cancel<'h>(
                 // filter to apply; another operator's jobs are not reachable
                 // from here at all.
                 CancelSelector::AllMine => true,
-                CancelSelector::Manifest(name) => observation.manifest.as_deref() == Some(name),
+                CancelSelector::Manifest(_) => {
+                    poll_label_matches(observation.manifest.as_deref(), selector_label.as_deref())
+                }
                 // A gang matches on its own id, falling back to the manifest
                 // name it launched under: a rank from before gangs recorded a
                 // gang id has only the second.
-                CancelSelector::Gang(name) => {
-                    observation.gang.as_deref() == Some(name)
-                        || observation.manifest.as_deref() == Some(name)
+                CancelSelector::Gang(_) => {
+                    poll_label_matches(observation.gang.as_deref(), selector_label.as_deref())
+                        || poll_label_matches(
+                            observation.manifest.as_deref(),
+                            selector_label.as_deref(),
+                        )
                 }
                 // Handled by `locate_job`: a single id is located rather than
                 // matched.
@@ -6828,6 +7035,13 @@ pub async fn resolve_cancel<'h>(
         targets,
         unreachable,
     }
+}
+
+/// Compares a caller's raw label with the normalized value carried by a poll.
+/// An empty normalized label never matches an absent poll field: an empty
+/// selector has always named no manifest or gang.
+fn poll_label_matches(observed: Option<&str>, requested: Option<&str>) -> bool {
+    requested.is_some_and(|requested| observed == Some(requested))
 }
 
 /// [`resolve_cancel`] for a single job id: the first host that reports it, or
@@ -6931,6 +7145,147 @@ mod tests {
         );
         assert_eq!(CancelSelector::AllMine.describe(), "every job of yours");
     }
+
+    /// A poll carries labels after the target-side writer has removed control
+    /// characters and surrounding whitespace. Selector descriptions retain
+    /// the caller's spelling, while matching uses the same normalized label
+    /// the poll parser stores. Terminal jobs remain excluded for group
+    /// selectors.
+    #[tokio::test]
+    async fn cancel_manifest_and_gang_selectors_match_normalized_poll_labels() {
+        let live = JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap();
+        let terminal = JobId::parse("sd-01JTESTTESTTESTTESTTESTTEF").unwrap();
+        let transport = NormalizedSelectorTransport {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            live: live.clone(),
+            terminal: terminal.clone(),
+        };
+        let client = JobClient::new(&transport);
+        let host = follow_host();
+        let parsed = PollReport::parse(&format!(
+            "boot_id\tde87c45a-bc60-4ddd-88aa-2cd2a8a15365\njob\t{live}\tlaunching\t\tyes,yes\tde87c45a-bc60-4ddd-88aa-2cd2a8a15365 1\tmanifest \tgang \tno\t\tliveness=ok\njob\t{terminal}\texited:0\t\tno,no\t\tmanifest \tgang \tno\t\tliveness=ok\npoll_complete\t2\n"
+        ))
+        .unwrap();
+        assert_eq!(parsed.jobs[0].manifest.as_deref(), Some("manifest"));
+        assert_eq!(parsed.jobs[0].gang.as_deref(), Some("gang"));
+
+        let manifest = CancelSelector::Manifest("manifest ".to_owned());
+        assert_eq!(manifest.describe(), "manifest manifest ");
+        let resolution = resolve_cancel(&client, std::slice::from_ref(&host), &manifest, 1).await;
+        assert!(resolution.unreachable.is_empty());
+        assert_eq!(resolution.targets.len(), 1);
+        assert_eq!(resolution.targets[0].1, live);
+
+        let gang = CancelSelector::Gang("gang ".to_owned());
+        assert_eq!(gang.describe(), "gang gang ");
+        let resolution = resolve_cancel(&client, std::slice::from_ref(&host), &gang, 1).await;
+        assert!(resolution.unreachable.is_empty());
+        assert_eq!(resolution.targets.len(), 1);
+        assert_eq!(resolution.targets[0].1, live);
+    }
+
+    struct NormalizedSelectorTransport {
+        calls: std::sync::atomic::AtomicUsize,
+        live: JobId,
+        terminal: JobId,
+    }
+
+    struct UnknownBootMissingMetaTransport {
+        calls: std::sync::atomic::AtomicUsize,
+        id: JobId,
+    }
+
+    impl Transport for UnknownBootMissingMetaTransport {
+        fn exec<'a>(
+            &'a self,
+            _host: &'a Host,
+            _command: &'a str,
+            _stdin: Option<&'a [u8]>,
+        ) -> crate::transport::BoxFuture<'a, Result<crate::transport::ExecOutcome, TransportError>>
+        {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let id = self.id.clone();
+            Box::pin(async move {
+                if call == 0 {
+                    return Ok(crate::transport::ExecOutcome {
+                        exit: Some(0),
+                        stdout: follow_probe().stdout,
+                        stderr: String::new(),
+                        truncated: false,
+                    });
+                }
+                if call != 1 && call != 3 {
+                    return Ok(crate::transport::ExecOutcome {
+                        exit: Some(0),
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        truncated: false,
+                    });
+                }
+                Ok(crate::transport::ExecOutcome {
+                    exit: Some(0),
+                    stdout: format!(
+                        "boot_id\tunknown\njob\t{id}\tlaunching\t\tno,no\tknown-boot 1234\tresume-gap\t\tno\t\tliveness=ok\npoll_complete\t1\n"
+                    ),
+                    stderr: String::new(),
+                    truncated: false,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_poll_boot_keeps_missing_launch_metadata_unreadable() {
+        let id = JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap();
+        let transport = UnknownBootMissingMetaTransport {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            id: id.clone(),
+        };
+        let client = JobClient::new(&transport);
+        let host = follow_host();
+
+        let read = client
+            .jobs_of_manifest_counted(std::slice::from_ref(&host), "resume-gap", 1)
+            .await;
+        assert!(read.unreachable.is_empty(), "{:?}", read.unreachable);
+        assert!(read.jobs.is_empty(), "{:?}", read.jobs);
+        assert_eq!(read.unreadable.len(), 1, "{:?}", read.unreadable);
+        assert_eq!(read.unreadable[0].job_id, id);
+        assert!(matches!(
+            &read.unreadable[0].error,
+            JobClientError::NoSuchJob { .. }
+        ));
+    }
+
+    impl Transport for NormalizedSelectorTransport {
+        fn exec<'a>(
+            &'a self,
+            _host: &'a Host,
+            _command: &'a str,
+            _stdin: Option<&'a [u8]>,
+        ) -> crate::transport::BoxFuture<'a, Result<crate::transport::ExecOutcome, TransportError>>
+        {
+            let call = self
+                .calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let live = self.live.clone();
+            let terminal = self.terminal.clone();
+            Box::pin(async move {
+                if call == 0 {
+                    return Ok(follow_probe());
+                }
+                Ok(crate::transport::ExecOutcome {
+                    exit: Some(0),
+                    stdout: format!(
+                        "boot_id\tde87c45a-bc60-4ddd-88aa-2cd2a8a15365\njob\t{live}\tlaunching\t\tyes,yes\tde87c45a-bc60-4ddd-88aa-2cd2a8a15365 1\tmanifest \tgang \tno\t\tliveness=ok\njob\t{terminal}\texited:0\t\tno,no\t\tmanifest \tgang \tno\t\tliveness=ok\npoll_complete\t2\n"
+                    ),
+                    stderr: String::new(),
+                    truncated: false,
+                })
+            })
+        }
+    }
+
     use super::*;
 
     /// Only a failure raised before the command was started proves a
@@ -6967,7 +7322,9 @@ mod tests {
     }
 
     /// A transport that answers every probe with a host that has no machine id.
-    struct NoIdentity;
+    struct NoIdentity {
+        calls: std::sync::atomic::AtomicUsize,
+    }
 
     impl Transport for NoIdentity {
         fn exec<'a>(
@@ -6977,6 +7334,8 @@ mod tests {
             _stdin: Option<&'a [u8]>,
         ) -> crate::transport::BoxFuture<'a, Result<crate::transport::ExecOutcome, TransportError>>
         {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Box::pin(async move {
                 Ok(crate::transport::ExecOutcome {
                     exit: Some(0),
@@ -7056,6 +7415,31 @@ home=/home/user
         }
     }
 
+    /// A probe fixture with the optional liveness tool explicitly absent.
+    /// Keeping the mutation at the transport boundary exercises the same
+    /// capability path a real submit uses, instead of only checking a warning
+    /// string on a hand-built capability record.
+    struct MissingPython3Probe {
+        inner: CountingProbe,
+    }
+
+    impl Transport for MissingPython3Probe {
+        fn exec<'a>(
+            &'a self,
+            host: &'a Host,
+            command: &'a str,
+            stdin: Option<&'a [u8]>,
+        ) -> crate::transport::BoxFuture<'a, Result<crate::transport::ExecOutcome, TransportError>>
+        {
+            let probe = self.inner.exec(host, command, stdin);
+            Box::pin(async move {
+                let mut outcome = probe.await?;
+                outcome.stdout.push_str("has_python3=no\n");
+                Ok(outcome)
+            })
+        }
+    }
+
     #[tokio::test]
     async fn a_second_client_over_a_shared_cache_probes_nothing() {
         // What `serve` needs and did not have: a `JobClient` borrows its
@@ -7068,10 +7452,12 @@ home=/home/user
         let host = Host {
             name: "edge".to_owned(),
             addr: "edge".to_owned(),
+            local: false,
             peer_addr: None,
             tags: Vec::new(),
             gpus: 0,
             slots: 1,
+            slots_explicit: false,
             strict_gpu: false,
             path: None,
             state_root: None,
@@ -7107,15 +7493,19 @@ home=/home/user
         // has a network `$HOME`, so a constant fallback would have put it and
         // every other id-less host on the same shared filesystem into one slot
         // tree — and each would then declare the others' jobs `lost`.
-        let transport = NoIdentity;
+        let transport = NoIdentity {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
         let client = JobClient::new(&transport);
         let host = Host {
             name: "nameless".to_owned(),
             addr: "nameless".to_owned(),
+            local: false,
             peer_addr: None,
             tags: Vec::new(),
             gpus: 0,
             slots: 1,
+            slots_explicit: false,
             strict_gpu: false,
             path: None,
             state_root: None,
@@ -7134,6 +7524,15 @@ home=/home/user
         assert!(
             text.contains("Run, ping, status and sync still work"),
             "{text}"
+        );
+        let capabilities = client
+            .capabilities(&host)
+            .await
+            .expect("the successful unsupported probe is cached");
+        assert_eq!(capabilities.job_support(), JobSupport::Unsupported);
+        assert_eq!(
+            transport.calls.load(std::sync::atomic::Ordering::Relaxed),
+            1
         );
     }
 
@@ -7178,10 +7577,12 @@ home=/home/user
         Host {
             name: "edge".to_owned(),
             addr: "edge".to_owned(),
+            local: false,
             peer_addr: None,
             tags: Vec::new(),
             gpus: 4,
             slots: 4,
+            slots_explicit: false,
             strict_gpu: false,
             path: None,
             state_root: None,
@@ -7212,6 +7613,40 @@ home=/home/user
             transport.calls.load(std::sync::atomic::Ordering::Relaxed),
             0,
             "invalid workflow context reached the capability transport"
+        );
+    }
+
+    #[tokio::test]
+    async fn submit_refuses_missing_python3_with_a_named_degradation() {
+        let transport = MissingPython3Probe {
+            inner: CountingProbe {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            },
+        };
+        let client = JobClient::new(&transport);
+        let request = SubmitRequest {
+            command: RenderedCommand::Argv(vec!["true".to_owned()]),
+            ..SubmitRequest::default()
+        };
+        let error = client
+            .submit(&workflow_test_host(), &request)
+            .await
+            .expect_err("a host without python3 needs explicit degraded consent");
+        let JobClientError::JobsDegraded { reason, .. } = &error else {
+            panic!("expected JobsDegraded, got {error:?}");
+        };
+        assert!(reason.contains("no python3"), "{reason}");
+        assert!(
+            error.to_string().contains("pass --allow-degraded"),
+            "{error}"
+        );
+        assert_eq!(
+            transport
+                .inner
+                .calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "degraded refusal must happen after the probe and before launch"
         );
     }
 
@@ -7284,6 +7719,35 @@ home=/home/user
             1,
             "{message}"
         );
+    }
+
+    #[test]
+    fn degraded_reason_names_setsid_wait_and_python3_together() {
+        let mut capabilities = crate::capability::Capabilities {
+            has_setsid: true,
+            has_proc: true,
+            setsid_wait: false,
+            machine_id: Some("machine".to_owned()),
+            base64_decode_flag: Some("-d".to_owned()),
+            ..crate::capability::Capabilities::default()
+        };
+        capabilities.tools.insert("python3".to_owned(), false);
+        let context = HostContext {
+            capabilities,
+            state_root: StateRoot::new("/state", "machine"),
+            wire: WireCommand::default(),
+        };
+        let error = JobClient::check_job_support(
+            &workflow_test_host(),
+            &context,
+            &SubmitRequest::default(),
+        )
+        .expect_err("both degraded findings need explicit consent");
+        let JobClientError::JobsDegraded { reason, .. } = error else {
+            panic!("expected JobsDegraded");
+        };
+        assert!(reason.contains("setsid cannot wait"), "{reason}");
+        assert!(reason.contains("no python3"), "{reason}");
     }
 
     fn workflow_test_meta(external_work: Option<bool>) -> JobMeta {
@@ -7742,10 +8206,12 @@ home=/home/user
         let host = Host {
             name: "same-id".to_owned(),
             addr: "same-id".to_owned(),
+            local: false,
             peer_addr: None,
             tags: vec!["gpu".to_owned()],
             gpus: 2,
             slots: 2,
+            slots_explicit: false,
             strict_gpu: false,
             path: None,
             state_root: Some(base.to_string_lossy().into_owned()),
@@ -7803,6 +8269,7 @@ home=/home/user
         let occupancy = Occupancy {
             held: vec![0, 1, 2],
             capacity: 1,
+            capacity_policy: None,
         };
         assert_eq!(occupancy.free(), 0);
     }
@@ -7867,10 +8334,12 @@ home=/home/user
         Host {
             name: "edge".to_owned(),
             addr: "edge".to_owned(),
+            local: false,
             peer_addr: None,
             tags: Vec::new(),
             gpus: 0,
             slots: 1,
+            slots_explicit: false,
             strict_gpu: false,
             path: None,
             state_root: None,

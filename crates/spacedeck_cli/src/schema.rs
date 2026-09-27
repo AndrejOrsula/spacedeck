@@ -155,6 +155,40 @@ pub struct Output {
     /// A truthful qualification for an otherwise generic output kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exception: Option<OutputException>,
+    /// Where the human form writes its two streams. Older schema documents may
+    /// omit this additive field; the reference generator rejects that omission
+    /// so a published page never has to guess.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human: Option<HumanStreams>,
+}
+
+/// The role a human-facing output stream has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HumanStreamRole {
+    /// A query result or payload a caller asked for.
+    Answer,
+    /// Progress, waiting messages and diagnostics for a person.
+    Narration,
+    /// A machine protocol owned by the command.
+    Protocol,
+    /// An interactive client owns the terminal.
+    Terminal,
+    /// The command writes nothing to this stream.
+    None,
+}
+
+/// Human stdout and stderr roles for one leaf command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HumanStreams {
+    /// The human-facing stdout role.
+    pub stdout: HumanStreamRole,
+    /// The human-facing stderr role.
+    pub stderr: HumanStreamRole,
+    /// Whether `--exec` changes this command into an interactive terminal
+    /// handoff. Missing in older schema documents means false.
+    #[serde(default)]
+    pub terminal_on_exec: bool,
 }
 
 /// Explicit output exceptions that keep compatibility with existing readers.
@@ -183,8 +217,8 @@ pub enum OutputKind {
     Json,
     /// Text that is not for a machine: a completion script.
     Text,
-    /// Nothing on stdout: the verb opens a terminal, a protocol channel or a
-    /// listener, and `--json` does not apply.
+    /// No CLI JSON result mode: the verb owns a terminal, a protocol channel
+    /// or a listener. Stream roles are described by [`Output::human`].
     None,
 }
 
@@ -203,79 +237,163 @@ pub struct ExitCodeEntry {
 ///
 /// The table is keyed by the full verb name. A verb missing from it fails
 /// [`current`]'s tests, which is how a new verb is made to say what it prints.
-const LEAVES: &[(&str, OutputKind, &str)] = &[
+const HUMAN_ANSWER: HumanStreams = HumanStreams {
+    stdout: HumanStreamRole::Answer,
+    stderr: HumanStreamRole::Narration,
+    terminal_on_exec: false,
+};
+const HUMAN_PROTOCOL: HumanStreams = HumanStreams {
+    stdout: HumanStreamRole::Protocol,
+    stderr: HumanStreamRole::Narration,
+    terminal_on_exec: false,
+};
+const HUMAN_TERMINAL: HumanStreams = HumanStreams {
+    stdout: HumanStreamRole::Terminal,
+    stderr: HumanStreamRole::Terminal,
+    terminal_on_exec: false,
+};
+const HUMAN_SERVE: HumanStreams = HumanStreams {
+    stdout: HumanStreamRole::None,
+    stderr: HumanStreamRole::Narration,
+    terminal_on_exec: false,
+};
+const HUMAN_ATTACH: HumanStreams = HumanStreams {
+    stdout: HumanStreamRole::Answer,
+    stderr: HumanStreamRole::Narration,
+    terminal_on_exec: true,
+};
+
+const LEAVES: &[(&str, OutputKind, HumanStreams, &str)] = &[
     (
         "config token-migration-plan",
         OutputKind::Json,
+        HUMAN_ANSWER,
         "spacedeck config token-migration-plan --legacy-authority old-a --legacy-authority old-b --namespace fleet --writers-fenced --json",
     ),
     (
         "status",
         OutputKind::Either,
+        HUMAN_ANSWER,
         "spacedeck status @work --json",
     ),
-    ("gpus", OutputKind::Either, "spacedeck gpus --free --json"),
-    ("run", OutputKind::Either, "spacedeck run @work uptime"),
+    (
+        "gpus",
+        OutputKind::Either,
+        HUMAN_ANSWER,
+        "spacedeck gpus --free --json",
+    ),
+    (
+        "run",
+        OutputKind::Either,
+        HUMAN_ANSWER,
+        "spacedeck run @work uptime",
+    ),
     (
         "ping",
         OutputKind::Envelope,
+        HUMAN_ANSWER,
         "spacedeck ping @all --accept-new",
     ),
     (
         "submit",
         OutputKind::Either,
+        HUMAN_ANSWER,
         "spacedeck submit sweep.toml --token my-unique-token",
     ),
-    ("jobs", OutputKind::Json, "spacedeck jobs --json"),
-    ("job", OutputKind::Json, "spacedeck job <id> --json"),
+    (
+        "jobs",
+        OutputKind::Json,
+        HUMAN_ANSWER,
+        "spacedeck jobs --json",
+    ),
+    (
+        "job",
+        OutputKind::Json,
+        HUMAN_ANSWER,
+        "spacedeck job <id> --json",
+    ),
     (
         "logs",
         OutputKind::Ndjson,
+        HUMAN_ANSWER,
         "spacedeck logs <id> --offset 0 --json",
     ),
-    ("tail", OutputKind::Ndjson, "spacedeck tail <id>"),
-    ("cancel", OutputKind::Json, "spacedeck cancel <id>"),
+    (
+        "tail",
+        OutputKind::Ndjson,
+        HUMAN_ANSWER,
+        "spacedeck tail <id>",
+    ),
+    (
+        "cancel",
+        OutputKind::Json,
+        HUMAN_ANSWER,
+        "spacedeck cancel <id>",
+    ),
     (
         "sync",
         OutputKind::Either,
+        HUMAN_ANSWER,
         "spacedeck sync checkpoints --plan",
     ),
     (
         "copy",
         OutputKind::Either,
+        HUMAN_ANSWER,
         "spacedeck copy @queues ~/models/policy.safetensors ~/models",
     ),
     (
         "fetch",
         OutputKind::Either,
+        HUMAN_ANSWER,
         "spacedeck fetch @work ~/runs ~/fleet/runs/{host}",
     ),
     (
         "resume",
         OutputKind::Either,
+        HUMAN_ANSWER,
         "spacedeck resume <manifest-id>",
     ),
-    ("mcp", OutputKind::None, "spacedeck mcp --stdio"),
-    ("tui", OutputKind::None, "spacedeck tui"),
+    (
+        "mcp",
+        OutputKind::None,
+        HUMAN_PROTOCOL,
+        "spacedeck mcp --stdio",
+    ),
+    (
+        "tui",
+        OutputKind::None,
+        HUMAN_TERMINAL,
+        "spacedeck tui",
+    ),
     (
         "serve",
         OutputKind::None,
+        HUMAN_SERVE,
         "spacedeck serve --addr 127.0.0.1:7878",
     ),
-    ("watch", OutputKind::Ndjson, "spacedeck watch <gang-id>"),
+    (
+        "watch",
+        OutputKind::Ndjson,
+        HUMAN_ANSWER,
+        "spacedeck watch <gang-id>",
+    ),
     (
         "sessions",
         OutputKind::Json,
+        HUMAN_ANSWER,
         "spacedeck sessions @work --json",
     ),
     (
         "peek",
         OutputKind::Json,
+        HUMAN_ANSWER,
         "spacedeck peek <host>/<session> --json",
     ),
     (
         "watch-session",
         OutputKind::Ndjson,
+        HUMAN_ANSWER,
         "spacedeck watch-session <host>/<session>",
     ),
     // The attach line is text without `--json` and an object carrying `argv`
@@ -283,112 +401,148 @@ const LEAVES: &[(&str, OutputKind, &str)] = &[
     (
         "attach",
         OutputKind::Json,
+        HUMAN_ATTACH,
         "spacedeck attach <host> --json",
     ),
     // On a terminal it hands the terminal to `ssh`; under `--json` it prints
     // an object carrying the `argv` and runs nothing, so `None` ("--json does
     // not apply") was wrong.
-    ("shell", OutputKind::Json, "spacedeck shell edge --json"),
+    (
+        "shell",
+        OutputKind::Json,
+        HUMAN_TERMINAL,
+        "spacedeck shell edge --json",
+    ),
     (
         "history",
         OutputKind::Json,
+        HUMAN_ANSWER,
         "spacedeck history --limit 10 --json",
     ),
     (
         "usage",
         OutputKind::Json,
+        HUMAN_ANSWER,
         "spacedeck usage --days 30 --json",
     ),
     (
         "ledger",
         OutputKind::Json,
+        HUMAN_ANSWER,
         "spacedeck ledger --by host --json",
     ),
-    ("doctor", OutputKind::Json, "spacedeck doctor --no-probe"),
+    (
+        "doctor",
+        OutputKind::Json,
+        HUMAN_ANSWER,
+        "spacedeck doctor --no-probe",
+    ),
     (
         "wake",
         OutputKind::Json,
+        HUMAN_ANSWER,
         "spacedeck wake relay01 --via edge",
     ),
-    ("schema", OutputKind::Json, "spacedeck schema"),
+    (
+        "schema",
+        OutputKind::Json,
+        HUMAN_ANSWER,
+        "spacedeck schema",
+    ),
     (
         "config check",
         OutputKind::Json,
+        HUMAN_ANSWER,
         "spacedeck config check --no-probe",
     ),
     (
         "config sets",
         OutputKind::Json,
+        HUMAN_ANSWER,
         "spacedeck config sets --json",
     ),
     (
         "config profiles",
         OutputKind::Json,
+        HUMAN_ANSWER,
         "spacedeck config profiles --json",
     ),
     (
         "config hosts",
         OutputKind::Json,
+        HUMAN_ANSWER,
         "spacedeck config hosts @work --json",
     ),
     (
         "config print",
         OutputKind::Json,
+        HUMAN_ANSWER,
         "spacedeck config print --json",
     ),
     (
         "config init",
         OutputKind::Json,
+        HUMAN_ANSWER,
         "spacedeck config init --write",
     ),
     (
         "plans list",
         OutputKind::Json,
+        HUMAN_ANSWER,
         "spacedeck plans list --json",
     ),
     (
         "plans revoke",
         OutputKind::Json,
+        HUMAN_ANSWER,
         "spacedeck plans revoke <token>",
     ),
     (
         "workflow query",
         OutputKind::Json,
+        HUMAN_ANSWER,
         "spacedeck workflow query --on <host>",
     ),
     (
         "workflow acquire",
         OutputKind::Json,
+        HUMAN_ANSWER,
         "spacedeck workflow acquire --on <host> --request request.json --plan",
     ),
     (
         "workflow renew",
         OutputKind::Json,
+        HUMAN_ANSWER,
         "spacedeck workflow renew --on <host> --lease lease.json --plan",
     ),
     (
         "workflow fence",
         OutputKind::Json,
+        HUMAN_ANSWER,
         "spacedeck workflow fence --on <host> --lease lease.json --plan",
     ),
     (
         "workflow release",
         OutputKind::Json,
+        HUMAN_ANSWER,
         "spacedeck workflow release --on <host> --lease lease.json --plan",
     ),
     (
         "workflow submit",
         OutputKind::Json,
+        HUMAN_ANSWER,
         "spacedeck workflow submit --on <host> --lease lease.json --stage verify --plan -- true",
     ),
     (
         "workflow copy",
         OutputKind::Json,
+        HUMAN_ANSWER,
         "spacedeck workflow copy --on <host> --lease lease.json --stage source --source ./source --destination /tmp/workflow-source --plan",
     ),
     (
         "completions",
         OutputKind::Text,
+        HUMAN_ANSWER,
         "spacedeck completions fish",
     ),
 ];
@@ -542,9 +696,9 @@ fn verb(command: &mut Command, ancestry: &str) -> Verb {
         .trim()
         .to_owned();
     let subcommands = children(command, &full_name);
-    let leaf = LEAVES.iter().find(|(name, _, _)| *name == full_name);
+    let leaf = LEAVES.iter().find(|(name, _, _, _)| *name == full_name);
     Verb {
-        output: leaf.map(|(_, kind, _)| Output {
+        output: leaf.map(|(_, kind, human, _)| Output {
             kind: *kind,
             shape: match full_name.as_str() {
                 "logs" | "tail" => Some("log_event".to_owned()),
@@ -553,8 +707,9 @@ fn verb(command: &mut Command, ancestry: &str) -> Verb {
                 _ => kind.shape(),
             },
             exception: (full_name == "schema").then_some(OutputException::RawSchema),
+            human: Some(*human),
         }),
-        example: leaf.map(|(_, _, example)| (*example).to_owned()),
+        example: leaf.map(|(_, _, _, example)| (*example).to_owned()),
         name: full_name,
         summary,
         about,
@@ -654,16 +809,132 @@ mod tests {
         for verb in schema.leaves() {
             assert!(verb.output.is_some(), "{} has no output kind", verb.name);
             assert!(verb.example.is_some(), "{} has no example", verb.name);
+            assert!(
+                verb.output
+                    .as_ref()
+                    .and_then(|output| output.human)
+                    .is_some(),
+                "{} has no human stream metadata",
+                verb.name
+            );
         }
         // And no row names a verb that does not exist, which is how a renamed
         // verb keeps a stale example.
         let names: Vec<&str> = schema.leaves().iter().map(|v| v.name.as_str()).collect();
-        for (name, _, _) in LEAVES {
+        for (name, _, _, _) in LEAVES {
             assert!(
                 names.contains(name),
                 "`{name}` is in the table and not the tree"
             );
         }
+    }
+
+    #[test]
+    fn human_stream_roles_cover_the_non_answer_leaves() {
+        let schema = current();
+        let output = |name: &str| {
+            schema
+                .leaves()
+                .into_iter()
+                .find(|verb| verb.name == name)
+                .and_then(|verb| verb.output.as_ref())
+                .and_then(|output| output.human)
+                .unwrap_or_else(|| panic!("{name} has no human stream metadata"))
+        };
+
+        assert_eq!(
+            output("serve"),
+            HumanStreams {
+                stdout: HumanStreamRole::None,
+                stderr: HumanStreamRole::Narration,
+                terminal_on_exec: false,
+            }
+        );
+        assert_eq!(
+            output("mcp"),
+            HumanStreams {
+                stdout: HumanStreamRole::Protocol,
+                stderr: HumanStreamRole::Narration,
+                terminal_on_exec: false,
+            }
+        );
+        assert_eq!(
+            output("tui"),
+            HumanStreams {
+                stdout: HumanStreamRole::Terminal,
+                stderr: HumanStreamRole::Terminal,
+                terminal_on_exec: false,
+            }
+        );
+        assert_eq!(
+            output("shell"),
+            HumanStreams {
+                stdout: HumanStreamRole::Terminal,
+                stderr: HumanStreamRole::Terminal,
+                terminal_on_exec: false,
+            }
+        );
+        assert_eq!(
+            output("attach"),
+            HumanStreams {
+                stdout: HumanStreamRole::Answer,
+                stderr: HumanStreamRole::Narration,
+                terminal_on_exec: true,
+            }
+        );
+    }
+
+    #[test]
+    fn terminal_handoff_condition_is_serialized_from_source_metadata() {
+        let schema = current();
+        let output = |name: &str| {
+            schema
+                .leaves()
+                .into_iter()
+                .find(|verb| verb.name == name)
+                .and_then(|verb| verb.output.as_ref())
+                .and_then(|output| output.human)
+                .unwrap_or_else(|| panic!("{name} has no human stream metadata"))
+        };
+
+        assert_eq!(
+            serde_json::to_value(output("attach")).unwrap()["terminal_on_exec"],
+            true
+        );
+        assert_eq!(
+            serde_json::to_value(output("run")).unwrap()["terminal_on_exec"],
+            false
+        );
+        assert_eq!(output("shell").stdout, HumanStreamRole::Terminal);
+        assert!(!output("shell").terminal_on_exec);
+    }
+
+    #[test]
+    fn human_stream_metadata_is_additive_for_older_documents() {
+        let mut value = serde_json::to_value(current()).unwrap();
+        value["verbs"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|verb| verb["name"] == "run")
+            .and_then(|verb| verb["output"].as_object_mut())
+            .unwrap()
+            .remove("human");
+
+        let old: Schema = serde_json::from_value(value).unwrap();
+        let run = old
+            .leaves()
+            .into_iter()
+            .find(|verb| verb.name == "run")
+            .unwrap();
+        assert_eq!(run.output.as_ref().unwrap().human, None);
+
+        let old_streams: HumanStreams = serde_json::from_value(serde_json::json!({
+            "stdout": "answer",
+            "stderr": "narration"
+        }))
+        .unwrap();
+        assert!(!old_streams.terminal_on_exec);
     }
 
     #[test]

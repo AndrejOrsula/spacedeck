@@ -16,7 +16,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -46,10 +46,12 @@ impl Fixture {
             host: Host {
                 name: "sandbox".to_owned(),
                 addr: "sandbox".to_owned(),
+                local: false,
                 peer_addr: None,
                 tags: Vec::new(),
                 gpus: 0,
                 slots,
+                slots_explicit: true,
                 strict_gpu: false,
                 path: None,
                 state_root: Some(root.to_string_lossy().into_owned()),
@@ -115,6 +117,38 @@ impl Transport for Flaky {
 struct Truncating {
     inner: LocalTransport,
     truncate: Arc<AtomicBool>,
+}
+
+/// A transport that returns one fixed poll outcome after the capability
+/// probe. It exercises the client-side exit-status gate without depending on
+/// a target shell or on the launch writer's process markers.
+struct FixedPollOutcome {
+    inner: LocalTransport,
+    calls: AtomicUsize,
+    outcome: ExecOutcome,
+}
+
+impl Transport for FixedPollOutcome {
+    fn exec<'a>(
+        &'a self,
+        host: &'a Host,
+        command: &'a str,
+        stdin: Option<&'a [u8]>,
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            return self.inner.exec(host, command, stdin);
+        }
+        let outcome = self.outcome.clone();
+        Box::pin(async move { Ok(outcome) })
+    }
+}
+
+fn complete_poll_with_unknown() -> String {
+    let healthy = "sd-01JTESTTESTTESTTESTTESTTES";
+    let uncertain = "sd-01JTESTTESTTESTTESTTESTTEF";
+    format!(
+        "boot_id\tboot\njob\t{healthy}\trunning\t123\tyes,yes\tboot 1\tmanifest\t\tno\ttag\tliveness=ok\njob\t{uncertain}\trunning\t\tyes,yes\tboot 1\tmanifest\t\tno\t\tliveness=unknown:process_group_liveness_unknown\npoll_complete\t2\n"
+    )
 }
 
 impl Transport for Truncating {
@@ -669,6 +703,91 @@ async fn a_truncated_answer_is_an_error_and_not_a_shorter_truth() {
 
     truncate.store(false, Ordering::SeqCst);
     let _ = client.cancel(&fixture.host, &id, 5).await;
+}
+
+#[tokio::test]
+async fn a_complete_uncertain_poll_keeps_healthy_rows_and_job_occupancy() {
+    let fixture = Fixture::new("uncertain-poll", 1);
+    let transport = FixedPollOutcome {
+        inner: LocalTransport::new(),
+        calls: AtomicUsize::new(0),
+        outcome: ExecOutcome {
+            exit: Some(75),
+            stdout: complete_poll_with_unknown(),
+            stderr: "poll liveness uncertain".to_owned(),
+            truncated: false,
+        },
+    };
+    let client = JobClient::new(&transport);
+
+    let report = client.poll(&fixture.host, &[]).await.unwrap();
+    assert_eq!(report.jobs.len(), 2, "the uncertain row hid a healthy row");
+    assert_eq!(report.jobs[0].liveness_error, None);
+    assert_eq!(
+        report.jobs[1].liveness_error.as_deref(),
+        Some("process_group_liveness_unknown")
+    );
+    assert_eq!(
+        report.jobs[1].reconcile(&report.boot_id),
+        JobStatus::Running,
+        "uncertainty fabricated a terminal state"
+    );
+}
+
+#[tokio::test]
+async fn poll_exit_and_framing_gates_reject_incomplete_or_inconsistent_answers() {
+    let fixture = Fixture::new("poll-gates", 1);
+    let cases = [
+        (None, "boot_id\tboot\npoll_complete\t0\n", false),
+        (Some(1), "boot_id\tboot\npoll_complete\t0\n", false),
+        (Some(0), "boot_id\tboot\npoll_complete\t1\n", false),
+        (
+            Some(0),
+            "boot_id\tboot\njob\tsd-01JTESTTESTTESTTESTTESTTES\trunning\t\tyes,yes\tboot 1\t\t\tno\t\tliveness=unknown:process_group_liveness_unknown\npoll_complete\t1\n",
+            false,
+        ),
+        (Some(75), "boot_id\tboot\npoll_complete\t0\n", false),
+        (Some(0), "boot_id\tboot\npoll_complete\t0\n", true),
+    ];
+    for (exit, stdout, truncated) in cases {
+        let transport = FixedPollOutcome {
+            inner: LocalTransport::new(),
+            calls: AtomicUsize::new(0),
+            outcome: ExecOutcome {
+                exit,
+                stdout: stdout.to_owned(),
+                stderr: String::new(),
+                truncated,
+            },
+        };
+        let client = JobClient::new(&transport);
+        assert!(
+            client.poll(&fixture.host, &[]).await.is_err(),
+            "invalid poll outcome was accepted: exit={exit:?}, truncated={truncated}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn generic_execution_still_rejects_exit_75() {
+    let fixture = Fixture::new("generic-exit-75", 1);
+    let transport = FixedPollOutcome {
+        inner: LocalTransport::new(),
+        calls: AtomicUsize::new(0),
+        outcome: ExecOutcome {
+            exit: Some(75),
+            stdout: String::new(),
+            stderr: "ordinary command failed".to_owned(),
+            truncated: false,
+        },
+    };
+    let client = JobClient::new(&transport);
+
+    let error = client.occupancy(&fixture.host).await.unwrap_err();
+    assert!(
+        matches!(error, JobClientError::RemoteFailed { exit: 75, .. }),
+        "generic exit 75 was accepted: {error:?}"
+    );
 }
 
 /// A transport that hides `setsid --wait` from everything it carries.

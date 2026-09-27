@@ -22,7 +22,7 @@
 //! rather than indicative.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
+use std::fmt::{self, Write as _};
 
 use serde::{Deserialize, Serialize};
 
@@ -331,7 +331,9 @@ pub enum ManifestError {
     /// spent its whole life like this — accepted, and pushing no code, so every
     /// sweep that relied on it ran against whatever source was already on the
     /// hosts.
-    #[error("manifest {name:?} sets {key}, which is accepted by the schema and not yet acted on: {instead}")]
+    #[error(
+        "manifest {name:?} sets {key}, which is accepted by the schema and not yet acted on: {instead}"
+    )]
     UnimplementedKey {
         /// The manifest name.
         name: String,
@@ -449,12 +451,125 @@ pub struct RenderedJob {
 }
 
 /// A resolved command.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
 pub enum RenderedCommand {
     /// Argv, one element per item, ready for POSIX quoting.
     Argv(Vec<String>),
     /// A shell fragment, passed to the remote `sh` verbatim.
     Shell(String),
+}
+
+/// A safe, command-only projection of one planned job.
+///
+/// This type deliberately does not contain the rendered environment, working
+/// directory, raw manifest, fingerprint or stored submission material. Matrix
+/// previews retain the symbolic `{job_id}` and `{host}` values because neither
+/// exists before minting and placement. Gang previews likewise keep
+/// admission-dependent rendezvous values symbolic.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobPreview {
+    /// Stable matrix position, or the rank's position in a gang preview.
+    pub index: usize,
+    /// Matrix values at this point. Empty for gang ranks.
+    pub axes: BTreeMap<String, String>,
+    /// Slots this job or rank occupies.
+    pub slots: u32,
+    /// Host tags required by this job or rank.
+    pub require: Vec<String>,
+    /// Gang rank, when this preview belongs to a gang.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank: Option<u32>,
+    /// The command in its original argv-array or explicit shell-string form.
+    pub command: RenderedCommand,
+    /// Whether the source command used doubled braces for literal braces.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub brace_escapes: bool,
+}
+
+impl JobPreview {
+    /// Formats the command as a shell-readable human command line.
+    ///
+    /// Argv elements are quoted only where needed while preserving their
+    /// boundaries. Explicit shell commands are already shell fragments and
+    /// therefore remain verbatim.
+    #[must_use]
+    pub fn human_command_line(&self) -> String {
+        match &self.command {
+            RenderedCommand::Argv(argv) => crate::render::sh_display(argv),
+            RenderedCommand::Shell(text) => text.clone(),
+        }
+    }
+}
+
+/// Appends the shared human command-preview lines to an existing plan.
+///
+/// The command itself is always shown. Brace guidance is emitted only for a
+/// source command that used doubled braces, so ordinary plans stay quiet.
+pub fn append_command_previews(output: &mut String, previews: &[JobPreview]) {
+    if !previews.is_empty() && !output.is_empty() && !output.ends_with('\n') {
+        output.push('\n');
+    }
+    for preview in previews {
+        let _ = writeln!(
+            output,
+            "  [{:>3}] command: {}",
+            preview.index,
+            preview.human_command_line()
+        );
+        if preview.brace_escapes {
+            let _ = writeln!(
+                output,
+                "      note: doubled braces render once (`{{{{.ID}}}}` becomes `{{.ID}}`, `{{{{{{{{` becomes `{{{{`)"
+            );
+        }
+    }
+}
+
+/// Builds command-only previews for a matrix or a bounded remaining-job subset.
+///
+/// `planned` is intentionally supplied by the caller rather than expanded
+/// here. Resume can therefore preview only its remaining jobs without changing
+/// the manifest's expansion cap or touching an inventory.
+///
+/// # Errors
+///
+/// Returns [`ManifestError`] when validation or command-only rendering fails.
+pub fn preview_matrix(
+    manifest: &Manifest,
+    planned: &[PlannedJob],
+) -> Result<Vec<JobPreview>, ManifestError> {
+    // Preview deliberately stays on the command-only side of the launch
+    // boundary. The caller normally validated or expanded the manifest
+    // already; retain structural, tag, and command checks here while leaving
+    // private env values and cwd out of the projection.
+    manifest.validate_with_private_fields(false)?;
+    if manifest.manifest.kind == ManifestKind::Gang {
+        return Err(ManifestError::GangNotSupported {
+            name: manifest.manifest.name.clone(),
+        });
+    }
+
+    planned
+        .iter()
+        .map(|job| {
+            let mut vars = job.axes.clone();
+            vars.insert("job_id".to_owned(), "{job_id}".to_owned());
+            vars.insert("host".to_owned(), "{host}".to_owned());
+            let command = render_command_preview(&manifest.job, &manifest.manifest.name, vars)?;
+            Ok(JobPreview {
+                index: job.index,
+                axes: job.axes.clone(),
+                slots: job.slots,
+                require: job.require.clone(),
+                rank: None,
+                command,
+                brace_escapes: command_uses_brace_escapes(manifest.job.command.as_ref()),
+            })
+        })
+        .collect()
 }
 
 impl Manifest {
@@ -499,6 +614,18 @@ impl Manifest {
     ///
     /// Any of the schema-level [`ManifestError`] variants.
     pub fn validate(&self) -> Result<(), ManifestError> {
+        self.validate_with_private_fields(true)
+    }
+
+    /// Validates manifest fields shared by launch and command preview.
+    ///
+    /// When `validate_private_fields` is false, environment values and cwd are
+    /// intentionally skipped: neither belongs in a command-only preview, and
+    /// private values must not become preview diagnostics.
+    fn validate_with_private_fields(
+        &self,
+        validate_private_fields: bool,
+    ) -> Result<(), ManifestError> {
         let name = &self.manifest.name;
 
         if self.manifest.kind == ManifestKind::Matrix {
@@ -578,11 +705,13 @@ impl Manifest {
             }
             Command::Shell(text) => check_template(text, "command", &vocabulary)?,
         }
-        if let Some(cwd) = &self.job.cwd {
-            check_template(cwd, "cwd", &vocabulary)?;
-        }
-        for (key, value) in &self.job.env {
-            check_template(value, &format!("env.{key}"), &vocabulary)?;
+        if validate_private_fields {
+            if let Some(cwd) = &self.job.cwd {
+                check_template(cwd, "cwd", &vocabulary)?;
+            }
+            for (key, value) in &self.job.env {
+                check_private_template(value, &format!("env.{key}"), &vocabulary)?;
+            }
         }
 
         Ok(())
@@ -763,34 +892,8 @@ pub fn render_job(
     manifest_name: &str,
     mut vars: BTreeMap<String, String>,
 ) -> Result<RenderedJob, ManifestError> {
-    // The tag is resolved first and then joins the vocabulary, so a command can
-    // name its own job — the mechanism behind collision-free artifact paths.
-    let tag = if let Some(template) = &spec.tag {
-        let rendered = substitute(template, "tag", &vars)?;
-        vars.insert("tag".to_owned(), rendered.clone());
-        Some(rendered)
-    } else {
-        // A specification with no tag still has to answer `{tag}`, because a
-        // command may reference it.
-        let fallback = vars.get("job_id").cloned().unwrap_or_default();
-        vars.insert("tag".to_owned(), fallback);
-        None
-    };
-
-    let command = match spec.command.as_ref() {
-        Some(Command::Argv(argv)) => RenderedCommand::Argv(
-            argv.iter()
-                .enumerate()
-                .map(|(i, element)| substitute(element, &format!("command[{i}]"), &vars))
-                .collect::<Result<Vec<_>, _>>()?,
-        ),
-        Some(Command::Shell(text)) => RenderedCommand::Shell(substitute(text, "command", &vars)?),
-        None => {
-            return Err(ManifestError::NoCommand {
-                name: manifest_name.to_owned(),
-            })
-        }
-    };
+    let tag = resolve_tag(spec, &mut vars)?;
+    let command = render_command(spec, manifest_name, &vars)?;
 
     let cwd = spec
         .cwd
@@ -802,7 +905,7 @@ pub fn render_job(
     for (key, value) in &spec.env {
         env.insert(
             key.clone(),
-            substitute(value, &format!("env.{key}"), &vars)?,
+            substitute_private(value, &format!("env.{key}"), &vars)?,
         );
     }
 
@@ -812,6 +915,73 @@ pub fn render_job(
         env,
         tag,
     })
+}
+
+/// Resolves the tag before the command so `{tag}` can name the job itself.
+fn resolve_tag(
+    spec: &JobSpec,
+    vars: &mut BTreeMap<String, String>,
+) -> Result<Option<String>, ManifestError> {
+    if let Some(template) = &spec.tag {
+        let rendered = substitute(template, "tag", vars)?;
+        vars.insert("tag".to_owned(), rendered.clone());
+        Ok(Some(rendered))
+    } else {
+        // A specification with no tag still has to answer `{tag}`, because a
+        // command may reference it. A symbolic job id remains symbolic in a
+        // preview because substitution is deliberately one-pass.
+        let fallback = vars.get("job_id").cloned().unwrap_or_default();
+        vars.insert("tag".to_owned(), fallback);
+        Ok(None)
+    }
+}
+
+/// Renders only a command, keeping environment and cwd private to launch.
+fn render_command(
+    spec: &JobSpec,
+    manifest_name: &str,
+    vars: &BTreeMap<String, String>,
+) -> Result<RenderedCommand, ManifestError> {
+    match spec.command.as_ref() {
+        Some(Command::Argv(argv)) => Ok(RenderedCommand::Argv(
+            argv.iter()
+                .enumerate()
+                .map(|(i, element)| substitute(element, &format!("command[{i}]"), vars))
+                .collect::<Result<Vec<_>, _>>()?,
+        )),
+        Some(Command::Shell(text)) => {
+            Ok(RenderedCommand::Shell(substitute(text, "command", vars)?))
+        }
+        None => Err(ManifestError::NoCommand {
+            name: manifest_name.to_owned(),
+        }),
+    }
+}
+
+/// Renders the command after resolving a private tag, without rendering env.
+pub(crate) fn render_command_preview(
+    spec: &JobSpec,
+    manifest_name: &str,
+    mut vars: BTreeMap<String, String>,
+) -> Result<RenderedCommand, ManifestError> {
+    resolve_tag(spec, &mut vars)?;
+    render_command(spec, manifest_name, &vars)
+}
+
+/// Whether the source command contains an escaped literal brace pair.
+pub(crate) fn command_uses_brace_escapes(command: Option<&Command>) -> bool {
+    match command {
+        Some(Command::Argv(argv)) => argv
+            .iter()
+            .any(|arg| arg.contains("{{") || arg.contains("}}")),
+        Some(Command::Shell(text)) => text.contains("{{") || text.contains("}}"),
+        None => false,
+    }
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Whether `name` is a portable environment variable name.
@@ -839,6 +1009,24 @@ fn check_template(
     context: &str,
     vocabulary: &BTreeSet<String>,
 ) -> Result<(), ManifestError> {
+    check_template_with_redaction(text, context, vocabulary, false)
+}
+
+/// Validates a private template without copying its value into an error.
+fn check_private_template(
+    text: &str,
+    context: &str,
+    vocabulary: &BTreeSet<String>,
+) -> Result<(), ManifestError> {
+    check_template_with_redaction(text, context, vocabulary, true)
+}
+
+fn check_template_with_redaction(
+    text: &str,
+    context: &str,
+    vocabulary: &BTreeSet<String>,
+    redact: bool,
+) -> Result<(), ManifestError> {
     let mut unknown = None;
     scan(text, |var| {
         if unknown.is_none() && !vocabulary.contains(var) {
@@ -847,7 +1035,11 @@ fn check_template(
     })
     .map_err(|()| ManifestError::UnbalancedBrace {
         context: context.to_owned(),
-        text: text.to_owned(),
+        text: if redact {
+            "<redacted>".to_owned()
+        } else {
+            text.to_owned()
+        },
     })?;
     if let Some(variable) = unknown {
         let available = if GANG_VARS.contains(&variable.as_str()) {
@@ -860,7 +1052,11 @@ fn check_template(
         };
         return Err(ManifestError::UnknownVariable {
             context: context.to_owned(),
-            variable,
+            variable: if redact {
+                "<redacted>".to_owned()
+            } else {
+                variable
+            },
             available,
         });
     }
@@ -884,6 +1080,24 @@ fn substitute(
     context: &str,
     vars: &BTreeMap<String, String>,
 ) -> Result<String, ManifestError> {
+    substitute_with_redaction(text, context, vars, false)
+}
+
+/// Resolves a private template without copying its value into an error.
+fn substitute_private(
+    text: &str,
+    context: &str,
+    vars: &BTreeMap<String, String>,
+) -> Result<String, ManifestError> {
+    substitute_with_redaction(text, context, vars, true)
+}
+
+fn substitute_with_redaction(
+    text: &str,
+    context: &str,
+    vars: &BTreeMap<String, String>,
+    redact: bool,
+) -> Result<String, ManifestError> {
     let mut out = String::with_capacity(text.len());
     let mut unknown = None;
     let result = render(text, &mut out, |var, sink| {
@@ -899,7 +1113,11 @@ fn substitute(
     });
     result.map_err(|()| ManifestError::UnbalancedBrace {
         context: context.to_owned(),
-        text: text.to_owned(),
+        text: if redact {
+            "<redacted>".to_owned()
+        } else {
+            text.to_owned()
+        },
     })?;
     if let Some(variable) = unknown {
         let available = vars
@@ -909,7 +1127,11 @@ fn substitute(
             .join(", ");
         return Err(ManifestError::UnknownVariable {
             context: context.to_owned(),
-            variable,
+            variable: if redact {
+                "<redacted>".to_owned()
+            } else {
+                variable
+            },
             available,
         });
     }
@@ -1408,5 +1630,184 @@ require = []
         assert_eq!(jobs[0].slots, 0);
         assert_eq!(jobs[0].on, "edge");
         assert!(jobs[0].require.is_empty());
+    }
+
+    #[test]
+    fn matrix_previews_render_a_subset_without_reparsing_axes_or_exposing_env() {
+        let text = r#"
+[manifest]
+name = "preview"
+on = "edge"
+require = ["gpu"]
+[matrix]
+algo = ["sac"]
+value = ["a b; $(touch /tmp/pwned) {host}"]
+[job]
+command = ["train", "{algo}", "{value}", "{job_id}", "{host}", "{{.ID}}", "{{{{"]
+env = { SECRET = "never in preview" }
+"#;
+        let manifest = Manifest::from_toml(text).unwrap();
+        let planned = manifest.expand(256).unwrap();
+        let previews = preview_matrix(&manifest, &planned[..1]).unwrap();
+        assert_eq!(previews.len(), 1);
+        assert_eq!(previews[0].index, planned[0].index);
+        assert_eq!(previews[0].axes, planned[0].axes);
+        assert_eq!(previews[0].slots, planned[0].slots);
+        assert_eq!(previews[0].require, vec!["gpu"]);
+        assert!(previews[0].rank.is_none());
+        assert!(previews[0].brace_escapes);
+
+        let RenderedCommand::Argv(argv) = &previews[0].command else {
+            panic!("expected argv preview");
+        };
+        assert_eq!(argv[1], "sac");
+        assert_eq!(argv[2], "a b; $(touch /tmp/pwned) {host}");
+        assert_eq!(argv[3], "{job_id}");
+        assert_eq!(argv[4], "{host}");
+        assert_eq!(argv[5], "{.ID}");
+        assert_eq!(argv[6], "{{");
+        assert_eq!(
+            previews[0].human_command_line(),
+            "train sac 'a b; $(touch /tmp/pwned) {host}' '{job_id}' '{host}' '{.ID}' '{{'"
+        );
+
+        let json = serde_json::to_value(&previews[0]).unwrap();
+        assert!(json.get("env").is_none());
+        assert!(!json.to_string().contains("never in preview"));
+        assert!(json["command"].is_array());
+        assert!(json.get("rank").is_none());
+        assert!(json.get("brace_escapes").is_some());
+    }
+
+    #[test]
+    fn matrix_preview_skips_private_env_and_cwd_templates() {
+        let text = r#"
+[manifest]
+name = "private-preview"
+on = "edge"
+[matrix]
+seed = [1]
+[job]
+command = ["run", "{seed}"]
+cwd = "/private/super-secret{"
+env = { TOKEN = "{super-secret-placeholder}" }
+"#;
+        let manifest = Manifest::from_toml(text).unwrap();
+        let planned = vec![PlannedJob {
+            index: 0,
+            axes: BTreeMap::from([(String::from("seed"), String::from("1"))]),
+            slots: 1,
+            require: Vec::new(),
+            on: String::from("edge"),
+        }];
+
+        let previews = preview_matrix(&manifest, &planned).unwrap();
+        assert_eq!(previews.len(), 1);
+        assert_eq!(
+            previews[0].command,
+            RenderedCommand::Argv(vec![String::from("run"), String::from("1")])
+        );
+    }
+
+    #[test]
+    fn private_env_planning_redacts_unbalanced_values() {
+        let text = r#"
+[manifest]
+name = "private-env"
+on = "edge"
+[job]
+command = ["run"]
+env = { TOKEN = "super-secret{" }
+"#;
+        let err = Manifest::from_toml(text).unwrap().expand(256).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            matches!(err, ManifestError::UnbalancedBrace { .. }),
+            "{message}"
+        );
+        assert!(message.contains("env.TOKEN"), "{message}");
+        assert!(!message.contains("super-secret"), "{message}");
+    }
+
+    #[test]
+    fn private_env_validation_redacts_unknown_placeholders() {
+        let text = r#"
+[manifest]
+name = "private-env"
+on = "edge"
+[job]
+command = ["run"]
+env = { TOKEN = "{super-secret-placeholder}" }
+"#;
+        let err = Manifest::from_toml(text).unwrap().validate().unwrap_err();
+        let message = err.to_string();
+        assert!(
+            matches!(err, ManifestError::UnknownVariable { .. }),
+            "{message}"
+        );
+        assert!(message.contains("env.TOKEN"), "{message}");
+        assert!(!message.contains("super-secret-placeholder"), "{message}");
+    }
+
+    #[test]
+    fn shell_previews_keep_the_explicit_shell_form() {
+        let text = r#"
+[manifest]
+name = "shell-preview"
+on = "edge"
+[job]
+command = "printf '%s' '{job_id}' | sed 's/{host}/x/'"
+"#;
+        let manifest = Manifest::from_toml(text).unwrap();
+        let planned = manifest.expand(256).unwrap();
+        let previews = preview_matrix(&manifest, &planned).unwrap();
+        assert_eq!(
+            previews[0].command,
+            RenderedCommand::Shell("printf '%s' '{job_id}' | sed 's/{host}/x/'".to_owned())
+        );
+        assert_eq!(
+            previews[0].human_command_line(),
+            "printf '%s' '{job_id}' | sed 's/{host}/x/'"
+        );
+        assert!(!previews[0].brace_escapes);
+    }
+
+    #[test]
+    fn human_preview_appends_brace_guidance_only_when_needed() {
+        let preview = JobPreview {
+            index: 4,
+            axes: BTreeMap::new(),
+            slots: 1,
+            require: Vec::new(),
+            rank: None,
+            command: RenderedCommand::Argv(
+                ["docker", "inspect", "{.ID}", "{{"]
+                    .into_iter()
+                    .map(ToOwned::to_owned)
+                    .collect(),
+            ),
+            brace_escapes: true,
+        };
+        let mut output = String::from("header");
+        append_command_previews(&mut output, &[preview]);
+        assert!(output.starts_with("header\n  ["));
+        assert!(output.contains("docker inspect '{.ID}' '{{'"));
+        assert!(output.contains("{{.ID}}` becomes `{.ID}`"));
+        assert!(output.contains("{{{{` becomes `{{`"));
+    }
+
+    #[cfg(feature = "schema")]
+    #[test]
+    fn preview_schema_keeps_command_untagged_and_brace_flag_optional() {
+        let schema = schemars::schema_for!(JobPreview);
+        let value = serde_json::to_value(schema).unwrap();
+        let properties = &value["properties"];
+        assert!(properties["command"].is_object());
+        assert!(properties["brace_escapes"].is_object());
+        assert!(!value["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|field| field == "brace_escapes"));
     }
 }

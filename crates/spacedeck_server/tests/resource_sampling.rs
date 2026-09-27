@@ -34,6 +34,7 @@ struct ScriptedSource {
     slow_poll: Arc<AtomicBool>,
     slow_log: Arc<AtomicBool>,
     fail_next_poll: Arc<AtomicBool>,
+    uncertain_poll: Arc<AtomicBool>,
 }
 
 impl Default for ScriptedSource {
@@ -50,6 +51,7 @@ impl Default for ScriptedSource {
             slow_poll: Arc::new(AtomicBool::new(false)),
             slow_log: Arc::new(AtomicBool::new(false)),
             fail_next_poll: Arc::new(AtomicBool::new(false)),
+            uncertain_poll: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -96,6 +98,7 @@ impl ResourceSource for ScriptedSource {
         let release = Arc::clone(&self.release_slow_poll);
         let slow = Arc::clone(&self.slow_poll);
         let fail = Arc::clone(&self.fail_next_poll);
+        let uncertain = Arc::clone(&self.uncertain_poll);
         Box::pin(async move {
             Self::record(&calls, &name);
             let current = active.fetch_add(1, Ordering::SeqCst) + 1;
@@ -106,6 +109,12 @@ impl ResourceSource for ScriptedSource {
             active.fetch_sub(1, Ordering::SeqCst);
             if fail.swap(false, Ordering::SeqCst) {
                 return Err(Self::poll_error(&name));
+            }
+            if uncertain.load(Ordering::SeqCst) {
+                return Ok(PollReport::parse_complete(&format!(
+                    "boot_id\tboot\njob\t{JOB_ID}\trunning\t\tyes,yes\t\t\t\tno\t\tliveness=unknown:process_group_liveness_unknown\npoll_complete\t1\n"
+                ))
+                .expect("complete uncertain poll"));
             }
             Ok(PollReport::default())
         })
@@ -146,10 +155,12 @@ fn make_host(name: &str) -> Host {
     Host {
         name: name.to_owned(),
         addr: name.to_owned(),
+        local: false,
         peer_addr: None,
         tags: Vec::new(),
         gpus: 0,
         slots: 1,
+        slots_explicit: false,
         strict_gpu: false,
         path: None,
         state_root: None,
@@ -444,6 +455,27 @@ async fn failures_are_retried_and_scopes_do_not_cross_cache_boundaries() {
         .await;
     assert_eq!(source.calls(true).len(), 2);
     assert!(poller.stats().log_cache_entries <= 2);
+}
+
+#[tokio::test]
+async fn a_complete_uncertain_poll_is_cached_as_data_not_a_failed_attempt() {
+    let source = ScriptedSource::default();
+    source.uncertain_poll.store(true, Ordering::SeqCst);
+    let poller = ResourcePoller::with_limits(Duration::from_secs(30), 2);
+    let hosts = vec![make_host("uncertain")];
+    let selected_scope = scope("all");
+
+    let first = poller.poll_jobs(&source, &selected_scope, &hosts, 1).await;
+    let second = poller.poll_jobs(&source, &selected_scope, &hosts, 1).await;
+
+    assert_eq!(source.calls(false), vec!["uncertain"]);
+    let first = first[0].result.as_ref().expect("first uncertain report");
+    let second = second[0].result.as_ref().expect("cached uncertain report");
+    assert_eq!(first, second);
+    assert_eq!(
+        first.jobs[0].liveness_error.as_deref(),
+        Some("process_group_liveness_unknown")
+    );
 }
 
 #[test]

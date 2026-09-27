@@ -28,6 +28,8 @@ fn shell_transfer(script: impl Into<String>) -> Transfer {
         argv: vec!["/bin/sh".to_owned(), "-c".to_owned(), script.into()],
         destination: String::new(),
         destination_is_remote: true,
+        mkpath: false,
+        local: None,
     }
 }
 
@@ -155,6 +157,8 @@ async fn cancellation_kills_and_reaps_a_verify_hook() {
         argv: vec!["/bin/sh".to_owned(), "-c".to_owned(), "exit 0".to_owned()],
         destination: destination.display().to_string(),
         destination_is_remote: false,
+        mkpath: false,
+        local: None,
     };
     let verify = vec![
         "/bin/sh".to_owned(),
@@ -229,6 +233,8 @@ async fn rsync_and_verify_output_are_bounded_and_visible() {
         ],
         destination: destination.display().to_string(),
         destination_is_remote: false,
+        mkpath: false,
+        local: None,
     };
     let verify = vec![
         "/bin/sh".to_owned(),
@@ -295,6 +301,8 @@ async fn dry_run_does_not_create_a_pull_destination() {
         ],
         destination: destination.display().to_string(),
         destination_is_remote: false,
+        mkpath: false,
+        local: None,
     };
 
     let outcome = execute_with_cancel(&transfer, &[], &SyncCancellation::new())
@@ -325,6 +333,8 @@ async fn destination_setup_rolls_back_only_directories_created_by_this_operation
         argv: vec!["/bin/sh".to_owned(), "-c".to_owned(), "exit 0".to_owned()],
         destination: destination.display().to_string(),
         destination_is_remote: false,
+        mkpath: false,
+        local: None,
     };
 
     let error = execute_with_cancel(&transfer, &[], &SyncCancellation::new())
@@ -343,6 +353,8 @@ async fn empty_process_argv_is_rejected_without_panicking() {
         argv: Vec::new(),
         destination: String::new(),
         destination_is_remote: true,
+        mkpath: false,
+        local: None,
     };
     let error = execute_with_cancel(&transfer, &[], &SyncCancellation::new())
         .await

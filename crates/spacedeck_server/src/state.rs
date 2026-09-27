@@ -14,7 +14,9 @@ use spacedeck::audit::{AuditEntry, AuditLog, ClientRecord, Face};
 use spacedeck::contract::ErrorCode;
 use spacedeck::hostset::Allowlist;
 use spacedeck::ledger::Ledger;
+use spacedeck::local::HostTransport;
 use spacedeck::plan::{self, PlanStore};
+#[cfg(test)]
 use spacedeck::ssh::SshTransport;
 use spacedeck::transport::Transport;
 use spacedeck::usage::UsageCounter;
@@ -296,7 +298,7 @@ struct Inner {
     /// holds what a client learns instead, and every request builds a cheap
     /// client over it. Before this, ten call sites each constructed a client
     /// with an empty cache, so `serve` re-probed every host on every call —
-    /// §12's "N viewers cost one probe stream" was true of the CLI and false
+    /// the shared-sampling promise was true of the CLI and false
     /// of the face built to have viewers.
     contexts: spacedeck::jobs::ContextCache,
     /// One sampler for the whole process, so its TTL means something.
@@ -403,7 +405,7 @@ impl Spacedeck {
     pub fn new(
         config: Config,
         inventory: Inventory,
-        transport: SshTransport,
+        transport: impl Into<HostTransport>,
         plans: PlanStore,
         audit: Option<AuditLog>,
         usage: Option<UsageCounter>,
@@ -428,7 +430,7 @@ impl Spacedeck {
         Self::new_with_transport(
             config,
             inventory,
-            Arc::new(transport),
+            Arc::new(transport.into()),
             plans,
             audit,
             usage,
@@ -464,7 +466,7 @@ impl Spacedeck {
         let sampler = Arc::new(
             spacedeck::telemetry::Sampler::new(config.defaults.sampler_ttl)
                 .with_deadline(config.defaults.telemetry_timeout)
-                .with_ring(ring)
+                .with_ring(ring.map(|ring| ring.with_sampled_by("server")))
                 .with_blocking_admission(blocking_reads.clone()),
         );
         Self {
@@ -780,6 +782,35 @@ impl Spacedeck {
         .await?
     }
 
+    /// Reads historical job telemetry from this server's selected ring.
+    ///
+    /// The bounded blocking admission owns filesystem work. Missing history
+    /// and admission/read failures remain diagnostics beside the job state.
+    pub async fn job_telemetry_context(
+        &self,
+        host: &str,
+        started_at: Option<String>,
+        ended_at: Option<String>,
+    ) -> spacedeck::job_diagnostics::TelemetryContext {
+        let ring = self.inner.sampler.ring().cloned();
+        let host = host.to_owned();
+        let now_ms = spacedeck::ring::now_unix_ms();
+        self.run_blocking(move || {
+            spacedeck::job_diagnostics::from_ring(
+                ring.as_ref(),
+                &host,
+                started_at.as_deref(),
+                ended_at.as_deref(),
+                now_ms,
+                "server",
+            )
+        })
+        .await
+        .unwrap_or_else(|error| {
+            spacedeck::job_diagnostics::TelemetryContext::unavailable("server", error)
+        })
+    }
+
     /// Counts one use of `verb` through `face`, when counting is on.
     ///
     /// The read-path counter: a date, the face and the
@@ -958,9 +989,15 @@ impl Spacedeck {
                 serde_json::json!({
                     "name": host.name,
                     "addr": host.addr,
+                    "mac": host.mac,
+                    "local": host.local,
                     "peer_addr": host.peer_addr,
                     "state_root": host.state_root,
                     "slots": host.slots,
+                    "gpus": host.gpus,
+                    "slots_explicit": host.slots_explicit,
+                    "path": host.path,
+                    "strict_gpu": host.strict_gpu,
                     "tags": host.tags,
                 })
             })
@@ -1263,7 +1300,7 @@ impl Spacedeck {
         // from the core's own task-locals, so every face gets them and not
         // only this one — an action recorded without saying which token
         // authorised it is one the trail cannot attribute to the phone or to
-        // the operator, and that is the question the design exists to answer (§15 S4).
+        // the operator, which is why grant attribution is recorded.
         // What is left here is bridging this crate's `Grant`, which is an
         // authorisation decision, to the *name* the trail records.
         let _ = spacedeck::audit::AUTHORISED_BY.sync_scope(
@@ -1353,6 +1390,8 @@ impl Spacedeck {
                         "read the summary, then call {} again with plan_token to execute",
                         request.action
                     ),
+                    liveness_errors: Vec::new(),
+                    jobs: Vec::new(),
                 }))
             }
         }
@@ -1389,9 +1428,15 @@ impl Spacedeck {
                 "name": host.name,
                 "inventory": {
                     "addr": host.addr,
+                    "mac": host.mac,
+                    "local": host.local,
                     "peer_addr": host.peer_addr,
                     "state_root": host.state_root,
                     "slots": host.slots,
+                    "gpus": host.gpus,
+                    "slots_explicit": host.slots_explicit,
+                    "path": host.path,
+                    "strict_gpu": host.strict_gpu,
                     "tags": host.tags,
                 },
                 "transport": transport,
@@ -1617,6 +1662,208 @@ tags = ["gpu"]
             payload: payload.clone(),
             plan_only: false,
         }
+    }
+
+    #[test]
+    fn wake_approval_binds_target_mac_without_sending_packets() {
+        let root = std::env::temp_dir().join(format!(
+            "spacedeck-wake-approval-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let configured = |mac: &str, relay_addr: &str| {
+            let text = format!(
+                "[hosts.target]\naddr = '192.0.2.1'\nmac = {mac:?}\n\n[hosts.relay]\naddr = {relay_addr:?}\n"
+            );
+            let (config, inventory) = Inventory::from_toml(&text).unwrap();
+            Spacedeck::new(
+                config,
+                inventory,
+                SshTransport::from_user_config("nobody".to_owned()),
+                PlanStore::at(&root),
+                None,
+                None,
+            )
+        };
+        let original = configured("02:00:00:00:00:01", "192.0.2.2");
+        let changed_mac = configured("02:00:00:00:00:02", "192.0.2.2");
+        let changed_relay = configured("02:00:00:00:00:01", "192.0.2.3");
+        let hosts = vec!["target".to_owned()];
+        for face in [Face::Mcp, Face::Server] {
+            for payload in [
+                serde_json::json!({"hosts": "target", "via": null, "relay_hosts": []}),
+                serde_json::json!({"hosts": "target", "via": "relay", "relay_hosts": ["relay"]}),
+            ] {
+                let mut request = gate_for("wake", &hosts, &payload, None);
+                request.face = face;
+                let token = original
+                    .gate_with_plan(&request, true)
+                    .unwrap()
+                    .unwrap()
+                    .plan_token;
+                let confirmed = Gate {
+                    token: Some(&token),
+                    ..request.clone()
+                };
+                assert!(original.gate(&confirmed).unwrap().is_none());
+                assert!(
+                    original.gate(&confirmed).is_err(),
+                    "confirmation must spend the token"
+                );
+
+                let token = original
+                    .gate_with_plan(&request, true)
+                    .unwrap()
+                    .unwrap()
+                    .plan_token;
+                let confirmed = Gate {
+                    token: Some(&token),
+                    ..request.clone()
+                };
+                let error = changed_mac.gate(&confirmed).unwrap_err();
+                assert!(
+                    error.to_string().contains("minted for a different wake"),
+                    "{error}"
+                );
+                assert!(
+                    original.gate(&confirmed).is_err(),
+                    "mismatch must spend the token"
+                );
+
+                if payload["via"].is_string() {
+                    let token = original
+                        .gate_with_plan(&request, true)
+                        .unwrap()
+                        .unwrap()
+                        .plan_token;
+                    let confirmed = Gate {
+                        token: Some(&token),
+                        ..request
+                    };
+                    assert!(
+                        changed_relay.gate(&confirmed).is_err(),
+                        "relay identity must remain bound"
+                    );
+                    assert!(
+                        original.gate(&confirmed).is_err(),
+                        "relay mismatch must spend the token"
+                    );
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn changing_slot_provenance_invalidates_an_existing_approval() {
+        fn configured(explicit: bool, root: &std::path::Path) -> Spacedeck {
+            let slots = if explicit { "slots = 2" } else { "" };
+            let text = format!("[hosts.recovery]\naddr = '127.0.0.1'\ngpus = 2\n{slots}\n");
+            let (config, inventory) = Inventory::from_toml(&text).unwrap();
+            Spacedeck::new(
+                config,
+                inventory,
+                SshTransport::from_user_config("nobody".to_owned()),
+                PlanStore::at(root),
+                None,
+                None,
+            )
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "spacedeck-recovery-approval-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let derived = configured(false, &root);
+        let explicit = configured(true, &root);
+        let hosts = vec!["recovery".to_owned()];
+        let payload = serde_json::json!({"command": ["true"]});
+        let planned = gate_for("run", &hosts, &payload, None);
+        let token = derived
+            .gate_with_plan(&planned, true)
+            .unwrap()
+            .unwrap()
+            .plan_token;
+        let error = explicit
+            .gate(&gate_for("run", &hosts, &payload, Some(&token)))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("minted for a different run"),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn changing_local_backend_or_execution_path_invalidates_an_existing_approval() {
+        let root = std::env::temp_dir().join(format!(
+            "spacedeck-local-approval-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let configured = |local: bool, path: &str| {
+            let route = if local { "local = true" } else { "" };
+            let (config, inventory) =
+                Inventory::from_toml(&format!("[hosts.fixture]\n{route}\npath = {path:?}\n"))
+                    .unwrap();
+            Spacedeck::new(
+                config,
+                inventory,
+                SshTransport::from_user_config("nobody".to_owned()),
+                PlanStore::at(&root),
+                None,
+                None,
+            )
+        };
+        let local = configured(true, "/usr/bin:/bin");
+        let changed_path = configured(true, "/different/bin");
+        let ssh = configured(false, "/usr/bin:/bin");
+        let hosts = vec!["fixture".to_owned()];
+        let payload = serde_json::json!({"command": ["true"]});
+        let typed_payload = |deck: &Spacedeck| {
+            let script = spacedeck::Script::new(["true"]);
+            let options = spacedeck::exec::RunOptions::for_commands(&deck.config().defaults);
+            let identity = deck
+                .transport()
+                .approval_identity(deck.inventory().get("fixture").unwrap())
+                .unwrap();
+            spacedeck::plan::RunApproval::new(&script, &options, &deck.config().limits, &[identity])
+                .payload()
+        };
+        for (before, after) in [(&local, &ssh), (&ssh, &local), (&local, &changed_path)] {
+            // HTTP/MCP run use this canonical typed payload and deliberately
+            // bypass the generic server approval envelope.
+            for (planned_payload, confirmed_payload) in [
+                (payload.clone(), payload.clone()),
+                (typed_payload(before), typed_payload(after)),
+            ] {
+                let planned = gate_for("run", &hosts, &planned_payload, None);
+                let token = before
+                    .gate_with_plan(&planned, true)
+                    .unwrap()
+                    .unwrap()
+                    .plan_token;
+                let error = after
+                    .gate(&gate_for("run", &hosts, &confirmed_payload, Some(&token)))
+                    .unwrap_err();
+                assert!(
+                    error.to_string().contains("minted for a different run"),
+                    "{error}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

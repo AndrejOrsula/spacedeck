@@ -7,6 +7,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::render::sh_quote;
+
 /// The explicit capability and target record protocol.
 pub const SCHEMA: &str = "spacedeck/workflow-v1";
 /// Smallest permitted idle lease duration, in seconds.
@@ -220,6 +222,77 @@ fn ttl(seconds: u32) -> Result<(), WorkflowError> {
         )));
     }
     Ok(())
+}
+
+/// Renders the unguarded remote command used by a sync push to create the
+/// destination's missing parents before rsync starts.
+///
+/// The final destination component is deliberately absent from `mkdir -p`;
+/// rsync remains responsible for its file-versus-directory and trailing-slash
+/// semantics. Only bare `~` and `~/...` are expanded against the target home.
+/// The command is model-only and therefore available to the WASM-clean sync
+/// planner as well as the native workflow guard.
+///
+/// # Errors
+/// Empty, NUL-containing and named-user tilde paths are refused.
+pub fn rsync_path_for_directory_command(destination: &str) -> Result<String, WorkflowError> {
+    let prepare = rsync_parent_prepare(destination)?;
+    // Rsync appends its server argv after this command. Supplying an explicit
+    // `$0` keeps the first server argument intact without asking the login
+    // shell to expand a second `"$@"`; the inner POSIX shell receives all
+    // appended rsync arguments directly.
+    Ok(format!("sh -c {} spacedeck-rsync", sh_quote(&prepare)))
+}
+
+#[cfg(feature = "system")]
+fn rsync_parent_payload(destination: &str, argv0: &str) -> Result<String, WorkflowError> {
+    let prepare = rsync_parent_prepare(destination)?;
+    Ok(format!("sh -c {} {argv0} \"$@\"", sh_quote(&prepare)))
+}
+
+fn rsync_parent_prepare(destination: &str) -> Result<String, WorkflowError> {
+    let parent = rsync_parent_path(destination)?;
+    let prepare = format!(
+        "set -eu\nparent={}\ncase \"$parent\" in\n'~') parent=\"$HOME\" ;;\n'~/'*) parent=\"$HOME/${{parent#\\~/}}\" ;;\nesac\nmkdir -p -- \"$parent\"\nexec rsync \"$@\"",
+        sh_quote(parent)
+    );
+    Ok(prepare)
+}
+
+/// Renders the local equivalent used inside a target-owned workflow guard.
+///
+/// The command receives the complete rsync argv after its shell `$0` marker,
+/// so the parent is created only once the guard has validated the lease.
+#[cfg(feature = "system")]
+fn local_rsync_parent_prepare(destination: &str) -> Result<String, WorkflowError> {
+    let parent = rsync_parent_path(destination)?;
+    let prepare = format!(
+        "set -eu\nparent={}\ncase \"$parent\" in\n'~') parent=\"$HOME\" ;;\n'~/'*) parent=\"$HOME/${{parent#\\~/}}\" ;;\nesac\nmkdir -p -- \"$parent\"\nexec \"$@\"",
+        sh_quote(parent)
+    );
+    Ok(prepare)
+}
+
+fn rsync_parent_path(destination: &str) -> Result<&str, WorkflowError> {
+    if destination.is_empty()
+        || destination.contains('\0')
+        || (destination.starts_with('~') && destination != "~" && !destination.starts_with("~/"))
+    {
+        return Err(WorkflowError::Invalid(
+            "directory destination must be non-empty, contain no NUL, and use only ~ or ~/ home expansion"
+                .into(),
+        ));
+    }
+    // Derive a POSIX parent without shell command substitution, which strips
+    // trailing newlines. Leave destination creation to rsync so its source
+    // trailing-slash rules remain unchanged.
+    Ok(destination
+        .trim_end_matches('/')
+        .rsplit_once('/')
+        .map_or(
+            ".",
+            |(parent, _)| if parent.is_empty() { "/" } else { parent },
+        ))
 }
 
 impl Acquire {
@@ -620,6 +693,43 @@ mod native {
         Ok(result)
     }
 
+    /// Wraps a local `rsync` argv with workflow ownership and guarded parent
+    /// creation.
+    ///
+    /// Local rsync has no remote `--rsync-path` hook. This seam keeps its
+    /// destination-parent `mkdir -p` inside the target-owned stage controller,
+    /// after lease, generation and replay checks. The returned argv still
+    /// starts with the workflow helper, so callers must mark the transfer's
+    /// local parent as guard-owned before executing it.
+    ///
+    /// # Errors
+    /// Invalid context, stage identity, destination, empty argv, or NUL
+    /// arguments are refused.
+    pub fn guarded_argv_for_directory(
+        context: &Context,
+        stage_id: &str,
+        destination: &str,
+        rsync_argv: &[String],
+    ) -> Result<Vec<String>, WorkflowError> {
+        if rsync_argv.is_empty() {
+            return Err(WorkflowError::Invalid(
+                "workflow directory guard requires rsync argv".into(),
+            ));
+        }
+        if crate::sync::is_dry_run(rsync_argv) {
+            return guarded_argv(context, stage_id, rsync_argv);
+        }
+        let directory_command = super::local_rsync_parent_prepare(destination)?;
+        let mut payload = vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            directory_command,
+            "spacedeck-workflow".to_owned(),
+        ];
+        payload.extend(rsync_argv.iter().cloned());
+        guarded_argv(context, stage_id, &payload)
+    }
+
     /// A login-shell-safe `rsync --rsync-path` command with target supervision.
     ///
     /// Rsync appends its server argv; the explicit shell name preserves the
@@ -644,36 +754,7 @@ mod native {
         stage_id: &str,
         destination: &str,
     ) -> Result<String, WorkflowError> {
-        if destination.is_empty()
-            || destination.contains('\0')
-            || (destination.starts_with('~')
-                && destination != "~"
-                && !destination.starts_with("~/"))
-        {
-            return Err(WorkflowError::Invalid(
-                "directory destination must be non-empty, contain no NUL, and use only ~ or ~/ home expansion"
-                    .into(),
-            ));
-        }
-        // Derive a POSIX parent without shell command substitution, which
-        // strips trailing newlines. Leave destination creation to rsync so its
-        // source trailing-slash rules remain unchanged.
-        let parent =
-            destination
-                .trim_end_matches('/')
-                .rsplit_once('/')
-                .map_or(
-                    ".",
-                    |(parent, _)| if parent.is_empty() { "/" } else { parent },
-                );
-        let prepare = format!(
-            "set -eu\nparent={}\ncase \"$parent\" in\n'~') parent=\"$HOME\" ;;\n'~/'*) parent=\"$HOME/${{parent#\\~/}}\" ;;\nesac\nmkdir -p -- \"$parent\"\nexec rsync \"$@\"",
-            sh_quote(parent)
-        );
-        let payload = format!(
-            "sh -c {} spacedeck-workflow-rsync \"$@\"",
-            sh_quote(&prepare)
-        );
+        let payload = super::rsync_parent_payload(destination, "spacedeck-workflow-rsync")?;
         render_rsync_path(context, stage_id, &payload)
     }
 
@@ -705,6 +786,6 @@ mod native {
 
 #[cfg(feature = "system")]
 pub use native::{
-    acquire, fence, guarded_argv, guarded_argv_with_external_work, query, release, renew,
-    rsync_path, rsync_path_for_directory,
+    acquire, fence, guarded_argv, guarded_argv_for_directory, guarded_argv_with_external_work,
+    query, release, renew, rsync_path, rsync_path_for_directory,
 };

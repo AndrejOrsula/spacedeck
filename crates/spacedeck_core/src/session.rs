@@ -46,6 +46,9 @@
 
 use std::fmt::Write as _;
 
+#[cfg(feature = "system")]
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 
 use crate::render::sh_quote;
@@ -139,6 +142,25 @@ pub enum SessionError {
         name: String,
         /// The host asked.
         host: String,
+    },
+    /// A direct multiplexer attach was requested for an SSH host.
+    #[cfg(feature = "system")]
+    #[error("{host} is an SSH host; direct session attach requires `local = true`")]
+    NotLocal {
+        /// The host whose backend was requested.
+        host: String,
+    },
+    /// A local tmux-name lookup could not be completed.
+    #[cfg(feature = "system")]
+    #[error("could not resolve local session {name:?} on {host}: {source}")]
+    Transport {
+        /// The host whose multiplexer was queried.
+        host: String,
+        /// The literal name being resolved.
+        name: String,
+        /// The transport failure.
+        #[source]
+        source: crate::transport::TransportError,
     },
     /// The peek produced something that was not the expected shape.
     #[error("cannot read the pane dump from {host}: {reason}")]
@@ -408,6 +430,33 @@ fn parse_age(text: &str) -> Option<u64> {
     saw_any.then_some(total)
 }
 
+/// Whether a tmux session name is also the spelling of a numeric session ID.
+///
+/// tmux tries `$<n>` as an ID before it tries an exact name, even when the
+/// target starts with `=`. Such a name therefore needs one extra lookup before
+/// it can be handed back to tmux as the ID of the session whose *name* matched.
+fn is_numeric_tmux_name(name: &str) -> bool {
+    name.strip_prefix('$').is_some_and(|digits| {
+        !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
+/// Resolves a numeric-looking tmux name to the ID of the session with that
+/// exact name.
+///
+/// The delimiter is safe for this helper because [`is_numeric_tmux_name`]
+/// admits only `$` and ASCII digits. An absent name produces no ID; callers
+/// check that before handing the result to tmux, so an arbitrary session whose
+/// name happens to resemble a sentinel cannot become a fallback target. The
+/// name is an `awk -v` value, never source, so even the shell-significant
+/// dollar remains literal all the way through the lookup.
+fn tmux_numeric_name_id(name: &str) -> String {
+    let name = login_shell_word(name);
+    format!(
+        "tmux list-sessions -F '#{{session_id}}|#{{session_name}}' | awk -F '|' -v name={name} '$2 == name {{ print $1; exit }}'"
+    )
+}
+
 /// The script that reads a session's visible pane, without attaching to it.
 ///
 /// Read-only in both backends, and deliberately so: a verb an agent can call
@@ -433,12 +482,30 @@ pub fn peek_script(backend: Backend, name: &str, lines: u32) -> String {
             // trailing `:` makes it a session with its current window and
             // active pane. tmux does not allow `:` or `.` in a session name, so
             // the separator cannot collide with one.
-            let target = sh_quote(&format!("={name}:"));
-            let _ = writeln!(s, "printf 'data='");
-            let _ = writeln!(
-                s,
-                "tmux capture-pane -p -t {target} 2>/dev/null | tail -n {lines} | base64 | tr -d '\\n'"
-            );
+            if is_numeric_tmux_name(name) {
+                let lookup = tmux_numeric_name_id(name);
+                let missing = login_shell_word(&format!("no tmux session named {name}"));
+                let _ = writeln!(s, "SD_TMUX_SESSION_ID=$({lookup})");
+                let _ = writeln!(
+                    s,
+                    "test -n \"$SD_TMUX_SESSION_ID\" || printf '%s\\n' {missing} >&2"
+                );
+                let _ = writeln!(s, "test -n \"$SD_TMUX_SESSION_ID\" || exit 1");
+                let target = "\"=$SD_TMUX_SESSION_ID:\"";
+                let _ = writeln!(s, "printf 'data='");
+                let _ = writeln!(s, "tmux has-session -t {target} || exit 1");
+                let _ = writeln!(
+                    s,
+                    "tmux capture-pane -p -t {target} 2>/dev/null | tail -n {lines} | base64 | tr -d '\\n'"
+                );
+            } else {
+                let target = sh_quote(&format!("={name}:"));
+                let _ = writeln!(s, "printf 'data='");
+                let _ = writeln!(
+                    s,
+                    "tmux capture-pane -p -t {target} 2>/dev/null | tail -n {lines} | base64 | tr -d '\\n'"
+                );
+            }
             let _ = writeln!(s, "printf '\\n'");
         }
         Backend::Zellij => {
@@ -609,10 +676,22 @@ pub fn attach_command(
         // strips exactly one, so `==foo` names `=foo`. The `=` goes inside the
         // quoted word so a login shell never sees it bare (zsh expands `=cmd`).
         //
-        // One shape the prefix cannot reach: tmux 3.2a still resolves a target
-        // of the form `$<n>` as a session id before any name lookup, with or
-        // without the `=`, so a session *named* `$0` attaches to the session
-        // whose id is `$0`. Such names are rare enough to leave to tmux.
+        // tmux 3.2a resolves a target of the form `$<n>` as a session ID before
+        // any name lookup, with or without `=`, so a session named `$0` would
+        // otherwise attach to the session whose ID is `$0`. Resolve that exact
+        // name first and hand tmux the resulting ID; ordinary names keep the
+        // simple exact-target form above.
+        Backend::Tmux if is_numeric_tmux_name(session) => {
+            let lookup = tmux_numeric_name_id(session);
+            let missing = login_shell_word(&format!("no tmux session named {session}"));
+            let script = format!(
+                "SD_TMUX_SESSION_ID=$({lookup}); \
+                 test -n \"$SD_TMUX_SESSION_ID\" || printf '%s\\n' {missing} >&2; \
+                 test -n \"$SD_TMUX_SESSION_ID\" || exit 1; \
+                 exec tmux attach -t \"=$SD_TMUX_SESSION_ID\""
+            );
+            format!("sh -c {}", login_shell_word(&script))
+        }
         Backend::Tmux => format!(
             "tmux attach -t {}",
             login_shell_word(&format!("={session}"))
@@ -621,6 +700,131 @@ pub fn attach_command(
         Backend::Zellij => format!("zellij attach {}", login_shell_word(session)),
     });
     argv
+}
+
+/// Builds the argv for handing a local terminal to a multiplexer.
+///
+/// A local host must be handed `tmux` or `zellij` directly: constructing an
+/// `ssh` command for it would route an inventory alias back through the network
+/// and could attach a different account's session. Ordinary tmux names use the
+/// exact-name target form. A tmux name shaped like `$<n>` needs one bounded
+/// lookup through [`crate::transport::Transport`] first, because tmux treats
+/// that spelling as a numeric session ID even when it is prefixed with `=`.
+/// zellij takes the literal name as its positional argument and needs no
+/// lookup.
+///
+/// Numeric-name lookup has a fixed ten-second deadline. The lookup is
+/// deliberately done through the transport rather than by
+/// spawning a local command here. This keeps local and SSH session listings on
+/// the same target and leaves connection, timeout and failure classification at
+/// the transport seam. The returned vector is suitable for a direct
+/// `Command::exec`/`Command::status` handoff; it contains no shell wrapper.
+///
+/// # Errors
+///
+/// Returns [`SessionError::NotLocal`] for an SSH host, [`SessionError::MalformedName`]
+/// for a name no multiplexer could have produced, [`SessionError::NoSuchSession`]
+/// when a numeric-looking name is absent, or [`SessionError::Transport`] when
+/// the lookup could not be completed.
+#[cfg(feature = "system")]
+pub async fn local_attach_argv(
+    transport: &dyn crate::transport::Transport,
+    host: &crate::Host,
+    backend: Backend,
+    session: &str,
+) -> Result<Vec<String>, SessionError> {
+    local_attach_argv_with_timeout(
+        transport,
+        host,
+        backend,
+        session,
+        LOCAL_ATTACH_LOOKUP_TIMEOUT,
+    )
+    .await
+}
+
+#[cfg(feature = "system")]
+const LOCAL_ATTACH_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[cfg(feature = "system")]
+async fn local_attach_argv_with_timeout(
+    transport: &dyn crate::transport::Transport,
+    host: &crate::Host,
+    backend: Backend,
+    session: &str,
+    lookup_timeout: Duration,
+) -> Result<Vec<String>, SessionError> {
+    check_name(session)?;
+    if !host.local {
+        return Err(SessionError::NotLocal {
+            host: host.name.clone(),
+        });
+    }
+
+    match backend {
+        Backend::Zellij => Ok(vec![
+            "zellij".to_owned(),
+            "attach".to_owned(),
+            session.to_owned(),
+        ]),
+        Backend::Tmux => {
+            let target = if is_numeric_tmux_name(session) {
+                let lookup = tmux_numeric_name_id(session);
+                let outcome = tokio::time::timeout(
+                    lookup_timeout,
+                    transport.exec_with_limit(host, &lookup, None, 4096),
+                )
+                .await
+                .map_err(|_| SessionError::Transport {
+                    host: host.name.clone(),
+                    name: session.to_owned(),
+                    source: crate::transport::TransportError::TimedOut {
+                        host: host.name.clone(),
+                        timeout_ms: u64::try_from(lookup_timeout.as_millis()).unwrap_or(u64::MAX),
+                    },
+                })?
+                .map_err(|source| SessionError::Transport {
+                    host: host.name.clone(),
+                    name: session.to_owned(),
+                    source,
+                })?;
+                if outcome.truncated {
+                    return Err(SessionError::Transport {
+                        host: host.name.clone(),
+                        name: session.to_owned(),
+                        source: crate::transport::TransportError::PostSpawnFailed {
+                            host: host.name.clone(),
+                            message: "tmux session-name lookup exceeded its output limit"
+                                .to_owned(),
+                        },
+                    });
+                }
+                let id = outcome.stdout.trim();
+                // The lookup prints one tmux session ID (`$<n>`). Requiring
+                // that shape prevents a target-side command or a malformed
+                // custom transport from turning arbitrary output into an argv
+                // element.
+                if outcome.exit != Some(0)
+                    || !is_numeric_tmux_name(id)
+                    || id.contains(char::is_whitespace)
+                {
+                    return Err(SessionError::NoSuchSession {
+                        name: session.to_owned(),
+                        host: host.name.clone(),
+                    });
+                }
+                format!("={id}")
+            } else {
+                format!("={session}")
+            };
+            Ok(vec![
+                "tmux".to_owned(),
+                "attach".to_owned(),
+                "-t".to_owned(),
+                target,
+            ])
+        }
+    }
 }
 
 /// Renders an attach argv as one line a person can paste into their own shell.
@@ -851,6 +1055,7 @@ mod tests {
         };
         assert!(parses(&list_script()));
         assert!(parses(&peek_script(Backend::Tmux, "a", 10)));
+        assert!(parses(&peek_script(Backend::Tmux, "$0", 10)));
         assert!(parses(&peek_script(Backend::Zellij, "a", 10)));
     }
 
@@ -1014,6 +1219,92 @@ mod tests {
         bytes
     }
 
+    /// A private tmux server and all of the state directories its process can
+    /// consult. Dropping it kills the scratch server before removing its root,
+    /// including when an assertion aborts the test early.
+    struct TmuxScratch {
+        dir: std::path::PathBuf,
+        home: std::path::PathBuf,
+        xdg_config: std::path::PathBuf,
+        xdg_cache: std::path::PathBuf,
+        xdg_state: std::path::PathBuf,
+        tmp: std::path::PathBuf,
+        socket: std::path::PathBuf,
+        tmux: String,
+    }
+
+    impl TmuxScratch {
+        fn new(tmux: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt as _;
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "spacedeck-session-tmux-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let home = dir.join("home");
+            let xdg_config = dir.join("xdg-config");
+            let xdg_cache = dir.join("xdg-cache");
+            let xdg_state = dir.join("xdg-state");
+            let tmp = dir.join("tmp");
+            for path in [&home, &xdg_config, &xdg_cache, &xdg_state, &tmp] {
+                std::fs::create_dir(path).unwrap();
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            Self {
+                socket: dir.join("sock"),
+                dir,
+                home,
+                xdg_config,
+                xdg_cache,
+                xdg_state,
+                tmp,
+                tmux: tmux.to_owned(),
+            }
+        }
+
+        fn command(&self) -> std::process::Command {
+            let mut command = std::process::Command::new(&self.tmux);
+            command
+                .arg("-f")
+                .arg("/dev/null")
+                .arg("-S")
+                .arg(&self.socket)
+                .env_remove("TMUX")
+                .env("HOME", &self.home)
+                .env("XDG_CONFIG_HOME", &self.xdg_config)
+                .env("XDG_CACHE_HOME", &self.xdg_cache)
+                .env("XDG_STATE_HOME", &self.xdg_state)
+                .env("TMPDIR", &self.tmp);
+            command
+        }
+
+        fn private_env(&self, command: &mut std::process::Command) {
+            command
+                .env("HOME", &self.home)
+                .env("XDG_CONFIG_HOME", &self.xdg_config)
+                .env("XDG_CACHE_HOME", &self.xdg_cache)
+                .env("XDG_STATE_HOME", &self.xdg_state)
+                .env("TMPDIR", &self.tmp)
+                .env_remove("TMUX");
+        }
+
+        fn run(&self, args: &[&str]) -> std::process::Output {
+            self.command().args(args).output().unwrap()
+        }
+    }
+
+    impl Drop for TmuxScratch {
+        fn drop(&mut self) {
+            let _ = self.command().arg("kill-server").output();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
     #[test]
     fn the_remote_multiplexer_receives_the_session_name_and_nothing_else() {
         // What ssh does with the words after the address: join them with
@@ -1039,6 +1330,70 @@ mod tests {
                 }
             }
         }
+        let _ = std::fs::remove_dir_all(&bin);
+    }
+
+    #[test]
+    fn a_numeric_tmux_name_lookup_survives_supported_shells() {
+        // The lookup is itself part of the remote command, so it must survive
+        // the same login-shell reparse as an ordinary quoted name. The stub
+        // gives `$0` the unrelated ID `$9`; the command must hand that ID to
+        // tmux after matching the literal name.
+        let bin = stub_bin();
+        let tmux = bin.join("tmux");
+        std::fs::write(
+            &tmux,
+            "#!/bin/sh\nif [ \"$1\" = list-sessions ]; then printf '%s\\n' '$9|$0'; exit 0; fi\nif [ \"$1\" = attach ]; then printf '%s\\0' \"$@\"; exit 0; fi\nexit 97\n",
+        )
+        .unwrap();
+
+        for (shell, flags) in shells_under_test() {
+            let argv = attach_command(Backend::Tmux, "edge", "$0", Some("alice"));
+            let address = argv.iter().position(|word| word == "--").unwrap() + 1;
+            let remote = argv[address + 1..].join(" ");
+            assert_eq!(
+                run_through(shell, flags, &remote, &bin),
+                nul_joined(&["attach", "-t", "=$9"]),
+                "{shell} -c {remote:?} did not resolve the literal $0 name"
+            );
+            let line = attach_display(&argv);
+            assert_eq!(
+                run_through(shell, flags, &line, &bin),
+                nul_joined(&argv[1..]),
+                "{shell} -c {line:?} did not preserve the dynamic remote command"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&bin);
+    }
+
+    #[test]
+    fn a_numeric_tmux_attach_uses_one_lookup_before_handoff() {
+        // A rename between two independent lookups must not turn the final
+        // target into an empty or current-session target. The stub exposes the
+        // literal name once, then exposes no sessions; one captured ID still
+        // reaches attach exactly.
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let bin = stub_bin();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let state = bin.join("lookup-used");
+        let tmux = bin.join("tmux");
+        let state = crate::render::sh_quote(&state.display().to_string());
+        std::fs::write(
+            &tmux,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = list-sessions ]; then if [ -e {state} ]; then exit 0; fi; : > {state}; printf '%s\\n' '$9|$0'; exit 0; fi\nif [ \"$1\" = attach ]; then printf '%s\\0' \"$@\"; exit 0; fi\nexit 97\n"
+            ),
+        )
+        .unwrap();
+
+        let argv = attach_command(Backend::Tmux, "edge", "$0", None);
+        let address = argv.iter().position(|word| word == "--").unwrap() + 1;
+        let remote = argv[address + 1..].join(" ");
+        assert_eq!(
+            run_through("sh", &["-c"], &remote, &bin),
+            nul_joined(&["attach", "-t", "=$9"])
+        );
         let _ = std::fs::remove_dir_all(&bin);
     }
 
@@ -1081,23 +1436,15 @@ mod tests {
             eprintln!("tmux is not installed; exact-target check skipped");
             return;
         }
-        let dir =
-            std::env::temp_dir().join(format!("spacedeck-attach-tmux-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir(&dir).unwrap();
-        let socket = dir.join("sock");
-        let server = |args: &[&str]| {
-            std::process::Command::new(&tmux)
-                .arg("-S")
-                .arg(&socket)
-                .args(args)
-                .env_remove("TMUX")
-                .output()
-                .unwrap()
-        };
+        let scratch = TmuxScratch::new(&tmux);
+        let socket = &scratch.socket;
+        let server = |args: &[&str]| scratch.run(args);
         // `mysession` is the prefix trap; `=foo` is the name tmux would read
         // as an exact match for `foo`; `fo*` would be a pattern for `foo`.
-        for name in ["mysession", "=foo", "foo", "a run"] {
+        // The literal `$0` is created after the first session, so it cannot be
+        // the server's `$0` session id. `$999` is absent but must not fall
+        // back to the session whose id is `$0`.
+        for name in ["mysession", "=foo", "foo", "a run", "$0"] {
             let made = server(&["new-session", "-d", "-s", name]);
             assert!(
                 made.status.success(),
@@ -1108,13 +1455,15 @@ mod tests {
 
         // A stub `tmux` that turns `attach -t <target>` into a read of which
         // session that target resolves to, on the private socket only.
-        let bin = dir.join("bin");
+        let bin = scratch.dir.join("bin");
         std::fs::create_dir(&bin).unwrap();
         let stub = bin.join("tmux");
         std::fs::write(
             &stub,
             format!(
-                "#!/bin/sh\n[ \"$1\" = attach ] || exit 97\nshift\nexec {} -S {} list-windows \"$@\" -F '#{{session_name}}'\n",
+                "#!/bin/sh\nif [ \"$1\" = attach ]; then shift; exec {} -S {} list-windows \"$@\" -F '#{{session_name}}'; fi\nexec {} -S {} \"$@\"\n",
+                crate::render::sh_quote(&tmux),
+                crate::render::sh_quote(&socket.display().to_string()),
                 crate::render::sh_quote(&tmux),
                 crate::render::sh_quote(&socket.display().to_string()),
             ),
@@ -1128,12 +1477,18 @@ mod tests {
                 bin.display(),
                 std::env::var("PATH").unwrap_or_default()
             );
-            let out = std::process::Command::new("sh")
-                .args(["-c", argv.last().unwrap()])
-                .env("PATH", path)
-                .env_remove("TMUX")
-                .output()
-                .unwrap();
+            let mut command = std::process::Command::new("sh");
+            command.args(["-c", argv.last().unwrap()]).env("PATH", path);
+            scratch.private_env(&mut command);
+            let out = command.output().unwrap();
+            if name == "$999" {
+                assert!(!out.status.success());
+                assert!(
+                    String::from_utf8_lossy(&out.stderr).contains(name),
+                    "missing attach target error omitted {name:?}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
             out.status
                 .success()
                 .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
@@ -1146,9 +1501,9 @@ mod tests {
             ("foo", resolve("foo")),
             ("fo*", resolve("fo*")),
             ("a run", resolve("a run")),
+            ("$0", resolve("$0")),
+            ("$999", resolve("$999")),
         ];
-        let _ = server(&["kill-server"]);
-        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(
             outcomes,
             [
@@ -1158,6 +1513,8 @@ mod tests {
                 ("foo", Some("foo".to_owned())),
                 ("fo*", None),
                 ("a run", Some("a run".to_owned())),
+                ("$0", Some("$0".to_owned())),
+                ("$999", None),
             ]
         );
     }
@@ -1188,21 +1545,12 @@ mod tests {
             eprintln!("tmux or base64 is not installed; exact peek target check skipped");
             return;
         }
-        let dir = std::env::temp_dir().join(format!("spacedeck-peek-tmux-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir(&dir).unwrap();
-        let socket = dir.join("sock");
+        let scratch = TmuxScratch::new(&tmux);
+        let socket = &scratch.socket;
         let server = |args: &[&str]| {
-            std::process::Command::new(&tmux)
-                .arg("-f")
-                .arg("/dev/null")
-                .arg("-S")
-                .arg(&socket)
-                .args(args)
-                .env_remove("TMUX")
-                .env("SHELL", "/bin/sh")
-                .output()
-                .unwrap()
+            let mut command = scratch.command();
+            command.env("SHELL", "/bin/sh");
+            command.args(args).output().unwrap()
         };
         // `mysession` is the prefix trap for `my`, and `other` has a window
         // named `my` for a target that falls back to window names.
@@ -1212,6 +1560,7 @@ mod tests {
             ("=foo", "w", "EQFOO"),
             ("foo", "w", "FOO"),
             ("a run", "w", "ARUN"),
+            ("$0", "w", "DOLLAR0"),
         ] {
             let command = format!("printf {mark}; exec sleep 600");
             let made = server(&["new-session", "-d", "-s", name, "-n", window, &command]);
@@ -1222,7 +1571,7 @@ mod tests {
             );
         }
 
-        let bin = dir.join("bin");
+        let bin = scratch.dir.join("bin");
         std::fs::create_dir(&bin).unwrap();
         let stub = bin.join("tmux");
         std::fs::write(
@@ -1241,34 +1590,45 @@ mod tests {
                 bin.display(),
                 std::env::var("PATH").unwrap_or_default()
             );
-            let out = std::process::Command::new("sh")
+            let mut command = std::process::Command::new("sh");
+            command
                 .args(["-c", &peek_script(Backend::Tmux, name, 1000)])
-                .env("PATH", path)
-                .env_remove("TMUX")
-                .output()
-                .unwrap();
+                .env("PATH", path);
+            scratch.private_env(&mut command);
+            let out = command.output().unwrap();
+            if !out.status.success() {
+                if name == "$999" {
+                    assert!(
+                        String::from_utf8_lossy(&out.stderr).contains(name),
+                        "missing peek target error omitted {name:?}: {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                }
+                return None;
+            }
             let pane = parse_peek(&String::from_utf8_lossy(&out.stdout), "here").unwrap();
-            String::from_utf8_lossy(&pane).trim().to_owned()
+            Some(String::from_utf8_lossy(&pane).trim().to_owned())
         };
         // The panes print asynchronously; wait until the last one has.
         for _ in 0..50 {
-            if peek("a run") == "ARUN" {
+            if peek("a run") == Some("ARUN".to_owned()) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
 
-        let outcomes = ["my", "mysession", "=foo", "foo", "a run"].map(|name| (name, peek(name)));
-        let _ = server(&["kill-server"]);
-        let _ = std::fs::remove_dir_all(&dir);
+        let outcomes = ["my", "mysession", "=foo", "foo", "a run", "$0", "$999"]
+            .map(|name| (name, peek(name)));
         assert_eq!(
             outcomes,
             [
-                ("my", String::new()),
-                ("mysession", "MYSESSION".to_owned()),
-                ("=foo", "EQFOO".to_owned()),
-                ("foo", "FOO".to_owned()),
-                ("a run", "ARUN".to_owned()),
+                ("my", Some(String::new())),
+                ("mysession", Some("MYSESSION".to_owned())),
+                ("=foo", Some("EQFOO".to_owned())),
+                ("foo", Some("FOO".to_owned())),
+                ("a run", Some("ARUN".to_owned())),
+                ("$0", Some("DOLLAR0".to_owned())),
+                ("$999", None),
             ]
         );
     }
@@ -1292,5 +1652,194 @@ mod tests {
             pane
         );
         assert!(parse_peek("nothing here\n", "edge").is_err());
+    }
+}
+
+#[cfg(all(test, feature = "system"))]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod local_attach_tests {
+    use super::*;
+    use crate::transport::{BoxFuture, ExecOutcome, Transport, TransportError};
+    use std::sync::{Arc, Mutex};
+
+    fn host(local: bool) -> crate::Host {
+        crate::Host {
+            name: "workstation".to_owned(),
+            addr: "workstation".to_owned(),
+            local,
+            peer_addr: None,
+            tags: Vec::new(),
+            gpus: 0,
+            slots: 1,
+            slots_explicit: false,
+            strict_gpu: false,
+            path: None,
+            state_root: None,
+            mac: None,
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct LookupTransport {
+        commands: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Transport for LookupTransport {
+        fn exec<'a>(
+            &'a self,
+            _host: &'a crate::Host,
+            command: &'a str,
+            _stdin: Option<&'a [u8]>,
+        ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+            let commands = Arc::clone(&self.commands);
+            let command = command.to_owned();
+            Box::pin(async move {
+                commands.lock().unwrap().push(command);
+                Ok(ExecOutcome {
+                    exit: Some(0),
+                    stdout: "$7\n".to_owned(),
+                    ..ExecOutcome::default()
+                })
+            })
+        }
+    }
+
+    #[derive(Clone)]
+    enum Reply {
+        Outcome(ExecOutcome),
+        Error(TransportError),
+        Pending,
+    }
+
+    #[derive(Clone)]
+    struct ReplyTransport {
+        reply: Reply,
+    }
+
+    impl ReplyTransport {
+        fn outcome(outcome: ExecOutcome) -> Self {
+            Self {
+                reply: Reply::Outcome(outcome),
+            }
+        }
+
+        fn error(error: TransportError) -> Self {
+            Self {
+                reply: Reply::Error(error),
+            }
+        }
+
+        fn pending() -> Self {
+            Self {
+                reply: Reply::Pending,
+            }
+        }
+    }
+
+    impl Transport for ReplyTransport {
+        fn exec<'a>(
+            &'a self,
+            _host: &'a crate::Host,
+            _command: &'a str,
+            _stdin: Option<&'a [u8]>,
+        ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+            match self.reply.clone() {
+                Reply::Outcome(outcome) => Box::pin(async move { Ok(outcome) }),
+                Reply::Error(error) => Box::pin(async move { Err(error) }),
+                Reply::Pending => Box::pin(std::future::pending()),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn local_zellij_attach_is_literal_direct_argv() {
+        let transport = LookupTransport::default();
+        let argv = local_attach_argv(&transport, &host(true), Backend::Zellij, "work run")
+            .await
+            .unwrap();
+        assert_eq!(argv, ["zellij", "attach", "work run"]);
+        assert!(transport.commands.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn local_tmux_numeric_name_is_resolved_once_through_transport() {
+        let transport = LookupTransport::default();
+        let argv = local_attach_argv(&transport, &host(true), Backend::Tmux, "$0")
+            .await
+            .unwrap();
+        assert_eq!(argv, ["tmux", "attach", "-t", "=$7"]);
+        let commands = transport.commands.lock().unwrap();
+        assert_eq!(commands.len(), 1);
+        assert!(commands[0].contains("list-sessions"));
+        assert!(commands[0].contains("name='$0'"), "{}", commands[0]);
+    }
+
+    #[tokio::test]
+    async fn local_tmux_lookup_failure_is_typed() {
+        let transport = ReplyTransport::error(TransportError::Unreachable {
+            host: "workstation".to_owned(),
+            message: "test failure".to_owned(),
+        });
+        let error = local_attach_argv(&transport, &host(true), Backend::Tmux, "$0")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            SessionError::Transport {
+                source: TransportError::Unreachable { ref host, .. },
+                ..
+            } if host == "workstation"
+        ));
+    }
+
+    #[tokio::test]
+    async fn local_tmux_lookup_truncation_is_typed() {
+        let transport = ReplyTransport::outcome(ExecOutcome {
+            exit: Some(0),
+            stdout: "$7\n".to_owned(),
+            truncated: true,
+            ..ExecOutcome::default()
+        });
+        let error = local_attach_argv(&transport, &host(true), Backend::Tmux, "$0")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            SessionError::Transport {
+                source: TransportError::PostSpawnFailed { ref message, .. },
+                ..
+            } if message.contains("output limit")
+        ));
+    }
+
+    #[tokio::test]
+    async fn local_tmux_lookup_timeout_is_typed() {
+        let transport = ReplyTransport::pending();
+        let error = local_attach_argv_with_timeout(
+            &transport,
+            &host(true),
+            Backend::Tmux,
+            "$0",
+            Duration::from_millis(1),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            SessionError::Transport {
+                source: TransportError::TimedOut { ref host, timeout_ms: 1 },
+                ..
+            } if host == "workstation"
+        ));
+    }
+
+    #[tokio::test]
+    async fn local_attach_refuses_ssh_hosts_before_lookup() {
+        let transport = LookupTransport::default();
+        let error = local_attach_argv(&transport, &host(false), Backend::Tmux, "work")
+            .await
+            .unwrap_err();
+        assert!(matches!(error, SessionError::NotLocal { ref host } if host == "workstation"));
+        assert!(transport.commands.lock().unwrap().is_empty());
     }
 }

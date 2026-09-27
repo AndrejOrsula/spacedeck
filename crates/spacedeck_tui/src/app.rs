@@ -20,15 +20,108 @@
 //! view's sense, and the overlay says which.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
+use std::fmt::{self, Debug, Write as _};
 use std::time::Duration;
 
 use crate::ops::{
-    CancelRequest, ConfigHostRow, HistoryRow, JobDetail, JobRow, Listing, LogChunk, PlanRow,
-    ResumeRequest, RunRow, SessionRow, SetRow, SubmitRequest, SyncRequest, SyncRow, WakeRequest,
-    WatchControlId, WatchEvent, WatchKind, WatchLifecycle, WatchStartRequest,
+    CancelRequest, CapacityRow, ConfigHostRow, HistoryRow, JobDetail, JobRow, Listing, LogChunk,
+    PlanRow, ResumeRequest, RunRow, SessionRow, SetRow, SubmitRequest, SyncRequest, SyncRow,
+    WakeRequest, WatchControlId, WatchEvent, WatchKind, WatchLifecycle, WatchStartRequest,
 };
-use spacedeck::telemetry::HostSample;
+use spacedeck::recovery::{CapacityPolicy, RecoveryState};
+use spacedeck::telemetry::{GpuMemoryStatus, GpuSample, HostSample};
+
+/// Renders one GPU memory reading for both the table and host detail pane.
+///
+/// Numeric formatting stays compatible with the old table. Capability states
+/// remain explicit when a card has no usable numeric pair.
+pub(crate) fn format_gpu_memory(gpu: &GpuSample) -> String {
+    match gpu.memory_status() {
+        GpuMemoryStatus::Supported => match (gpu.memory_used_mb, gpu.memory_total_mb) {
+            (Some(used), Some(total)) if used % 1024 == 0 && total % 1024 == 0 => {
+                format!("{}/{}GiB", used / 1024, total / 1024)
+            }
+            (Some(used), Some(total)) => format!("{used}/{total}MiB"),
+            // The shared status helper should never classify a partial pair as
+            // supported. Keep this fail-closed if a future model changes.
+            _ => "unknown".to_owned(),
+        },
+        GpuMemoryStatus::Unsupported => "n/a".to_owned(),
+        GpuMemoryStatus::Unknown => "unknown".to_owned(),
+    }
+}
+
+/// The recovery state as a stable human label.
+pub(crate) const fn recovery_state_label(state: RecoveryState) -> &'static str {
+    match state {
+        RecoveryState::Healthy => "healthy",
+        RecoveryState::Unhealthy => "unhealthy",
+        RecoveryState::Unsupported => "unsupported",
+        RecoveryState::Unknown => "unknown",
+    }
+}
+
+/// One-line capacity truth for Fleet rows and the narrow selected-host fact.
+pub(crate) fn capacity_policy_summary(policy: &CapacityPolicy) -> String {
+    let mut text = format!(
+        "effective {}/{}; recovery {}",
+        policy.effective,
+        policy.configured,
+        recovery_state_label(policy.recovery.state)
+    );
+    if let Some(warning) = policy
+        .warning
+        .as_deref()
+        .filter(|warning| !warning.trim().is_empty())
+    {
+        text.push_str("; warning ");
+        text.push_str(warning);
+    }
+    if let Some(error) = policy
+        .recovery
+        .error
+        .as_deref()
+        .filter(|error| !error.trim().is_empty())
+    {
+        text.push_str("; error ");
+        text.push_str(error);
+    }
+    text
+}
+
+/// Scrollable detail lines for one policy, including every card fact.
+pub(crate) fn capacity_policy_lines(policy: &CapacityPolicy) -> Vec<String> {
+    let mut lines = vec![format!("capacity {}", capacity_policy_summary(policy))];
+    if let Some(warning) = policy
+        .warning
+        .as_deref()
+        .filter(|warning| !warning.trim().is_empty())
+    {
+        lines.push(format!("recovery warning {warning}"));
+    }
+    if let Some(error) = policy
+        .recovery
+        .error
+        .as_deref()
+        .filter(|error| !error.trim().is_empty())
+    {
+        lines.push(format!("recovery error {error}"));
+    }
+    for (position, card) in policy.recovery.cards.iter().enumerate() {
+        lines.push(format!(
+            "recovery card {} {} state {}",
+            position + 1,
+            card.id,
+            recovery_state_label(card.state)
+        ));
+        lines.extend(
+            card.reasons
+                .iter()
+                .map(|reason| format!("  reason {reason}")),
+        );
+    }
+    lines
+}
 
 /// The seven screens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -119,7 +212,7 @@ pub enum Placement {
 ///
 /// The event loop performs these; the state machine only ever *asks*. Keeping
 /// the two apart is what makes every key binding testable without a fleet.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Effect {
     /// Nothing to do.
     None,
@@ -141,7 +234,7 @@ pub enum Effect {
         command: Vec<String>,
         /// Directory to enter first, if one was typed.
         cwd: Option<String>,
-        /// Names to carry from the client environment.
+        /// Native names or browser-private NAME=value entries.
         env: Vec<String>,
     },
     /// Re-send a run the remote face's gate held, with the token it minted.
@@ -155,7 +248,7 @@ pub enum Effect {
         command: Vec<String>,
         /// The directory submitted with the held request.
         cwd: Option<String>,
-        /// Client environment names submitted with the held request.
+        /// Native names or browser-private entries submitted with the held request.
         env: Vec<String>,
         /// The token the face minted for exactly this call.
         plan_token: String,
@@ -273,6 +366,8 @@ pub enum Effect {
     Resume {
         /// The manifest id.
         manifest: String,
+        /// An optional search or placement host-set narrowing.
+        on: Option<String>,
     },
     /// Read the pending plan tokens.
     Plans,
@@ -294,6 +389,164 @@ pub enum Effect {
         /// The alias.
         alias: String,
     },
+}
+
+/// Debug view of environment entries that keeps browser values out of logs.
+struct RedactedEnvironment<'a>(&'a [String]);
+
+impl Debug for RedactedEnvironment<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let entries = self
+            .0
+            .iter()
+            .map(|entry| {
+                entry
+                    .split_once('=')
+                    .map_or_else(|| entry.clone(), |(name, _)| format!("{name}=[redacted]"))
+            })
+            .collect::<Vec<_>>();
+        formatter.debug_list().entries(entries).finish()
+    }
+}
+
+/// Debug view of free-form Run input. The face is not part of a selection
+/// snapshot, so malformed or in-progress text is always masked.
+struct RedactedEnvironmentText<'a>(&'a str);
+
+impl Debug for RedactedEnvironmentText<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = if self.0.trim().is_empty() {
+            String::new()
+        } else if self.0.split_whitespace().any(|entry| entry.contains('=')) {
+            display_run_environment(Face::Browser, self.0)
+        } else {
+            "[redacted]".to_owned()
+        };
+        formatter.write_str(&format!("{text:?}"))
+    }
+}
+
+impl Debug for Effect {
+    #[allow(clippy::too_many_lines)]
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => formatter.write_str("None"),
+            Self::Quit => formatter.write_str("Quit"),
+            Self::RefreshFleet => formatter.write_str("RefreshFleet"),
+            Self::RefreshJobs => formatter.write_str("RefreshJobs"),
+            Self::RefreshSessions => formatter.write_str("RefreshSessions"),
+            Self::FetchLogs => formatter.write_str("FetchLogs"),
+            Self::Run {
+                host_set,
+                command,
+                cwd,
+                env,
+            } => formatter
+                .debug_struct("Run")
+                .field("host_set", host_set)
+                .field("command", command)
+                .field("cwd", &cwd.as_ref().map(|_| "[redacted]"))
+                .field("env", &RedactedEnvironment(env))
+                .finish(),
+            Self::ConfirmRun {
+                host_set,
+                command,
+                cwd,
+                env,
+                plan_token: _plan_token,
+            } => formatter
+                .debug_struct("ConfirmRun")
+                .field("host_set", host_set)
+                .field("command", command)
+                .field("cwd", &cwd.as_ref().map(|_| "[redacted]"))
+                .field("env", &RedactedEnvironment(env))
+                .field("plan_token", &"[redacted]")
+                .finish(),
+            Self::Cancel { job } => formatter.debug_struct("Cancel").field("job", job).finish(),
+            Self::Exec { what, how } => formatter
+                .debug_struct("Exec")
+                .field("what", what)
+                .field("how", how)
+                .finish(),
+            Self::Confirm { plan, then } => formatter
+                .debug_struct("Confirm")
+                .field("plan", plan)
+                .field("then", then)
+                .finish(),
+            Self::Yank(text) => formatter.debug_tuple("Yank").field(text).finish(),
+            Self::Ping { host } => formatter.debug_struct("Ping").field("host", host).finish(),
+            Self::FreeSlots => formatter.write_str("FreeSlots"),
+            Self::IdleGpus => formatter.write_str("IdleGpus"),
+            Self::Wake { host } => formatter.debug_struct("Wake").field("host", host).finish(),
+            Self::Ledger => formatter.write_str("Ledger"),
+            Self::Checks => formatter.write_str("Checks"),
+            Self::HostDetail { host } => formatter
+                .debug_struct("HostDetail")
+                .field("host", host)
+                .finish(),
+            Self::JobDetail { job } => formatter
+                .debug_struct("JobDetail")
+                .field("job", job)
+                .finish(),
+            Self::History => formatter.write_str("History"),
+            Self::Peek { host, session } => formatter
+                .debug_struct("Peek")
+                .field("host", host)
+                .field("session", session)
+                .finish(),
+            Self::Sync { profile, on, plan } => formatter
+                .debug_struct("Sync")
+                .field("profile", profile)
+                .field("on", on)
+                .field("plan", plan)
+                .finish(),
+            Self::WatchStart { profile, on, plan } => formatter
+                .debug_struct("WatchStart")
+                .field("profile", profile)
+                .field("on", on)
+                .field("plan", plan)
+                .finish(),
+            Self::WatchGangStart { gang_id, on, plan } => formatter
+                .debug_struct("WatchGangStart")
+                .field("gang_id", gang_id)
+                .field("on", on)
+                .field("plan", plan)
+                .finish(),
+            Self::WatchHeartbeat => formatter.write_str("WatchHeartbeat"),
+            Self::WatchStatus => formatter.write_str("WatchStatus"),
+            Self::WatchStop => formatter.write_str("WatchStop"),
+            Self::Submit {
+                manifest: _,
+                token: _,
+                on,
+                plan,
+            } => formatter
+                .debug_struct("Submit")
+                .field("manifest", &"[redacted]")
+                .field("token", &"[redacted]")
+                .field("on", on)
+                .field("plan", plan)
+                .finish(),
+            Self::Resume { manifest, on } => formatter
+                .debug_struct("Resume")
+                .field("manifest", manifest)
+                .field("on", on)
+                .finish(),
+            Self::Plans => formatter.write_str("Plans"),
+            Self::RevokePlan { token: _token } => formatter
+                .debug_struct("RevokePlan")
+                .field("token", &"[redacted]")
+                .finish(),
+            Self::ProposeHost { alias } => formatter
+                .debug_struct("ProposeHost")
+                .field("alias", alias)
+                .finish(),
+            Self::WriteHost { alias } => formatter
+                .debug_struct("WriteHost")
+                .field("alias", alias)
+                .finish(),
+        }
+    }
 }
 
 /// What the cockpit is asking for a terminal for.
@@ -361,8 +614,129 @@ pub enum RunField {
     Command,
     /// The remote working directory.
     Cwd,
-    /// Environment names to carry, space separated.
+    /// Native environment names or browser-private `NAME=value` assignments.
     Env,
+}
+
+/// The browser's run field carries values directly; native clients carry
+/// names that are resolved by their own process. Keep the browser grammar
+/// small and deterministic: this is quote removal, never shell evaluation.
+pub const BROWSER_ENV_INVALID: &str =
+    "invalid browser environment: use shell-quoted NAME=value assignments";
+
+/// Parses browser Run input into canonical, private NAME=value entries.
+///
+/// Single and double quotes group whitespace. Backslashes are literal inside
+/// single quotes; inside double quotes they escape only backslash, double
+/// quote, dollar, backtick or newline. Outside quotes they escape any character.
+/// Escaped newlines are removed. Dollar signs, command substitutions and other
+/// shell syntax remain literal text. Validation uses the shared private
+/// environment type, so its entry and byte limits apply before an HTTP request
+/// is made. Errors intentionally carry no assignment text.
+///
+/// # Errors
+///
+/// Returns [`BROWSER_ENV_INVALID`] when quoting is malformed, an assignment
+/// is not a portable environment entry, a name is duplicated, or the shared
+/// private input limits are exceeded.
+pub fn parse_browser_environment(input: &str) -> Result<Vec<String>, &'static str> {
+    let chars: Vec<char> = input.chars().collect();
+    let mut index = 0;
+    let mut assignments = Vec::new();
+
+    while index < chars.len() {
+        while chars
+            .get(index)
+            .is_some_and(|character| character.is_whitespace())
+        {
+            index += 1;
+        }
+        if index == chars.len() {
+            break;
+        }
+
+        let name_start = index;
+        while index < chars.len() && chars[index] != '=' && !chars[index].is_whitespace() {
+            index += 1;
+        }
+        if index == name_start || chars.get(index) != Some(&'=') {
+            return Err(BROWSER_ENV_INVALID);
+        }
+        let name: String = chars[name_start..index].iter().collect();
+        index += 1;
+
+        let mut value = String::new();
+        let mut quote = None;
+        while index < chars.len() {
+            let character = chars[index];
+            match quote {
+                Some(delimiter) if character == delimiter => {
+                    quote = None;
+                    index += 1;
+                }
+                Some('"') | None if character == '\\' => {
+                    let Some(next) = chars.get(index + 1).copied() else {
+                        return Err(BROWSER_ENV_INVALID);
+                    };
+                    if quote.is_some() && !matches!(next, '\\' | '"' | '$' | '`' | '\n') {
+                        value.push('\\');
+                        index += 1;
+                    } else {
+                        if next != '\n' {
+                            value.push(next);
+                        }
+                        index += 2;
+                    }
+                }
+                None if character.is_whitespace() => break,
+                None if character == '\'' || character == '"' => {
+                    quote = Some(character);
+                    index += 1;
+                }
+                Some(_) | None => {
+                    value.push(character);
+                    index += 1;
+                }
+            }
+        }
+        if quote.is_some() {
+            return Err(BROWSER_ENV_INVALID);
+        }
+        assignments.push((name, value));
+    }
+
+    if spacedeck::env::SecretEnvironment::new(assignments.clone()).is_err() {
+        return Err(BROWSER_ENV_INVALID);
+    }
+    Ok(assignments
+        .into_iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect())
+}
+
+/// Redacts browser environment values for the Run form while leaving native
+/// name-only input readable.
+#[must_use]
+pub fn display_run_environment(face: Face, input: &str) -> String {
+    if face != Face::Browser {
+        return input.to_owned();
+    }
+    if input.trim().is_empty() {
+        return String::new();
+    }
+    match parse_browser_environment(input) {
+        Ok(assignments) => assignments
+            .into_iter()
+            .map(|assignment| {
+                assignment.split_once('=').map_or_else(
+                    || "[private environment]".to_owned(),
+                    |(name, _)| format!("{name}=[redacted]"),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+        Err(_) => "[invalid private environment]".to_owned(),
+    }
 }
 
 impl RunField {
@@ -412,12 +786,30 @@ pub enum InputKind {
 }
 
 /// A text field with focus.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Input {
     /// What it is for.
     pub kind: InputKind,
     /// What has been typed.
     pub buffer: String,
+}
+
+impl Debug for Input {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut debug = formatter.debug_struct("Input");
+        debug.field("kind", &self.kind);
+        if matches!(
+            &self.kind,
+            InputKind::Run(RunField::Cwd | RunField::Env)
+                | InputKind::SubmitToken
+                | InputKind::SubmitText
+        ) {
+            debug.field("buffer", &"[redacted]");
+        } else {
+            debug.field("buffer", &self.buffer);
+        }
+        debug.finish()
+    }
 }
 
 /// Something drawn over the current view.
@@ -451,7 +843,7 @@ pub enum Overlay {
 /// A response can arrive after a cursor move, filter edit or view switch. The
 /// shared native and browser executors use this value to reject such a
 /// response before it can replace state belonging to a newer selection.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct SelectionIdentity {
     /// The visible screen.
     pub view: View,
@@ -508,6 +900,87 @@ pub struct SelectionIdentity {
     pub input: Option<Input>,
     /// The overlay mode currently covering the view.
     pub overlay: OverlayKind,
+}
+
+struct RedactedRunForm<'a>(&'a (String, String, String, String, RunField));
+
+impl Debug for RedactedRunForm<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (hosts, command, cwd, environment, field) = self.0;
+        formatter
+            .debug_tuple("RunForm")
+            .field(hosts)
+            .field(command)
+            .field(&if cwd.is_empty() { "" } else { "[redacted]" })
+            .field(&RedactedEnvironmentText(environment))
+            .field(field)
+            .finish()
+    }
+}
+
+impl Debug for SelectionIdentity {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let submit_form_present = self.submit_form.is_some();
+        let input_kind = self.input.as_ref().and_then(|input| match &input.kind {
+            InputKind::SubmitToken | InputKind::SubmitText => None,
+            kind => Some(kind),
+        });
+        let mut debug = formatter.debug_struct("SelectionIdentity");
+        debug
+            .field("view", &self.view)
+            .field("filter", &self.filter)
+            .field("host", &self.host)
+            .field("job", &self.job)
+            .field("session", &self.session)
+            .field("profile", &self.profile)
+            .field("sync_on", &self.sync_on)
+            .field("plan_present", &self.plan.is_some())
+            .field("watch_operation", &self.watch_operation)
+            .field("log_job", &self.log_job)
+            .field("log_stderr", &self.log_stderr)
+            .field("host_cursor", &self.host_cursor)
+            .field("job_cursor", &self.job_cursor)
+            .field("session_cursor", &self.session_cursor)
+            .field("profile_cursor", &self.profile_cursor)
+            .field("result_cursor", &self.result_cursor)
+            .field("config_cursor", &self.config_cursor)
+            .field("config_pane", &self.config_pane)
+            .field("jobs_all", &self.jobs_all)
+            .field("run_form", &self.run_form.as_ref().map(RedactedRunForm))
+            .field("submit_form_present", &submit_form_present)
+            .field("submit_text_mode", &self.submit_text_mode)
+            .field("submit_text_present", &!self.submit_text.is_empty())
+            .field("input_kind", &input_kind)
+            .field("overlay", &self.overlay)
+            .finish()
+    }
+}
+
+impl SelectionIdentity {
+    fn clear_private_run(&mut self) {
+        if let Some((_, _, cwd, env, _)) = self.run_form.as_mut() {
+            cwd.clear();
+            env.clear();
+        }
+        if self.input.as_ref().is_some_and(|input| {
+            matches!(&input.kind, InputKind::Run(RunField::Cwd | RunField::Env))
+        }) {
+            self.input = None;
+        }
+    }
+
+    fn clear_private(&mut self) {
+        self.clear_private_run();
+        if let Some((_, token, _)) = self.submit_form.as_mut() {
+            token.clear();
+        }
+        self.submit_text.clear();
+        if self.input.as_ref().is_some_and(|input| {
+            matches!(&input.kind, InputKind::SubmitToken | InputKind::SubmitText)
+        }) {
+            self.input = None;
+        }
+    }
 }
 
 /// The part of an overlay that belongs in a request identity.
@@ -572,6 +1045,13 @@ pub struct RequestTicket {
     pub mutating: bool,
 }
 
+impl RequestTicket {
+    /// Drops private form fields while retaining this fence's identity.
+    pub fn clear_private(&mut self) {
+        self.selection.clear_private();
+    }
+}
+
 /// Shared request fences for native and browser executors.
 #[derive(Debug, Default)]
 pub struct RequestState {
@@ -580,6 +1060,28 @@ pub struct RequestState {
     last_selection: Option<SelectionIdentity>,
     selection_generation: u64,
     mutation_generation: u64,
+}
+
+impl RequestState {
+    fn clear_private_run(&mut self) {
+        if let Some(selection) = self.last_selection.as_mut() {
+            selection.clear_private_run();
+        }
+        for ticket in self.active.values_mut() {
+            ticket.selection.clear_private_run();
+        }
+    }
+
+    /// Drops private fields from retained selection fences without changing
+    /// request ownership or generations.
+    fn clear_private(&mut self) {
+        if let Some(selection) = self.last_selection.as_mut() {
+            selection.clear_private();
+        }
+        for ticket in self.active.values_mut() {
+            ticket.clear_private();
+        }
+    }
 }
 
 impl RequestState {
@@ -752,6 +1254,26 @@ pub fn plan_text(summary: &str, hosts: &[String]) -> String {
     )
 }
 
+/// Renders a plan with its optional safe command matrix.
+#[must_use]
+pub fn plan_text_with_jobs(
+    summary: &str,
+    hosts: &[String],
+    jobs: &[spacedeck::manifest::JobPreview],
+) -> String {
+    let mut text = plan_text(summary, hosts);
+    // Server summaries already carry these lines for the wire contract. The
+    // structured field lets an older or native adapter supply them when its
+    // summary does not; never render the same command matrix twice.
+    let mut commands = String::new();
+    spacedeck::manifest::append_command_previews(&mut commands, jobs);
+    if !commands.is_empty() && !summary.contains(commands.trim_end()) {
+        text.push_str("\n\n");
+        text.push_str(&commands);
+    }
+    text
+}
+
 /// A run's closing status line, as every face writes it.
 ///
 /// The CLI's counts, then how many answers folded. Shared by the live stream,
@@ -834,7 +1356,7 @@ pub const COMMAND_VERBS: [(&str, &str); 16] = [
     ("sessions", "re-read the session list"),
     ("history", "re-read the audit history"),
     ("sync", "sync <profile> [--on <set>]: plan it"),
-    ("resume", "resume <manifest-id>: plan it"),
+    ("resume", "resume <manifest-id> [--on <set>]: plan it"),
     ("shell", "shell <host>"),
     ("submit", "submit <file> [--on <set>]: plan it"),
     ("config", "re-read the configuration and plan tokens"),
@@ -852,7 +1374,7 @@ type ParsedRun = (String, Vec<String>, Option<String>, Vec<String>);
 // folding them into a state machine would claim a relationship between "am I
 // following this log" and "is a request outstanding" that does not exist.
 #[allow(clippy::struct_excessive_bools)]
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct App {
     /// Which screen is showing.
     pub view: View,
@@ -867,8 +1389,8 @@ pub struct App {
     /// The trend behind each host, from the telemetry ring: activity per
     /// point, oldest first, `None` where the host was down.
     pub trends: crate::ops::Trends,
-    /// Free capacity per host, once `f` has asked for it.
-    pub free_slots: BTreeMap<String, u32>,
+    /// Free capacity and the fresh policy per host, once `f` has asked for it.
+    pub free_slots: BTreeMap<String, CapacityRow>,
     /// Whether the fleet table shows the free-slots column.
     pub show_free: bool,
     /// How many of each host's cards the ring saw idle, once it has answered.
@@ -954,7 +1476,7 @@ pub struct App {
     pub last_run: Option<(String, Vec<String>)>,
     /// Working directory carried by the last run, for an exact `!` replay.
     last_run_cwd: Option<String>,
-    /// Environment names carried by the last run, for an exact `!` replay.
+    /// Native names or browser-private assignments carried by the last run.
     last_run_env: Vec<String>,
     /// Sessions across the fleet.
     pub sessions: Vec<SessionRow>,
@@ -1005,7 +1527,7 @@ pub struct App {
     pub run_command: String,
     /// The run view's working-directory field.
     pub run_cwd: String,
-    /// The run view's environment-names field.
+    /// The run view's native environment-name or browser-private assignment field.
     pub run_env: String,
     /// Which run field is selected.
     pub run_field: RunField,
@@ -1158,6 +1680,65 @@ pub struct App {
     pub repeek: bool,
 }
 
+impl Debug for App {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let counts = (
+            self.hosts.len(),
+            self.jobs.len(),
+            self.sessions.len(),
+            self.profiles.len(),
+            self.run_results.len(),
+        );
+        let cursors = (
+            self.host_cursor,
+            self.job_cursor,
+            self.session_cursor,
+            self.profile_cursor,
+            self.result_cursor,
+            self.config_cursor,
+        );
+        let overlay = match &self.overlay {
+            Overlay::None => OverlayKind::None,
+            Overlay::Help => OverlayKind::Help,
+            Overlay::Confirm { .. } => OverlayKind::Confirm,
+            Overlay::Detail { .. } => OverlayKind::Detail,
+            Overlay::Submit => OverlayKind::Submit,
+        };
+        let input_kind = self.input.as_ref().and_then(|input| match &input.kind {
+            InputKind::SubmitToken | InputKind::SubmitText => None,
+            kind => Some(kind),
+        });
+        let confirmation = self
+            .confirmation
+            .as_ref()
+            .map(|meta| (meta.action.as_deref(), meta.expires_at));
+        formatter
+            .debug_struct("App")
+            .field("view", &self.view)
+            .field("face", &self.face)
+            .field("overlay", &overlay)
+            .field("counts", &counts)
+            .field("cursors", &cursors)
+            .field("run_hosts", &self.run_hosts)
+            .field(
+                "run_command_args",
+                &self.run_command.split_whitespace().count(),
+            )
+            .field("run_env", &RedactedEnvironmentText(&self.run_env))
+            .field("last_run_env", &RedactedEnvironment(&self.last_run_env))
+            .field("run_field", &self.run_field)
+            .field("input_kind", &input_kind)
+            .field("busy", &self.busy)
+            .field("request_state", &self.request_state)
+            .field("confirmation", &confirmation)
+            .field("pending_plan", &self.pending_plan.is_some())
+            .field("submit_plan", &self.submit_plan_token.is_some())
+            .field("live", &self.live.is_some())
+            .field("quit", &self.quit)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The status line for a jobs listing.
 ///
 /// Says how much of the fleet the numbers cover. "3 job(s), 1 active" over a
@@ -1226,6 +1807,68 @@ impl App {
         self.failure = Some(message.clone());
         self.status = message;
         self.alarm = true;
+    }
+
+    /// Clears browser-private Run state and any input buffer holding it.
+    ///
+    /// Native replay keeps its name-only context. Browser values have already
+    /// crossed the private wire boundary, so dismissal, logout and completion
+    /// must drop every local copy, including the replay fields.
+    pub fn clear_private_run_state(&mut self) {
+        self.request_state.clear_private();
+        self.run_cwd.clear();
+        self.run_env.clear();
+        self.last_run_cwd = None;
+        self.last_run_env.clear();
+        if self.input.as_ref().is_some_and(|input| {
+            matches!(
+                &input.kind,
+                InputKind::Run(RunField::Cwd | RunField::Env)
+                    | InputKind::SubmitToken
+                    | InputKind::SubmitText
+            )
+        }) {
+            self.input = None;
+        }
+    }
+
+    /// Clears a completed Run form only when it still contains the request's
+    /// original private fields. A newer edit remains available to the person.
+    /// The caller must also fence the private edit generation to distinguish
+    /// a newer re-entry of the same values. Submit input remains untouched.
+    pub fn clear_private_run_form_if_matches(
+        &mut self,
+        expected_cwd: &str,
+        expected_env: &str,
+        expected_input: Option<&Input>,
+    ) -> bool {
+        if self.run_cwd != expected_cwd
+            || self.run_env != expected_env
+            || self.input.as_ref() != expected_input
+        {
+            return false;
+        }
+        self.request_state.clear_private_run();
+        self.run_cwd.clear();
+        self.run_env.clear();
+        if self.input.as_ref().is_some_and(|input| {
+            matches!(&input.kind, InputKind::Run(RunField::Cwd | RunField::Env))
+        }) {
+            self.input = None;
+        }
+        true
+    }
+
+    /// Clears an old replay only while it still identifies the completed Run.
+    pub fn clear_private_run_replay_if_matches(
+        &mut self,
+        expected_cwd: Option<&str>,
+        expected_env: &[String],
+    ) {
+        if self.last_run_cwd.as_deref() == expected_cwd && self.last_run_env == expected_env {
+            self.last_run_cwd = None;
+            self.last_run_env.clear();
+        }
     }
 
     /// Records that a view's listing could not be read.
@@ -1539,7 +2182,13 @@ impl App {
         self.confirmation_scroll = 0;
     }
 
-    fn confirmation_expired(&self) -> bool {
+    /// Whether the visible confirmation is past its server-issued lifetime.
+    ///
+    /// Browser adapters use this before dispatching a key so every retained
+    /// private copy is cleared even when the key itself would otherwise look
+    /// like an approval or a scroll command.
+    #[must_use]
+    pub fn confirmation_expired(&self) -> bool {
         self.confirmation
             .as_ref()
             .and_then(|meta| meta.expires_at)
@@ -1942,7 +2591,7 @@ impl App {
                 };
                 Effect::Confirm {
                     plan: format!("resume manifest {manifest}: place whatever is left of it"),
-                    then: Box::new(Effect::Resume { manifest }),
+                    then: Box::new(Effect::Resume { manifest, on: None }),
                 }
             }
             Key::Char('a') => {
@@ -2882,10 +3531,27 @@ impl App {
     }
 
     /// `--on <set>` from a command line, if it was given.
-    fn on_option(argv: &[String]) -> Option<String> {
-        argv.windows(2)
-            .find(|pair| pair[0] == "--on")
-            .map(|pair| pair[1].clone())
+    fn on_option(argv: &[String]) -> Result<Option<String>, String> {
+        let mut on = None;
+        let mut index = 1;
+        while index < argv.len() {
+            if argv[index] == "--" {
+                break;
+            }
+            if argv[index] == "--on" {
+                let Some(value) = argv.get(index + 1) else {
+                    return Err("--on needs a value".to_owned());
+                };
+                if value.starts_with('-') {
+                    return Err("--on needs a value".to_owned());
+                }
+                on = Some(value.clone());
+                index += 2;
+            } else {
+                index += 1;
+            }
+        }
+        Ok(on)
     }
 
     /// The first argument that is neither a flag nor a flag's value.
@@ -3066,13 +3732,14 @@ impl App {
     /// # Errors
     ///
     /// The sentence to put on the status line.
+    #[allow(clippy::too_many_lines)]
     pub fn parse_command(argv: &[String]) -> Result<Effect, String> {
         let verb = argv.first().map(String::as_str).unwrap_or_default();
         // A flag the cockpit does not act on is refused by name. `jobs --all`
         // and `status --json` used to be accepted and silently mean the plain
         // verb, which is a command line agreeing to something it then ignores.
         if verb != "run" {
-            let takes_on = matches!(verb, "sync" | "submit");
+            let takes_on = matches!(verb, "resume" | "sync" | "submit");
             if let Some(flag) = argv
                 .iter()
                 .skip(1)
@@ -3130,7 +3797,7 @@ impl App {
                 |profile| {
                     Ok(Effect::Sync {
                         profile,
-                        on: Self::on_option(argv),
+                        on: Self::on_option(argv)?,
                         // Always a plan first, whatever was typed: `:` is a
                         // faster way to reach a verb, not a way around the rail
                         // in front of it.
@@ -3138,10 +3805,13 @@ impl App {
                     })
                 },
             ),
-            "resume" => Self::positional(argv).map_or_else(
-                || Err("resume needs a manifest id".to_owned()),
-                |manifest| Ok(Effect::Resume { manifest }),
-            ),
+            "resume" => {
+                let on = Self::on_option(argv)?;
+                Self::positional(argv).map_or_else(
+                    || Err("resume needs a manifest id".to_owned()),
+                    |manifest| Ok(Effect::Resume { manifest, on }),
+                )
+            }
             "shell" => Self::positional(argv).map_or_else(
                 || Err("shell needs a host".to_owned()),
                 |host| {
@@ -3157,7 +3827,7 @@ impl App {
                     Ok(Effect::Submit {
                         manifest,
                         token: String::new(),
-                        on: Self::on_option(argv),
+                        on: Self::on_option(argv)?,
                         plan: true,
                     })
                 },
@@ -3320,11 +3990,20 @@ impl App {
     /// names the expression, which is still a plan.
     fn plan_run(&mut self, host_set: String, command: Vec<String>) -> Effect {
         let cwd = (!self.run_cwd.trim().is_empty()).then(|| self.run_cwd.trim().to_owned());
-        let env: Vec<String> = self
-            .run_env
-            .split_whitespace()
-            .map(ToOwned::to_owned)
-            .collect();
+        let env = if self.face == Face::Browser {
+            match parse_browser_environment(&self.run_env) {
+                Ok(env) => env,
+                Err(error) => {
+                    self.fail(error);
+                    return Effect::None;
+                }
+            }
+        } else {
+            self.run_env
+                .split_whitespace()
+                .map(ToOwned::to_owned)
+                .collect()
+        };
         self.plan_run_with_options(host_set, command, cwd, env)
     }
 
@@ -4002,6 +4681,13 @@ impl App {
             ),
             format!("argv        {}", detail.argv.join(" ")),
         ];
+        if let Some(error) = detail
+            .liveness_error
+            .as_deref()
+            .filter(|error| !error.trim().is_empty())
+        {
+            body.push(format!("liveness error {error}"));
+        }
         // The ecosystem's result convention, and until now reachable only
         // through `job --json`.
         if let Some(line) = &detail.result_line {
@@ -4011,10 +4697,61 @@ impl App {
             body.push(format!("{label:<11} {value}"));
         }
         body.extend(lifecycle_rows(detail));
+        if let Some(context) = &detail.telemetry_context {
+            body.extend(context.text_lines());
+        }
+        if let Some(tail) = &detail.stderr_tail {
+            body.push("stderr tail".to_owned());
+            if tail.is_empty() {
+                body.push("  (empty)".to_owned());
+            } else {
+                body.extend(tail.lines().map(|line| format!("  {line}")));
+            }
+            if detail.stderr_tail_truncated {
+                body.push("stderr tail truncated".to_owned());
+            }
+        }
         self.overlay = Overlay::Detail {
             title: detail.id.clone(),
             body,
         };
+    }
+
+    /// Shows one host's capability facts beside the latest sampled GPU memory.
+    ///
+    /// The capability answer and the fleet answer have different provenance:
+    /// the former is a host probe, while the latter is the current snapshot
+    /// already held by this app. Keep that distinction visible and avoid a
+    /// second GPU query merely to fill a detail pane.
+    pub fn show_host_detail(&mut self, host: String, facts: Vec<(String, String)>) {
+        let mut body = Vec::new();
+        let sample = self.hosts.iter().find(|sample| sample.host == host);
+        let fresh_policy = self
+            .free_slots
+            .get(&host)
+            .and_then(|row| row.capacity_policy.as_ref());
+        if let Some(policy) =
+            fresh_policy.or_else(|| sample.and_then(|sample| sample.capacity_policy.as_deref()))
+        {
+            body.extend(capacity_policy_lines(policy));
+        }
+        if let Some(sample) = sample {
+            if !sample.gpus.is_empty() {
+                body.push("latest Fleet sample".to_owned());
+                body.extend(
+                    sample
+                        .gpus
+                        .iter()
+                        .map(|gpu| format!("gpu{} memory  {}", gpu.index, format_gpu_memory(gpu))),
+                );
+            }
+        }
+        body.extend(
+            facts
+                .into_iter()
+                .map(|(label, value)| format!("{label:<16} {value}")),
+        );
+        self.show_detail(host, body);
     }
 
     /// Shows a labelled block of facts.
@@ -4097,6 +4834,7 @@ mod tests {
             manifest: None,
             gang: None,
             status: spacedeck::job::JobStatus::Running,
+            liveness_error: None,
         }
     }
 
@@ -4112,6 +4850,369 @@ mod tests {
         let mut app = App::new(Vec::new());
         app.jobs = vec![job("sd-a"), job("sd-b"), job("sd-c")];
         app
+    }
+
+    #[test]
+    fn browser_environment_parser_removes_quotes_without_evaluating_values() {
+        let parsed = parse_browser_environment(
+            "TOKEN='secret value' MODE=\"fast $HOME\" LITERAL='$(printf nope)' EMPTY=\"\"",
+        );
+        assert_eq!(
+            parsed.unwrap(),
+            vec![
+                "TOKEN=secret value",
+                "MODE=fast $HOME",
+                "LITERAL=$(printf nope)",
+                "EMPTY=",
+            ]
+        );
+    }
+
+    #[test]
+    fn browser_environment_parser_preserves_literal_backslashes() {
+        assert_eq!(
+            parse_browser_environment(
+                r#"WINDOWS="C:\tmp\dir" REGEX="a\.b" ESCAPED="a\\b\"c\$d\`e" SINGLE='C:\tmp\dir' BARE=a\\b\ c"#,
+            )
+            .unwrap(),
+            vec![
+                r"WINDOWS=C:\tmp\dir",
+                r"REGEX=a\.b",
+                "ESCAPED=a\\b\"c$d`e",
+                r"SINGLE=C:\tmp\dir",
+                r"BARE=a\b c",
+            ]
+        );
+        assert_eq!(
+            parse_browser_environment("CONTINUED=\"one\\\ntwo\" OUTSIDE=one\\\ntwo").unwrap(),
+            vec!["CONTINUED=onetwo", "OUTSIDE=onetwo"]
+        );
+    }
+
+    #[test]
+    fn browser_environment_parser_rejects_malformed_input_without_echoing_it() {
+        let invalid = "TOKEN='do-not-echo";
+        let error = parse_browser_environment(invalid).unwrap_err();
+        assert_eq!(error, BROWSER_ENV_INVALID);
+        assert!(!error.contains("do-not-echo"));
+        assert_eq!(
+            parse_browser_environment("TOKEN=one TOKEN=two").unwrap_err(),
+            BROWSER_ENV_INVALID
+        );
+    }
+
+    #[test]
+    fn browser_environment_parser_enforces_duplicate_and_private_input_limits() {
+        let too_many = (0..=spacedeck::env::MAX_SECRET_ENV_ENTRIES)
+            .map(|index| format!("V{index}="))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(
+            parse_browser_environment(&too_many),
+            Err(BROWSER_ENV_INVALID)
+        );
+
+        let too_large = format!("TOKEN={}", "x".repeat(spacedeck::env::MAX_SECRET_ENV_BYTES));
+        assert_eq!(
+            parse_browser_environment(&too_large),
+            Err(BROWSER_ENV_INVALID)
+        );
+        assert_eq!(
+            parse_browser_environment("EMPTY='' EMPTY=second"),
+            Err(BROWSER_ENV_INVALID)
+        );
+        assert_eq!(
+            parse_browser_environment("EMPTY= QUOTED=\"\""),
+            Ok(vec!["EMPTY=".to_owned(), "QUOTED=".to_owned()])
+        );
+    }
+
+    #[test]
+    fn browser_run_keeps_explicit_values_and_native_run_keeps_names() {
+        let mut browser = App::new(Vec::new());
+        browser.face = Face::Browser;
+        browser.view = View::Run;
+        browser.run_command = "printf".to_owned();
+        browser.run_env = r"TOKEN='secret value'".to_owned();
+        assert_eq!(
+            browser.on_key(Key::Enter),
+            Effect::Run {
+                host_set: "@all".to_owned(),
+                command: vec!["printf".to_owned()],
+                cwd: None,
+                env: vec!["TOKEN=secret value".to_owned()],
+            }
+        );
+
+        let mut native = App::new(Vec::new());
+        native.view = View::Run;
+        native.run_command = "printf".to_owned();
+        native.run_env = "TOKEN".to_owned();
+        assert_eq!(
+            native.on_key(Key::Enter),
+            Effect::Run {
+                host_set: "@all".to_owned(),
+                command: vec!["printf".to_owned()],
+                cwd: None,
+                env: vec!["TOKEN".to_owned()],
+            }
+        );
+    }
+
+    #[test]
+    fn browser_environment_display_redacts_values_and_invalid_input() {
+        let visible = display_run_environment(Face::Browser, "TOKEN='secret value' MODE=fast");
+        assert_eq!(visible, "TOKEN=[redacted] MODE=[redacted]");
+        assert!(!visible.contains("secret"));
+        assert_eq!(
+            display_run_environment(Face::Browser, "TOKEN='secret"),
+            "[invalid private environment]"
+        );
+        assert_eq!(
+            display_run_environment(Face::Terminal, "TOKEN MODE"),
+            "TOKEN MODE"
+        );
+    }
+
+    #[test]
+    fn browser_environment_debug_redacts_form_and_effect_values() {
+        let mut app = App::new(Vec::new());
+        app.face = Face::Browser;
+        app.run_env = "TOKEN='secret value'".to_owned();
+        app.input = Some(Input {
+            kind: InputKind::Run(RunField::Env),
+            buffer: "TOKEN=secret value".to_owned(),
+        });
+        let debug = format!("{app:?}");
+        assert!(!debug.contains("secret"), "{debug}");
+        assert!(debug.contains("TOKEN=[redacted]"), "{debug}");
+
+        app.run_env = "raw-sentinel-secret".to_owned();
+        let debug = format!("{app:?}");
+        assert!(!debug.contains("raw-sentinel-secret"), "{debug}");
+        assert!(debug.contains("[redacted]"), "{debug}");
+
+        let input = Input {
+            kind: InputKind::SubmitText,
+            buffer: "submit-sentinel".to_owned(),
+        };
+        let debug = format!("{input:?}");
+        assert!(!debug.contains("submit-sentinel"), "{debug}");
+
+        let effect = Effect::Run {
+            host_set: "@all".to_owned(),
+            command: vec!["true".to_owned()],
+            cwd: None,
+            env: vec!["TOKEN=secret value".to_owned()],
+        };
+        let debug = format!("{effect:?}");
+        assert!(!debug.contains("secret"), "{debug}");
+        assert!(debug.contains("TOKEN=[redacted]"), "{debug}");
+
+        let effect = Effect::ConfirmRun {
+            host_set: "@all".to_owned(),
+            command: vec!["true".to_owned()],
+            cwd: None,
+            env: Vec::new(),
+            plan_token: "plan-sentinel".to_owned(),
+        };
+        let debug = format!("{effect:?}");
+        assert!(!debug.contains("plan-sentinel"), "{debug}");
+        assert!(debug.contains("[redacted]"), "{debug}");
+
+        let effect = Effect::RevokePlan {
+            token: "plan-sentinel".to_owned(),
+        };
+        let debug = format!("{effect:?}");
+        assert!(!debug.contains("plan-sentinel"), "{debug}");
+        assert!(debug.contains("[redacted]"), "{debug}");
+
+        let identity = SelectionIdentity {
+            run_form: Some((
+                "@all".to_owned(),
+                "true".to_owned(),
+                String::new(),
+                "TOKEN='secret value'".to_owned(),
+                RunField::Env,
+            )),
+            plan: Some("plan-sentinel".to_owned()),
+            ..SelectionIdentity::default()
+        };
+        let debug = format!("{identity:?}");
+        assert!(!debug.contains("secret"), "{debug}");
+        assert!(!debug.contains("plan-sentinel"), "{debug}");
+        assert!(debug.contains("TOKEN=[redacted]"), "{debug}");
+
+        let identity = SelectionIdentity {
+            run_form: Some((
+                "@all".to_owned(),
+                "true".to_owned(),
+                String::new(),
+                "raw-sentinel-secret".to_owned(),
+                RunField::Env,
+            )),
+            ..SelectionIdentity::default()
+        };
+        let debug = format!("{identity:?}");
+        assert!(!debug.contains("raw-sentinel-secret"), "{debug}");
+        assert!(debug.contains("[redacted]"), "{debug}");
+    }
+
+    #[test]
+    fn browser_environment_debug_redacts_cwd_and_inline_submit() {
+        let cwd = "cwd-private-sentinel";
+        let run = Effect::Run {
+            host_set: "@all".to_owned(),
+            command: vec!["true".to_owned()],
+            cwd: Some(cwd.to_owned()),
+            env: Vec::new(),
+        };
+        let confirm_run = Effect::ConfirmRun {
+            host_set: "@all".to_owned(),
+            command: vec!["true".to_owned()],
+            cwd: Some(cwd.to_owned()),
+            env: Vec::new(),
+            plan_token: "plan-private-sentinel".to_owned(),
+        };
+        let confirm_submit = Effect::Confirm {
+            plan: "submit 3 jobs".to_owned(),
+            then: Box::new(Effect::Submit {
+                manifest: "[env]\nTOKEN='submit-private-sentinel'".to_owned(),
+                token: "submission-token-sentinel".to_owned(),
+                on: None,
+                plan: false,
+            }),
+        };
+        let input = Input {
+            kind: InputKind::Run(RunField::Cwd),
+            buffer: cwd.to_owned(),
+        };
+        let mut app = App::new(Vec::new());
+        app.face = Face::Browser;
+        app.view = View::Run;
+        app.run_cwd = cwd.to_owned();
+        app.input = Some(input.clone());
+        let ticket = app.begin_request(RequestKind::Action, true);
+        for debug in [
+            format!("{run:?}"),
+            format!("{confirm_run:?}"),
+            format!("{confirm_submit:?}"),
+            format!("{input:?}"),
+            format!("{ticket:?}"),
+            format!("{app:?}"),
+        ] {
+            for private in [
+                cwd,
+                "plan-private-sentinel",
+                "submit-private-sentinel",
+                "submission-token-sentinel",
+            ] {
+                assert!(!debug.contains(private), "{debug}");
+            }
+        }
+    }
+
+    #[test]
+    fn clearing_private_run_state_drops_replay_and_input_copies() {
+        let mut app = App::new(Vec::new());
+        app.run_cwd = "/private".to_owned();
+        app.run_env = "TOKEN=secret".to_owned();
+        app.last_run_cwd = Some("/private".to_owned());
+        app.last_run_env = vec!["TOKEN=secret".to_owned()];
+        app.input = Some(Input {
+            kind: InputKind::Run(RunField::Env),
+            buffer: "TOKEN=secret".to_owned(),
+        });
+        app.clear_private_run_state();
+        assert!(app.run_cwd.is_empty());
+        assert!(app.run_env.is_empty());
+        assert!(app.last_run_cwd.is_none());
+        assert!(app.last_run_env.is_empty());
+        assert!(app.input.is_none());
+    }
+
+    #[test]
+    fn clearing_stale_run_form_preserves_submit_input_and_fences() {
+        let mut app = App::new(Vec::new());
+        app.view = View::Jobs;
+        app.overlay = Overlay::Submit;
+        app.run_env = "TOKEN=old".to_owned();
+        app.submit_text = "new draft".to_owned();
+        app.submit_token = "new token".to_owned();
+        let input = Input {
+            kind: InputKind::SubmitText,
+            buffer: "new editor text".to_owned(),
+        };
+        app.input = Some(input.clone());
+        let ticket = app.begin_request(RequestKind::Action, false);
+
+        assert!(app.clear_private_run_form_if_matches("", "TOKEN=old", Some(&input)));
+
+        assert!(app.run_env.is_empty());
+        assert_eq!(app.input, Some(input.clone()));
+        for selection in [
+            &app.request_state
+                .active
+                .get(&RequestKind::Action)
+                .unwrap()
+                .selection,
+            app.request_state.last_selection.as_ref().unwrap(),
+        ] {
+            assert_eq!(selection.submit_text, "new draft");
+            assert_eq!(selection.input, Some(input.clone()));
+            assert_eq!(selection.submit_form.as_ref().unwrap().1, "new token");
+        }
+        assert_eq!(
+            app.request_state
+                .active
+                .get(&RequestKind::Action)
+                .unwrap()
+                .id,
+            ticket.id
+        );
+    }
+
+    #[test]
+    fn clearing_private_run_state_scrubs_request_fences_without_resetting_identity() {
+        let mut app = App::new(Vec::new());
+        app.view = View::Run;
+        app.run_cwd = "/private".to_owned();
+        app.run_env = "TOKEN=secret".to_owned();
+        app.input = Some(Input {
+            kind: InputKind::Run(RunField::Env),
+            buffer: "TOKEN=secret".to_owned(),
+        });
+        let ticket = app.begin_request(RequestKind::Action, true);
+        let selection_generation = app.request_state.selection_generation();
+        let mutation_generation = app.request_state.mutation_generation();
+
+        app.clear_private_run_state();
+
+        let active = app
+            .request_state
+            .active
+            .get(&RequestKind::Action)
+            .expect("the request identity remains active");
+        for selection in [
+            &active.selection,
+            app.request_state
+                .last_selection
+                .as_ref()
+                .expect("the last selection remains fenced"),
+        ] {
+            assert!(selection
+                .run_form
+                .as_ref()
+                .is_some_and(|form| { form.2.is_empty() && form.3.is_empty() }));
+            assert!(selection.input.is_none());
+        }
+        assert_eq!(active.id, ticket.id);
+        assert_eq!(active.selection_generation, ticket.selection_generation);
+        assert_eq!(
+            app.request_state.selection_generation(),
+            selection_generation
+        );
+        assert_eq!(app.request_state.mutation_generation(), mutation_generation);
     }
 
     /// `W` asks before it sends, whatever the host count.
@@ -5299,7 +6400,15 @@ mod tests {
         assert_eq!(
             parse("resume sweep").unwrap(),
             Effect::Resume {
-                manifest: "sweep".to_owned()
+                manifest: "sweep".to_owned(),
+                on: None,
+            }
+        );
+        assert_eq!(
+            parse("resume sweep --on @work").unwrap(),
+            Effect::Resume {
+                manifest: "sweep".to_owned(),
+                on: Some("@work".to_owned()),
             }
         );
 
@@ -5322,6 +6431,11 @@ mod tests {
         assert!(parse("frobnicate").is_err());
         assert!(parse("run --on @work").is_err(), "no command after --");
         assert!(parse("shell").is_err(), "no host");
+        assert!(
+            parse("resume sweep --on").is_err(),
+            "missing narrowing value"
+        );
+        assert!(parse("resume sweep --on @work --unknown").is_err());
     }
 
     /// An approved confirmation authorises exactly one effect.
@@ -5695,7 +6809,8 @@ mod tests {
         assert_eq!(
             *then,
             Effect::Resume {
-                manifest: "sweep".to_owned()
+                manifest: "sweep".to_owned(),
+                on: None,
             }
         );
     }
@@ -6155,5 +7270,62 @@ mod tests {
             !body.iter().any(|row| row.starts_with("events")),
             "{body:?}"
         );
+    }
+
+    #[test]
+    fn a_job_detail_keeps_diagnostics_additive_and_scrollable() {
+        let context =
+            spacedeck::job_diagnostics::TelemetryContext::unavailable("native", "ring unavailable");
+        let mut app = App::new(Vec::new());
+        let detail = JobDetail {
+            id: "sd-01JDIAGNOSTICDETAIL000000000".to_owned(),
+            host: "h1".to_owned(),
+            status: "exited:17".to_owned(),
+            telemetry_context: Some(context),
+            stderr_tail: Some("first\nsecond\n".to_owned()),
+            stderr_tail_truncated: true,
+            ..JobDetail::default()
+        };
+        app.show_job_detail(&detail);
+        let Overlay::Detail { body, .. } = &app.overlay else {
+            panic!(
+                "diagnostic job detail is a detail overlay: {:?}",
+                app.overlay
+            );
+        };
+        assert_eq!(body[1], "status      exited:17");
+        assert!(body.iter().any(|line| line.contains("ring unavailable")));
+        assert!(body.iter().any(|line| line == "stderr tail"));
+        assert!(body.iter().any(|line| line == "  first"));
+        assert!(body.iter().any(|line| line == "stderr tail truncated"));
+        assert_eq!(detail.status, "exited:17");
+    }
+
+    #[test]
+    fn a_job_detail_distinguishes_unavailable_and_empty_stderr_tail() {
+        let mut app = App::new(Vec::new());
+        let unavailable = JobDetail {
+            id: "sd-01JDIAGNOSTICEMPTY0000000000".to_owned(),
+            host: "h1".to_owned(),
+            status: "exited:0".to_owned(),
+            ..JobDetail::default()
+        };
+        app.show_job_detail(&unavailable);
+        let Overlay::Detail { body, .. } = &app.overlay else {
+            panic!(
+                "unavailable stderr detail is a detail overlay: {:?}",
+                app.overlay
+            );
+        };
+        assert!(!body.iter().any(|line| line == "stderr tail"));
+
+        let mut empty = unavailable;
+        empty.stderr_tail = Some(String::new());
+        app.show_job_detail(&empty);
+        let Overlay::Detail { body, .. } = &app.overlay else {
+            panic!("empty stderr detail is a detail overlay: {:?}", app.overlay);
+        };
+        assert!(body.iter().any(|line| line == "stderr tail"));
+        assert!(body.iter().any(|line| line == "  (empty)"));
     }
 }

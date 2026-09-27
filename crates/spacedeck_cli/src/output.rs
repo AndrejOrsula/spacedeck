@@ -3,11 +3,11 @@
 
 use spacedeck::capability::{HostCapabilities, JobSupport};
 use spacedeck::contract::{
-    fold_results, ErrorCode, HostResult, HostStatus, Stream, StreamEvent, Summary as ResultSummary,
-    SCHEMA,
+    fold_results, Envelope, ErrorCode, HostResult, HostStatus, Stream, StreamEvent,
+    Summary as ResultSummary, SCHEMA,
 };
 use spacedeck::doctor::{worst, Check, Verdict};
-use spacedeck::telemetry::HostSample;
+use spacedeck::telemetry::{GpuMemoryStatus, GpuSample, HostSample};
 use spacedeck::{Config, Host, Inventory};
 
 /// One machine-readable record from `logs` or `tail`.
@@ -294,6 +294,44 @@ pub fn human(results: &[HostResult], no_fold: bool) {
     );
 }
 
+/// Prints ping's answer rows separately from run's payload renderer.
+///
+/// Ping has no payload stream to protect: an unreachable host and its reason
+/// are the query answer, so both belong on stdout. The summary remains
+/// narration on stderr. Machine mode uses the same envelope bytes as the
+/// generic report path.
+pub fn ping(json: bool, results: &[HostResult]) {
+    if json {
+        let envelope = Envelope::new("ping", results.to_vec());
+        match serde_json::to_string(&envelope) {
+            Ok(text) => println!("{text}"),
+            Err(error) => eprintln!("spacedeck: could not serialise the result: {error}"),
+        }
+        return;
+    }
+
+    for result in results {
+        let (output, diagnostics) = one_host_lines(&result.host, result);
+        for line in output {
+            println!("{line}");
+        }
+        if result.status == HostStatus::Unreachable {
+            for line in diagnostics {
+                println!("{line}");
+            }
+        } else {
+            for line in diagnostics {
+                eprintln!("{line}");
+            }
+        }
+    }
+    let summary = ResultSummary::of(results);
+    eprintln!(
+        "{} host(s): {} ok, {} failed, {} unreachable",
+        summary.total, summary.ok, summary.failed, summary.unreachable
+    );
+}
+
 /// `run --diff`: the majority answer named, every other answer as a diff.
 ///
 /// Only hosts that ran take part, as in [`human`]; an unreachable host has no
@@ -420,7 +458,7 @@ pub fn idle_counted(
     }
     if !any {
         let sampled = rows.iter().filter(|r| r.samples > 0).count();
-        eprintln!(
+        println!(
             "no idle GPU in the window: {sampled} of {} host(s) have samples in it",
             rows.len()
         );
@@ -740,6 +778,16 @@ pub fn check(
         .filter(|h| h.peer_addr.is_none() && !h.is_no_exec())
         .map(|h| h.name.as_str())
         .collect();
+    let missing_local_peer: Vec<&str> = hosts
+        .iter()
+        .filter(|h| h.local && h.peer_addr.is_none() && !h.is_no_exec())
+        .map(|h| h.name.as_str())
+        .collect();
+    let missing_remote_peer: Vec<&str> = hosts
+        .iter()
+        .filter(|h| !h.local && h.peer_addr.is_none() && !h.is_no_exec())
+        .map(|h| h.name.as_str())
+        .collect();
 
     let checks = check_findings(config, inventory, probed, &missing_peer, no_probe);
     let verdict = worst(&checks);
@@ -757,6 +805,8 @@ pub fn check(
                 "total_slots": total_slots,
                 "groups": groups,
                 "hosts_without_peer_addr": missing_peer,
+                "local_hosts_without_peer_addr": missing_local_peer,
+                "remote_hosts_without_peer_addr": missing_remote_peer,
             },
             "limits": config.limits,
             "probed": probed,
@@ -791,23 +841,7 @@ pub fn check(
             hosts.len()
         );
     }
-    if !missing_peer.is_empty() {
-        println!(
-            "\nnote: {} host(s) have no peer_addr, so gang rendezvous would fall back to addr: {}",
-            missing_peer.len(),
-            // Folded as `run` folds hosts: 150 imported nodes were one
-            // unbroken line in lexicographic order, `node1, node10, node100`.
-            spacedeck::contract::fold_hosts(
-                &missing_peer
-                    .iter()
-                    .map(|h| (*h).to_owned())
-                    .collect::<Vec<_>>()
-            )
-        );
-        println!(
-            "      addr says how this client connects; peers may need a different route entirely."
-        );
-    }
+    report_missing_peer_addresses(&missing_remote_peer, &missing_local_peer);
 
     report_env_passthrough(config);
 
@@ -817,8 +851,10 @@ pub fn check(
     for (host, note) in addr_port_mistakes(inventory) {
         println!("\nerror: {host}: {note}");
     }
-    for note in unreadable_includes() {
-        println!("\nwarning: {note}");
+    if inventory.hosts().iter().any(|host| !host.local) {
+        for note in unreadable_includes() {
+            println!("\nwarning: {note}");
+        }
     }
     report_addr_drift(inventory);
     if let Some(finding) = telemetry_deadline_finding(config, inventory) {
@@ -827,11 +863,47 @@ pub fn check(
 
     if probed.is_empty() {
         println!("\ncapabilities: not probed (--no-probe). Job support is unknown until they are.");
+        println!("state roots: unknown until capabilities are probed.");
         return verdict;
     }
 
     report_capabilities(inventory, probed);
+    if let Some(finding) = alias_root_finding(inventory, probed) {
+        println!("\n{}: {}", finding.verdict, finding.detail);
+    }
     verdict
+}
+
+fn report_missing_peer_addresses(missing_remote_peer: &[&str], missing_local_peer: &[&str]) {
+    if !missing_remote_peer.is_empty() {
+        println!(
+            "\nnote: {} host(s) have no peer_addr, so gang rendezvous would fall back to addr: {}",
+            missing_remote_peer.len(),
+            // Folded as `run` folds hosts: 150 imported nodes were one
+            // unbroken line in lexicographic order, `node1, node10, node100`.
+            spacedeck::contract::fold_hosts(
+                &missing_remote_peer
+                    .iter()
+                    .map(|h| (*h).to_owned())
+                    .collect::<Vec<_>>()
+            )
+        );
+        println!(
+            "      addr says how this client connects; peers may need a different route entirely."
+        );
+    }
+    if !missing_local_peer.is_empty() {
+        println!(
+            "\nnote: {} local host(s) have no peer_addr; gang peers require an explicit peer_addr: {}",
+            missing_local_peer.len(),
+            spacedeck::contract::fold_hosts(
+                &missing_local_peer
+                    .iter()
+                    .map(|h| (*h).to_owned())
+                    .collect::<Vec<_>>()
+            )
+        );
+    }
 }
 
 /// Every finding `check` prints, as a verdict each: the report's exit code
@@ -855,26 +927,48 @@ fn check_findings(
             ),
         ));
     }
+    let missing_local_peer = missing_peer
+        .iter()
+        .filter(|name| inventory.get(name).is_some_and(|host| host.local))
+        .count();
+    let missing_remote_peer = missing_peer.len().saturating_sub(missing_local_peer);
     if !missing_peer.is_empty() {
         // A note, not a warning, as the text has always said: `peer_addr` is
-        // optional and the fallback to `addr` is the documented behaviour, so
-        // an ordinary inventory must not exit 1 for lacking it.
-        checks.push(Check::ok(
-            "peer_addr",
+        // optional for SSH hosts, while local gang peers need an explicit
+        // route. Either way, merely not using gangs must not exit 1.
+        let detail = if missing_local_peer > 0 && missing_remote_peer > 0 {
             format!(
-                "{} host(s) have no peer_addr; gang rendezvous falls back to addr",
-                missing_peer.len()
-            ),
-        ));
+                "{missing_remote_peer} SSH host(s) fall back to addr; {missing_local_peer} local host(s) require an explicit peer_addr"
+            )
+        } else if missing_local_peer > 0 {
+            format!(
+                "{missing_local_peer} local host(s) have no peer_addr; local gang peers require an explicit peer_addr"
+            )
+        } else {
+            format!(
+                "{missing_remote_peer} SSH host(s) have no peer_addr; gang rendezvous falls back to addr"
+            )
+        };
+        checks.push(Check::ok("peer_addr", detail));
     }
     for (host, note) in addr_port_mistakes(inventory) {
         checks.push(Check::fail(&format!("addr {host}"), note));
     }
-    for note in unreadable_includes() {
-        checks.push(Check::warn("ssh include", note));
+    if inventory.hosts().iter().any(|host| !host.local) {
+        for note in unreadable_includes() {
+            checks.push(Check::warn("ssh include", note));
+        }
     }
     for (host, note) in addr_drifts(inventory) {
         checks.push(Check::warn(&format!("addr {host}"), note));
+    }
+    if no_probe {
+        checks.push(Check::ok(
+            "state roots",
+            "not probed (`--no-probe`); alias consistency is unknown",
+        ));
+    } else {
+        checks.extend(alias_root_finding(inventory, probed));
     }
     checks.extend(telemetry_deadline_finding(config, inventory));
     if no_probe {
@@ -896,12 +990,86 @@ fn check_findings(
     checks
 }
 
+/// Compares host-scoped state roots for aliases that measured the same target.
+///
+/// A probe-free or partially answered check stays unknown after all successful
+/// machine-ID facts have been compared; it never manufactures a clean answer
+/// from inventory aliases alone. A measured conflict remains a failure even
+/// when another alias is unanswered.
+fn alias_root_finding(inventory: &Inventory, probed: &[HostCapabilities]) -> Option<Check> {
+    if probed.is_empty() {
+        return None;
+    }
+    let expected = inventory
+        .hosts()
+        .iter()
+        .filter(|host| !host.is_no_exec())
+        .count();
+    let measured: Vec<_> = inventory
+        .hosts()
+        .iter()
+        .filter(|host| !host.is_no_exec())
+        .filter_map(|host| {
+            probed
+                .iter()
+                .find(|entry| entry.host == host.name && entry.capabilities.is_some())
+                .map(|entry| (host, entry))
+        })
+        .collect();
+    let measured_count = measured.len();
+
+    // Validate every usable machine-id fact before deciding that an answer is
+    // merely incomplete. A third alias can be unreachable while two measured
+    // aliases already prove that their derived roots conflict.
+    let known: Vec<_> = measured
+        .iter()
+        .filter_map(|(host, entry)| {
+            let capabilities = entry.capabilities.as_ref()?;
+            capabilities
+                .machine_id
+                .as_deref()
+                .filter(|machine_id| !machine_id.trim().is_empty())
+                .map(|_| (*host, capabilities))
+        })
+        .collect();
+    if let Err(error) = spacedeck::alias_root::validate_alias_roots(known) {
+        return Some(Check::fail("state roots", error.to_string()));
+    }
+
+    if let Some((host, _)) = measured.iter().find(|(_, entry)| {
+        entry
+            .capabilities
+            .as_ref()
+            .and_then(|capabilities| capabilities.machine_id.as_deref())
+            .is_none_or(|machine_id| machine_id.trim().is_empty())
+    }) {
+        return Some(Check::ok(
+            "state roots",
+            format!("unknown: {:?} has no measured machine id", host.name),
+        ));
+    }
+    if measured_count < expected {
+        Some(Check::ok(
+            "state roots",
+            "unknown until every eligible host answers a capability probe",
+        ))
+    } else {
+        Some(Check::ok(
+            "state roots",
+            "measured aliases derive consistent roots",
+        ))
+    }
+}
+
 /// Whether `defaults.telemetry_timeout` can hold a cold connection, with
 /// the hosts `~/.ssh/config` sends through a `ProxyJump` doubling the floor.
 ///
 /// An unreadable SSH configuration names no jump, as for `addr_drifts`: the
 /// direct floor still applies.
 fn telemetry_deadline_finding(config: &Config, inventory: &Inventory) -> Option<Check> {
+    if inventory.hosts().iter().all(|host| host.local) {
+        return None;
+    }
     let path = crate::config_file::default_ssh_config();
     let ssh = crate::config_file::load_ssh_config(&path).unwrap_or_default();
     spacedeck::doctor::telemetry_deadline_check(
@@ -914,6 +1082,7 @@ fn telemetry_deadline_finding(config: &Config, inventory: &Inventory) -> Option<
 fn jumped_hosts(hosts: &[spacedeck::Host], ssh: &spacedeck::ssh::SshConfigFile) -> Vec<String> {
     hosts
         .iter()
+        .filter(|host| !host.local)
         .filter(|host| ssh.resolve(&host.addr, "").proxy_jump.is_some())
         .map(|host| host.name.clone())
         .collect()
@@ -928,6 +1097,7 @@ fn addr_drifts(inventory: &Inventory) -> Vec<(String, String)> {
     inventory
         .hosts()
         .iter()
+        .filter(|host| !host.local)
         .filter(|host| addr_port(&host.addr).is_none())
         .filter_map(|host| addr_drift(host, &ssh).map(|note| (host.name.clone(), note)))
         .collect()
@@ -957,6 +1127,7 @@ fn addr_port_mistakes(inventory: &Inventory) -> Vec<(String, String)> {
     inventory
         .hosts()
         .iter()
+        .filter(|host| !host.local)
         .filter_map(|host| {
             let (name, port) = addr_port(&host.addr)?;
             Some((
@@ -1352,9 +1523,13 @@ pub fn empty_sweep(swept: Sweep) {
 /// is known immediately and only its contents are waiting on the network.
 pub fn print_header(gpus_only: bool) {
     if gpus_only {
-        println!("HOST           #   GPU                            MEMORY   UTIL  TEMP  PROCS");
+        println!(
+            "HOST           #   GPU                            MEMORY   UTIL  TEMP  SLOTS(E/C)  RECOVERY   PROCS"
+        );
     } else {
-        println!("HOST           REACH            LOAD    MEM  DISKFREE  SLOTS  GPU");
+        println!(
+            "HOST           REACH            LOAD    MEM  DISKFREE  SLOTS(E/C)  RECOVERY   GPU"
+        );
     }
 }
 
@@ -1378,6 +1553,106 @@ fn print_gpu_processes(s: &HostSample, index: u32) {
     }
 }
 
+/// Formats one card's memory cell without turning an unavailable measurement
+/// into a partial-looking numeric pair.
+fn gpu_memory_cell(gpu: &GpuSample) -> String {
+    match gpu.memory_status() {
+        GpuMemoryStatus::Supported => match (gpu.memory_used_mb, gpu.memory_total_mb) {
+            (Some(used), Some(total)) => format!("{used:>4}/{total:<5}"),
+            // Keep this boundary defensive if a malformed value is ever
+            // assembled outside the parser or decoded from a future wire.
+            _ => "unknown".to_owned(),
+        },
+        GpuMemoryStatus::Unsupported => "n/a".to_owned(),
+        GpuMemoryStatus::Unknown => "unknown".to_owned(),
+    }
+}
+
+/// The aggregate recovery state as a stable human label.
+///
+/// The policy is core-owned; the CLI only projects the already-classified
+/// state. Serialising the enum here keeps its wire spelling (`healthy`,
+/// `unhealthy`, `unsupported`, `unknown`) aligned with JSON while the fallback
+/// keeps old or future enum implementations readable.
+fn recovery_state_label(sample: &HostSample) -> String {
+    let Some(policy) = sample.capacity_policy.as_ref() else {
+        return "unobserved".to_owned();
+    };
+    serde_json::to_value(policy.recovery.state)
+        .ok()
+        .and_then(|value| value.as_str().map(ToOwned::to_owned))
+        .unwrap_or_else(|| format!("{:?}", &policy.recovery.state).to_ascii_lowercase())
+}
+
+/// The slot count to show in a capacity face.
+///
+/// `HostSample::slots` remains the configured value for compatibility. Once a
+/// policy is present, show effective/configured together so a suppressed
+/// GPU-derived capacity cannot be mistaken for an inventory edit.
+fn capacity_slot_label(sample: &HostSample) -> String {
+    sample.capacity_policy.as_ref().map_or_else(
+        || sample.slots.to_string(),
+        |policy| format!("{}/{}", policy.effective, policy.configured),
+    )
+}
+
+/// Policy diagnostics that a human table must keep reachable.
+///
+/// An explicit override can leave the numeric effective capacity unchanged and
+/// still needs its warning. Unknown recovery carries a separate error when the
+/// bounded probe could not classify its output; keep that evidence beside the
+/// state instead of collapsing it into `unhealthy`.
+fn capacity_diagnostic(sample: &HostSample) -> Option<String> {
+    let policy = sample.capacity_policy.as_ref()?;
+    let mut notes = Vec::new();
+    if let Some(warning) = policy.warning.as_deref() {
+        notes.push(format!("warning: {warning}"));
+    }
+    if let Some(error) = policy.recovery.error.as_deref() {
+        notes.push(format!(
+            "recovery {}: {error}",
+            recovery_state_label(sample)
+        ));
+    }
+    let reasons: Vec<&str> = policy
+        .recovery
+        .cards
+        .iter()
+        .flat_map(|card| card.reasons.iter().map(String::as_str))
+        .collect();
+    if !reasons.is_empty() {
+        notes.push(format!(
+            "recovery {} detail: {}",
+            recovery_state_label(sample),
+            reasons.join(", ")
+        ));
+    }
+    (!notes.is_empty()).then(|| notes.join("; "))
+}
+
+/// Prints one policy diagnostic under a host row.
+fn print_capacity_diagnostic(sample: &HostSample) {
+    if let Some(note) = capacity_diagnostic(sample) {
+        println!("                 {note}");
+    }
+}
+
+/// Renders one GPU row in the human `gpus` table.
+fn gpu_row(s: &HostSample, gpu: &GpuSample) -> String {
+    format!(
+        "{:<14} {:<3} {:<26} {:>10} {:>5}% {:>4}C  {:>5}  {:<10}  {}",
+        s.host,
+        gpu.index,
+        truncate(&gpu.name, 26),
+        gpu_memory_cell(gpu),
+        gpu.utilization_pct,
+        gpu.temperature_c,
+        capacity_slot_label(s),
+        recovery_state_label(s),
+        s.gpu_processes
+    )
+}
+
 /// One host's row, in either view.
 ///
 /// Every column is a fixed width, which is what makes streaming safe: no row
@@ -1399,24 +1674,12 @@ pub fn print_row(s: &HostSample, view: View) {
 
     if gpus_only {
         for gpu in &s.gpus {
-            // A unified-memory part reports no figures of its own; `?` says
-            // the driver did not answer, where `0` would say it did.
-            let figure = |mb: Option<u64>| mb.map_or_else(|| "?".to_owned(), |v| v.to_string());
-            println!(
-                "{:<14} {:<3} {:<26} {:>4}/{:<5} {:>5}% {:>4}C  {}",
-                s.host,
-                gpu.index,
-                truncate(&gpu.name, 26),
-                figure(gpu.memory_used_mb),
-                figure(gpu.memory_total_mb),
-                gpu.utilization_pct,
-                gpu.temperature_c,
-                s.gpu_processes
-            );
+            println!("{}", gpu_row(s, gpu));
             if view.procs {
                 print_gpu_processes(s, gpu.index);
             }
         }
+        print_capacity_diagnostic(s);
         return;
     }
 
@@ -1445,9 +1708,16 @@ pub fn print_row(s: &HostSample, view: View) {
         String::new()
     };
     println!(
-        "{:<14} {:<12} {:>8} {:>6} {:>9} {:>6}  {gpu}{age}",
-        s.host, "ok", load, mem, disk, s.slots
+        "{:<14} {:<12} {:>8} {:>6} {:>9} {:>6}  {:<10}  {gpu}{age}",
+        s.host,
+        "ok",
+        load,
+        mem,
+        disk,
+        capacity_slot_label(s),
+        recovery_state_label(s)
     );
+    print_capacity_diagnostic(s);
 }
 
 fn truncate(text: &str, width: usize) -> String {
@@ -1533,7 +1803,10 @@ pub fn host_sets(json: bool, inventory: &Inventory) {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::{inventory_drift, one_host_lines, JobStatusForOutput, LogEvent};
+    use spacedeck::capability::{Capabilities, HostCapabilities};
     use spacedeck::contract::{HostResult, HostStatus, Stream, Summary};
+    use spacedeck::doctor::Verdict;
+    use spacedeck::telemetry::{GpuSample, HostSample};
 
     fn result(stdout: &str, stderr: &str, error: Option<&str>) -> HostResult {
         HostResult {
@@ -1575,6 +1848,46 @@ mod tests {
         noisy.status = HostStatus::Failed;
         noisy.exit = Some(127);
         assert!(super::silent_failures(&[noisy]).is_empty());
+    }
+
+    fn capability_probe(host: &str, machine_id: Option<&str>) -> HostCapabilities {
+        let mut capabilities = Capabilities::parse("uname=Linux x86_64\nhome=/home/user\n");
+        capabilities.machine_id = machine_id.map(ToOwned::to_owned);
+        HostCapabilities {
+            host: host.to_owned(),
+            capabilities: Some(capabilities),
+            jobs: None,
+            warnings: Vec::new(),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn alias_root_conflict_wins_over_an_unanswered_host() {
+        let (_, inventory) = spacedeck::Inventory::from_toml(
+            "[hosts.a]\naddr = \"a\"\nstate_root = \"/scratch/a\"\n\
+             [hosts.b]\naddr = \"b\"\nstate_root = \"/scratch/b\"\n\
+             [hosts.c]\naddr = \"c\"\n",
+        )
+        .unwrap();
+        let probes = vec![
+            capability_probe("a", Some("machine-a")),
+            capability_probe("b", Some("machine-a")),
+        ];
+
+        let finding = super::alias_root_finding(&inventory, &probes).unwrap();
+        assert_eq!(finding.verdict, Verdict::Fail);
+        assert!(finding.detail.contains("differing derived state roots"));
+    }
+
+    #[test]
+    fn missing_machine_id_stays_unknown_after_known_roots_are_checked() {
+        let (_, inventory) = spacedeck::Inventory::from_toml("[hosts.a]\naddr = \"a\"\n").unwrap();
+        let finding =
+            super::alias_root_finding(&inventory, &[capability_probe("a", None)]).unwrap();
+
+        assert_eq!(finding.verdict, Verdict::Ok);
+        assert!(finding.detail.contains("no measured machine id"));
     }
 
     #[test]
@@ -1765,14 +2078,135 @@ mod tests {
         assert_eq!(err, vec!["h: no answer".to_owned()]);
     }
 
+    fn gpu_fixture(row: &str) -> HostSample {
+        HostSample::parse(&host(1, 1), &format!("gpu={row}\ngpu_procs=0\n"))
+    }
+
+    #[test]
+    fn gpu_memory_human_rows_keep_numeric_format_and_json_status() {
+        let numeric = gpu_fixture("0, NVIDIA RTX, 24564, 7242, 38, 52");
+        let gpu = &numeric.gpus[0];
+        assert_eq!(super::gpu_memory_cell(gpu), "7242/24564");
+        assert!(super::gpu_row(&numeric, gpu).contains("7242/24564"));
+        let numeric_json = serde_json::to_value(&numeric).unwrap();
+        assert_eq!(numeric_json["gpus"][0]["memory"], "supported");
+
+        // The old formatter padded each side of the slash independently.
+        let short = gpu_fixture("0, NVIDIA RTX, 2, 1, 0, 30");
+        assert_eq!(super::gpu_memory_cell(&short.gpus[0]), "   1/2    ");
+
+        let gb10 = gpu_fixture("0, NVIDIA GB10, [N/A], [N/A], 0, 28");
+        let gb10_row = super::gpu_row(&gb10, &gb10.gpus[0]);
+        assert!(gb10_row.contains("n/a"), "{gb10_row}");
+        assert!(!gb10_row.contains("[N/A]"), "{gb10_row}");
+        let gb10_json = serde_json::to_value(&gb10).unwrap();
+        assert_eq!(gb10_json["gpus"][0]["memory"], "unsupported");
+    }
+
+    #[test]
+    fn gpu_memory_garbled_and_mixed_rows_are_unknown_without_partial_numbers() {
+        for row in [
+            "0, NVIDIA RTX, broken, 512, 0, 30",
+            "0, NVIDIA RTX, [N/A], 512, 0, 30",
+        ] {
+            let sample = gpu_fixture(row);
+            let rendered = super::gpu_row(&sample, &sample.gpus[0]);
+            assert!(rendered.contains("unknown"), "{rendered}");
+            assert!(
+                !rendered.contains("512"),
+                "partial memory leaked: {rendered}"
+            );
+            let json = serde_json::to_value(&sample).unwrap();
+            assert_eq!(json["gpus"][0]["memory"], "unknown");
+            assert_eq!(json["gpus"][0]["memory_used_mb"], 512);
+        }
+    }
+
+    #[test]
+    fn old_gpu_wire_status_is_supported_only_for_two_numeric_cells() {
+        let numeric = gpu_fixture("0, NVIDIA RTX, 24564, 7242, 38, 52");
+        let mut old_wire = serde_json::to_value(&numeric.gpus[0]).unwrap();
+        old_wire
+            .as_object_mut()
+            .expect("GPU JSON object")
+            .remove("memory");
+        let old_gpu: GpuSample = serde_json::from_value(old_wire).unwrap();
+        assert_eq!(super::gpu_memory_cell(&old_gpu), "7242/24564");
+
+        let partial = gpu_fixture("0, NVIDIA RTX, broken, 512, 0, 30");
+        let mut old_partial = serde_json::to_value(&partial.gpus[0]).unwrap();
+        old_partial
+            .as_object_mut()
+            .expect("GPU JSON object")
+            .remove("memory");
+        let old_partial: GpuSample = serde_json::from_value(old_partial).unwrap();
+        assert_eq!(super::gpu_memory_cell(&old_partial), "unknown");
+    }
+
+    #[test]
+    fn capacity_policy_projection_keeps_effective_slots_and_explicit_warning() {
+        let mut sample = gpu_fixture("0, NVIDIA RTX, 24564, 7242, 38, 52");
+        sample.capacity_policy = Some(Box::new(spacedeck::recovery::CapacityPolicy {
+            configured: 1,
+            effective: 1,
+            recovery: spacedeck::recovery::GpuRecovery {
+                state: spacedeck::recovery::RecoveryState::Unhealthy,
+                cards: Vec::new(),
+                error: None,
+            },
+            warning: Some("explicit slots remain configured".to_owned()),
+        }));
+
+        assert_eq!(super::capacity_slot_label(&sample), "1/1");
+        assert_eq!(super::recovery_state_label(&sample), "unhealthy");
+        assert_eq!(
+            super::capacity_diagnostic(&sample).as_deref(),
+            Some("warning: explicit slots remain configured")
+        );
+        let json = serde_json::to_value(&sample).unwrap();
+        assert_eq!(json["capacity_policy"]["configured"], 1);
+        assert_eq!(json["capacity_policy"]["effective"], 1);
+        assert_eq!(json["capacity_policy"]["recovery"]["state"], "unhealthy");
+    }
+
+    #[test]
+    fn unknown_capacity_diagnostic_is_not_hidden_by_normal_capacity() {
+        let mut sample = gpu_fixture("0, NVIDIA RTX, 24564, 7242, 38, 52");
+        sample.capacity_policy = Some(Box::new(spacedeck::recovery::CapacityPolicy {
+            configured: 1,
+            effective: 1,
+            recovery: spacedeck::recovery::GpuRecovery {
+                state: spacedeck::recovery::RecoveryState::Unknown,
+                cards: vec![spacedeck::recovery::RecoveryCard {
+                    id: "GPU-0".to_owned(),
+                    state: spacedeck::recovery::RecoveryState::Unknown,
+                    reasons: vec!["remapped_rows.pending was unknown".to_owned()],
+                }],
+                error: Some("recovery CSV output was malformed".to_owned()),
+            },
+            warning: None,
+        }));
+
+        assert_eq!(super::capacity_slot_label(&sample), "1/1");
+        let diagnostic = super::capacity_diagnostic(&sample).unwrap();
+        assert!(diagnostic.contains("recovery unknown"), "{diagnostic}");
+        assert!(diagnostic.contains("malformed"), "{diagnostic}");
+        assert!(
+            diagnostic.contains("remapped_rows.pending was unknown"),
+            "{diagnostic}"
+        );
+    }
+
     fn host(gpus: u32, slots: u32) -> spacedeck::Host {
         spacedeck::Host {
             name: "h".to_owned(),
             addr: "h".to_owned(),
+            local: false,
             peer_addr: None,
             tags: Vec::new(),
             gpus,
             slots,
+            slots_explicit: slots != if gpus > 0 { gpus } else { 1 },
             strict_gpu: false,
             path: None,
             state_root: None,

@@ -21,7 +21,16 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "system")]
 use sha2::{Digest as _, Sha256};
 
-use crate::telemetry::HostSample;
+use crate::telemetry::{GpuProcess, HostSample};
+
+/// Maximum process records retained in one new ring point.
+pub const MAX_POINT_PROCESSES: usize = 8;
+/// Maximum UTF-8 bytes retained for a process command observation.
+pub const MAX_PROCESS_COMMAND_BYTES: usize = 256;
+/// Maximum UTF-8 bytes retained for a process user observation.
+pub const MAX_PROCESS_USER_BYTES: usize = 128;
+/// Maximum UTF-8 bytes retained for the sampler writer label.
+pub const MAX_SAMPLED_BY_BYTES: usize = 32;
 
 /// One GPU at one moment, as much as the ring keeps of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +65,25 @@ pub struct Point {
     /// GPU compute processes, spacedeck's or not.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub gpu_procs: usize,
+    /// The client that wrote this point, when a newer writer supplied one.
+    ///
+    /// Old rows omit the field and therefore have unknown provenance.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_sampled_by"
+    )]
+    pub sampled_by: Option<String>,
+    /// Bounded process details observed with this point.
+    ///
+    /// This is deliberately optional so rows written before process detail
+    /// existed retain their original meaning.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_processes"
+    )]
+    pub processes: Option<Vec<GpuProcess>>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -82,6 +110,15 @@ impl Point {
                 })
                 .collect(),
             gpu_procs: sample.gpu_processes,
+            sampled_by: None,
+            processes: (sample.gpu_processes > 0 || !sample.processes.is_empty()).then(|| {
+                sample
+                    .processes
+                    .iter()
+                    .take(MAX_POINT_PROCESSES)
+                    .map(bounded_process)
+                    .collect()
+            }),
         }
     }
 
@@ -100,6 +137,59 @@ impl Point {
         self.gpu_util()
             .or_else(|| self.load.map(|l| (l.max(0.0) * 100.0).round() as u64))
     }
+}
+
+/// Removes control characters and bounds an observation without splitting a
+/// UTF-8 code point. Ring rows are operator-owned input, so this is also
+/// applied while reducing a live sample before it reaches the file.
+#[must_use]
+pub(crate) fn bounded_text(value: &str, max_bytes: usize) -> String {
+    let mut out = String::new();
+    for character in value.chars().filter(|character| !character.is_control()) {
+        let width = character.len_utf8();
+        if out.len().saturating_add(width) > max_bytes {
+            break;
+        }
+        out.push(character);
+    }
+    out
+}
+
+fn bounded_process(process: &GpuProcess) -> GpuProcess {
+    GpuProcess {
+        gpu: process.gpu,
+        pid: process.pid,
+        user: process
+            .user
+            .as_deref()
+            .map(|value| bounded_text(value, MAX_PROCESS_USER_BYTES)),
+        command: bounded_text(&process.command, MAX_PROCESS_COMMAND_BYTES),
+        memory_mb: process.memory_mb,
+    }
+}
+
+fn deserialize_sampled_by<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(deserializer)?;
+    Ok(value
+        .map(|value| bounded_text(&value, MAX_SAMPLED_BY_BYTES))
+        .filter(|value| !value.is_empty()))
+}
+
+fn deserialize_processes<'de, D>(deserializer: D) -> Result<Option<Vec<GpuProcess>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<Vec<GpuProcess>>::deserialize(deserializer)?;
+    Ok(value.map(|processes| {
+        processes
+            .into_iter()
+            .take(MAX_POINT_PROCESSES)
+            .map(|process| bounded_process(&process))
+            .collect()
+    }))
 }
 
 /// How many points a trend column shows.
@@ -358,15 +448,16 @@ pub const MAX_RING_READ_POINTS: usize = 4096;
 
 /// The ring on disk: one NDJSON file per host, capped at `keep` points.
 ///
-/// Appends are cheap; when a file grows past twice the cap it is rewritten
-/// to the last `keep` points, so the file is always between `keep` and
-/// `2 * keep` lines and never scanned on the write path more than once per
-/// `keep` appends.
+/// Appends are cheap; when a file grows past twice the point cap it is
+/// rewritten to the last `keep` rows. The byte ceiling can trigger earlier
+/// compaction and retain fewer rows. Telemetry remains best effort: a failed
+/// append after successful compaction can leave the retained older suffix.
 #[cfg(feature = "system")]
 #[derive(Debug, Clone)]
 pub struct Ring {
     dir: std::path::PathBuf,
     keep: usize,
+    sampled_by: Option<String>,
 }
 
 /// What one ring-file read found.
@@ -399,7 +490,20 @@ impl Ring {
         Self {
             dir: dir.into(),
             keep,
+            sampled_by: None,
         }
+    }
+
+    /// Stamps newly recorded points with the answering sampler identity.
+    ///
+    /// The label is bounded to [`MAX_SAMPLED_BY_BYTES`] UTF-8 bytes and
+    /// control characters are removed. Existing rows remain unchanged, and
+    /// an empty label deliberately means unknown provenance.
+    #[must_use]
+    pub fn with_sampled_by(mut self, sampled_by: &str) -> Self {
+        let sampled_by = bounded_text(sampled_by, MAX_SAMPLED_BY_BYTES);
+        self.sampled_by = (!sampled_by.is_empty()).then_some(sampled_by);
+        self
     }
 
     /// The conventional location, `~/.local/state/spacedeck/telemetry/`.
@@ -569,6 +673,12 @@ impl Ring {
                 return Err(unverified_file_error(&current, host));
             }
             verify_identity(&identity, host)?;
+            if !current_exists {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("ring identity for {host:?} has no data file; interrupted publication"),
+                ));
+            }
             return Ok(Some(current));
         }
 
@@ -589,13 +699,38 @@ impl Ring {
     fn append_locked(
         &self,
         path: &std::path::Path,
-        point: &Point,
+        line: &[u8],
         _locks: Vec<crate::statedir::StateLock>,
     ) -> std::io::Result<()> {
         use std::io::Write as _;
 
-        let mut line = serde_json::to_string(point).map_err(std::io::Error::other)?;
-        line.push('\n');
+        let ceiling = usize::try_from(crate::statedir::MAX_STATE_READ_BYTES).unwrap_or(usize::MAX);
+        if line.len() > ceiling {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("ring point is {} bytes; maximum is {ceiling}", line.len()),
+            ));
+        }
+
+        // Compact before the append whenever the new complete line would
+        // cross the existing 8 MiB state-file ceiling. This preserves a
+        // suffix of complete newline-terminated rows and keeps the file
+        // within the reader budget at every observable point in the write.
+        let existing_len = match std::fs::metadata(path) {
+            Ok(metadata) => usize::try_from(metadata.len()).unwrap_or(usize::MAX),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(error) => return Err(error),
+        };
+        if existing_len > ceiling.saturating_sub(line.len()) {
+            let bytes =
+                crate::statedir::read_bytes_bounded(path, crate::statedir::MAX_STATE_READ_BYTES)?;
+            let kept = compact_suffix(
+                &bytes,
+                ceiling.saturating_sub(line.len()),
+                self.keep.saturating_sub(1),
+            )?;
+            crate::statedir::replace_private(path, &kept)?;
+        }
         {
             // One `write_all` of one line into an `O_APPEND` file, as the audit
             // log and the usage counter already do: two syscalls let a second
@@ -603,7 +738,7 @@ impl Ring {
             // `serve`, the cockpit and `status --watch` sample the same hosts
             // from three processes.
             let mut file = crate::statedir::open_private(path, true)?;
-            file.write_all(line.as_bytes())?;
+            file.write_all(line)?;
         }
         // Telemetry is a best-effort trend. It accepts a crash-loss window so
         // a high-frequency sampler does not turn every sample into a durable
@@ -662,10 +797,21 @@ impl Ring {
     /// As [`Ring::record`].
     pub fn record_at(&self, sample: &HostSample, at: u64) -> std::io::Result<()> {
         self.validate_read_limit()?;
+        let mut point = Point::of(sample, at);
+        point.sampled_by.clone_from(&self.sampled_by);
+        let mut line = serde_json::to_vec(&point).map_err(std::io::Error::other)?;
+        line.push(b'\n');
+        let ceiling = usize::try_from(crate::statedir::MAX_STATE_READ_BYTES).unwrap_or(usize::MAX);
+        if line.len() > ceiling {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("ring point is {} bytes; maximum is {ceiling}", line.len()),
+            ));
+        }
         crate::statedir::create_private_dir(&self.dir)?;
         let locks = self.acquire_host_locks(&sample.host)?;
         let path = self.record_path_locked(&sample.host)?;
-        self.append_locked(&path, &Point::of(sample, at), locks)
+        self.append_locked(&path, &line, locks)
     }
 
     /// Every point kept for `host`, oldest first. A host with no file has no
@@ -691,8 +837,9 @@ impl Ring {
     /// Reads one host file while preserving I/O and identity failures.
     ///
     /// A v2 file must have a matching exact-identity sidecar. Existing v1
-    /// files remain readable during migration. A missing current file is an
-    /// empty history unless the old sanitised filename exists. The latter is
+    /// files remain readable during migration. A missing current file with
+    /// an identity is interrupted publication and returns an error. Without
+    /// either file, history is empty unless the old sanitised filename exists. The latter is
     /// refused: without an identity in the old format, a file named
     /// `a_b.jsonl` cannot safely be assigned to either `a_b` or `a/b`. Use
     /// [`Ring::migrate_legacy`] after selecting the owner during a quiet
@@ -702,7 +849,7 @@ impl Ring {
     /// # Errors
     ///
     /// The lock or read error, or [`std::io::ErrorKind::InvalidData`] for an
-    /// identity mismatch, an unverifiable v2 file, or a legacy file that has
+    /// identity mismatch, interrupted publication, an unverifiable v2 file, or a legacy file that has
     /// not been explicitly migrated.
     pub fn read_report(&self, host: &str) -> std::io::Result<RingRead> {
         self.validate_read_limit()?;
@@ -970,6 +1117,52 @@ fn path_name_fits(path: &std::path::Path) -> bool {
             .is_some_and(|name| name.len() <= 255)
 }
 
+/// Retains the newest complete rows that fit both byte and point budgets. A
+/// final unterminated fragment is retained only when it parses as a complete
+/// point, and receives its missing newline during replacement.
+/// Rows outside the retained point budget are expired without validation.
+#[cfg(feature = "system")]
+fn compact_suffix(bytes: &[u8], max_bytes: usize, max_rows: usize) -> std::io::Result<Vec<u8>> {
+    if max_bytes == 0 || max_rows == 0 {
+        return Ok(Vec::new());
+    }
+    let mut selected: Vec<(&[u8], bool)> = Vec::new();
+    let mut used = 0usize;
+    for row in bytes.split_inclusive(|byte| *byte == b'\n').rev() {
+        if selected.len() >= max_rows {
+            break;
+        }
+        if row.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let unterminated = !row.ends_with(b"\n");
+        if serde_json::from_slice::<Point>(row).is_err() {
+            if unterminated {
+                continue;
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "ring byte compaction refused: malformed row would hide damaged history",
+            ));
+        }
+        let row_bytes = row.len().saturating_add(usize::from(unterminated));
+        if row_bytes > max_bytes.saturating_sub(used) {
+            break;
+        }
+        used = used.saturating_add(row_bytes);
+        selected.push((row, unterminated));
+    }
+    selected.reverse();
+    let mut output = Vec::with_capacity(used);
+    for (row, unterminated) in selected {
+        output.extend_from_slice(row);
+        if unterminated {
+            output.push(b'\n');
+        }
+    }
+    Ok(output)
+}
+
 #[cfg(feature = "system")]
 fn path_exists(path: &std::path::Path) -> std::io::Result<bool> {
     match std::fs::metadata(path) {
@@ -1229,7 +1422,7 @@ fn identity_matches_path(name: &str, host: &str) -> bool {
 )]
 mod tests {
     use super::*;
-    use crate::telemetry::GpuSample;
+    use crate::telemetry::{GpuProcess, GpuSample};
 
     fn gpu(index: u32, util: u32) -> GpuSample {
         GpuSample {
@@ -1237,6 +1430,7 @@ mod tests {
             name: "GB10".to_owned(),
             memory_total_mb: None,
             memory_used_mb: None,
+            memory: None,
             utilization_pct: util,
             temperature_c: 40,
             uuid: None,
@@ -1408,6 +1602,154 @@ mod tests {
             "{names:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn a_writer_label_and_process_details_are_bounded_and_backward_compatible() {
+        let dir =
+            std::env::temp_dir().join(format!("spacedeck-ring-provenance-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut sample = sample("queue1", true, 1.0, vec![gpu(0, 2)]);
+        sample.processes = (0..12)
+            .map(|pid| GpuProcess {
+                gpu: Some(0),
+                pid,
+                user: Some("alice\noperator".to_owned()),
+                command: "python\tworker".to_owned(),
+                memory_mb: Some(1),
+            })
+            .collect();
+        let ring = Ring::at(&dir, 4).with_sampled_by("cli\nunsafe");
+        ring.record_at(&sample, 7).unwrap();
+        let point = ring.read_report("queue1").unwrap().points.remove(0);
+        assert_eq!(point.sampled_by.as_deref(), Some("cliunsafe"));
+        assert_eq!(point.processes.as_ref().unwrap().len(), MAX_POINT_PROCESSES);
+        assert_eq!(
+            point.processes.as_ref().unwrap()[0].user.as_deref(),
+            Some("aliceoperator")
+        );
+        assert_eq!(point.processes.as_ref().unwrap()[0].command, "pythonworker");
+
+        let old: Point =
+            serde_json::from_str(r#"{"at":8,"reachable":true,"gpus":[],"gpu_procs":1}"#).unwrap();
+        assert!(old.sampled_by.is_none());
+        assert!(old.processes.is_none());
+        sample.processes.clear();
+        sample.gpu_processes = 3;
+        let counted = Point::of(&sample, 9);
+        assert_eq!(counted.processes.as_deref(), Some([].as_slice()));
+        let context = crate::job_diagnostics::summarize(
+            &[counted],
+            Some("1970-01-01T00:00:00Z"),
+            None,
+            9,
+            "server",
+        );
+        assert_eq!(context.processes_omitted, 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn byte_compaction_runs_before_append_and_keeps_the_reader_budget() {
+        let dir =
+            std::env::temp_dir().join(format!("spacedeck-ring-byte-budget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ring = Ring::at(&dir, 4);
+        let sample = sample("queue1", true, 1.0, vec![gpu(0, 2)]);
+        ring.record_at(&sample, 0).unwrap();
+        let path = ring.file("queue1");
+        let old_line = {
+            let mut point = Point::of(&sample, 1);
+            point.processes = Some(vec![GpuProcess {
+                gpu: Some(0),
+                pid: 1,
+                user: None,
+                command: "x".repeat(MAX_PROCESS_COMMAND_BYTES),
+                memory_mb: Some(1),
+            }]);
+            let mut line = serde_json::to_vec(&point).unwrap();
+            line.push(b'\n');
+            line
+        };
+        let ceiling = usize::try_from(crate::statedir::MAX_STATE_READ_BYTES).unwrap();
+        let mut next_line = serde_json::to_vec(&Point::of(&sample, 2)).unwrap();
+        next_line.push(b'\n');
+        let mut bytes = Vec::new();
+        while bytes
+            .len()
+            .saturating_add(old_line.len())
+            .saturating_add(256)
+            <= ceiling
+        {
+            bytes.extend_from_slice(&old_line);
+        }
+        // Leave a deliberately incomplete tail so the next append must
+        // compact before it writes. The tail is discarded as non-row data.
+        let target = ceiling.saturating_sub(next_line.len()).saturating_add(1);
+        if bytes.len() < target {
+            bytes.resize(target, b' ');
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() <= ceiling as u64);
+        ring.record_at(&sample, 2).unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() <= ceiling as u64);
+        let read = ring.read_report("queue1").unwrap();
+        assert_eq!(read.skipped, 0);
+        assert!(read.points.len() <= 4);
+        assert_eq!(read.points.last().unwrap().at, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn diagnostic_history_refuses_silent_loss_during_interrupted_publication() {
+        let dir =
+            std::env::temp_dir().join(format!("spacedeck-ring-orphan-{}", std::process::id()));
+        let ring = Ring::at(&dir, 4);
+        let observed = sample("queue1", true, 1.0, Vec::new());
+        ring.record_at(&observed, 1).unwrap();
+        std::fs::remove_file(ring.file("queue1")).unwrap();
+        let context = crate::job_diagnostics::from_ring(
+            Some(&ring),
+            "queue1",
+            Some("1970-01-01T00:00:00Z"),
+            None,
+            5,
+            "server",
+        );
+        assert!(
+            context.error.is_some(),
+            "orphan identity must not look like empty history"
+        );
+        ring.record_at(&observed, 2).unwrap();
+        assert_eq!(ring.read_report("queue1").unwrap().points.len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn diagnostic_history_refuses_destructive_malformed_row_compaction() {
+        let dir = std::env::temp_dir().join(format!(
+            "spacedeck-ring-malformed-budget-{}",
+            std::process::id()
+        ));
+        let ring = Ring::at(&dir, 4);
+        let observed = sample("queue1", true, 1.0, Vec::new());
+        ring.record_at(&observed, 1).unwrap();
+        let path = ring.file("queue1");
+        let mut before = std::fs::read(&path).unwrap();
+        let ceiling = usize::try_from(crate::statedir::MAX_STATE_READ_BYTES).unwrap();
+        before.resize(ceiling - 1, b'x');
+        before.push(b'\n');
+        std::fs::write(&path, &before).unwrap();
+        assert!(ring.record_at(&observed, 2).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let report = ring.read_report("queue1").unwrap();
+        assert_eq!(report.points.len(), 1);
+        assert_eq!(report.skipped, 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(feature = "system")]

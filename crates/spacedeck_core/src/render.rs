@@ -523,6 +523,238 @@ __sd_parent_unsafe() {
 }
 "#;
 
+/// A bounded, best-effort sweep for fallback directories whose outer shell
+/// died after the broker published a terminal result.
+///
+/// The returned shell defines `__sd_collect_fallbacks`; callers decide when to
+/// invoke it. It deliberately has no age or recursive cleanup path. A
+/// candidate must be an exact eight-character `mktemp` sibling, pass the same
+/// directory proof as a launch, expose the required regular owned markers
+/// (validating transient control and acknowledgement markers when present),
+/// including the launch shell's owned PID marker, and prove terminal state,
+/// numeric exit, and absence of every process that could still own the run.
+/// Parent and candidate-entry scans inspect at most 64 entries each; Python
+/// failure is uncertainty and retains the directory for a later contact.
+const FALLBACK_CANDIDATE_SCAN_SOURCE: &str = r#"import os
+import sys
+
+parent, uid = sys.argv[1:3]
+prefix = "spacedeck-" + uid + "."
+try:
+    with os.scandir(parent) as entries:
+        for index, entry in enumerate(entries):
+            if index >= 64:
+                break
+            name = entry.name
+            if len(name) != len(prefix) + 8 or not name.startswith(prefix):
+                continue
+            suffix = name[len(prefix):]
+            if any(char not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789" for char in suffix):
+                continue
+            print(name)
+except (OSError, UnicodeError):
+    sys.exit(1)
+"#;
+
+const FALLBACK_STATE_SCAN_SOURCE: &str = r#"import os
+import sys
+
+directory = sys.argv[1]
+state_name = None
+try:
+    with os.scandir(directory) as entries:
+        for index, entry in enumerate(entries):
+            if index >= 64:
+                print("unknown")
+                break
+            name = entry.name
+            if not name.startswith("spacedeck-run-") or not name.endswith(".state"):
+                continue
+            if state_name is not None or entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                print("unknown")
+                break
+            state_name = name
+        else:
+            print(state_name if state_name is not None else "none")
+except (OSError, UnicodeError):
+    print("unknown")
+"#;
+
+const FALLBACK_ENTRY_SCAN_SOURCE: &str = r#"import os
+import sys
+
+directory, prefix = sys.argv[1:3]
+known = {
+    prefix + "." + suffix
+    for suffix in ("pg", "control", "controller", "ready", "ack", "done", "runner_exit", "state", "exit", "events", "broker", "outer")
+}
+try:
+    with os.scandir(directory) as entries:
+        for index, entry in enumerate(entries):
+            if index >= 64 or entry.name not in known:
+                print("unknown")
+                break
+        else:
+            print("ok")
+except (OSError, UnicodeError):
+    print("unknown")
+"#;
+
+#[allow(clippy::too_many_lines)]
+fn supervision_fallback_collector() -> String {
+    let mut s = String::new();
+    s.push_str(
+        r#"__sd_collect_decimal() {
+  __sd_decimal=$(head -c 35 "$1" 2>/dev/null) || return 1
+  __sd_decimal_bytes=$(head -c 35 "$1" 2>/dev/null | wc -c | tr -d ' ') || return 1
+  case "$__sd_decimal_bytes" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$__sd_decimal_bytes" -lt 35 ] || return 1
+  [ "$__sd_decimal_bytes" -eq $(( ${#__sd_decimal} + 1 )) ] || return 1
+  case "$__sd_decimal" in ''|*[!0-9]*) return 1 ;; esac
+}
+
+__sd_probe_process() {
+"#,
+    );
+    append_process_probe(&mut s, "__sd_process_probe", "1", "  ");
+    s.push_str(
+        r"}
+
+__sd_collect_one_fallback() {
+  __sd_collect_dir=$1
+",
+    );
+    let _ = writeln!(
+        s,
+        "  __sd_state_name=$(python3 -c {} \"$__sd_collect_dir\" 2>/dev/null) || return 0",
+        sh_quote(FALLBACK_STATE_SCAN_SOURCE)
+    );
+    s.push_str(
+        r#"  case "$__sd_state_name" in none|unknown|'') return 0 ;; spacedeck-run-*.state) ;; *) return 0 ;; esac
+  __sd_state_path="$__sd_collect_dir/$__sd_state_name"
+  __sd_collect_token=${__sd_state_name#spacedeck-run-}
+  __sd_collect_token=${__sd_collect_token%.state}
+  case "$__sd_collect_token" in ''|*[!A-Za-z0-9_-]*) return 0 ;; esac
+  __sd_collect_prefix=spacedeck-run-$__sd_collect_token
+
+  # Validate every marker before removing any of them. In particular, a
+  # symlink or a foreign-owned regular file is evidence to retain, never a
+  # reason to follow or repair it.
+  for __sd_collect_suffix in pg controller ready done runner_exit state exit events broker outer; do
+    __sd_collect_mark="$__sd_collect_dir/$__sd_collect_prefix.$__sd_collect_suffix"
+    if [ ! -f "$__sd_collect_mark" ] || [ -L "$__sd_collect_mark" ] || [ ! -O "$__sd_collect_mark" ]; then
+      return 0
+    fi
+  done
+  for __sd_collect_suffix in control ack; do
+    __sd_collect_mark="$__sd_collect_dir/$__sd_collect_prefix.$__sd_collect_suffix"
+    if [ -e "$__sd_collect_mark" ] || [ -L "$__sd_collect_mark" ]; then
+      if [ ! -f "$__sd_collect_mark" ] || [ -L "$__sd_collect_mark" ] || [ ! -O "$__sd_collect_mark" ]; then
+        return 0
+      fi
+    fi
+  done
+"#,
+    );
+    let _ = writeln!(
+        s,
+        "  __sd_collect_entries=$(python3 -c {} \"$__sd_collect_dir\" \"$__sd_collect_prefix\" 2>/dev/null) || return 0\n  [ \"$__sd_collect_entries\" = ok ] || return 0",
+        sh_quote(FALLBACK_ENTRY_SCAN_SOURCE)
+    );
+    s.push_str(
+        r#"
+  __sd_state_value=$(head -c 16 "$__sd_state_path" 2>/dev/null) || return 0
+  __sd_state_bytes=$(head -c 16 "$__sd_state_path" 2>/dev/null | wc -c | tr -d ' ') || return 0
+  case "$__sd_state_value" in
+    drained) __sd_state_expected=8 ;;
+    terminated) __sd_state_expected=11 ;;
+    killed) __sd_state_expected=7 ;;
+    *) return 0 ;;
+  esac
+  [ "$__sd_state_bytes" = "$__sd_state_expected" ] || return 0
+
+  __sd_exit_path="$__sd_collect_dir/$__sd_collect_prefix.exit"
+  __sd_exit_value=$(head -c 35 "$__sd_exit_path" 2>/dev/null) || return 0
+  __sd_exit_bytes=$(head -c 35 "$__sd_exit_path" 2>/dev/null | wc -c | tr -d ' ') || return 0
+  case "$__sd_exit_value" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$__sd_exit_bytes" -lt 35 ] || return 0
+  [ "$__sd_exit_bytes" -eq $(( ${#__sd_exit_value} + 1 )) ] || return 0
+
+  __sd_broker_path="$__sd_collect_dir/$__sd_collect_prefix.broker"
+  __sd_controller_path="$__sd_collect_dir/$__sd_collect_prefix.controller"
+  __sd_pg_path="$__sd_collect_dir/$__sd_collect_prefix.pg"
+  __sd_outer_path="$__sd_collect_dir/$__sd_collect_prefix.outer"
+  __sd_collect_decimal "$__sd_broker_path" || return 0
+  __sd_broker_pid=$__sd_decimal
+  case "$__sd_broker_pid" in 0) return 0 ;; esac
+  __sd_collect_decimal "$__sd_controller_path" || return 0
+  __sd_controller_pid=$__sd_decimal
+  case "$__sd_controller_pid" in 0) return 0 ;; esac
+  __sd_collect_decimal "$__sd_pg_path" || return 0
+  __sd_group_id=$__sd_decimal
+  case "$__sd_group_id" in 0) return 0 ;; esac
+  __sd_collect_decimal "$__sd_outer_path" || return 0
+  __sd_outer_pid=$__sd_decimal
+  case "$__sd_outer_pid" in 0) return 0 ;; esac
+
+  __sd_probe_process "$__sd_broker_pid"
+  [ "$__sd_process_probe" = absent ] || return 0
+  __sd_probe_process "$__sd_controller_pid"
+  [ "$__sd_process_probe" = absent ] || return 0
+  __sd_probe_process "$__sd_outer_pid"
+  [ "$__sd_process_probe" = absent ] || return 0
+  __sd_group_probe=unknown
+"#,
+    );
+    append_process_group_probe(&mut s, "__sd_group_probe", "__sd_group_id", "  ");
+    s.push_str(
+        r#"  [ "$__sd_group_probe" = absent ] || return 0
+
+  # Remove only the marker names this protocol owns. An unexpected entry makes
+  # rmdir fail, so collection remains nonrecursive and leaves that evidence.
+  for __sd_collect_suffix in pg control controller ready ack done runner_exit state exit events broker outer; do
+    rm -f "$__sd_collect_dir/$__sd_collect_prefix.$__sd_collect_suffix" 2>/dev/null || :
+  done
+  rmdir "$__sd_collect_dir" 2>/dev/null || :
+}
+
+__sd_collect_fallbacks() {
+  [ -n "$__sd_uid" ] || return 0
+  if __sd_parent_unsafe; then return 0; fi
+"#,
+    );
+    let _ = writeln!(
+        s,
+        "  __sd_collect_candidates=$(python3 -c {} \"$__sd_parent\" \"$__sd_uid\" 2>/dev/null) || return 0",
+        sh_quote(FALLBACK_CANDIDATE_SCAN_SOURCE)
+    );
+    s.push_str(
+        r#"  __sd_collect_count=0
+  while IFS= read -r __sd_collect_name; do
+    [ -n "$__sd_collect_name" ] || continue
+    [ "$__sd_collect_count" -lt 64 ] || break
+    __sd_collect_count=$((__sd_collect_count + 1))
+    __sd_collect_candidate="$__sd_parent/$__sd_collect_name"
+    [ -d "$__sd_collect_candidate" ] && [ ! -L "$__sd_collect_candidate" ] || continue
+    __sd_collect_name=${__sd_collect_candidate##*/}
+    __sd_collect_suffix=${__sd_collect_name#spacedeck-$__sd_uid.}
+    case "$__sd_collect_suffix" in ????????) ;; *) continue ;; esac
+    case "$__sd_collect_suffix" in *[!A-Za-z0-9]*) continue ;; esac
+    __sd_dir="$__sd_collect_candidate"
+    __sd_prove_dir || continue
+    __sd_collect_one_fallback "$__sd_collect_candidate"
+  done <<EOF
+$__sd_collect_candidates
+EOF
+  # The launch directory selector follows this collector.
+  __sd_dir="$__sd_canonical"
+  return 0
+}
+"#,
+    );
+    s
+}
+
 /// Shell, run after [`SUPERVISION_DIRECTORY_PROOF`], that leaves `__sd_dir`
 /// naming a proved directory for this launch's markers or refuses.
 ///
@@ -696,6 +928,26 @@ else:
     print("alive")
 "#;
 
+/// Probe one process without collapsing `EPERM` into absence.
+///
+/// Fallback collection needs positive absence for the broker and controller as
+/// well as for their payload group. A missing Python interpreter, a permission
+/// error, and any other probe failure are all deliberately `unknown`.
+const PROCESS_PROBE_SOURCE: &str = r#"import os
+import sys
+
+try:
+    os.kill(int(sys.argv[1]), 0)
+except ProcessLookupError:
+    print("absent")
+except PermissionError:
+    print("unknown")
+except (OSError, OverflowError, ValueError):
+    print("unknown")
+else:
+    print("alive")
+"#;
+
 /// Appends a target-side process-group probe to a generated shell script.
 ///
 /// `result_var` ends up holding exactly one of `alive`, `absent` or
@@ -723,6 +975,29 @@ pub(crate) fn append_process_group_probe(
     );
 }
 
+/// Appends a target-side process probe to a generated shell script.
+pub(crate) fn append_process_probe(
+    script: &mut String,
+    result_var: &str,
+    pid_var: &str,
+    indent: &str,
+) {
+    let _ = writeln!(
+        script,
+        "{indent}{result_var}=$(python3 -c {} \"${pid_var}\" 2>/dev/null) || {result_var}=unknown",
+        sh_quote(PROCESS_PROBE_SOURCE)
+    );
+    let _ = writeln!(
+        script,
+        "{indent}case \"${result_var}\" in alive|absent) : ;; *) {result_var}=unknown ;; esac"
+    );
+}
+
+/// Marker substituted by [`controller_script`] with the shared lifecycle
+/// event schema. Keeping the script as a readable shell literal preserves its
+/// generated bytes while the schema remains owned by [`crate::job`].
+const LIFECYCLE_EVENT_SCHEMA_MARKER: &str = "__spacedeck_lifecycle_event_schema__";
+
 /// The launch-owned controller body.
 ///
 /// The controller is started inside the payload session. Its signal syscall
@@ -733,7 +1008,7 @@ pub(crate) fn append_process_group_probe(
 /// Arguments: control path, nonce, readiness path, controller pid path, ack
 /// path, payload-done path, state path, event path, safe job id, broker pid.
 #[allow(clippy::too_many_lines)]
-pub(crate) fn controller_script() -> &'static str {
+pub(crate) fn controller_script() -> String {
     r#"set -u
 trap '' TERM HUP INT QUIT
 SD_CONTROL=$1
@@ -779,7 +1054,7 @@ sd_event() {
     controller_ready|cancel_requested|term_sent|kill_sent|payload_drained|control_blocked) ;;
     *) return 0 ;;
   esac
-  printf '{"schema":"spacedeck/lifecycle-v1","event":"%s","job_id":"%s"}\n' \
+  printf '{"schema":"__spacedeck_lifecycle_event_schema__","event":"%s","job_id":"%s"}\n' \
     "$1" "$SD_JOB" >>"$SD_EVENTS" 2>/dev/null || return 0
   chmod 600 "$SD_EVENTS" 2>/dev/null || return 0
   SD_SIZE=$(wc -c <"$SD_EVENTS" 2>/dev/null || echo 0)
@@ -968,6 +1243,10 @@ while :; do
   sleep 1
 done
 "#
+    .replace(
+        LIFECYCLE_EVENT_SCHEMA_MARKER,
+        crate::job::LIFECYCLE_EVENT_SCHEMA,
+    )
 }
 
 /// Builds the payload session for a supervised run.
@@ -1178,9 +1457,10 @@ fn supervision_broker_script() -> String {
     // old `kill_sent` value would classify a successful KILL as controller loss
     // and leave the outer wrapper without an exit marker.
     let _ = writeln!(s, "  __sd_state_value=killed");
+    let schema = crate::job::LIFECYCLE_EVENT_SCHEMA;
     let _ = writeln!(
         s,
-        "  printf '{{\"schema\":\"spacedeck/lifecycle-v1\",\"event\":\"killed\",\"job_id\":\"%s\"}}\\n' \"$__sd_job\" >>\"$__sd_events\" 2>/dev/null || :"
+        "  printf '{{\"schema\":\"{schema}\",\"event\":\"killed\",\"job_id\":\"%s\"}}\\n' \"$__sd_job\" >>\"$__sd_events\" 2>/dev/null || :"
     );
     let _ = writeln!(s, "  chmod 600 \"$__sd_events\" 2>/dev/null || :");
     let _ = writeln!(
@@ -1268,7 +1548,8 @@ fn supervision_broker_script() -> String {
 
 /// Wraps a payload in a broker session and a separate payload session.
 fn supervision_wrapper(token: &str, payload: &str) -> Option<String> {
-    supervision_wrapper_with_controller(token, payload, controller_script())
+    let controller = controller_script();
+    supervision_wrapper_with_controller(token, payload, &controller)
 }
 
 /// Wraps a supervised payload with a supplied controller body.
@@ -1276,6 +1557,7 @@ fn supervision_wrapper(token: &str, payload: &str) -> Option<String> {
 /// The production path uses [`controller_script`]. Keeping the seam private
 /// lets lifecycle tests inject a controller failure between `kill_sent` and
 /// the KILL syscall without weakening the public rendering API.
+#[allow(clippy::too_many_lines)]
 fn supervision_wrapper_with_controller(
     token: &str,
     payload: &str,
@@ -1298,6 +1580,7 @@ fn supervision_wrapper_with_controller(
     let exit = name("exit")?;
     let events = name("events")?;
     let broker_path = name("broker")?;
+    let outer_path = name("outer")?;
     let pg = name("pg")?;
     let runner_payload = format!("set -e\ntrap - TERM HUP INT QUIT\n{payload}");
     let runner = supervision_runner_script(controller_body, &runner_payload);
@@ -1306,6 +1589,11 @@ fn supervision_wrapper_with_controller(
     // Choose and prove the directory before any marker exists; see
     // [`SUPERVISION_LAUNCH_DIRECTORY`].
     outer.push_str(SUPERVISION_DIRECTORY_PROOF);
+    // A prior outer shell may have died after its broker completed. Sweep only
+    // proved, terminal fallback siblings before selecting this run's directory.
+    let collector = supervision_fallback_collector();
+    outer.push_str(&collector);
+    outer.push_str("__sd_collect_fallbacks\n");
     // The token is `[A-Za-z0-9_-]+` (checked by `supervision_marker_name`
     // above), so it needs no quoting; the refusal line carries it.
     let _ = writeln!(outer, "__sd_token={token}");
@@ -1321,13 +1609,18 @@ fn supervision_wrapper_with_controller(
     let _ = writeln!(outer, "__sd_exit=\"$__sd_dir/{exit}\"");
     let _ = writeln!(outer, "__sd_events=\"$__sd_dir/{events}\"");
     let _ = writeln!(outer, "__sd_broker_path=\"$__sd_dir/{broker_path}\"");
+    let _ = writeln!(outer, "__sd_outer_path=\"$__sd_dir/{outer_path}\"");
     let _ = writeln!(
         outer,
         "if [ -e \"$__sd_control\" ] || [ -L \"$__sd_control\" ]; then __sd_refuse marker_exists; fi"
     );
     let _ = writeln!(
         outer,
-        "for __sd_mark in \"$__sd_pg\" \"$__sd_controller_path\" \"$__sd_ready\" \"$__sd_ack\" \"$__sd_done\" \"$__sd_runner_exit\" \"$__sd_state\" \"$__sd_exit\" \"$__sd_events\" \"$__sd_broker_path\"; do if [ -e \"$__sd_mark\" ] || [ -L \"$__sd_mark\" ]; then __sd_refuse marker_exists; fi; done"
+        "for __sd_mark in \"$__sd_pg\" \"$__sd_controller_path\" \"$__sd_ready\" \"$__sd_ack\" \"$__sd_done\" \"$__sd_runner_exit\" \"$__sd_state\" \"$__sd_exit\" \"$__sd_events\" \"$__sd_broker_path\" \"$__sd_outer_path\"; do if [ -e \"$__sd_mark\" ] || [ -L \"$__sd_mark\" ]; then __sd_refuse marker_exists; fi; done"
+    );
+    let _ = writeln!(
+        outer,
+        "if ! printf '%s\\n' \"$$\" >\"$__sd_outer_path.tmp.$$\" 2>/dev/null || ! chmod 600 \"$__sd_outer_path.tmp.$$\" 2>/dev/null || ! mv \"$__sd_outer_path.tmp.$$\" \"$__sd_outer_path\" 2>/dev/null; then rm -f \"$__sd_outer_path.tmp.$$\" 2>/dev/null || :; __sd_refuse account_directory \"path=$__sd_dir\"; fi"
     );
     let _ = writeln!(outer, "if command -v setsid >/dev/null 2>&1; then");
     let _ = writeln!(outer, "  if setsid --wait true >/dev/null 2>&1; then");
@@ -1385,7 +1678,7 @@ fn supervision_wrapper_with_controller(
     );
     let _ = writeln!(
         outer,
-        "  rm -f \"$__sd_pg\" \"$__sd_control\" \"$__sd_controller_path\" \"$__sd_ready\" \"$__sd_ack\" \"$__sd_done\" \"$__sd_runner_exit\" \"$__sd_state\" \"$__sd_exit\" \"$__sd_events\" \"$__sd_broker_path\" 2>/dev/null || :"
+        "  rm -f \"$__sd_pg\" \"$__sd_control\" \"$__sd_controller_path\" \"$__sd_ready\" \"$__sd_ack\" \"$__sd_done\" \"$__sd_runner_exit\" \"$__sd_state\" \"$__sd_exit\" \"$__sd_events\" \"$__sd_broker_path\" \"$__sd_outer_path\" 2>/dev/null || :"
     );
     let _ = writeln!(
         outer,
@@ -1406,15 +1699,15 @@ fn supervision_wrapper_with_controller(
 /// The script never signals anything itself: it writes a cancel frame for the
 /// launch-owned controller. It runs as a separate exec, so it cannot know
 /// whether the launch used the canonical per-account directory or a `mktemp`
-/// sibling. It searches the canonical directory and then every
-/// `spacedeck-<uid>.*` sibling, skips each candidate that fails the same proof
+/// sibling. It searches the canonical directory and then its
+/// `spacedeck-<uid>.*` siblings, skips each candidate that fails the same proof
 /// the launch applies, and uses the first that holds this token's `ready`
 /// marker. A planted candidate — a symlink, a loose directory, one another
 /// account owns — therefore fails the proof and is never written into, even
 /// when it holds a convincing `ready`. Candidates are searched again on every
 /// iteration of the wait for readiness, because a launch that has not become
-/// ready yet may not have created its directory yet either. When the wait
-/// ends with this token's `ready` found only in candidates that failed the
+/// ready yet may not have created its directory yet either. When the
+/// wait ends with this token's `ready` found only in candidates that failed the
 /// proof, or on a host without a usable `id`, the answer is
 /// `control=unsupported`; when it is found nowhere, `control=indeterminate`.
 ///
@@ -1429,8 +1722,10 @@ pub fn kill_script(token: &str, grace_secs: u32) -> Option<String> {
     let ack = name("ack")?;
     let state = name("state")?;
     let grace = grace_secs.min(3600);
+    let collector = supervision_fallback_collector();
     Some(format!(
-        "{SUPERVISION_DIRECTORY_PROOF}\
+        "{SUPERVISION_DIRECTORY_PROOF}{collector}\
+         __sd_collect_fallbacks\n\
          __sd_unsupported() {{ echo killed=no; echo control=unsupported; exit 0; }}\n\
          [ -n \"$__sd_uid\" ] || __sd_unsupported\n\
          __sd_unproven=\n\
@@ -1470,17 +1765,18 @@ pub fn kill_script(token: &str, grace_secs: u32) -> Option<String> {
          chmod 600 \"$__sd_tmp\" 2>/dev/null || {{ rm -f \"$__sd_tmp\"; echo killed=no; echo control=indeterminate; exit 0; }}\n\
          mv \"$__sd_tmp\" \"$__sd_control\" 2>/dev/null || {{ rm -f \"$__sd_tmp\"; echo killed=no; echo control=indeterminate; exit 0; }}\n\
          __sd_i=0\n\
+         #  collector runs after a confirmed terminal cancellation.\n\
          while [ \"$__sd_i\" -lt {wait_secs} ]; do\n\
            __sd_reply=$(cat \"$__sd_ack\" 2>/dev/null || echo)\n\
            case \"$__sd_reply\" in\n\
              \"SPACDECK_CONTROL_V2 request=$__sd_req nonce={token} result=accepted\") : ;;\n\
-             \"SPACDECK_CONTROL_V2 request=$__sd_req nonce={token} result=terminated\") rm -f \"$__sd_ack\" 2>/dev/null || :; echo killed=yes; exit 0 ;;\n\
+             \"SPACDECK_CONTROL_V2 request=$__sd_req nonce={token} result=terminated\") rm -f \"$__sd_ack\" 2>/dev/null || :; __sd_collect_fallbacks; echo killed=yes; exit 0 ;;\n\
              \"SPACDECK_CONTROL_V2 request=$__sd_req nonce={token} result=already_done\") echo killed=no; echo control=already_done; exit 0 ;;\n\
              \"SPACDECK_CONTROL_V2 request=$__sd_req nonce={token} result=rejected\") echo killed=no; echo control=rejected; exit 0 ;;\n\
            esac\n\
            __sd_status=$(cat \"$__sd_state\" 2>/dev/null || echo)\n\
            case \"$__sd_status\" in\n\
-             killed|terminated) rm -f \"$__sd_ack\" 2>/dev/null || :; echo killed=yes; exit 0 ;;\n\
+             killed|terminated) rm -f \"$__sd_ack\" 2>/dev/null || :; __sd_collect_fallbacks; echo killed=yes; exit 0 ;;\n\
              unkillable) echo killed=no; echo control=unkillable; exit 0 ;;\n\
              controlblocked) echo killed=no; echo control=indeterminate; exit 0 ;;\n\
            esac\n\
@@ -1489,6 +1785,7 @@ pub fn kill_script(token: &str, grace_secs: u32) -> Option<String> {
          done\n\
          echo killed=no\n\
          echo control=indeterminate\n",
+        collector = collector,
         wait_secs = grace.saturating_add(15).min(3615),
     ))
 }
@@ -1757,6 +2054,13 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(&format!(
+                "\"schema\":\"{}\"",
+                crate::job::LIFECYCLE_EVENT_SCHEMA
+            )),
+            "{stdout}"
+        );
         assert!(
             stdout.contains("\"event\":\"controller_ready\""),
             "{stdout}"
@@ -2147,6 +2451,81 @@ mod tests {
             .into_iter()
             .filter(|name| name.starts_with(&prefix))
             .collect()
+    }
+
+    const FALLBACK_MARKERS: [&str; 12] = [
+        "pg",
+        "control",
+        "controller",
+        "ready",
+        "ack",
+        "done",
+        "runner_exit",
+        "state",
+        "exit",
+        "events",
+        "broker",
+        "outer",
+    ];
+
+    fn fallback_dir(tmp: &std::path::Path, suffix: &str) -> std::path::PathBuf {
+        tmp.join(format!("spacedeck-{}.{}", effective_uid(), suffix))
+    }
+
+    fn dead_pid() -> String {
+        let mut child = Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
+        let pid = child.id();
+        assert!(child.wait().unwrap().success());
+        pid.to_string()
+    }
+
+    fn process_alive(pid: &str) -> bool {
+        Command::new("sh")
+            .arg("-c")
+            .arg(format!("kill -0 {pid}"))
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    fn write_terminal_fallback(
+        tmp: &std::path::Path,
+        suffix: &str,
+        token: &str,
+        state: &str,
+    ) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = fallback_dir(tmp, suffix);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for marker_suffix in FALLBACK_MARKERS {
+            let value = match marker_suffix {
+                "pg" | "broker" | "controller" | "outer" => format!("{}\n", dead_pid()),
+                "ready" => "ready\n".to_owned(),
+                "state" => format!("{state}\n"),
+                "exit" => "0\n".to_owned(),
+                _ => String::new(),
+            };
+            std::fs::write(
+                dir.join(format!("spacedeck-run-{token}.{marker_suffix}")),
+                value,
+            )
+            .unwrap();
+        }
+        dir
+    }
+
+    fn run_fallback_collector(tmp: &std::path::Path) -> std::process::Output {
+        let source = format!(
+            "set -e\n{SUPERVISION_DIRECTORY_PROOF}{}__sd_collect_fallbacks\n",
+            supervision_fallback_collector()
+        );
+        Command::new("sh")
+            .arg("-c")
+            .arg(source)
+            .env("TMPDIR", tmp)
+            .output()
+            .unwrap()
     }
 
     #[test]
@@ -2597,6 +2976,263 @@ mod tests {
                 dir.display()
             );
         }
+    }
+
+    #[test]
+    fn later_supervised_contact_collects_a_fallback_after_outer_shell_death() {
+        let tmp = private_tmp("fallback-later-contact");
+        let elsewhere = tmp.join("canonical-target");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, account_dir(&tmp)).unwrap();
+
+        let token = format!("orphan{}", std::process::id());
+        let source = Script::new(["sh", "-c", "sleep 1"]) // broker remains after this shell dies
+            .supervised(token.clone())
+            .render()
+            .unwrap();
+        let mut outer = Command::new("sh")
+            .arg("-c")
+            .arg(source)
+            .env("TMPDIR", &tmp)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let prefix = format!("spacedeck-{}.", effective_uid());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let fallback = loop {
+            let found = entries(&tmp).into_iter().find(|name| {
+                name.starts_with(&prefix)
+                    && name.len() == prefix.len() + 8
+                    && tmp
+                        .join(name)
+                        .join(format!("spacedeck-run-{token}.ready"))
+                        .exists()
+            });
+            if let Some(name) = found {
+                break tmp.join(name);
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the supervised payload never became ready in a fallback directory: {:?}",
+                entries(&tmp)
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+
+        // This is the launch shell itself. Its broker and payload sessions are
+        // separate setsid children and must finish without its wait loop.
+        let _ = outer.kill();
+        let _ = outer.wait();
+
+        let broker_path = fallback.join(format!("spacedeck-run-{token}.broker"));
+        while !fallback
+            .join(format!("spacedeck-run-{token}.exit"))
+            .exists()
+            || std::fs::read_to_string(&broker_path)
+                .ok()
+                .is_some_and(|pid| process_alive(pid.trim()))
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the detached broker did not publish finite terminal evidence: {:?}",
+                entries(&fallback)
+            );
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            fallback.exists(),
+            "the dead outer shell cleaned the fallback"
+        );
+
+        let later = Script::new(["true"])
+            .supervised(format!("later{}", std::process::id()))
+            .render()
+            .unwrap();
+        let contacted = Command::new("sh")
+            .arg("-c")
+            .arg(later)
+            .env("TMPDIR", &tmp)
+            .output()
+            .unwrap();
+        assert!(
+            contacted.status.success(),
+            "{}",
+            String::from_utf8_lossy(&contacted.stderr)
+        );
+        assert!(
+            !fallback.exists(),
+            "later contact retained a completed fallback: {:?}",
+            entries(&fallback)
+        );
+        assert!(std::fs::symlink_metadata(account_dir(&tmp))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(fallback_dirs(&tmp).is_empty(), "{:?}", entries(&tmp));
+    }
+
+    #[test]
+    fn fallback_collection_retains_a_concurrent_live_sibling() {
+        let tmp = private_tmp("fallback-live");
+        let elsewhere = tmp.join("canonical-target");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, account_dir(&tmp)).unwrap();
+
+        let token = format!("live{}", std::process::id());
+        let source = Script::new(["sh", "-c", "sleep 30"])
+            .supervised(token.clone())
+            .render()
+            .unwrap();
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(source)
+            .env("TMPDIR", &tmp)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let prefix = format!("spacedeck-{}.", effective_uid());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let fallback = loop {
+            let found = entries(&tmp).into_iter().find(|name| {
+                name.starts_with(&prefix)
+                    && name.len() == prefix.len() + 8
+                    && tmp
+                        .join(name)
+                        .join(format!("spacedeck-run-{token}.ready"))
+                        .exists()
+            });
+            if let Some(name) = found {
+                break tmp.join(name);
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+
+        let collected = run_fallback_collector(&tmp);
+        assert!(collected.status.success(), "{collected:?}");
+        assert!(fallback.exists(), "collector removed a live sibling");
+
+        let kill = Command::new("sh")
+            .arg("-c")
+            .arg(kill_script(&token, 1).unwrap())
+            .env("TMPDIR", &tmp)
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&kill.stdout).contains("killed=yes"),
+            "{kill:?}"
+        );
+        assert!(!child.wait().unwrap().success());
+        assert!(!fallback.exists());
+    }
+
+    #[test]
+    fn fallback_collection_retains_malformed_symlink_loose_and_foreign_candidates() {
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = private_tmp("fallback-hostile");
+        let malformed = write_terminal_fallback(&tmp, "11111111", "malformed", "drained\njunk");
+
+        // Fallbacks produced before the outer-PID marker was introduced have
+        // no positive proof that their original wrapper is gone.
+        let legacy = write_terminal_fallback(&tmp, "00000000", "legacy", "drained");
+        std::fs::remove_file(legacy.join("spacedeck-run-legacy.outer")).unwrap();
+
+        let trailing = write_terminal_fallback(&tmp, "99999999", "trailing", "drained");
+        let broker = trailing.join("spacedeck-run-trailing.broker");
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(broker)
+            .unwrap()
+            .write_all(b"trailing")
+            .unwrap();
+
+        let full_buffer = write_terminal_fallback(&tmp, "88888888", "full-buffer", "drained");
+        std::fs::write(
+            full_buffer.join("spacedeck-run-full-buffer.broker"),
+            format!("{}\n", "7".repeat(34)),
+        )
+        .unwrap();
+        std::fs::write(
+            full_buffer.join("spacedeck-run-full-buffer.exit"),
+            format!("{}\n", "8".repeat(34)),
+        )
+        .unwrap();
+
+        let symlinked = write_terminal_fallback(&tmp, "22222222", "symlinked", "drained");
+        let state_target = tmp.join("state-target");
+        std::fs::write(&state_target, "drained\n").unwrap();
+        std::fs::remove_file(symlinked.join("spacedeck-run-symlinked.state")).unwrap();
+        std::os::unix::fs::symlink(
+            &state_target,
+            symlinked.join("spacedeck-run-symlinked.state"),
+        )
+        .unwrap();
+
+        let loose = write_terminal_fallback(&tmp, "33333333", "loose", "drained");
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o777)).unwrap();
+
+        let foreign = write_terminal_fallback(&tmp, "44444444", "foreign", "drained");
+        let nobody = Command::new("id")
+            .args(["-u", "nobody"])
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned());
+        let foreign_owned = nobody
+            .as_deref()
+            .filter(|uid| *uid != effective_uid())
+            .is_some_and(|uid| {
+                Command::new("chown")
+                    .args([uid, foreign.to_str().unwrap()])
+                    .status()
+                    .is_ok_and(|status| status.success())
+            });
+
+        let collected = run_fallback_collector(&tmp);
+        assert!(collected.status.success(), "{collected:?}");
+        assert!(malformed.exists());
+        assert!(legacy.exists());
+        assert!(trailing.exists());
+        assert!(full_buffer.exists());
+        assert!(symlinked.exists());
+        assert!(loose.exists());
+        assert!(!foreign_owned || foreign.exists());
+    }
+
+    #[test]
+    fn fallback_collection_retains_when_python_is_unavailable() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = private_tmp("fallback-no-python");
+        let fallback = write_terminal_fallback(&tmp, "55555555", "no-python", "drained");
+        let bin = tmp.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let python = bin.join("python3");
+        std::fs::write(&python, "#!/bin/sh\nexit 127\n").unwrap();
+        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let source = format!(
+            "set -e\n{SUPERVISION_DIRECTORY_PROOF}{}__sd_collect_fallbacks\n",
+            supervision_fallback_collector()
+        );
+        let collected = Command::new("sh")
+            .arg("-c")
+            .arg(source)
+            .env("TMPDIR", &tmp)
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        assert!(collected.status.success(), "{collected:?}");
+        assert!(fallback.exists(), "missing python was treated as absence");
     }
 
     #[test]

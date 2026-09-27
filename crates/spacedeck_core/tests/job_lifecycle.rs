@@ -628,6 +628,82 @@ fn a_nonterminal_poll_with_a_missing_pgid_is_explicitly_unavailable() {
 }
 
 #[test]
+fn a_complete_poll_keeps_healthy_terminal_and_unknown_rows() {
+    let sandbox = Sandbox::new("mixed-poll");
+    let root = sandbox.state_root();
+    let (healthy, _slot, healthy_pgid, healthy_supervisor) = start_live_slot_job(&sandbox, 'H');
+    let _groups = GroupGuard::new([healthy_supervisor, healthy_pgid]);
+
+    let unknown = job_id('N');
+    let terminal = job_id('R');
+    std::fs::create_dir_all(root.active_dir()).unwrap();
+    std::fs::create_dir_all(root.job_dir(&unknown)).unwrap();
+    std::fs::write(root.active_entry(&unknown), b"").unwrap();
+    std::fs::write(
+        PathBuf::from(root.job_dir(&unknown)).join("status"),
+        "running\n",
+    )
+    .unwrap();
+
+    std::fs::create_dir_all(root.job_dir(&terminal)).unwrap();
+    std::fs::write(root.active_entry(&terminal), b"").unwrap();
+    let terminal_dir = PathBuf::from(root.job_dir(&terminal));
+    std::fs::write(terminal_dir.join("status"), "exited:0\n").unwrap();
+    // Terminal status remains authoritative, while malformed markers must be
+    // reduced to empty safe fields rather than forging another poll frame.
+    std::fs::write(terminal_dir.join("pgid"), "bad\tmarker\n").unwrap();
+    std::fs::write(terminal_dir.join("start_key"), "bad\nkey\n").unwrap();
+
+    let duplicate_extras = [terminal.clone(), terminal.clone()];
+    let (stdout, code) = run_wire(
+        &poll_script(&root, &duplicate_extras, PollScope::Active),
+        b"",
+    );
+    assert_eq!(code, 75, "{stdout}");
+    assert_eq!(
+        stdout
+            .lines()
+            .filter(|line| line.starts_with("job\t"))
+            .count(),
+        5,
+        "an uncertain row discarded healthy or terminal rows: {stdout:?}"
+    );
+    let report = PollReport::parse_complete(&stdout).unwrap();
+    assert_eq!(report.jobs.len(), 5);
+    assert_eq!(
+        report
+            .jobs
+            .iter()
+            .filter(|job| job.liveness_error.is_some())
+            .count(),
+        1
+    );
+
+    let uncertain = report.jobs.iter().find(|job| job.id == unknown).unwrap();
+    assert_eq!(
+        uncertain.liveness_error.as_deref(),
+        Some("missing_process_group_id")
+    );
+    assert_eq!(uncertain.reconcile(&report.boot_id), JobStatus::Running);
+    assert!(uncertain.status.holds_slots());
+    assert!(uncertain.group_alive && uncertain.supervisor_alive);
+
+    let good = report.jobs.iter().find(|job| job.id == healthy).unwrap();
+    assert!(good.liveness_error.is_none());
+    assert!(good.group_alive);
+    assert_eq!(good.reconcile(&report.boot_id), JobStatus::Running);
+
+    let finished = report.jobs.iter().find(|job| job.id == terminal).unwrap();
+    assert_eq!(finished.status, JobStatus::Exited(0));
+    assert!(finished.liveness_error.is_none());
+    assert_eq!(finished.reconcile(&report.boot_id), JobStatus::Exited(0));
+    assert!(
+        !stdout.contains("marker"),
+        "raw malformed marker reached the wire: {stdout:?}"
+    );
+}
+
+#[test]
 fn a_live_payload_with_a_malformed_pgid_keeps_its_lease() {
     let sandbox = Sandbox::new("malformed-pgid-reclaim");
     let root = sandbox.state_root();
@@ -763,6 +839,58 @@ fn malformed_start_key_cannot_hide_missing_pgid_from_poll() {
     );
 
     kill_group(pgid);
+}
+
+#[test]
+fn running_malformed_start_keys_are_diagnosed_without_frame_injection() {
+    let sandbox = Sandbox::new("malformed-start-key-running");
+    let root = sandbox.state_root();
+    let (id, slot, pgid, supervisor) = start_live_slot_job(&sandbox, 'Y');
+    let _groups = GroupGuard::new([supervisor, pgid]);
+    let dir = PathBuf::from(root.job_dir(&id));
+
+    let assert_unknown = |stdout: &str, code: i32| {
+        assert_eq!(
+            code, 75,
+            "malformed key was treated as a healthy poll: {stdout:?}"
+        );
+        let report = PollReport::parse_complete(stdout).unwrap();
+        let observation = report.jobs.iter().find(|job| job.id == id).unwrap();
+        assert_eq!(observation.status, JobStatus::Running);
+        assert_eq!(
+            observation.liveness_error.as_deref(),
+            Some("malformed_start_key")
+        );
+        assert!(observation.group_alive && observation.supervisor_alive);
+        assert!(observation.status.holds_slots());
+        assert_eq!(observation.reconcile(&report.boot_id), JobStatus::Running);
+        assert!(
+            PathBuf::from(&slot).exists(),
+            "unknown liveness released the lease"
+        );
+    };
+
+    for raw in [
+        "123\n",
+        "boot 18446744073709551616\n",
+        "boot\t1\n",
+        "boot\n1\n",
+    ] {
+        std::fs::write(dir.join("start_key"), raw).unwrap();
+        let (stdout, code) = run_wire(
+            &poll_script(&root, std::slice::from_ref(&id), PollScope::Active),
+            b"",
+        );
+        assert!(!stdout.contains(raw.trim_end()));
+        assert_unknown(&stdout, code);
+    }
+
+    std::fs::remove_file(dir.join("start_key")).unwrap();
+    let (stdout, code) = run_wire(
+        &poll_script(&root, std::slice::from_ref(&id), PollScope::Active),
+        b"",
+    );
+    assert_unknown(&stdout, code);
 }
 
 #[test]

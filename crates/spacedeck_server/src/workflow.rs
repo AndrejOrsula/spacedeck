@@ -467,7 +467,18 @@ pub async fn copy(
         "context": args.context.clone(),
         "stage": args.stage.clone(),
         "profile_effective": profile.clone(),
+        "mkpath": profile.mkpath,
         "argv": transfer.argv.clone(),
+        "transfer": {
+            "argv": transfer.argv.clone(),
+            "destination": transfer.destination.clone(),
+            "destination_is_remote": transfer.destination_is_remote,
+            "mkpath": transfer.mkpath,
+            "parent_guarded": transfer
+                .local
+                .as_ref()
+                .is_some_and(|local| local.parent_guarded),
+        },
         "max_concurrent": 1,
     });
     if let Some(plan) = deck.gate_with_plan(
@@ -634,17 +645,39 @@ fn prepare_copy(deck: &Spacedeck, args: &CopyArgs) -> Result<PreparedCopy, Error
         ));
     }
     require_prepared_source(&args.source, &configured.sources)?;
-    let guarded_path =
-        workflow::rsync_path_for_directory(&args.context, &args.stage, &args.destination)
-            .map_err(workflow_error)?;
     let mut profile = configured.clone();
     profile.sources = vec![args.source.clone()];
     let mut transfer = profile
-        .transfer(&args.profile, &host.name, &host.addr, false)
+        .transfer_for_host(&args.profile, &host, false)
         .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
-    transfer
-        .argv
-        .insert(1, format!("--rsync-path={guarded_path}"));
+    if host.local {
+        transfer.argv = workflow::guarded_argv_for_directory(
+            &args.context,
+            &args.stage,
+            &transfer.destination,
+            &transfer.argv,
+        )
+        .map_err(workflow_error)?;
+        transfer.mark_local_parent_guarded();
+    } else {
+        // A configured `mkpath` profile already carries its ordinary parent
+        // wrapper. Workflow ownership must be the only remote wrapper, so
+        // remove that unguarded option before binding the stage guard below.
+        if let Some(separator) = transfer.argv.iter().position(|argument| argument == "--") {
+            if let Some(wrapper) = transfer.argv[..separator]
+                .iter()
+                .position(|argument| argument.starts_with("--rsync-path="))
+            {
+                transfer.argv.remove(wrapper);
+            }
+        }
+        let guarded_path =
+            workflow::rsync_path_for_directory(&args.context, &args.stage, &args.destination)
+                .map_err(workflow_error)?;
+        transfer
+            .argv
+            .insert(1, format!("--rsync-path={guarded_path}"));
+    }
     Ok(PreparedCopy {
         host,
         profile,
@@ -924,8 +957,9 @@ fn transport_workflow_error(
 #[cfg(test)]
 mod tests {
     use super::{
-        control, is_rsync_daemon_destination, query, reject_unsafe_rsync_args, submit,
-        submit_safe_argv, Action, ControlArgs, QueryArgs, SubmitArgs, DEFAULT_COPY_TIMEOUT,
+        control, is_rsync_daemon_destination, prepare_copy, query, reject_unsafe_rsync_args,
+        submit, submit_safe_argv, Action, ControlArgs, CopyArgs, QueryArgs, SubmitArgs,
+        DEFAULT_COPY_TIMEOUT,
     };
     use crate::answers;
     use crate::state::Spacedeck;
@@ -1114,6 +1148,127 @@ addr = "h1.example"
             "~otheruser/workflow",
         )
         .is_err());
+    }
+
+    #[test]
+    fn local_workflow_copy_wraps_rsync_and_binds_parent_creation() {
+        let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "spacedeck-workflow-local-copy-{}-{serial}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let source = root.join("snapshots/source");
+        let destination = root.join("destination/nested");
+        std::fs::create_dir_all(&source).unwrap();
+        let text = format!(
+            "[hosts.local]\nlocal = true\n\n[groups]\nwork = [\"local\"]\n\n[sync.workflow]\ndirection = \"push\"\nmkpath = true\nsources = [{:?}]\nto = \"@work:{}\"\n",
+            source.display().to_string(),
+            destination.display()
+        );
+        let (config, inventory) = Inventory::from_toml(&text).unwrap();
+        let deck = Spacedeck::new_with_transport(
+            config,
+            inventory,
+            Arc::new(RecordingTransport {
+                calls: Arc::new(AtomicUsize::new(0)),
+                output: String::new(),
+            }),
+            PlanStore::at(root.join("plans")),
+            None,
+            None,
+            None,
+        );
+        let args = CopyArgs {
+            profile: "workflow".to_owned(),
+            source: source.display().to_string(),
+            destination: destination.display().to_string(),
+            context: Context {
+                host: "local".to_owned(),
+                state_base: None,
+                machine_id: "machine".to_owned(),
+                boot_id: "boot".to_owned(),
+                lease_id: "lease".to_owned(),
+                owner: "owner".to_owned(),
+                operation_id: "operation".to_owned(),
+                attempt_id: "attempt".to_owned(),
+                source_digest: "a".repeat(64),
+                parameters_digest: "b".repeat(64),
+                generation: 1,
+            },
+            stage: "nested-copy".to_owned(),
+            plan: Some(true),
+            plan_token: None,
+        };
+        let prepared = prepare_copy(&deck, &args).unwrap();
+        assert!(!prepared.transfer.destination_is_remote);
+        assert!(prepared.transfer.mkpath);
+        assert!(prepared
+            .transfer
+            .argv
+            .first()
+            .is_some_and(|argument| argument == "python3"));
+        assert!(prepared
+            .transfer
+            .local
+            .as_ref()
+            .is_some_and(|local| local.parent_guarded));
+        assert!(prepared
+            .transfer
+            .argv
+            .iter()
+            .any(|argument| argument == "rsync"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn remote_workflow_copy_replaces_profile_mkpath_wrapper_with_guard() {
+        let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "spacedeck-workflow-remote-copy-{}-{serial}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let source = root.join("snapshots/source");
+        std::fs::create_dir_all(&source).unwrap();
+        let text = format!(
+            "[hosts.remote]\naddr = \"remote.example\"\n\n[groups]\nwork = [\"remote\"]\n\n[sync.workflow]\ndirection = \"push\"\nmkpath = true\nsources = [{:?}]\nto = \"@work:/remote/target\"\n",
+            source.display().to_string()
+        );
+        let (config, inventory) = Inventory::from_toml(&text).unwrap();
+        let deck = Spacedeck::new_with_transport(
+            config,
+            inventory,
+            Arc::new(RecordingTransport {
+                calls: Arc::new(AtomicUsize::new(0)),
+                output: String::new(),
+            }),
+            PlanStore::at(root.join("plans")),
+            None,
+            None,
+            None,
+        );
+        let args = CopyArgs {
+            profile: "workflow".to_owned(),
+            source: source.display().to_string(),
+            destination: "/remote/target".to_owned(),
+            context: context("remote"),
+            stage: "nested-copy".to_owned(),
+            plan: Some(true),
+            plan_token: None,
+        };
+        let prepared = prepare_copy(&deck, &args).unwrap();
+        assert!(prepared.transfer.destination_is_remote);
+        assert!(prepared.transfer.mkpath);
+        let wrappers = prepared
+            .transfer
+            .argv
+            .iter()
+            .filter(|argument| argument.starts_with("--rsync-path="))
+            .collect::<Vec<_>>();
+        assert_eq!(wrappers.len(), 1, "{:?}", prepared.transfer.argv);
+        assert!(wrappers[0].contains("SPACEDECK_SCRIPT_B64="));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

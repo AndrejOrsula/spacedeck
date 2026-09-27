@@ -352,35 +352,114 @@ struct JobsQuery {
 
 /// Query parameters for the free-capacity read.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "FreeQueryInput", deny_unknown_fields)]
 struct FreeQuery {
     /// Host-set expression to read. Defaults to `@all`.
     #[serde(alias = "on")]
     hosts: Option<String>,
-    /// Tags every free-slot candidate must carry, comma-separated (`gpu,fast`).
-    #[serde(default, deserialize_with = "comma_list")]
+    /// Tags every free-slot candidate must carry. Each value may be
+    /// comma-separated (`gpu,fast`), and repeated `require` keys are merged.
     require: Option<Vec<String>>,
     /// Minimum free memory, in MiB, for every free-slot candidate.
     min_free_mem_mb: Option<u64>,
 }
 
-/// A query value that is a list, comma-separated.
+#[derive(Debug)]
+struct FreeQueryInput {
+    hosts: Option<String>,
+    require: Option<Vec<String>>,
+    min_free_mem_mb: Option<u64>,
+}
+
+impl From<FreeQueryInput> for FreeQuery {
+    fn from(input: FreeQueryInput) -> Self {
+        Self {
+            hosts: input.hosts,
+            require: input.require,
+            min_free_mem_mb: input.min_free_mem_mb,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for FreeQueryInput {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct FreeQueryVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for FreeQueryVisitor {
+            type Value = FreeQueryInput;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("free-capacity query parameters")
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+            where
+                M: serde::de::MapAccess<'de>,
+            {
+                let mut hosts = None;
+                let mut hosts_seen = false;
+                let mut require = None;
+                let mut min_free_mem_mb = None;
+                let mut min_free_mem_seen = false;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "hosts" | "on" => {
+                            if hosts_seen {
+                                return Err(serde::de::Error::duplicate_field("hosts"));
+                            }
+                            hosts_seen = true;
+                            hosts = Some(map.next_value()?);
+                        }
+                        "require" => {
+                            let value = map.next_value::<String>()?;
+                            append_comma_list(&mut require, &value);
+                        }
+                        "min_free_mem_mb" => {
+                            if min_free_mem_seen {
+                                return Err(serde::de::Error::duplicate_field("min_free_mem_mb"));
+                            }
+                            min_free_mem_seen = true;
+                            min_free_mem_mb = Some(map.next_value()?);
+                        }
+                        _ => {
+                            return Err(serde::de::Error::unknown_field(
+                                &key,
+                                &["hosts", "on", "require", "min_free_mem_mb"],
+                            ));
+                        }
+                    }
+                }
+
+                Ok(FreeQueryInput {
+                    hosts,
+                    require,
+                    min_free_mem_mb,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(FreeQueryVisitor)
+    }
+}
+
+/// Adds one comma-separated query value to the merged `require` list.
 ///
-/// `serde_urlencoded` cannot read a sequence, so `require: Vec<String>` refused
-/// every value it was sent. Empty items are dropped, so `require=` asks for
-/// nothing. A repeated key is refused as a duplicate rather than half-read.
-fn comma_list<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let text = <String as serde::Deserialize>::deserialize(deserializer)?;
-    Ok(Some(
-        text.split(',')
+/// Empty items are dropped, so `require=` asks for nothing. This is applied to
+/// each occurrence, making `require=gpu&require=fast` equivalent to
+/// `require=gpu,fast` while unknown keys and duplicate aliases remain refused.
+fn append_comma_list(list: &mut Option<Vec<String>>, value: &str) {
+    let values = list.get_or_insert_with(Vec::new);
+    values.extend(
+        value
+            .split(',')
             .map(str::trim)
             .filter(|item| !item.is_empty())
-            .map(str::to_owned)
-            .collect(),
-    ))
+            .map(str::to_owned),
+    );
 }
 
 /// Query parameters for one job's record.
@@ -576,6 +655,9 @@ struct CopyBody {
     sources: Vec<String>,
     destination: String,
     exclude: Option<Vec<String>>,
+    /// Opt into creating missing remote destination parents.
+    #[serde(default)]
+    mkpath: bool,
     #[serde(alias = "plan_only")]
     plan: Option<bool>,
     plan_token: Option<String>,
@@ -721,14 +803,101 @@ fn service_worker() -> &'static str {
 /// Every shell and bundle response is revalidated before it is reused.
 ///
 /// `no-cache` is not "do not store": the browser keeps the file and asks the
-/// server before reusing it. The bundle, served from disk, carries `ETag` and
-/// `Last-Modified`, so an unchanged bundle costs a 304; the compiled-in shell
-/// files carry no validator and are sent again, which is a few kilobytes.
-/// Without it the page and the bundle were reused on heuristic freshness, and an upgraded server could meet
-/// an old page with a new bundle — two files that share element ids, event
-/// names and the token hand-off.
+/// server before reusing it. Both the compiled-in shell and the bundle served
+/// from disk carry validators, so an unchanged asset costs a 304. Without it
+/// the page and the bundle were reused on heuristic freshness, and an upgraded
+/// server could meet an old page with a new bundle — two files that share
+/// element ids, event names and the token hand-off.
 const SHELL_CACHE_CONTROL: (axum::http::HeaderName, &str) =
     (axum::http::header::CACHE_CONTROL, "no-cache");
+
+/// An opaque, strong validator for one compiled-in shell asset.
+///
+/// The value is derived from the bytes rather than the route or package
+/// version, so aliases with identical representations share a validator and a
+/// changed asset cannot answer a conditional request with an old body.
+fn shell_etag(body: &[u8]) -> axum::http::HeaderValue {
+    let digest = shell_digest(&[body]);
+    match axum::http::HeaderValue::try_from(format!("\"{digest:016x}\"")) {
+        Ok(value) => value,
+        Err(_) => axum::http::HeaderValue::from_static("\"0\""),
+    }
+}
+
+/// Whether an `If-None-Match` value matches the current representation.
+///
+/// GET and HEAD use weak comparison: a `W/` validator, a comma-separated list
+/// and `*` all have the HTTP meaning browsers expect. Commas inside a quoted
+/// opaque tag are retained, matching `tower-http`'s disk-serving path.
+fn if_none_match_matches(value: &axum::http::HeaderValue, etag: &axum::http::HeaderValue) -> bool {
+    let bytes = value.as_bytes();
+    if trim_ows(bytes) == b"*" {
+        return true;
+    }
+    let mut start = 0;
+    let mut in_quotes = false;
+    for (index, byte) in bytes.iter().copied().enumerate() {
+        match byte {
+            b'"' => in_quotes = !in_quotes,
+            b',' if !in_quotes => {
+                if if_none_match_tag_matches(&bytes[start..index], etag.as_bytes()) {
+                    return true;
+                }
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    if_none_match_tag_matches(&bytes[start..], etag.as_bytes())
+}
+
+/// Weak comparison of one parsed `If-None-Match` entry.
+fn if_none_match_tag_matches(candidate: &[u8], etag: &[u8]) -> bool {
+    let candidate = trim_ows(candidate);
+    if candidate == b"*" {
+        return true;
+    }
+    let candidate = candidate.strip_prefix(b"W/").unwrap_or(candidate);
+    let etag = etag.strip_prefix(b"W/").unwrap_or(etag);
+    candidate == etag
+}
+
+/// RFC 9110 optional whitespace around a list member.
+fn trim_ows(value: &[u8]) -> &[u8] {
+    let start = value
+        .iter()
+        .position(|byte| *byte != b' ' && *byte != b'\t')
+        .unwrap_or(value.len());
+    let end = value
+        .iter()
+        .rposition(|byte| *byte != b' ' && *byte != b'\t')
+        .map_or(0, |index| index + 1);
+    if start >= end {
+        &[]
+    } else {
+        &value[start..end]
+    }
+}
+
+/// Builds an embedded shell response with its validator and conditional body.
+fn compiled_shell_response(
+    request: &axum::extract::Request,
+    mut headers: HeaderMap,
+    body: &'static [u8],
+    etag: &axum::http::HeaderValue,
+) -> Response {
+    headers.insert(axum::http::header::ETAG, etag.clone());
+    if (request.method() == axum::http::Method::GET || request.method() == axum::http::Method::HEAD)
+        && request
+            .headers()
+            .get_all(axum::http::header::IF_NONE_MATCH)
+            .iter()
+            .any(|value| if_none_match_matches(value, etag))
+    {
+        return (StatusCode::NOT_MODIFIED, headers).into_response();
+    }
+    (headers, body).into_response()
+}
 
 /// Builds the router.
 ///
@@ -809,11 +978,13 @@ fn build_router(
                 axum::http::HeaderValue::from_static("DENY"),
             );
         }
+        let etag = shell_etag(body);
         router = router.route(
             path,
-            get(move || {
+            get(move |request: axum::extract::Request| {
                 let headers = headers.clone();
-                async move { (headers, body) }
+                let etag = etag.clone();
+                async move { compiled_shell_response(&request, headers, body, &etag) }
             }),
         );
     }
@@ -844,13 +1015,22 @@ fn build_router(
     let router = router
         .route(
             "/sw.js",
-            get(|| async {
-                (
-                    [
-                        (axum::http::header::CONTENT_TYPE, "text/javascript"),
-                        SHELL_CACHE_CONTROL,
-                    ],
-                    service_worker(),
+            get(|request: axum::extract::Request| async move {
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    axum::http::header::CONTENT_TYPE,
+                    axum::http::HeaderValue::from_static("text/javascript"),
+                );
+                headers.insert(
+                    SHELL_CACHE_CONTROL.0,
+                    axum::http::HeaderValue::from_static(SHELL_CACHE_CONTROL.1),
+                );
+                let body = service_worker();
+                compiled_shell_response(
+                    &request,
+                    headers,
+                    body.as_bytes(),
+                    &shell_etag(body.as_bytes()),
                 )
             }),
         )
@@ -1332,6 +1512,7 @@ async fn sync_profiles(
             json!({
                 "name": name,
                 "direction": profile.direction.to_string(),
+                "mkpath": profile.mkpath,
                 // A profile whose endpoint does not parse still has a name, and
                 // a Sync tab that omits it is how a broken profile becomes
                 // invisible rather than obviously broken.
@@ -1349,11 +1530,19 @@ async fn sync_profiles(
     .into_response()
 }
 
-/// A telemetry sweep of a host set: reachability, load, memory, disk and GPUs.
+/// A telemetry sweep of a host set: reachability, load, memory, disk, GPUs and
+/// measured detached-job support and the fresh GPU-recovery capacity policy.
+/// Each GPU keeps an optional wire memory marker (`supported`, `unsupported`
+/// or `unknown`); human output renders the exact unsupported pair as `n/a` and
+/// malformed or mixed readings as `unknown`. A reachable row preserves the
+/// recovery state and warning beside its configured slots.
 ///
 /// The same sample `status` and `gpus` print, in the envelope. It is a live
 /// sweep and costs a connection per host, which is why the cockpit polls it on
-/// a timer rather than per keystroke.
+/// a timer rather than per keystroke. A successful capability probe adds
+/// `job_support` (`supported`, `degraded` or `unsupported`) to each row; a
+/// failed or timed-out probe leaves telemetry intact and reports its uncertainty
+/// in `job_support_error`.
 async fn fleet(
     State(api): State<Api>,
     headers: HeaderMap,
@@ -1367,14 +1556,16 @@ async fn fleet(
         Ok(hosts) => hosts,
         Err(error) => return error.into_response(),
     };
+    let client = api.deck.job_client();
     let telemetry = api.deck.sampler();
-    let samples = telemetry
-        .sample(
-            api.deck.transport(),
-            &hosts,
-            api.deck.config().defaults.max_concurrent.max(1),
-        )
-        .await;
+    let samples = spacedeck::ops::fleet_samples(
+        &client,
+        &telemetry,
+        &hosts,
+        api.deck.config().defaults.max_concurrent.max(1),
+        api.deck.config().defaults.telemetry_timeout,
+    )
+    .await;
     // The trend behind each row, from the ring this sweep just appended to,
     // so the web cockpit draws the same sparkline the terminal one does.
     let trends = match api.deck.trends_bounded(&hosts).await {
@@ -1435,7 +1626,7 @@ async fn jobs(
     } else {
         spacedeck::launch::PollScope::Active
     };
-    // One listing for every face (§15 S2). This route used to fan out and build
+    // One listing for every face. This route used to fan out and build
     // its own rows, and it neither dropped a job that had already reached a
     // terminal state nor sorted the answer — so the same fleet, at the same
     // instant, gave a person at a terminal and an agent over HTTP two different
@@ -1456,7 +1647,7 @@ async fn jobs(
         .rows
         .iter()
         .map(|row| {
-            json!({
+            let mut body = json!({
                 "job_id": row.job_id,
                 "host": row.host,
                 "status": row.status.to_string(),
@@ -1468,7 +1659,11 @@ async fn jobs(
                 "tag": row.tag,
                 "manifest_id": row.manifest_id,
                 "gang_id": row.gang_id,
-            })
+            });
+            if let Some(error) = &row.liveness_error {
+                body["liveness_error"] = json!(error);
+            }
+            body
         })
         .collect();
     let body = json!({
@@ -1753,7 +1948,10 @@ where
     }
 }
 
-/// Free capacity per host: a lease fact, not a telemetry one.
+/// Free capacity per host: a lease fact, with the effective capacity policy
+/// carried beside it when the host answered. A failed recovery probe remains a
+/// normal candidate with an `unknown` policy; only an occupancy transport
+/// failure becomes an unreachable row.
 async fn free(
     State(api): State<Api>,
     headers: HeaderMap,
@@ -2275,6 +2473,7 @@ async fn copy(State(api): State<Api>, headers: HeaderMap, Json(body): Json<CopyB
         sources: body.sources,
         destination: body.destination,
         exclude: body.exclude,
+        mkpath: body.mkpath,
         plan: body.plan,
         plan_token: body.plan_token,
     };
@@ -3536,6 +3735,21 @@ mod tests {
             "sources": ["source"],
             "destination": "destination"
         }));
+        let legacy = serde_json::from_value::<CopyBody>(serde_json::json!({
+            "hosts": "@all",
+            "sources": ["source"],
+            "destination": "destination"
+        }))
+        .unwrap();
+        assert!(!legacy.mkpath, "omitted mkpath keeps the old wire default");
+        let enabled = serde_json::from_value::<CopyBody>(serde_json::json!({
+            "hosts": "@all",
+            "sources": ["source"],
+            "destination": "destination",
+            "mkpath": true
+        }))
+        .unwrap();
+        assert!(enabled.mkpath);
         assert_unknown_field_is_rejected::<FetchBody>(serde_json::json!({
             "hosts": "@all",
             "remote": "remote",

@@ -19,8 +19,8 @@ use spacedeck::plan::PlanStore;
 use spacedeck::ssh::{HostKeyPolicy, SshTransport};
 use spacedeck::Inventory;
 use spacedeck_tui::ops::{
-    CancelRequest, Gated, ManifestInput, OpsError, ResumeRequest, SubmitRequest, SyncRequest,
-    WakeRequest,
+    CancelRequest, Gated, ManifestInput, OpsError, ResumeAnswer, ResumeRequest, SubmitRequest,
+    SyncRequest, WakeRequest,
 };
 use spacedeck_tui::{App, FleetOps, HttpOps, RunAnswer, View};
 
@@ -104,7 +104,25 @@ async fn the_cockpit_renders_the_same_fleet_over_http_as_over_ssh() {
 /// agree about one.
 static SERVED_SERIAL: AtomicUsize = AtomicUsize::new(0);
 
+struct OfflinePlanRoot(std::path::PathBuf);
+
+impl Drop for OfflinePlanRoot {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.0) {
+            eprintln!(
+                "cannot remove offline plan fixture {}: {error}",
+                self.0.display()
+            );
+        }
+    }
+}
+
 async fn served() -> (String, tokio::task::JoinHandle<()>) {
+    let (base, server, _) = served_with_plan_root().await;
+    (base, server)
+}
+
+async fn served_with_plan_root() -> (String, tokio::task::JoinHandle<()>, std::path::PathBuf) {
     let text = r#"
 [hosts.h1]
 addr = "127.0.0.99"
@@ -127,19 +145,40 @@ into = "~/code"
     // One store per server, not per process: the tests in this binary run
     // in parallel, and a plan one of them mints must not appear in another's
     // `plans` listing.
-    let plans = PlanStore::at(std::env::temp_dir().join(format!(
+    let plan_root = std::env::temp_dir().join(format!(
         "spacedeck-remote-offline-plans-{}-{}",
         std::process::id(),
         SERVED_SERIAL.fetch_add(1, Ordering::Relaxed)
-    )));
+    ));
+    std::fs::create_dir(&plan_root).expect("exclusively create offline plan fixture");
+    let plan_guard = OfflinePlanRoot(plan_root.clone());
+    let plans = PlanStore::at(plan_root.clone());
     let deck = spacedeck_server::Spacedeck::new(config, inventory, transport, plans, None, None);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bound = listener.local_addr().unwrap();
     let router = spacedeck_server::http::router(deck, "test-token".to_owned());
     let server = tokio::spawn(async move {
+        let _plan_guard = plan_guard;
         let _ = axum::serve(listener, router).await;
     });
-    (format!("http://{bound}"), server)
+    (format!("http://{bound}"), server, plan_root)
+}
+
+#[tokio::test]
+async fn offline_server_shutdown_removes_its_private_pending_plans() {
+    let (base, server, root) = served_with_plan_root().await;
+    let ops = HttpOps::new(&base, "test-token").unwrap();
+    let answer = ops
+        .run("h1,h2,h3", &["true".to_owned()], None, &[])
+        .await
+        .unwrap();
+    let RunAnswer::NeedsConfirmation { token, .. } = answer else {
+        panic!("expected private pending plan");
+    };
+    assert!(root.join(format!("{token}.json")).is_file());
+    server.abort();
+    let _ = server.await;
+    assert!(!root.exists(), "private plans survived shutdown: {root:?}");
 }
 
 #[derive(Clone, Copy)]
@@ -634,7 +673,10 @@ async fn every_view_the_cockpit_draws_is_answered_over_http() {
         ))
         .await
         .unwrap();
-    assert!(matches!(answer, Gated::Plan(plan) if plan.has_token()));
+    assert!(matches!(answer, Gated::Plan(plan)
+        if plan.has_token()
+            && plan.summary.contains("command:")
+            && plan.jobs.as_ref().is_some_and(|jobs| !jobs.is_empty())));
 
     // A path is never sent to the server as if it were manifest text.
     let error = ops
@@ -779,6 +821,86 @@ impl spacedeck::transport::Transport for ExpiryCountingTransport {
 }
 
 #[tokio::test]
+async fn explicit_run_environment_stays_private_and_binds_confirmation() {
+    let (config, inventory) = Inventory::from_toml("[hosts.\"h[1-3]\"]\n").unwrap();
+    let root = std::env::temp_dir().join(format!(
+        "spacedeck-explicit-env-{}-{}",
+        std::process::id(),
+        SERVED_SERIAL.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let guard = OfflinePlanRoot(root.clone());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let deck = spacedeck_server::Spacedeck::new_with_transport(
+        config,
+        inventory,
+        Arc::new(ExpiryCountingTransport(Arc::clone(&calls))),
+        PlanStore::at(root.join("plans")),
+        Some(spacedeck::audit::AuditLog::at(root.join("audit.jsonl"))),
+        None,
+        None,
+    );
+    let router = spacedeck_server::http::router(deck, "private-env-test".to_owned());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let _guard = guard;
+        axum::serve(listener, router).await
+    });
+    let ops = HttpOps::new(&base, "private-env-test").unwrap();
+    let command = ["true".to_owned()];
+    let secret = "browser-only $ ' = value";
+    let environment = spacedeck::env::SecretEnvironment::new(vec![
+        ("TOKEN".to_owned(), secret.to_owned()),
+        ("EMPTY".to_owned(), String::new()),
+    ])
+    .unwrap();
+    let changed = spacedeck::env::SecretEnvironment::new(vec![
+        ("TOKEN".to_owned(), "changed-private-value".to_owned()),
+        ("EMPTY".to_owned(), String::new()),
+    ])
+    .unwrap();
+
+    for (confirmation_env, matches) in [(&changed, false), (&environment, true)] {
+        let answer = ops
+            .run_with_explicit_environment("h1,h2,h3", &command, None, &environment)
+            .await
+            .unwrap();
+        let RunAnswer::NeedsConfirmation { token, summary, .. } = answer else {
+            panic!("explicit environment must use the shared plan gate");
+        };
+        assert!(!summary.contains(secret));
+        assert!(!format!("{:?}", ops.plans().await.unwrap()).contains(secret));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let result = ops
+            .confirm_run_with_explicit_environment(
+                "h1,h2,h3",
+                &command,
+                None,
+                confirmation_env,
+                &token,
+            )
+            .await;
+        if matches {
+            assert!(matches!(result.unwrap(), RunAnswer::Rows(_)));
+            assert!(calls.load(Ordering::SeqCst) > 0);
+        } else {
+            let error = result.expect_err("changed private values must refuse");
+            assert_eq!(error.kind, spacedeck::ops::FleetErrorKind::Refused);
+            assert!(!error.message.contains(secret));
+            assert!(!error.message.contains("changed-private-value"));
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        }
+    }
+    let audit = std::fs::read_to_string(root.join("audit.jsonl")).unwrap();
+    assert!(!audit.contains(secret));
+    assert!(!audit.contains("changed-private-value"));
+    server.abort();
+    let _ = server.await;
+    assert!(!root.exists());
+}
+
+#[tokio::test]
 async fn an_expired_remote_confirmation_is_refused_without_target_work() {
     let (config, inventory) = Inventory::from_toml("[hosts.\"h[1-3]\"]\n").unwrap();
     let root = std::env::temp_dir().join(format!(
@@ -871,12 +993,18 @@ async fn remote_history_carries_the_skipped_line_count_and_tolerates_its_absence
 /// and an older server that answers without it still decodes.
 #[tokio::test]
 async fn remote_job_detail_carries_the_lifecycle_journal_and_tolerates_its_absence() {
+    let context =
+        spacedeck::job_diagnostics::TelemetryContext::unavailable("server", "ring unavailable");
     let (base, _capabilities, calls, server) = fixture_server(
         AdapterOperation::Status,
         serde_json::json!({
             "job_id": "job",
             "host": "h1",
             "status": "killed",
+            "liveness_error": "supervisor_liveness_unknown",
+            "stderr_tail": "diagnostic-1\ndiagnostic-2\n",
+            "stderr_tail_truncated": true,
+            "telemetry_context": serde_json::to_value(&context).unwrap(),
             "meta": {},
             "events": [
                 {"event": "supervisor_started", "schema": "spacedeck/lifecycle-v1"},
@@ -903,6 +1031,25 @@ async fn remote_job_detail_carries_the_lifecycle_journal_and_tolerates_its_absen
     // An event-line schema this build does not know is kept, not dropped.
     assert_eq!(detail.events[2].schema, "spacedeck/lifecycle-v9");
     assert_eq!(detail.events_skipped, 2, "{detail:?}");
+    assert_eq!(
+        detail.liveness_error.as_deref(),
+        Some("supervisor_liveness_unknown"),
+        "{detail:?}"
+    );
+    assert_eq!(
+        detail.stderr_tail.as_deref(),
+        Some("diagnostic-1\ndiagnostic-2\n"),
+        "{detail:?}"
+    );
+    assert!(detail.stderr_tail_truncated, "{detail:?}");
+    assert_eq!(
+        detail
+            .telemetry_context
+            .as_ref()
+            .map(spacedeck::job_diagnostics::TelemetryContext::text_lines),
+        Some(context.text_lines()),
+        "{detail:?}"
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     // And the detail the cockpit draws from it carries the section (the
     // rows themselves are pinned by the state machine's own test; the test
@@ -925,6 +1072,109 @@ async fn remote_job_detail_carries_the_lifecycle_journal_and_tolerates_its_absen
     let detail = ops.job_detail("job").await.unwrap();
     assert!(detail.events.is_empty(), "{detail:?}");
     assert_eq!(detail.events_skipped, 0, "{detail:?}");
+    assert_eq!(detail.liveness_error, None, "{detail:?}");
+    assert_eq!(detail.stderr_tail, None, "{detail:?}");
+    assert!(!detail.stderr_tail_truncated, "{detail:?}");
+    assert_eq!(detail.telemetry_context, None, "{detail:?}");
+    server.abort();
+}
+
+/// Diagnostics are additive on job rows, and an old response without
+/// the field still decodes as an absent diagnostic.
+#[tokio::test]
+async fn remote_jobs_carries_liveness_diagnostics_and_tolerates_old_rows() {
+    let (base, _capabilities, calls, server) = fixture_server(
+        AdapterOperation::Jobs,
+        serde_json::json!({
+            "results": [{
+                "job_id": "job",
+                "host": "h1",
+                "status": "running",
+                "liveness_error": "missing_supervisor_process_group_id"
+            }],
+            "summary": {"unreachable": 0}
+        }),
+    )
+    .await;
+    let ops = HttpOps::new(&base, "test-token").unwrap();
+    let listing = ops.jobs(false).await.unwrap();
+    assert_eq!(
+        listing.rows[0].liveness_error.as_deref(),
+        Some("missing_supervisor_process_group_id")
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    server.abort();
+
+    let (base, _capabilities, _calls, server) = fixture_server(
+        AdapterOperation::Jobs,
+        serde_json::json!({
+            "results": [{
+                "job_id": "job",
+                "host": "h1",
+                "status": "running"
+            }],
+            "summary": {"unreachable": 0}
+        }),
+    )
+    .await;
+    let ops = HttpOps::new(&base, "test-token").unwrap();
+    let listing = ops.jobs(false).await.unwrap();
+    assert_eq!(listing.rows[0].liveness_error, None);
+    server.abort();
+}
+
+/// Resume diagnostics are additive on the HTTP response, and old responses
+/// without the list still decode as an empty diagnostic set.
+#[tokio::test]
+async fn remote_resume_carries_liveness_diagnostics_and_tolerates_old_responses() {
+    let body = serde_json::json!({
+        "schema": "spacedeck/v1",
+        "ok": true,
+        "manifest_id": "manifest",
+        "found_on": "h1",
+        "total": 1,
+        "already_placed": 1,
+        "remaining": 0,
+        "placed_now": 0,
+        "unread_excluded": [],
+        "liveness_errors": [{
+            "host": "h1",
+            "job_id": "sd-01JQZ000000000000000000000",
+            "liveness_error": "process_group_liveness_unknown"
+        }]
+    });
+    let (base, _capabilities, calls, server) = fixture_server(AdapterOperation::Resume, body).await;
+    let ops = HttpOps::new(&base, "test-token").unwrap();
+    let answer = ops.resume(&ResumeRequest::new("manifest")).await.unwrap();
+    let Gated::Completed(ResumeAnswer::Preview(preview)) = answer else {
+        panic!("expected resume preview: {answer:?}");
+    };
+    assert_eq!(
+        preview.liveness_errors[0].liveness_error,
+        "process_group_liveness_unknown"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    server.abort();
+
+    let old_body = serde_json::json!({
+        "schema": "spacedeck/v1",
+        "ok": true,
+        "manifest_id": "manifest",
+        "found_on": "h1",
+        "total": 1,
+        "already_placed": 1,
+        "remaining": 0,
+        "placed_now": 0,
+        "unread_excluded": []
+    });
+    let (base, _capabilities, _calls, server) =
+        fixture_server(AdapterOperation::Resume, old_body).await;
+    let ops = HttpOps::new(&base, "test-token").unwrap();
+    let answer = ops.resume(&ResumeRequest::new("manifest")).await.unwrap();
+    let Gated::Completed(ResumeAnswer::Preview(preview)) = answer else {
+        panic!("expected old resume preview: {answer:?}");
+    };
+    assert!(preview.liveness_errors.is_empty(), "{preview:?}");
     server.abort();
 }
 

@@ -38,6 +38,7 @@ wasm-bindgen-futures.workspace = true
 web-sys = { workspace = true, features = ["Storage", "Window", "Location", "History", "console", "Performance", "HtmlTextAreaElement", "KeyboardEvent", "KeyboardEventInit", "Element"] }
 
 [dev-dependencies]
+serde_json.workspace = true
 # The cockpit's tests run in a real browser: `localStorage`, `location` and
 # `history` are the things being tested, and none of them exist under node.
 # `wasm-pack test --firefox --headless -p spacedeck_cockpit`, or the runner

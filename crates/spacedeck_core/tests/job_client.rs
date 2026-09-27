@@ -34,10 +34,12 @@ impl Fixture {
             host: Host {
                 name: "sandbox".to_owned(),
                 addr: "sandbox".to_owned(),
+                local: false,
                 peer_addr: None,
                 tags: Vec::new(),
                 gpus: 0,
                 slots,
+                slots_explicit: true,
                 strict_gpu: false,
                 path: None,
                 state_root: Some(root.to_string_lossy().into_owned()),
@@ -1908,7 +1910,10 @@ async fn a_narrowing_proceeds_past_an_excluded_dead_host_and_names_it() {
     }
     let transport = LocalTransport::new().with_unreachable("beta");
     let client = JobClient::new(&transport);
-    let search = vec![alpha.host.clone()];
+    // Both hosts are search hosts: alpha answers with the manifest while beta
+    // remains unanswered. Finding a copy on one host must still let an
+    // explicit narrowing exclude beta and name it in `unread_excluded`.
+    let search = vec![alpha.host.clone(), beta.host.clone()];
     let limits = spacedeck_core::inventory::Limits::default();
     let resolve = names_resolver(pool);
 
