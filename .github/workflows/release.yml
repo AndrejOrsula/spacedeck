@@ -27,8 +27,8 @@ permissions:
 env:
   MSRV: "1.90"
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-  # Release packaging reads target/<triple>/release; do not inherit a runner
-  # user's shared target directory.
+  # Native and WASM commands use the checked-out workspace target.  The build
+  # job gives each cross target its own runner-temp directory below.
   CARGO_TARGET_DIR: target
   CARGO_TERM_COLOR: always
 
@@ -55,7 +55,7 @@ jobs:
           cargo metadata --locked --offline --no-deps --format-version 1 |
             python3 .github/scripts/check-release-version.py --version "$version"
 
-      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
 
       # Keep release acceptance identical to push/PR acceptance.  This also
       # installs and checks the exact wasm-bindgen CLI selected by Cargo.lock.
@@ -82,7 +82,7 @@ jobs:
           toolchain: ${{ env.MSRV }}
           targets: wasm32-unknown-unknown
 
-      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: ${{ matrix.target }}
 
@@ -110,15 +110,21 @@ jobs:
         # Neither is present in cross's pinned image, so override host-only
         # build settings at the command boundary.  The target linker comes
         # from the image's target environment.
+        env:
+          # Keep cross output separate from the native/WASM workspace target
+          # and from the other matrix target's host build-script cache.
+          CROSS_TARGET_DIR: ${{ runner.temp }}/spacedeck-cross/${{ matrix.target }}
         run: >-
           cross build --config 'build.rustc-wrapper=""'
           --config 'target.x86_64-unknown-linux-gnu.linker="cc"'
           --config 'target.x86_64-unknown-linux-gnu.rustflags=[]'
           --release --locked -p spacedeck_cli --target ${{ matrix.target }}
+          --target-dir "$CROSS_TARGET_DIR"
 
       - name: package and verify the rehearsal artifact
         env:
           TARGET: ${{ matrix.target }}
+          CROSS_TARGET_DIR: ${{ runner.temp }}/spacedeck-cross/${{ matrix.target }}
         run: |
           set -euo pipefail
           version="${RELEASE_TAG#v}"
@@ -128,7 +134,7 @@ jobs:
           fi
           staging="spacedeck-${version}-${TARGET}"
           archive="${staging}.tar.gz"
-          test -x "target/${TARGET}/release/spacedeck"
+          test -x "$CROSS_TARGET_DIR/${TARGET}/release/spacedeck"
           test -s cockpit/cockpit.js
           test -s cockpit/cockpit_bg.wasm
           webpki_license="$(
@@ -137,7 +143,7 @@ jobs:
           )"
           test -s "$webpki_license"
           mkdir "$staging"
-          cp "target/${TARGET}/release/spacedeck" "$staging/"
+          cp "$CROSS_TARGET_DIR/${TARGET}/release/spacedeck" "$staging/"
           revision="$(git rev-parse HEAD)"
           repository="$(
             cargo metadata --locked --offline --no-deps --format-version 1 |

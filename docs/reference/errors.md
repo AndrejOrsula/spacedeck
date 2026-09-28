@@ -54,7 +54,7 @@ A machine-readable classification of a refusal.<br><br>The exit code classifies 
 | `plan_refused` | The plan token was unknown, spent, expired, or minted for another call. |
 | `not_found` | What was asked for is not there: a job, a manifest, a profile, a session. The caller's error on every face — MCP `invalid_params`, HTTP 404, command-line exit 2 — because nothing ran on its behalf. |
 | `unreachable` | A host could not be reached, or the command could not be run on it. Retryable when the transport says so — MCP `internal_error` with `retryable` in `data`, or an `isError` result for a listing no host answered; HTTP 503, beside the row for a ping; command-line exit 3 (or 1 when some hosts answered). |
-| `internal` | Something went wrong that is not the caller's fault. |
+| `internal` | Something went wrong that is not the caller's fault, including a host that answered with malformed pane data. |
 
 ## `AuditLookupError`
 

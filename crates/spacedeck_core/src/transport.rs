@@ -363,8 +363,10 @@ pub trait Transport: Send + Sync {
 
 /// A piece of a running command's output, as it arrived.
 ///
-/// Not a line: a chunk ends wherever the network happened to split it, which
-/// may be mid-line or mid-character. Whoever turns these into lines owns the
+/// Not a line: a transport packet may end wherever the network happened to
+/// split it, including mid-line or mid-character, before the transport's
+/// decoder runs. `Chunk.text` is always valid UTF-8, and shared chunking keeps
+/// scalar values whole; whoever turns chunks into lines owns the line
 /// remainder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chunk {

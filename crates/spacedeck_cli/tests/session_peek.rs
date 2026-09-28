@@ -1,0 +1,586 @@
+//! Public CLI regressions for the session peek contract.
+//!
+//! The child uses the production local-host router with the same account and
+//! private HOME, target state root and PATH. Fake multiplexers are the only
+//! session tools; the real base64 decoder remains behind the encoder shim used
+//! to make a malformed pane response.
+
+#![cfg(all(unix, target_os = "linux"))]
+#![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+
+use std::fs::OpenOptions;
+use std::io::Read as _;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::Value;
+
+static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
+
+const CHILD_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_CHILD_OUTPUT: usize = 64 * 1024;
+
+struct Sentinel {
+    path: PathBuf,
+    bytes: Vec<u8>,
+    mode: u32,
+}
+
+struct Spawned {
+    child: Child,
+    stdout_path: PathBuf,
+    stderr_path: PathBuf,
+}
+
+struct Fixture {
+    root: PathBuf,
+    home: PathBuf,
+    config_home: PathBuf,
+    cache: PathBuf,
+    data: PathBuf,
+    state: PathBuf,
+    runtime: PathBuf,
+    tmp: PathBuf,
+    bin: PathBuf,
+    config: PathBuf,
+    mode: PathBuf,
+    calls: PathBuf,
+    sentinels: Vec<Sentinel>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock before epoch")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "spacedeck-cli-session-peek-{}-{stamp}-{}",
+            std::process::id(),
+            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
+        ));
+        private_root(&root);
+
+        let home = private_dir(&root.join("home"));
+        let config_home = private_dir(&root.join("xdg-config"));
+        let cache = private_dir(&root.join("xdg-cache"));
+        let data = private_dir(&root.join("xdg-data"));
+        let state = private_dir(&root.join("xdg-state"));
+        let runtime = private_dir(&root.join("xdg-runtime"));
+        let tmp = private_dir(&root.join("tmp"));
+        let target_state = private_dir(&root.join("target-state"));
+        let bin = private_dir(&root.join("bin"));
+        let mode = root.join("mode");
+        let calls = root.join("tool-calls");
+        private_file(&mode, b"empty\n");
+        private_file(&calls, b"");
+
+        let sentinel_specs = make_sentinels(&home, &state, &target_state);
+
+        install_fake_tools(&bin, &mode, &calls);
+
+        let machine_id = std::fs::read_to_string("/etc/machine-id")
+            .expect("machine-id")
+            .trim()
+            .to_owned();
+        let config = root.join("config.toml");
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        let config_text = format!(
+            r#"[defaults]
+max_concurrent = 1
+connect_timeout = "1s"
+handshake_timeout = "1s"
+command_timeout = "5s"
+
+[usage]
+enabled = false
+
+[limits]
+max_hosts_per_op = 1
+
+[hosts.local]
+local = true
+slots = 1
+path = {path:?}
+state_root = {target_state:?}
+
+[token_authority]
+locator = "local"
+machine_id = {machine_id:?}
+namespace = "session-peek-test"
+"#,
+            path = path,
+            target_state = target_state.display().to_string(),
+            machine_id = machine_id,
+        );
+        std::fs::write(&config, config_text).expect("write private config");
+
+        Self {
+            root,
+            home,
+            config_home,
+            cache,
+            data,
+            state,
+            runtime,
+            tmp,
+            bin,
+            config,
+            mode,
+            calls,
+            sentinels: sentinel_specs,
+        }
+    }
+
+    fn command(&self, args: &[String]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_spacedeck"));
+        command
+            .env_clear()
+            .env("HOME", &self.home)
+            .env("USER", "spacedeck-session-peek")
+            .env("LANG", "C.UTF-8")
+            .env("TMPDIR", &self.tmp)
+            .env("XDG_CONFIG_HOME", &self.config_home)
+            .env("XDG_CACHE_HOME", &self.cache)
+            .env("XDG_DATA_HOME", &self.data)
+            .env("XDG_STATE_HOME", &self.state)
+            .env("XDG_RUNTIME_DIR", &self.runtime)
+            .env("PATH", format!("{}:/usr/bin:/bin", self.bin.display()))
+            .env("SPACEDECK_CONFIG", &self.config)
+            .args(args);
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+        self.run_owned(&args)
+    }
+
+    fn run_owned(&self, args: &[String]) -> Output {
+        let spawned = self.spawn_owned(args);
+        let mut spawned = spawned;
+        let deadline = Instant::now() + CHILD_TIMEOUT;
+        let status = loop {
+            if output_exceeded(&spawned) {
+                terminate(&mut spawned);
+                discard_output(&spawned);
+                panic!("spacedeck exceeded {MAX_CHILD_OUTPUT} bytes");
+            }
+            match spawned.child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() >= deadline => {
+                    terminate(&mut spawned);
+                    discard_output(&spawned);
+                    panic!("spacedeck exceeded {CHILD_TIMEOUT:?}");
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                Err(error) => {
+                    terminate(&mut spawned);
+                    discard_output(&spawned);
+                    panic!("could not poll spacedeck: {error}");
+                }
+            }
+        };
+        finish_captured(status, &spawned)
+    }
+
+    fn spawn_owned(&self, args: &[String]) -> Spawned {
+        let id = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+        let stdout_path = self.root.join(format!("child-{id}.stdout"));
+        let stderr_path = self.root.join(format!("child-{id}.stderr"));
+        let stdout = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&stdout_path)
+            .expect("create child stdout file");
+        let stderr = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&stderr_path)
+            .expect("create child stderr file");
+        let child = self
+            .command(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(stdout))
+            .stderr(Stdio::from(stderr))
+            .spawn()
+            .expect("spawn spacedeck");
+        Spawned {
+            child,
+            stdout_path,
+            stderr_path,
+        }
+    }
+
+    fn set_mode(&self, mode: &str) {
+        std::fs::write(&self.mode, format!("{mode}\n")).expect("write fake mode");
+    }
+
+    fn tool_calls(&self) -> Vec<String> {
+        std::fs::read_to_string(&self.calls)
+            .expect("read fake tool calls")
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn assert_sentinels_unchanged(&self) {
+        for sentinel in &self.sentinels {
+            assert_eq!(
+                std::fs::read(&sentinel.path).expect("read sentinel"),
+                sentinel.bytes.as_slice(),
+                "{}",
+                sentinel.path.display()
+            );
+            let mode = std::fs::metadata(&sentinel.path)
+                .expect("stat sentinel")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, sentinel.mode, "{}", sentinel.path.display());
+        }
+        assert!(self
+            .tmp
+            .read_dir()
+            .expect("read private tmp")
+            .next()
+            .is_none());
+    }
+}
+
+fn install_fake_tools(bin: &Path, mode: &Path, calls: &Path) {
+    let mode_q = shell_quote(mode);
+    let calls_q = shell_quote(calls);
+    write_executable(
+        &bin.join("zellij"),
+        &format!(
+            r#"#!/bin/sh
+printf 'zellij %s\n' "$*" >> {calls_q}
+mode=$(cat {mode_q}) || exit 97
+if [ "$1" = list-sessions ]; then
+    printf '%s\n' 'peek-session [Created 1s ago]'
+    exit 0
+fi
+if [ "$1" = --session ] && [ "$3" = action ] && [ "$4" = list-clients ]; then
+    printf '%s\n' clients
+    exit 0
+fi
+if [ "$1" = --session ] && [ "$3" = action ] && [ "$4" = dump-screen ]; then
+    dumps=$(grep -c 'dump-screen' {calls_q} 2>/dev/null || true)
+    if [ "$mode" = dump-fail ]; then
+        exit 42
+    fi
+    if [ "$mode" = pane-then-error ] && [ "$dumps" -gt 1 ]; then
+        exit 42
+    fi
+    if [ "$5" = --path ]; then
+        path=$6
+    else
+        path=$5
+    fi
+    if [ "$mode" = empty ]; then
+        : > "$path"
+    else
+        printf '%s\n' pane-body > "$path"
+    fi
+    exit 0
+fi
+exit 127
+"#
+        ),
+    );
+    write_executable(&bin.join("tmux"), "#!/bin/sh\nexit 127\n");
+    write_executable(
+        &bin.join("base64"),
+        &format!(
+            r#"#!/bin/sh
+case "$1" in
+    -d|-D) exec /usr/bin/base64 "$@" ;;
+esac
+mode=$(cat {mode_q}) || exit 97
+if [ "$mode" = malformed ]; then
+    printf '%%%s\n' invalid
+    exit 0
+fi
+if [ "$mode" = pane-then-malformed ]; then
+    dumps=$(grep -c 'dump-screen' {calls_q} 2>/dev/null || true)
+    if [ "$dumps" -gt 1 ]; then
+        printf '%%%s\n' invalid
+        exit 0
+    fi
+fi
+exec /usr/bin/base64 "$@"
+"#
+        ),
+    );
+}
+
+fn make_sentinels(home: &Path, state: &Path, target_state: &Path) -> Vec<Sentinel> {
+    let home_state = private_dir(&home.join(".local"));
+    let home_state = private_dir(&home_state.join("state"));
+    let home_state = private_dir(&home_state.join("spacedeck"));
+    let xdg_state = private_dir(&state.join("spacedeck"));
+    [xdg_state, home_state, target_state.to_owned()]
+        .into_iter()
+        .flat_map(|base| {
+            ["audit.jsonl", "usage.tsv", "ledger.jsonl"]
+                .into_iter()
+                .map(move |name| base.join(name))
+        })
+        .map(|path| {
+            let bytes = Vec::new();
+            private_file(&path, &bytes);
+            Sentinel {
+                path,
+                bytes,
+                mode: 0o600,
+            }
+        })
+        .collect()
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!(
+                "retained failed session-peek fixture: {}",
+                self.root.display()
+            );
+            return;
+        }
+        if let Err(error) = std::fs::remove_dir_all(&self.root) {
+            eprintln!(
+                "retained session-peek fixture after cleanup failure {}: {error}",
+                self.root.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn cli_peek_public_dispatch_preserves_v1_empty_event_and_classifies_failures() {
+    let fixture = Fixture::new();
+
+    fixture.set_mode("empty");
+    let empty = fixture.run(&["--json", "peek", "local/peek-session"]);
+    assert_eq!(empty.status.code(), Some(0), "{empty:?}");
+    let lines = json_lines(&empty);
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["type"], "pane");
+    assert_eq!(lines[0]["host"], "local");
+    assert_eq!(lines[0]["session"], "peek-session");
+    assert_eq!(lines[0]["backend"], "zellij");
+    assert_eq!(lines[0]["text"], "");
+    assert!(
+        lines[0].get("ok").is_none(),
+        "pane event became an envelope"
+    );
+
+    fixture.set_mode("malformed");
+    let malformed = fixture.run(&["--json", "peek", "local/peek-session"]);
+    assert_eq!(malformed.status.code(), Some(3), "{malformed:?}");
+    assert_peek_error(&malformed, "internal", "local", Some(false));
+
+    fixture.set_mode("dump-fail");
+    let failed_dump = fixture.run(&["--json", "peek", "local/peek-session"]);
+    assert_eq!(failed_dump.status.code(), Some(3), "{failed_dump:?}");
+    assert_peek_error(&failed_dump, "internal", "local", Some(false));
+
+    fixture.set_mode("empty");
+    let missing = fixture.run(&["--json", "peek", "local/missing-session"]);
+    assert_eq!(missing.status.code(), Some(2), "{missing:?}");
+    assert_peek_error(&missing, "not_found", "local", Some(false));
+    fixture.assert_sentinels_unchanged();
+}
+
+#[test]
+fn cli_peek_rejects_invalid_session_before_listing_or_pane_request() {
+    let fixture = Fixture::new();
+    let before = fixture.tool_calls();
+    let target = "local/bad\nname".to_owned();
+    let args = vec!["--json".to_owned(), "peek".to_owned(), target];
+    let output = fixture.run_owned(&args);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert_peek_error(&output, "invalid_arguments", "", Some(false));
+    assert_eq!(
+        fixture.tool_calls(),
+        before,
+        "invalid session reached a tool"
+    );
+    fixture.assert_sentinels_unchanged();
+}
+
+#[test]
+fn cli_watch_session_first_read_failures_close_once_with_typed_metadata() {
+    for mode in ["malformed", "dump-fail"] {
+        let fixture = Fixture::new();
+        fixture.set_mode(mode);
+        let output = fixture.run(&["--json", "watch-session", "local/peek-session"]);
+        assert_eq!(output.status.code(), Some(1), "{mode}: {output:?}");
+
+        let lines = json_lines(&output);
+        assert_eq!(lines.len(), 1, "{mode}: expected one closing record");
+        assert_watch_error(&lines);
+        fixture.assert_sentinels_unchanged();
+    }
+}
+
+#[test]
+fn cli_watch_session_pane_then_error_closes_once_without_an_envelope() {
+    for mode in ["pane-then-malformed", "pane-then-error"] {
+        let fixture = Fixture::new();
+        fixture.set_mode(mode);
+        let output = fixture.run(&["--json", "watch-session", "local/peek-session"]);
+        assert_eq!(output.status.code(), Some(1), "{mode}: {output:?}");
+
+        let lines = json_lines(&output);
+        assert_eq!(lines.len(), 2, "{mode}: expected pane and close records");
+        assert_eq!(lines[0]["type"], "pane");
+        assert_eq!(lines[0]["host"], "local");
+        assert_eq!(lines[0]["session"], "peek-session");
+        assert_eq!(lines[0]["backend"], "zellij");
+        assert_eq!(lines[0]["text"], "pane-body\n");
+        assert_watch_error(&lines[1..]);
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line["type"] == "summary")
+                .count(),
+            1,
+            "{mode}: watch emitted more than one summary"
+        );
+        for line in &lines {
+            assert!(line.get("command").is_none(), "{mode}: envelope field");
+            assert!(line.get("results").is_none(), "{mode}: envelope field");
+        }
+
+        let dump_calls = fixture
+            .tool_calls()
+            .iter()
+            .filter(|call| call.contains("dump-screen"))
+            .count();
+        let expected_dump_calls = if mode == "pane-then-error" { 3 } else { 2 };
+        assert_eq!(dump_calls, expected_dump_calls, "{mode}: continued reading");
+        fixture.assert_sentinels_unchanged();
+    }
+}
+
+fn assert_watch_error(lines: &[Value]) {
+    assert_eq!(lines.len(), 1);
+    let summary = &lines[0];
+    assert_eq!(summary["type"], "summary");
+    assert_eq!(summary["ok"], false);
+    assert_eq!(summary["code"], "internal");
+    assert_eq!(summary["host"], "local");
+    assert_eq!(summary["retryable"], false);
+    assert!(summary["error"].as_str().is_some());
+    assert!(summary.get("summary").is_none());
+    assert!(summary.get("command").is_none());
+    assert!(summary.get("results").is_none());
+}
+
+fn assert_peek_error(output: &Output, code: &str, host: &str, retryable: Option<bool>) {
+    let body = json_lines(output);
+    assert_eq!(body.len(), 1);
+    assert_eq!(body[0]["ok"], false);
+    assert_eq!(body[0]["command"], "peek");
+    assert_eq!(body[0]["code"], code);
+    if host.is_empty() {
+        assert!(body[0].get("host").is_none());
+    } else {
+        assert_eq!(body[0]["host"], host);
+    }
+    match retryable {
+        Some(value) => assert_eq!(body[0]["retryable"], value),
+        None => assert!(body[0].get("retryable").is_none()),
+    }
+}
+
+fn json_lines(output: &Output) -> Vec<Value> {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("JSON output"))
+        .collect()
+}
+
+fn write_executable(path: &Path, text: &str) {
+    private_file(path, text.as_bytes());
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+        .expect("make fake tool executable");
+}
+
+fn shell_quote(path: &Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
+}
+
+fn private_root(path: &Path) {
+    std::fs::create_dir(path).expect("create private root");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+        .expect("restrict private root");
+}
+
+fn private_dir(path: &Path) -> PathBuf {
+    std::fs::create_dir(path).expect("create private directory");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+        .expect("restrict private directory");
+    path.to_owned()
+}
+
+fn private_file(path: &Path, bytes: &[u8]) {
+    assert!(
+        path.parent().is_some_and(Path::is_dir),
+        "private file parent must already be owned: {}",
+        path.display()
+    );
+    std::fs::write(path, bytes).expect("write private file");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .expect("restrict private file");
+}
+
+fn read_bounded(path: &Path) -> Vec<u8> {
+    let file = std::fs::File::open(path).expect("open child output");
+    let mut bytes = Vec::new();
+    file.take((MAX_CHILD_OUTPUT + 1) as u64)
+        .read_to_end(&mut bytes)
+        .expect("read child output");
+    assert!(
+        bytes.len() <= MAX_CHILD_OUTPUT,
+        "child output exceeded {MAX_CHILD_OUTPUT} bytes"
+    );
+    bytes
+}
+
+fn output_exceeded(spawned: &Spawned) -> bool {
+    [&spawned.stdout_path, &spawned.stderr_path]
+        .into_iter()
+        .filter_map(|path| std::fs::metadata(path).ok())
+        .any(|metadata| metadata.len() > MAX_CHILD_OUTPUT as u64)
+}
+
+fn terminate(spawned: &mut Spawned) {
+    if !matches!(spawned.child.try_wait(), Ok(Some(_))) {
+        let _ = spawned.child.kill();
+    }
+    let _ = spawned.child.wait();
+}
+
+fn discard_output(spawned: &Spawned) {
+    let _ = std::fs::remove_file(&spawned.stdout_path);
+    let _ = std::fs::remove_file(&spawned.stderr_path);
+}
+
+fn finish_captured(status: ExitStatus, spawned: &Spawned) -> Output {
+    let stdout = read_bounded(&spawned.stdout_path);
+    let stderr = read_bounded(&spawned.stderr_path);
+    let _ = std::fs::remove_file(&spawned.stdout_path);
+    let _ = std::fs::remove_file(&spawned.stderr_path);
+    Output {
+        status,
+        stdout,
+        stderr,
+    }
+}

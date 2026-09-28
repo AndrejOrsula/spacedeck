@@ -803,9 +803,9 @@ pub fn template_manifest() -> Vec<ResourceTemplate> {
     vec![ResourceTemplate::new(LOG_TEMPLATE, "log")
         .with_title("One job's log")
         .with_description(
-            "The job's standard output from the beginning, up to a mebibyte — the same \
-             bytes `logs <id>` prints. Subscribed, it updates when the log grows and \
-             when the job ends.",
+            "The first 64 KiB of the job's standard output, using `job_logs` defaults. \
+             Use `job_logs` with `next_offset` for later slices. Subscribed, it updates \
+             when the log grows and when the job ends.",
         )
         .with_mime_type("text/plain")]
 }
@@ -1168,7 +1168,7 @@ impl Spacedeck {
                     .job_logs(Parameters(JobLogsArgs {
                         job_id: id.to_owned(),
                         offset: Some(0),
-                        max_bytes: Some(1024 * 1024),
+                        max_bytes: None,
                         stderr: None,
                         hosts: None,
                     }))

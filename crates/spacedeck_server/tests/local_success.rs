@@ -91,8 +91,7 @@ impl Fixture {
         write_executable(
             &bin.join("tmux"),
             &format!(
-                "#!/bin/sh\nif [ \"$1\" = list-sessions ] && [ \"$2\" = -F ]; then\n  /usr/bin/tmux -S {} list-sessions -F 'tmux\\t#{{session_created}}\\t#{{session_attached}}\\t#{{session_windows}}\\t#{{session_name}}' | sed 's/\\\\t/\t/g'\n  exit 0\nfi\nexec /usr/bin/tmux -S {} \"$@\"\n",
-                shell_quote(&tmux_socket),
+                "#!/bin/sh\nexec /usr/bin/tmux -S {} \"$@\"\n",
                 shell_quote(&tmux_socket)
             ),
         );

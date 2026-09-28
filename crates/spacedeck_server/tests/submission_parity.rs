@@ -8,10 +8,14 @@
 #![cfg(all(feature = "http", feature = "mcp-http"))]
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(target_os = "linux")]
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -19,6 +23,8 @@ use http_body_util::BodyExt as _;
 use rmcp::model::{
     CallToolRequestParams, ClientCapabilities, ClientInfo, Implementation, ProtocolVersion,
 };
+#[cfg(target_os = "linux")]
+use rmcp::model::{ReadResourceRequestParams, ResourceContents};
 use rmcp::service::ClientLifecycleMode;
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::ClientServiceExt as _;
@@ -26,6 +32,8 @@ use spacedeck::audit::AuditLog;
 use spacedeck::plan::PlanStore;
 use spacedeck::token::TokenAuthority;
 use spacedeck::transport::LocalTransport;
+#[cfg(target_os = "linux")]
+use spacedeck::usage::UsageCounter;
 use spacedeck::Inventory;
 use spacedeck_server::Spacedeck;
 use tower::ServiceExt as _;
@@ -33,6 +41,18 @@ use tower::ServiceExt as _;
 const API_TOKEN: &str = "submission-parity-api-token";
 const MANIFEST_ID: &str = "submission-parity";
 const GANG_MANIFEST_ID: &str = "submission-parity-gang";
+#[cfg(target_os = "linux")]
+const RESOURCE_MANIFEST_ID: &str = "r26-resource-projection";
+#[cfg(target_os = "linux")]
+const RESOURCE_LEDGER_MANIFEST_ID: &str = "r26-ledger-observation";
+#[cfg(target_os = "linux")]
+const RESOURCE_SECRET: &str = "r26-managed-secret-7f3a";
+#[cfg(target_os = "linux")]
+const RESOURCE_SECRET_B64: &str = "cjI2LW1hbmFnZWQtc2VjcmV0LTdmM2E=";
+#[cfg(target_os = "linux")]
+const RESOURCE_STDOUT: &str = "r26-public-stdout\n";
+#[cfg(target_os = "linux")]
+const RESOURCE_STDERR: &str = "r26-public-stderr\n";
 static FIXTURE_SERIAL: AtomicU64 = AtomicU64::new(0);
 
 struct Fixture {
@@ -164,6 +184,652 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct ResourceFixture {
+    deck: Spacedeck,
+    root: PathBuf,
+    outer: PathBuf,
+    outer_owned: bool,
+    outer_sentinels: Vec<OuterSentinel>,
+    state_root: PathBuf,
+    release: PathBuf,
+    receipt: PathBuf,
+    ledger_receipt: PathBuf,
+    manifest: String,
+}
+
+#[cfg(target_os = "linux")]
+struct OuterSentinel {
+    path: PathBuf,
+    contents: Vec<u8>,
+    mode: u32,
+    owned: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl ResourceFixture {
+    #[allow(clippy::too_many_lines)]
+    fn new() -> Self {
+        let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir();
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("fixture clock")
+            .as_nanos();
+        let root = base.join(format!(
+            "sd-r26-resource-{}-{serial}-{nonce}",
+            std::process::id()
+        ));
+        let release = base.join(format!(
+            "sd-r26-release-{}-{serial}-{nonce}",
+            std::process::id()
+        ));
+        assert!(!root.exists(), "fixture root already exists");
+        assert!(!release.exists(), "release marker already exists");
+        mkdir_0700(&root);
+        let xdg_state = std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .expect("fixture requires private XDG_STATE_HOME");
+        assert!(
+            xdg_state.starts_with(base.parent().expect("temp parent")),
+            "fixture XDG_STATE_HOME must be under the private temp root"
+        );
+        let outer = xdg_state.join("spacedeck");
+        let outer_owned = if outer.exists() {
+            false
+        } else {
+            mkdir_0700(&outer);
+            true
+        };
+        let target_base = root.join("target");
+        let bin = root.join("bin");
+        let transport_tmp = root.join("transport-tmp");
+        mkdir_0700(&target_base);
+        mkdir_0700(&bin);
+        mkdir_0700(&transport_tmp);
+        for name in ["ssh", "nvidia-smi", "rocm-smi", "xpu-smi"] {
+            write_executable(&bin.join(name), "#!/bin/sh\nexit 127\n");
+        }
+
+        let machine_id = local_machine_id();
+        let state_root = target_base.join(&machine_id);
+        let receipt = root.join("receipt");
+        let ledger_receipt = root.join("ledger-receipt");
+        let config_text = format!(
+            "[defaults]\nmax_concurrent = 1\njob_retention_days = 0\n\n[limits]\nautoconfirm_max_hosts = 1\nmax_jobs_per_manifest = 4\nmax_running_per_manifest = 1\n\n[hosts.target]\naddr = \"target\"\npeer_addr = \"127.0.0.1\"\npath = {:?}\nstate_root = {:?}\nslots = 1\n\n[groups]\nwork = [\"target\"]\n",
+            format!("{}:/usr/bin:/bin", bin.display()),
+            target_base.display().to_string(),
+        );
+        let (mut config, inventory) =
+            Inventory::from_toml(&config_text).expect("resource fixture config");
+        config.token_authority = Some(
+            TokenAuthority::new("target", machine_id, "r26-resource-projection")
+                .expect("resource fixture authority"),
+        );
+        let deck = Spacedeck::new_with_transport(
+            config,
+            inventory,
+            Arc::new(LocalTransport::new().with_tmpdir(transport_tmp)),
+            PlanStore::at(root.join("plans")),
+            Some(AuditLog::at(root.join("audit.jsonl"))),
+            Some(UsageCounter::at(root.join("usage.tsv"))),
+            None,
+        )
+        .with_schema(serde_json::json!({"schema": "spacedeck/v1"}));
+        let mut outer_sentinels = Vec::new();
+        for (name, contents) in [
+            ("audit.jsonl", b"outer-audit-sentinel\n".as_slice()),
+            ("usage.tsv", b"outer-usage-sentinel\n".as_slice()),
+            ("ledger.jsonl", b"outer-ledger-sentinel\n".as_slice()),
+        ] {
+            let path = outer.join(name);
+            let (contents, mode, owned) = if path.exists() {
+                let existing = std::fs::read(&path).expect("existing outer sentinel");
+                assert!(
+                    existing.is_empty(),
+                    "existing outer sentinel is not empty: {name}"
+                );
+                let mode = std::fs::metadata(&path)
+                    .expect("existing outer sentinel metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                (existing, mode, false)
+            } else {
+                std::fs::write(&path, contents).expect("outer sentinel");
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                    .expect("outer sentinel mode");
+                (contents.to_vec(), 0o600, true)
+            };
+            outer_sentinels.push(OuterSentinel {
+                path,
+                contents,
+                mode,
+                owned,
+            });
+        }
+        let shell = format!(
+            "printf '%s' {stdout}; printf '%s' {stderr} >&2; i=0; while [ ! -e {release} ] && [ \"$i\" -lt 3000 ]; do i=$((i + 1)); sleep 0.01; done; if [ ! -e {release} ]; then exit 124; fi; printf '%s' \"$R26_MANAGED\" > {receipt}",
+            stdout = shell_quote(RESOURCE_STDOUT),
+            stderr = shell_quote(RESOURCE_STDERR),
+            release = shell_quote(&release),
+            receipt = shell_quote(&receipt),
+        );
+        let name = RESOURCE_MANIFEST_ID;
+        let secret = RESOURCE_SECRET;
+        let manifest = format!(
+            "[manifest]\nname = {name:?}\non = \"target\"\n\n[job]\ncommand = [\"sh\", \"-c\", {shell:?}]\nenv = {{ R26_MANAGED = {secret:?} }}\n"
+        );
+        Self {
+            deck,
+            root,
+            outer,
+            outer_owned,
+            outer_sentinels,
+            state_root,
+            release,
+            receipt,
+            ledger_receipt,
+            manifest,
+        }
+    }
+
+    fn rest_submit_request(
+        &self,
+        token: &str,
+        plan: Option<bool>,
+        plan_token: Option<&str>,
+    ) -> Request<Body> {
+        self.rest_submit_request_with_drain(token, false, plan, plan_token)
+    }
+
+    fn rest_submit_request_with_drain(
+        &self,
+        token: &str,
+        drain: bool,
+        plan: Option<bool>,
+        plan_token: Option<&str>,
+    ) -> Request<Body> {
+        let manifest = serde_json::Value::String(self.manifest.clone());
+        Self::rest_submit_manifest_request(&manifest, token, drain, plan, plan_token)
+    }
+
+    fn rest_submit_manifest_request(
+        manifest: &serde_json::Value,
+        token: &str,
+        drain: bool,
+        plan: Option<bool>,
+        plan_token: Option<&str>,
+    ) -> Request<Body> {
+        let mut body = serde_json::json!({
+            "manifest": manifest,
+            "hosts": "target",
+            "idempotency_token": token,
+            "drain": drain,
+        });
+        if let Some(plan) = plan {
+            body["plan"] = serde_json::json!(plan);
+        }
+        if let Some(plan_token) = plan_token {
+            body["plan_token"] = serde_json::json!(plan_token);
+        }
+        Request::builder()
+            .uri("/api/v1/submit")
+            .method("POST")
+            .header("Authorization", format!("Bearer {API_TOKEN}"))
+            .header("Content-Type", "application/json")
+            .body(Body::from(body.to_string()))
+            .expect("REST submit request")
+    }
+
+    fn ledger_manifest(&self) -> serde_json::Value {
+        let shell = format!(
+            "printf '%s' r26-ledger; printf '%s' \"$R26_MANAGED\" > {}",
+            shell_quote(&self.ledger_receipt)
+        );
+        serde_json::json!(format!(
+            "[manifest]\nname = {RESOURCE_LEDGER_MANIFEST_ID:?}\non = \"target\"\n\n[job]\ncommand = [\"sh\", \"-c\", {shell:?}]\nenv = {{ R26_MANAGED = {RESOURCE_SECRET:?} }}\n"
+        ))
+    }
+
+    fn assert_outer_sentinels(&self) {
+        for sentinel in &self.outer_sentinels {
+            assert_private_mode(&sentinel.path, sentinel.mode);
+            let actual = std::fs::read(&sentinel.path).expect("outer sentinel");
+            assert_eq!(
+                actual.as_slice(),
+                sentinel.contents.as_slice(),
+                "outer sentinel changed: {}",
+                sentinel.path.display()
+            );
+        }
+    }
+
+    fn release_and_wait(&self) {
+        std::fs::write(&self.release, b"release\n").expect("release marker");
+        let deadline = Instant::now() + Duration::from_secs(40);
+        let not_before = Instant::now() + Duration::from_secs(1);
+        loop {
+            if target_quiesced(&self.state_root) && Instant::now() >= not_before {
+                break;
+            }
+            assert!(Instant::now() < deadline, "target job did not quiesce");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(target_quiesced(&self.state_root), "target job still live");
+    }
+
+    async fn assert_polled_quiescent(&self, job_id: &str) {
+        let host = self
+            .deck
+            .inventory()
+            .hosts()
+            .iter()
+            .find(|host| host.name == "target")
+            .expect("target inventory host");
+        let client = spacedeck::jobs::JobClient::new(self.deck.transport());
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let report = client
+                .poll_scoped(host, &[], spacedeck::launch::PollScope::All)
+                .await
+                .expect("terminal target poll");
+            if let Some(observation) = report
+                .jobs
+                .iter()
+                .find(|observation| observation.id.as_str() == job_id)
+            {
+                if observation.status.to_string() == "exited:0"
+                    && !observation.group_alive
+                    && !observation.supervisor_alive
+                    && observation.liveness_error.is_none()
+                    && directory_empty_or_missing(&self.state_root.join("active"))
+                    && directory_tree_empty_or_missing(&self.state_root.join("slots"))
+                    && directory_tree_empty_or_missing(&self.state_root.join("claims"))
+                    && target_processes_absent(&self.state_root.join("jobs"))
+                {
+                    return;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "terminal target poll did not prove quiescence: {:?}",
+                report.jobs
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ResourceFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::write(&self.release, b"release\n");
+        let deadline = Instant::now() + Duration::from_secs(40);
+        let mut quiesced = false;
+        while Instant::now() < deadline {
+            if target_quiesced(&self.state_root) {
+                quiesced = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if quiesced && !processes_reference_path(&self.root) {
+            let _ = std::fs::remove_dir_all(&self.root);
+            for sentinel in &self.outer_sentinels {
+                if sentinel.owned {
+                    let _ = std::fs::remove_file(&sentinel.path);
+                }
+            }
+            if self.outer_owned {
+                let _ = std::fs::remove_dir(&self.outer);
+            }
+            let _ = std::fs::remove_file(&self.release);
+        } else {
+            eprintln!(
+                "fixture retained uncertain target state at {}",
+                self.root.display()
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn mkdir_0700(path: &std::path::Path) {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(0o700);
+    builder.create(path).expect("private directory");
+}
+
+#[cfg(target_os = "linux")]
+fn write_executable(path: &std::path::Path, text: &str) {
+    std::fs::write(path, text).expect("fixture shim");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+        .expect("fixture shim mode");
+}
+
+#[cfg(target_os = "linux")]
+fn shell_quote(value: impl AsRef<std::ffi::OsStr>) -> String {
+    let text = value.as_ref().to_string_lossy();
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+#[cfg(target_os = "linux")]
+fn assert_private_mode(path: &std::path::Path, mode: u32) {
+    let actual = std::fs::metadata(path)
+        .unwrap_or_else(|error| panic!("metadata {}: {error}", path.display()))
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(actual, mode, "private mode {}", path.display());
+}
+
+#[cfg(target_os = "linux")]
+fn assert_no_secret(text: &str, label: &str) {
+    assert!(
+        !text.contains(RESOURCE_SECRET),
+        "raw secret in {label}: {text}"
+    );
+    assert!(
+        !text.contains(RESOURCE_SECRET_B64),
+        "encoded secret in {label}: {text}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn target_quiesced(state_root: &std::path::Path) -> bool {
+    directory_empty_or_missing(&state_root.join("active"))
+        && directory_tree_empty_or_missing(&state_root.join("slots"))
+        && directory_tree_empty_or_missing(&state_root.join("claims"))
+        && target_processes_absent(&state_root.join("jobs"))
+}
+
+#[cfg(target_os = "linux")]
+fn directory_empty_or_missing(path: &std::path::Path) -> bool {
+    match std::fs::read_dir(path) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn directory_tree_empty_or_missing(path: &std::path::Path) -> bool {
+    let entries = match std::fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            if !directory_tree_empty_or_missing(&path) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn target_processes_absent(jobs_root: &std::path::Path) -> bool {
+    let entries = match std::fs::read_dir(jobs_root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let path = entry.path();
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        // The launch-owned controller publishes `drained` only after its
+        // process-group identity is empty; `ended` is written before the
+        // supervisor publishes the terminal record and removes the active
+        // index. Retained identities are then checked against /proc so a
+        // positive number alone cannot be mistaken for process quiescence.
+        let status = std::fs::read_to_string(path.join("status")).unwrap_or_default();
+        let controller = std::fs::read_to_string(path.join("controller_state")).unwrap_or_default();
+        let Some(pgid) = identity(&path.join("pgid")) else {
+            return false;
+        };
+        let Some(supervisor_pgid) = identity(&path.join("supervisor_pgid")) else {
+            return false;
+        };
+        if !status.starts_with("exited:")
+            || !path.join("ended").exists()
+            || controller.trim() != "drained"
+            || !process_group_absent(pgid)
+            || !process_identity_absent(supervisor_pgid)
+            || !process_group_absent(supervisor_pgid)
+        {
+            return false;
+        }
+        let Ok(controller_pgid) = optional_identity(&path.join("controller_pgid")) else {
+            return false;
+        };
+        if let Some(controller_pgid) = controller_pgid {
+            if !process_identity_absent(controller_pgid) || !process_group_absent(controller_pgid) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn identity(path: &std::path::Path) -> Option<u32> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let pid = raw.trim().parse::<u32>().ok()?;
+    (pid > 0).then_some(pid)
+}
+
+#[cfg(target_os = "linux")]
+fn optional_identity(path: &std::path::Path) -> Result<Option<u32>, ()> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    let pid = raw.trim().parse::<u32>().map_err(|_| ())?;
+    if pid == 0 {
+        return Err(());
+    }
+    Ok(Some(pid))
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+struct ProcRecord {
+    state: char,
+    pgid: u32,
+}
+
+#[cfg(target_os = "linux")]
+fn proc_record(pid: u32) -> Result<Option<ProcRecord>, ()> {
+    let path = format!("/proc/{pid}/stat");
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    let Some((_, fields)) = raw.rsplit_once(')') else {
+        return Err(());
+    };
+    let mut fields = fields.split_whitespace();
+    let Some(state) = fields.next().and_then(|value| value.chars().next()) else {
+        return Err(());
+    };
+    let Some(_parent) = fields.next() else {
+        return Err(());
+    };
+    let Some(process_group) = fields.next().and_then(|value| value.parse::<u32>().ok()) else {
+        return Err(());
+    };
+    Ok(Some(ProcRecord {
+        state,
+        pgid: process_group,
+    }))
+}
+
+#[cfg(target_os = "linux")]
+fn process_identity_absent(pid: u32) -> bool {
+    match proc_record(pid) {
+        Ok(None) => true,
+        Ok(Some(record)) => record.state == 'Z',
+        Err(()) => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn process_group_absent(pgid: u32) -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let Ok(candidate_pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        match proc_record(candidate_pid) {
+            Ok(Some(record)) if record.pgid == pgid && record.state != 'Z' => return false,
+            Ok(Some(_) | None) => {}
+            Err(()) => return false,
+        }
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn processes_reference_path(root: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return true;
+    };
+    let needle = root.as_os_str().as_encoded_bytes();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return true;
+        };
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if proc_record(pid)
+            .ok()
+            .flatten()
+            .is_some_and(|record| record.state == 'Z')
+        {
+            continue;
+        }
+        let cmdline = match std::fs::read(format!("/proc/{pid}/cmdline")) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return true,
+        };
+        if cmdline.windows(needle.len()).any(|window| window == needle) {
+            return true;
+        }
+        if std::fs::read_link(format!("/proc/{pid}/cwd"))
+            .ok()
+            .is_some_and(|cwd| cwd.starts_with(root))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn child_resource_roots_quiesced(tmp: &std::path::Path) -> bool {
+    let entries = match std::fs::read_dir(tmp) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let root = entry.path();
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("sd-r26-resource-")
+        {
+            continue;
+        }
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let state_root = root.join("target").join(local_machine_id());
+        if !target_quiesced(&state_root) || processes_reference_path(&root) {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn resource_text(contents: &[ResourceContents]) -> String {
+    let ResourceContents::TextResourceContents { text, .. } = &contents[0] else {
+        panic!("resource was not text")
+    };
+    text.clone()
+}
+
+#[cfg(target_os = "linux")]
+async fn mcp_tool_json(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientInfo>,
+    name: &str,
+    arguments: serde_json::Value,
+) -> serde_json::Value {
+    let arguments = arguments.as_object().expect("MCP object arguments").clone();
+    let answer = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.call_tool(CallToolRequestParams::new(name.to_owned()).with_arguments(arguments)),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("MCP {name} timed out"))
+    .unwrap_or_else(|error| panic!("MCP {name} failed: {error}"));
+    let answer_json = serde_json::to_string(&answer).expect("MCP full answer JSON");
+    assert_no_secret(&answer_json, &format!("MCP {name} full answer"));
+    assert!(!answer.is_error.unwrap_or(false), "MCP {name}: {answer:?}");
+    serde_json::to_value(&answer.structured_content).expect("MCP structured JSON")
+}
+
+#[cfg(target_os = "linux")]
+struct ResourceServer {
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "linux")]
+impl ResourceServer {
+    async fn stop(mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ResourceServer {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
     }
 }
 
@@ -346,6 +1012,110 @@ async fn rest_retry_and_mcp_retry_share_one_durable_submission() {
     .await;
 }
 
+#[cfg(target_os = "linux")]
+fn run_resource_projection_child() {
+    let base = std::env::temp_dir();
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("child clock")
+        .as_nanos();
+    let root = base.join(format!(
+        "sd-r26-resource-child-{}-{nonce}",
+        std::process::id()
+    ));
+    assert!(!root.exists(), "child root already exists");
+    mkdir_0700(&root);
+    for name in ["home", "state", "config", "cache", "tmp"] {
+        mkdir_0700(&root.join(name));
+    }
+    let outer = root.join("state/spacedeck");
+    mkdir_0700(&outer);
+    for name in ["audit.jsonl", "usage.tsv", "ledger.jsonl"] {
+        let path = outer.join(name);
+        std::fs::write(&path, []).expect("child outer sentinel");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .expect("child outer sentinel mode");
+    }
+
+    let mut child = std::process::Command::new(
+        std::env::current_exe().expect("submission parity test executable"),
+    )
+    .args([
+        "--exact",
+        "rest_mcp_resource_managed_secret_projection",
+        "--nocapture",
+    ])
+    .env_clear()
+    .env("SPACEDECK_Z5_CHILD", "1")
+    .env("HOME", root.join("home"))
+    .env("XDG_STATE_HOME", root.join("state"))
+    .env("XDG_CONFIG_HOME", root.join("config"))
+    .env("XDG_CACHE_HOME", root.join("cache"))
+    .env("TMPDIR", root.join("tmp"))
+    .env("PATH", "/usr/bin:/bin")
+    .env("LC_ALL", "C.UTF-8")
+    .env("LANG", "C.UTF-8")
+    .env("RUST_BACKTRACE", "0")
+    .spawn()
+    .unwrap_or_else(|error| {
+        let _ = std::fs::remove_dir_all(&root);
+        panic!("run isolated resource regression: {error}");
+    });
+    let child_deadline = Instant::now() + Duration::from_secs(90);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= child_deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    assert!(
+                        child_resource_roots_quiesced(&root.join("tmp")),
+                        "timed-out child retained live target state under {}",
+                        root.display()
+                    );
+                    let _ = std::fs::remove_dir_all(&root);
+                    panic!("isolated resource regression timed out");
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                assert!(
+                    child_resource_roots_quiesced(&root.join("tmp")),
+                    "child wait failed with live target state under {}: {error}",
+                    root.display()
+                );
+                let _ = std::fs::remove_dir_all(&root);
+                panic!("child wait failed: {error}");
+            }
+        }
+    };
+
+    assert_private_mode(&root, 0o700);
+    assert_private_mode(&outer, 0o700);
+    for name in ["audit.jsonl", "usage.tsv", "ledger.jsonl"] {
+        let path = outer.join(name);
+        assert_private_mode(&path, 0o600);
+        assert!(
+            std::fs::read(&path)
+                .expect("child outer sentinel read")
+                .is_empty(),
+            "child outer sentinel changed: {}",
+            path.display()
+        );
+    }
+    let safe_to_remove = child_resource_roots_quiesced(&root.join("tmp"));
+    assert!(
+        safe_to_remove,
+        "child retained live target state under {}",
+        root.display()
+    );
+    std::fs::remove_dir_all(&root).expect("child root cleanup");
+    assert!(status.success(), "isolated resource regression failed");
+}
+
 #[tokio::test]
 async fn submit_without_an_injected_ledger_writes_no_ledger_record() {
     if std::env::var_os("SPACEDECK_Z5_CHILD").is_none() {
@@ -476,4 +1246,544 @@ async fn rest_and_mcp_gang_retry_share_one_durable_submission() {
     client.cancel().await.ok();
     server.abort();
     let _ = server.await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn rest_mcp_resource_managed_secret_projection() {
+    if std::env::var_os("SPACEDECK_Z5_CHILD").is_none() {
+        run_resource_projection_child();
+        return;
+    }
+    let fixture = ResourceFixture::new();
+    let app = spacedeck_server::http::router(fixture.deck.clone(), API_TOKEN.to_owned());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("MCP listener");
+    let uri = format!("http://{}/mcp", listener.local_addr().expect("MCP address"));
+    let server = ResourceServer {
+        task: Some(tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        })),
+    };
+    let client = tokio::time::timeout(Duration::from_secs(5), connect_mcp(&uri))
+        .await
+        .expect("MCP handshake timeout");
+
+    let listed = client.list_all_resources().await.expect("resource catalog");
+    let listed_text = serde_json::to_string(&listed).expect("resource catalog JSON");
+    assert_no_secret(&listed_text, "MCP resource catalog");
+    for uri in [
+        "spacedeck://schema",
+        "spacedeck://fleet/status",
+        "spacedeck://jobs",
+    ] {
+        assert!(
+            listed.iter().any(|resource| resource.uri == uri),
+            "{uri}: {listed:?}"
+        );
+    }
+    let templates = client
+        .list_resource_templates(None)
+        .await
+        .expect("resource templates");
+    assert_eq!(
+        templates.resource_templates[0].uri_template,
+        "spacedeck://jobs/{id}/log"
+    );
+    assert_no_secret(
+        &serde_json::to_string(&templates).expect("resource templates JSON"),
+        "MCP resource templates",
+    );
+    let schema = client
+        .read_resource(ReadResourceRequestParams::new("spacedeck://schema"))
+        .await
+        .expect("schema resource");
+    assert_no_secret(
+        &serde_json::to_string(&schema).expect("schema resource response JSON"),
+        "MCP schema resource response",
+    );
+    let schema_text = resource_text(&schema.contents);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&schema_text).expect("schema JSON")["schema"],
+        "spacedeck/v1"
+    );
+    assert_no_secret(&schema_text, "MCP schema resource");
+
+    let token = "r26-resource-token";
+    let app_for_plan = spacedeck_server::http::router(fixture.deck.clone(), API_TOKEN.to_owned());
+    let (status, plan) = rest_submit(
+        &app_for_plan,
+        fixture.rest_submit_request(token, Some(true), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{plan}");
+    assert_no_secret(&plan.to_string(), "REST submit plan");
+    let plan_token = plan["plan_token"].as_str().expect("plan token");
+    let (status, plans) = rest_submit(
+        &app_for_plan,
+        Request::builder()
+            .uri("/api/v1/plans")
+            .method("GET")
+            .header("Authorization", format!("Bearer {API_TOKEN}"))
+            .body(Body::empty())
+            .expect("plans request"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{plans}");
+    assert!(
+        plans["plans"]
+            .as_array()
+            .is_some_and(|entries| !entries.is_empty()),
+        "{plans}"
+    );
+    assert_no_secret(&plans.to_string(), "REST public plans");
+
+    let (status, submitted) = rest_submit(
+        &app_for_plan,
+        fixture.rest_submit_request(token, None, Some(plan_token)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{submitted}");
+    assert_eq!(
+        submitted["manifest_id"], RESOURCE_MANIFEST_ID,
+        "{submitted}"
+    );
+    assert_eq!(submitted["total"], 1, "{submitted}");
+    assert_eq!(
+        submitted["finished"].as_array().map(Vec::len),
+        Some(0),
+        "{submitted}"
+    );
+    assert_eq!(
+        submitted["running"].as_array().map(Vec::len),
+        Some(1),
+        "{submitted}"
+    );
+    assert_no_secret(&submitted.to_string(), "REST submit");
+    let job_id = submitted["running"][0]["job_id"]
+        .as_str()
+        .expect("running job id")
+        .to_owned();
+
+    let active_deadline = Instant::now() + Duration::from_secs(15);
+    let (rest_jobs, rest_detail, rest_logs) = loop {
+        let (status, jobs) = rest_submit(
+            &app_for_plan,
+            Request::builder()
+                .uri("/api/v1/jobs?hosts=target&all=true")
+                .method("GET")
+                .header("Authorization", format!("Bearer {API_TOKEN}"))
+                .body(Body::empty())
+                .expect("REST jobs request"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{jobs}");
+        let (status, detail) = rest_submit(
+            &app_for_plan,
+            Request::builder()
+                .uri(format!("/api/v1/jobs/{job_id}?hosts=target"))
+                .method("GET")
+                .header("Authorization", format!("Bearer {API_TOKEN}"))
+                .body(Body::empty())
+                .expect("REST detail request"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        let (status, logs) = rest_submit(
+            &app_for_plan,
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/jobs/{job_id}/logs?hosts=target&max_bytes=1024"
+                ))
+                .method("GET")
+                .header("Authorization", format!("Bearer {API_TOKEN}"))
+                .body(Body::empty())
+                .expect("REST logs request"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{logs}");
+        if jobs["results"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["job_id"] == job_id))
+            && logs["text"] == RESOURCE_STDOUT
+        {
+            break (jobs, detail, logs);
+        }
+        assert!(
+            Instant::now() < active_deadline,
+            "active REST observation timeout"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert_no_secret(&rest_jobs.to_string(), "REST jobs");
+    assert_no_secret(&rest_detail.to_string(), "REST job detail");
+    assert_no_secret(&rest_logs.to_string(), "REST job logs");
+    assert_eq!(rest_detail["job_id"], job_id, "{rest_detail}");
+    assert_eq!(rest_detail["host"], "target", "{rest_detail}");
+    assert_eq!(rest_logs["text"], RESOURCE_STDOUT, "{rest_logs}");
+
+    let jobs_resource = client
+        .read_resource(ReadResourceRequestParams::new("spacedeck://jobs"))
+        .await
+        .expect("active jobs resource");
+    assert_no_secret(
+        &serde_json::to_string(&jobs_resource).expect("jobs resource response JSON"),
+        "MCP jobs resource response",
+    );
+    let jobs_resource_text = resource_text(&jobs_resource.contents);
+    let jobs_resource_body: serde_json::Value =
+        serde_json::from_str(&jobs_resource_text).expect("jobs resource JSON");
+    assert_no_secret(&jobs_resource_text, "MCP jobs resource");
+    assert!(
+        jobs_resource_body["active"].as_array().is_some_and(|rows| {
+            rows.iter()
+                .any(|row| row["job_id"] == job_id && row["host"] == "target")
+        }),
+        "{jobs_resource_body}"
+    );
+    let mcp_active = mcp_tool_json(
+        &client,
+        "job_status",
+        serde_json::json!({"hosts": "target"}),
+    )
+    .await;
+    assert_no_secret(&mcp_active.to_string(), "MCP active jobs");
+    assert!(
+        mcp_active["active"].as_array().is_some_and(|rows| {
+            rows.iter()
+                .any(|row| row["job_id"] == job_id && row["host"] == "target")
+        }),
+        "{mcp_active}"
+    );
+    assert_eq!(
+        mcp_active["active"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["job_id"] == job_id))
+            .and_then(|row| row["status"].as_str()),
+        rest_jobs["results"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["job_id"] == job_id))
+            .and_then(|row| row["status"].as_str()),
+        "REST/MCP active status drift"
+    );
+
+    let mcp_detail = mcp_tool_json(
+        &client,
+        "job_status",
+        serde_json::json!({"job_id": job_id, "hosts": "target"}),
+    )
+    .await;
+    assert_no_secret(&mcp_detail.to_string(), "MCP job detail");
+    assert_eq!(mcp_detail["job_id"], job_id, "{mcp_detail}");
+    assert_eq!(mcp_detail["host"], rest_detail["host"], "{mcp_detail}");
+    assert_eq!(mcp_detail["status"], rest_detail["status"], "{mcp_detail}");
+
+    let mcp_logs = mcp_tool_json(
+        &client,
+        "job_logs",
+        serde_json::json!({"job_id": job_id, "hosts": "target", "max_bytes": 1024}),
+    )
+    .await;
+    assert_no_secret(&mcp_logs.to_string(), "MCP job logs");
+    assert_eq!(mcp_logs["text"], rest_logs["text"], "{mcp_logs}");
+    let mcp_log_resource = client
+        .read_resource(ReadResourceRequestParams::new(
+            spacedeck_server::resources::log_uri(&job_id),
+        ))
+        .await
+        .expect("active job log resource");
+    let mcp_log_resource_json =
+        serde_json::to_string(&mcp_log_resource).expect("active job log resource JSON");
+    assert_no_secret(
+        &mcp_log_resource_json,
+        "MCP active job log resource response",
+    );
+    assert_eq!(mcp_log_resource.contents.len(), 1);
+    let ResourceContents::TextResourceContents {
+        uri,
+        mime_type,
+        text,
+        ..
+    } = &mcp_log_resource.contents[0]
+    else {
+        panic!("active job log resource was not text")
+    };
+    assert_eq!(uri, &spacedeck_server::resources::log_uri(&job_id));
+    assert_eq!(mime_type.as_deref(), Some("text/plain"));
+    let mcp_log_resource_text = text.clone();
+    assert_no_secret(&mcp_log_resource_text, "MCP active job log resource");
+    assert_eq!(mcp_log_resource_text, RESOURCE_STDOUT);
+    let (status, rest_stderr) = rest_submit(
+        &app_for_plan,
+        Request::builder()
+            .uri(format!(
+                "/api/v1/jobs/{job_id}/logs?hosts=target&max_bytes=1024&stderr=true"
+            ))
+            .method("GET")
+            .header("Authorization", format!("Bearer {API_TOKEN}"))
+            .body(Body::empty())
+            .expect("REST stderr request"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rest_stderr}");
+    assert_no_secret(&rest_stderr.to_string(), "REST job stderr");
+    assert_eq!(rest_stderr["text"], RESOURCE_STDERR, "{rest_stderr}");
+    let mcp_stderr = mcp_tool_json(
+        &client,
+        "job_logs",
+        serde_json::json!({
+            "job_id": job_id,
+            "hosts": "target",
+            "max_bytes": 1024,
+            "stderr": true
+        }),
+    )
+    .await;
+    assert_no_secret(&mcp_stderr.to_string(), "MCP job stderr");
+    assert_eq!(mcp_stderr["text"], rest_stderr["text"], "{mcp_stderr}");
+
+    fixture.release_and_wait();
+    assert_eq!(
+        std::fs::read_to_string(&fixture.receipt).expect("private receipt"),
+        RESOURCE_SECRET
+    );
+    assert_private_mode(&fixture.receipt, 0o600);
+    let terminal_deadline = Instant::now() + Duration::from_secs(15);
+    let terminal_detail = loop {
+        let (status, detail) = rest_submit(
+            &app_for_plan,
+            Request::builder()
+                .uri(format!("/api/v1/jobs/{job_id}?hosts=target"))
+                .method("GET")
+                .header("Authorization", format!("Bearer {API_TOKEN}"))
+                .body(Body::empty())
+                .expect("terminal detail request"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        if detail["status"]
+            .as_str()
+            .is_some_and(|value| value.starts_with("exited:"))
+        {
+            break detail;
+        }
+        assert!(
+            Instant::now() < terminal_deadline,
+            "terminal observation timeout"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert_eq!(terminal_detail["status"], "exited:0", "{terminal_detail}");
+    assert_no_secret(&terminal_detail.to_string(), "REST terminal detail");
+    fixture.assert_polled_quiescent(&job_id).await;
+    let ledger_manifest = fixture.ledger_manifest();
+    let (status, ledger_submit) = rest_submit(
+        &app_for_plan,
+        ResourceFixture::rest_submit_manifest_request(
+            &ledger_manifest,
+            "r26-ledger-token",
+            true,
+            None,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ledger_submit}");
+    assert_no_secret(&ledger_submit.to_string(), "REST ledger observation submit");
+    assert_eq!(ledger_submit["finished"].as_array().map(Vec::len), Some(1));
+    let ledger_job_id = ledger_submit["finished"][0]["job_id"]
+        .as_str()
+        .expect("ledger observation job id")
+        .to_owned();
+    assert_eq!(
+        std::fs::read_to_string(&fixture.ledger_receipt).expect("private ledger receipt"),
+        RESOURCE_SECRET
+    );
+    assert_private_mode(&fixture.ledger_receipt, 0o600);
+    let ledger_job_dir = fixture.state_root.join("jobs").join(&ledger_job_id);
+    let ledger_env_path = ledger_job_dir.join("env");
+    assert_private_mode(&ledger_job_dir, 0o700);
+    assert_private_mode(&ledger_env_path, 0o600);
+    let ledger_env_bytes = std::fs::read(&ledger_env_path).expect("ledger private env");
+    assert!(ledger_env_bytes
+        .windows(RESOURCE_SECRET_B64.len())
+        .any(|window| window == RESOURCE_SECRET_B64.as_bytes()));
+    for entry in walk_files(&ledger_job_dir) {
+        if entry.file_name().is_some_and(|name| name == "env") {
+            continue;
+        }
+        let bytes = std::fs::read(&entry).expect("ledger target command record");
+        assert!(!bytes
+            .windows(RESOURCE_SECRET.len())
+            .any(|window| { window == RESOURCE_SECRET.as_bytes() }));
+        assert!(!bytes
+            .windows(RESOURCE_SECRET_B64.len())
+            .any(|window| { window == RESOURCE_SECRET_B64.as_bytes() }));
+    }
+
+    let history_request = Request::builder()
+        .uri("/api/v1/history?all_actors=true&plans=true")
+        .method("GET")
+        .header("Authorization", format!("Bearer {API_TOKEN}"))
+        .body(Body::empty())
+        .expect("history request");
+    let (status, history) = rest_submit(&app_for_plan, history_request).await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    assert_no_secret(&history.to_string(), "REST history");
+    assert!(
+        history["records"]
+            .as_array()
+            .is_some_and(|records| records.iter().any(|record| record["action"] == "submit")),
+        "REST history did not contain the submit record: {history}"
+    );
+    let (status, ledger) = rest_submit(
+        &app_for_plan,
+        Request::builder()
+            .uri("/api/v1/ledger?days=1")
+            .method("GET")
+            .header("Authorization", format!("Bearer {API_TOKEN}"))
+            .body(Body::empty())
+            .expect("ledger request"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ledger}");
+    assert_no_secret(&ledger.to_string(), "REST ledger");
+    assert!(
+        ledger["jobs"].as_u64().is_some_and(|jobs| jobs > 0),
+        "{ledger}"
+    );
+    assert!(
+        ledger["totals"]
+            .as_array()
+            .is_some_and(|totals| !totals.is_empty()),
+        "{ledger}"
+    );
+    let (status, public_plans) = rest_submit(
+        &app_for_plan,
+        Request::builder()
+            .uri("/api/v1/plans")
+            .method("GET")
+            .header("Authorization", format!("Bearer {API_TOKEN}"))
+            .body(Body::empty())
+            .expect("final plans request"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{public_plans}");
+    assert_no_secret(&public_plans.to_string(), "REST final plans");
+    for (name, arguments) in [
+        (
+            "history",
+            serde_json::json!({"plans": true, "all_actors": true}),
+        ),
+        ("ledger", serde_json::json!({"days": 1})),
+        ("plans_list", serde_json::json!({})),
+    ] {
+        let body = mcp_tool_json(&client, name, arguments).await;
+        assert_no_secret(&body.to_string(), &format!("MCP {name}"));
+        if name == "history" {
+            assert!(
+                body["records"].as_array().is_some_and(|records| records
+                    .iter()
+                    .any(|record| record["action"] == "submit")),
+                "MCP history did not contain the submit record: {body}"
+            );
+        }
+        if name == "ledger" {
+            assert!(body["jobs"].as_u64().is_some_and(|jobs| jobs > 0), "{body}");
+            assert!(
+                body["totals"]
+                    .as_array()
+                    .is_some_and(|totals| !totals.is_empty()),
+                "{body}"
+            );
+        }
+    }
+
+    let audit = std::fs::read_to_string(fixture.root.join("audit.jsonl")).expect("injected audit");
+    assert_no_secret(&audit, "injected audit");
+    assert!(!audit.trim().is_empty(), "injected audit was empty");
+    assert!(audit.contains("\"action\":\"submit\""), "{audit}");
+    let usage = std::fs::read_to_string(fixture.root.join("usage.tsv")).expect("injected usage");
+    assert_no_secret(&usage, "injected usage");
+    assert!(!usage.trim().is_empty(), "injected usage was empty");
+    let ledger_path = fixture.root.join("ledger.jsonl");
+    let injected_ledger = std::fs::read_to_string(ledger_path).expect("injected ledger record");
+    assert_no_secret(&injected_ledger, "injected ledger");
+    assert!(
+        !injected_ledger.trim().is_empty(),
+        "injected ledger was empty"
+    );
+    assert!(
+        injected_ledger.lines().any(|line| {
+            serde_json::from_str::<serde_json::Value>(line)
+                .ok()
+                .is_some_and(|entry| {
+                    entry["manifest"] == RESOURCE_LEDGER_MANIFEST_ID
+                        && entry["job_id"] == ledger_job_id
+                })
+        }),
+        "injected ledger did not contain the terminal job: {injected_ledger}"
+    );
+    let job_dir = fixture.state_root.join("jobs").join(&job_id);
+    let manifest_path = fixture
+        .state_root
+        .join("manifests")
+        .join(RESOURCE_MANIFEST_ID)
+        .join("manifest.toml");
+    let env_path = job_dir.join("env");
+    assert_private_mode(&fixture.root, 0o700);
+    assert_private_mode(&fixture.state_root, 0o700);
+    assert_private_mode(&job_dir, 0o700);
+    assert_private_mode(manifest_path.parent().expect("manifest directory"), 0o700);
+    assert_private_mode(&manifest_path, 0o600);
+    assert_private_mode(&env_path, 0o600);
+    let stored_manifest = std::fs::read_to_string(&manifest_path).expect("private stored manifest");
+    assert!(stored_manifest.contains(RESOURCE_SECRET));
+    let env_bytes = std::fs::read(&env_path).expect("private environment payload");
+    assert!(env_bytes
+        .windows(RESOURCE_SECRET_B64.len())
+        .any(|window| window == RESOURCE_SECRET_B64.as_bytes()));
+    for entry in walk_files(&job_dir) {
+        if entry.file_name().is_some_and(|name| name == "env") {
+            continue;
+        }
+        let bytes = std::fs::read(&entry).expect("target command record");
+        assert!(
+            !bytes
+                .windows(RESOURCE_SECRET.len())
+                .any(|window| window == RESOURCE_SECRET.as_bytes()),
+            "raw secret in target command record {}",
+            entry.display()
+        );
+        assert!(
+            !bytes
+                .windows(RESOURCE_SECRET_B64.len())
+                .any(|window| window == RESOURCE_SECRET_B64.as_bytes()),
+            "encoded secret in target command record {}",
+            entry.display()
+        );
+    }
+    fixture.assert_outer_sentinels();
+    client.cancel().await.expect("MCP client close");
+    server.stop().await;
+}
+
+#[cfg(target_os = "linux")]
+fn walk_files(root: &std::path::Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut pending = vec![root.to_owned()];
+    while let Some(path) = pending.pop() {
+        for entry in std::fs::read_dir(path).expect("target state directory") {
+            let entry = entry.expect("target state entry");
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files
 }

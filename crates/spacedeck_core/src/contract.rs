@@ -318,7 +318,8 @@ pub enum ErrorCode {
     /// answered; HTTP 503, beside the row for a ping; command-line exit 3 (or
     /// 1 when some hosts answered).
     Unreachable,
-    /// Something went wrong that is not the caller's fault.
+    /// Something went wrong that is not the caller's fault, including a host
+    /// that answered with malformed pane data.
     Internal,
 }
 
@@ -398,6 +399,27 @@ impl From<&crate::hostset::HostSetError> for ErrorCode {
     }
 }
 
+/// Classifies a session-layer cause without requiring a system-backed client.
+///
+/// Session data crosses the HTTP boundary into a WASM face, so the shared
+/// contract owns this mapping even though session operations themselves are
+/// system-gated.
+impl From<&crate::session::SessionError> for ErrorCode {
+    fn from(error: &crate::session::SessionError) -> Self {
+        use crate::session::SessionError as E;
+
+        match error {
+            E::MalformedTarget { .. } | E::MalformedName { .. } => Self::InvalidArguments,
+            #[cfg(feature = "system")]
+            E::NotLocal { .. } => Self::InvalidArguments,
+            E::NoSuchSession { .. } => Self::NotFound,
+            #[cfg(feature = "system")]
+            E::Transport { .. } => Self::Unreachable,
+            E::MalformedPeek { .. } => Self::Internal,
+        }
+    }
+}
+
 #[cfg(feature = "system")]
 impl From<&crate::plan::GateError> for ErrorCode {
     fn from(_: &crate::plan::GateError) -> Self {
@@ -462,7 +484,8 @@ impl From<&crate::jobs::JobClientError> for ErrorCode {
         use crate::jobs::JobClientError as E;
 
         match error {
-            E::Transport(_) | E::Session(_) => Self::Unreachable,
+            E::Transport(_) => Self::Unreachable,
+            E::Session(inner) => Self::from(inner),
             E::NoSuchJob { .. } => Self::NotFound,
             _ => Self::Internal,
         }
@@ -1275,5 +1298,60 @@ mod tests {
         for (error, expected) in cases {
             assert_eq!(ErrorCode::from(&error), expected, "{error}");
         }
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn peek_wrapped_session_errors_keep_their_error_code_classification() {
+        use crate::jobs::JobClientError;
+        use crate::session::SessionError;
+
+        let cases = [
+            (
+                SessionError::MalformedTarget {
+                    text: "edge".to_owned(),
+                },
+                ErrorCode::InvalidArguments,
+            ),
+            (
+                SessionError::MalformedName {
+                    name: "bad\nname".to_owned(),
+                },
+                ErrorCode::InvalidArguments,
+            ),
+            (
+                SessionError::NoSuchSession {
+                    name: "missing".to_owned(),
+                    host: "edge".to_owned(),
+                },
+                ErrorCode::NotFound,
+            ),
+            (
+                SessionError::MalformedPeek {
+                    host: "edge".to_owned(),
+                    reason: "invalid base64".to_owned(),
+                },
+                ErrorCode::Internal,
+            ),
+        ];
+
+        for (session, expected) in cases {
+            let wrapped = JobClientError::Session(session);
+            assert_eq!(
+                ErrorCode::from(&wrapped),
+                expected,
+                "wrapped session error was classified incorrectly"
+            );
+        }
+
+        let transport = JobClientError::Session(SessionError::Transport {
+            host: "edge".to_owned(),
+            name: "pane".to_owned(),
+            source: crate::transport::TransportError::Unreachable {
+                host: "edge".to_owned(),
+                message: "offline".to_owned(),
+            },
+        });
+        assert_eq!(ErrorCode::from(&transport), ErrorCode::Unreachable);
     }
 }

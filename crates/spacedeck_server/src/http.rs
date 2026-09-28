@@ -480,7 +480,8 @@ struct LogQuery {
     hosts: Option<String>,
     /// Byte offset to read from; pass back `next_offset`. Defaults to 0.
     offset: Option<u64>,
-    /// Most bytes to return. Defaults to 65536, capped at 1048576.
+    /// Most log bytes to read. Defaults to 65536; larger requests are capped at
+    /// 262144. Pass back `next_offset` for subsequent slices.
     max_bytes: Option<u64>,
     /// Read the error stream instead of the output stream.
     stderr: Option<bool>,
@@ -1739,9 +1740,12 @@ async fn logs(
     };
     let client = api.deck.job_client();
     let offset = query.offset.unwrap_or(0);
-    // Capped here as well as in the core: a caller that asks for a gigabyte
-    // should get a bounded answer rather than a bounded wait.
-    let max_bytes = query.max_bytes.unwrap_or(64 * 1024).min(1024 * 1024);
+    // Clamp to the core's accepted per-read bound so an oversized request
+    // still returns a slice.
+    let max_bytes = query
+        .max_bytes
+        .unwrap_or(64 * 1024)
+        .min(spacedeck::jobs::LOG_FOLLOW_CHUNK_BYTES);
 
     // The search for the host holding this job is the core's, and fanned out
     // there for the same reason the jobs listing is: walked serially it paid

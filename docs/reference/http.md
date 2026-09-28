@@ -100,7 +100,7 @@ A route reads only the keys listed for it and refuses any other with 400 and `in
 | `GET` | `/api/v1/jobs/{id}` | `hosts` (or `on`) | no | Host-set expression to search. Defaults to `@all`. |
 | `GET` | `/api/v1/jobs/{id}/logs` | `hosts` (or `on`) | no | Host-set expression to search for the job. Defaults to `@all`. |
 | `GET` | `/api/v1/jobs/{id}/logs` | `offset` | no | Byte offset to read from; pass back `next_offset`. Defaults to 0. |
-| `GET` | `/api/v1/jobs/{id}/logs` | `max_bytes` | no | Most bytes to return. Defaults to 65536, capped at 1048576. |
+| `GET` | `/api/v1/jobs/{id}/logs` | `max_bytes` | no | Most log bytes to read. Defaults to 65536; larger requests are capped at 262144. Pass back `next_offset` for subsequent slices. |
 | `GET` | `/api/v1/jobs/{id}/logs` | `stderr` | no | Read the error stream instead of the output stream. |
 | `GET` | `/api/v1/ledger` | `days` | no | How many days back to total. Defaults to 30. |
 | `GET` | `/api/v1/ledger` | `by` | no | `manifest`, `actor` or `host`. Defaults to `manifest`. |

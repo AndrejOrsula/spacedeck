@@ -162,18 +162,31 @@ impl CliError {
 
 impl From<JobClientError> for CliError {
     fn from(error: JobClientError) -> Self {
-        let code = ErrorCode::from(&error);
-        let exit = exit_for(code);
-        let (host, retryable) = match &error {
-            JobClientError::Transport(t) => (Some(t.host().to_owned()), Some(t.is_retryable())),
-            _ => (None, None),
-        };
-        Self {
-            message: error.to_string(),
-            exit,
-            code: Some(code),
-            host,
-            retryable,
+        match error {
+            // Keep the session layer's typed cause intact. The generic
+            // JobClient classification used to turn malformed pane data into
+            // an unreachable host and discard the host carried by the cause.
+            JobClientError::Session(session) => Self::from(session),
+            error => {
+                let code = ErrorCode::from(&error);
+                let exit = exit_for(code);
+                let (host, retryable) = match &error {
+                    JobClientError::Transport(t) => {
+                        (Some(t.host().to_owned()), Some(t.is_retryable()))
+                    }
+                    // A target answered and the remote command failed. Keep
+                    // its host and make the nonretryable outcome explicit.
+                    JobClientError::RemoteFailed { host, .. } => (Some(host.clone()), Some(false)),
+                    _ => (None, None),
+                };
+                Self {
+                    message: error.to_string(),
+                    exit,
+                    code: Some(code),
+                    host,
+                    retryable,
+                }
+            }
         }
     }
 }
@@ -304,20 +317,21 @@ impl From<SessionError> for CliError {
     /// caller's error (exit 2, the latter as `not_found`); a pane that cannot
     /// be read was found out by asking (exit 3).
     fn from(error: SessionError) -> Self {
+        let code = ErrorCode::from(&error);
         match error {
             SessionError::MalformedTarget { .. }
             | SessionError::MalformedName { .. }
-            | SessionError::NotLocal { .. } => {
-                Self::classified(error.to_string(), ErrorCode::InvalidArguments)
-            }
+            | SessionError::NotLocal { .. } => Self::classified(error.to_string(), code),
             SessionError::Transport { source, .. } => Self::from(source),
             SessionError::NoSuchSession { ref host, .. } => {
                 let host = host.clone();
-                Self::classified(error.to_string(), ErrorCode::NotFound).with_host(host)
+                Self::classified(error.to_string(), code).with_host(host)
             }
             SessionError::MalformedPeek { ref host, .. } => {
                 let host = host.clone();
-                Self::classified(error.to_string(), ErrorCode::Internal).with_host(host)
+                Self::classified(error.to_string(), code)
+                    .with_host(host)
+                    .with_retryable(false)
             }
         }
     }
@@ -453,5 +467,93 @@ mod tests {
         assert_eq!(e.exit, ExitCode::Usage);
         assert_eq!(e.code, Some(ErrorCode::NotFound));
         assert_eq!(e.host.as_deref(), Some("edge"));
+    }
+
+    fn assert_session_error_class(
+        error: SessionError,
+        code: ErrorCode,
+        exit: ExitCode,
+        host: Option<&str>,
+        retryable: Option<bool>,
+    ) {
+        let direct = CliError::from(error.clone());
+        let wrapped = CliError::from(JobClientError::Session(error));
+        for classified in [&direct, &wrapped] {
+            assert_eq!(classified.code, Some(code));
+            assert_eq!(classified.exit, exit);
+            assert_eq!(classified.host.as_deref(), host);
+            assert_eq!(classified.retryable, retryable);
+        }
+        assert_eq!(direct.code, wrapped.code);
+        assert_eq!(direct.exit, wrapped.exit);
+        assert_eq!(direct.host, wrapped.host);
+        assert_eq!(direct.retryable, wrapped.retryable);
+    }
+
+    #[test]
+    fn direct_and_job_client_peek_errors_preserve_the_session_cause() {
+        assert_session_error_class(
+            SessionError::MalformedPeek {
+                host: "local".to_owned(),
+                reason: "invalid base64".to_owned(),
+            },
+            ErrorCode::Internal,
+            ExitCode::TotalFailure,
+            Some("local"),
+            Some(false),
+        );
+
+        assert_session_error_class(
+            SessionError::NoSuchSession {
+                name: "missing".to_owned(),
+                host: "local".to_owned(),
+            },
+            ErrorCode::NotFound,
+            ExitCode::Usage,
+            Some("local"),
+            None,
+        );
+
+        assert_session_error_class(
+            SessionError::MalformedName {
+                name: "bad\nname".to_owned(),
+            },
+            ErrorCode::InvalidArguments,
+            ExitCode::Usage,
+            None,
+            None,
+        );
+    }
+
+    #[test]
+    fn session_peek_transport_keeps_the_source_host_and_retryability_when_wrapped() {
+        assert_session_error_class(
+            SessionError::Transport {
+                host: "alias".to_owned(),
+                name: "peek-session".to_owned(),
+                source: TransportError::TimedOut {
+                    host: "sourcehost".to_owned(),
+                    timeout_ms: 1000,
+                },
+            },
+            ErrorCode::Unreachable,
+            ExitCode::TotalFailure,
+            Some("sourcehost"),
+            Some(false),
+        );
+    }
+
+    #[test]
+    fn peek_remote_failure_retains_its_host_in_the_cli_error() {
+        let error = CliError::from(JobClientError::RemoteFailed {
+            operation: "peek".to_owned(),
+            host: "local".to_owned(),
+            exit: 70,
+            stderr: "dump failed".to_owned(),
+        });
+        assert_eq!(error.code, Some(ErrorCode::Internal));
+        assert_eq!(error.exit, ExitCode::TotalFailure);
+        assert_eq!(error.host.as_deref(), Some("local"));
+        assert_eq!(error.retryable, Some(false));
     }
 }

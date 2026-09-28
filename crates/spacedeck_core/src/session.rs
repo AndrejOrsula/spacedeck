@@ -42,7 +42,9 @@
 //! no such flag, and inventing one by sending focus commands would make a
 //! read-only verb change what the person at the keyboard is looking at. A peek
 //! is therefore "what that session is showing", which is the question an agent
-//! is usually asking anyway; naming a pane waits until 0.42 is gone.
+//! is usually asking anyway; naming a pane waits until 0.42 is gone. On 0.42.1,
+//! a session with no attached screen client can accept `dump-screen` without
+//! producing a file; [`peek_script`] reports that as a failed read.
 
 use std::fmt::Write as _;
 
@@ -229,7 +231,7 @@ pub fn list_script() -> String {
     let _ = writeln!(s, "if command -v tmux >/dev/null 2>&1; then");
     let _ = writeln!(
         s,
-        "  tmux list-sessions -F 'tmux\t#{{session_created}}\t#{{session_attached}}\t\
+        "  tmux -u list-sessions -F 'tmux\t#{{session_created}}\t#{{session_attached}}\t\
          #{{session_windows}}\t#{{session_name}}' 2>/dev/null || true"
     );
     let _ = writeln!(s, "fi");
@@ -508,36 +510,110 @@ pub fn peek_script(backend: Backend, name: &str, lines: u32) -> String {
             }
             let _ = writeln!(s, "printf '\\n'");
         }
-        Backend::Zellij => {
-            // zellij dumps to a file rather than to stdout, so this needs a
-            // scratch path — created private, read once, and removed whether or
-            // not the dump worked. A pane holds whatever the person was
-            // looking at, which is not something to leave in `/tmp` at 0644.
-            let _ = writeln!(s, "umask 077");
-            let _ = writeln!(
-                s,
-                "SD_T=$(mktemp 2>/dev/null || echo \"${{TMPDIR:-/tmp}}/spacedeck-peek.$$\")"
-            );
-            // 0.45 renamed the destination to `--path` and made STDOUT the
-            // default; 0.42 takes it positionally and refuses to run without
-            // it. Neither spelling is accepted by the other version, and a
-            // fleet has both, so both are tried in that order — newest first,
-            // because the older form is the one that will disappear.
-            let _ = writeln!(
-                s,
-                "zellij --session {quoted} action dump-screen --path \"$SD_T\" >/dev/null 2>&1 \
-                 || zellij --session {quoted} action dump-screen \"$SD_T\" >/dev/null 2>&1 || true"
-            );
-            let _ = writeln!(s, "printf 'data='");
-            let _ = writeln!(
-                s,
-                "tail -n {lines} \"$SD_T\" 2>/dev/null | base64 | tr -d '\\n'"
-            );
-            let _ = writeln!(s, "printf '\\n'");
-            let _ = writeln!(s, "rm -f \"$SD_T\" 2>/dev/null || true");
-        }
+        Backend::Zellij => zellij_peek_script(&mut s, &quoted, lines),
     }
     s
+}
+
+/// Appends the private, failure-aware zellij pane-read recipe.
+fn zellij_peek_script(s: &mut String, quoted: &str, lines: u32) {
+    // zellij dumps to a file rather than to stdout. Keep the directory private
+    // and own it exclusively so an absent dump cannot be confused with a
+    // produced empty one. Intermediates use umask 077; the backend-created
+    // dump is normalized to mode 0600. Files are removed individually, so
+    // cleanup cannot recurse outside this read.
+    let _ = writeln!(s, "umask 077 || exit 70");
+    let _ = writeln!(s, "SD_D=");
+    let _ = writeln!(s, "SD_T=");
+    let _ = writeln!(s, "SD_R=");
+    let _ = writeln!(s, "SD_E=");
+    let _ = writeln!(s, "SD_B=");
+    let _ = writeln!(s, "SD_DATA=");
+    let _ = writeln!(s, "sd_cleanup() {{");
+    let _ = writeln!(s, "  SD_CLEAN_RC=0");
+    let _ = writeln!(
+        s,
+        "  if [ -n \"$SD_T\" ]; then rm -f \"$SD_T\" 2>/dev/null && SD_T= || SD_CLEAN_RC=70; fi"
+    );
+    let _ = writeln!(
+        s,
+        "  if [ -n \"$SD_R\" ]; then rm -f \"$SD_R\" 2>/dev/null && SD_R= || SD_CLEAN_RC=70; fi"
+    );
+    let _ = writeln!(
+        s,
+        "  if [ -n \"$SD_E\" ]; then rm -f \"$SD_E\" 2>/dev/null && SD_E= || SD_CLEAN_RC=70; fi"
+    );
+    let _ = writeln!(
+        s,
+        "  if [ -n \"$SD_B\" ]; then rm -f \"$SD_B\" 2>/dev/null && SD_B= || SD_CLEAN_RC=70; fi"
+    );
+    let _ = writeln!(
+        s,
+        "  if [ -n \"$SD_D\" ]; then rmdir \"$SD_D\" 2>/dev/null && SD_D= || SD_CLEAN_RC=70; fi"
+    );
+    let _ = writeln!(s, "  return \"$SD_CLEAN_RC\"");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(s, "sd_exit() {{");
+    let _ = writeln!(s, "  SD_EXIT_RC=$?");
+    let _ = writeln!(s, "  sd_cleanup || SD_EXIT_RC=70");
+    let _ = writeln!(s, "  trap - 0 1 2 15");
+    let _ = writeln!(s, "  exit \"$SD_EXIT_RC\"");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(s, "trap sd_exit 0");
+    let _ = writeln!(s, "trap 'exit 129' 1");
+    let _ = writeln!(s, "trap 'exit 130' 2");
+    let _ = writeln!(s, "trap 'exit 143' 15");
+    let _ = writeln!(s, "SD_P=\"${{TMPDIR:-/tmp}}\"");
+    let _ = writeln!(
+        s,
+        "if command -v mktemp >/dev/null 2>&1; then SD_D=$(mktemp -d \"$SD_P/spacedeck-peek.XXXXXXXX\" 2>/dev/null) || SD_D=; fi"
+    );
+    let _ = writeln!(s, "if [ -z \"$SD_D\" ] || [ ! -d \"$SD_D\" ]; then");
+    let _ = writeln!(s, "  SD_C=\"$SD_P/spacedeck-peek.$$\"");
+    let _ = writeln!(s, "  (umask 077 && mkdir \"$SD_C\") 2>/dev/null || exit 70");
+    let _ = writeln!(s, "  SD_D=\"$SD_C\"");
+    let _ = writeln!(s, "fi");
+    let _ = writeln!(s, "chmod 700 \"$SD_D\" 2>/dev/null || exit 70");
+    let _ = writeln!(s, "SD_T=\"$SD_D/dump\"");
+    let _ = writeln!(s, "SD_R=\"$SD_D/read\"");
+    let _ = writeln!(s, "SD_E=\"$SD_D/encoded\"");
+    let _ = writeln!(s, "SD_B=\"$SD_D/base64\"");
+    let _ = writeln!(s, "[ ! -e \"$SD_T\" ] && [ ! -L \"$SD_T\" ] || exit 70");
+    // 0.45 renamed the destination to `--path` and made STDOUT the default;
+    // 0.42 takes it positionally and refuses to run without it. Neither
+    // spelling is accepted by the other version, and a fleet has both, so both
+    // are tried in that order — newest first, because the older form is the
+    // one that will disappear.
+    let _ = writeln!(
+        s,
+        "if zellij --session {quoted} action dump-screen --path \"$SD_T\" >/dev/null 2>&1; then :; else"
+    );
+    let _ = writeln!(s, "  rm -f \"$SD_T\" 2>/dev/null || exit 70");
+    let _ = writeln!(
+        s,
+        "  zellij --session {quoted} action dump-screen \"$SD_T\" >/dev/null 2>&1 || exit 70"
+    );
+    let _ = writeln!(s, "fi");
+    let _ = writeln!(s, "if [ ! -f \"$SD_T\" ] || [ -L \"$SD_T\" ]; then");
+    let _ = writeln!(
+        s,
+        "  printf '%s\\n' 'session backend produced no pane dump' >&2"
+    );
+    let _ = writeln!(s, "  exit 70");
+    let _ = writeln!(s, "fi");
+    let _ = writeln!(s, "chmod 600 \"$SD_T\" 2>/dev/null || exit 70");
+    let _ = writeln!(
+        s,
+        "tail -n {lines} \"$SD_T\" >\"$SD_R\" 2>/dev/null || exit 70"
+    );
+    let _ = writeln!(s, "base64 <\"$SD_R\" >\"$SD_E\" 2>/dev/null || exit 70");
+    let _ = writeln!(
+        s,
+        "tr -d '\\n' <\"$SD_E\" >\"$SD_B\" 2>/dev/null || exit 70"
+    );
+    let _ = writeln!(s, "SD_DATA=$(cat \"$SD_B\" 2>/dev/null) || exit 70");
+    let _ = writeln!(s, "sd_cleanup || exit 70");
+    let _ = writeln!(s, "printf 'data=%s\\n' \"$SD_DATA\"");
 }
 
 /// Parses [`peek_script`] output into the pane's bytes.
@@ -996,9 +1072,10 @@ mod tests {
         assert!(zellij.contains("action dump-screen"), "{zellij}");
         assert!(!zellij.contains("attach"), "{zellij}");
         assert!(!zellij.contains("write-chars"), "{zellij}");
-        // The scratch file holds whatever the person was looking at.
+        // The private scratch files hold whatever the person was looking at.
         assert!(zellij.contains("umask 077"), "{zellij}");
         assert!(zellij.contains("rm -f"), "{zellij}");
+        assert!(zellij.contains("rmdir"), "{zellij}");
     }
 
     #[test]
@@ -1631,6 +1708,87 @@ mod tests {
                 ("$999", None),
             ]
         );
+    }
+
+    #[test]
+    fn a_tmux_listing_preserves_fields_under_a_non_utf8_locale() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let found = std::process::Command::new("sh")
+            .args(["-c", "command -v tmux"])
+            .output()
+            .expect("spawn shell for tmux locale listing check");
+        let tmux = String::from_utf8_lossy(&found.stdout).trim().to_owned();
+        if !found.status.success() || tmux.is_empty() {
+            eprintln!("tmux is not installed; locale listing check skipped");
+            return;
+        }
+        let scratch = TmuxScratch::new(&tmux);
+        for name in ["ascii-session", "literal = café"] {
+            let made = scratch.run(&["new-session", "-d", "-s", name]);
+            assert!(
+                made.status.success(),
+                "tmux new-session {name:?}: {}",
+                String::from_utf8_lossy(&made.stderr)
+            );
+        }
+
+        // Run the actual generated listing through a private tmux socket. The
+        // zellij stub keeps another installed backend from adding unrelated
+        // rows to this tmux-only regression.
+        let bin = scratch.dir.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let tmux_stub = bin.join("tmux");
+        std::fs::write(
+            &tmux_stub,
+            format!(
+                "#!/bin/sh\nexec {} -f /dev/null -S {} \"$@\"\n",
+                crate::render::sh_quote(&tmux),
+                crate::render::sh_quote(&scratch.socket.display().to_string()),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&tmux_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let zellij_stub = bin.join("zellij");
+        std::fs::write(&zellij_stub, "#!/bin/sh\nexit 127\n").unwrap();
+        std::fs::set_permissions(&zellij_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let mut command = std::process::Command::new("sh");
+        command
+            .args(["-c", &list_script()])
+            .env("PATH", path)
+            .env("LC_ALL", "C")
+            .env("LANG", "C");
+        scratch.private_env(&mut command);
+        let out = command.output().unwrap();
+        assert!(
+            out.status.success(),
+            "list script failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let sessions = parse_list(&stdout, 0);
+        let names: Vec<_> = sessions
+            .iter()
+            .map(|session| session.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            ["ascii-session", "literal = café"],
+            "listing: {stdout:?}"
+        );
+        assert!(sessions.iter().all(|session| {
+            session.backend == Backend::Tmux
+                && session.created_unix.is_some()
+                && session.windows == Some(1)
+                && !session.attached
+        }));
     }
 
     #[test]

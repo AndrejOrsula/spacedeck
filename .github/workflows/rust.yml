@@ -39,7 +39,7 @@ jobs:
           components: clippy, rustfmt
           targets: wasm32-unknown-unknown
 
-      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           save-if: ${{ github.event_name == 'push' }}
 
@@ -63,7 +63,7 @@ jobs:
         with:
           toolchain: ${{ env.MSRV }}
 
-      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           save-if: ${{ github.event_name == 'push' }}
 
@@ -95,7 +95,7 @@ jobs:
           toolchain: ${{ env.MSRV }}
           targets: aarch64-unknown-linux-musl, wasm32-unknown-unknown
 
-      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           save-if: ${{ github.event_name == 'push' }}
 
@@ -117,11 +117,16 @@ jobs:
         # Neither is present in cross's pinned image, so override host-only
         # build settings at the command boundary.  The target linker comes
         # from the image's target environment.
+        env:
+          # Keep cross output separate from the native/WASM workspace target
+          # and any host build-script cache left by another workflow step.
+          CROSS_TARGET_DIR: ${{ runner.temp }}/spacedeck-cross/aarch64-unknown-linux-musl
         run: >-
           cross build --config 'build.rustc-wrapper=""'
           --config 'target.x86_64-unknown-linux-gnu.linker="cc"'
           --config 'target.x86_64-unknown-linux-gnu.rustflags=[]'
           --release --locked -p spacedeck_cli --target aarch64-unknown-linux-musl
+          --target-dir "$CROSS_TARGET_DIR"
 
       - name: install wasm-bindgen at the lockfile version
         run: bash .github/scripts/ci-gates.sh wasm-bindgen

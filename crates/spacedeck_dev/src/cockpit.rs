@@ -5,7 +5,7 @@
 //! specific output name that `index.html` imports. Written down as a command so
 //! nobody has to remember them, and so CI runs exactly what a person runs.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::error::{Error, Result};
@@ -13,6 +13,11 @@ use crate::generated_doc::repo_root;
 
 /// This task's name, for fail-closed messages.
 const TASK: &str = "build-cockpit";
+
+#[derive(Debug, serde::Deserialize)]
+struct CargoMetadata {
+    target_directory: PathBuf,
+}
 
 /// Builds the cockpit into `out`.
 ///
@@ -23,28 +28,39 @@ const TASK: &str = "build-cockpit";
 /// bug in this code.
 pub fn build(out: Option<PathBuf>) -> Result<()> {
     let root = repo_root();
+    build_at(&root, out, Path::new("cargo"), Path::new("wasm-bindgen"))
+}
+
+/// Builds the cockpit with explicit command paths.
+///
+/// Keeping the command paths at this seam lets the production path use the
+/// user's tools while subprocess fixtures exercise the same command and file
+/// boundaries without changing the process environment.
+fn build_at(root: &Path, out: Option<PathBuf>, cargo: &Path, wasm_bindgen: &Path) -> Result<()> {
     // The same `target_dir` the artifact is read from, for the same reason: a
     // `CARGO_TARGET_DIR` pointing elsewhere would otherwise have the bundle
     // land in the repository while everything else it is built from does not.
-    let out = out.unwrap_or_else(|| target_dir(&root).join("cockpit"));
+    let target = target_dir(cargo, root)?;
+    let out = out.unwrap_or_else(|| target.join("cockpit"));
 
     run(
-        "cargo",
+        cargo,
         &[
             "build",
+            "--locked",
             "--release",
             "-p",
             "spacedeck_cockpit",
             "--target",
             "wasm32-unknown-unknown",
         ],
-        &root,
+        root,
     )?;
 
     // Cargo's target directory is configurable, so it is asked for rather than
     // assumed: a `CARGO_TARGET_DIR` pointing elsewhere is common and the
     // hardcoded path would silently bundle a stale artifact.
-    let artifact = target_dir(&root)
+    let artifact = target
         .join("wasm32-unknown-unknown")
         .join("release")
         .join("spacedeck_cockpit.wasm");
@@ -56,21 +72,23 @@ pub fn build(out: Option<PathBuf>) -> Result<()> {
     }
 
     std::fs::create_dir_all(&out).map_err(|io| Error::io(out.display().to_string(), io))?;
+    let out_arg = out.display().to_string();
+    let artifact_arg = artifact.display().to_string();
     run(
-        "wasm-bindgen",
+        wasm_bindgen,
         &[
             "--target",
             "web",
             "--no-typescript",
             "--out-dir",
-            &out.display().to_string(),
+            &out_arg,
             // `index.html` imports `./cockpit.js`; the name is a contract
             // between these two files rather than a default.
             "--out-name",
             "cockpit",
-            &artifact.display().to_string(),
+            &artifact_arg,
         ],
-        &root,
+        root,
     )?;
 
     println!("cockpit: bundled into {}", out.display());
@@ -82,25 +100,52 @@ pub fn build(out: Option<PathBuf>) -> Result<()> {
 }
 
 /// Cargo's target directory, as cargo itself reports it.
-fn target_dir(root: &std::path::Path) -> PathBuf {
-    let output = Command::new("cargo")
-        .args(["metadata", "--format-version", "1", "--no-deps"])
+fn target_dir(cargo: &Path, root: &Path) -> Result<PathBuf> {
+    let output = Command::new(cargo)
+        .args(["metadata", "--locked", "--format-version", "1", "--no-deps"])
         .current_dir(root)
-        .output();
-    let fallback = root.join("target");
-    let Ok(output) = output else {
-        return fallback;
-    };
-    let text = String::from_utf8_lossy(&output.stdout);
-    // A four-line hand parse rather than a serde_json dependency in the xtask
-    // for one field.
-    text.split("\"target_directory\":\"")
-        .nth(1)
-        .and_then(|rest| rest.split('"').next())
-        .map_or(fallback, PathBuf::from)
+        .output()
+        .map_err(|io| {
+            Error::unclassifiable(TASK, format!("could not run `{}`: {io}", cargo.display()))
+        })?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        let detail = detail.trim();
+        return Err(Error::unclassifiable(
+            TASK,
+            if detail.is_empty() {
+                format!("`{} metadata --locked` failed", cargo.display())
+            } else {
+                format!("`{} metadata --locked` failed: {detail}", cargo.display())
+            },
+        ));
+    }
+
+    let metadata: CargoMetadata = serde_json::from_slice(&output.stdout).map_err(|error| {
+        Error::unclassifiable(
+            TASK,
+            format!("cargo metadata returned malformed JSON: {error}"),
+        )
+    })?;
+    if metadata.target_directory.as_os_str().is_empty() {
+        return Err(Error::unclassifiable(
+            TASK,
+            "cargo metadata returned an empty target directory",
+        ));
+    }
+    if !metadata.target_directory.is_absolute() {
+        return Err(Error::unclassifiable(
+            TASK,
+            format!(
+                "cargo metadata returned a non-absolute target directory: {}",
+                metadata.target_directory.display()
+            ),
+        ));
+    }
+    Ok(metadata.target_directory)
 }
 
-fn run(program: &str, args: &[&str], cwd: &std::path::Path) -> Result<()> {
+fn run(program: &Path, args: &[&str], cwd: &Path) -> Result<()> {
     let status = Command::new(program)
         .args(args)
         .current_dir(cwd)
@@ -109,17 +154,266 @@ fn run(program: &str, args: &[&str], cwd: &std::path::Path) -> Result<()> {
             Error::unclassifiable(
                 TASK,
                 format!(
-                    "could not run `{program}`: {io}. \
+                    "could not run `{}`: {io}. \
                      `wasm-bindgen` comes from `cargo install wasm-bindgen-cli`, \
-                     and the target from `rustup target add wasm32-unknown-unknown`"
+                     and the target from `rustup target add wasm32-unknown-unknown`",
+                    program.display()
                 ),
             )
         })?;
     if !status.success() {
         return Err(Error::unclassifiable(
             TASK,
-            format!("`{program} {}` failed", args.join(" ")),
+            format!("`{} {}` failed", program.display(), args.join(" ")),
         ));
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
+
+    #[derive(Clone, Copy)]
+    enum BuildMode {
+        RefuseLocked,
+        CreateArtifact,
+        SucceedWithoutArtifact,
+    }
+
+    struct Fixture {
+        root: PathBuf,
+        cargo: PathBuf,
+        wasm_bindgen: PathBuf,
+        target: PathBuf,
+        fallback_artifact: PathBuf,
+        wasm_invoked: PathBuf,
+        source: PathBuf,
+        lock: PathBuf,
+        log: PathBuf,
+    }
+
+    impl Fixture {
+        fn new(metadata: &str, metadata_status: u8, build_mode: BuildMode, stale: bool) -> Self {
+            let root = new_fixture_root();
+            let target = root.join("target path \\ with spaces");
+            let artifact = target
+                .join("wasm32-unknown-unknown")
+                .join("release")
+                .join("spacedeck_cockpit.wasm");
+            let fallback_artifact = root
+                .join("target")
+                .join("wasm32-unknown-unknown")
+                .join("release")
+                .join("spacedeck_cockpit.wasm");
+            let cargo = root.join("fake-cargo");
+            let wasm_bindgen = root.join("fake-wasm-bindgen");
+            let wasm_invoked = root.join("wasm-bindgen.invoked");
+            let source = root.join("source.txt");
+            let lock = root.join("Cargo.lock");
+            let log = root.join("commands.log");
+
+            fs::write(&source, "source before\n").expect("write source fixture");
+            fs::write(&lock, "lock before\n").expect("write lock fixture");
+            if stale {
+                fs::create_dir_all(
+                    fallback_artifact
+                        .parent()
+                        .expect("fallback artifact has a parent"),
+                )
+                .expect("create fallback artifact directory");
+                fs::write(&fallback_artifact, "stale artifact\n").expect("write stale artifact");
+            }
+
+            let build_body = match build_mode {
+                BuildMode::RefuseLocked => format!(
+                    "if [ \"$locked\" = no ]; then\n  printf '%s' changed > {}\n  mkdir -p {}\n  printf '%s' fallback > {}\n  exit 0\nfi\nexit 42",
+                    sh_quote(lock.to_string_lossy()),
+                    sh_quote(
+                        fallback_artifact
+                            .parent()
+                            .expect("fallback artifact has a parent")
+                            .to_string_lossy(),
+                    ),
+                    sh_quote(fallback_artifact.to_string_lossy()),
+                ),
+                BuildMode::CreateArtifact => format!(
+                    "if [ \"$locked\" = no ]; then exit 91; fi\nmkdir -p {}\nprintf '%s' built > {}\nexit 0",
+                    sh_quote(artifact.parent().expect("artifact has a parent").to_string_lossy()),
+                    sh_quote(artifact.to_string_lossy()),
+                ),
+                BuildMode::SucceedWithoutArtifact =>
+                    "if [ \"$locked\" = no ]; then exit 91; fi\nexit 0".to_owned(),
+            };
+            let metadata = if metadata == "__VALID_METADATA__" {
+                format!(
+                    "{{\"target_directory\":{}}}",
+                    serde_json::to_string(&target.to_string_lossy().to_string())
+                        .expect("serialize target directory")
+                )
+            } else {
+                metadata.to_owned()
+            };
+            let cargo_script = format!(
+                "#!/bin/sh\nset -eu\nlog={}\nmetadata={}\nprintf '%s\\n' \"$*\" >> \"$log\"\nif [ \"$1\" = metadata ]; then\n  printf '%s' \"$metadata\"\n  exit {}\nfi\nif [ \"$1\" = build ]; then\n  case \" $* \" in\n    *\" --locked \"*) locked=yes ;;\n    *) locked=no ;;\n  esac\n  {}\nfi\nexit 92\n",
+                sh_quote(log.to_string_lossy()),
+                sh_quote(metadata),
+                metadata_status,
+                build_body,
+            );
+            write_executable(&cargo, &cargo_script);
+
+            let wasm_script = format!(
+                "#!/bin/sh\nset -eu\nlog={}\nmarker={}\nprintf '%s\\n' \"$*\" >> \"$log\"\nout=\nartifact=\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in\n    --out-dir) out=\"$2\"; shift 2 ;;\n    --target|--out-name) shift 2 ;;\n    --no-typescript) shift ;;\n    *) artifact=\"$1\"; shift ;;\n  esac\ndone\nmkdir -p \"$out\"\nprintf '%s' \"$artifact\" > \"$out/cockpit.js\"\nprintf '%s' invoked > {}\n",
+                sh_quote(log.to_string_lossy()),
+                sh_quote(wasm_invoked.to_string_lossy()),
+                sh_quote(wasm_invoked.to_string_lossy()),
+            );
+            write_executable(&wasm_bindgen, &wasm_script);
+
+            Self {
+                root,
+                cargo,
+                wasm_bindgen,
+                target,
+                fallback_artifact,
+                wasm_invoked,
+                source,
+                lock,
+                log,
+            }
+        }
+
+        fn commands(&self) -> String {
+            fs::read_to_string(&self.log).expect("read command log")
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn new_fixture_root() -> PathBuf {
+        loop {
+            let id = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+            let root =
+                std::env::temp_dir().join(format!("spacedeck-cockpit-{}-{id}", std::process::id()));
+            match fs::create_dir(&root) {
+                Ok(()) => return root,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("create cockpit fixture root {}: {error}", root.display()),
+            }
+        }
+    }
+
+    fn write_executable(path: &Path, contents: &str) {
+        fs::write(path, contents).expect("write subprocess fixture");
+        let mut permissions = fs::metadata(path)
+            .expect("read subprocess fixture metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(path, permissions).expect("make subprocess fixture executable");
+    }
+
+    fn sh_quote(value: impl AsRef<str>) -> String {
+        format!("'{}'", value.as_ref().replace('\'', "'\\''"))
+    }
+
+    #[test]
+    fn locked_child_refusal_does_not_touch_inputs_or_invoke_wasm_bindgen() {
+        let fixture = Fixture::new("__VALID_METADATA__", 0, BuildMode::RefuseLocked, false);
+        let source_before = fs::read(&fixture.source).expect("read source before build");
+        let lock_before = fs::read(&fixture.lock).expect("read lock before build");
+
+        let error = build_at(&fixture.root, None, &fixture.cargo, &fixture.wasm_bindgen)
+            .expect_err("locked child refusal must fail the bundle");
+
+        assert!(matches!(error, Error::Unclassifiable { .. }));
+        assert_eq!(
+            fs::read(&fixture.source).expect("read source after build"),
+            source_before
+        );
+        assert_eq!(
+            fs::read(&fixture.lock).expect("read lock after build"),
+            lock_before
+        );
+        assert!(!fixture.wasm_invoked.exists());
+        assert!(!fixture.fallback_artifact.exists());
+        let commands = fixture.commands();
+        assert!(commands.contains("metadata --locked"), "{commands}");
+        assert!(commands.contains("build --locked"), "{commands}");
+    }
+
+    #[test]
+    fn decoded_target_directory_controls_explicit_and_default_outputs() {
+        for explicit in [true, false] {
+            let fixture = Fixture::new("__VALID_METADATA__", 0, BuildMode::CreateArtifact, false);
+            let out = explicit.then(|| fixture.root.join("bundle path \\ with spaces"));
+            let expected_out = out
+                .clone()
+                .unwrap_or_else(|| fixture.target.join("cockpit"));
+
+            build_at(&fixture.root, out, &fixture.cargo, &fixture.wasm_bindgen)
+                .expect("valid metadata and locked build should bundle");
+
+            let bundled_artifact =
+                fs::read_to_string(expected_out.join("cockpit.js")).expect("read bundle");
+            let expected_artifact = fixture
+                .target
+                .join("wasm32-unknown-unknown")
+                .join("release")
+                .join("spacedeck_cockpit.wasm");
+            assert_eq!(bundled_artifact, expected_artifact.to_string_lossy());
+            assert!(fixture.wasm_invoked.exists());
+            let commands = fixture.commands();
+            assert!(commands.contains("metadata --locked"), "{commands}");
+            assert!(commands.contains("build --locked"), "{commands}");
+        }
+    }
+
+    #[test]
+    fn failed_or_malformed_metadata_cannot_bundle_a_stale_default_artifact() {
+        for (name, metadata, status) in [
+            ("failed", "{}", 23),
+            ("malformed", "not-json", 0),
+            ("relative", r#"{"target_directory":"target"}"#, 0),
+            ("empty", r#"{"target_directory":""}"#, 0),
+            ("missing", r#"{"packages":[]}"#, 0),
+        ] {
+            let fixture = Fixture::new(metadata, status, BuildMode::SucceedWithoutArtifact, true);
+            let out = fixture.root.join("requested bundle");
+            let error = build_at(
+                &fixture.root,
+                Some(out.clone()),
+                &fixture.cargo,
+                &fixture.wasm_bindgen,
+            )
+            .expect_err("metadata failure must refuse before the build");
+
+            assert!(
+                matches!(error, Error::Unclassifiable { .. }),
+                "{name}: {error}"
+            );
+            assert!(!out.exists(), "{name}: output directory was created");
+            assert!(!fixture.wasm_invoked.exists(), "{name}: wasm-bindgen ran");
+            assert!(
+                fixture.fallback_artifact.exists(),
+                "{name}: stale fixture changed"
+            );
+            let commands = fixture.commands();
+            assert!(
+                commands.starts_with("metadata --locked"),
+                "{name}: {commands}"
+            );
+            assert!(!commands.lines().any(|line| line.starts_with("build ")));
+        }
+    }
 }

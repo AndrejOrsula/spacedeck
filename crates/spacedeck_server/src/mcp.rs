@@ -283,7 +283,8 @@ pub struct JobLogsArgs {
     /// Byte offset to read from. Pass back `next_offset` to pay only for new
     /// output.
     pub offset: Option<u64>,
-    /// Most bytes to return.
+    /// Most log bytes to read. Defaults to 65536; larger requests are capped at
+    /// 262144. Pass back `next_offset` for subsequent slices.
     pub max_bytes: Option<u64>,
     /// Read the error stream instead of the output stream.
     pub stderr: Option<bool>,
@@ -1323,7 +1324,10 @@ impl Spacedeck {
             .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
         let client = self.job_client();
         let offset = args.offset.unwrap_or(0);
-        let max_bytes = args.max_bytes.unwrap_or(64 * 1024).min(1024 * 1024);
+        let max_bytes = args
+            .max_bytes
+            .unwrap_or(64 * 1024)
+            .min(spacedeck::jobs::LOG_FOLLOW_CHUNK_BYTES);
 
         // The search is the core's, fanned out there and keeping the hosts'
         // order so the same host answers as before. Serially, an agent tailing

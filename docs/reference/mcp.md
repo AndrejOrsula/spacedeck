@@ -385,7 +385,7 @@ holds the partial sequence back rather than returning a broken one.
 |----------|------|----------|--------------|
 | `hosts` | `string` | no | Host-set expression to search. Defaults to `@all`. |
 | `job_id` | `string` | yes | The job. |
-| `max_bytes` | `integer` | no | Most bytes to return. |
+| `max_bytes` | `integer` | no | Most log bytes to read. Defaults to 65536; larger requests are capped at 262144. Pass back `next_offset` for subsequent slices. |
 | `offset` | `integer` | no | Byte offset to read from. Pass back `next_offset` to pay only for new output. |
 | `on` | `string` | no | The same as `hosts`, as the command line spells it. Give one or the other. |
 | `stderr` | `boolean` | no | Read the error stream instead of the output stream. |
@@ -1113,7 +1113,7 @@ Templates, read by filling the placeholder:
 
 | URI template | Type | What it holds |
 |--------------|------|---------------|
-| `spacedeck://jobs/{id}/log` | `text/plain` | The job's standard output from the beginning, up to a mebibyte — the same bytes `logs <id>` prints. Subscribed, it updates when the log grows and when the job ends. |
+| `spacedeck://jobs/{id}/log` | `text/plain` | The first 64 KiB of the job's standard output, using `job_logs` defaults. Use `job_logs` with `next_offset` for later slices. Subscribed, it updates when the log grows and when the job ends. |
 
 Subscribe to `spacedeck://jobs`, `spacedeck://fleet/status` or a job's log — `subscriptions/listen` under 2026-07-28, `resources/subscribe` before it — and `notifications/resources/updated` arrives when a job reaches a terminal state, a host changes reachability, or the log grows. The watching is done by this connection, on a fixed cadence, and ends with it.
 

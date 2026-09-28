@@ -1040,10 +1040,11 @@ fn write_supervisor_drain(s: &mut String, has_watcher: bool) {
 /// marker that can never appear.
 fn write_dir_vanished_exit(s: &mut String, has_watcher: bool, indent: &str) {
     if has_watcher {
-        let _ = writeln!(
-            s,
-            "{indent}[ -d \"$SD_DIR\" ] || {{ kill \"$SD_WATCH\" 2>/dev/null || true; exit 0; }}"
-        );
+        let _ = writeln!(s, "{indent}if [ ! -d \"$SD_DIR\" ]; then");
+        let inner = format!("{indent}  ");
+        write_stop_log_watcher(s, &inner);
+        let _ = writeln!(s, "{inner}exit 0");
+        let _ = writeln!(s, "{indent}fi");
     } else {
         let _ = writeln!(s, "{indent}[ -d \"$SD_DIR\" ] || exit 0");
     }
@@ -1052,10 +1053,15 @@ fn write_dir_vanished_exit(s: &mut String, has_watcher: bool, indent: &str) {
 /// Everything the supervisor does once the job's process group is empty:
 /// record the outcome, release the leases, and leave the index.
 fn write_supervisor_epilogue(s: &mut String, has_watcher: bool) {
-    let _ = writeln!(s, ": >\"$SD_DIR/ended\"");
+    // A removed directory can also erase `pgid` before the drain starts,
+    // bypassing its loop. Do not let a failed special-builtin redirection
+    // terminate the shell before it stops the watcher.
+    write_dir_vanished_exit(s, has_watcher, "");
+    let _ = writeln!(s, "printf '' >\"$SD_DIR/ended\" 2>/dev/null || true");
     if has_watcher {
-        let _ = writeln!(s, "kill \"$SD_WATCH\" 2>/dev/null || true");
+        write_stop_log_watcher(s, "");
     }
+    write_dir_vanished_exit(s, false, "");
     let _ = writeln!(
         s,
         "date -u +%Y-%m-%dT%H:%M:%SZ >\"$SD_DIR/ended_at\" 2>/dev/null || true"
@@ -1171,6 +1177,19 @@ fn write_supervisor_epilogue(s: &mut String, has_watcher: bool) {
     let _ = writeln!(s, "rmdir \"$SD_STATE/claims/$SD_JOB\" 2>/dev/null || true");
 }
 
+/// Stops the watcher and its helpers in the supervisor's own process group.
+///
+/// The supervisor remains alive throughout, so group zero names its continuously
+/// owned group, never a recorded numeric identity. The payload is in its own
+/// session. Ignore our TERM while the watcher stops its children, then reap it
+/// before the supervisor writes terminal state or leaves a vanished directory.
+fn write_stop_log_watcher(s: &mut String, indent: &str) {
+    let _ = writeln!(s, "{indent}trap '' TERM");
+    let _ = writeln!(s, "{indent}kill -TERM 0 2>/dev/null || true");
+    let _ = writeln!(s, "{indent}wait \"$SD_WATCH\" 2>/dev/null || true");
+    let _ = writeln!(s, "{indent}trap - TERM");
+}
+
 /// The log-size watcher, as a background subshell inside the supervisor.
 ///
 /// Enforcement is agentless and therefore coarse: nothing on the target can
@@ -1181,7 +1200,18 @@ fn write_supervisor_epilogue(s: &mut String, has_watcher: bool) {
 fn write_log_watcher(s: &mut String, cap_bytes: u64) {
     let _ = writeln!(s, "SD_CAP={cap_bytes}");
     let _ = writeln!(s, "(");
-    let _ = writeln!(s, "  while [ ! -f \"$SD_DIR/ended\" ]; do");
+    // Waiting for an asynchronous timer lets the TERM trap run immediately.
+    // Signal our own group again to cover a timer fork concurrent with the
+    // supervisor's first signal; no new child is started after entering the
+    // trap. The supervisor ignores TERM until it has joined this watcher.
+    let _ = writeln!(
+        s,
+        "  trap 'trap \"\" TERM; kill -TERM 0 2>/dev/null || true; wait 2>/dev/null || true; exit 0' TERM"
+    );
+    let _ = writeln!(
+        s,
+        "  while [ -d \"$SD_DIR\" ] && [ ! -f \"$SD_DIR/ended\" ]; do"
+    );
     let _ = writeln!(
         s,
         "    for SD_F in \"$SD_DIR/stdout.log\" \"$SD_DIR/stderr.log\"; do"
@@ -1225,7 +1255,8 @@ fn write_log_watcher(s: &mut String, cap_bytes: u64) {
         "        && cat \"$SD_F.trim\" >\"$SD_F\" && rm -f \"$SD_F.trim\""
     );
     let _ = writeln!(s, "    done");
-    let _ = writeln!(s, "    sleep {LOG_CHECK_INTERVAL_SECS}");
+    let _ = writeln!(s, "    sleep {LOG_CHECK_INTERVAL_SECS} &");
+    let _ = writeln!(s, "    wait \"$!\"");
     let _ = writeln!(s, "  done");
     let _ = writeln!(s, ") &");
     let _ = writeln!(s, "SD_WATCH=$!");
@@ -2023,9 +2054,11 @@ pub fn store_manifest_script(
         s,
         "# manifest decoder base64 {decode_flag} (unused for framed stdin)"
     );
+    let _ = writeln!(s, "SD_TMP=''");
+    let _ = writeln!(s, "SD_FRAME=''");
     let _ = writeln!(
         s,
-        "sd_fail() {{ rm -f \"$SD_TMP\" 2>/dev/null || :; printf 'result=failed\\n'; exit 1; }}"
+        "sd_fail() {{ [ -z \"$SD_TMP\" ] || rm -f \"$SD_TMP\" 2>/dev/null || :; [ -z \"$SD_FRAME\" ] || rm -f \"$SD_FRAME\" 2>/dev/null || :; printf 'result=failed\\n'; exit 1; }}"
     );
     // `stat` has two supported format spellings: GNU/BSD userlands disagree
     // on the option, while both expose the numeric owner with `%u`. Refuse
@@ -2088,49 +2121,87 @@ pub fn store_manifest_script(
         s,
         "[ -e \"$SD_FILE\" ] && {{ [ -f \"$SD_FILE\" ] || {{ SD_TMP=''; sd_fail; }}; chmod 600 \"$SD_FILE\" 2>/dev/null || {{ SD_TMP=''; sd_fail; }}; }} || :"
     );
-    let _ = writeln!(s, "IFS= read -r SD_HEADER || {{ SD_TMP=''; sd_fail; }}");
+    // The frame boundaries are fixed by the already-bound length. Read those
+    // exact byte counts into a private temporary and only then use `read` on
+    // the known ASCII line. The byte-count check after removing NULs prevents
+    // shells that silently discard NUL from accepting a changed boundary.
+    let _ = writeln!(s, "SD_HEADER_EXPECTED=\"SPACEDECK_MANIFEST_V1 $SD_LEN\"");
     let _ = writeln!(
         s,
-        "SD_GOT_LEN=$(printf '%s\\n' \"$SD_HEADER\" | sed 's/^SPACEDECK_MANIFEST_V1 //')"
+        "SD_HEADER_LEN=$(printf '%s\\n' \"$SD_HEADER_EXPECTED\" | wc -c | tr -d '[:space:]') || sd_fail"
+    );
+    let _ = writeln!(s, "SD_FRAME_PATH=\"$SD_M/.manifest.toml.frame.$$\"");
+    let _ = writeln!(
+        s,
+        "if (set -C; : >\"$SD_FRAME_PATH\") 2>/dev/null; then SD_FRAME=\"$SD_FRAME_PATH\"; else SD_FRAME_PATH=''; sd_fail; fi"
     );
     let _ = writeln!(
         s,
-        "[ \"$SD_HEADER\" = \"SPACEDECK_MANIFEST_V1 $SD_GOT_LEN\" ] || {{ SD_TMP=''; sd_fail; }}"
+        "dd bs=1 count=\"$SD_HEADER_LEN\" 2>/dev/null >\"$SD_FRAME\" || sd_fail"
     );
     let _ = writeln!(
         s,
-        "[ \"$SD_GOT_LEN\" = \"$SD_LEN\" ] || {{ SD_TMP=''; sd_fail; }}"
+        "SD_GOT=$(wc -c <\"$SD_FRAME\" | tr -d '[:space:]') || sd_fail"
     );
+    let _ = writeln!(s, "[ \"$SD_GOT\" = \"$SD_HEADER_LEN\" ] || sd_fail");
     let _ = writeln!(
         s,
-        "case \"$SD_GOT_LEN\" in ''|*[!0-9]*) SD_TMP=''; sd_fail ;; esac"
+        "SD_NO_NUL=$(tr -d '\\000' <\"$SD_FRAME\" | wc -c | tr -d '[:space:]') || sd_fail"
     );
-    let _ = writeln!(
-        s,
-        "[ \"$SD_GOT_LEN\" -le \"$SD_MAX\" ] 2>/dev/null || {{ SD_TMP=''; sd_fail; }}"
-    );
+    let _ = writeln!(s, "[ \"$SD_NO_NUL\" = \"$SD_GOT\" ] || sd_fail");
+    let _ = writeln!(s, "IFS= read -r SD_HEADER <\"$SD_FRAME\" || sd_fail");
+    let _ = writeln!(s, "[ \"$SD_HEADER\" = \"$SD_HEADER_EXPECTED\" ] || sd_fail");
+
     // Exclusive creation makes concurrent writers fail rather than sharing a
-    // temporary file. dd consumes exactly the declared byte count; wc catches
-    // a short read that dd itself reports with exit zero.
-    let _ = writeln!(s, "SD_TMP=\"$SD_M/.manifest.toml.tmp.$$\"");
-    let _ = writeln!(s, "(set -C; : >\"$SD_TMP\") 2>/dev/null || sd_fail");
+    // temporary file. Keep SD_TMP empty until creation succeeds so a failed
+    // collision cannot remove another writer's file. dd consumes exactly the
+    // declared byte count; wc catches a short read that dd reports with exit
+    // zero.
+    let _ = writeln!(s, "SD_TMP_PATH=\"$SD_M/.manifest.toml.tmp.$$\"");
+    let _ = writeln!(
+        s,
+        "if (set -C; : >\"$SD_TMP_PATH\") 2>/dev/null; then SD_TMP=\"$SD_TMP_PATH\"; else SD_TMP_PATH=''; sd_fail; fi"
+    );
     let _ = writeln!(
         s,
         "dd bs=1 count=\"$SD_LEN\" 2>/dev/null >\"$SD_TMP\" || sd_fail"
     );
-    let _ = writeln!(s, "SD_GOT=$(wc -c <\"$SD_TMP\" | tr -d '[:space:]')");
+    let _ = writeln!(
+        s,
+        "SD_GOT=$(wc -c <\"$SD_TMP\" | tr -d '[:space:]') || sd_fail"
+    );
     let _ = writeln!(s, "[ \"$SD_GOT\" = \"$SD_LEN\" ] || sd_fail");
-    let _ = writeln!(s, "IFS= read -r SD_END || sd_fail");
+    let _ = writeln!(s, "SD_TRAILER_EXPECTED=\"SPACEDECK_MANIFEST_END $SD_LEN\"");
     let _ = writeln!(
         s,
-        "[ \"$SD_END\" = \"SPACEDECK_MANIFEST_END $SD_LEN\" ] || sd_fail"
+        "SD_TRAILER_LEN=$(printf '%s\\n' \"$SD_TRAILER_EXPECTED\" | wc -c | tr -d '[:space:]') || sd_fail"
     );
-    // An extra line means the sender did not finish one exact frame.
-    let _ = writeln!(s, "SD_EXTRA=''");
     let _ = writeln!(
         s,
-        "if IFS= read -r SD_EXTRA || [ -n \"$SD_EXTRA\" ]; then sd_fail; fi"
+        "dd bs=1 count=\"$SD_TRAILER_LEN\" 2>/dev/null >\"$SD_FRAME\" || sd_fail"
     );
+    let _ = writeln!(
+        s,
+        "SD_GOT=$(wc -c <\"$SD_FRAME\" | tr -d '[:space:]') || sd_fail"
+    );
+    let _ = writeln!(s, "[ \"$SD_GOT\" = \"$SD_TRAILER_LEN\" ] || sd_fail");
+    let _ = writeln!(
+        s,
+        "SD_NO_NUL=$(tr -d '\\000' <\"$SD_FRAME\" | wc -c | tr -d '[:space:]') || sd_fail"
+    );
+    let _ = writeln!(s, "[ \"$SD_NO_NUL\" = \"$SD_GOT\" ] || sd_fail");
+    let _ = writeln!(s, "IFS= read -r SD_END <\"$SD_FRAME\" || sd_fail");
+    let _ = writeln!(s, "[ \"$SD_END\" = \"$SD_TRAILER_EXPECTED\" ] || sd_fail");
+    // Reading one byte into the framing temp makes EOF byte-exact, including a
+    // NUL that a shell `read` would silently discard.
+    let _ = writeln!(s, "dd bs=1 count=1 2>/dev/null >\"$SD_FRAME\" || sd_fail");
+    let _ = writeln!(
+        s,
+        "SD_EXTRA=$(wc -c <\"$SD_FRAME\" | tr -d '[:space:]') || sd_fail"
+    );
+    let _ = writeln!(s, "[ \"$SD_EXTRA\" = 0 ] || sd_fail");
+    let _ = writeln!(s, "rm -f \"$SD_FRAME\" 2>/dev/null || sd_fail");
+    let _ = writeln!(s, "SD_FRAME=''");
     let _ = writeln!(s, "chmod 600 \"$SD_TMP\" 2>/dev/null || sd_fail");
     let _ = writeln!(s, "sd_check_dir \"$SD_M\" || sd_fail");
     let _ = writeln!(s, "sd_check_file \"$SD_FILE\" || sd_fail");
@@ -3274,9 +3345,7 @@ mod tests {
         capped.log_cap_bytes = 4096;
         let capped = supervisor_script(&capped);
         assert!(
-            capped.contains(
-                "[ -d \"$SD_DIR\" ] || { kill \"$SD_WATCH\" 2>/dev/null || true; exit 0; }"
-            ),
+            capped.contains("if [ ! -d \"$SD_DIR\" ]; then\n        trap '' TERM\n        kill -TERM 0 2>/dev/null || true\n        wait \"$SD_WATCH\" 2>/dev/null || true\n        trap - TERM\n        exit 0\n      fi"),
             "{capped}"
         );
     }
@@ -3721,6 +3790,191 @@ mod tests {
         assert!(!std::path::Path::new(&root.manifest_dir("broken"))
             .join("manifest.toml")
             .exists());
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_manifest_store_refuses_nuls_in_frame_boundaries() {
+        use std::io::Write as _;
+
+        let home = std::env::temp_dir().join(format!(
+            "spacedeck-manifest-nul-boundaries-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let root = StateRoot::new(home.to_str().unwrap(), "m");
+        let old_text = "[manifest]\nname = \"old α\"\n# old line\n";
+        let new_text = "[manifest]\nname = \"new β\"\n# new line\n";
+        let manifest = std::path::Path::new(&root.manifest_dir("sweep")).join("manifest.toml");
+
+        let store = |manifest_id: &str, script_text: &str, frame: &[u8], prefix: &str| {
+            let mut child = Command::new("sh")
+                .arg("-c")
+                .arg(format!(
+                    "{prefix}{}",
+                    store_manifest_script(&root, manifest_id, script_text, "-d")
+                ))
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(frame).unwrap();
+            child.wait_with_output().unwrap()
+        };
+
+        let initial = store("sweep", old_text, &manifest_stdin_payload(old_text), "");
+        assert!(
+            initial.status.success(),
+            "{}",
+            String::from_utf8_lossy(&initial.stdout)
+        );
+        assert_eq!(std::fs::read(&manifest).unwrap(), old_text.as_bytes());
+
+        let mut header_nul = manifest_stdin_payload(new_text);
+        header_nul.insert("SPACEDECK_MANIFEST_V1 ".len(), 0);
+        let mut trailer_nul = manifest_stdin_payload(new_text);
+        trailer_nul.insert(trailer_nul.len() - 1, 0);
+        let mut tail_nul = manifest_stdin_payload(new_text);
+        tail_nul.push(0);
+
+        for (label, frame) in [
+            ("header-nul", header_nul),
+            ("trailer-nul", trailer_nul),
+            ("tail-nul", tail_nul),
+        ] {
+            let out = store("sweep", new_text, &frame, "");
+            assert!(!out.status.success(), "{label}: NUL frame was accepted");
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                "result=failed\n",
+                "{label}: unexpected output"
+            );
+            assert_eq!(
+                std::fs::read(&manifest).unwrap(),
+                old_text.as_bytes(),
+                "{label}"
+            );
+            assert!(
+                std::fs::read_dir(manifest.parent().unwrap())
+                    .unwrap()
+                    .all(|entry| entry.unwrap().file_name() == "manifest.toml"),
+                "{label}: temporary frame remained"
+            );
+        }
+
+        let replacement = store("sweep", new_text, &manifest_stdin_payload(new_text), "");
+        assert!(
+            replacement.status.success(),
+            "{}",
+            String::from_utf8_lossy(&replacement.stdout)
+        );
+        assert_eq!(std::fs::read(&manifest).unwrap(), new_text.as_bytes());
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_manifest_store_refuses_colliding_frame_and_body_temps() {
+        use std::io::Write as _;
+
+        let home = std::env::temp_dir().join(format!(
+            "spacedeck-manifest-temp-collision-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let root = StateRoot::new(home.to_str().unwrap(), "m");
+        let old_text = "[manifest]\nname = \"old γ\"\n# old line\n";
+        let new_text = "[manifest]\nname = \"new δ\"\n# new line\n";
+        let store = |manifest_id: &str, script_text: &str, frame: &[u8], prefix: &str| {
+            let mut child = Command::new("sh")
+                .arg("-c")
+                .arg(format!(
+                    "{prefix}{}",
+                    store_manifest_script(&root, manifest_id, script_text, "-d")
+                ))
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(frame).unwrap();
+            child.wait_with_output().unwrap()
+        };
+
+        let cases = [
+            ("frame", "collision-frame", b"frame-sentinel\n".as_slice()),
+            ("tmp", "collision-tmp", b"tmp-sentinel\n".as_slice()),
+        ];
+
+        for (kind, manifest_id, sentinel) in cases {
+            let manifest_dir_value = root.manifest_dir(manifest_id);
+            let manifest_dir = std::path::Path::new(&manifest_dir_value);
+            let manifest = manifest_dir.join("manifest.toml");
+            let initial = store(manifest_id, old_text, &manifest_stdin_payload(old_text), "");
+            assert!(initial.status.success());
+            assert_eq!(std::fs::read(&manifest).unwrap(), old_text.as_bytes());
+
+            let quoted_dir = sh_quote(&manifest_dir_value);
+            let prefix = if kind == "frame" {
+                format!("printf 'frame-sentinel\\n' > {quoted_dir}/.manifest.toml.frame.$$ && ")
+            } else {
+                format!("printf 'tmp-sentinel\\n' > {quoted_dir}/.manifest.toml.tmp.$$ && ")
+            };
+            let out = store(
+                manifest_id,
+                new_text,
+                &manifest_stdin_payload(new_text),
+                &prefix,
+            );
+            assert!(!out.status.success(), "{kind}: collision was accepted");
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                "result=failed\n",
+                "{kind}: unexpected output"
+            );
+            assert_eq!(
+                std::fs::read(&manifest).unwrap(),
+                old_text.as_bytes(),
+                "{kind}: old manifest changed"
+            );
+
+            let mut sentinel_path = None;
+            let mut entries = 0;
+            for entry in std::fs::read_dir(manifest_dir).unwrap() {
+                let path = entry.unwrap().path();
+                entries += 1;
+                if path.file_name().unwrap() != "manifest.toml" {
+                    sentinel_path = Some(path);
+                }
+            }
+            assert_eq!(entries, 2, "{kind}: created temporary was not cleaned");
+            let sentinel_path = sentinel_path.unwrap();
+            let name = sentinel_path.file_name().unwrap().to_str().unwrap();
+            assert!(
+                name.starts_with(&format!(".manifest.toml.{kind}.")),
+                "{kind}: unexpected retained path {name:?}"
+            );
+            assert_eq!(std::fs::read(&sentinel_path).unwrap(), sentinel, "{kind}");
+
+            let replacement = store(manifest_id, new_text, &manifest_stdin_payload(new_text), "");
+            assert!(
+                replacement.status.success(),
+                "{kind}: valid replacement failed"
+            );
+            assert_eq!(
+                std::fs::read(&manifest).unwrap(),
+                new_text.as_bytes(),
+                "{kind}"
+            );
+            assert_eq!(std::fs::read(&sentinel_path).unwrap(), sentinel, "{kind}");
+            assert_eq!(
+                std::fs::read_dir(manifest_dir).unwrap().count(),
+                2,
+                "{kind}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&home);
     }

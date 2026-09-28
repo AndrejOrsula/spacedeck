@@ -386,7 +386,7 @@ const LEAVES: &[(&str, OutputKind, HumanStreams, &str)] = &[
     ),
     (
         "peek",
-        OutputKind::Json,
+        OutputKind::Ndjson,
         HUMAN_ANSWER,
         "spacedeck peek <host>/<session> --json",
     ),
@@ -703,7 +703,7 @@ fn verb(command: &mut Command, ancestry: &str) -> Verb {
             shape: match full_name.as_str() {
                 "logs" | "tail" => Some("log_event".to_owned()),
                 "watch" => Some("gang_watch_event".to_owned()),
-                "watch-session" => Some("watch_session_event".to_owned()),
+                "peek" | "watch-session" => Some("watch_session_event".to_owned()),
                 _ => kind.shape(),
             },
             exception: (full_name == "schema").then_some(OutputException::RawSchema),
@@ -1053,17 +1053,22 @@ mod tests {
     }
 
     #[test]
-    fn session_watch_schema_describes_pane_snapshots() {
+    fn session_peek_and_watch_schema_describe_pane_snapshots() {
         let schema = current();
-        let watch = schema
-            .leaves()
-            .into_iter()
-            .find(|v| v.name == "watch-session")
-            .unwrap();
-        assert_eq!(
-            watch.output.as_ref().unwrap().shape.as_deref(),
-            Some("watch_session_event")
-        );
+        for name in ["peek", "watch-session"] {
+            let command = schema
+                .leaves()
+                .into_iter()
+                .find(|v| v.name == name)
+                .unwrap();
+            let output = command.output.as_ref().unwrap();
+            assert_eq!(output.kind, OutputKind::Ndjson, "{name}");
+            assert_eq!(
+                output.shape.as_deref(),
+                Some("watch_session_event"),
+                "{name}"
+            );
+        }
         let records = schema.shapes["watch_session_event"]["oneOf"]
             .as_array()
             .unwrap();
@@ -1077,6 +1082,62 @@ mod tests {
         assert!(records
             .iter()
             .any(|record| { record["properties"]["type"]["const"] == "summary" }));
+    }
+
+    #[test]
+    fn session_summary_schema_exposes_optional_typed_close_metadata() {
+        let schema = current();
+        let shape = &schema.shapes["watch_session_event"];
+        let summary = shape["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|record| record["properties"]["type"]["const"] == "summary")
+            .unwrap();
+        let properties = summary["properties"].as_object().unwrap();
+
+        for (name, kind) in [("host", "string"), ("retryable", "boolean")] {
+            let types = properties[name]["type"].as_array().unwrap();
+            assert!(
+                types.iter().any(|value| value.as_str() == Some(kind)),
+                "{name} must include {kind}"
+            );
+            assert!(
+                types.iter().any(|value| value.as_str() == Some("null")),
+                "{name} must remain optional"
+            );
+        }
+
+        let code = &properties["code"];
+        let choices = code["anyOf"].as_array().unwrap();
+        assert!(
+            choices
+                .iter()
+                .any(|choice| choice["type"].as_str() == Some("null")),
+            "code must remain optional"
+        );
+        let reference = choices
+            .iter()
+            .find_map(|choice| choice["$ref"].as_str())
+            .unwrap();
+        let definition_name = reference.strip_prefix("#/$defs/").unwrap();
+        let definition = &shape["$defs"][definition_name];
+        assert!(
+            definition["type"] == "string"
+                || definition["oneOf"].as_array().is_some_and(|choices| {
+                    choices.iter().all(|choice| {
+                        choice["const"].as_str().is_some()
+                            && choice["type"].as_str() == Some("string")
+                    })
+                }),
+            "code must reference a string enum"
+        );
+
+        let required = summary["required"].as_array().unwrap();
+        assert_eq!(required.len(), 3);
+        for name in ["type", "schema", "ok"] {
+            assert!(required.iter().any(|value| value == name), "{name}");
+        }
     }
 
     #[test]

@@ -14,6 +14,7 @@ use std::io::Write as _;
 use std::time::Duration;
 
 use clap::Args;
+use spacedeck::contract::ErrorCode;
 use spacedeck::inventory::Host;
 use spacedeck::jobs::JobClient;
 use spacedeck::session::{self, Backend, Session};
@@ -32,8 +33,8 @@ const WATCH_INTERVAL: Duration = Duration::from_secs(1);
 // This stream is deliberately separate from the executor's
 // [`spacedeck::contract::StreamEvent`]: a
 // pane is a snapshot that is rewritten in place, not a line from a process
-// stream. The two summary forms retain the existing wire shape: a read error
-// carries `error`, while cancellation carries the small `total`/`cancelled`
+// stream. A read-error summary carries the existing `error` plus its known
+// typed metadata; cancellation retains the small `total`/`cancelled`
 // summary that the command has always emitted.
 #[derive(
     Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
@@ -63,6 +64,15 @@ pub(crate) enum WatchSessionEvent {
         /// Error that ended the watch, when one was reported.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+        /// Machine-readable error classification, when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<ErrorCode>,
+        /// Host named by the failure, when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        /// Whether retrying the failed read could help, when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retryable: Option<bool>,
         /// Cancellation counts, when Ctrl-C ended the watch.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         summary: Option<WatchSessionSummary>,
@@ -101,11 +111,14 @@ impl WatchSessionEvent {
     }
 
     /// Builds the read-error close record.
-    fn error(error: impl Into<String>) -> Self {
+    fn error(error: CliError) -> Self {
         Self::Summary {
             schema: spacedeck::contract::SCHEMA.to_owned(),
             ok: false,
-            error: Some(error.into()),
+            error: Some(error.message),
+            code: error.code,
+            host: error.host,
+            retryable: error.retryable,
             summary: None,
         }
     }
@@ -116,6 +129,9 @@ impl WatchSessionEvent {
             schema: spacedeck::contract::SCHEMA.to_owned(),
             ok: false,
             error: None,
+            code: None,
+            host: None,
+            retryable: None,
             summary: Some(WatchSessionSummary {
                 total: 1,
                 cancelled: 1,
@@ -490,11 +506,14 @@ pub async fn watch_session(
             // to shout about — but it does end the watch, because there is
             // nothing left to read.
             Err(error) => {
+                let error = CliError::from(error);
                 if cli.json {
-                    emit_json(&WatchSessionEvent::error(error.to_string()));
+                    emit_json(&WatchSessionEvent::error(error));
                 } else {
                     eprintln!("spacedeck: {error}");
                 }
+                // Retain the watch's existing warning exit after successful
+                // lookup; its closing metadata uses the same class as peek.
                 return Ok(ExitCode::PartialFailure);
             }
         }
@@ -701,8 +720,11 @@ fn exec_replacing(argv: &[String]) -> std::io::Error {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::{backend_hint, sessions_exit_code, WatchSessionEvent};
+    use crate::error::CliError;
     use crate::ExitCode;
+    use spacedeck::jobs::JobClientError;
     use spacedeck::session::Backend;
+    use spacedeck::transport::TransportError;
 
     /// And the `jobs` rule: only a listing that reached no host failed.
     /// A host that answered with nothing is an answer, even beside one that
@@ -757,7 +779,7 @@ mod tests {
 
     #[test]
     fn read_error_summary_preserves_error_without_a_synthetic_counts_object() {
-        let event = WatchSessionEvent::error("session ended");
+        let event = WatchSessionEvent::error(CliError::usage("session ended"));
         let value = serde_json::to_value(&event).unwrap();
         assert_eq!(
             value,
@@ -778,6 +800,67 @@ mod tests {
             serde_json::from_str::<WatchSessionEvent>(&wire).unwrap(),
             event
         );
+    }
+
+    #[test]
+    fn read_error_summary_preserves_transport_host_and_source_retryability() {
+        for (source, retryable) in [
+            (
+                TransportError::Unreachable {
+                    host: "edge".to_owned(),
+                    message: "offline".to_owned(),
+                },
+                true,
+            ),
+            (
+                TransportError::AuthFailed {
+                    host: "edge".to_owned(),
+                    message: "refused".to_owned(),
+                },
+                false,
+            ),
+        ] {
+            let message = source.to_string();
+            let event = WatchSessionEvent::error(CliError::from(JobClientError::Transport(source)));
+            assert_eq!(
+                serde_json::to_value(&event).unwrap(),
+                serde_json::json!({
+                    "schema": spacedeck::contract::SCHEMA,
+                    "type": "summary",
+                    "ok": false,
+                    "error": message,
+                    "code": "unreachable",
+                    "host": "edge",
+                    "retryable": retryable,
+                })
+            );
+            let wire = serde_json::to_string(&event).unwrap();
+            assert_eq!(
+                serde_json::from_str::<WatchSessionEvent>(&wire).unwrap(),
+                event
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_watch_summaries_decode_without_inventing_error_metadata() {
+        for value in [
+            serde_json::json!({
+                "schema": spacedeck::contract::SCHEMA,
+                "type": "summary",
+                "ok": false,
+                "error": "session ended",
+            }),
+            serde_json::json!({
+                "schema": spacedeck::contract::SCHEMA,
+                "type": "summary",
+                "ok": false,
+                "summary": { "total": 1, "cancelled": 1 },
+            }),
+        ] {
+            let event = serde_json::from_value::<WatchSessionEvent>(value.clone()).unwrap();
+            assert_eq!(serde_json::to_value(event).unwrap(), value);
+        }
     }
 
     #[test]

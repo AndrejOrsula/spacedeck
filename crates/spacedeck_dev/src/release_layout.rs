@@ -254,6 +254,40 @@ mod tests {
             RELEASE_WORKFLOW.contains("--config 'target.x86_64-unknown-linux-gnu.rustflags=[]'"),
             "cross host build scripts must not inherit host-only flags"
         );
+        let release_target_dir =
+            "CROSS_TARGET_DIR: ${{ runner.temp }}/spacedeck-cross/${{ matrix.target }}";
+        assert_eq!(
+            RELEASE_WORKFLOW.matches(release_target_dir).count(),
+            2,
+            "release cross build and package steps must share one isolated target directory"
+        );
+        assert!(
+            !job_header(RELEASE_WORKFLOW, "build").contains("CROSS_TARGET_DIR:"),
+            "release target directory must be step-scoped"
+        );
+        assert!(
+            RELEASE_WORKFLOW.contains("--target-dir \"$CROSS_TARGET_DIR\"")
+                && RELEASE_WORKFLOW
+                    .contains("test -x \"$CROSS_TARGET_DIR/${TARGET}/release/spacedeck\"")
+                && RELEASE_WORKFLOW
+                    .contains("cp \"$CROSS_TARGET_DIR/${TARGET}/release/spacedeck\""),
+            "release cross build and packaging must use the isolated target directory"
+        );
+        let termux_target_dir =
+            "CROSS_TARGET_DIR: ${{ runner.temp }}/spacedeck-cross/aarch64-unknown-linux-musl";
+        assert_eq!(
+            RUST_WORKFLOW.matches(termux_target_dir).count(),
+            1,
+            "Termux cross step must set one isolated target directory"
+        );
+        assert!(
+            !job_header(RUST_WORKFLOW, "termux").contains("CROSS_TARGET_DIR:"),
+            "Termux target directory must be step-scoped"
+        );
+        assert!(
+            RUST_WORKFLOW.contains("--target-dir \"$CROSS_TARGET_DIR\""),
+            "Termux cross build must use its isolated target directory"
+        );
     }
 
     fn value_string<'a>(table: &'a toml::map::Map<String, toml::Value>, key: &str) -> &'a str {
@@ -281,8 +315,19 @@ mod tests {
         matches[0]
     }
 
+    fn job_header<'a>(workflow: &'a str, job: &str) -> &'a str {
+        let marker = format!("\n  {job}:\n");
+        let (_, job_body) = workflow
+            .split_once(&marker)
+            .unwrap_or_else(|| panic!("workflow must define the {job} job"));
+        job_body.split_once("\n    steps:\n").map_or_else(
+            || panic!("{job} job must define steps"),
+            |(header, _)| header,
+        )
+    }
+
     fn workflow_binary_copy(workflow: &str) -> (&str, &str) {
-        let prefix = concat!("cp \"target/", "$", "{TARGET}", "/release/");
+        let prefix = "cp \"$CROSS_TARGET_DIR/${TARGET}/release/";
         let suffix = r#"" ""#;
         let matches: Vec<(&str, &str)> = workflow
             .lines()

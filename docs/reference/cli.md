@@ -845,7 +845,7 @@ $ spacedeck peek [OPTIONS] <HOST/SESSION>
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
 | `-h, --help` | Print help (see a summary with '-h') |
 
-Prints: a JSON object under `--json` carrying `schema`, `ok`, `command` and fields of its own.
+Prints: an NDJSON stream under `--json`; human-oriented output otherwise.
 
 Human streams: stdout = `answer`; stderr = `narration`.
 

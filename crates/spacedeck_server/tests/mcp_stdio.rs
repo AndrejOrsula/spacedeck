@@ -13,6 +13,8 @@
 
 #[path = "support/job_diagnostics.rs"]
 mod job_diagnostics_fixture;
+#[path = "support/log_bounds.rs"]
+mod log_bounds_fixture;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -1208,6 +1210,143 @@ async fn job_status_carries_the_lifecycle_journal_within_its_published_schema() 
     assert_eq!(body["events_skipped"], 2, "{body}");
     job_diagnostics_fixture::assert_tail(&body);
     client.cancel().await.unwrap();
+}
+
+async fn assert_mcp_log_sizes(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientInfo>,
+    fixture: &log_bounds_fixture::StoredLogJob,
+    ceiling: u64,
+) {
+    let expected_ceiling = usize::try_from(ceiling).expect("core log ceiling fits usize");
+    let cases = [
+        ("default", None, 64 * 1024),
+        ("zero", Some(0), 0),
+        ("one", Some(1), 0),
+        ("ceiling", Some(ceiling), expected_ceiling),
+        ("above-ceiling", Some(ceiling + 1), expected_ceiling),
+        ("one-mib", Some(1024 * 1024), expected_ceiling),
+        ("u64-max", Some(u64::MAX), expected_ceiling),
+    ];
+
+    for (label, requested, expected_len) in cases {
+        let mut arguments = serde_json::json!({"job_id": fixture.job});
+        if let Some(value) = requested {
+            arguments["max_bytes"] = serde_json::json!(value);
+        }
+        let body = call_json(client, "job_logs", arguments).await;
+        let text = body["text"].as_str().expect("MCP log text");
+        assert_eq!(text.len(), expected_len, "{label}: text length");
+        assert_eq!(
+            body["next_offset"],
+            serde_json::json!(u64::try_from(expected_len).expect("log length fits u64")),
+            "{label}"
+        );
+        assert_eq!(
+            body["size"],
+            serde_json::json!(u64::try_from(fixture.stdout_bytes).expect("stdout length fits u64")),
+            "{label}"
+        );
+        assert_eq!(body["generation"], 7, "{label}");
+    }
+
+    for (label, requested, expected_len) in [
+        ("stderr-default", None, 64 * 1024),
+        ("stderr-above-ceiling", Some(ceiling + 1), expected_ceiling),
+        ("stderr-u64-max", Some(u64::MAX), expected_ceiling),
+    ] {
+        let mut arguments = serde_json::json!({"job_id": fixture.job, "stderr": true});
+        if let Some(value) = requested {
+            arguments["max_bytes"] = serde_json::json!(value);
+        }
+        let body = call_json(client, "job_logs", arguments).await;
+        let text = body["text"].as_str().expect("MCP stderr text");
+        assert_eq!(text.len(), expected_len, "{label}: text length");
+        assert!(text.starts_with("stderr\n"), "{label}: wrong stream");
+        assert_eq!(
+            body["next_offset"],
+            serde_json::json!(u64::try_from(expected_len).expect("log length fits u64")),
+            "{label}"
+        );
+        assert_eq!(
+            body["size"],
+            serde_json::json!(u64::try_from(fixture.stderr_bytes).expect("stderr length fits u64")),
+            "{label}"
+        );
+    }
+}
+
+async fn assert_mcp_log_continuations(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ClientInfo>,
+    fixture: &log_bounds_fixture::StoredLogJob,
+    ceiling: u64,
+) {
+    let first = call_json(
+        client,
+        "job_logs",
+        serde_json::json!({"job_id": fixture.job, "max_bytes": 1}),
+    )
+    .await;
+    assert_eq!(first["text"], "");
+    assert_eq!(first["next_offset"], 0);
+    let second = call_json(
+        client,
+        "job_logs",
+        serde_json::json!({
+            "job_id": fixture.job,
+            "offset": first["next_offset"],
+            "max_bytes": 2,
+        }),
+    )
+    .await;
+    assert_eq!(second["text"], "é");
+    assert_eq!(second["next_offset"], 2);
+    let third = call_json(
+        client,
+        "job_logs",
+        serde_json::json!({
+            "job_id": fixture.job,
+            "offset": second["next_offset"],
+            "max_bytes": 10,
+        }),
+    )
+    .await;
+    assert_eq!(third["text"], "utf8-next:");
+    assert_eq!(third["next_offset"], 12);
+
+    let boundary = call_json(
+        client,
+        "job_logs",
+        serde_json::json!({"job_id": fixture.job, "max_bytes": ceiling}),
+    )
+    .await;
+    assert!(boundary["text"].as_str().unwrap().ends_with("CAP-"));
+    assert_eq!(boundary["next_offset"], serde_json::json!(ceiling));
+    let continuation = call_json(
+        client,
+        "job_logs",
+        serde_json::json!({
+            "job_id": fixture.job,
+            "offset": ceiling,
+            "max_bytes": 32,
+        }),
+    )
+    .await;
+    assert!(continuation["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("BOUNDARY-NEXT"));
+    assert_eq!(continuation["next_offset"], serde_json::json!(ceiling + 32));
+}
+
+#[tokio::test]
+async fn job_logs_clamps_requested_bytes() {
+    let fixture = log_bounds_fixture::stored_log_job("mcp");
+    let ceiling = spacedeck::jobs::LOG_FOLLOW_CHUNK_BYTES;
+    let client = connect(fixture.deck.clone(), ProtocolVersion::LATEST, &[]).await;
+    assert_mcp_log_sizes(&client, &fixture, ceiling).await;
+    assert_mcp_log_continuations(&client, &fixture, ceiling).await;
+    client.cancel().await.unwrap();
+    fixture.cleanup();
 }
 
 /// `ping` is the same fan-out every face calls, and a row that did

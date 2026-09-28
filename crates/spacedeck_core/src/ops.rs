@@ -858,13 +858,41 @@ impl From<&str> for FleetError {
     }
 }
 
+impl From<crate::session::SessionError> for FleetError {
+    /// Keeps a session cause's public class, host and transport retryability.
+    ///
+    /// A malformed pane is an answered failure, so it remains `Other` at this
+    /// coarse fleet seam rather than becoming an unanswered transport error.
+    fn from(error: crate::session::SessionError) -> Self {
+        use crate::session::SessionError as E;
+
+        match error {
+            E::MalformedTarget { .. } | E::MalformedName { .. } => Self::refused(error.to_string()),
+            #[cfg(feature = "system")]
+            E::NotLocal { .. } => Self::refused(error.to_string()),
+            E::NoSuchSession { ref host, .. } => {
+                Self::not_found(error.to_string()).on_host(host.clone())
+            }
+            #[cfg(feature = "system")]
+            E::Transport { source, .. } => source.into(),
+            E::MalformedPeek { ref host, .. } => {
+                Self::new(FleetErrorKind::Other, error.to_string()).on_host(host.clone())
+            }
+        }
+    }
+}
+
 #[cfg(feature = "system")]
 impl From<crate::jobs::JobClientError> for FleetError {
-    /// A job operation carries a transport failure inside it more often than
-    /// not, and that is the one this seam must not flatten.
+    /// A job operation carries typed session and transport failures. Preserve
+    /// both rather than flattening either one into an unhosted sentence.
     fn from(error: crate::jobs::JobClientError) -> Self {
         match error {
             crate::jobs::JobClientError::Transport(inner) => inner.into(),
+            crate::jobs::JobClientError::Session(inner) => inner.into(),
+            crate::jobs::JobClientError::RemoteFailed { ref host, .. } => {
+                Self::new(FleetErrorKind::Other, error.to_string()).on_host(host.clone())
+            }
             crate::jobs::JobClientError::JobsDegraded { .. } => Self::refused(error.to_string()),
             other => Self::new(FleetErrorKind::Other, other.to_string()),
         }
@@ -983,6 +1011,7 @@ pub async fn sessions(
 ///
 /// # Errors
 ///
+/// [`FleetErrorKind::Refused`] when the session name is invalid,
 /// [`FleetErrorKind::NotFound`] when the host is not in the set or holds no
 /// session by that name, and a transport failure when it could not be asked.
 #[cfg(feature = "system")]
@@ -992,6 +1021,7 @@ pub async fn locate_session(
     session: &str,
     hint: Option<crate::session::Backend>,
 ) -> Result<crate::session::Backend, FleetError> {
+    crate::session::check_name(session)?;
     let found = client.sessions(host).await?;
     found
         .iter()
@@ -1035,7 +1065,9 @@ pub struct Peek {
 ///
 /// # Errors
 ///
-/// As [`locate_session`], plus a transport failure while reading the pane.
+/// As [`locate_session`], plus an answered malformed pane or failed dump
+/// command classified as [`FleetErrorKind::Other`] with its host, or an
+/// unanswered transport failure retaining its host and retryability.
 #[cfg(feature = "system")]
 pub async fn peek_session(
     client: &crate::jobs::JobClient<'_>,
@@ -1421,8 +1453,8 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        capacity, fleet_samples, locate_job, locate_session, lookup_job, ping, ping_all, sessions,
-        FleetErrorKind, JobLookup,
+        capacity, fleet_samples, locate_job, locate_session, lookup_job, peek_session, ping,
+        ping_all, sessions, FleetError, FleetErrorKind, JobLookup,
     };
     use crate::capability::JobSupport;
     use crate::telemetry::Sampler;
@@ -1445,6 +1477,96 @@ mod tests {
             path: None,
             state_root: Some(root.to_string_lossy().into_owned()),
             mac: None,
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum PeekAnswer {
+        Empty,
+        MalformedBase64,
+        NonzeroDump,
+        Transport,
+    }
+
+    struct PeekTransport {
+        answer: PeekAnswer,
+        include_session: bool,
+        calls: AtomicUsize,
+    }
+
+    impl PeekTransport {
+        fn new(answer: PeekAnswer, include_session: bool) -> Self {
+            Self {
+                answer,
+                include_session,
+                calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl crate::transport::Transport for PeekTransport {
+        fn exec<'a>(
+            &'a self,
+            host: &'a crate::Host,
+            _command: &'a str,
+            _stdin: Option<&'a [u8]>,
+        ) -> crate::transport::BoxFuture<
+            'a,
+            Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
+        > {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            let answer = self.answer;
+            let include_session = self.include_session;
+            let host_name = host.name.clone();
+            let result = if call == 0 {
+                Ok(crate::transport::ExecOutcome {
+                    exit: Some(0),
+                    stdout: format!(
+                        "uname=Linux x86_64\nhost={host_name}\nsh=yes\nsetsid=yes\n\
+                         setsid_wait=yes\nbase64=-d\nproc=yes\nmachine_id=machine-{host_name}\n\
+                         boot_id=boot-{host_name}\npath=/usr/bin:/bin\nhome=/tmp\n"
+                    ),
+                    stderr: String::new(),
+                    truncated: false,
+                })
+            } else if call == 1 {
+                Ok(crate::transport::ExecOutcome {
+                    exit: Some(0),
+                    stdout: if include_session {
+                        "tmux\t1\t0\t1\tpane\n".to_owned()
+                    } else {
+                        "now\t1\n".to_owned()
+                    },
+                    stderr: String::new(),
+                    truncated: false,
+                })
+            } else {
+                match answer {
+                    PeekAnswer::Empty => Ok(crate::transport::ExecOutcome {
+                        exit: Some(0),
+                        stdout: "data=\n".to_owned(),
+                        stderr: String::new(),
+                        truncated: false,
+                    }),
+                    PeekAnswer::MalformedBase64 => Ok(crate::transport::ExecOutcome {
+                        exit: Some(0),
+                        stdout: "data=not-base64!\n".to_owned(),
+                        stderr: String::new(),
+                        truncated: false,
+                    }),
+                    PeekAnswer::NonzeroDump => Ok(crate::transport::ExecOutcome {
+                        exit: Some(70),
+                        stdout: String::new(),
+                        stderr: "pane dump failed".to_owned(),
+                        truncated: false,
+                    }),
+                    PeekAnswer::Transport => Err(crate::transport::TransportError::Unreachable {
+                        host: host_name,
+                        message: "offline".to_owned(),
+                    }),
+                }
+            };
+            Box::pin(async move { result })
         }
     }
 
@@ -1814,6 +1936,189 @@ mod tests {
             Err(error) => assert_eq!(error.kind, FleetErrorKind::Transport, "{error:?}"),
             Ok(backend) => panic!("no session exists, yet {backend:?} claimed one"),
         }
+    }
+
+    #[tokio::test]
+    async fn peek_rejects_invalid_session_names_before_any_transport_call() {
+        let transport = PeekTransport::new(PeekAnswer::Empty, true);
+        let client = crate::jobs::JobClient::new(&transport);
+        let error = peek_session(
+            &client,
+            &host("edge", 1),
+            "bad\nname",
+            Some(crate::session::Backend::Tmux),
+            20,
+        )
+        .await
+        .expect_err("control characters must be refused before listing");
+
+        assert_eq!(error.kind, FleetErrorKind::Refused);
+        assert_eq!(error.host, None);
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn peek_classifies_an_answered_malformed_pane_as_internal_with_host() {
+        let transport = PeekTransport::new(PeekAnswer::MalformedBase64, true);
+        let client = crate::jobs::JobClient::new(&transport);
+        let error = peek_session(
+            &client,
+            &host("edge", 1),
+            "pane",
+            Some(crate::session::Backend::Tmux),
+            20,
+        )
+        .await
+        .expect_err("malformed pane data must fail");
+
+        assert_eq!(error.kind, FleetErrorKind::Other);
+        assert_eq!(error.host.as_deref(), Some("edge"));
+        assert!(!error.retryable);
+        assert!(error.message.contains("pane"), "{error:?}");
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn peek_classifies_a_failed_dump_as_internal_with_host() {
+        let transport = PeekTransport::new(PeekAnswer::NonzeroDump, true);
+        let client = crate::jobs::JobClient::new(&transport);
+        let error = peek_session(
+            &client,
+            &host("edge", 1),
+            "pane",
+            Some(crate::session::Backend::Tmux),
+            20,
+        )
+        .await
+        .expect_err("a nonzero pane dump must fail");
+
+        assert_eq!(error.kind, FleetErrorKind::Other);
+        assert_eq!(error.host.as_deref(), Some("edge"));
+        assert!(!error.retryable);
+        assert!(error.message.contains("exit 70"), "{error:?}");
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn peek_preserves_retryable_transport_failure_and_host() {
+        let transport = PeekTransport::new(PeekAnswer::Transport, true);
+        let client = crate::jobs::JobClient::new(&transport);
+        let error = peek_session(
+            &client,
+            &host("edge", 1),
+            "pane",
+            Some(crate::session::Backend::Tmux),
+            20,
+        )
+        .await
+        .expect_err("an unanswered pane read must fail");
+
+        assert_eq!(error.kind, FleetErrorKind::Transport);
+        assert_eq!(error.host.as_deref(), Some("edge"));
+        assert!(error.retryable);
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn peek_preserves_a_valid_empty_pane_as_success() {
+        let transport = PeekTransport::new(PeekAnswer::Empty, true);
+        let client = crate::jobs::JobClient::new(&transport);
+        let pane = peek_session(
+            &client,
+            &host("edge", 1),
+            "pane",
+            Some(crate::session::Backend::Tmux),
+            20,
+        )
+        .await
+        .expect("an explicitly empty pane is valid");
+
+        assert_eq!(pane.host, "edge");
+        assert_eq!(pane.session, "pane");
+        assert_eq!(pane.backend, crate::session::Backend::Tmux);
+        assert!(pane.text.is_empty());
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn peek_reports_a_missing_session_as_not_found_with_host() {
+        let transport = PeekTransport::new(PeekAnswer::Empty, false);
+        let client = crate::jobs::JobClient::new(&transport);
+        let error = peek_session(
+            &client,
+            &host("edge", 1),
+            "missing",
+            Some(crate::session::Backend::Tmux),
+            20,
+        )
+        .await
+        .expect_err("a session absent from the listing must be missing");
+
+        assert_eq!(error.kind, FleetErrorKind::NotFound);
+        assert_eq!(error.host.as_deref(), Some("edge"));
+        assert!(!error.retryable);
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn peek_wrapped_session_errors_retain_fleet_class_and_host() {
+        let malformed =
+            crate::jobs::JobClientError::Session(crate::session::SessionError::MalformedName {
+                name: "bad\nname".to_owned(),
+            });
+        let error = FleetError::from(malformed);
+        assert_eq!(error.kind, FleetErrorKind::Refused);
+        assert_eq!(error.host, None);
+        assert!(!error.retryable);
+
+        let missing =
+            crate::jobs::JobClientError::Session(crate::session::SessionError::NoSuchSession {
+                name: "missing".to_owned(),
+                host: "edge".to_owned(),
+            });
+        let error = FleetError::from(missing);
+        assert_eq!(error.kind, FleetErrorKind::NotFound);
+        assert_eq!(error.host.as_deref(), Some("edge"));
+        assert!(!error.retryable);
+
+        let malformed_pane =
+            crate::jobs::JobClientError::Session(crate::session::SessionError::MalformedPeek {
+                host: "edge".to_owned(),
+                reason: "invalid base64".to_owned(),
+            });
+        let error = FleetError::from(malformed_pane);
+        assert_eq!(error.kind, FleetErrorKind::Other);
+        assert_eq!(error.host.as_deref(), Some("edge"));
+        assert!(!error.retryable);
+
+        let transport =
+            crate::jobs::JobClientError::Session(crate::session::SessionError::Transport {
+                host: "edge".to_owned(),
+                name: "pane".to_owned(),
+                source: crate::transport::TransportError::Unreachable {
+                    host: "edge".to_owned(),
+                    message: "offline".to_owned(),
+                },
+            });
+        let error = FleetError::from(transport);
+        assert_eq!(error.kind, FleetErrorKind::Transport);
+        assert_eq!(error.host.as_deref(), Some("edge"));
+        assert!(error.retryable);
+    }
+
+    #[test]
+    fn peek_remote_failure_keeps_its_host_when_classified_as_other() {
+        let error = FleetError::from(crate::jobs::JobClientError::RemoteFailed {
+            operation: "peek".to_owned(),
+            host: "edge".to_owned(),
+            exit: 70,
+            stderr: "pane dump failed".to_owned(),
+        });
+
+        assert_eq!(error.kind, FleetErrorKind::Other);
+        assert_eq!(error.host.as_deref(), Some("edge"));
+        assert!(!error.retryable);
+        assert!(error.message.contains("peek on edge failed"));
     }
 
     #[tokio::test]

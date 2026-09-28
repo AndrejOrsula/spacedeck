@@ -1,0 +1,122 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use spacedeck::plan::PlanStore;
+use spacedeck::transport::LocalTransport;
+use spacedeck::Inventory;
+use spacedeck_server::Spacedeck;
+
+const JOB: &str = "sd-01M0Q9KG24AKFRJAP7M14T8P3F";
+const STDOUT_BYTES: usize = 1_100_000;
+const STDERR_BYTES: usize = 1_200_000;
+const CORE_LOG_CEILING: usize = 256 * 1024;
+
+static SERIAL: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) struct StoredLogJob {
+    pub(crate) deck: Spacedeck,
+    pub(crate) job: String,
+    pub(crate) stdout_bytes: usize,
+    pub(crate) stderr_bytes: usize,
+    root: PathBuf,
+}
+
+impl StoredLogJob {
+    pub(crate) fn cleanup(self) {
+        let StoredLogJob { deck, root, .. } = self;
+        {
+            let _deck = deck;
+        }
+        std::fs::remove_dir_all(root).expect("remove private log bounds fixture");
+    }
+}
+
+pub(crate) fn stored_log_job(name: &str) -> StoredLogJob {
+    let root = loop {
+        let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+        let candidate = std::env::temp_dir().join(format!(
+            "spacedeck-log-bounds-{}-{name}-{serial}",
+            std::process::id()
+        ));
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => break candidate,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => panic!("create private log bounds fixture: {error}"),
+        }
+    };
+    let target = root.join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    let inventory_text = format!(
+        "[hosts.target]\naddr = \"target\"\nstate_root = {:?}\n",
+        target.display().to_string()
+    );
+    let (config, inventory) = Inventory::from_toml(&inventory_text).unwrap();
+    let id = spacedeck::job::JobId::parse(JOB).unwrap();
+    let state_root =
+        spacedeck::job::StateRoot::under(&target.to_string_lossy(), &local_machine_id());
+    let job_dir = PathBuf::from(state_root.job_dir(&id));
+    std::fs::create_dir_all(&job_dir).unwrap();
+
+    let mut stdout = Vec::with_capacity(STDOUT_BYTES);
+    stdout.extend_from_slice("é".as_bytes());
+    stdout.extend_from_slice(b"utf8-next:");
+    while stdout.len() < CORE_LOG_CEILING - b"CAP-".len() {
+        stdout.push(b'q');
+    }
+    stdout.extend_from_slice(b"CAP-BOUNDARY-NEXT");
+    while stdout.len() < STDOUT_BYTES {
+        stdout.push(b'z');
+    }
+    let stderr = b"stderr\n".repeat(STDERR_BYTES / b"stderr\n".len());
+    std::fs::write(
+        job_dir.join("meta.json"),
+        serde_json::json!({
+            "schema": spacedeck::contract::SCHEMA,
+            "job_id": JOB,
+            "host": "target",
+            "owner": "log-bounds-test",
+            "submitted_at": "2026-09-15T00:00:00Z",
+            "log_cap_bytes": 0,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(job_dir.join("status"), b"exited:0\n").unwrap();
+    std::fs::write(job_dir.join("log_generation"), b"7\n").unwrap();
+    std::fs::write(job_dir.join("stdout.log"), &stdout).unwrap();
+    std::fs::write(job_dir.join("stderr.log"), &stderr).unwrap();
+
+    let deck = Spacedeck::new_with_transport(
+        config,
+        inventory,
+        Arc::new(LocalTransport::new()),
+        PlanStore::at(root.join("plans")),
+        None,
+        None,
+        None,
+    );
+    StoredLogJob {
+        deck,
+        job: JOB.to_owned(),
+        stdout_bytes: stdout.len(),
+        stderr_bytes: stderr.len(),
+        root,
+    }
+}
+
+fn local_machine_id() -> String {
+    for path in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
+        if let Ok(value) = std::fs::read_to_string(path) {
+            let value = value.trim();
+            if !value.is_empty() {
+                return value.to_owned();
+            }
+        }
+    }
+    let output = std::process::Command::new("uname")
+        .arg("-n")
+        .output()
+        .expect("uname target identity");
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}

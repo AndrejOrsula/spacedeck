@@ -10,6 +10,8 @@
 
 #[path = "support/job_diagnostics.rs"]
 mod job_diagnostics_fixture;
+#[path = "support/log_bounds.rs"]
+mod log_bounds_fixture;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -2116,6 +2118,151 @@ async fn a_job_detail_carries_its_lifecycle_journal_and_counts_what_it_could_not
     // One garbage line and one line another job wrote: counted, not shown.
     assert_eq!(body["events_skipped"], 2, "{body}");
     job_diagnostics_fixture::assert_tail(&body);
+}
+
+async fn assert_http_log_sizes(fixture: &log_bounds_fixture::StoredLogJob, ceiling: u64) {
+    let expected_ceiling = usize::try_from(ceiling).expect("core log ceiling fits usize");
+    let cases = [
+        ("default", None, 64 * 1024),
+        ("zero", Some(0), 0),
+        ("one", Some(1), 0),
+        ("ceiling", Some(ceiling), expected_ceiling),
+        ("above-ceiling", Some(ceiling + 1), expected_ceiling),
+        ("one-mib", Some(1024 * 1024), expected_ceiling),
+        ("u64-max", Some(u64::MAX), expected_ceiling),
+    ];
+
+    for (label, requested, expected_len) in cases {
+        let query = requested.map_or_else(String::new, |value| format!("?max_bytes={value}"));
+        let (status, body) = call(
+            fixture.deck.clone(),
+            get(
+                &format!("/api/v1/jobs/{}/logs{query}", fixture.job),
+                Some(TOKEN),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{label}: log read failed");
+        assert_eq!(body["ok"], true, "{label}: {body:?}");
+        let text = body["text"].as_str().expect("HTTP log text");
+        assert_eq!(text.len(), expected_len, "{label}: text length");
+        assert_eq!(
+            body["next_offset"],
+            serde_json::json!(u64::try_from(expected_len).expect("log length fits u64")),
+            "{label}"
+        );
+        assert_eq!(body["generation"], 7, "{label}");
+    }
+
+    for (label, requested, expected_len) in [
+        ("stderr-default", None, 64 * 1024),
+        ("stderr-above-ceiling", Some(ceiling + 1), expected_ceiling),
+        ("stderr-u64-max", Some(u64::MAX), expected_ceiling),
+    ] {
+        let query = requested.map_or_else(
+            || "?stderr=true".to_owned(),
+            |value| format!("?max_bytes={value}&stderr=true"),
+        );
+        let (status, body) = call(
+            fixture.deck.clone(),
+            get(
+                &format!("/api/v1/jobs/{}/logs{query}", fixture.job),
+                Some(TOKEN),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{label}: log read failed");
+        let text = body["text"].as_str().expect("HTTP stderr text");
+        assert_eq!(text.len(), expected_len, "{label}: text length");
+        assert!(text.starts_with("stderr\n"), "{label}: wrong stream");
+        assert_eq!(
+            body["next_offset"],
+            serde_json::json!(u64::try_from(expected_len).expect("log length fits u64")),
+            "{label}"
+        );
+    }
+}
+
+async fn assert_http_log_continuations(fixture: &log_bounds_fixture::StoredLogJob, ceiling: u64) {
+    let (status, first) = call(
+        fixture.deck.clone(),
+        get(
+            &format!("/api/v1/jobs/{}/logs?max_bytes=1", fixture.job),
+            Some(TOKEN),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first["text"], "");
+    assert_eq!(first["next_offset"], 0);
+    let (status, second) = call(
+        fixture.deck.clone(),
+        get(
+            &format!(
+                "/api/v1/jobs/{}/logs?offset={}&max_bytes=2",
+                fixture.job, first["next_offset"]
+            ),
+            Some(TOKEN),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(second["text"], "é");
+    assert_eq!(second["next_offset"], 2);
+    let (status, third) = call(
+        fixture.deck.clone(),
+        get(
+            &format!(
+                "/api/v1/jobs/{}/logs?offset={}&max_bytes=10",
+                fixture.job, second["next_offset"]
+            ),
+            Some(TOKEN),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(third["text"], "utf8-next:");
+    assert_eq!(third["next_offset"], 12);
+
+    let (status, boundary) = call(
+        fixture.deck.clone(),
+        get(
+            &format!("/api/v1/jobs/{}/logs?max_bytes={ceiling}", fixture.job),
+            Some(TOKEN),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(boundary["text"].as_str().unwrap().ends_with("CAP-"));
+    assert_eq!(boundary["next_offset"], serde_json::json!(ceiling));
+    let (status, continuation) = call(
+        fixture.deck.clone(),
+        get(
+            &format!(
+                "/api/v1/jobs/{}/logs?offset={ceiling}&max_bytes=32",
+                fixture.job
+            ),
+            Some(TOKEN),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(continuation["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("BOUNDARY-NEXT"));
+    assert_eq!(continuation["next_offset"], serde_json::json!(ceiling + 32));
+}
+
+#[tokio::test]
+async fn job_logs_clamps_requested_bytes() {
+    let fixture = log_bounds_fixture::stored_log_job("http");
+    assert!(fixture.stdout_bytes > 1024 * 1024);
+    assert!(fixture.stderr_bytes > 1024 * 1024);
+    let ceiling = spacedeck::jobs::LOG_FOLLOW_CHUNK_BYTES;
+    assert_http_log_sizes(&fixture, ceiling).await;
+    assert_http_log_continuations(&fixture, ceiling).await;
+    fixture.cleanup();
 }
 
 /// Every client error under `/api/v1` is the JSON envelope with a

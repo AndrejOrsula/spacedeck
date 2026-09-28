@@ -1137,27 +1137,53 @@ fn interpret(
         return Ok(body);
     }
     // The server's own sentence when it sent one — it names the fix, which is
-    // the whole reason the error catalogue exists.
+    // the whole reason the error catalogue exists. Newer responses carry the
+    // typed cause beside it; older responses fall back to the status rules
+    // below so a cockpit can still talk to an older server.
+    let code = body
+        .get("code")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|code| code.parse::<spacedeck::contract::ErrorCode>().ok());
+    let host = body
+        .get("host")
+        .and_then(serde_json::Value::as_str)
+        .map(ToOwned::to_owned);
     // A 5xx is the server having failed rather than having refused, and a
     // gateway status is one where the fleet was never asked at all — the same
     // distinction the SSH side draws between unreachable and refused.
-    let retryable = matches!(
+    let status_retryable = matches!(
         status,
         reqwest::StatusCode::BAD_GATEWAY
             | reqwest::StatusCode::SERVICE_UNAVAILABLE
             | reqwest::StatusCode::GATEWAY_TIMEOUT
     );
-    let kind = if status.is_server_error() {
-        crate::ops::OpsErrorKind::Transport
-    } else {
-        crate::ops::OpsErrorKind::Refused
+    let (kind, retryable) = match code {
+        Some(spacedeck::contract::ErrorCode::Internal) => (crate::ops::OpsErrorKind::Other, false),
+        Some(spacedeck::contract::ErrorCode::Unreachable) => (
+            crate::ops::OpsErrorKind::Transport,
+            body.get("retryable")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(status_retryable),
+        ),
+        Some(spacedeck::contract::ErrorCode::NotFound) => {
+            (crate::ops::OpsErrorKind::NotFound, false)
+        }
+        Some(_) => (crate::ops::OpsErrorKind::Refused, false),
+        None => (
+            if status.is_server_error() {
+                crate::ops::OpsErrorKind::Transport
+            } else {
+                crate::ops::OpsErrorKind::Refused
+            },
+            status_retryable,
+        ),
     };
     let message = match body.get("error").and_then(serde_json::Value::as_str) {
         Some(message) => message.to_owned(),
         None => format!("the server answered {status}"),
     };
     Err(OpsError {
-        host: None,
+        host,
         kind,
         retryable,
         message,
@@ -1841,7 +1867,7 @@ impl FleetOps for HttpOps {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use crate::ops::{GangWatchMember, GangWatchSpec, WatchControlId, WatchSpec};
+    use crate::ops::{GangWatchMember, GangWatchSpec, OpsErrorKind, WatchControlId, WatchSpec};
     use reqwest::StatusCode;
 
     #[test]
@@ -2356,6 +2382,170 @@ mod tests {
                 .starts_with("no host answered the jobs listing"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn peek_http_error_codes_preserve_kind_host_and_retryability() {
+        let cases = [
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                OpsErrorKind::Other,
+                true,
+                false,
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unreachable",
+                OpsErrorKind::Transport,
+                false,
+                false,
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unreachable",
+                OpsErrorKind::Transport,
+                true,
+                true,
+            ),
+            (
+                StatusCode::NOT_FOUND,
+                "not_found",
+                OpsErrorKind::NotFound,
+                true,
+                false,
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                "invalid_arguments",
+                OpsErrorKind::Refused,
+                true,
+                false,
+            ),
+        ];
+
+        for (status, code, kind, body_retryable, retryable) in cases {
+            let error = interpret(
+                status,
+                serde_json::json!({
+                    "schema": "spacedeck/v1",
+                    "ok": false,
+                    "code": code,
+                    "host": "edge",
+                    "retryable": body_retryable,
+                    "error": format!("peek {code}"),
+                }),
+            )
+            .expect_err("a failed peek response is not a success value");
+            assert_eq!(error.kind, kind, "{code}: {error:?}");
+            assert_eq!(error.host.as_deref(), Some("edge"), "{code}: {error:?}");
+            assert_eq!(error.retryable, retryable, "{code}: {error:?}");
+            assert_eq!(error.message, format!("peek {code}"));
+        }
+    }
+
+    #[test]
+    fn peek_missing_or_unknown_error_code_keeps_status_fallback() {
+        let unknown = interpret(
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({
+                "ok": false,
+                "code": "future_code",
+                "host": "edge",
+                "retryable": false,
+                "error": "legacy unavailable",
+            }),
+        )
+        .expect_err("an unknown peek code is not a success value");
+        assert_eq!(unknown.kind, OpsErrorKind::Transport, "{unknown:?}");
+        assert!(unknown.retryable, "{unknown:?}");
+        assert_eq!(unknown.message, "legacy unavailable");
+
+        let missing = interpret(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({
+                "ok": false,
+                "host": "edge",
+                "retryable": true,
+                "error": "legacy refusal",
+            }),
+        )
+        .expect_err("a missing peek code is not a success value");
+        assert_eq!(missing.kind, OpsErrorKind::Refused, "{missing:?}");
+        assert!(!missing.retryable, "{missing:?}");
+        assert_eq!(missing.message, "legacy refusal");
+    }
+
+    #[test]
+    fn peek_success_preserves_a_valid_empty_pane() {
+        let body = serde_json::json!({
+            "schema": "spacedeck/v1",
+            "host": "edge",
+            "session": "main",
+            "backend": "tmux",
+            "text": "",
+        });
+        assert_eq!(interpret(StatusCode::OK, body.clone()), Ok(body));
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn http_peek_reads_empty_and_preserves_internal_failure_from_fixture() {
+        use axum::routing::get;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bound = listener.local_addr().unwrap();
+        let router = axum::Router::new()
+            .route(
+                "/api/v1/sessions/edge/main",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "schema": "spacedeck/v1",
+                        "host": "edge",
+                        "session": "main",
+                        "backend": "tmux",
+                        "text": "",
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/sessions/edge/broken",
+                get(|| async {
+                    (
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        axum::Json(serde_json::json!({
+                            "schema": "spacedeck/v1",
+                            "ok": false,
+                            "code": "internal",
+                            "host": "edge",
+                            "retryable": false,
+                            "error": "pane dump failed",
+                        })),
+                    )
+                }),
+            );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let ops = HttpOps::new(&format!("http://{bound}"), "test-token").unwrap();
+        let empty =
+            tokio::time::timeout(std::time::Duration::from_secs(2), ops.peek("edge", "main")).await;
+        let internal = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            ops.peek("edge", "broken"),
+        )
+        .await;
+        server.abort();
+        let _ = server.await;
+
+        assert_eq!(empty.expect("empty peek fixture timed out").unwrap(), "");
+        let error = internal
+            .expect("internal peek fixture timed out")
+            .expect_err("internal peek response unexpectedly succeeded");
+        assert_eq!(error.kind, OpsErrorKind::Other, "{error:?}");
+        assert_eq!(error.host.as_deref(), Some("edge"), "{error:?}");
+        assert!(!error.retryable, "{error:?}");
+        assert_eq!(error.message, "pane dump failed");
     }
 
     #[test]

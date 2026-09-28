@@ -2919,20 +2919,34 @@ impl SshTransport {
         // the process dies (`OUTPUT_CEILING_BYTES`).
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
+        let mut stdout_forwarder = Utf8Forwarder::default();
+        let mut stderr_forwarder = Utf8Forwarder::default();
         let mut truncated = false;
         let mut exit = None;
         while let Some(msg) = channel.wait().await {
             match msg {
                 ChannelMsg::Data { ref data } => {
                     truncated |= keep_bounded_to(&mut stdout, data, max_bytes);
-                    forward(chunks, crate::contract::Stream::Stdout, data).await;
+                    forward(
+                        chunks,
+                        crate::contract::Stream::Stdout,
+                        &mut stdout_forwarder,
+                        data,
+                    )
+                    .await;
                 }
                 ChannelMsg::ExtendedData { ref data, ext } => {
                     // ext 1 is stderr; anything else is not something this
                     // client asked for.
                     if ext == 1 {
                         truncated |= keep_bounded_to(&mut stderr, data, max_bytes);
-                        forward(chunks, crate::contract::Stream::Stderr, data).await;
+                        forward(
+                            chunks,
+                            crate::contract::Stream::Stderr,
+                            &mut stderr_forwarder,
+                            data,
+                        )
+                        .await;
                     }
                 }
                 ChannelMsg::ExitStatus { exit_status } => {
@@ -2940,6 +2954,14 @@ impl SshTransport {
                 }
                 _ => {}
             }
+        }
+        if let Some(chunks) = chunks {
+            stdout_forwarder
+                .flush(chunks, crate::contract::Stream::Stdout)
+                .await;
+            stderr_forwarder
+                .flush(chunks, crate::contract::Stream::Stderr)
+                .await;
         }
 
         Ok(ExecOutcome {
@@ -2966,28 +2988,100 @@ fn keep_bounded_to(buffer: &mut Vec<u8>, data: &[u8], max_bytes: usize) -> bool 
     crate::transport::retain_bounded_bytes(buffer, data, max_bytes)
 }
 
-/// Hands one channel chunk to a listener, if there is one.
-///
-/// Lossy UTF-8 here rather than at the end, because a stream has no end to wait
-/// for. A chunk that splits a multi-byte character is the ordinary case at
-/// these sizes; the accumulated copy returned to `exec` is decoded whole and is
-/// unaffected.
+const UTF8_PENDING_MAX_BYTES: usize = 3;
+
+/// Carries an incomplete UTF-8 scalar between channel packets or internal
+/// slices while forwarding text.
+#[derive(Debug, Default)]
+struct Utf8Forwarder {
+    pending: [u8; UTF8_PENDING_MAX_BYTES],
+    pending_len: usize,
+}
+
+impl Utf8Forwarder {
+    async fn push(
+        &mut self,
+        chunks: &tokio::sync::mpsc::Sender<crate::transport::Chunk>,
+        stream: crate::contract::Stream,
+        data: &[u8],
+    ) {
+        for piece in data.chunks(crate::transport::STREAM_CHUNK_CEILING_BYTES) {
+            if self.pending_len == 0 {
+                self.decode(chunks, stream, piece).await;
+                continue;
+            }
+
+            let mut combined = Vec::with_capacity(self.pending_len + piece.len());
+            combined.extend_from_slice(&self.pending[..self.pending_len]);
+            combined.extend_from_slice(piece);
+            self.pending_len = 0;
+            self.decode(chunks, stream, &combined).await;
+        }
+    }
+
+    async fn decode(
+        &mut self,
+        chunks: &tokio::sync::mpsc::Sender<crate::transport::Chunk>,
+        stream: crate::contract::Stream,
+        data: &[u8],
+    ) {
+        let mut scan = 0;
+        let complete_len = loop {
+            match std::str::from_utf8(&data[scan..]) {
+                Ok(_) => break data.len(),
+                Err(error) => {
+                    let invalid_start = scan + error.valid_up_to();
+                    if let Some(error_len) = error.error_len() {
+                        // Skip malformed bytes while retaining them in the
+                        // complete prefix for one batched lossy conversion.
+                        scan = invalid_start + error_len;
+                    } else {
+                        // Only a trailing incomplete scalar is carried. Any
+                        // malformed sequence before it remains lossy output.
+                        break invalid_start;
+                    }
+                }
+            }
+        };
+
+        let text = String::from_utf8_lossy(&data[..complete_len]);
+        crate::transport::send_bounded_chunks(chunks, stream, text.as_ref()).await;
+
+        let pending = &data[complete_len..];
+        if !pending.is_empty() {
+            // An incomplete scalar may become valid in the next packet.
+            // Utf8Error guarantees this suffix is at most three bytes.
+            debug_assert!(pending.len() <= UTF8_PENDING_MAX_BYTES);
+            self.pending[..pending.len()].copy_from_slice(pending);
+            self.pending_len = pending.len();
+        }
+    }
+
+    async fn flush(
+        &mut self,
+        chunks: &tokio::sync::mpsc::Sender<crate::transport::Chunk>,
+        stream: crate::contract::Stream,
+    ) {
+        if self.pending_len == 0 {
+            return;
+        }
+        let text = String::from_utf8_lossy(&self.pending[..self.pending_len]);
+        crate::transport::send_bounded_chunks(chunks, stream, text.as_ref()).await;
+        self.pending_len = 0;
+    }
+}
+
+/// Decodes one channel chunk with bounded carry and hands it to a listener.
 async fn forward(
     chunks: Option<&tokio::sync::mpsc::Sender<crate::transport::Chunk>>,
     stream: crate::contract::Stream,
+    forwarder: &mut Utf8Forwarder,
     data: &[u8],
 ) {
     let Some(chunks) = chunks else {
         return;
     };
-    // russh owns the packet allocation, but a peer may still hand us a packet
-    // larger than the UI contract allows. Decode bounded slices and reuse the
-    // shared UTF-8 chunker so neither the conversion nor a `Chunk` grows with a
-    // hostile packet.
-    for piece in data.chunks(crate::transport::STREAM_CHUNK_CEILING_BYTES) {
-        let text = String::from_utf8_lossy(piece);
-        crate::transport::send_bounded_chunks(chunks, stream, text.as_ref()).await;
-    }
+    forwarder.push(chunks, stream, data).await;
 }
 
 /// Authenticates, preferring the agent and falling back to key files.
@@ -3100,6 +3194,16 @@ impl ResolutionCache {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    async fn collect_chunks(
+        mut receiver: tokio::sync::mpsc::Receiver<crate::transport::Chunk>,
+    ) -> Vec<crate::transport::Chunk> {
+        let mut chunks = Vec::new();
+        while let Some(chunk) = receiver.recv().await {
+            chunks.push(chunk);
+        }
+        chunks
+    }
 
     fn failure(verdict: KeyVerdict) -> String {
         describe_failure(
@@ -4698,5 +4802,270 @@ Host *
         assert!(!keep_bounded(&mut buffer, b"hello"));
         assert!(!keep_bounded(&mut buffer, b" world"));
         assert_eq!(buffer, b"hello world");
+    }
+
+    #[tokio::test]
+    async fn forwarded_scalars_survive_channel_boundaries() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(8);
+        let mut forwarder = Utf8Forwarder::default();
+        forward(
+            Some(&sender),
+            crate::contract::Stream::Stdout,
+            &mut forwarder,
+            &[0xce],
+        )
+        .await;
+        forward(
+            Some(&sender),
+            crate::contract::Stream::Stdout,
+            &mut forwarder,
+            &[0xb1],
+        )
+        .await;
+        forwarder
+            .flush(&sender, crate::contract::Stream::Stdout)
+            .await;
+        drop(sender);
+
+        let mut text = String::new();
+        while let Some(chunk) = receiver.recv().await {
+            text.push_str(&chunk.text);
+        }
+        assert_eq!(text, "α");
+    }
+
+    #[tokio::test]
+    async fn forwarded_two_three_and_four_byte_scalars_survive_every_packet_split() {
+        for (expected, scalar) in [
+            ("¢", [0xc2, 0xa2].as_slice()),
+            ("€", [0xe2, 0x82, 0xac].as_slice()),
+            ("💩", [0xf0, 0x9f, 0x92, 0xa9].as_slice()),
+        ] {
+            for split in 1..scalar.len() {
+                let (sender, receiver) = tokio::sync::mpsc::channel(8);
+                let mut forwarder = Utf8Forwarder::default();
+                forward(
+                    Some(&sender),
+                    crate::contract::Stream::Stdout,
+                    &mut forwarder,
+                    &scalar[..split],
+                )
+                .await;
+                forward(
+                    Some(&sender),
+                    crate::contract::Stream::Stdout,
+                    &mut forwarder,
+                    &scalar[split..],
+                )
+                .await;
+                forwarder
+                    .flush(&sender, crate::contract::Stream::Stdout)
+                    .await;
+                drop(sender);
+
+                let chunks = collect_chunks(receiver).await;
+                assert_eq!(
+                    chunks
+                        .iter()
+                        .map(|chunk| chunk.text.as_str())
+                        .collect::<String>(),
+                    expected,
+                    "scalar {expected:?} split at {split}"
+                );
+                assert!(chunks
+                    .iter()
+                    .all(|chunk| chunk.stream == crate::contract::Stream::Stdout));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn forwarded_scalars_survive_an_internal_64k_slice_boundary() {
+        let (sender, receiver) = tokio::sync::mpsc::channel(8);
+        let mut forwarder = Utf8Forwarder::default();
+        let mut data = vec![b'x'; crate::transport::STREAM_CHUNK_CEILING_BYTES - 1];
+        data.extend_from_slice(&[0xf0, 0x9f, 0x92, 0xa9]);
+        forward(
+            Some(&sender),
+            crate::contract::Stream::Stdout,
+            &mut forwarder,
+            &data,
+        )
+        .await;
+        forwarder
+            .flush(&sender, crate::contract::Stream::Stdout)
+            .await;
+        drop(sender);
+
+        let chunks = collect_chunks(receiver).await;
+        let text = chunks
+            .iter()
+            .map(|chunk| chunk.text.as_str())
+            .collect::<String>();
+        let mut expected = "x".repeat(crate::transport::STREAM_CHUNK_CEILING_BYTES - 1);
+        expected.push('💩');
+        assert_eq!(text, expected);
+    }
+
+    #[tokio::test]
+    async fn a_four_byte_scalar_survives_one_byte_packets() {
+        let (sender, receiver) = tokio::sync::mpsc::channel(8);
+        let mut forwarder = Utf8Forwarder::default();
+        let scalar = [0xf0, 0x9f, 0x92, 0xa9];
+        for (index, byte) in scalar.iter().enumerate() {
+            forward(
+                Some(&sender),
+                crate::contract::Stream::Stdout,
+                &mut forwarder,
+                std::slice::from_ref(byte),
+            )
+            .await;
+            assert_eq!(
+                forwarder.pending_len,
+                if index < scalar.len() - 1 {
+                    index + 1
+                } else {
+                    0
+                }
+            );
+        }
+        forwarder
+            .flush(&sender, crate::contract::Stream::Stdout)
+            .await;
+        drop(sender);
+
+        let chunks = collect_chunks(receiver).await;
+        assert_eq!(
+            chunks
+                .iter()
+                .map(|chunk| chunk.text.as_str())
+                .collect::<String>(),
+            "💩"
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_output_is_lossy_but_batched() {
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        let reader = tokio::spawn(collect_chunks(receiver));
+        let mut forwarder = Utf8Forwarder::default();
+        let data = vec![0xff; crate::transport::STREAM_CHUNK_CEILING_BYTES];
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            forward(
+                Some(&sender),
+                crate::contract::Stream::Stdout,
+                &mut forwarder,
+                &data,
+            ),
+        )
+        .await
+        .expect("malformed stream forwarding must remain bounded");
+        forwarder
+            .flush(&sender, crate::contract::Stream::Stdout)
+            .await;
+        drop(sender);
+
+        let chunks = reader.await.expect("chunk reader task");
+        let text = chunks
+            .iter()
+            .map(|chunk| chunk.text.as_str())
+            .collect::<String>();
+        let expected = String::from_utf8_lossy(&data);
+        assert_eq!(text, expected);
+        let max_chunks = expected
+            .len()
+            .div_ceil(crate::transport::STREAM_CHUNK_CEILING_BYTES - 3);
+        assert!(chunks
+            .iter()
+            .all(|chunk| chunk.text.len() <= crate::transport::STREAM_CHUNK_CEILING_BYTES));
+        assert!(
+            chunks.len() <= max_chunks,
+            "{} chunks for {} lossy bytes, expected at most {max_chunks}",
+            chunks.len(),
+            expected.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn stdout_and_stderr_carries_are_separate_and_lossy_at_eof() {
+        let (sender, receiver) = tokio::sync::mpsc::channel(16);
+        let mut stdout = Utf8Forwarder::default();
+        let mut stderr = Utf8Forwarder::default();
+        let stdout_raw = [0xce, 0xb1, 0xe2, 0x28, 0xa1];
+        // A malformed prefix precedes a split valid scalar; a second scalar
+        // remains incomplete at EOF and must produce one replacement.
+        let stderr_raw = [0xff, 0xf0, 0x9f, 0x92, 0xa9, 0xe2, 0x82];
+
+        forward(
+            Some(&sender),
+            crate::contract::Stream::Stdout,
+            &mut stdout,
+            &stdout_raw[..1],
+        )
+        .await;
+        forward(
+            Some(&sender),
+            crate::contract::Stream::Stderr,
+            &mut stderr,
+            &stderr_raw[..3],
+        )
+        .await;
+        forward(
+            Some(&sender),
+            crate::contract::Stream::Stdout,
+            &mut stdout,
+            &stdout_raw[1..],
+        )
+        .await;
+        forward(
+            Some(&sender),
+            crate::contract::Stream::Stderr,
+            &mut stderr,
+            &stderr_raw[3..],
+        )
+        .await;
+        assert!(stdout.pending_len <= UTF8_PENDING_MAX_BYTES);
+        assert!(stderr.pending_len <= UTF8_PENDING_MAX_BYTES);
+        stdout.flush(&sender, crate::contract::Stream::Stdout).await;
+        stderr.flush(&sender, crate::contract::Stream::Stderr).await;
+        drop(sender);
+
+        let chunks = collect_chunks(receiver).await;
+        let stdout_text = chunks
+            .iter()
+            .filter(|chunk| chunk.stream == crate::contract::Stream::Stdout)
+            .map(|chunk| chunk.text.as_str())
+            .collect::<String>();
+        let stderr_text = chunks
+            .iter()
+            .filter(|chunk| chunk.stream == crate::contract::Stream::Stderr)
+            .map(|chunk| chunk.text.as_str())
+            .collect::<String>();
+        assert_eq!(stdout_text, String::from_utf8_lossy(&stdout_raw));
+        assert_eq!(stderr_text, String::from_utf8_lossy(&stderr_raw));
+    }
+
+    #[tokio::test]
+    async fn forwarding_stays_bounded_when_the_receiver_is_closed() {
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        drop(receiver);
+        let mut forwarder = Utf8Forwarder::default();
+        tokio::time::timeout(Duration::from_millis(100), async {
+            forward(
+                Some(&sender),
+                crate::contract::Stream::Stdout,
+                &mut forwarder,
+                &[0xf0, 0x9f],
+            )
+            .await;
+            assert!(forwarder.pending_len <= UTF8_PENDING_MAX_BYTES);
+            forwarder
+                .flush(&sender, crate::contract::Stream::Stdout)
+                .await;
+        })
+        .await
+        .expect("closed stream receiver must not stall forwarding");
+        assert_eq!(forwarder.pending_len, 0);
     }
 }
