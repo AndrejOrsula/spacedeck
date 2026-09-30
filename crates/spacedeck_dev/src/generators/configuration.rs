@@ -511,21 +511,21 @@ fn delink(text: &str) -> String {
             }
             continue;
         }
-        if chars[i] == '[' {
-            if let Some(close) = chars[i + 1..].iter().position(|c| *c == ']') {
-                let inner: String = chars[i + 1..=i + close].iter().collect();
-                let inner = inner.trim_end_matches(']');
-                // `[`Type`]` and `[text](url)` both become their text.
-                out.push_str(inner.trim_matches('`'));
-                i += close + 2;
-                // A following `(…)` is a real Markdown link target; drop it.
-                if chars.get(i) == Some(&'(') {
-                    if let Some(end) = chars[i..].iter().position(|c| *c == ')') {
-                        i += end + 1;
-                    }
-                }
-                continue;
+        if chars[i] == '['
+            && let Some(close) = chars[i + 1..].iter().position(|c| *c == ']')
+        {
+            let inner: String = chars[i + 1..=i + close].iter().collect();
+            let inner = inner.trim_end_matches(']');
+            // `[`Type`]` and `[text](url)` both become their text.
+            out.push_str(inner.trim_matches('`'));
+            i += close + 2;
+            // A following `(…)` is a real Markdown link target; drop it.
+            if chars.get(i) == Some(&'(')
+                && let Some(end) = chars[i..].iter().position(|c| *c == ')')
+            {
+                i += end + 1;
             }
+            continue;
         }
         out.push(chars[i]);
         i += 1;

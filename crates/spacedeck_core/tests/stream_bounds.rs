@@ -3,21 +3,21 @@
 #![cfg(feature = "system")]
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use spacedeck_core::contract::{
-    bound_results, fold_results_with_budget, Envelope, Fold, HostResult, Stream, StreamEvent,
+    Envelope, Fold, HostResult, Stream, StreamEvent, bound_results, fold_results_with_budget,
 };
 use spacedeck_core::diff::{diff_folds_with_budget, unified_with_budget};
-use spacedeck_core::exec::{cancel_supervised, run, run_streamed_with_stats, RunOptions};
+use spacedeck_core::exec::{RunOptions, cancel_supervised, run, run_streamed_with_stats};
 use spacedeck_core::inventory::Host;
 use spacedeck_core::render::{Script, WireCommand};
 use spacedeck_core::transport::{
-    finalize_bounded_bytes, retain_bounded_bytes, send_bounded_chunks, BoxFuture, Chunk,
-    ExecOutcome, Transport, TransportError, LINE_REMAINDER_CEILING_BYTES, OUTPUT_CEILING_BYTES,
-    STREAM_CHUNK_CEILING_BYTES,
+    BoxFuture, Chunk, ExecOutcome, LINE_REMAINDER_CEILING_BYTES, OUTPUT_CEILING_BYTES,
+    STREAM_CHUNK_CEILING_BYTES, Transport, TransportError, finalize_bounded_bytes,
+    retain_bounded_bytes, send_bounded_chunks,
 };
 
 fn host(name: &str) -> Host {
@@ -202,12 +202,16 @@ async fn an_unterminated_line_over_eight_mib_is_fragmented_and_marked() {
 
     assert!(stats.output_truncated);
     assert!(results[0].stdout.len() <= OUTPUT_CEILING_BYTES);
-    assert!(lines
-        .iter()
-        .all(|line| line.len() <= LINE_REMAINDER_CEILING_BYTES));
-    assert!(lines
-        .iter()
-        .any(|line| line.len() == LINE_REMAINDER_CEILING_BYTES));
+    assert!(
+        lines
+            .iter()
+            .all(|line| line.len() <= LINE_REMAINDER_CEILING_BYTES)
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.len() == LINE_REMAINDER_CEILING_BYTES)
+    );
     assert!(summary.expect("a terminal summary"));
 }
 
@@ -240,8 +244,10 @@ fn fragmented_utf8_is_retained_until_it_can_be_decoded() {
 
     let mut capped = Vec::new();
     assert!(retain_bounded_bytes(&mut capped, "ééé".as_bytes(), 5));
-    assert!(capped.len() <= 5);
-    assert!(std::str::from_utf8(&capped).is_ok());
+    assert_eq!(capped.len(), 5, "the raw cap stays occupied until EOF");
+    assert!(retain_bounded_bytes(&mut capped, b"later", 5));
+    assert!(finalize_bounded_bytes(&mut capped));
+    assert_eq!(std::str::from_utf8(&capped), Ok("éé"));
 
     let mut incomplete = vec![b'a', 0xe2, 0x82];
     assert!(finalize_bounded_bytes(&mut incomplete));
@@ -473,10 +479,12 @@ async fn tiny_budget_preserves_truncation_when_status_is_missing() {
     .await
     .expect("the custom transport returns an outcome");
 
-    assert!(results[0]
-        .error
-        .as_deref()
-        .is_some_and(|error| error.starts_with("spacedeck: output passed ")));
+    assert!(
+        results[0]
+            .error
+            .as_deref()
+            .is_some_and(|error| error.starts_with("spacedeck: output passed "))
+    );
     let envelope = Envelope::new("run", results);
     assert!(envelope.output_truncated);
 }

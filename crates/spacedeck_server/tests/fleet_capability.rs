@@ -10,13 +10,13 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt as _;
-use rmcp::model::{CallToolRequestParams, ClientCapabilities, ClientInfo, Implementation};
 use rmcp::ServiceExt as _;
+use rmcp::model::{CallToolRequestParams, ClientCapabilities, ClientInfo, Implementation};
+use spacedeck::Inventory;
 use spacedeck::plan::PlanStore;
 use spacedeck::transport::{BoxFuture, ExecOutcome, Transport, TransportError};
-use spacedeck::Inventory;
-use spacedeck_server::http::router;
 use spacedeck_server::Spacedeck;
+use spacedeck_server::http::router;
 use tower::ServiceExt as _;
 
 const TOKEN: &str = "fleet-capability-test-token";
@@ -384,14 +384,14 @@ fn rows(body: &serde_json::Value, field: &str) -> BTreeMap<String, serde_json::V
 fn memory_property(value: &serde_json::Value) -> Option<(&serde_json::Value, bool)> {
     match value {
         serde_json::Value::Object(map) => {
-            if let Some(properties) = map.get("properties").and_then(serde_json::Value::as_object) {
-                if let Some(memory) = properties.get("memory") {
-                    let required = map
-                        .get("required")
-                        .and_then(serde_json::Value::as_array)
-                        .is_some_and(|fields| fields.iter().any(|field| field == "memory"));
-                    return Some((memory, !required));
-                }
+            if let Some(properties) = map.get("properties").and_then(serde_json::Value::as_object)
+                && let Some(memory) = properties.get("memory")
+            {
+                let required = map
+                    .get("required")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|fields| fields.iter().any(|field| field == "memory"));
+                return Some((memory, !required));
             }
             map.values().find_map(memory_property)
         }
@@ -419,16 +419,14 @@ fn memory_enum_values(
     if let Some(constant) = map.get("const").and_then(serde_json::Value::as_str) {
         values.insert(constant.to_owned());
     }
-    if let Some(reference) = map.get("$ref").and_then(serde_json::Value::as_str) {
-        if let Some(name) = reference.strip_prefix("#/$defs/") {
-            if let Some(definition) = root
-                .get("$defs")
-                .and_then(serde_json::Value::as_object)
-                .and_then(|defs| defs.get(name))
-            {
-                memory_enum_values(definition, root, values);
-            }
-        }
+    if let Some(reference) = map.get("$ref").and_then(serde_json::Value::as_str)
+        && let Some(name) = reference.strip_prefix("#/$defs/")
+        && let Some(definition) = root
+            .get("$defs")
+            .and_then(serde_json::Value::as_object)
+            .and_then(|defs| defs.get(name))
+    {
+        memory_enum_values(definition, root, values);
     }
     for key in ["anyOf", "oneOf", "allOf"] {
         if let Some(choices) = map.get(key).and_then(serde_json::Value::as_array) {
@@ -499,9 +497,11 @@ async fn http_and_mcp_fleet_preserve_support_classes_and_cached_probes() {
     assert_eq!(http_rows["noid"]["job_support"], "unsupported");
     assert_eq!(http_rows["unknown"]["reachable"], true);
     assert!(http_rows["unknown"]["job_support"].is_null());
-    assert!(http_rows["unknown"]["job_support_error"]
-        .as_str()
-        .is_some_and(|error| error.contains("synthetic capability timeout")));
+    assert!(
+        http_rows["unknown"]["job_support_error"]
+            .as_str()
+            .is_some_and(|error| error.contains("synthetic capability timeout"))
+    );
     assert_eq!(
         http_rows["supported"]["load"],
         serde_json::json!([0.1, 0.2, 0.3])
@@ -513,9 +513,11 @@ async fn http_and_mcp_fleet_preserve_support_classes_and_cached_probes() {
     assert_eq!(http_rows["telemetry_failed"]["reachable"], false);
     assert!(http_rows["telemetry_failed"]["load"].is_null());
     assert!(http_rows["telemetry_failed"]["mem_total_kb"].is_null());
-    assert!(http_rows["telemetry_failed"]["error"]
-        .as_str()
-        .is_some_and(|error| error.contains("synthetic telemetry failure")));
+    assert!(
+        http_rows["telemetry_failed"]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("synthetic telemetry failure"))
+    );
 
     assert_gpu_memory_rows(&http_rows, &schema);
 

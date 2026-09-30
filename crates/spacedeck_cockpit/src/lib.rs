@@ -39,7 +39,7 @@ use ratzilla::ratatui::{Frame, Terminal, TerminalOptions, Viewport};
 use ratzilla::{DomBackend, WebRenderer};
 use spacedeck_tui::{App, Effect, FleetOps, HttpOps, Key, View};
 use wasm_bindgen::prelude::wasm_bindgen;
-use wasm_bindgen::{closure::Closure, JsCast};
+use wasm_bindgen::{JsCast, closure::Closure};
 
 /// Where the token is kept between visits.
 const TOKEN_KEY: &str = "spacedeck.token";
@@ -50,11 +50,18 @@ const TOKEN_KEY: &str = "spacedeck.token";
 /// imported, so the address bar and `sessionStorage` are cleared even when the
 /// bundle never starts. Read once and removed; never stored by the page.
 const PENDING_TOKEN_ATTRIBUTE: &str = "data-spacedeck-pending-token";
+const WATCH_CONTROL_ATTRIBUTE: &str = "data-spacedeck-watch-control";
 
 /// The browser must never let an old refresh pile up behind a slow one.
 const MAX_IN_FLIGHT: usize = 4;
 /// The interval is for data. Rendering has its own e-ink throttle below.
 const REFRESH_INTERVAL_MS: i32 = 5_000;
+/// A pending start may outlive logout only long enough to collect its handle
+/// and stop it. The existing server lease handles an unacknowledged start.
+const WATCH_START_TIMEOUT_MS: i32 = 30_000;
+/// Bound the lifetime of the authenticated source retained for logout cleanup.
+const WATCH_CLEANUP_TIMEOUT_MS: i32 = 5_000;
+const WATCH_CLEANUP_PENDING: &str = "; watch cleanup requested (unconfirmed)";
 /// The submit picker uses this label until the page supplies explicit text.
 const BROWSER_MANIFEST: &str = "browser manifest input";
 
@@ -301,10 +308,10 @@ impl Painter {
             return false;
         };
         self.area = cells_in(size, cell);
-        if let Some(window) = web_sys::window() {
-            if let Ok(event) = web_sys::Event::new("resize") {
-                let _ = window.dispatch_event(&event);
-            }
+        if let Some(window) = web_sys::window()
+            && let Ok(event) = web_sys::Event::new("resize")
+        {
+            let _ = window.dispatch_event(&event);
         }
         // Even at the same cell count: the backend rebuilds a blank grid, and
         // only a reset of the terminal's buffers makes the next frame repaint
@@ -326,10 +333,10 @@ fn paint<B: Backend>(
     forced: bool,
     render: impl FnOnce(&mut Frame),
 ) -> Result<bool, B::Error> {
-    if let Some(throttle) = throttle {
-        if !(forced || throttle.admits(now)) {
-            return Ok(false);
-        }
+    if let Some(throttle) = throttle
+        && !(forced || throttle.admits(now))
+    {
+        return Ok(false);
     }
     terminal.draw(render)?;
     Ok(true)
@@ -657,15 +664,15 @@ fn page_credentials() -> PageCredentials {
     // still holds) from leaving the token in the address bar.
     let search = location.search().unwrap_or_default();
     let from_url = query_value(&search, "token").map(decode_query_component);
-    if from_url.is_some() {
-        if let Ok(history) = window.history() {
-            let kept = without_token(&search);
-            let _ = history.replace_state_with_url(
-                &wasm_bindgen::JsValue::NULL,
-                "",
-                Some(&format!("{pathname}{kept}")),
-            );
-        }
+    if from_url.is_some()
+        && let Ok(history) = window.history()
+    {
+        let kept = without_token(&search);
+        let _ = history.replace_state_with_url(
+            &wasm_bindgen::JsValue::NULL,
+            "",
+            Some(&format!("{pathname}{kept}")),
+        );
     }
     match from_url.or(handed) {
         Some(token) => PageCredentials {
@@ -715,12 +722,13 @@ fn decode_query_component(value: &str) -> String {
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            if let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2])) {
-                decoded.push(high * 16 + low);
-                index += 3;
-                continue;
-            }
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2]))
+        {
+            decoded.push(high * 16 + low);
+            index += 3;
+            continue;
         }
         decoded.push(bytes[index]);
         index += 1;
@@ -759,7 +767,7 @@ fn browser_watch_control_id() -> Result<spacedeck_tui::ops::WatchControlId, Stri
     let value = web_sys::window()
         .and_then(|window| window.document())
         .and_then(|document| document.document_element())
-        .and_then(|root| root.get_attribute("data-spacedeck-watch-control"))
+        .and_then(|root| root.get_attribute(WATCH_CONTROL_ATTRIBUTE))
         .ok_or_else(|| "browser watch identity is unavailable".to_owned())?;
     spacedeck_tui::ops::WatchControlId::new(value).map_err(|error| error.to_string())
 }
@@ -1139,6 +1147,8 @@ struct RequestTicket {
     private_generation: u64,
     mutation_generation: u64,
     mutation: bool,
+    /// Bounded watch starts retain their reply so logout can stop the handle.
+    watch_start: bool,
     /// The shared TUI fence, when this ticket was started by the executor.
     /// Keeping it here makes native and browser completions use the same
     /// selection/mutation contract; the private fields above add the browser's
@@ -1230,6 +1240,7 @@ impl RequestBook {
             private_generation: self.private_generation,
             mutation_generation: self.mutation_generation,
             mutation,
+            watch_start: false,
             shared: None,
         };
         self.active.insert(slot, ticket.clone());
@@ -1291,6 +1302,7 @@ impl RequestBook {
             return false;
         }
         current.shared = Some(shared);
+        current.watch_start = ticket.watch_start;
         true
     }
 
@@ -1327,11 +1339,25 @@ impl RequestBook {
         let mut active = self.active.values().cloned().collect::<Vec<_>>();
         for ticket in &mut active {
             ticket.selection.clear_private();
+            ticket.selection.watch_operation = None;
+            ticket.selection.watch_control_id = None;
             if let Some(shared) = ticket.shared.as_mut() {
                 shared.clear_private();
             }
         }
-        let abort_handles = self.abort_handles.values().cloned().collect();
+        let abort_handles = self
+            .abort_handles
+            .iter()
+            .filter(|(slot, _)| {
+                // execute_effect bounds these starts independently. Aborting an
+                // already sent start loses the only response carrying its handle.
+                !self
+                    .active
+                    .get(slot)
+                    .is_some_and(|ticket| ticket.watch_start)
+            })
+            .map(|(_, handle)| handle.clone())
+            .collect();
         self.active.clear();
         self.abort_handles.clear();
         self.deferred.clear();
@@ -1706,11 +1732,11 @@ impl EffectExecutor {
         if dismisses_private || plan_expired {
             self.clear_private_inputs();
         }
-        if matches!(&effect, Effect::None) {
-            if let Some(token) = cancelled_wake_token {
-                self.dispatch(Effect::RevokePlan { token });
-                return;
-            }
+        if matches!(&effect, Effect::None)
+            && let Some(token) = cancelled_wake_token
+        {
+            self.dispatch(Effect::RevokePlan { token });
+            return;
         }
         self.dispatch(effect);
     }
@@ -1788,10 +1814,10 @@ impl EffectExecutor {
     /// shared logout, dismissal, expiry and completion event.
     fn clear_private_inputs(&self) {
         self.clear_private_state();
-        if let Some(document) = web_sys::window().and_then(|window| window.document()) {
-            if let Ok(event) = web_sys::Event::new("spacedeck-clear-private") {
-                let _ = document.dispatch_event(&event);
-            }
+        if let Some(document) = web_sys::window().and_then(|window| window.document())
+            && let Ok(event) = web_sys::Event::new("spacedeck-clear-private")
+        {
+            let _ = document.dispatch_event(&event);
         }
     }
 
@@ -1868,6 +1894,10 @@ impl EffectExecutor {
             .app
             .borrow_mut()
             .begin_request(shared_request_kind(slot), mutation);
+        ticket.watch_start = matches!(
+            effect,
+            Effect::WatchStart { .. } | Effect::WatchGangStart { .. }
+        );
         if !self
             .book
             .borrow_mut()
@@ -1908,6 +1938,9 @@ impl EffectExecutor {
         };
         let epoch = self.epoch.get();
         wasm_bindgen_futures::spawn_local(async move {
+            if runtime.epoch.get() != epoch {
+                return;
+            }
             let answer = futures::future::Abortable::new(
                 execute_effect(ops_for_answer, effect_for_answer, context),
                 abort_registration,
@@ -1918,6 +1951,19 @@ impl EffectExecutor {
             };
             if runtime.epoch.get() == epoch {
                 runtime.finish(&ticket, answer);
+            } else if let BrowserAnswer::WatchStart {
+                request,
+                result: Ok(spacedeck_tui::ops::WatchStartAnswer::Started(started)),
+            } = answer
+            {
+                // Logout already cleared the app. Only this bounded task owns
+                // the old source/identity; no stale answer may restore them.
+                if let Ok(control) = spacedeck_tui::ops::WatchControlRequest::new(
+                    started.operation_id,
+                    request.control_id,
+                ) {
+                    runtime.cleanup_watch(ops, control, WATCH_CLEANUP_TIMEOUT_MS);
+                }
             }
         });
     }
@@ -2083,6 +2129,22 @@ impl EffectExecutor {
     }
 
     fn forget_token(&self) {
+        let watch = {
+            let app = self.app.borrow();
+            app.watch_operation
+                .clone()
+                .zip(app.watch_control_id.clone())
+                .and_then(|(operation, control)| {
+                    spacedeck_tui::ops::WatchControlRequest::new(operation, control).ok()
+                })
+                .zip(self.ops.borrow().as_ref().cloned())
+        };
+        let watch_pending = self
+            .book
+            .borrow()
+            .active
+            .values()
+            .any(|ticket| ticket.watch_start);
         let storage_error =
             match web_sys::window().and_then(|window| window.local_storage().ok().flatten()) {
                 None => Some("browser storage is unavailable"),
@@ -2097,8 +2159,19 @@ impl EffectExecutor {
             handle.abort();
         }
         self.clear_private_inputs();
-        let cancelled_count = cancelled.len();
-        let cancelled_mutation = cancelled.iter().any(|ticket| ticket.mutation);
+        if let Some(root) = web_sys::window()
+            .and_then(|window| window.document())
+            .and_then(|document| document.document_element())
+        {
+            let _ = root.remove_attribute(WATCH_CONTROL_ATTRIBUTE);
+        }
+        let cancelled_count = cancelled
+            .iter()
+            .filter(|ticket| !ticket.watch_start)
+            .count();
+        let cancelled_mutation = cancelled
+            .iter()
+            .any(|ticket| ticket.mutation && !ticket.watch_start);
         {
             let mut app = self.app.borrow_mut();
             for ticket in cancelled {
@@ -2118,6 +2191,12 @@ impl EffectExecutor {
         app.submit_plan_lines.clear();
         app.submit_plan_token = None;
         app.submit_plan_expires_at = None;
+        // Selection can move away from the watched profile before logout.
+        app.sync_state.clear();
+        app.clear_watch_state();
+        // Startup aliases the shell's private watch bytes for idempotency.
+        // Reconnect reloads the page and obtains a fresh nonce.
+        app.session_nonce.clear();
         app.busy = false;
         let mut message = if let Some(error) = storage_error {
             format!(
@@ -2136,7 +2215,46 @@ impl EffectExecutor {
                 );
             }
         }
+        if watch.is_some() || watch_pending {
+            message.push_str(WATCH_CLEANUP_PENDING);
+        }
         app.fail(message);
+        drop(app);
+        if let Some((request, ops)) = watch {
+            self.cleanup_watch(ops, request, WATCH_CLEANUP_TIMEOUT_MS);
+        }
+    }
+
+    fn cleanup_watch(
+        &self,
+        ops: Rc<dyn FleetOps>,
+        request: spacedeck_tui::ops::WatchControlRequest,
+        timeout_ms: i32,
+    ) {
+        let runtime = self.clone();
+        let epoch = self.epoch.get();
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = browser_timeout(ops.watch_stop(&request), timeout_ms).await;
+            if runtime.epoch.get() != epoch || runtime.ops.borrow().is_some() {
+                return;
+            }
+            let message = match result {
+                Some(Ok(stopped)) if stopped.operation_id == request.operation_id => {
+                    if stopped.detached {
+                        "watch supervision detached; jobs remain running"
+                    } else {
+                        "watch stop acknowledged"
+                    }
+                }
+                _ => "watch cleanup unconfirmed; the server lease remains the fallback",
+            };
+            let mut app = runtime.app.borrow_mut();
+            let status = format!(
+                "{}; {message}",
+                app.status.replace(WATCH_CLEANUP_PENDING, "")
+            );
+            app.fail(status);
+        });
     }
 
     fn install_visibility_refresh(&self) {
@@ -2662,6 +2780,43 @@ fn shared_request_kind(slot: RequestSlot) -> spacedeck_tui::app::RequestKind {
     }
 }
 
+/// Cancels its browser timer on every exit, including when the operation wins.
+struct BrowserTimer {
+    window: web_sys::Window,
+    id: i32,
+    _callback: Closure<dyn FnMut()>,
+}
+
+impl Drop for BrowserTimer {
+    fn drop(&mut self) {
+        self.window.clear_timeout_with_handle(self.id);
+    }
+}
+
+async fn browser_timeout<F: std::future::Future>(future: F, timeout_ms: i32) -> Option<F::Output> {
+    let window = web_sys::window()?;
+    let (send, receive) = futures::channel::oneshot::channel();
+    let callback = Closure::once(move || {
+        let _ = send.send(());
+    });
+    let id = window
+        .set_timeout_with_callback_and_timeout_and_arguments_0(
+            callback.as_ref().unchecked_ref(),
+            timeout_ms,
+        )
+        .ok()?;
+    let _timer = BrowserTimer {
+        window,
+        id,
+        _callback: callback,
+    };
+    futures::pin_mut!(future, receive);
+    match futures::future::select(future, receive).await {
+        futures::future::Either::Left((answer, _)) => Some(answer),
+        futures::future::Either::Right(_) => None,
+    }
+}
+
 struct EffectContext {
     all: bool,
     log_job: Option<String>,
@@ -3014,7 +3169,13 @@ async fn execute_watch_start_spec(
             }
         }
     }
-    let result = ops.watch_start(&request).await;
+    let result = browser_timeout(ops.watch_start(&request), WATCH_START_TIMEOUT_MS)
+        .await
+        .unwrap_or_else(|| {
+            Err(spacedeck_tui::ops::OpsError::refused(
+                "watch start unconfirmed; any admitted watch will expire without heartbeats",
+            ))
+        });
     BrowserAnswer::WatchStart { request, result }
 }
 
@@ -4051,10 +4212,10 @@ fn absorb_run(
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::{
-        absorb_browser_answer, browser_manifest, browser_watch_control_id, eink_requested,
-        execute_effect, page_credentials, paint, query_value, translate, BrowserAnswer,
-        EffectExecutor, EinkThrottle, PendingPlan, PendingPlans, SelectionSnapshot,
-        EINK_REPAINT_MS, NO_TOKEN_STATUS, PENDING_TOKEN_ATTRIBUTE, THEME_KEY, TOKEN_KEY,
+        BrowserAnswer, EINK_REPAINT_MS, EffectExecutor, EinkThrottle, NO_TOKEN_STATUS,
+        PENDING_TOKEN_ATTRIBUTE, PendingPlan, PendingPlans, SelectionSnapshot, THEME_KEY,
+        TOKEN_KEY, absorb_browser_answer, browser_manifest, browser_watch_control_id,
+        eink_requested, execute_effect, page_credentials, paint, query_value, translate,
     };
     use ratzilla::event::{KeyCode, KeyEvent};
     use spacedeck::telemetry::{GpuSample, HostSample};
@@ -4063,9 +4224,9 @@ mod tests {
         WatchStopped,
     };
     use spacedeck_tui::{App, Effect, FleetOps, Key, View};
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
-    use wasm_bindgen::{closure::Closure, JsCast as _};
+    use wasm_bindgen::{JsCast as _, closure::Closure};
     use wasm_bindgen_test::{wasm_bindgen_test, wasm_bindgen_test_configure};
 
     wasm_bindgen_test_configure!(run_in_browser);
@@ -4126,6 +4287,11 @@ mod tests {
         revoked: Rc<RefCell<Vec<String>>>,
         revoke_error: Option<String>,
         stopped: Rc<RefCell<Vec<WatchControlRequest>>>,
+        stop_error: Rc<Cell<bool>>,
+        stop_detached: Rc<Cell<bool>>,
+        stop_release: Rc<RefCell<Option<futures::channel::oneshot::Receiver<()>>>>,
+        starts: Rc<RefCell<Vec<spacedeck_tui::ops::WatchStartRequest>>>,
+        start_release: Rc<RefCell<Option<futures::channel::oneshot::Receiver<()>>>>,
         resumes: Rc<RefCell<Vec<ResumeRequest>>>,
     }
 
@@ -4144,6 +4310,11 @@ mod tests {
                     revoked: Rc::clone(&revoked),
                     revoke_error: revoke_error.map(str::to_owned),
                     stopped,
+                    stop_error: Rc::new(Cell::new(false)),
+                    stop_detached: Rc::new(Cell::new(false)),
+                    stop_release: Rc::new(RefCell::new(None)),
+                    starts: Rc::new(RefCell::new(Vec::new())),
+                    start_release: Rc::new(RefCell::new(None)),
                     resumes,
                 }),
                 revoked,
@@ -4292,6 +4463,40 @@ mod tests {
             })
         }
 
+        fn watch_start<'a>(
+            &'a self,
+            request: &'a spacedeck_tui::ops::WatchStartRequest,
+        ) -> spacedeck_tui::ops::OpsFuture<
+            'a,
+            Result<spacedeck_tui::ops::WatchStartAnswer, spacedeck_tui::ops::OpsError>,
+        > {
+            Box::pin(async move {
+                self.starts.borrow_mut().push(request.clone());
+                if request.plan_only {
+                    return Ok(spacedeck_tui::ops::WatchStartAnswer::Planned {
+                        plan_token: "watch-plan".to_owned(),
+                        expires_at: u64::MAX,
+                        summary: "start a watch".to_owned(),
+                        request: request.clone(),
+                    });
+                }
+                let release = self.start_release.borrow_mut().take();
+                if let Some(release) = release {
+                    let _ = release.await;
+                }
+                Ok(spacedeck_tui::ops::WatchStartAnswer::Started(
+                    spacedeck_tui::ops::WatchStarted {
+                        operation_id: "late-watch".to_owned(),
+                        kind: request.spec.kind(),
+                        lifecycle: WatchLifecycle::Running,
+                        summary: "watch started".to_owned(),
+                        snapshot: None,
+                        lease_secs: 30,
+                    },
+                ))
+            })
+        }
+
         fn watch_stop<'a>(
             &'a self,
             request: &'a WatchControlRequest,
@@ -4301,10 +4506,22 @@ mod tests {
             let stopped = Rc::clone(&self.stopped);
             Box::pin(async move {
                 stopped.borrow_mut().push(request.clone());
+                let release = self.stop_release.borrow_mut().take();
+                if let Some(release) = release {
+                    let _ = release.await;
+                }
+                if self.stop_error.get() {
+                    return Err(spacedeck_tui::ops::OpsError::refused("cleanup failed"));
+                }
+                let detached = self.stop_detached.get();
                 Ok(WatchStopped {
                     operation_id: request.operation_id,
-                    lifecycle: WatchLifecycle::Cancelled,
-                    detached: false,
+                    lifecycle: if detached {
+                        WatchLifecycle::Detached
+                    } else {
+                        WatchLifecycle::Cancelled
+                    },
+                    detached,
                     summary: "watch stopped".to_owned(),
                 })
             })
@@ -4492,12 +4709,202 @@ mod tests {
         settle().await;
 
         assert_eq!(revoked.borrow().as_slice(), ["wake-plan"]);
-        assert!(app
-            .borrow()
-            .failure
-            .as_deref()
-            .is_some_and(|failure| failure.contains("revoke failed")));
+        assert!(
+            app.borrow()
+                .failure
+                .as_deref()
+                .is_some_and(|failure| failure.contains("revoke failed"))
+        );
         assert!(source.canned.wakes.lock().unwrap().is_empty());
+    }
+
+    fn watch_runtime(
+        source: &Rc<RecordingOps>,
+        active: bool,
+    ) -> (Rc<RefCell<App>>, EffectExecutor) {
+        let mut initial = App::new(Vec::new());
+        initial.face = spacedeck_tui::app::Face::Browser;
+        initial.view = View::Sync;
+        initial.watch_control_id =
+            Some(spacedeck_tui::ops::WatchControlId::new("browser-watch-control").unwrap());
+        if active {
+            initial.watch_operation = Some("watch-operation".to_owned());
+            initial.watch_lifecycle = Some(WatchLifecycle::Running);
+        }
+        let app = Rc::new(RefCell::new(initial));
+        let ops: Rc<dyn FleetOps> = source.clone();
+        let runtime = EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(Some(ops))));
+        (app, runtime)
+    }
+
+    #[wasm_bindgen_test]
+    async fn logout_stops_owned_watch_and_clears_control_identity() {
+        let storage = fresh_storage();
+        storage.set_item(TOKEN_KEY, "synthetic-token").unwrap();
+        let root = web_sys::window()
+            .unwrap()
+            .document()
+            .unwrap()
+            .document_element()
+            .unwrap();
+        root.set_attribute(super::WATCH_CONTROL_ATTRIBUTE, "browser-watch-control")
+            .unwrap();
+        let (source, _) = RecordingOps::new(None);
+        let (app, runtime) = watch_runtime(&source, true);
+        // Startup uses the same shell-generated bytes for idempotency. This
+        // alias must not retain a forgotten watch credential in the app.
+        {
+            let mut app = app.borrow_mut();
+            "browser-watch-control".clone_into(&mut app.session_nonce);
+            app.profiles = ["watched", "other"]
+                .map(|name| spacedeck_tui::ops::SyncRow {
+                    name: name.to_owned(),
+                    direction: "push".to_owned(),
+                    host_set: "@all".to_owned(),
+                })
+                .to_vec();
+            app.sync_state
+                .insert("watched".to_owned(), "watching".to_owned());
+            app.profile_cursor = 1;
+        }
+        "synthetic-token".clone_into(&mut runtime.saved_token.borrow_mut());
+        runtime.forget_token();
+        assert!(runtime.ops.borrow().is_none());
+        assert!(runtime.saved_token.borrow().is_empty());
+        assert!(app.borrow().watch_control_id.is_none());
+        assert!(app.borrow().watch_operation.is_none());
+        assert!(app.borrow().watch_lifecycle.is_none());
+        assert!(app.borrow().session_nonce.is_empty());
+        assert!(app.borrow().sync_state.is_empty());
+        assert_eq!(storage.get_item(TOKEN_KEY).unwrap(), None);
+        assert!(root.get_attribute(super::WATCH_CONTROL_ATTRIBUTE).is_none());
+        settle().await;
+        assert_eq!(source.stopped.borrow().len(), 1);
+        assert_eq!(source.stopped.borrow()[0].operation_id, "watch-operation");
+        assert!(app.borrow().status.contains("watch stop acknowledged"));
+        let mut terminal =
+            ratzilla::ratatui::Terminal::new(ratzilla::ratatui::backend::TestBackend::new(110, 20))
+                .unwrap();
+        terminal
+            .draw(|frame| spacedeck_tui::view::draw(frame, &app.borrow()))
+            .unwrap();
+        let frame = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(ratzilla::ratatui::buffer::Cell::symbol)
+            .collect::<String>();
+        assert!(frame.contains("watch stop acknowledged"), "{frame}");
+        assert!(!frame.contains("browser-watch-control"));
+        assert!(frame.contains("watched") && frame.contains("other"));
+        assert!(!frame.contains("watching"), "{frame}");
+        wasm_bindgen_test::console_log!("logout 110x20 frame: {}", frame);
+        runtime.forget_token();
+        settle().await;
+        assert_eq!(
+            source.stopped.borrow().len(),
+            1,
+            "repeated logout is idempotent"
+        );
+    }
+
+    #[wasm_bindgen_test]
+    async fn logout_watch_failure_and_gang_detach_remain_truthful() {
+        for detached in [false, true] {
+            let (source, _) = RecordingOps::new(None);
+            source.stop_error.set(!detached);
+            source.stop_detached.set(detached);
+            let (app, runtime) = watch_runtime(&source, true);
+            runtime.forget_token();
+            settle().await;
+            let app = app.borrow();
+            assert!(app.watch_control_id.is_none());
+            assert!(app.watch_lifecycle.is_none());
+            assert!(app.status.contains(if detached {
+                "jobs remain running"
+            } else {
+                "cleanup unconfirmed"
+            }));
+            assert!(!app.status.contains("watch stop acknowledged"));
+        }
+    }
+
+    #[wasm_bindgen_test]
+    async fn logout_stops_a_start_acknowledged_after_logout() {
+        let (source, _) = RecordingOps::new(None);
+        let (app, runtime) = watch_runtime(&source, false);
+        runtime.dispatch(Effect::WatchStart {
+            profile: "code".to_owned(),
+            on: None,
+            plan: true,
+        });
+        settle().await;
+        assert!(runtime.pending.borrow().watch.is_some());
+        let (send, receive) = futures::channel::oneshot::channel();
+        *source.start_release.borrow_mut() = Some(receive);
+        runtime.key(Key::Char('y'));
+        settle().await;
+        assert_eq!(source.starts.borrow().len(), 2);
+        assert!(!source.starts.borrow()[1].plan_only);
+        runtime.forget_token();
+        assert!(app.borrow().watch_control_id.is_none());
+        send.send(()).unwrap();
+        settle().await;
+        assert_eq!(source.stopped.borrow().len(), 1);
+        assert_eq!(source.stopped.borrow()[0].operation_id, "late-watch");
+        assert!(app.borrow().watch_operation.is_none());
+        assert!(app.borrow().watch_control_id.is_none());
+        assert!(!app.borrow().busy);
+        assert!(runtime.ops.borrow().is_none());
+    }
+
+    #[wasm_bindgen_test]
+    async fn logout_before_a_start_is_polled_sends_no_request() {
+        let (source, _) = RecordingOps::new(None);
+        let (_, runtime) = watch_runtime(&source, false);
+        runtime.dispatch(Effect::WatchStart {
+            profile: "code".to_owned(),
+            on: None,
+            plan: true,
+        });
+        runtime.forget_token();
+        settle().await;
+        assert!(source.starts.borrow().is_empty());
+        assert!(source.stopped.borrow().is_empty());
+    }
+
+    #[wasm_bindgen_test]
+    async fn watch_cleanup_timeout_drops_credentials_and_late_replies_are_fenced() {
+        let (source, _) = RecordingOps::new(None);
+        let (app, runtime) = tokenless_runtime();
+        let request = WatchControlRequest::new(
+            "watch",
+            spacedeck_tui::ops::WatchControlId::new("browser-test-control").unwrap(),
+        )
+        .unwrap();
+        let (send, receive) = futures::channel::oneshot::channel();
+        *source.stop_release.borrow_mut() = Some(receive);
+        let ops: Rc<dyn FleetOps> = source.clone();
+        runtime.cleanup_watch(ops, request.clone(), 1);
+        settle().await;
+        assert!(
+            send.is_canceled(),
+            "timed-out cleanup must drop the authenticated operation"
+        );
+        assert!(app.borrow().status.contains("cleanup unconfirmed"));
+
+        let (send, receive) = futures::channel::oneshot::channel();
+        *source.stop_release.borrow_mut() = Some(receive);
+        let ops: Rc<dyn FleetOps> = source.clone();
+        runtime.cleanup_watch(ops.clone(), request, 5000);
+        settle().await;
+        runtime.replace_source(Some(ops));
+        "new connection".clone_into(&mut app.borrow_mut().status);
+        send.send(()).unwrap();
+        settle().await;
+        assert_eq!(app.borrow().status, "new connection");
+        assert!(app.borrow().watch_control_id.is_none());
     }
 
     #[wasm_bindgen_test]
@@ -5071,53 +5478,63 @@ mod tests {
                 frame.render_widget(Paragraph::new(label), frame.area());
             }
         };
-        assert!(paint(
-            &mut terminal,
-            Some(&mut throttle),
-            0.0,
-            false,
-            text("fleet")
-        )
-        .unwrap());
+        assert!(
+            paint(
+                &mut terminal,
+                Some(&mut throttle),
+                0.0,
+                false,
+                text("fleet")
+            )
+            .unwrap()
+        );
         // One animation frame later. Returning early from inside `draw` used
         // to hand the backend an empty frame, which blanked every cell.
-        assert!(!paint(
-            &mut terminal,
-            Some(&mut throttle),
-            16.0,
-            false,
-            text("other")
-        )
-        .unwrap());
+        assert!(
+            !paint(
+                &mut terminal,
+                Some(&mut throttle),
+                16.0,
+                false,
+                text("other")
+            )
+            .unwrap()
+        );
         terminal.backend().assert_buffer_lines(["fleet       "]);
         // A layout change paints at once; the next admitted frame paints too.
-        assert!(paint(
-            &mut terminal,
-            Some(&mut throttle),
-            32.0,
-            true,
-            text("resized")
-        )
-        .unwrap());
+        assert!(
+            paint(
+                &mut terminal,
+                Some(&mut throttle),
+                32.0,
+                true,
+                text("resized")
+            )
+            .unwrap()
+        );
         terminal.backend().assert_buffer_lines(["resized     "]);
-        assert!(paint(
-            &mut terminal,
-            Some(&mut throttle),
-            EINK_REPAINT_MS,
-            false,
-            text("later")
-        )
-        .unwrap());
+        assert!(
+            paint(
+                &mut terminal,
+                Some(&mut throttle),
+                EINK_REPAINT_MS,
+                false,
+                text("later")
+            )
+            .unwrap()
+        );
         terminal.backend().assert_buffer_lines(["later       "]);
         // Without the e-ink mode every frame is drawn.
-        assert!(paint(
-            &mut terminal,
-            None,
-            EINK_REPAINT_MS + 1.0,
-            false,
-            text("dark")
-        )
-        .unwrap());
+        assert!(
+            paint(
+                &mut terminal,
+                None,
+                EINK_REPAINT_MS + 1.0,
+                false,
+                text("dark")
+            )
+            .unwrap()
+        );
     }
 
     #[wasm_bindgen_test]
@@ -5152,12 +5569,14 @@ mod tests {
         let _ = fresh_storage();
         set_query("?token=");
         assert!(page_credentials().token.is_empty());
-        assert!(web_sys::window()
-            .expect("a window")
-            .location()
-            .search()
-            .unwrap_or_default()
-            .is_empty());
+        assert!(
+            web_sys::window()
+                .expect("a window")
+                .location()
+                .search()
+                .unwrap_or_default()
+                .is_empty()
+        );
         set_query("");
     }
 
@@ -5509,8 +5928,8 @@ mod tests {
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod parsing_tests {
     use super::{
-        api_base, cells_in, decode_query_component, query_value, wake_request, without_token,
-        PendingPlans, SelectionSnapshot,
+        PendingPlans, SelectionSnapshot, api_base, cells_in, decode_query_component, query_value,
+        wake_request, without_token,
     };
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -5630,9 +6049,9 @@ mod parsing_tests {
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod executor_tests {
     use super::{
-        browser_manifest, request_kind, take_cancel_plan, take_resume_plan, take_run_plan,
-        take_submit_plan, take_wake_plan, take_watch_plan, BrowserAnswer, EinkThrottle,
-        PendingPlan, PendingPlans, RequestBook, RequestSlot, SelectionSnapshot,
+        BrowserAnswer, EinkThrottle, PendingPlan, PendingPlans, RequestBook, RequestSlot,
+        SelectionSnapshot, browser_manifest, request_kind, take_cancel_plan, take_resume_plan,
+        take_run_plan, take_submit_plan, take_wake_plan, take_watch_plan,
     };
     use spacedeck_tui::app::Overlay;
     use spacedeck_tui::ops::{
@@ -5729,10 +6148,12 @@ mod executor_tests {
         let shared = app
             .borrow_mut()
             .begin_request(spacedeck_tui::app::RequestKind::Action, true);
-        assert!(runtime
-            .book
-            .borrow_mut()
-            .attach_shared(&ticket, shared.clone()));
+        assert!(
+            runtime
+                .book
+                .borrow_mut()
+                .attach_shared(&ticket, shared.clone())
+        );
         ticket.shared = Some(shared);
         app.borrow_mut().run_env = "TOKEN=new".to_owned();
 
@@ -5778,10 +6199,12 @@ mod executor_tests {
         let shared = app
             .borrow_mut()
             .begin_request(spacedeck_tui::app::RequestKind::Action, true);
-        assert!(runtime
-            .book
-            .borrow_mut()
-            .attach_shared(&ticket, shared.clone()));
+        assert!(
+            runtime
+                .book
+                .borrow_mut()
+                .attach_shared(&ticket, shared.clone())
+        );
         ticket.shared = Some(shared);
 
         app.borrow_mut().input = Some(spacedeck_tui::app::Input {
@@ -5849,10 +6272,12 @@ mod executor_tests {
         let shared = app
             .borrow_mut()
             .begin_request(spacedeck_tui::app::RequestKind::Action, true);
-        assert!(runtime
-            .book
-            .borrow_mut()
-            .attach_shared(&ticket, shared.clone()));
+        assert!(
+            runtime
+                .book
+                .borrow_mut()
+                .attach_shared(&ticket, shared.clone())
+        );
         ticket.shared = Some(shared);
 
         app.borrow_mut().view = View::Jobs;
@@ -5897,10 +6322,12 @@ mod executor_tests {
         let shared = app
             .borrow_mut()
             .begin_request(spacedeck_tui::app::RequestKind::Action, true);
-        assert!(runtime
-            .book
-            .borrow_mut()
-            .attach_shared(&ticket, shared.clone()));
+        assert!(
+            runtime
+                .book
+                .borrow_mut()
+                .attach_shared(&ticket, shared.clone())
+        );
         ticket.shared = Some(shared);
 
         app.borrow_mut().input = Some(spacedeck_tui::app::Input {
@@ -5983,14 +6410,17 @@ mod executor_tests {
         assert!(app.pending_plan.is_none());
         assert!(app.confirmation.is_none());
         let book = runtime.book.borrow();
-        assert!(!book
-            .deferred
-            .values()
-            .any(|effect| matches!(effect, Effect::Submit { .. })));
-        assert!(book
-            .deferred
-            .values()
-            .any(|effect| matches!(effect, Effect::RefreshJobs)));
+        assert!(
+            !book
+                .deferred
+                .values()
+                .any(|effect| matches!(effect, Effect::Submit { .. }))
+        );
+        assert!(
+            book.deferred
+                .values()
+                .any(|effect| matches!(effect, Effect::RefreshJobs))
+        );
         assert!(runtime.pending.borrow().submit.is_none());
     }
 
@@ -6263,11 +6693,13 @@ mod executor_tests {
             .expect("the shared request remains fenced");
         assert_eq!(shared.id, shared_id);
         assert_eq!(shared.selection_generation, shared_generation);
-        assert!(shared
-            .selection
-            .run_form
-            .as_ref()
-            .is_some_and(|form| { form.2.is_empty() && form.3.is_empty() }));
+        assert!(
+            shared
+                .selection
+                .run_form
+                .as_ref()
+                .is_some_and(|form| { form.2.is_empty() && form.3.is_empty() })
+        );
         assert!(shared.selection.input.is_none());
     }
 
@@ -6484,16 +6916,18 @@ mod executor_tests {
             }),
             ..PendingPlans::default()
         }));
-        assert!(take_run_plan(
-            &pending,
-            "@all",
-            &["true".to_owned()],
-            None,
-            &[],
-            "plan-token",
-            &selection,
-        )
-        .is_ok());
+        assert!(
+            take_run_plan(
+                &pending,
+                "@all",
+                &["true".to_owned()],
+                None,
+                &[],
+                "plan-token",
+                &selection,
+            )
+            .is_ok()
+        );
 
         let changed = PendingPlans {
             run: Some(PendingPlan::Run {

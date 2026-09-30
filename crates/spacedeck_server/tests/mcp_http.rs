@@ -10,6 +10,7 @@
 #![cfg(all(feature = "mcp-http", feature = "http"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use rmcp::ClientServiceExt as _;
 use rmcp::model::{
     CacheScope, CallToolRequestParams, ClientCapabilities, ClientInfo, Implementation,
     PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams, ResultType,
@@ -17,17 +18,18 @@ use rmcp::model::{
 };
 use rmcp::service::ClientLifecycleMode;
 use rmcp::transport::StreamableHttpClientTransport;
-use rmcp::ClientServiceExt as _;
+use spacedeck::Inventory;
 use spacedeck::audit::AuditLog;
 use spacedeck::plan::PlanStore;
 use spacedeck::ssh::SshTransport;
 use spacedeck::transport::{BoxFuture, ExecOutcome, Transport, TransportError};
-use spacedeck::Inventory;
 use spacedeck_server::Spacedeck;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const TOKEN: &str = "correct-horse-battery-staple";
+const OVERFLOW_STDOUT_BYTES: usize = 8 * 1024 * 1024;
+const OVERFLOW_MARKER: &str = "spacedeck: output passed 8388608 bytes and was truncated\n";
 
 #[derive(Clone)]
 struct CountingTransport {
@@ -48,6 +50,26 @@ impl Transport for CountingTransport {
                 stdout: String::new(),
                 stderr: String::new(),
                 truncated: false,
+            })
+        })
+    }
+}
+
+struct OverflowTransport;
+
+impl Transport for OverflowTransport {
+    fn exec<'a>(
+        &'a self,
+        _host: &'a spacedeck::Host,
+        _command: &'a str,
+        _stdin: Option<&'a [u8]>,
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        Box::pin(async {
+            Ok(ExecOutcome {
+                exit: Some(0),
+                stdout: "X".repeat(OVERFLOW_STDOUT_BYTES),
+                stderr: String::new(),
+                truncated: true,
             })
         })
     }
@@ -269,6 +291,111 @@ async fn a_wide_run_over_http_is_answered_with_a_plan_and_recorded_as_one() {
     assert_eq!(record["client"]["name"], "rmcp", "{record}");
 
     server.abort();
+}
+
+#[tokio::test]
+async fn mcp_http_json_terminal_response_preserves_eight_mib_run_output() {
+    let (config, inventory) = Inventory::from_toml(INVENTORY).unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "spacedeck-mcp-http-json-overflow-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let deck = Spacedeck::new_with_transport(
+        config,
+        inventory,
+        Arc::new(OverflowTransport),
+        PlanStore::at(dir.clone()),
+        None,
+        None,
+        None,
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bound = listener.local_addr().unwrap();
+    let router = spacedeck_server::http::router(deck, TOKEN.to_owned());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let uri = format!("http://{bound}/mcp");
+
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let client = connect(&uri, Some(TOKEN))
+            .await
+            .map_err(|error| format!("handshake failed: {error}"))?;
+        let result = async {
+            let mut arguments = serde_json::Map::new();
+            arguments.insert("hosts".to_owned(), serde_json::json!("h1"));
+            arguments.insert("command".to_owned(), serde_json::json!(["true"]));
+            let answer = client
+                .call_tool(CallToolRequestParams::new("run").with_arguments(arguments))
+                .await
+                .map_err(|error| format!("8 MiB run failed: {error}"))?;
+            if answer.is_error != Some(false) {
+                return Err(format!(
+                    "8 MiB run was marked as an error: {:?}",
+                    answer.is_error
+                ));
+            }
+            let structured = answer
+                .structured_content
+                .as_ref()
+                .ok_or_else(|| "8 MiB run omitted structured content".to_owned())?;
+            let expected = serde_json::json!({
+                "schema": "spacedeck/v1",
+                "ok": true,
+                "folded": [{
+                    "hosts": "h1",
+                    "status": "ok",
+                    "exit": 0,
+                    "stdout": "X".repeat(OVERFLOW_STDOUT_BYTES),
+                    "stderr": OVERFLOW_MARKER,
+                }],
+                "summary": {
+                    "total": 1,
+                    "ok": 1,
+                    "failed": 0,
+                    "unreachable": 0,
+                },
+            });
+            if structured != &expected {
+                return Err(
+                    "structured 8 MiB run answer differed from the exact contract".to_owned(),
+                );
+            }
+
+            let text = answer
+                .content
+                .first()
+                .and_then(|content| content.as_text())
+                .map(|content| content.text.as_str())
+                .ok_or_else(|| "8 MiB run omitted its text JSON content".to_owned())?;
+            let text_value: serde_json::Value = serde_json::from_str(text)
+                .map_err(|error| format!("8 MiB text content was not JSON: {error}"))?;
+            if text_value != *structured {
+                return Err("full text JSON differed from structured content".to_owned());
+            }
+            let tools = client
+                .list_tools(None)
+                .await
+                .map_err(|error| format!("catalog request after 8 MiB run failed: {error}"))?;
+            if !tools.tools.iter().any(|tool| tool.name == "run") {
+                return Err("catalog request after 8 MiB run omitted run".to_owned());
+            }
+            Ok(())
+        }
+        .await;
+        client.cancel().await.ok();
+        result
+    })
+    .await;
+
+    server.abort();
+    let _ = server.await;
+    let _ = std::fs::remove_dir_all(&dir);
+    outcome
+        .expect("MCP HTTP 8 MiB regression exceeded 30 seconds")
+        .expect("MCP HTTP 8 MiB regression failed");
 }
 
 #[tokio::test]

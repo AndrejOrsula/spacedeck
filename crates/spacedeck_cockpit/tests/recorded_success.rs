@@ -27,10 +27,10 @@ mod gpu_memory;
 #[path = "../../spacedeck_tui/tests/support/gpu_recovery.rs"]
 mod gpu_recovery;
 
+use ratzilla::DomBackend;
 use ratzilla::ratatui::backend::Backend;
 use ratzilla::ratatui::layout::{Rect, Size};
 use ratzilla::ratatui::{Terminal, TerminalOptions, Viewport};
-use ratzilla::DomBackend;
 use spacedeck_tui::App;
 use wasm_bindgen_test::wasm_bindgen_test;
 
@@ -126,12 +126,14 @@ fn render_dom_sized(name: &str, app: &App, width: u16, height: u16) -> String {
         host.rows(height)
     }; // Drop the backend and its resize listener before removing the host.
     drop(host);
-    assert!(web_sys::window()
-        .unwrap()
-        .document()
-        .unwrap()
-        .get_element_by_id(&id)
-        .is_none());
+    assert!(
+        web_sys::window()
+            .unwrap()
+            .document()
+            .unwrap()
+            .get_element_by_id(&id)
+            .is_none()
+    );
     rows
 }
 

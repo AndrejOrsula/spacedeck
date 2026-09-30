@@ -21,6 +21,10 @@ use serde_json::Value;
 static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 
 const CHILD_TIMEOUT: Duration = Duration::from_secs(10);
+const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(5);
+const HELPER_QUIESCENCE_TIMEOUT: Duration = Duration::from_secs(8);
+const PROMPT_CANCEL_TIMEOUT: Duration = Duration::from_secs(1);
+const SLOW_HELPER: Duration = Duration::from_secs(3);
 const MAX_CHILD_OUTPUT: usize = 64 * 1024;
 
 struct Sentinel {
@@ -33,6 +37,15 @@ struct Spawned {
     child: Child,
     stdout_path: PathBuf,
     stderr_path: PathBuf,
+}
+
+impl Drop for Spawned {
+    fn drop(&mut self) {
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let _ = self.child.kill();
+        }
+        let _ = self.child.wait();
+    }
 }
 
 struct Fixture {
@@ -48,6 +61,7 @@ struct Fixture {
     config: PathBuf,
     mode: PathBuf,
     calls: PathBuf,
+    helpers: PathBuf,
     sentinels: Vec<Sentinel>,
 }
 
@@ -75,12 +89,14 @@ impl Fixture {
         let bin = private_dir(&root.join("bin"));
         let mode = root.join("mode");
         let calls = root.join("tool-calls");
+        let helpers = root.join("tool-helpers");
         private_file(&mode, b"empty\n");
         private_file(&calls, b"");
+        private_file(&helpers, b"");
 
         let sentinel_specs = make_sentinels(&home, &state, &target_state);
 
-        install_fake_tools(&bin, &mode, &calls);
+        install_fake_tools(&bin, &mode, &calls, &helpers);
 
         let machine_id = std::fs::read_to_string("/etc/machine-id")
             .expect("machine-id")
@@ -131,6 +147,7 @@ namespace = "session-peek-test"
             config,
             mode,
             calls,
+            helpers,
             sentinels: sentinel_specs,
         }
     }
@@ -219,6 +236,15 @@ namespace = "session-peek-test"
         std::fs::write(&self.mode, format!("{mode}\n")).expect("write fake mode");
     }
 
+    fn spawn_watch(&self, mode: &str) -> Spawned {
+        self.set_mode(mode);
+        self.spawn_owned(&[
+            "--json".to_owned(),
+            "watch-session".to_owned(),
+            "local/peek-session".to_owned(),
+        ])
+    }
+
     fn tool_calls(&self) -> Vec<String> {
         std::fs::read_to_string(&self.calls)
             .expect("read fake tool calls")
@@ -242,38 +268,191 @@ namespace = "session-peek-test"
                 & 0o777;
             assert_eq!(mode, sentinel.mode, "{}", sentinel.path.display());
         }
-        assert!(self
-            .tmp
-            .read_dir()
-            .expect("read private tmp")
-            .next()
-            .is_none());
+    }
+
+    fn assert_tmp_empty(&self) {
+        assert!(
+            self.tmp
+                .read_dir()
+                .expect("read private tmp")
+                .next()
+                .is_none()
+        );
+    }
+
+    fn wait_for_helper_ready(&self, phase: &str) {
+        let deadline = Instant::now() + INTERRUPT_TIMEOUT;
+        loop {
+            let ready = self.helper_lines().into_iter().any(|line| {
+                let mut fields = line.split_whitespace();
+                fields.next() == Some("ready")
+                    && fields.next().is_some()
+                    && fields.next() == Some(phase)
+            });
+            if ready {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "fake helper did not become ready for {phase:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn wait_for_json_type(spawned: &Spawned, kind: &str) {
+        let deadline = Instant::now() + INTERRUPT_TIMEOUT;
+        loop {
+            let body = std::fs::read(&spawned.stdout_path).expect("read child stdout");
+            let text = String::from_utf8_lossy(&body);
+            if text.lines().any(|line| {
+                serde_json::from_str::<Value>(line)
+                    .ok()
+                    .is_some_and(|value| value["type"] == kind)
+            }) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "watch did not emit JSON event type {kind:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn interrupt_and_capture(&self, spawned: &mut Spawned) -> (Output, Duration) {
+        let pid = spawned.child.id().to_string();
+        let signal = Command::new("/bin/kill")
+            .args(["-INT", &pid])
+            .status()
+            .expect("send SIGINT to watch");
+        assert!(signal.success(), "SIGINT was not delivered to {pid}");
+
+        let started = Instant::now();
+        let status = Self::wait_for_status(spawned);
+        let elapsed = started.elapsed();
+        self.wait_for_helpers();
+        (finish_captured(status, spawned), elapsed)
+    }
+
+    fn wait_for_status(spawned: &mut Spawned) -> ExitStatus {
+        let deadline = Instant::now() + INTERRUPT_TIMEOUT;
+        loop {
+            match spawned.child.try_wait() {
+                Ok(Some(status)) => return status,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Ok(None) => {
+                    terminate(spawned);
+                    panic!("interrupted watch did not exit within {INTERRUPT_TIMEOUT:?}");
+                }
+                Err(error) => {
+                    terminate(spawned);
+                    panic!("could not poll interrupted watch: {error}");
+                }
+            }
+        }
+    }
+
+    fn wait_for_helpers(&self) {
+        let deadline = Instant::now() + HELPER_QUIESCENCE_TIMEOUT;
+        loop {
+            let (started, done): (Vec<u32>, Vec<u32>) = self
+                .helper_lines()
+                .into_iter()
+                .filter_map(|line| {
+                    let mut fields = line.split_whitespace();
+                    let is_start = match fields.next()? {
+                        "start" => true,
+                        "done" => false,
+                        _ => return None,
+                    };
+                    let pid = fields.next()?.parse().ok()?;
+                    Some((is_start, pid))
+                })
+                .fold(
+                    (Vec::new(), Vec::new()),
+                    |(mut started, mut done), (is_start, pid)| {
+                        if is_start {
+                            started.push(pid);
+                        } else {
+                            done.push(pid);
+                        }
+                        (started, done)
+                    },
+                );
+            let finished = !started.is_empty()
+                && started.iter().all(|pid| done.contains(pid))
+                && started
+                    .iter()
+                    .all(|pid| !std::path::Path::new(&format!("/proc/{pid}")).exists());
+            if finished {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "owned fake helper did not become quiescent: {}",
+                self.helpers.display()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn helper_lines(&self) -> Vec<String> {
+        std::fs::read_to_string(&self.helpers)
+            .expect("read fake helper markers")
+            .lines()
+            .map(str::to_owned)
+            .collect()
     }
 }
 
-fn install_fake_tools(bin: &Path, mode: &Path, calls: &Path) {
+fn install_fake_tools(bin: &Path, mode: &Path, calls: &Path, helpers: &Path) {
     let mode_q = shell_quote(mode);
     let calls_q = shell_quote(calls);
+    let helpers_q = shell_quote(helpers);
+    let slow_seconds = SLOW_HELPER.as_secs();
     write_executable(
         &bin.join("zellij"),
         &format!(
             r#"#!/bin/sh
 printf 'zellij %s\n' "$*" >> {calls_q}
+printf 'start %s %s\n' "$$" "$*" >> {helpers_q}
+finish() {{
+    printf 'done %s\n' "$$" >> {helpers_q}
+}}
 mode=$(cat {mode_q}) || exit 97
 if [ "$1" = list-sessions ]; then
+    if [ "$mode" = slow-locate ]; then
+        printf 'ready %s slow-locate\n' "$$" >> {helpers_q}
+        sleep {slow_seconds}
+    fi
+    finish
     printf '%s\n' 'peek-session [Created 1s ago]'
     exit 0
 fi
 if [ "$1" = --session ] && [ "$3" = action ] && [ "$4" = list-clients ]; then
+    finish
     printf '%s\n' clients
     exit 0
 fi
 if [ "$1" = --session ] && [ "$3" = action ] && [ "$4" = dump-screen ]; then
     dumps=$(grep -c 'dump-screen' {calls_q} 2>/dev/null || true)
+    if [ "$mode" = slow-first-read ]; then
+        printf 'ready %s slow-first-read\n' "$$" >> {helpers_q}
+        sleep {slow_seconds}
+    fi
+    if [ "$mode" = slow-later-read ] && [ "$dumps" -gt 1 ]; then
+        printf 'ready %s slow-later-read\n' "$$" >> {helpers_q}
+        sleep {slow_seconds}
+    fi
     if [ "$mode" = dump-fail ]; then
+        finish
         exit 42
     fi
     if [ "$mode" = pane-then-error ] && [ "$dumps" -gt 1 ]; then
+        finish
         exit 42
     fi
     if [ "$5" = --path ]; then
@@ -286,8 +465,10 @@ if [ "$1" = --session ] && [ "$3" = action ] && [ "$4" = dump-screen ]; then
     else
         printf '%s\n' pane-body > "$path"
     fi
+    finish
     exit 0
 fi
+finish
 exit 127
 "#
         ),
@@ -394,6 +575,7 @@ fn cli_peek_public_dispatch_preserves_v1_empty_event_and_classifies_failures() {
     assert_eq!(missing.status.code(), Some(2), "{missing:?}");
     assert_peek_error(&missing, "not_found", "local", Some(false));
     fixture.assert_sentinels_unchanged();
+    fixture.assert_tmp_empty();
 }
 
 #[test]
@@ -411,6 +593,30 @@ fn cli_peek_rejects_invalid_session_before_listing_or_pane_request() {
         "invalid session reached a tool"
     );
     fixture.assert_sentinels_unchanged();
+    fixture.assert_tmp_empty();
+}
+
+#[test]
+fn cli_watch_session_lookup_failure_retains_dispatch_envelope() {
+    let fixture = Fixture::new();
+    let output = fixture.run(&["--json", "watch-session", "local/missing-session"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let lines = json_lines(&output);
+    assert_eq!(lines.len(), 1, "{output:?}");
+    assert_eq!(lines[0]["command"], "watch-session");
+    assert_eq!(lines[0]["ok"], false);
+    assert_eq!(lines[0]["code"], "not_found");
+    assert_eq!(lines[0]["host"], "local");
+    assert_eq!(lines[0]["retryable"], false);
+    assert!(lines[0].get("type").is_none());
+    assert!(
+        fixture
+            .tool_calls()
+            .iter()
+            .all(|call| !call.contains("dump-screen"))
+    );
+    fixture.assert_sentinels_unchanged();
+    fixture.assert_tmp_empty();
 }
 
 #[test]
@@ -425,6 +631,7 @@ fn cli_watch_session_first_read_failures_close_once_with_typed_metadata() {
         assert_eq!(lines.len(), 1, "{mode}: expected one closing record");
         assert_watch_error(&lines);
         fixture.assert_sentinels_unchanged();
+        fixture.assert_tmp_empty();
     }
 }
 
@@ -465,7 +672,81 @@ fn cli_watch_session_pane_then_error_closes_once_without_an_envelope() {
         let expected_dump_calls = if mode == "pane-then-error" { 3 } else { 2 };
         assert_eq!(dump_calls, expected_dump_calls, "{mode}: continued reading");
         fixture.assert_sentinels_unchanged();
+        fixture.assert_tmp_empty();
     }
+}
+
+#[test]
+fn cli_watch_session_ctrl_c_during_lookup_emits_one_cancelled_summary() {
+    let fixture = Fixture::new();
+    let mut spawned = fixture.spawn_watch("slow-locate");
+    fixture.wait_for_helper_ready("slow-locate");
+
+    let (output, elapsed) = fixture.interrupt_and_capture(&mut spawned);
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
+    assert!(
+        elapsed < PROMPT_CANCEL_TIMEOUT,
+        "lookup cancellation waited for the fake helper: {elapsed:?}"
+    );
+    assert_cancelled_watch(&output, 0);
+    fixture.assert_sentinels_unchanged();
+}
+
+#[test]
+fn cli_watch_session_ctrl_c_during_first_read_emits_one_cancelled_summary() {
+    let fixture = Fixture::new();
+    let mut spawned = fixture.spawn_watch("slow-first-read");
+    fixture.wait_for_helper_ready("slow-first-read");
+
+    let (output, elapsed) = fixture.interrupt_and_capture(&mut spawned);
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
+    assert!(
+        elapsed < PROMPT_CANCEL_TIMEOUT,
+        "first-read cancellation waited for the fake helper: {elapsed:?}"
+    );
+    assert_cancelled_watch(&output, 0);
+    fixture.assert_sentinels_unchanged();
+}
+
+#[test]
+fn cli_watch_session_ctrl_c_during_later_read_emits_one_cancelled_summary() {
+    let fixture = Fixture::new();
+    let mut spawned = fixture.spawn_watch("slow-later-read");
+    fixture.wait_for_helper_ready("slow-later-read");
+
+    let (output, elapsed) = fixture.interrupt_and_capture(&mut spawned);
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
+    assert!(
+        elapsed < PROMPT_CANCEL_TIMEOUT,
+        "later-read cancellation waited for the fake helper: {elapsed:?}"
+    );
+    assert_cancelled_watch(&output, 1);
+    fixture.assert_sentinels_unchanged();
+}
+
+#[test]
+fn cli_watch_session_ctrl_c_during_idle_emits_one_cancelled_summary() {
+    let fixture = Fixture::new();
+    let mut spawned = fixture.spawn_watch("empty");
+    Fixture::wait_for_json_type(&spawned, "pane");
+
+    let (output, elapsed) = fixture.interrupt_and_capture(&mut spawned);
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
+    assert!(
+        elapsed < PROMPT_CANCEL_TIMEOUT,
+        "idle cancellation was not prompt: {elapsed:?}"
+    );
+    assert_cancelled_watch(&output, 1);
+    fixture.assert_sentinels_unchanged();
+    assert_eq!(
+        fixture
+            .tool_calls()
+            .iter()
+            .filter(|call| call.contains("dump-screen"))
+            .count(),
+        1,
+        "idle cancellation allowed another pane read"
+    );
 }
 
 fn assert_watch_error(lines: &[Value]) {
@@ -480,6 +761,31 @@ fn assert_watch_error(lines: &[Value]) {
     assert!(summary.get("summary").is_none());
     assert!(summary.get("command").is_none());
     assert!(summary.get("results").is_none());
+}
+
+fn assert_cancelled_watch(output: &Output, pane_count: usize) {
+    let lines = json_lines(output);
+    assert_eq!(lines.len(), pane_count + 1, "{output:?}");
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line["type"] == "summary")
+            .count(),
+        1,
+        "watch emitted more than one summary: {lines:?}"
+    );
+    for pane in &lines[..pane_count] {
+        assert_eq!(pane["type"], "pane");
+    }
+    let summary = &lines[pane_count];
+    assert_eq!(summary["schema"], "spacedeck/v1");
+    assert_eq!(summary["type"], "summary");
+    assert_eq!(summary["ok"], false);
+    assert_eq!(summary["summary"]["total"], 1);
+    assert_eq!(summary["summary"]["cancelled"], 1);
+    for field in ["error", "code", "host", "retryable", "command", "results"] {
+        assert!(summary.get(field).is_none(), "cancellation gained {field}");
+    }
 }
 
 fn assert_peek_error(output: &Output, code: &str, host: &str, retryable: Option<bool>) {

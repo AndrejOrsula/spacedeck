@@ -115,11 +115,13 @@ fn lease_response() -> serde_json::Value {
 #[tokio::test]
 async fn query_only_requests_read_only_action() {
     let transport = Recording::answer(&response());
-    assert!(workflow::query(&transport, &host())
-        .await
-        .unwrap()
-        .lease
-        .is_none());
+    assert!(
+        workflow::query(&transport, &host())
+            .await
+            .unwrap()
+            .lease
+            .is_none()
+    );
     let calls = transport.calls.lock().unwrap();
     assert_eq!(calls.len(), 1);
     let request: serde_json::Value = serde_json::from_slice(&calls[0].1).unwrap();
@@ -143,9 +145,11 @@ async fn private_acquisition_fingerprint_only_travels_on_stdin() {
     let request: serde_json::Value = serde_json::from_slice(&calls[0].1).unwrap();
     assert_eq!(request["token_digest"], input.token_digest);
     assert!(!format!("{input:?}").contains(&input.token_digest));
-    assert!(!serde_json::to_string(&context())
-        .unwrap()
-        .contains("token_digest"));
+    assert!(
+        !serde_json::to_string(&context())
+            .unwrap()
+            .contains("token_digest")
+    );
 }
 
 #[tokio::test]
@@ -160,14 +164,18 @@ async fn acquisition_requires_exact_returned_authority() {
         let mut body = lease_response();
         body["lease"][key] = json!("wrong");
         let transport = Recording::answer(&body);
-        assert!(workflow::acquire(&transport, &host(), &acquisition())
-            .await
-            .is_err());
+        assert!(
+            workflow::acquire(&transport, &host(), &acquisition())
+                .await
+                .is_err()
+        );
     }
     let transport = Recording::answer(&response());
-    assert!(workflow::acquire(&transport, &host(), &acquisition())
-        .await
-        .is_err());
+    assert!(
+        workflow::acquire(&transport, &host(), &acquisition())
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -199,22 +207,28 @@ async fn invalid_binding_and_ttl_refuse_before_transport() {
     let transport = Recording::answer(&response());
     let mut wrong = context();
     wrong.host = "another".into();
-    assert!(workflow::release(&transport, &host(), &wrong)
-        .await
-        .is_err());
+    assert!(
+        workflow::release(&transport, &host(), &wrong)
+            .await
+            .is_err()
+    );
     wrong = context();
     wrong.state_base = None;
     assert!(workflow::fence(&transport, &host(), &wrong).await.is_err());
     for seconds in [0, 29, 3601, u32::MAX] {
-        assert!(workflow::renew(&transport, &host(), &context(), seconds)
-            .await
-            .is_err());
+        assert!(
+            workflow::renew(&transport, &host(), &context(), seconds)
+                .await
+                .is_err()
+        );
     }
     let mut acquire = acquisition();
     acquire.source_digest = "not-a-digest".into();
-    assert!(workflow::acquire(&transport, &host(), &acquire)
-        .await
-        .is_err());
+    assert!(
+        workflow::acquire(&transport, &host(), &acquire)
+            .await
+            .is_err()
+    );
     assert!(transport.calls.lock().unwrap().is_empty());
 }
 
@@ -231,15 +245,19 @@ async fn unknown_or_ambiguous_stage_evidence_is_refused() {
     ] {
         let mut body = lease_response();
         body["lease"]["stages"] = stages;
-        assert!(workflow::query(&Recording::answer(&body), &host())
-            .await
-            .is_err());
+        assert!(
+            workflow::query(&Recording::answer(&body), &host())
+                .await
+                .is_err()
+        );
     }
     let mut body = lease_response();
     body["lease"]["state"] = json!("unknown");
-    assert!(workflow::query(&Recording::answer(&body), &host())
-        .await
-        .is_err());
+    assert!(
+        workflow::query(&Recording::answer(&body), &host())
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]

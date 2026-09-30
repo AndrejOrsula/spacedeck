@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::hostset::{expand_rangeset, HostCatalog, HostSetError};
+use crate::hostset::{HostCatalog, HostSetError, expand_rangeset};
 
 /// The tag that removes a host from `@all` and from every exec verb.
 ///
@@ -1175,16 +1175,18 @@ mod tests {
             requests
         });
         for (job, status) in [("sd-01A", "exited:0"), ("sd-01B", "killed")] {
-            assert!(fire_hook(
-                &argv,
-                &[
-                    ("job_id", job),
-                    ("host", "queue1"),
-                    ("tag", ""),
-                    ("status", status)
-                ],
-            )
-            .is_none());
+            assert!(
+                fire_hook(
+                    &argv,
+                    &[
+                        ("job_id", job),
+                        ("host", "queue1"),
+                        ("tag", ""),
+                        ("status", status)
+                    ],
+                )
+                .is_none()
+            );
         }
         let mut requests = reader.join().unwrap();
         requests.sort();
@@ -1538,11 +1540,13 @@ addr = "queue1"
         assert!(
             Inventory::from_toml(&format!("{authority}[hosts.a]\ntags = [\"no-exec\"]\n")).is_err()
         );
-        assert!(Inventory::from_toml(&format!(
-            "{}[hosts.a]\n",
-            authority.replace("fleet-one", "../other")
-        ))
-        .is_err());
+        assert!(
+            Inventory::from_toml(&format!(
+                "{}[hosts.a]\n",
+                authority.replace("fleet-one", "../other")
+            ))
+            .is_err()
+        );
     }
 
     #[test]

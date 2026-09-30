@@ -7,7 +7,7 @@ targets; operations probe the system tools they require.
 
 ## Install
 
-Public release is pending; build from source with Rust 1.90:
+Public release is pending; build from source with Rust 1.90 (edition 2024):
 
 ```console
 $ git clone git@github.com:AndrejOrsula/spacedeck.git
@@ -78,11 +78,6 @@ $ spacedeck completions fish
   [zellij layout](docs/zellij/cockpit.kdl) is user configuration.
 
 ## Status and documentation
-
-Core interfaces are implemented. The exact ARM client artifact, Android/Termux,
-macOS, WSL and real PWA/device installation still require their declared runtime
-acceptance. Commands run on ARM targets do not prove the packaged ARM client.
-Headless Firefox does not prove a phone or e-reader installation.
 
 - [Automation guide](docs/automation.md): machine output, retries and safety.
 - Generated references: [CLI](docs/reference/cli.md),

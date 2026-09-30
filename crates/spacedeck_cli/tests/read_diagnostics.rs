@@ -77,10 +77,12 @@ fn a_damaged_summary_is_an_error_while_a_missing_summary_is_empty() {
     assert!(!damaged.status.success());
     let error: serde_json::Value = serde_json::from_slice(&damaged.stdout).unwrap();
     assert_eq!(error["ok"], false);
-    assert!(error["error"]
-        .as_str()
-        .unwrap()
-        .contains("telemetry summary"));
+    assert!(
+        error["error"]
+            .as_str()
+            .unwrap()
+            .contains("telemetry summary")
+    );
 }
 
 #[test]

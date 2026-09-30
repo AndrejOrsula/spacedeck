@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use spacedeck_core::inventory::Host;
-use spacedeck_core::recovery::{probe, CapacityPolicy, GpuRecovery, RecoveryCard, RecoveryState};
+use spacedeck_core::recovery::{CapacityPolicy, GpuRecovery, RecoveryCard, RecoveryState, probe};
 use spacedeck_core::transport::{
     BoxFuture, ExecOutcome, LocalTransport, Transport, TransportError,
 };
@@ -216,18 +216,22 @@ async fn probe_selects_supported_fields_and_preserves_multi_card_unhealthy_fact(
         .iter()
         .filter_map(|call| decoded_script(call))
         .collect();
-    assert!(scripts
-        .iter()
-        .any(|script| script.contains("--help-query-gpu")));
+    assert!(
+        scripts
+            .iter()
+            .any(|script| script.contains("--help-query-gpu"))
+    );
     assert!(scripts.iter().any(|script| {
         script.contains(
             "--query-gpu=index,uuid,gpu_recovery_action,remapped_rows.pending,remapped_rows.failure,retired_pages.pending",
         )
     }));
-    assert!(scripts
-        .iter()
-        .filter(|script| script.contains("timeout -k 1 3 nvidia-smi"))
-        .all(|script| script.contains("timeout -k 1 3")));
+    assert!(
+        scripts
+            .iter()
+            .filter(|script| script.contains("timeout -k 1 3 nvidia-smi"))
+            .all(|script| script.contains("timeout -k 1 3"))
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -268,11 +272,13 @@ async fn control_bytes_in_identity_are_unknown_and_sanitized() {
     assert_eq!(recovery.state, RecoveryState::Unknown);
     assert_eq!(recovery.cards[0].id, "gpu-0");
     assert!(recovery.error.is_some());
-    assert!(recovery
-        .cards
-        .iter()
-        .flat_map(|card| std::iter::once(&card.id).chain(card.reasons.iter()))
-        .all(|value| value.chars().all(|character| !character.is_control())));
+    assert!(
+        recovery
+            .cards
+            .iter()
+            .flat_map(|card| std::iter::once(&card.id).chain(card.reasons.iter()))
+            .all(|value| value.chars().all(|character| !character.is_control()))
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -282,11 +288,13 @@ async fn old_query_syntax_uses_bounded_q_fallback() {
 
     assert_eq!(recovery.state, RecoveryState::Unhealthy);
     assert_eq!(recovery.cards[0].id, "GPU-fallback");
-    assert!(fixture
-        .calls()
-        .iter()
-        .filter_map(|call| decoded_script(call))
-        .any(|script| script.contains("timeout -k 1 3 nvidia-smi -q 2>/dev/null")));
+    assert!(
+        fixture
+            .calls()
+            .iter()
+            .filter_map(|call| decoded_script(call))
+            .any(|script| script.contains("timeout -k 1 3 nvidia-smi -q 2>/dev/null"))
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -313,10 +321,12 @@ async fn no_nvidia_is_unsupported_without_a_query() {
     let recovery = probe(&fixture.transport(), &host("cpu", 0, false)).await;
 
     assert_eq!(recovery, GpuRecovery::unsupported());
-    assert!(fixture
-        .calls()
-        .iter()
-        .all(|call| !call.contains("--query-gpu") && !call.contains(" -q")));
+    assert!(
+        fixture
+            .calls()
+            .iter()
+            .all(|call| !call.contains("--query-gpu") && !call.contains(" -q"))
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]

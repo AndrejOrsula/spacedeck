@@ -2627,10 +2627,10 @@ impl App {
         }
     }
 
-    /// Drops a terminal watch handle before a fresh plan mints a new control
-    /// identity. A completed or detached operation remains visible until the
-    /// operator asks for another one, but its credentials must never be reused.
-    fn clear_watch_state(&mut self) {
+    /// Clears a watch handle and its private control identity, for logout or
+    /// before a fresh plan. This does not request backend cleanup; the caller
+    /// must capture the handle and request that separately when needed.
+    pub fn clear_watch_state(&mut self) {
         self.watch_operation = None;
         self.watch_control_id = None;
         self.watch_kind = None;
@@ -4735,16 +4735,16 @@ impl App {
         {
             body.extend(capacity_policy_lines(policy));
         }
-        if let Some(sample) = sample {
-            if !sample.gpus.is_empty() {
-                body.push("latest Fleet sample".to_owned());
-                body.extend(
-                    sample
-                        .gpus
-                        .iter()
-                        .map(|gpu| format!("gpu{} memory  {}", gpu.index, format_gpu_memory(gpu))),
-                );
-            }
+        if let Some(sample) = sample
+            && !sample.gpus.is_empty()
+        {
+            body.push("latest Fleet sample".to_owned());
+            body.extend(
+                sample
+                    .gpus
+                    .iter()
+                    .map(|gpu| format!("gpu{} memory  {}", gpu.index, format_gpu_memory(gpu))),
+            );
         }
         body.extend(
             facts
@@ -5200,10 +5200,12 @@ mod tests {
                 .as_ref()
                 .expect("the last selection remains fenced"),
         ] {
-            assert!(selection
-                .run_form
-                .as_ref()
-                .is_some_and(|form| { form.2.is_empty() && form.3.is_empty() }));
+            assert!(
+                selection
+                    .run_form
+                    .as_ref()
+                    .is_some_and(|form| { form.2.is_empty() && form.3.is_empty() })
+            );
             assert!(selection.input.is_none());
         }
         assert_eq!(active.id, ticket.id);

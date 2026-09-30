@@ -11,25 +11,25 @@
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use http_body_util::BodyExt as _;
+use rmcp::ServiceExt as _;
 use rmcp::model::{
     CallToolRequestParams, ClientCapabilities, ClientInfo, Implementation, ProtocolVersion,
 };
-use rmcp::ServiceExt as _;
+use spacedeck::HostTransport;
+use spacedeck::Inventory;
 use spacedeck::audit::AuditLog;
 use spacedeck::plan::PlanStore;
 use spacedeck::ring::Ring;
 use spacedeck::ssh::{SshConfigFile, SshTransport};
 use spacedeck::token::TokenAuthority;
 use spacedeck::usage::UsageCounter;
-use spacedeck::HostTransport;
-use spacedeck::Inventory;
 use spacedeck_server::Spacedeck;
 use tower::ServiceExt as _;
 

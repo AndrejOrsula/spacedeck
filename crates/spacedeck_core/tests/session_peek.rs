@@ -10,13 +10,13 @@
 
 use std::fs;
 use std::io::Read;
-use std::os::unix::fs::{symlink, PermissionsExt as _};
+use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use spacedeck_core::session::{parse_peek, peek_script, Backend, SessionError};
+use spacedeck_core::session::{Backend, SessionError, parse_peek, peek_script};
 
 const EXPECTED_SESSION: &str = "fixture session";
 const MAX_OUTPUT: usize = 64 * 1024;

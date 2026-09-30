@@ -284,12 +284,11 @@ pub fn list_script() -> String {
 pub fn parse_list(stdout: &str, fallback_now: u64) -> Vec<Session> {
     let mut now = fallback_now;
     for line in stdout.lines() {
-        if let Some(rest) = line.strip_prefix("now\t") {
-            if let Ok(parsed) = rest.trim().parse::<u64>() {
-                if parsed > 0 {
-                    now = parsed;
-                }
-            }
+        if let Some(rest) = line.strip_prefix("now\t")
+            && let Ok(parsed) = rest.trim().parse::<u64>()
+            && parsed > 0
+        {
+            now = parsed;
         }
     }
 
@@ -319,13 +318,13 @@ pub fn parse_list(stdout: &str, fallback_now: u64) -> Vec<Session> {
             if let Some(session) = parse_tmux_line(rest) {
                 out.push(session);
             }
-        } else if let Some(rest) = line.strip_prefix("zellij\t") {
-            if let Some(mut session) = parse_zellij_line(rest, now) {
-                if let Some(count) = clients.get(session.name.as_str()) {
-                    session.attached = *count > 0;
-                }
-                out.push(session);
+        } else if let Some(rest) = line.strip_prefix("zellij\t")
+            && let Some(mut session) = parse_zellij_line(rest, now)
+        {
+            if let Some(count) = clients.get(session.name.as_str()) {
+                session.attached = *count > 0;
             }
+            out.push(session);
         }
     }
     out.sort_by(|a, b| (a.backend, &a.name).cmp(&(b.backend, &b.name)));

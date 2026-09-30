@@ -11,12 +11,12 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt as _;
+use spacedeck::Inventory;
 use spacedeck::audit::{AuditEntry, AuditLog, Face};
 use spacedeck::plan::PlanStore;
 use spacedeck::ssh::SshTransport;
-use spacedeck::Inventory;
-use spacedeck_server::http::router;
 use spacedeck_server::Spacedeck;
+use spacedeck_server::http::router;
 use tower::ServiceExt as _;
 
 const TOKEN: &str = "correct-horse-battery-staple";

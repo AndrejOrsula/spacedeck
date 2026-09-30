@@ -175,7 +175,7 @@ async fn one_listing_answers_for_every_face() {
     // the hosts one at a time. What this pins is the reconciled behaviour they
     // all get now — the part a face could quietly drift from again.
     use spacedeck_core::launch::PollScope;
-    use spacedeck_core::listing::{list_jobs, Retention};
+    use spacedeck_core::listing::{Retention, list_jobs};
 
     let fixture = Fixture::new("listing", 4);
     let transport = LocalTransport::new();
@@ -294,7 +294,7 @@ async fn the_listing_collects_what_the_retention_window_has_released() {
     // bounds. It now travels with the listing every face calls, and this is
     // the test that it actually deletes something.
     use spacedeck_core::launch::PollScope;
-    use spacedeck_core::listing::{list_jobs, Retention};
+    use spacedeck_core::listing::{Retention, list_jobs};
 
     let fixture = Fixture::new("retention", 2);
     let transport = LocalTransport::new();
@@ -580,7 +580,7 @@ impl spacedeck_core::schedule::DrainObserver for Recorder {
 
 #[tokio::test]
 async fn draining_a_matrix_runs_every_point_and_respects_the_parallelism_cap() {
-    use spacedeck_core::schedule::{drain, DrainOptions};
+    use spacedeck_core::schedule::{DrainOptions, drain};
 
     let fixture = Fixture::new("drain", 2);
     let transport = LocalTransport::new();
@@ -632,7 +632,7 @@ tag = "s{seed}"
 
 #[tokio::test]
 async fn every_drained_job_renders_its_own_id_and_not_a_placeholder() {
-    use spacedeck_core::schedule::{drain, DrainOptions};
+    use spacedeck_core::schedule::{DrainOptions, drain};
 
     // `{job_id}` is a documented template built-in, and the reason it exists is
     // collision-free artifact paths. The drain loop used to render it against
@@ -840,7 +840,7 @@ async fn zero_slot_jobs_are_capped_because_nothing_else_counts_them() {
 
 #[tokio::test]
 async fn a_drain_never_exceeds_a_host_s_capacity() {
-    use spacedeck_core::schedule::{drain, DrainOptions, SilentObserver};
+    use spacedeck_core::schedule::{DrainOptions, SilentObserver, drain};
 
     // One slot, three jobs: the queue must serialise rather than overcommit.
     let fixture = Fixture::new("serial", 1);
@@ -901,7 +901,7 @@ SD_MARK = {marker:?}
 
 #[tokio::test]
 async fn max_parallel_is_the_number_of_jobs_that_actually_run() {
-    use spacedeck_core::schedule::{drain, DrainOptions, SilentObserver};
+    use spacedeck_core::schedule::{DrainOptions, SilentObserver, drain};
 
     // Regression: `in_flight` grows on each placement, so a loop that also
     // counted a local `placed` halved the cap — max_parallel = 4 ran two.
@@ -1014,7 +1014,7 @@ async fn place_point(
 /// launched it again beside itself.
 #[tokio::test]
 async fn a_resume_refuses_while_a_host_holding_a_launched_point_is_unreachable() {
-    use spacedeck_core::schedule::{find_resumption, ResumeError};
+    use spacedeck_core::schedule::{ResumeError, find_resumption};
 
     let (alpha, beta) = named_pair("resume-unreachable");
     let hosts = vec![alpha.host.clone(), beta.host.clone()];
@@ -1072,7 +1072,7 @@ async fn place_running(
 /// named rather than read as "nothing to cancel".
 #[tokio::test]
 async fn a_manifest_cancel_whose_only_host_is_unreachable_names_that_host() {
-    use spacedeck_core::jobs::{resolve_cancel, CancelSelector};
+    use spacedeck_core::jobs::{CancelSelector, resolve_cancel};
 
     let (alpha, beta) = named_pair("cancel-only-host");
     let reachable = LocalTransport::new();
@@ -1103,7 +1103,7 @@ async fn a_manifest_cancel_whose_only_host_is_unreachable_names_that_host() {
 /// One host of two is down: what answered is targeted, and the other is named.
 #[tokio::test]
 async fn a_cancel_over_two_hosts_targets_what_answered_and_names_the_rest() {
-    use spacedeck_core::jobs::{resolve_cancel, CancelSelector};
+    use spacedeck_core::jobs::{CancelSelector, resolve_cancel};
 
     let (alpha, beta) = named_pair("cancel-two-hosts");
     let reachable = LocalTransport::new();
@@ -1138,7 +1138,7 @@ async fn a_cancel_over_two_hosts_targets_what_answered_and_names_the_rest() {
 /// nowhere, with a host down, names the host that might have it.
 #[tokio::test]
 async fn a_job_id_cancel_is_found_past_an_unreachable_host_or_names_it() {
-    use spacedeck_core::jobs::{resolve_cancel, CancelSelector};
+    use spacedeck_core::jobs::{CancelSelector, resolve_cancel};
 
     let (alpha, beta) = named_pair("cancel-job-id");
     let reachable = LocalTransport::new();
@@ -1166,7 +1166,7 @@ async fn a_job_id_cancel_is_found_past_an_unreachable_host_or_names_it() {
 #[tokio::test]
 async fn a_resume_whose_manifest_is_only_on_an_unreachable_host_is_unreachable() {
     use spacedeck_core::contract::ErrorCode;
-    use spacedeck_core::schedule::{find_resumption, ResumeError};
+    use spacedeck_core::schedule::{ResumeError, find_resumption};
 
     let (alpha, beta) = named_pair("resume-manifest-away");
     let hosts = vec![alpha.host.clone(), beta.host.clone()];
@@ -1308,7 +1308,7 @@ fn strip_to_half_launched(fixture: &Fixture, id: &spacedeck_core::job::JobId) ->
 #[tokio::test]
 async fn a_half_launched_record_of_unknown_manifest_is_unreadable_not_unreachable() {
     use spacedeck_core::contract::ErrorCode;
-    use spacedeck_core::schedule::{find_resumption, ResumeError};
+    use spacedeck_core::schedule::{ResumeError, find_resumption};
 
     let (alpha, beta) = named_pair("resume-half-launched");
     let hosts = vec![alpha.host.clone(), beta.host.clone()];
@@ -1497,7 +1497,7 @@ async fn a_terminal_record_without_metadata_does_not_block_resume() {
 /// index, is a record resume cannot account for, and it refuses.
 #[tokio::test]
 async fn a_non_lost_terminal_record_without_metadata_still_blocks_resume() {
-    use spacedeck_core::schedule::{find_resumption, ResumeError};
+    use spacedeck_core::schedule::{ResumeError, find_resumption};
 
     let (alpha, beta) = named_pair("resume-terminal-unknown");
     let hosts = vec![alpha.host.clone(), beta.host.clone()];
@@ -1730,7 +1730,7 @@ async fn a_resume_never_places_outside_the_stored_on_however_wide_the_search() {
 #[tokio::test]
 async fn a_resume_narrowed_outside_the_stored_on_is_refused() {
     use spacedeck_core::contract::ErrorCode;
-    use spacedeck_core::schedule::{find_resumption, ResumeError};
+    use spacedeck_core::schedule::{ResumeError, find_resumption};
 
     let (alpha, beta, gamma) = named_trio("resume-narrow-outside");
     let everything = vec![alpha.host.clone(), beta.host.clone(), gamma.host.clone()];
@@ -1789,7 +1789,7 @@ tag = "s{seed}"
 /// naming the job's set rather than placing a point on alpha.
 #[tokio::test]
 async fn a_narrowing_intersects_a_job_s_own_on_and_refuses_when_only_that_set_empties() {
-    use spacedeck_core::schedule::{find_resumption, ResumeError};
+    use spacedeck_core::schedule::{ResumeError, find_resumption};
 
     let (alpha, beta, gamma) = named_trio("resume-narrow-own-on");
     let everything = vec![alpha.host.clone(), beta.host.clone(), gamma.host.clone()];
@@ -1896,7 +1896,7 @@ async fn a_narrowed_resume_still_counts_a_point_running_on_an_excluded_host() {
 /// or inside one, it still refuses as `unreachable`.
 #[tokio::test]
 async fn a_narrowing_proceeds_past_an_excluded_dead_host_and_names_it() {
-    use spacedeck_core::schedule::{find_resumption, ResumeError};
+    use spacedeck_core::schedule::{ResumeError, find_resumption};
 
     let (alpha, beta, _gamma) = named_trio("resume-narrow-dead");
     let pool = vec![alpha.host.clone(), beta.host.clone()];
@@ -1959,7 +1959,7 @@ async fn a_narrowing_proceeds_past_an_excluded_dead_host_and_names_it() {
 /// current boot still does.
 #[tokio::test]
 async fn a_launch_interrupted_by_a_reboot_does_not_block_resume() {
-    use spacedeck_core::schedule::{find_resumption, ResumeError};
+    use spacedeck_core::schedule::{ResumeError, find_resumption};
 
     let (alpha, beta) = named_pair("resume-stale-boot");
     let hosts = vec![alpha.host.clone(), beta.host.clone()];
@@ -2104,7 +2104,7 @@ async fn a_broken_record_of_another_manifest_does_not_block_resume() {
 #[tokio::test]
 async fn a_gang_watch_over_an_unreachable_fleet_retries_instead_of_calling_the_gang_empty() {
     use spacedeck_core::ops::{
-        run_gang_watch, GangWatchMember, GangWatchSnapshot, WatchLifecycle, WatchPolicy,
+        GangWatchMember, GangWatchSnapshot, WatchLifecycle, WatchPolicy, run_gang_watch,
     };
 
     let (alpha, _beta) = named_pair("gang-watch-unreachable");

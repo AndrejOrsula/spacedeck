@@ -817,10 +817,12 @@ impl JobObservation {
         }
         // A boot boundary settles it outright: whatever that pgid names today,
         // it is not this job.
-        if let Some(key) = &self.start_key {
-            if valid_boot_id(&key.boot_id) && valid_boot_id(boot_id) && key.boot_id != boot_id {
-                return JobStatus::Lost;
-            }
+        if let Some(key) = &self.start_key
+            && valid_boot_id(&key.boot_id)
+            && valid_boot_id(boot_id)
+            && key.boot_id != boot_id
+        {
+            return JobStatus::Lost;
         }
         // An uncertain probe is not evidence of a dead group.  Preserve the
         // target's raw state and let the caller surface the diagnostic.
@@ -1809,10 +1811,12 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["supervisor_started", "payload_started", "status_written"]
         );
-        assert!(journal
-            .events
-            .iter()
-            .all(|e| e.schema == LIFECYCLE_EVENT_SCHEMA));
+        assert!(
+            journal
+                .events
+                .iter()
+                .all(|e| e.schema == LIFECYCLE_EVENT_SCHEMA)
+        );
     }
 
     #[test]

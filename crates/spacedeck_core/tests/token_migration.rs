@@ -15,9 +15,9 @@ use std::sync::Mutex;
 
 use spacedeck_core::inventory::Host;
 use spacedeck_core::jobs::JobClient;
-use spacedeck_core::token::{plan_legacy_migration_from_scan, TokenAuthority};
+use spacedeck_core::token::{TokenAuthority, plan_legacy_migration_from_scan};
 use spacedeck_core::token_migration::{
-    scan_legacy_authorities, LegacyScanError, LEGACY_SCAN_PROTOCOL, MAX_LEGACY_SCAN_ITEMS,
+    LEGACY_SCAN_PROTOCOL, LegacyScanError, MAX_LEGACY_SCAN_ITEMS, scan_legacy_authorities,
 };
 use spacedeck_core::transport::{BoxFuture, ExecOutcome, Transport, TransportError};
 

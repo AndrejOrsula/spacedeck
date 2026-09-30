@@ -16,16 +16,16 @@ mod log_bounds_fixture;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt as _;
+use spacedeck::Inventory;
 use spacedeck::audit::{AuditLog, Face};
 use spacedeck::plan::{self, Gated, PlanStore, RunApproval};
 use spacedeck::ssh::SshTransport;
 use spacedeck::transport::{BoxFuture, ExecOutcome, Transport, TransportError};
-use spacedeck::Inventory;
+use spacedeck_server::Spacedeck;
 use spacedeck_server::http::router;
 use spacedeck_server::state::Gate;
-use spacedeck_server::Spacedeck;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use tower::ServiceExt as _;
 
 const TOKEN: &str = "correct-horse-battery-staple";
@@ -364,9 +364,11 @@ async fn every_route_the_cockpit_asks_for_answers_through_the_same_rails() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert!(body["error"]
-        .as_str()
-        .is_some_and(|e| e.contains("no mac for")));
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("no mac for"))
+    );
 
     // A cancel names a job before it can say which hosts a plan would name, so
     // on a fleet that answers nothing it refuses for want of a job rather than
@@ -477,6 +479,7 @@ async fn every_other_endpoint_refuses_without_a_token() {
         "/api/v1/hosts/h1",
         "/api/v1/sessions",
         "/api/v1/sessions/h1/main",
+        "/api/v1/sessions/peek?host=h1&session=main",
         "/api/v1/history",
         "/api/v1/ledger",
         "/api/v1/doctor",
@@ -570,9 +573,10 @@ async fn a_plan_token_authorises_the_plan_and_not_the_verb() {
     // And it is spent: offering it for the *right* call afterwards fails too.
     // Keeping it would let a caller try variations until one is accepted,
     // which is the opposite of what one-shot is for.
-    assert!(deck
-        .gate(&gate_of("run", Some(&token), "run", &hosts, approved))
-        .is_err());
+    assert!(
+        deck.gate(&gate_of("run", Some(&token), "run", &hosts, approved))
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -596,10 +600,11 @@ async fn a_plan_token_confirms_the_call_it_was_minted_for() {
     let token = plan.plan_token.clone();
 
     // `None` means "proceed": the plan matched, so the call executes.
-    assert!(deck
-        .gate(&gate_of("run", Some(&token), "run", &hosts, payload))
-        .unwrap()
-        .is_none());
+    assert!(
+        deck.gate(&gate_of("run", Some(&token), "run", &hosts, payload))
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -1129,13 +1134,15 @@ async fn an_http_run_plan_confirms_through_the_cli_approval_shape() {
     ));
 
     // The shared token remains one-shot across faces.
-    assert!(plan::check(
-        deck.plans(),
-        &request,
-        deck.config().limits.autoconfirm_max_hosts,
-        plan::now_secs(),
-    )
-    .is_err());
+    assert!(
+        plan::check(
+            deck.plans(),
+            &request,
+            deck.config().limits.autoconfirm_max_hosts,
+            plan::now_secs(),
+        )
+        .is_err()
+    );
 }
 
 /// Every record a face writes lands in this fixture's directory, and nowhere
@@ -2247,10 +2254,12 @@ async fn assert_http_log_continuations(fixture: &log_bounds_fixture::StoredLogJo
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert!(continuation["text"]
-        .as_str()
-        .unwrap()
-        .starts_with("BOUNDARY-NEXT"));
+    assert!(
+        continuation["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("BOUNDARY-NEXT")
+    );
     assert_eq!(continuation["next_offset"], serde_json::json!(ceiling + 32));
 }
 
@@ -2541,6 +2550,7 @@ async fn every_get_route_refuses_an_unknown_query_key() {
         "/api/v1/hosts/h1",
         "/api/v1/sessions",
         "/api/v1/sessions/h1/main",
+        "/api/v1/sessions/peek",
         "/api/v1/history",
         "/api/v1/ledger",
         "/api/v1/doctor",

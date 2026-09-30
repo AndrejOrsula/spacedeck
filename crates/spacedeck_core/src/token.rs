@@ -1244,18 +1244,18 @@ impl SubmissionRecord {
         members.sort_by_key(|member| member.ordinal);
         let admission =
             SubmissionAdmission::new(admission_hosts, members, self.fingerprint.clone())?;
-        if let Some(old) = &self.admission {
-            if old.members.iter().any(|old_member| {
+        if let Some(old) = &self.admission
+            && old.members.iter().any(|old_member| {
                 admission
                     .members
                     .iter()
                     .find(|member| member.id == old_member.id)
                     .is_none_or(|member| member.host != old_member.host)
-            }) {
-                return Err(invalid_submission_record(
-                    "retry changed an already admitted member",
-                ));
-            }
+            })
+        {
+            return Err(invalid_submission_record(
+                "retry changed an already admitted member",
+            ));
         }
         self.admission = Some(admission);
         if self.progress.launch == SubmissionLaunchPhase::Pending {

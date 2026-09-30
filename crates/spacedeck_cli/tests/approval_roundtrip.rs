@@ -417,9 +417,11 @@ fn changed_server_passthrough_values_invalidate_a_submit_approval_after_restart(
         )],
     );
     let token = Fixture::plan_token(&planned);
-    assert!(!planned
-        .to_string()
-        .contains("synthetic-passthrough-original"));
+    assert!(
+        !planned
+            .to_string()
+            .contains("synthetic-passthrough-original")
+    );
     arguments["plan"] = false.into();
     arguments["plan_token"] = token.into();
     let refused = fixture.call_tool(

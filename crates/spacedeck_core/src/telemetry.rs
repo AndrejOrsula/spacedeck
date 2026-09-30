@@ -729,15 +729,13 @@ impl Sampler {
                     host, recovery,
                 )));
 
-                if fresh_telemetry {
-                    if let Some(ring) = self.ring.clone() {
-                        // Off the async worker: the append may compact, and
-                        // the state root can be a slow or networked `$HOME`
-                        // — which is a stalled runtime thread rather
-                        // than a slow write.
-                        let recorded = sample.clone();
-                        let _ = self.blocking.run(move || ring.record(&recorded)).await;
-                    }
+                if fresh_telemetry && let Some(ring) = self.ring.clone() {
+                    // Off the async worker: the append may compact, and
+                    // the state root can be a slow or networked `$HOME`
+                    // — which is a stalled runtime thread rather
+                    // than a slow write.
+                    let recorded = sample.clone();
+                    let _ = self.blocking.run(move || ring.record(&recorded)).await;
                 }
                 (index, sample)
             }
@@ -1221,9 +1219,11 @@ gpu_procs=0
         assert!(encoded.contains("\"supported\""), "{encoded}");
         assert!(encoded.contains("\"unsupported\""), "{encoded}");
         assert!(encoded.contains("\"unknown\""), "{encoded}");
-        assert!(!schema["required"]
-            .as_array()
-            .is_some_and(|required| required.iter().any(|field| field == "memory")));
+        assert!(
+            !schema["required"]
+                .as_array()
+                .is_some_and(|required| required.iter().any(|field| field == "memory"))
+        );
     }
 
     #[test]

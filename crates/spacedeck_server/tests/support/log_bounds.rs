@@ -1,10 +1,10 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use spacedeck::Inventory;
 use spacedeck::plan::PlanStore;
 use spacedeck::transport::LocalTransport;
-use spacedeck::Inventory;
 use spacedeck_server::Spacedeck;
 
 const JOB: &str = "sd-01M0Q9KG24AKFRJAP7M14T8P3F";

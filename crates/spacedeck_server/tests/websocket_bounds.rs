@@ -3,15 +3,15 @@
 #![cfg(feature = "http")]
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::http::StatusCode;
 use futures::{SinkExt as _, StreamExt as _};
+use spacedeck::Inventory;
 use spacedeck::plan::PlanStore;
 use spacedeck::transport::{BoxFuture, ExecOutcome, Transport, TransportError};
-use spacedeck::Inventory;
 use spacedeck_server::Spacedeck;
 
 const TOKEN: &str = "correct-horse-battery-staple";

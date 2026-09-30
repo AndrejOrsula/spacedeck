@@ -27,13 +27,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{Resource, ResourceTemplate};
+#[cfg(feature = "mcp")]
 use rmcp::ErrorData;
+#[cfg(feature = "mcp")]
+use rmcp::handler::server::wrapper::Parameters;
+#[cfg(feature = "mcp")]
+use rmcp::model::{Resource, ResourceTemplate};
+use spacedeck::Host;
 use spacedeck::job::{JobId, JobObservation, JobStatus, LogSlice, PollReport};
 use spacedeck::jobs::JobClientError;
-use spacedeck::Host;
 
+#[cfg(feature = "mcp")]
 use crate::mcp::{HostsArgs, JobLogsArgs, JobStatusArgs};
 use crate::state::Spacedeck;
 
@@ -753,20 +757,21 @@ fn bounded_insert<K, T>(
     if max_entries == 0 {
         return;
     }
-    if entries.len() >= max_entries && !entries.contains_key(&key) {
-        if let Some(oldest) = entries
+    if entries.len() >= max_entries
+        && !entries.contains_key(&key)
+        && let Some(oldest) = entries
             .iter()
             .min_by_key(|(_, cached)| cached.at)
             .map(|(key, _)| key.clone())
-        {
-            entries.remove(&oldest);
-        }
+    {
+        entries.remove(&oldest);
     }
     entries.insert(key, value);
 }
 
 /// Every fixed resource this face advertises.
 #[must_use]
+#[cfg(feature = "mcp")]
 pub fn resource_manifest() -> Vec<Resource> {
     vec![
         Resource::new(SCHEMA_URI, "schema")
@@ -799,15 +804,18 @@ pub fn resource_manifest() -> Vec<Resource> {
 
 /// Every resource template this face advertises.
 #[must_use]
+#[cfg(feature = "mcp")]
 pub fn template_manifest() -> Vec<ResourceTemplate> {
-    vec![ResourceTemplate::new(LOG_TEMPLATE, "log")
-        .with_title("One job's log")
-        .with_description(
-            "The first 64 KiB of the job's standard output, using `job_logs` defaults. \
+    vec![
+        ResourceTemplate::new(LOG_TEMPLATE, "log")
+            .with_title("One job's log")
+            .with_description(
+                "The first 64 KiB of the job's standard output, using `job_logs` defaults. \
              Use `job_logs` with `next_offset` for later slices. Subscribed, it updates \
              when the log grows and when the job ends.",
-        )
-        .with_mime_type("text/plain")]
+            )
+            .with_mime_type("text/plain"),
+    ]
 }
 
 /// The log URI for a job.
@@ -854,6 +862,7 @@ pub fn freshness(uri: &str, sampler_ttl: Duration) -> u64 {
 /// Always the client alone. Every answer here names hosts, their load and
 /// their jobs — an inventory is an allowlist, and it is not shared with
 /// whoever else a proxy is serving.
+#[cfg(feature = "mcp")]
 pub const CACHE_SCOPE: rmcp::model::CacheScope = rmcp::model::CacheScope::Private;
 
 /// The jobs that reached a terminal state between two readings of the
@@ -1113,6 +1122,7 @@ impl Watch {
     }
 }
 
+#[cfg(feature = "mcp")]
 impl Spacedeck {
     /// Reads one resource: its text and its media type.
     ///

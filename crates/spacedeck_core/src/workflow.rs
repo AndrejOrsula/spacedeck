@@ -353,11 +353,11 @@ impl Context {
 #[cfg(feature = "system")]
 mod native {
     use base64::Engine as _;
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
 
-    use super::{Acquire, Context, Response, WorkflowError, SCHEMA};
+    use super::{Acquire, Context, Response, SCHEMA, WorkflowError};
     use crate::inventory::Host;
-    use crate::render::{sh_quote, WireCommand};
+    use crate::render::{WireCommand, sh_quote};
     use crate::transport::Transport;
 
     const TARGET: &str = include_str!("workflow_target.py");
@@ -441,13 +441,14 @@ mod native {
                 code: String,
                 message: String,
             }
-            if let Ok(failure) = serde_json::from_str::<Failure>(&result.stdout) {
-                if failure.schema == SCHEMA && !failure.ok {
-                    return Err(WorkflowError::Refused {
-                        code: failure.error.code,
-                        message: failure.error.message,
-                    });
-                }
+            if let Ok(failure) = serde_json::from_str::<Failure>(&result.stdout)
+                && failure.schema == SCHEMA
+                && !failure.ok
+            {
+                return Err(WorkflowError::Refused {
+                    code: failure.error.code,
+                    message: failure.error.message,
+                });
             }
             return Err(WorkflowError::Protocol(format!(
                 "target helper exit {:?}; Linux Python 3.9+ workflow support is required",

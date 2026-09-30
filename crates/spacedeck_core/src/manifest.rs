@@ -664,10 +664,10 @@ impl Manifest {
             .command
             .as_ref()
             .ok_or_else(|| ManifestError::NoCommand { name: name.clone() })?;
-        if let Command::Argv(argv) = command {
-            if argv.is_empty() {
-                return Err(ManifestError::EmptyCommand { name: name.clone() });
-            }
+        if let Command::Argv(argv) = command
+            && argv.is_empty()
+        {
+            return Err(ManifestError::EmptyCommand { name: name.clone() });
         }
 
         for (axis, values) in &self.matrix {
@@ -1804,10 +1804,12 @@ command = "printf '%s' '{job_id}' | sed 's/{host}/x/'"
         let properties = &value["properties"];
         assert!(properties["command"].is_object());
         assert!(properties["brace_escapes"].is_object());
-        assert!(!value["required"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|field| field == "brace_escapes"));
+        assert!(
+            !value["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|field| field == "brace_escapes")
+        );
     }
 }

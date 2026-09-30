@@ -2256,9 +2256,11 @@ mod tests {
             std::fs::read_to_string(path("state")).unwrap(),
             "controller_lost\n"
         );
-        assert!(!std::fs::read_to_string(path("events"))
-            .unwrap_or_default()
-            .contains("\"event\":\"killed\""));
+        assert!(
+            !std::fs::read_to_string(path("events"))
+                .unwrap_or_default()
+                .contains("\"event\":\"killed\"")
+        );
     }
 
     #[test]
@@ -2643,10 +2645,12 @@ mod tests {
         let out = run_supervised_marker_payload(&tmp, "symlinked-token");
         assert_supervised_in_a_fallback_directory(&tmp, &out);
         assert!(entries(&elsewhere).is_empty(), "{:?}", entries(&elsewhere));
-        assert!(std::fs::symlink_metadata(account_dir(&tmp))
-            .unwrap()
-            .file_type()
-            .is_symlink());
+        assert!(
+            std::fs::symlink_metadata(account_dir(&tmp))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
     }
 
     #[test]
@@ -3066,10 +3070,12 @@ mod tests {
             "later contact retained a completed fallback: {:?}",
             entries(&fallback)
         );
-        assert!(std::fs::symlink_metadata(account_dir(&tmp))
-            .unwrap()
-            .file_type()
-            .is_symlink());
+        assert!(
+            std::fs::symlink_metadata(account_dir(&tmp))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         assert!(fallback_dirs(&tmp).is_empty(), "{:?}", entries(&tmp));
     }
 

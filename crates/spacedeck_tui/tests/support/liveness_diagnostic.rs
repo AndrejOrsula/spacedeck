@@ -8,9 +8,9 @@ use spacedeck_tui::ops::{JobDetail, JobRow};
 use spacedeck_tui::{App, View};
 
 #[cfg(not(target_arch = "wasm32"))]
-use ratatui::{backend::TestBackend, Terminal};
+use ratatui::{Terminal, backend::TestBackend};
 #[cfg(target_arch = "wasm32")]
-use ratzilla::ratatui::{backend::TestBackend, Terminal};
+use ratzilla::ratatui::{Terminal, backend::TestBackend};
 
 const JOB_ID: &str = "sd-01JQZ000000000000000000000";
 const HOST: &str = "target";

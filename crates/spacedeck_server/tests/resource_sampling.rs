@@ -11,10 +11,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use spacedeck::Host;
 use spacedeck::job::{JobId, LogSlice, PollReport};
 use spacedeck::jobs::JobClientError;
 use spacedeck::transport::TransportError;
-use spacedeck::Host;
 use spacedeck_server::resources::{
     LogRequest, ResourceFuture, ResourcePoller, ResourceScope, ResourceSource,
 };

@@ -245,11 +245,17 @@ mod tests {
                 ),
                 BuildMode::CreateArtifact => format!(
                     "if [ \"$locked\" = no ]; then exit 91; fi\nmkdir -p {}\nprintf '%s' built > {}\nexit 0",
-                    sh_quote(artifact.parent().expect("artifact has a parent").to_string_lossy()),
+                    sh_quote(
+                        artifact
+                            .parent()
+                            .expect("artifact has a parent")
+                            .to_string_lossy()
+                    ),
                     sh_quote(artifact.to_string_lossy()),
                 ),
-                BuildMode::SucceedWithoutArtifact =>
-                    "if [ \"$locked\" = no ]; then exit 91; fi\nexit 0".to_owned(),
+                BuildMode::SucceedWithoutArtifact => {
+                    "if [ \"$locked\" = no ]; then exit 91; fi\nexit 0".to_owned()
+                }
             };
             let metadata = if metadata == "__VALID_METADATA__" {
                 format!(

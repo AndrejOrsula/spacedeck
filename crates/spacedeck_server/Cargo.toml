@@ -13,6 +13,7 @@ categories.workspace = true
 
 [features]
 default = ["mcp", "http", "mcp-http"]
+# HTTP and MCP compile independently; shared requests and operations use no RMCP types.
 # The stdio MCP face.
 # `schemars` is not optional: the answer types in `answers` are the output
 # schema every MCP tool publishes, and `state`'s gate returns one of them, so

@@ -9,15 +9,15 @@
 
 use crate::error::CliError;
 use clap::Args;
+use spacedeck::Host;
 use spacedeck::contract::{ErrorCode, ExitCode, Stream, Summary};
-use spacedeck::job::{JobId, JobStatus, JOB_ID_PREFIX};
+use spacedeck::job::{JOB_ID_PREFIX, JobId, JobStatus};
 use spacedeck::jobs::{
     CancelOutcome, JobClient, JobClientError, LogFollowEnd, LogFollowRecord, LogFollowReport,
 };
 use spacedeck::manifest::{Command as ManifestCommand, Manifest};
 use spacedeck::recovery::CapacityPolicy;
 use spacedeck::schedule::{self, DrainObserver, JobOutcome};
-use spacedeck::Host;
 
 /// Arguments for `submit`.
 // Flags are bools by nature; grouping them would only move the fields down a
@@ -2331,10 +2331,8 @@ fn resume_head_json(
             .collect();
         body["liveness_errors"] = serde_json::json!(diagnostics);
     }
-    if will_drain {
-        if let Some(map) = body.as_object_mut() {
-            map.insert("type".to_owned(), serde_json::json!("manifest"));
-        }
+    if will_drain && let Some(map) = body.as_object_mut() {
+        map.insert("type".to_owned(), serde_json::json!("manifest"));
     }
     Ok(body)
 }
@@ -2413,10 +2411,10 @@ fn summary_body(
     // on every ordinary run cannot break a reader that does not know it, and a
     // reader that does know it learns that this fleet's retention window is
     // not being enforced everywhere it claims to be.
-    if !prune_failed.is_empty() {
-        if let Some(map) = body.as_object_mut() {
-            map.insert("prune_failed".to_owned(), serde_json::json!(prune_failed));
-        }
+    if !prune_failed.is_empty()
+        && let Some(map) = body.as_object_mut()
+    {
+        map.insert("prune_failed".to_owned(), serde_json::json!(prune_failed));
     }
     body
 }
@@ -5245,15 +5243,13 @@ fn resume_search_hosts(
     inventory: &[Host],
 ) -> Vec<Host> {
     let mut search_hosts = hosts.to_vec();
-    if let Some(authority) = config.token_authority.as_ref() {
-        if let Ok(authority_host) = authority.host(inventory) {
-            if !search_hosts
-                .iter()
-                .any(|host| host.name == authority_host.name)
-            {
-                search_hosts.push(authority_host.clone());
-            }
-        }
+    if let Some(authority) = config.token_authority.as_ref()
+        && let Ok(authority_host) = authority.host(inventory)
+        && !search_hosts
+            .iter()
+            .any(|host| host.name == authority_host.name)
+    {
+        search_hosts.push(authority_host.clone());
     }
     search_hosts
 }
@@ -5530,13 +5526,15 @@ fn show_admission(
             body["plan"] = serde_json::json!(true);
         }
         if let Some(policies) = capacity_policies {
-            body["capacity_policies"] = serde_json::json!(policies
-                .iter()
-                .map(|observation| serde_json::json!({
-                    "host": &observation.host,
-                    "policy": &observation.policy,
-                }))
-                .collect::<Vec<_>>());
+            body["capacity_policies"] = serde_json::json!(
+                policies
+                    .iter()
+                    .map(|observation| serde_json::json!({
+                        "host": &observation.host,
+                        "policy": &observation.policy,
+                    }))
+                    .collect::<Vec<_>>()
+            );
         }
         println!("{body}");
         return Ok(());
@@ -5906,7 +5904,7 @@ pub async fn watch(
     args: &WatchArgs,
     hosts: &[Host],
 ) -> Result<ExitCode, CliError> {
-    use spacedeck::ops::{run_gang_watch, snapshot_gang_watch, GangWatchSpec, WatchLifecycle};
+    use spacedeck::ops::{GangWatchSpec, WatchLifecycle, run_gang_watch, snapshot_gang_watch};
 
     let transport = crate::transport_for(cli)?;
     let client = JobClient::new(&transport);
@@ -5982,7 +5980,7 @@ pub async fn watch(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use super::{death_event, status_worth_reading, CancelOutcome};
+    use super::{CancelOutcome, death_event, status_worth_reading};
     use clap::Parser as _;
 
     #[test]
@@ -8766,7 +8764,9 @@ command = ["train", "{rank}", "{role}", "{host}", "{job_id}", "{coord}", "{{.ID}
         assert_eq!(body["require"], serde_json::json!(["gpu"]));
         assert_eq!(
             body["command"],
-            serde_json::json!(["train", "1", "worker", "{host}", "{job_id}", "{coord}", "{.ID}"])
+            serde_json::json!([
+                "train", "1", "worker", "{host}", "{job_id}", "{coord}", "{.ID}"
+            ])
         );
         assert_eq!(body["brace_escapes"], true);
         assert!(body.get("env").is_none(), "secret environment leaked");
@@ -8811,12 +8811,14 @@ command = ["train", "{rank}", "{role}", "{host}", "{job_id}", "{coord}", "{{.ID}
 
         let (argv, redacted) = safe_transfer_argv(&profile, &transfer, false);
         assert!(redacted);
-        assert!(argv
-            .iter()
-            .any(|argument| argument == "<redacted-rsync-arg>"));
-        assert!(argv
-            .iter()
-            .any(|argument| argument == "<redacted-rsync-path>"));
+        assert!(
+            argv.iter()
+                .any(|argument| argument == "<redacted-rsync-arg>")
+        );
+        assert!(
+            argv.iter()
+                .any(|argument| argument == "<redacted-rsync-path>")
+        );
         let rendered = argv.join(" ");
         assert!(!rendered.contains("PRIVATE_OPTION_VALUE"));
         assert!(!rendered.contains("--rsync-path"));
@@ -8842,9 +8844,10 @@ command = ["train", "{rank}", "{role}", "{host}", "{job_id}", "{coord}", "{{.ID}
         let (argv, redacted) = safe_transfer_argv(&profile, &transfer, true);
         assert!(redacted);
         assert!(!argv.join(" ").contains("PRIVATE_OPTION_VALUE"));
-        assert!(argv
-            .iter()
-            .any(|argument| argument == "<redacted-rsync-arg>"));
+        assert!(
+            argv.iter()
+                .any(|argument| argument == "<redacted-rsync-arg>")
+        );
         assert_eq!(argv[argv.len() - 3], "--");
         assert_eq!(argv[argv.len() - 2], "--");
     }

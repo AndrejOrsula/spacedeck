@@ -406,9 +406,9 @@ fn log_app(id: &str, log: &Log, stderr: bool) -> App {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-use ratatui::{backend::TestBackend, Terminal};
+use ratatui::{Terminal, backend::TestBackend};
 #[cfg(target_arch = "wasm32")]
-use ratzilla::ratatui::{backend::TestBackend, Terminal};
+use ratzilla::ratatui::{Terminal, backend::TestBackend};
 
 fn render(app: &App) -> String {
     let backend = TestBackend::new(110, 20);
@@ -700,11 +700,13 @@ mod tests {
     #[test]
     fn fixture_without_liveness_fields_keeps_old_response_compatibility() {
         let fixture = recording();
-        assert!(fixture
-            .jobs
-            .rows
-            .iter()
-            .all(|row| row.liveness_error.is_none()));
+        assert!(
+            fixture
+                .jobs
+                .rows
+                .iter()
+                .all(|row| row.liveness_error.is_none())
+        );
         assert_eq!(fixture.detail.liveness_error, None);
     }
 

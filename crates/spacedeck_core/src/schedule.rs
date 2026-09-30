@@ -1260,44 +1260,43 @@ where
         before_launch().await?;
     }
 
-    if !recovered_matrix_members.is_empty() {
-        if let (Some(token), Some(owner), Some(current)) =
+    if !recovered_matrix_members.is_empty()
+        && let (Some(token), Some(owner), Some(current)) =
             (token, claimed.submission_owner.as_ref(), record.as_mut())
-        {
-            let expected = current.clone();
-            let admission_hosts = current.admission.as_ref().map_or_else(
-                || current.candidate_hosts.clone(),
-                |admission| admission.hosts.clone(),
-            );
-            for observed in &recovered_matrix_members {
-                let member_id = format!("matrix:{}", observed.index);
-                let host = observed.host.as_str();
-                current
-                    .mark_member_admitted(&member_id, host, &admission_hosts)
-                    .map_err(|error| {
-                        SubmitError::Client(JobClientError::SubmissionRecordProtocol {
-                            host: authority.locator.clone(),
-                            message: error.to_string(),
-                        })
-                    })?;
-                current.mark_member_launched(&member_id).map_err(|error| {
+    {
+        let expected = current.clone();
+        let admission_hosts = current.admission.as_ref().map_or_else(
+            || current.candidate_hosts.clone(),
+            |admission| admission.hosts.clone(),
+        );
+        for observed in &recovered_matrix_members {
+            let member_id = format!("matrix:{}", observed.index);
+            let host = observed.host.as_str();
+            current
+                .mark_member_admitted(&member_id, host, &admission_hosts)
+                .map_err(|error| {
                     SubmitError::Client(JobClientError::SubmissionRecordProtocol {
                         host: authority.locator.clone(),
                         message: error.to_string(),
                     })
                 })?;
-            }
-            if *current != expected {
-                store_submission_progress(
-                    client, authority, inventory, token, owner, &expected, current,
-                )
-                .await?;
-            }
-            if current.is_completed() {
-                return Ok(Submitted::AlreadyDone {
-                    owner: owner_display(owner)?,
-                });
-            }
+            current.mark_member_launched(&member_id).map_err(|error| {
+                SubmitError::Client(JobClientError::SubmissionRecordProtocol {
+                    host: authority.locator.clone(),
+                    message: error.to_string(),
+                })
+            })?;
+        }
+        if *current != expected {
+            store_submission_progress(
+                client, authority, inventory, token, owner, &expected, current,
+            )
+            .await?;
+        }
+        if current.is_completed() {
+            return Ok(Submitted::AlreadyDone {
+                owner: owner_display(owner)?,
+            });
         }
     }
     // A token retry uses the intersection of the immutable candidate snapshot
@@ -2950,21 +2949,20 @@ where
         authority,
         submission_owner.as_ref(),
         submission_record.as_mut(),
-    ) {
-        if record.admission.is_none() {
-            let token_admission = token_admission_from_gang(&admission)?;
-            let expected = record.clone();
-            record.mark_launch_ready(token_admission).map_err(|error| {
-                SubmitError::Client(JobClientError::SubmissionRecordProtocol {
-                    host: authority.locator.clone(),
-                    message: error.to_string(),
-                })
-            })?;
-            store_submission_progress(
-                client, authority, inventory, token, owner, &expected, record,
-            )
-            .await?;
-        }
+    ) && record.admission.is_none()
+    {
+        let token_admission = token_admission_from_gang(&admission)?;
+        let expected = record.clone();
+        record.mark_launch_ready(token_admission).map_err(|error| {
+            SubmitError::Client(JobClientError::SubmissionRecordProtocol {
+                host: authority.locator.clone(),
+                message: error.to_string(),
+            })
+        })?;
+        store_submission_progress(
+            client, authority, inventory, token, owner, &expected, record,
+        )
+        .await?;
     }
     let launch_options = crate::jobs::GangLaunchOptions {
         log_cap_bytes: prepared
@@ -3435,14 +3433,14 @@ pub async fn find_resumption(
     let (mut candidates, mut host_sets) =
         resolve_job_host_sets(&remaining, &manifest_hosts, &expression, hosts_for)
             .map_err(ResumeError::Hosts)?;
-    if let (Some(narrowed), Some(narrowing)) = (&narrowed, narrowing) {
-        if let Some(on) = narrow_placement(narrowed, &mut candidates, &mut host_sets) {
-            return Err(ResumeError::NarrowedAway {
-                name: manifest_id.to_owned(),
-                on,
-                narrowing: narrowing.to_owned(),
-            });
-        }
+    if let (Some(narrowed), Some(narrowing)) = (&narrowed, narrowing)
+        && let Some(on) = narrow_placement(narrowed, &mut candidates, &mut host_sets)
+    {
+        return Err(ResumeError::NarrowedAway {
+            name: manifest_id.to_owned(),
+            on,
+            narrowing: narrowing.to_owned(),
+        });
     }
     Ok(Resumption {
         found_on,
@@ -3725,13 +3723,11 @@ impl DrainObserver for Recorder<'_> {
                 ("tag", outcome.tag.as_deref().unwrap_or("")),
                 ("status", &outcome.status.to_string()),
             ],
-        ) {
-            if !self
-                .hook_reported
-                .swap(true, std::sync::atomic::Ordering::Relaxed)
-            {
-                self.report(&problem);
-            }
+        ) && !self
+            .hook_reported
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            self.report(&problem);
         }
     }
 }
@@ -4189,12 +4185,11 @@ async fn place_round(
             max_tenants: options.max_tenants,
             id: Some(id),
         };
-        if pinned_host.is_none() {
-            if let Some(driver) = admission.as_deref_mut() {
-                if let Err(error) = driver.admit(&member_id, &host_name).await {
-                    return (placed, seen, true, Some(error));
-                }
-            }
+        if pinned_host.is_none()
+            && let Some(driver) = admission.as_deref_mut()
+            && let Err(error) = driver.admit(&member_id, &host_name).await
+        {
+            return (placed, seen, true, Some(error));
         }
         match client.submit(host, &request).await {
             Ok(id) => {
@@ -4363,12 +4358,12 @@ async fn read_capacity<'a>(client: &JobClient<'_>, hosts: &'a [Host]) -> Vec<Can
             // that did not opt in is scheduled on its leases as before, so this
             // costs one extra round trip per opted-in host per round and none
             // elsewhere.
-            if host.strict_gpu && free > 0 {
-                if let Ok(foreign) = client.foreign_gpu_groups(host).await {
-                    if foreign > 0 {
-                        free = 0;
-                    }
-                }
+            if host.strict_gpu
+                && free > 0
+                && let Ok(foreign) = client.foreign_gpu_groups(host).await
+                && foreign > 0
+            {
+                free = 0;
             }
             Some(free)
         });

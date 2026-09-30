@@ -678,8 +678,8 @@ fn home_filesystem() -> Option<(String, String)> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::{
-        agentless_check, host_check, local_checks_with_stores, ssh_include_checks, LocalStores,
-        Verdict,
+        LocalStores, Verdict, agentless_check, host_check, local_checks_with_stores,
+        ssh_include_checks,
     };
 
     /// An include that cannot be followed is a named `warn`; a good one and a
@@ -707,7 +707,7 @@ mod tests {
     /// still `warn`.
     #[test]
     fn no_agent_with_an_unencrypted_key_is_ok_and_names_the_key() {
-        use russh::keys::ssh_key::{private::Ed25519Keypair, LineEnding, PrivateKey};
+        use russh::keys::ssh_key::{LineEnding, PrivateKey, private::Ed25519Keypair};
 
         let dir = std::env::temp_dir().join(format!("spacedeck-doctor-key-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

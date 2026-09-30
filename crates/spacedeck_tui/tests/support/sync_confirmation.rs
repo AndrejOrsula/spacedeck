@@ -4,14 +4,14 @@
 
 use spacedeck::inventory::Theme;
 use spacedeck::sync::SyncProfile;
-use spacedeck_tui::app::{plan_text, Effect, Face, Key, PendingPlan};
+use spacedeck_tui::app::{Effect, Face, Key, PendingPlan, plan_text};
 use spacedeck_tui::ops::SyncRequest;
 use spacedeck_tui::{App, View};
 
 #[cfg(not(target_arch = "wasm32"))]
-use ratatui::{backend::TestBackend, Terminal};
+use ratatui::{Terminal, backend::TestBackend};
 #[cfg(target_arch = "wasm32")]
-use ratzilla::ratatui::{backend::TestBackend, Terminal};
+use ratzilla::ratatui::{Terminal, backend::TestBackend};
 
 const PRIVATE_OPTION: &str = "private-option-must-not-be-previewed";
 

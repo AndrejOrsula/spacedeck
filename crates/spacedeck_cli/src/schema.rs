@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 
 use clap::{Arg, Command, CommandFactory as _};
 use serde::{Deserialize, Serialize};
-use spacedeck::contract::{Envelope, ExitCode, StreamEvent, SCHEMA};
+use spacedeck::contract::{Envelope, ExitCode, SCHEMA, StreamEvent};
 
 use crate::output::LogEvent;
 
@@ -360,12 +360,7 @@ const LEAVES: &[(&str, OutputKind, HumanStreams, &str)] = &[
         HUMAN_PROTOCOL,
         "spacedeck mcp --stdio",
     ),
-    (
-        "tui",
-        OutputKind::None,
-        HUMAN_TERMINAL,
-        "spacedeck tui",
-    ),
+    ("tui", OutputKind::None, HUMAN_TERMINAL, "spacedeck tui"),
     (
         "serve",
         OutputKind::None,
@@ -443,12 +438,7 @@ const LEAVES: &[(&str, OutputKind, HumanStreams, &str)] = &[
         HUMAN_ANSWER,
         "spacedeck wake relay01 --via edge",
     ),
-    (
-        "schema",
-        OutputKind::Json,
-        HUMAN_ANSWER,
-        "spacedeck schema",
-    ),
+    ("schema", OutputKind::Json, HUMAN_ANSWER, "spacedeck schema"),
     (
         "config check",
         OutputKind::Json,
@@ -1079,9 +1069,11 @@ mod tests {
         for field in ["host", "session", "backend", "text"] {
             assert!(pane["properties"].get(field).is_some(), "{field}");
         }
-        assert!(records
-            .iter()
-            .any(|record| { record["properties"]["type"]["const"] == "summary" }));
+        assert!(
+            records
+                .iter()
+                .any(|record| { record["properties"]["type"]["const"] == "summary" })
+        );
     }
 
     #[test]

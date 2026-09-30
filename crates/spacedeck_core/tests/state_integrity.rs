@@ -14,8 +14,8 @@ use spacedeck_core::audit::{AuditEntry, AuditLog, Face, MAX_AUDIT_RESULTS};
 use spacedeck_core::ledger::{Ledger, LedgerEntry};
 use spacedeck_core::ring::{Point, Ring};
 use spacedeck_core::statedir::{
-    is_read_budget_error, lock_path, publish_private_noclobber, read_to_string_bounded,
-    replace_atomically, StateLock, StateReadBudgetExceeded, MAX_STATE_READ_BYTES,
+    MAX_STATE_READ_BYTES, StateLock, StateReadBudgetExceeded, is_read_budget_error, lock_path,
+    publish_private_noclobber, read_to_string_bounded, replace_atomically,
 };
 use spacedeck_core::usage::UsageCounter;
 
@@ -916,9 +916,11 @@ fn append_and_compact_from_two_processes_keeps_a_whole_ring() {
         read.points.len(),
         "a point was duplicated during compaction"
     );
-    assert!(stamps
-        .iter()
-        .all(|at| (1_000..1_040).contains(at) || (2_000..2_040).contains(at)));
+    assert!(
+        stamps
+            .iter()
+            .all(|at| (1_000..1_040).contains(at) || (2_000..2_040).contains(at))
+    );
     assert!(std::fs::read_dir(&dir).unwrap().all(|entry| {
         entry
             .unwrap()
@@ -995,11 +997,13 @@ fn missing_io_and_corrupt_state_are_distinct_for_each_local_store() {
 
     let audit_path = dir.join("audit.jsonl");
     let audit = AuditLog::at(&audit_path);
-    assert!(audit
-        .read_counted(MAX_AUDIT_RESULTS, &|_| true)
-        .unwrap()
-        .entries
-        .is_empty());
+    assert!(
+        audit
+            .read_counted(MAX_AUDIT_RESULTS, &|_| true)
+            .unwrap()
+            .entries
+            .is_empty()
+    );
     std::fs::write(&audit_path, b"not-json\n{\"schema\":\"old\"}\n").unwrap();
     assert_eq!(
         audit
@@ -1077,11 +1081,13 @@ fn bounded_state_reads_refuse_non_regular_files_before_opening_them() {
     clean(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("state");
-    assert!(Command::new("mkfifo")
-        .arg(&path)
-        .status()
-        .unwrap()
-        .success());
+    assert!(
+        Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
     let error = read_to_string_bounded(&path, MAX_STATE_READ_BYTES).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     let error = AuditLog::at(&path)

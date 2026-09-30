@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::{Args, Subcommand};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use spacedeck::audit::{AuditEntry, Face};
 use spacedeck::contract::{ExitCode, Summary};
@@ -932,9 +932,9 @@ fn submit_safe_argv(stage: &str, external_work: bool) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        after_gate, ensure_context_host, ensure_stage_id, ensure_ttl_seconds, read_json_file,
-        submit_safe_argv, workflow_copy_timeout, WorkflowCommand, CONTROL_FILE_BYTES,
-        DEFAULT_COPY_TIMEOUT,
+        CONTROL_FILE_BYTES, DEFAULT_COPY_TIMEOUT, WorkflowCommand, after_gate, ensure_context_host,
+        ensure_stage_id, ensure_ttl_seconds, read_json_file, submit_safe_argv,
+        workflow_copy_timeout,
     };
     use clap::Parser;
     use std::fs;

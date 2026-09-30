@@ -44,7 +44,6 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use rmcp::handler::server::wrapper::Parameters;
 use serde::Deserialize;
 use serde_json::json;
 use spacedeck::audit::{AuditEntry, Face};
@@ -175,8 +174,8 @@ impl IntoResponse for FaceError {
     fn into_response(self) -> Response {
         let status = match self.code {
             // A read that could not establish an authoritative answer is a
-            // gateway failure even when the nested MCP call reports an
-            // internal JSON-RPC error. The code is the structured contract;
+            // gateway failure even when the shared operation reports an
+            // internal error. The code is the structured contract;
             // flattening it to 500 makes a retryable unavailable fleet look
             // like a broken server.
             spacedeck::contract::ErrorCode::Unreachable => StatusCode::SERVICE_UNAVAILABLE,
@@ -201,7 +200,7 @@ impl IntoResponse for FaceError {
             ),
             ("error".to_owned(), serde_json::Value::String(self.message)),
         ]);
-        // Delegated MCP reads can carry bounded host/retry evidence. Preserve
+        // Shared operations can carry bounded host/retry evidence. Preserve
         // those fields at the REST boundary so both faces expose the same
         // failure classification; the canonical envelope fields above win if
         // a delegated payload ever names one of them.
@@ -529,7 +528,21 @@ struct SessionsQuery {
 #[serde(deny_unknown_fields)]
 struct PeekQuery {
     /// `tmux` or `zellij`, when one name exists in both.
-    backend: Option<crate::mcp::PeekBackend>,
+    backend: Option<crate::requests::PeekBackend>,
+    /// How many lines of the pane to return. Defaults to 200.
+    lines: Option<u32>,
+}
+
+/// Query parameters for the dot-safe session peek alias.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PeekIdentityQuery {
+    /// Inventory name of the host.
+    host: String,
+    /// Literal session name.
+    session: String,
+    /// `tmux` or `zellij`, when one name exists in both.
+    backend: Option<crate::requests::PeekBackend>,
     /// How many lines of the pane to return. Defaults to 200.
     lines: Option<u32>,
 }
@@ -557,7 +570,7 @@ struct LedgerQuery {
     /// How many days back to total. Defaults to 30.
     days: Option<u32>,
     /// `manifest`, `actor` or `host`. Defaults to `manifest`.
-    by: Option<crate::mcp::LedgerBy>,
+    by: Option<crate::requests::LedgerBy>,
 }
 
 /// Query parameters for the idle read.
@@ -1122,6 +1135,7 @@ fn api_routes(api: &Api) -> Router<Api> {
         .route("/api/v1/hosts/{host}", get(host_detail))
         .route("/api/v1/jobs/{id}", get(job_detail))
         .route("/api/v1/sessions", get(sessions))
+        .route("/api/v1/sessions/peek", get(peek_alias))
         .route("/api/v1/sessions/{host}/{session}", get(peek))
         .route("/api/v1/history", get(history))
         .route("/api/v1/ledger", get(ledger))
@@ -1344,8 +1358,8 @@ async fn require_token(
 /// that polls the fleet, and its events exist only while it runs.
 #[cfg(feature = "mcp-http")]
 fn mount_mcp(router: Router, api: Api) -> (Router, ShutdownHook) {
-    use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
     use rmcp::transport::StreamableHttpService;
+    use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 
     // Marked as served over a listener, so a tool call that reaches the
     // handler without the grant this mount inserts is refused rather than run
@@ -1375,6 +1389,10 @@ fn mount_mcp(router: Router, api: Api) -> (Router, ShutdownHook) {
     // it was meant to protect.
     let config =
         rmcp::transport::streamable_http_server::tower::StreamableHttpServerConfig::default()
+            // Duplicated text/structured run output can exceed the SDK's
+            // SSE event cap. Terminal stateless replies use JSON; intermediate
+            // messages, subscriptions and legacy sessions retain SSE.
+            .with_json_response(true)
             .disable_allowed_hosts()
             .disable_allowed_origins();
     // Cancelled when the listener shuts down, which ends every open SSE stream
@@ -1915,23 +1933,21 @@ async fn run(State(api): State<Api>, headers: HeaderMap, Json(body): Json<RunBod
     Json(spacedeck::contract::Envelope::new("run", results)).into_response()
 }
 
-/// Runs one of the MCP face's tools as an HTTP route.
+/// Runs a shared typed operation as an HTTP route.
 ///
-/// The whole of the parity: a route is the tool of the same name, entered
+/// REST and MCP use the same operation, here entered
 /// under `Face::Server` so the trail and the counter say which door was used,
-/// with the tool's refusal read back as this face's own. What each handler
+/// with the typed refusal rendered by this face. What each handler
 /// below adds is the shape of the request — a path segment, a query, a body —
 /// which is the only thing that genuinely differs between the two.
 async fn served<F, T>(api: &Api, verb: &str, call: F) -> Response
 where
-    F: std::future::Future<
-        Output = Result<rmcp::handler::server::wrapper::Json<T>, rmcp::ErrorData>,
-    >,
+    F: std::future::Future<Output = Result<T, FaceError>>,
     T: serde::Serialize,
 {
     api.deck.note_usage(Face::Server, verb);
     match crate::state::FACE.scope(Face::Server, call).await {
-        Ok(rmcp::handler::server::wrapper::Json(body)) => {
+        Ok(body) => {
             // Through `Value` rather than straight to a response body: the
             // status depends on what the answer *is*, and a plan and a result
             // are two variants of one type.
@@ -1948,7 +1964,7 @@ where
                 Json(body).into_response()
             }
         }
-        Err(error) => FaceError::from(error).into_response(),
+        Err(error) => error.into_response(),
     }
 }
 
@@ -1964,12 +1980,12 @@ async fn free(
     if let Err(response) = authorised(&headers, &api) {
         return *response;
     }
-    let args = crate::mcp::FreeSlotsArgs {
+    let args = crate::requests::FreeSlotsArgs {
         hosts: query.hosts,
         require: query.require,
         min_free_mem_mb: query.min_free_mem_mb,
     };
-    served(&api, "free", api.deck.free_slots(Parameters(args))).await
+    served(&api, "free", api.deck.free_slots_operation(args)).await
 }
 
 /// One fresh literal round trip to a host.
@@ -2030,8 +2046,8 @@ async fn host_detail(
     if let Err(response) = authorised(&headers, &api) {
         return *response;
     }
-    let args = crate::mcp::ConfigCheckArgs { hosts: Some(host) };
-    served(&api, "host", api.deck.config_check(Parameters(args))).await
+    let args = crate::requests::ConfigCheckArgs { hosts: Some(host) };
+    served(&api, "host", api.deck.config_check_operation(args)).await
 }
 
 /// One job's record, wherever on the fleet it is.
@@ -2044,13 +2060,13 @@ async fn job_detail(
     if let Err(response) = authorised(&headers, &api) {
         return *response;
     }
-    let args = crate::mcp::JobStatusArgs {
+    let args = crate::requests::JobStatusArgs {
         job_id: Some(id),
         manifest_id: None,
         gang_id: None,
         hosts: query.hosts,
     };
-    served(&api, "job", api.deck.job_status(Parameters(args))).await
+    served(&api, "job", api.deck.job_status_operation(args)).await
 }
 
 /// The terminal sessions on every host in the set.
@@ -2062,16 +2078,16 @@ async fn sessions(
     if let Err(response) = authorised(&headers, &api) {
         return *response;
     }
-    let args = crate::mcp::ListSessionsArgs {
+    let args = crate::requests::ListSessionsArgs {
         hosts: query.hosts,
         include_exited: query.include_exited,
     };
     api.deck.note_usage(Face::Server, "sessions");
     match crate::state::FACE
-        .scope(Face::Server, api.deck.list_sessions(Parameters(args)))
+        .scope(Face::Server, api.deck.list_sessions_operation(args))
         .await
     {
-        Ok(rmcp::handler::server::wrapper::Json(answer)) => {
+        Ok(answer) => {
             // The answer's `ok` is already the listing rule; only the status
             // and the envelope fields are this face's to add.
             let reached_none = !answer.ok;
@@ -2086,7 +2102,7 @@ async fn sessions(
                 Json(body).into_response()
             }
         }
-        Err(error) => FaceError::from(error).into_response(),
+        Err(error) => error.into_response(),
     }
 }
 
@@ -2100,13 +2116,36 @@ async fn peek(
     if let Err(response) = authorised(&headers, &api) {
         return *response;
     }
-    let args = crate::mcp::PeekSessionArgs {
+    let args = crate::requests::PeekSessionArgs {
         host,
         session,
         backend: query.backend,
         lines: query.lines,
     };
-    served(&api, "peek", api.deck.peek_session(Parameters(args))).await
+    served(&api, "peek", api.deck.peek_session_operation(args)).await
+}
+
+/// One session's visible pane through query identity components.
+///
+/// URL clients normalize dot-only path components, including percent-encoded
+/// dots. This additive read-only alias keeps those literal session identities
+/// out of the path while sharing the legacy handler's auth, operation and
+/// envelope.
+async fn peek_alias(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Query(query): Query<PeekIdentityQuery>,
+) -> Response {
+    if let Err(response) = authorised(&headers, &api) {
+        return *response;
+    }
+    let args = crate::requests::PeekSessionArgs {
+        host: query.host,
+        session: query.session,
+        backend: query.backend,
+        lines: query.lines,
+    };
+    served(&api, "peek", api.deck.peek_session_operation(args)).await
 }
 
 /// What was run against this fleet, newest first.
@@ -2118,7 +2157,7 @@ async fn history(
     if let Err(response) = authorised(&headers, &api) {
         return *response;
     }
-    let args = crate::mcp::HistoryArgs {
+    let args = crate::requests::HistoryArgs {
         limit: query.limit,
         host: query.host,
         action: query.action,
@@ -2128,12 +2167,12 @@ async fn history(
     api.deck.note_usage(Face::Server, "history");
     match crate::state::FACE
         .scope(Face::Server, async {
-            api.deck.history(Parameters(args)).await
+            api.deck.history_operation(args).await
         })
         .await
     {
-        Ok(rmcp::handler::server::wrapper::Json(body)) => Json(body).into_response(),
-        Err(error) => FaceError::from(error).into_response(),
+        Ok(body) => Json(body).into_response(),
+        Err(error) => error.into_response(),
     }
 }
 
@@ -2146,11 +2185,11 @@ async fn ledger(
     if let Err(response) = authorised(&headers, &api) {
         return *response;
     }
-    let args = crate::mcp::LedgerArgs {
+    let args = crate::requests::LedgerArgs {
         days: query.days,
         by: query.by,
     };
-    served(&api, "ledger", api.deck.ledger(Parameters(args))).await
+    served(&api, "ledger", api.deck.ledger_operation(args)).await
 }
 
 /// Why this machine cannot do what it is being asked to do.
@@ -2162,8 +2201,8 @@ async fn doctor(
     if let Err(response) = authorised(&headers, &api) {
         return *response;
     }
-    let args = crate::mcp::DoctorArgs { probe: query.probe };
-    served(&api, "doctor", api.deck.doctor(Parameters(args))).await
+    let args = crate::requests::DoctorArgs { probe: query.probe };
+    served(&api, "doctor", api.deck.doctor_operation(args)).await
 }
 
 /// The cards the telemetry ring saw idle for a whole window.
@@ -2175,12 +2214,12 @@ async fn gpus_idle(
     if let Err(response) = authorised(&headers, &api) {
         return *response;
     }
-    let args = crate::mcp::GpusIdleArgs {
+    let args = crate::requests::GpusIdleArgs {
         hosts: query.hosts,
         window: query.window,
         threshold: query.threshold,
     };
-    served(&api, "gpus_idle", api.deck.gpus_idle(Parameters(args))).await
+    served(&api, "gpus_idle", api.deck.gpus_idle_operation(args)).await
 }
 
 /// The plan tokens this fleet has minted and not yet consumed.
@@ -2197,11 +2236,11 @@ async fn plans(
     match crate::state::FACE
         .scope(
             Face::Server,
-            api.deck.plans_list(Parameters(crate::mcp::NoArgs {})),
+            api.deck.plans_list_operation(crate::requests::NoArgs {}),
         )
         .await
     {
-        Ok(rmcp::handler::server::wrapper::Json(mut body)) => {
+        Ok(mut body) => {
             if !may_mutate {
                 // The read-only token is the one handed to a phone from a QR
                 // code, and a pending plan is an authorisation waiting to be
@@ -2217,7 +2256,7 @@ async fn plans(
             }
             Json(body).into_response()
         }
-        Err(error) => FaceError::from(error).into_response(),
+        Err(error) => error.into_response(),
     }
 }
 
@@ -2231,17 +2270,17 @@ async fn revoke_plan(
         return *response;
     }
     api.deck.note_usage(Face::Server, "plans revoke");
-    let args = crate::mcp::PlansRevokeArgs { plan_token: token };
+    let args = crate::requests::PlansRevokeArgs { plan_token: token };
     // No gate of its own: revoking removes an authorisation, so the failure
     // mode is that something does not happen.
     match crate::state::FACE
         .scope(Face::Server, async {
-            api.deck.plans_revoke(Parameters(args)).await
+            api.deck.plans_revoke_operation(args).await
         })
         .await
     {
-        Ok(rmcp::handler::server::wrapper::Json(body)) => Json(body).into_response(),
-        Err(error) => FaceError::from(error).into_response(),
+        Ok(body) => Json(body).into_response(),
+        Err(error) => error.into_response(),
     }
 }
 
@@ -2263,7 +2302,7 @@ async fn cancel_job(
         Ok(body) => body,
         Err(response) => return *response,
     };
-    let args = crate::mcp::JobCancelArgs {
+    let args = crate::requests::JobCancelArgs {
         job_id: Some(id),
         manifest_id: None,
         gang_id: None,
@@ -2272,7 +2311,7 @@ async fn cancel_job(
         plan: body.plan,
         plan_token: body.plan_token,
     };
-    served(&api, "job_cancel", api.deck.job_cancel(Parameters(args))).await
+    served(&api, "job_cancel", api.deck.job_cancel_operation(args)).await
 }
 
 /// A JSON body that may be absent, read as its type's default when it is.
@@ -2340,7 +2379,7 @@ async fn submit(
     if let Err(response) = authorised_to_mutate(&headers, &api) {
         return *response;
     }
-    let args = crate::mcp::SubmitArgs {
+    let args = crate::requests::SubmitArgs {
         manifest: body.manifest,
         drain: body.drain,
         idempotency_token: body.idempotency_token,
@@ -2348,7 +2387,7 @@ async fn submit(
         plan: body.plan,
         plan_token: body.plan_token,
     };
-    served(&api, "submit", api.deck.submit(Parameters(args))).await
+    served(&api, "submit", Box::pin(api.deck.submit_operation(args))).await
 }
 
 /// Re-adopt a half-drained manifest and place what fits.
@@ -2360,13 +2399,13 @@ async fn resume(
     if let Err(response) = authorised_to_mutate(&headers, &api) {
         return *response;
     }
-    let args = crate::mcp::ResumeArgs {
+    let args = crate::requests::ResumeArgs {
         manifest_id: body.manifest_id,
         hosts: body.hosts,
         plan: body.plan,
         plan_token: body.plan_token,
     };
-    served(&api, "resume", api.deck.resume(Parameters(args))).await
+    served(&api, "resume", api.deck.resume_operation(args)).await
 }
 
 /// Execute a named sync profile, or plan it.
@@ -2378,13 +2417,13 @@ async fn run_sync(
     if let Err(response) = authorised_to_mutate(&headers, &api) {
         return *response;
     }
-    let args = crate::mcp::SyncArgs {
+    let args = crate::requests::SyncArgs {
         profile: body.profile,
         on: body.on,
         plan: body.plan,
         plan_token: body.plan_token,
     };
-    served(&api, "sync", api.deck.sync(Parameters(args))).await
+    served(&api, "sync", api.deck.sync_operation(args)).await
 }
 
 /// Starts an owned, bounded sync or gang watch.
@@ -2472,7 +2511,7 @@ async fn copy(State(api): State<Api>, headers: HeaderMap, Json(body): Json<CopyB
     if let Err(response) = authorised_to_mutate(&headers, &api) {
         return *response;
     }
-    let args = crate::mcp::CopyArgs {
+    let args = crate::requests::CopyArgs {
         hosts: body.hosts,
         sources: body.sources,
         destination: body.destination,
@@ -2481,7 +2520,7 @@ async fn copy(State(api): State<Api>, headers: HeaderMap, Json(body): Json<CopyB
         plan: body.plan,
         plan_token: body.plan_token,
     };
-    served(&api, "copy", api.deck.copy(Parameters(args))).await
+    served(&api, "copy", api.deck.copy_operation(args)).await
 }
 
 /// Bring a path back from each host, without a profile.
@@ -2493,7 +2532,7 @@ async fn fetch(
     if let Err(response) = authorised_to_mutate(&headers, &api) {
         return *response;
     }
-    let args = crate::mcp::FetchArgs {
+    let args = crate::requests::FetchArgs {
         hosts: body.hosts,
         remote: body.remote,
         into: body.into,
@@ -2501,7 +2540,7 @@ async fn fetch(
         plan: body.plan,
         plan_token: body.plan_token,
     };
-    served(&api, "fetch", api.deck.fetch(Parameters(args))).await
+    served(&api, "fetch", api.deck.fetch_operation(args)).await
 }
 
 /// Wake hosts that are off.
@@ -2509,13 +2548,13 @@ async fn wake(State(api): State<Api>, headers: HeaderMap, Json(body): Json<WakeB
     if let Err(response) = authorised_to_mutate(&headers, &api) {
         return *response;
     }
-    let args = crate::mcp::WakeArgs {
+    let args = crate::requests::WakeArgs {
         hosts: body.hosts,
         via: body.via,
         plan: body.plan,
         plan_token: body.plan_token,
     };
-    served(&api, "wake", api.deck.wake(Parameters(args))).await
+    served(&api, "wake", api.deck.wake_operation(args)).await
 }
 
 /// The event stream the cockpit subscribes to.
@@ -2896,7 +2935,7 @@ async fn stream_events(
     mut authenticated: Option<SocketPermit>,
     unauthenticated: Option<PendingPermit>,
 ) {
-    use axum::extract::ws::{close_code, Message};
+    use axum::extract::ws::{Message, close_code};
     use futures::StreamExt as _;
 
     // Split, so the socket can be read while it is being written. The first
@@ -3239,7 +3278,7 @@ fn descriptor_targets(soft: u64, hard: Option<u64>) -> Vec<u64> {
 /// `None` where the limit is unlimited or this platform has none to read.
 #[cfg(unix)]
 fn raise_descriptor_limit() -> Option<u64> {
-    use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
     let limit = getrlimit(Resource::Nofile);
     let soft = limit.current?;
     for target in descriptor_targets(soft, limit.maximum) {
@@ -3275,7 +3314,7 @@ fn raise_descriptor_limit() -> Option<u64> {
 fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = ()> + Send + 'static> {
     #[cfg(unix)]
     {
-        use tokio::signal::unix::{signal, SignalKind};
+        use tokio::signal::unix::{SignalKind, signal};
         let mut interrupt = signal(SignalKind::interrupt())?;
         let mut terminate = signal(SignalKind::terminate())?;
         Ok(async move {

@@ -26,29 +26,27 @@ pub fn mismatch(document: &Value, schema: &Value, value: &Value, at: &str) -> Op
         };
     }
     for key in ["anyOf", "oneOf"] {
-        if let Some(choices) = schema.get(key).and_then(Value::as_array) {
-            if !choices
+        if let Some(choices) = schema.get(key).and_then(Value::as_array)
+            && !choices
                 .iter()
                 .any(|choice| mismatch(document, choice, value, at).is_none())
-            {
-                let reasons: Vec<String> = choices
-                    .iter()
-                    .filter_map(|choice| mismatch(document, choice, value, at))
-                    .collect();
-                return Some(format!(
-                    "{at}: no {key} branch matches ({})",
-                    reasons.join("; ")
-                ));
-            }
+        {
+            let reasons: Vec<String> = choices
+                .iter()
+                .filter_map(|choice| mismatch(document, choice, value, at))
+                .collect();
+            return Some(format!(
+                "{at}: no {key} branch matches ({})",
+                reasons.join("; ")
+            ));
         }
     }
-    if let Some(all) = schema.get("allOf").and_then(Value::as_array) {
-        if let Some(reason) = all
+    if let Some(all) = schema.get("allOf").and_then(Value::as_array)
+        && let Some(reason) = all
             .iter()
             .find_map(|part| mismatch(document, part, value, at))
-        {
-            return Some(reason);
-        }
+    {
+        return Some(reason);
     }
     if schema
         .get("const")
@@ -56,10 +54,10 @@ pub fn mismatch(document: &Value, schema: &Value, value: &Value, at: &str) -> Op
     {
         return Some(format!("{at}: {value} is not the constant"));
     }
-    if let Some(choices) = schema.get("enum").and_then(Value::as_array) {
-        if !choices.contains(value) {
-            return Some(format!("{at}: {value} is not in the enum"));
-        }
+    if let Some(choices) = schema.get("enum").and_then(Value::as_array)
+        && !choices.contains(value)
+    {
+        return Some(format!("{at}: {value} is not in the enum"));
     }
     if let Some(kind) = schema.get("type") {
         let kinds: Vec<&str> = match kind {
@@ -98,14 +96,13 @@ pub fn mismatch(document: &Value, schema: &Value, value: &Value, at: &str) -> Op
 /// what `additionalProperties` allows beside them.
 fn object_mismatch(document: &Value, schema: &Value, value: &Value, at: &str) -> Option<String> {
     let object = value.as_object()?;
-    if let Some(required) = schema.get("required").and_then(Value::as_array) {
-        if let Some(missing) = required
+    if let Some(required) = schema.get("required").and_then(Value::as_array)
+        && let Some(missing) = required
             .iter()
             .filter_map(Value::as_str)
             .find(|key| !object.contains_key(*key))
-        {
-            return Some(format!("{at}: required property `{missing}` is missing"));
-        }
+    {
+        return Some(format!("{at}: required property `{missing}` is missing"));
     }
     let properties = schema.get("properties").and_then(Value::as_object);
     for (key, field) in object {

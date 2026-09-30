@@ -18,7 +18,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::FutureExt;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
+use spacedeck::HostTransport;
+use spacedeck::Inventory;
 use spacedeck::audit::AuditLog;
 use spacedeck::capability::{self, JobSupport};
 use spacedeck::job::JobStatus;
@@ -27,15 +29,13 @@ use spacedeck::ring::Ring;
 use spacedeck::ssh::{SshConfigFile, SshTransport};
 use spacedeck::transport::Transport;
 use spacedeck::usage::UsageCounter;
-use spacedeck::HostTransport;
-use spacedeck::Inventory;
 use spacedeck_server::Spacedeck;
+use spacedeck_tui::HttpOps;
 use spacedeck_tui::ops::{
     CancelRequest, FleetOps, GangWatchSpec, Gated, ResumeAnswer, ResumeRequest, RunAnswer,
     SubmitAnswer, SubmitRequest, SyncRequest, SyncWatchSpec, WatchControlId, WatchControlRequest,
     WatchSpec, WatchStartAnswer, WatchStartRequest,
 };
-use spacedeck_tui::HttpOps;
 
 const OP_TIMEOUT: Duration = Duration::from_secs(20);
 const LONG_OP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -217,10 +217,10 @@ async fn stop_watch_and_verify(ops: &HttpOps, control: &WatchControlRequest) {
 
     for _ in 0..40 {
         let status = tokio::time::timeout(WATCH_STATUS_TIMEOUT, ops.watch_status(control)).await;
-        if let Ok(Ok(status)) = status {
-            if status.lifecycle.is_terminal() {
-                return;
-            }
+        if let Ok(Ok(status)) = status
+            && status.lifecycle.is_terminal()
+        {
+            return;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -259,10 +259,10 @@ async fn wait_watch_terminal(
     let deadline = Instant::now() + OP_TIMEOUT;
     loop {
         let status = tokio::time::timeout(WATCH_STATUS_TIMEOUT, ops.watch_status(control)).await;
-        if let Ok(Ok(status)) = status {
-            if status.lifecycle.is_terminal() {
-                return status;
-            }
+        if let Ok(Ok(status)) = status
+            && status.lifecycle.is_terminal()
+        {
+            return status;
         }
         assert!(
             Instant::now() < deadline,
@@ -654,10 +654,12 @@ async fn exercise(
         .await
         .expect("free slots");
     assert_eq!(free.get("target").map(|row| row.free), Some(1), "{free:?}");
-    assert!(!bounded("host detail", ops.host_detail("target"))
-        .await
-        .expect("host detail")
-        .is_empty());
+    assert!(
+        !bounded("host detail", ops.host_detail("target"))
+            .await
+            .expect("host detail")
+            .is_empty()
+    );
     let checks = bounded("doctor", ops.checks()).await.expect("doctor");
     assert!(
         checks

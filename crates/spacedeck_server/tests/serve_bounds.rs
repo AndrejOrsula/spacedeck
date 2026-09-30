@@ -23,11 +23,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
+use spacedeck::Inventory;
 use spacedeck::plan::PlanStore;
 use spacedeck::ssh::SshTransport;
-use spacedeck::Inventory;
-use spacedeck_server::http::{serve_listener, ServeLimits};
 use spacedeck_server::Spacedeck;
+use spacedeck_server::http::{ServeLimits, serve_listener};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 const TOKEN: &str = "correct-horse-battery-staple";
@@ -333,7 +333,7 @@ async fn read_until_closed(
                 return (
                     String::from_utf8_lossy(&answer).into_owned(),
                     started.elapsed(),
-                )
+                );
             }
             Ok(read) => answer.extend_from_slice(&buffer[..read]),
         }

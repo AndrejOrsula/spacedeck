@@ -9,15 +9,15 @@
 )]
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use spacedeck_core::inventory::Host;
 use spacedeck_core::jobs::{JobClient, JobClientError};
 use spacedeck_core::manifest::ManifestKind;
 use spacedeck_core::schedule::{
-    prepare_submit, submit_manifest_with_authority_and_hook, SilentObserver, SubmitError,
-    SubmitOptions, Submitted,
+    SilentObserver, SubmitError, SubmitOptions, Submitted, prepare_submit,
+    submit_manifest_with_authority_and_hook,
 };
 use spacedeck_core::token::{
     AuthorityClaim, SubmissionMember, SubmissionOptions, SubmissionRecord, TokenAuthority,

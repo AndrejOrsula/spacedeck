@@ -2,7 +2,7 @@
 
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
-use super::{parse_from, Command, RunArgs};
+use super::{Command, RunArgs, parse_from};
 
 const AGENT_SCRIPT_EXAMPLE: &str = "$ spacedeck run --script - --on @queues";
 
@@ -21,9 +21,11 @@ fn run_args<const N: usize>(words: [&str; N]) -> RunArgs {
 
 #[test]
 fn documented_stdin_script_example_has_script_intent_in_typed_args() {
-    assert!(include_str!("../../../docs/automation.md")
-        .lines()
-        .any(|line| line.trim_start().starts_with(AGENT_SCRIPT_EXAMPLE)));
+    assert!(
+        include_str!("../../../docs/automation.md")
+            .lines()
+            .any(|line| line.trim_start().starts_with(AGENT_SCRIPT_EXAMPLE))
+    );
 
     let args = run_args(["run", "--script", "-", "--on", "@queues"]);
     assert_eq!(args.on.as_deref(), Some("@queues"));
@@ -124,6 +126,8 @@ fn the_documented_diff_example_diffs_whichever_side_the_flag_is_on() {
         assert_eq!(set, "@work");
         assert_eq!(payload, ["cat", "/etc/os-release"]);
     }
-    assert!(include_str!("../../../docs/automation.md")
-        .contains("`run --diff @work -- cat /etc/os-release`"));
+    assert!(
+        include_str!("../../../docs/automation.md")
+            .contains("`run --diff @work -- cat /etc/os-release`")
+    );
 }

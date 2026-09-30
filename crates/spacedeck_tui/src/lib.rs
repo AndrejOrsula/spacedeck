@@ -30,13 +30,13 @@ use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 #[cfg(feature = "native")]
 use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 
 pub use app::{
-    display_run_environment, parse_browser_environment, App, ConfirmationMeta, Effect, ExecTarget,
-    Key, OverlayKind, PendingPlan, Placement, RequestKind, RequestState, RequestTicket,
-    SelectionIdentity, View, BROWSER_ENV_INVALID,
+    App, BROWSER_ENV_INVALID, ConfirmationMeta, Effect, ExecTarget, Key, OverlayKind, PendingPlan,
+    Placement, RequestKind, RequestState, RequestTicket, SelectionIdentity, View,
+    display_run_environment, parse_browser_environment,
 };
 pub use ops::{CapacityRow, FleetOps, JobRow, Listing, LogChunk, RunAnswer, RunRow, SyncRow};
 
@@ -614,26 +614,25 @@ fn start<'a>(app: &mut App, ops: &'a dyn FleetOps, effect: Effect) -> Option<Ans
             // line and would have removed the rail for the rest of the session
             // — the second wide run of the evening would go without asking.
             let approved = std::mem::take(&mut app.confirmed);
-            if !approved {
-                if let Some(hosts) = ops.resolve(&host_set) {
-                    if hosts.len() > app.autoconfirm_max_hosts {
-                        app.overlay = crate::app::Overlay::Confirm {
-                            plan: format!(
-                                "run {} on {} host(s)\n\n{}",
-                                command.join(" "),
-                                hosts.len(),
-                                hosts.join(", ")
-                            ),
-                            then: Box::new(Effect::Run {
-                                host_set,
-                                command,
-                                cwd,
-                                env,
-                            }),
-                        };
-                        return None;
-                    }
-                }
+            if !approved
+                && let Some(hosts) = ops.resolve(&host_set)
+                && hosts.len() > app.autoconfirm_max_hosts
+            {
+                app.overlay = crate::app::Overlay::Confirm {
+                    plan: format!(
+                        "run {} on {} host(s)\n\n{}",
+                        command.join(" "),
+                        hosts.len(),
+                        hosts.join(", ")
+                    ),
+                    then: Box::new(Effect::Run {
+                        host_set,
+                        command,
+                        cwd,
+                        env,
+                    }),
+                };
+                return None;
             }
             app.status = format!("running on {host_set}");
             // Line by line where the source can, so the view folds as the
@@ -1415,15 +1414,14 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
                 app.watch_summary = Some(started.summary.clone());
                 app.watch_events.clear();
                 app.watch_dropped_events = 0;
-                if started.kind == crate::ops::WatchKind::Sync {
-                    if let Some(profile) =
+                if started.kind == crate::ops::WatchKind::Sync
+                    && let Some(profile) =
                         app.selected_profile().map(|profile| profile.name.clone())
-                    {
-                        app.sync_state.insert(
-                            profile,
-                            format!("watch {}", watch_lifecycle_text(started.lifecycle)),
-                        );
-                    }
+                {
+                    app.sync_state.insert(
+                        profile,
+                        format!("watch {}", watch_lifecycle_text(started.lifecycle)),
+                    );
                 }
                 app.status = format!("watch started: {}", watch_lifecycle_text(started.lifecycle));
             }
@@ -1455,15 +1453,14 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
                 app.watch_lifecycle = Some(answer.lifecycle);
                 app.watch_events = answer.events;
                 app.watch_dropped_events = answer.dropped_events;
-                if answer.kind == crate::ops::WatchKind::Sync {
-                    if let Some(profile) =
+                if answer.kind == crate::ops::WatchKind::Sync
+                    && let Some(profile) =
                         app.selected_profile().map(|profile| profile.name.clone())
-                    {
-                        app.sync_state.insert(
-                            profile,
-                            format!("watch {}", watch_lifecycle_text(answer.lifecycle)),
-                        );
-                    }
+                {
+                    app.sync_state.insert(
+                        profile,
+                        format!("watch {}", watch_lifecycle_text(answer.lifecycle)),
+                    );
                 }
                 let event = app.watch_events.last().map(|event| event.text.as_str());
                 app.status = event.map_or_else(
@@ -1737,10 +1734,10 @@ async fn event_loop(
         // clock read at start-up would have the job table ageing backwards
         // relative to the wall.
         app.now_ms = wall_clock_ms();
-        if app.refresh_deadline_ms.is_none() {
-            if let Some(now) = app.now_ms {
-                app.schedule_refresh(now, ops.refresh_interval());
-            }
+        if app.refresh_deadline_ms.is_none()
+            && let Some(now) = app.now_ms
+        {
+            app.schedule_refresh(now, ops.refresh_interval());
         }
         terminal.draw(|frame| view::draw(frame, app))?;
 
@@ -1798,12 +1795,11 @@ async fn event_loop(
         } else {
             200
         };
-        if event::poll(std::time::Duration::from_millis(poll_for))? {
-            if let Event::Key(key) = event::read()? {
-                if handle_key_event(terminal, app, ops, &mut action, &mut sweep, key).await? {
-                    return Ok(());
-                }
-            }
+        if event::poll(std::time::Duration::from_millis(poll_for))?
+            && let Event::Key(key) = event::read()?
+            && handle_key_event(terminal, app, ops, &mut action, &mut sweep, key).await?
+        {
+            return Ok(());
         }
 
         // `kill <pid>` from another terminal is how an operator gets out of a
@@ -2229,7 +2225,7 @@ fn yank(text: &str) -> Result<(), String> {
 #[cfg(all(test, feature = "native"))]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod placement_tests {
-    use super::{placed_argv, Placement};
+    use super::{Placement, placed_argv};
 
     fn ssh() -> Vec<String> {
         vec!["ssh".to_owned(), "user@fieldnode".to_owned()]
@@ -2383,13 +2379,13 @@ mod theme_tests {
 #[cfg(all(test, feature = "native"))]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod sweep_tests {
-    use super::{absorb, Answer, Freshness};
+    use super::{Answer, Freshness, absorb};
+    use crate::View;
     use crate::app::App;
     use crate::ops::{
         CancelAnswer, CancelRequest, CannedOps, FleetOps, Gated, JobRow, Listing, LogChunk,
         OpsError, OpsFuture, Plan, ResumeAnswer, ResumeRequest, RunAnswer,
     };
-    use crate::View;
     use spacedeck::telemetry::{GpuSample, HostSample};
     use std::sync::{Arc, Mutex};
 

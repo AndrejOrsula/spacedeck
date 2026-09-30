@@ -90,19 +90,19 @@ pub async fn list_jobs(
 ) -> JobListing {
     let mut listing = JobListing::default();
 
-    if let Retention::Days(days) = retention {
-        if days > 0 {
-            let mut sweeps = Vec::with_capacity(hosts.len());
-            for host in hosts {
-                sweeps.push(client.prune(host, days));
-            }
-            for (host, outcome) in hosts
-                .iter()
-                .zip(crate::fanout::buffered(sweeps, concurrency).await)
-            {
-                if outcome.is_err() {
-                    listing.prune_failed.push(host.name.clone());
-                }
+    if let Retention::Days(days) = retention
+        && days > 0
+    {
+        let mut sweeps = Vec::with_capacity(hosts.len());
+        for host in hosts {
+            sweeps.push(client.prune(host, days));
+        }
+        for (host, outcome) in hosts
+            .iter()
+            .zip(crate::fanout::buffered(sweeps, concurrency).await)
+        {
+            if outcome.is_err() {
+                listing.prune_failed.push(host.name.clone());
             }
         }
     }

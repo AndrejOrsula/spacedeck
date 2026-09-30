@@ -65,6 +65,7 @@ This table covers API routes registered with a literal path and a named function
 | `POST` | `/api/v1/run` | `run` | Fan-out exec over HTTP, behind the plan gate. |
 | `GET` | `/api/v1/schema` | `schema` | The `spacedeck schema` document: every verb, argument and exit code. |
 | `GET` | `/api/v1/sessions` | `sessions` | The terminal sessions on every host in the set. |
+| `GET` | `/api/v1/sessions/peek` | `peek_alias` | One session's visible pane through query identity components. |
 | `GET` | `/api/v1/sessions/{host}/{session}` | `peek` | One session's visible pane, without attaching to it. |
 | `POST` | `/api/v1/submit` | `submit` | Queue a manifest's jobs onto the fleet. |
 | `GET` | `/api/v1/sync` | `sync_profiles` | The sync profiles this server's own configuration declares. |
@@ -106,6 +107,10 @@ A route reads only the keys listed for it and refuses any other with 400 and `in
 | `GET` | `/api/v1/ledger` | `by` | no | `manifest`, `actor` or `host`. Defaults to `manifest`. |
 | `GET` | `/api/v1/sessions` | `hosts` (or `on`) | no | Host-set expression to list. Defaults to `@all`. |
 | `GET` | `/api/v1/sessions` | `include_exited` | no | Include sessions that have already exited. Defaults to false. |
+| `GET` | `/api/v1/sessions/peek` | `host` | yes | Inventory name of the host. |
+| `GET` | `/api/v1/sessions/peek` | `session` | yes | Literal session name. |
+| `GET` | `/api/v1/sessions/peek` | `backend` | no | `tmux` or `zellij`, when one name exists in both. |
+| `GET` | `/api/v1/sessions/peek` | `lines` | no | How many lines of the pane to return. Defaults to 200. |
 | `GET` | `/api/v1/sessions/{host}/{session}` | `backend` | no | `tmux` or `zellij`, when one name exists in both. |
 | `GET` | `/api/v1/sessions/{host}/{session}` | `lines` | no | How many lines of the pane to return. Defaults to 200. |
 | `GET` | `/api/v1/watch/{id}` | `control_id` | yes | The caller-private identity the watch was started with. Required. |

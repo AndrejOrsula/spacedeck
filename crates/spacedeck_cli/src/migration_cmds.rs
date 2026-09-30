@@ -7,8 +7,8 @@ use spacedeck::contract::ExitCode;
 use spacedeck::token::{MigrationPlan, TokenAuthority};
 use spacedeck::{Config, Host, Inventory};
 
-use crate::error::CliError;
 use crate::Cli;
+use crate::error::CliError;
 
 #[derive(Debug, Args)]
 pub(crate) struct MigrationArgs {
@@ -189,19 +189,25 @@ tags = ["no-exec"]
         ] {
             let mut args = request();
             args.authorities = names.into_iter().map(str::to_owned).collect();
-            assert!(inputs(&args, &config, &inventory)
-                .unwrap_err()
-                .contains(fragment));
+            assert!(
+                inputs(&args, &config, &inventory)
+                    .unwrap_err()
+                    .contains(fragment)
+            );
         }
         let mut args = request();
         args.namespace = "fresh".to_owned();
-        assert!(inputs(&args, &config, &inventory)
-            .unwrap_err()
-            .contains("cannot reset"));
+        assert!(
+            inputs(&args, &config, &inventory)
+                .unwrap_err()
+                .contains("cannot reset")
+        );
         args.namespace = "fleet".to_owned();
         args.writers_fenced = false;
-        assert!(inputs(&args, &config, &inventory)
-            .unwrap_err()
-            .contains("fenced first"));
+        assert!(
+            inputs(&args, &config, &inventory)
+                .unwrap_err()
+                .contains("fenced first")
+        );
     }
 }

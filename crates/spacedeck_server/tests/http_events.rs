@@ -10,9 +10,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use futures::{SinkExt as _, StreamExt as _};
+use spacedeck::Inventory;
 use spacedeck::plan::PlanStore;
 use spacedeck::ssh::SshTransport;
-use spacedeck::Inventory;
 use spacedeck_server::Spacedeck;
 
 const TOKEN: &str = "correct-horse-battery-staple";

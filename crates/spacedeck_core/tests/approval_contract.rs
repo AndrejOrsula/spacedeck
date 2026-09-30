@@ -637,11 +637,13 @@ fn a_fifo_plan_record_cannot_pin_a_state_reader() {
     std::fs::create_dir_all(store.path()).unwrap();
     let token = "plan-fifo";
     let path = store.path().join(format!("{token}.json"));
-    assert!(Command::new("mkfifo")
-        .arg(&path)
-        .status()
-        .unwrap()
-        .success());
+    assert!(
+        Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "plan_consume_worker", "--nocapture"])
         .env("SPACEDECK_APPROVAL_STORE", store.path())

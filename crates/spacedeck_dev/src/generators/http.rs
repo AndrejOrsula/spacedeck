@@ -23,7 +23,7 @@
 //! `docs/automation.md`.
 
 use crate::error::{Error, Result};
-use crate::generated_doc::{repo_root, GeneratedDoc};
+use crate::generated_doc::{GeneratedDoc, repo_root};
 use std::fmt::Write as _;
 use syn::visit::Visit;
 
@@ -295,20 +295,21 @@ struct RouteCollector {
 
 impl Visit<'_> for RouteCollector {
     fn visit_expr_method_call(&mut self, call: &syn::ExprMethodCall) {
-        if call.method == "route" && call.args.len() == 2 {
-            if let Some(path) = literal(&call.args[0]) {
-                for (method, handler) in call
-                    .args
-                    .get(1)
-                    .map(methods_and_handlers)
-                    .unwrap_or_default()
-                {
-                    self.routes.push(Route {
-                        path: path.clone(),
-                        method,
-                        handler,
-                    });
-                }
+        if call.method == "route"
+            && call.args.len() == 2
+            && let Some(path) = literal(&call.args[0])
+        {
+            for (method, handler) in call
+                .args
+                .get(1)
+                .map(methods_and_handlers)
+                .unwrap_or_default()
+            {
+                self.routes.push(Route {
+                    path: path.clone(),
+                    method,
+                    handler,
+                });
             }
         }
         syn::visit::visit_expr_method_call(self, call);
@@ -337,10 +338,10 @@ fn methods_and_handlers(expr: &syn::Expr) -> Vec<(String, String)> {
     match expr {
         syn::Expr::MethodCall(chained) => {
             let mut found = methods_and_handlers(&chained.receiver);
-            if let Some(syn::Expr::Path(handler)) = chained.args.first() {
-                if let Some(name) = handler.path.segments.last() {
-                    found.push((chained.method.to_string(), name.ident.to_string()));
-                }
+            if let Some(syn::Expr::Path(handler)) = chained.args.first()
+                && let Some(name) = handler.path.segments.last()
+            {
+                found.push((chained.method.to_string(), name.ident.to_string()));
             }
             found
         }

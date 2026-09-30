@@ -941,10 +941,10 @@ pub type LiveRun = std::sync::mpsc::Receiver<spacedeck::contract::StreamEvent>;
 /// vocabulary is the drift S1 exists to remove.
 pub use spacedeck::ops::{
     FleetError as OpsError, FleetErrorKind as OpsErrorKind, GangWatchMember, GangWatchSnapshot,
-    GangWatchSpec, SyncWatchSpec, WatchControlId, WatchControlRequest, WatchEvent, WatchEventLog,
-    WatchHeartbeat, WatchKind, WatchLifecycle, WatchPolicy, WatchSpec, WatchStartAnswer,
-    WatchStartRequest, WatchStarted, WatchState, WatchStatus, WatchStopped, WATCH_ACTIVE_HARD_CAP,
-    WATCH_LEASE_SECS,
+    GangWatchSpec, SyncWatchSpec, WATCH_ACTIVE_HARD_CAP, WATCH_LEASE_SECS, WatchControlId,
+    WatchControlRequest, WatchEvent, WatchEventLog, WatchHeartbeat, WatchKind, WatchLifecycle,
+    WatchPolicy, WatchSpec, WatchStartAnswer, WatchStartRequest, WatchStarted, WatchState,
+    WatchStatus, WatchStopped,
 };
 
 /// What the cockpit can ask of a fleet.
@@ -1643,14 +1643,14 @@ mod native {
     use super::{
         AlreadySubmitted, CancelAnswer, CancelRequest, CancelSummary, CancelUnreachable, Cancelled,
         CancelledJob, CapacityRow, CheckRow, ConfigHostRow, FinishedJob, FleetOps,
-        GangWatchSnapshot, Gated, HistoryRow, JobDetail, JobRow, LedgerRow, Listing, LogChunk,
-        ManifestInput, OpsFuture, Plan, PlanRow, ResumeAnswer, ResumeLivenessError, ResumePreview,
-        ResumeRequest, Resumed, RunAnswer, RunRow, RunningJob, SessionRow, SetRow, SubmitAnswer,
-        SubmitRequest, Submitted, SyncAnswer, SyncRequest, SyncResult, SyncRow, SyncSummary,
-        Synced, UnplacedJob, WakeAnswer, WakeRequest, WakeSent, WatchControlId,
-        WatchControlRequest, WatchEventLog, WatchHeartbeat, WatchKind, WatchLifecycle, WatchSpec,
-        WatchStartAnswer, WatchStartRequest, WatchStatus, WatchStopped, Woken, IDLE_WINDOW_MS,
-        WATCH_ACTIVE_HARD_CAP, WATCH_LEASE_SECS,
+        GangWatchSnapshot, Gated, HistoryRow, IDLE_WINDOW_MS, JobDetail, JobRow, LedgerRow,
+        Listing, LogChunk, ManifestInput, OpsFuture, Plan, PlanRow, ResumeAnswer,
+        ResumeLivenessError, ResumePreview, ResumeRequest, Resumed, RunAnswer, RunRow, RunningJob,
+        SessionRow, SetRow, SubmitAnswer, SubmitRequest, Submitted, SyncAnswer, SyncRequest,
+        SyncResult, SyncRow, SyncSummary, Synced, UnplacedJob, WATCH_ACTIVE_HARD_CAP,
+        WATCH_LEASE_SECS, WakeAnswer, WakeRequest, WakeSent, WatchControlId, WatchControlRequest,
+        WatchEventLog, WatchHeartbeat, WatchKind, WatchLifecycle, WatchSpec, WatchStartAnswer,
+        WatchStartRequest, WatchStatus, WatchStopped, Woken,
     };
 
     /// Maximum manifest paths retained by the native picker.
@@ -1676,10 +1676,10 @@ mod native {
                 *cached = host;
                 return;
             }
-            if self.hosts.len() >= MAX_JOB_HOST_CACHE_ENTRIES {
-                if let Some(oldest) = self.order.pop_front() {
-                    self.hosts.remove(&oldest);
-                }
+            if self.hosts.len() >= MAX_JOB_HOST_CACHE_ENTRIES
+                && let Some(oldest) = self.order.pop_front()
+            {
+                self.hosts.remove(&oldest);
             }
             self.order.push_back(id.clone());
             self.hosts.insert(id, host);
@@ -2336,12 +2336,12 @@ mod native {
                 ManifestInput::Text(text) => text.clone(),
             };
             let identity = content_identity(&text);
-            if let Some(expected) = expected_identity {
-                if expected != identity {
-                    return Err(OpsError::refused(
-                        "the manifest changed after planning; create a new plan",
-                    ));
-                }
+            if let Some(expected) = expected_identity
+                && expected != identity
+            {
+                return Err(OpsError::refused(
+                    "the manifest changed after planning; create a new plan",
+                ));
             }
             Ok((text, identity))
         }
@@ -3635,10 +3635,9 @@ mod native {
                 .token_authority
                 .as_ref()
                 .and_then(|authority| authority.host(self.inventory.hosts()).ok())
+                && !search.iter().any(|host| host.name == authority.name)
             {
-                if !search.iter().any(|host| host.name == authority.name) {
-                    search.push(authority.clone());
-                }
+                search.push(authority.clone());
             }
             // An explicit `on` is the narrowing of the manifest core loads, as
             // the CLI's `--on` and MCP's `hosts` are: it intersects
@@ -4192,10 +4191,10 @@ mod native {
                 return;
             };
             // First time this session, or not at all. See `counted`.
-            if let Ok(mut seen) = self.counted.lock() {
-                if !seen.insert(verb.to_owned()) {
-                    return;
-                }
+            if let Ok(mut seen) = self.counted.lock()
+                && !seen.insert(verb.to_owned())
+            {
+                return;
             }
             let _ = counter.note(spacedeck::audit::Face::Tui, verb);
         }
@@ -5450,9 +5449,9 @@ mod native {
     mod tests {
         use super::{
             CancelRequest, CancelSummary, CancelUnreachable, Cancelled, CancelledJob, Inventory,
-            JobHostCache, NativeOps, NativePlanBinding, NativeWatch, NativeWatchStatus,
-            NativeWatchWorker, PreparedResume, PreparedSync, ResumeRequest, SubmitRequest,
-            SyncRequest, MAX_JOB_HOST_CACHE_ENTRIES,
+            JobHostCache, MAX_JOB_HOST_CACHE_ENTRIES, NativeOps, NativePlanBinding, NativeWatch,
+            NativeWatchStatus, NativeWatchWorker, PreparedResume, PreparedSync, ResumeRequest,
+            SubmitRequest, SyncRequest,
         };
         use crate::FleetOps;
         use spacedeck::ssh::SshConfigFile;
@@ -6080,13 +6079,14 @@ command = ["true"]
             let error = ops.wake(&request).await.unwrap_err();
             assert_eq!(error.kind, super::super::OpsErrorKind::Refused);
             assert!(error.message.contains("mac"), "{error}");
-            assert!(ops
-                .plans
-                .clone()
-                .unwrap()
-                .pending(0)
-                .unwrap_or_default()
-                .is_empty());
+            assert!(
+                ops.plans
+                    .clone()
+                    .unwrap()
+                    .pending(0)
+                    .unwrap_or_default()
+                    .is_empty()
+            );
             let _ = std::fs::remove_dir_all(state);
         }
 
@@ -6217,20 +6217,21 @@ command = ["true"]
             let error = ops.submit(&confirmation).await.unwrap_err();
             assert_eq!(error.kind, super::super::OpsErrorKind::Refused);
             assert!(error.message.contains("manifest changed"), "{error}");
-            assert!(ops
-                .plans
-                .as_ref()
-                .unwrap()
-                .peek(&token, spacedeck::plan::now_secs())
-                .is_ok());
+            assert!(
+                ops.plans
+                    .as_ref()
+                    .unwrap()
+                    .peek(&token, spacedeck::plan::now_secs())
+                    .is_ok()
+            );
             assert_eq!(ops.transport.ssh().connections_opened(), 0);
             let _ = std::fs::remove_dir_all(state);
         }
 
         #[tokio::test]
         async fn native_submit_confirmation_starts_once_and_duplicate_is_refused() {
-            use std::sync::atomic::{AtomicUsize, Ordering};
             use std::sync::Arc;
+            use std::sync::atomic::{AtomicUsize, Ordering};
             use std::time::Duration;
 
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6312,8 +6313,8 @@ command = ["true"]
 
         #[tokio::test]
         async fn a_native_untokened_submit_without_an_authority_reaches_the_transport() {
-            use std::sync::atomic::{AtomicUsize, Ordering};
             use std::sync::Arc;
+            use std::sync::atomic::{AtomicUsize, Ordering};
             use std::time::Duration;
 
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6513,8 +6514,8 @@ command = ["true"]
 
         #[tokio::test]
         async fn configured_read_concurrency_bounds_mock_fanout() {
-            use std::sync::atomic::{AtomicUsize, Ordering};
             use std::sync::Arc;
+            use std::sync::atomic::{AtomicUsize, Ordering};
 
             let (config, inventory) = Inventory::from_toml(
                 r"

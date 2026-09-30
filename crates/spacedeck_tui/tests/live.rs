@@ -9,10 +9,10 @@
 #![cfg(feature = "native")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use ratatui::backend::TestBackend;
 use ratatui::Terminal;
-use spacedeck::ssh::{HostKeyPolicy, SshTransport};
+use ratatui::backend::TestBackend;
 use spacedeck::Inventory;
+use spacedeck::ssh::{HostKeyPolicy, SshTransport};
 use spacedeck_tui::{App, FleetOps, NativeOps, View};
 
 fn screen(app: &App) -> String {

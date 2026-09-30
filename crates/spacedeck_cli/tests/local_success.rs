@@ -661,10 +661,12 @@ fn local_cli_success_matrix() {
     assert_eq!(run["command"], "run");
     assert_eq!(run["ok"], true);
     assert_eq!(run["results"][0]["status"], "ok");
-    assert!(run["results"][0]["stdout"]
-        .as_str()
-        .unwrap()
-        .contains("run-output"));
+    assert!(
+        run["results"][0]["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("run-output")
+    );
 
     let success_manifest = fixture.root.join("success.toml");
     std::fs::write(
@@ -852,9 +854,11 @@ command = ["sh", "-c", "printf 'resume-{seed}\\n'; sleep 3"]
     let resume_path = resume_manifest.to_str().expect("resume path utf8");
     let resume_submit =
         fixture.json_lines(&["--json", "submit", "--token", "resume-token", resume_path]);
-    assert!(resume_submit
-        .iter()
-        .any(|line| line["type"] == "job_placed"));
+    assert!(
+        resume_submit
+            .iter()
+            .any(|line| line["type"] == "job_placed")
+    );
     let resume_plan = fixture.json(&["--json", "resume", "resume", "--on", "local", "--plan"]);
     assert_eq!(resume_plan["command"], "resume");
     assert_eq!(resume_plan["plan"], true);
@@ -945,11 +949,11 @@ command = ["sh", "-c", "printf 'resume-{seed}\\n'; sleep 3"]
     fixture.create_tmux_session();
     let sessions = fixture.json(&["--json", "sessions", "--on", "local"]);
     assert_eq!(sessions["command"], "sessions");
-    assert!(sessions["results"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|row| { row["name"] == "$7" && row["backend"] == "tmux" && row["exited"] == false }));
+    assert!(
+        sessions["results"].as_array().unwrap().iter().any(|row| {
+            row["name"] == "$7" && row["backend"] == "tmux" && row["exited"] == false
+        })
+    );
     let peek_deadline = Instant::now() + Duration::from_secs(5);
     let peek = loop {
         let candidate = fixture.json_lines(&["--json", "peek", "local/$7", "--lines", "10"]);
@@ -1045,10 +1049,12 @@ mkpath = true
     assert_eq!(mixed_body[0]["command"], "sync");
     assert_eq!(mixed_body[0]["ok"], false);
     assert_eq!(mixed_body[0]["code"], "invalid_arguments");
-    assert!(mixed_body[0]["error"]
-        .as_str()
-        .unwrap_or_default()
-        .contains("remote path"));
+    assert!(
+        mixed_body[0]["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("remote path")
+    );
     assert!(
         !destination.exists(),
         "mixed preflight created local destination: {}",

@@ -631,10 +631,12 @@ mod tests {
         assert_eq!(context.reachable_count, 2);
         assert_eq!(context.load.unwrap().count, 2);
         assert!((context.load.unwrap().max - 3.0).abs() < f64::EPSILON);
-        assert!(context
-            .text_lines()
-            .iter()
-            .any(|line| line.contains("caller now")));
+        assert!(
+            context
+                .text_lines()
+                .iter()
+                .any(|line| line.contains("caller now"))
+        );
 
         let empty = summarize(
             &points,
@@ -756,9 +758,11 @@ mod tests {
         assert_eq!(context.processes[0].at, 12);
         assert_eq!(context.processes[0].command, "cmdwithcontrols");
         assert_eq!(context.processes[0].user.as_deref(), Some("user"));
-        assert!(context
-            .text_lines()
-            .iter()
-            .all(|line| { line.chars().all(|character| !character.is_control()) }));
+        assert!(
+            context
+                .text_lines()
+                .iter()
+                .all(|line| { line.chars().all(|character| !character.is_control()) })
+        );
     }
 }

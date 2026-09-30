@@ -9,10 +9,14 @@ pub fn record(root: &Path, job_dir: &Path, host: &spacedeck::Host) -> spacedeck:
     let stderr = diagnostic_lines(0..25);
     std::fs::write(job_dir.join("stderr.log"), stderr).unwrap();
     let ring = spacedeck::ring::Ring::at(root.join("telemetry"), 16).with_sampled_by("cli");
-    let first = spacedeck::telemetry::HostSample::parse(host,
-        "load=1 0 0\nmem_total=100\nmem_avail=80\ngpu=0, fixture, 100, 20, 10, 30, fixture-gpu\ngpu_procs=1\ngpu_proc=fixture-gpu, 123, 20, fixture-process, fixture-user\n");
-    let second = spacedeck::telemetry::HostSample::parse(host,
-        "load=3 0 0\nmem_total=100\nmem_avail=60\ngpu=0, fixture, 100, 40, 90, 40, fixture-gpu\ngpu_procs=0\n");
+    let first = spacedeck::telemetry::HostSample::parse(
+        host,
+        "load=1 0 0\nmem_total=100\nmem_avail=80\ngpu=0, fixture, 100, 20, 10, 30, fixture-gpu\ngpu_procs=1\ngpu_proc=fixture-gpu, 123, 20, fixture-process, fixture-user\n",
+    );
+    let second = spacedeck::telemetry::HostSample::parse(
+        host,
+        "load=3 0 0\nmem_total=100\nmem_avail=60\ngpu=0, fixture, 100, 40, 90, 40, fixture-gpu\ngpu_procs=0\n",
+    );
     ring.record_at(&first, 0).unwrap();
     ring.record_at(&first, 1000).unwrap();
     ring.clone()

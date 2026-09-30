@@ -3,12 +3,12 @@
 use spacedeck_core::inventory::Host;
 use spacedeck_core::manifest::Manifest;
 #[cfg(feature = "system")]
-use spacedeck_core::schedule::{prepare_submission, PreparedSubmission};
+use spacedeck_core::schedule::{PreparedSubmission, prepare_submission};
 use spacedeck_core::token::{
-    frame_owner, plan_legacy_migration, plan_legacy_migration_from_scan, unframe_owner,
     AuthorityClaim, AuthorityError, LegacyClaim, LegacyScan, MigrationError, SubmissionAdmission,
     SubmissionHookPhase, SubmissionLaunchPhase, SubmissionMember, SubmissionOptions,
-    SubmissionRecord, TokenAuthority, TokenOwner,
+    SubmissionRecord, TokenAuthority, TokenOwner, frame_owner, plan_legacy_migration,
+    plan_legacy_migration_from_scan, unframe_owner,
 };
 
 fn host(name: &str) -> Host {
@@ -271,16 +271,18 @@ fn durable_submission_record_rejects_changed_admission_and_unknown_members() {
     .unwrap();
     record.mark_launch_ready(admission.clone()).unwrap();
     assert!(record.mark_member_launched("point-unknown").is_err());
-    assert!(record
-        .mark_launch_ready(
-            SubmissionAdmission::new(
-                vec!["worker-b".to_owned()],
-                vec![SubmissionMember::on_host("point-0", 0, "worker-b")],
-                "b".repeat(64),
+    assert!(
+        record
+            .mark_launch_ready(
+                SubmissionAdmission::new(
+                    vec!["worker-b".to_owned()],
+                    vec![SubmissionMember::on_host("point-0", 0, "worker-b")],
+                    "b".repeat(64),
+                )
+                .unwrap()
             )
-            .unwrap()
-        )
-        .is_err());
+            .is_err()
+    );
 }
 
 #[test]
@@ -501,7 +503,7 @@ mod authority_required {
     use spacedeck_core::inventory::{Host, Limits};
     use spacedeck_core::jobs::{JobClient, JobClientError};
     use spacedeck_core::schedule::{
-        claim_store_and_prune, prepare_submit, SubmitError, SubmitOptions,
+        SubmitError, SubmitOptions, claim_store_and_prune, prepare_submit,
     };
     use spacedeck_core::transport::{BoxFuture, ExecOutcome, Transport, TransportError};
 

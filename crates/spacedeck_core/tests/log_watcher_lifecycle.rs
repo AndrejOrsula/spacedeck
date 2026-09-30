@@ -17,7 +17,7 @@
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -25,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use spacedeck_core::job::{JobId, JobMeta, StateRoot};
-use spacedeck_core::launch::{claim_slots_script, launch, parse_claim, LaunchSpec};
+use spacedeck_core::launch::{LaunchSpec, claim_slots_script, launch, parse_claim};
 use spacedeck_core::manifest::RenderedCommand;
 use spacedeck_core::render::WireCommand;
 
@@ -369,10 +369,10 @@ fn cleanup_empty(
 
 fn wait_for_numeric_until(path: &Path, deadline: Instant) -> Option<u32> {
     while Instant::now() < deadline {
-        if let Ok(value) = std::fs::read_to_string(path) {
-            if let Ok(value) = value.trim().parse() {
-                return Some(value);
-            }
+        if let Ok(value) = std::fs::read_to_string(path)
+            && let Ok(value) = value.trim().parse()
+        {
+            return Some(value);
         }
         thread::sleep(Duration::from_millis(20));
     }
@@ -391,10 +391,10 @@ fn discover_cleanup_target(id: &JobId, dir: &Path) -> Option<CleanupTarget> {
         if Instant::now() >= deadline {
             return None;
         }
-        if let Some(identity) = process_identity(controller_pid) {
-            if identity.cmdline.contains(dir.to_string_lossy().as_ref()) {
-                break identity;
-            }
+        if let Some(identity) = process_identity(controller_pid)
+            && identity.cmdline.contains(dir.to_string_lossy().as_ref())
+        {
+            break identity;
         }
         thread::sleep(Duration::from_millis(20));
     };
@@ -430,10 +430,10 @@ fn recover_missing_job_dir(dir: &Path) -> bool {
 fn wait_for_numeric(path: &Path, timeout: Duration) -> u32 {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if let Ok(value) = std::fs::read_to_string(path) {
-            if let Ok(value) = value.trim().parse() {
-                return value;
-            }
+        if let Ok(value) = std::fs::read_to_string(path)
+            && let Ok(value) = value.trim().parse()
+        {
+            return value;
         }
         thread::sleep(Duration::from_millis(20));
     }

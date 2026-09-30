@@ -517,7 +517,7 @@ fn positional(a: &[&str], b: &[&str]) -> Vec<Op> {
 )]
 mod tests {
     use super::*;
-    use crate::contract::{fold_results, HostResult};
+    use crate::contract::{HostResult, fold_results};
 
     const RELEASE: &str = "NAME=\"Ubuntu\"\nVERSION_ID=\"24.04\"\nID=ubuntu\n";
 

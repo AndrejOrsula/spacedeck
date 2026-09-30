@@ -12,13 +12,13 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt as _;
-use rmcp::model::{CallToolRequestParams, ClientCapabilities, ClientInfo, Implementation};
 use rmcp::ServiceExt as _;
+use rmcp::model::{CallToolRequestParams, ClientCapabilities, ClientInfo, Implementation};
+use spacedeck::Inventory;
 use spacedeck::plan::PlanStore;
 use spacedeck::transport::{BoxFuture, ExecOutcome, Transport, TransportError};
-use spacedeck::Inventory;
-use spacedeck_server::http::router;
 use spacedeck_server::Spacedeck;
+use spacedeck_server::http::router;
 use tower::ServiceExt as _;
 
 const TOKEN: &str = "gpu-recovery-test-token";
@@ -435,9 +435,11 @@ async fn http_and_mcp_preserve_capacity_policy_states_and_schema() {
     assert_eq!(fleet["unsupported"]["effective"], 1);
     assert_eq!(fleet["unknown"]["recovery"]["state"], "unknown");
     assert_eq!(fleet["unknown"]["effective"], 1);
-    assert!(fleet["unknown"]["recovery"]["error"]
-        .as_str()
-        .is_some_and(|error| error.contains("transport failed")));
+    assert!(
+        fleet["unknown"]["recovery"]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("transport failed"))
+    );
     assert_eq!(fleet["explicit"]["recovery"]["state"], "unhealthy");
     assert_eq!(fleet["explicit"]["configured"], 3);
     assert_eq!(fleet["explicit"]["effective"], 3);

@@ -409,10 +409,12 @@ command = ["run"]
     let admission = plan.admit(&candidates, &always).expect("feasible");
     let rank_zero = admission.rendezvous("g", 0, None);
     assert_eq!(rank_zero["coord"], "[2001:db8::1]:5555");
-    assert!(admission
-        .peers
-        .iter()
-        .all(|peer| peer.starts_with('[') && peer.contains("]:5555")));
+    assert!(
+        admission
+            .peers
+            .iter()
+            .all(|peer| peer.starts_with('[') && peer.contains("]:5555"))
+    );
     assert!(admission.hostfile().contains("2001:db8::1 slots=1"));
     assert!(admission.hostfile().contains("2001:db8::2 slots=1"));
 }

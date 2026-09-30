@@ -20,7 +20,7 @@
 //! Drift can therefore only be a red build, never a quiet omission.
 
 use crate::error::{Error, Result};
-use crate::generated_doc::{repo_root, GeneratedDoc};
+use crate::generated_doc::{GeneratedDoc, repo_root};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -224,24 +224,24 @@ struct ReadSites {
 
 impl<'ast> Visit<'ast> for ReadSites {
     fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
-        if let syn::Expr::Path(path) = &*call.func {
-            if is_env_read(&path.path) {
-                match call.args.first() {
-                    Some(syn::Expr::Lit(syn::ExprLit {
-                        lit: syn::Lit::Str(literal),
-                        ..
-                    })) => {
-                        self.found
-                            .entry(literal.value())
-                            .or_default()
-                            .insert(self.file.clone());
-                    }
-                    Some(other) => {
-                        self.unresolved
-                            .push(format!("a {} expression", expression_kind(other)));
-                    }
-                    None => self.unresolved.push("no argument".to_owned()),
+        if let syn::Expr::Path(path) = &*call.func
+            && is_env_read(&path.path)
+        {
+            match call.args.first() {
+                Some(syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Str(literal),
+                    ..
+                })) => {
+                    self.found
+                        .entry(literal.value())
+                        .or_default()
+                        .insert(self.file.clone());
                 }
+                Some(other) => {
+                    self.unresolved
+                        .push(format!("a {} expression", expression_kind(other)));
+                }
+                None => self.unresolved.push("no argument".to_owned()),
             }
         }
         syn::visit::visit_expr_call(self, call);

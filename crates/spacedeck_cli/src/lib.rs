@@ -40,7 +40,7 @@ use spacedeck::capability;
 use spacedeck::contract::{Envelope, ExitCode, HostResult, Summary};
 // `exec::run` is reached through its module rather than imported bare: this
 // crate's own entry point is `run`, and a bare import would shadow it.
-use spacedeck::exec::{self, run_streamed, RunOptions};
+use spacedeck::exec::{self, RunOptions, run_streamed};
 use spacedeck::hostset::{Allowlist, Usage};
 use spacedeck::local::HostTransport;
 use spacedeck::ssh::{HostKeyPolicy, SshTransport};
@@ -1617,10 +1617,10 @@ async fn cmd_serve(cli: &Cli, args: &ServeArgs) -> Result<ExitCode, CliError> {
         }
         // The phone's way in: scan, open, install. Only on a terminal, where
         // the blocks render; in a log they would be noise.
-        if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
-            if let Some(code) = qr::render(&format!("http://{addr}/")) {
-                eprintln!("{code}");
-            }
+        if std::io::IsTerminal::is_terminal(&std::io::stderr())
+            && let Some(code) = qr::render(&format!("http://{addr}/"))
+        {
+            eprintln!("{code}");
         }
     }
     // Every `ServeError` is refused before the listener is up — no token, a
@@ -1883,12 +1883,11 @@ fn shell_word(word: &str) -> String {
 fn read_config_once(path: &std::path::Path) -> std::io::Result<String> {
     static CACHE: std::sync::Mutex<Option<(std::path::PathBuf, String)>> =
         std::sync::Mutex::new(None);
-    if let Ok(guard) = CACHE.lock() {
-        if let Some((cached, text)) = guard.as_ref() {
-            if cached == path {
-                return Ok(text.clone());
-            }
-        }
+    if let Ok(guard) = CACHE.lock()
+        && let Some((cached, text)) = guard.as_ref()
+        && cached == path
+    {
+        return Ok(text.clone());
     }
     let text = std::fs::read_to_string(path)?;
     if let Ok(mut guard) = CACHE.lock() {
@@ -2960,7 +2959,7 @@ async fn cmd_wake(cli: &Cli, args: &WakeArgs) -> Result<ExitCode, CliError> {
 ///
 /// Local plan scans use the same bounded blocking gate as other state reads.
 async fn cmd_plans(cli: &Cli, sub: &PlansCommand) -> Result<ExitCode, CliError> {
-    use spacedeck::plan::{now_secs, PlanStore};
+    use spacedeck::plan::{PlanStore, now_secs};
 
     let store = PlanStore::discover()
         .ok_or_else(|| "no state directory: $HOME and $XDG_STATE_HOME are both unset".to_owned())?;
@@ -3569,15 +3568,15 @@ async fn cmd_history(cli: &Cli, args: &HistoryArgs) -> Result<ExitCode, CliError
                     if !all_actors && !actor.is_empty() && entry.actor != actor {
                         return false;
                     }
-                    if let Some(action) = &action {
-                        if &entry.action != action {
-                            return false;
-                        }
+                    if let Some(action) = &action
+                        && &entry.action != action
+                    {
+                        return false;
                     }
-                    if let Some(host) = &host {
-                        if !entry.hosts.iter().any(|h| h == host) {
-                            return false;
-                        }
+                    if let Some(host) = &host
+                        && !entry.hosts.iter().any(|h| h == host)
+                    {
+                        return false;
                     }
                     true
                 })
@@ -3756,7 +3755,7 @@ fn report(cli: &Cli, command: &str, results: Vec<HostResult>, no_fold: bool) {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use super::{cancel_selector, parse_duration, parse_prune_window, transport, HostKeyPolicy};
+    use super::{HostKeyPolicy, cancel_selector, parse_duration, parse_prune_window, transport};
 
     /// A secret given two ways is resolved only when both agree, and a
     /// refusal never repeats either value.
@@ -3878,10 +3877,12 @@ mod tests {
                 0o600
             );
         }
-        assert!(super::write_proposal(&cli, "replacement")
-            .unwrap_err()
-            .message
-            .contains("already exists"));
+        assert!(
+            super::write_proposal(&cli, "replacement")
+                .unwrap_err()
+                .message
+                .contains("already exists")
+        );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
         std::fs::remove_dir_all(dir).unwrap();
     }

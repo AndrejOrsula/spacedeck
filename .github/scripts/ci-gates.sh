@@ -95,12 +95,47 @@ ensure_cargo_deny() {
     printf 'cargo-deny: %s\n' "$CARGO_DENY_VERSION"
 }
 
+cleanup_ci_roots() {
+    local status=$?
+    local cleanup_status=0
+    local removal_status
+    if [[ -n "${CI_STATE_DIR:-}" ]]; then
+        if rm -rf -- "$CI_STATE_DIR"; then
+            :
+        else
+            removal_status=$?
+            cleanup_status=$removal_status
+        fi
+    fi
+    if [[ -n "${CI_TMPDIR:-}" ]]; then
+        if rm -rf -- "$CI_TMPDIR"; then
+            :
+        else
+            removal_status=$?
+            if (( cleanup_status == 0 )); then
+                cleanup_status=$removal_status
+            fi
+        fi
+    fi
+    if (( status == 0 && cleanup_status != 0 )); then
+        return "$cleanup_status"
+    fi
+    return "$status"
+}
+
 plant_state_sentinels() {
     local temp_root="${RUNNER_TEMP:-$ROOT/target}"
+    CI_STATE_DIR=
+    CI_TMPDIR=
+    trap cleanup_ci_roots EXIT
+
     mkdir -p "$temp_root"
+    CI_TMPDIR="$(mktemp -d /tmp/spacedeck-ci.XXXXXX)"
+    chmod 700 "$CI_TMPDIR"
+    export TMPDIR="$CI_TMPDIR"
+
     CI_STATE_DIR="$(mktemp -d "$temp_root/spacedeck-state.XXXXXX")"
     export CI_STATE_DIR
-    trap 'rm -rf -- "$CI_STATE_DIR"' EXIT
 
     mkdir -p "$CI_STATE_DIR/spacedeck"
     : > "$CI_STATE_DIR/spacedeck/audit.jsonl"
@@ -135,6 +170,14 @@ run_native_gate() {
     python3 -B -m unittest discover -s .github/scripts/tests
     cargo fmt --all --check
     cargo test -p spacedeck_core --no-default-features --no-run --locked
+    # --lib and separate invocations keep workspace/dev dependencies from
+    # enabling optional RMCP support in the bare or HTTP-only server.
+    cargo check -p spacedeck_server --lib --locked --no-default-features
+    local features
+    for features in mcp http mcp,http mcp-http; do
+        cargo check -p spacedeck_server --lib --locked --no-default-features --features "$features"
+    done
+    cargo check -p spacedeck_server --lib --locked
     cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
     plant_state_sentinels

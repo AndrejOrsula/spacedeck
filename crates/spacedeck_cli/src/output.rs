@@ -3,10 +3,10 @@
 
 use spacedeck::capability::{HostCapabilities, JobSupport};
 use spacedeck::contract::{
-    fold_results, Envelope, ErrorCode, HostResult, HostStatus, Stream, StreamEvent,
-    Summary as ResultSummary, SCHEMA,
+    Envelope, ErrorCode, HostResult, HostStatus, SCHEMA, Stream, StreamEvent,
+    Summary as ResultSummary, fold_results,
 };
-use spacedeck::doctor::{worst, Check, Verdict};
+use spacedeck::doctor::{Check, Verdict, worst};
 use spacedeck::telemetry::{GpuMemoryStatus, GpuSample, HostSample};
 use spacedeck::{Config, Host, Inventory};
 
@@ -268,10 +268,10 @@ pub fn human(results: &[HostResult], no_fold: bool) {
         }
         // Reasons never fold: why a host was unreachable is specific to it.
         for r in results {
-            if r.status == HostStatus::Unreachable {
-                if let Some(err) = &r.error {
-                    eprintln!("{}: {err}", r.host);
-                }
+            if r.status == HostStatus::Unreachable
+                && let Some(err) = &r.error
+            {
+                eprintln!("{}: {err}", r.host);
             }
         }
     }
@@ -398,10 +398,10 @@ pub fn diff(json: bool, results: &[HostResult]) {
         }
     }
     for r in results {
-        if r.status == HostStatus::Unreachable {
-            if let Some(err) = &r.error {
-                eprintln!("{}: {err}", r.host);
-            }
+        if r.status == HostStatus::Unreachable
+            && let Some(err) = &r.error
+        {
+            eprintln!("{}: {err}", r.host);
         }
     }
     for line in silent_failures(results) {
@@ -1802,7 +1802,7 @@ pub fn host_sets(json: bool, inventory: &Inventory) {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use super::{inventory_drift, one_host_lines, JobStatusForOutput, LogEvent};
+    use super::{JobStatusForOutput, LogEvent, inventory_drift, one_host_lines};
     use spacedeck::capability::{Capabilities, HostCapabilities};
     use spacedeck::contract::{HostResult, HostStatus, Stream, Summary};
     use spacedeck::doctor::Verdict;

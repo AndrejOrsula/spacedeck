@@ -5,14 +5,14 @@
 use std::collections::BTreeMap;
 
 use spacedeck::manifest::{JobPreview, RenderedCommand};
-use spacedeck_tui::app::{plan_text_with_jobs, Effect, Face, Key, PendingPlan};
+use spacedeck_tui::app::{Effect, Face, Key, PendingPlan, plan_text_with_jobs};
 use spacedeck_tui::ops::SubmitRequest;
 use spacedeck_tui::{App, View};
 
 #[cfg(not(target_arch = "wasm32"))]
-use ratatui::{backend::TestBackend, Terminal};
+use ratatui::{Terminal, backend::TestBackend};
 #[cfg(target_arch = "wasm32")]
-use ratzilla::ratatui::{backend::TestBackend, Terminal};
+use ratzilla::ratatui::{Terminal, backend::TestBackend};
 
 const PRIVATE_VALUE: &str = "PRIVATE_ENV_VALUE";
 const HOSTS: usize = 8;

@@ -6,13 +6,14 @@
 //! apart — an allowlist enforced in one and forgotten in the other is worse
 //! than no allowlist, because it reads as a guarantee.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
 use spacedeck::audit::{AuditEntry, AuditLog, ClientRecord, Face};
 use spacedeck::contract::ErrorCode;
 use spacedeck::hostset::Allowlist;
+#[cfg(any(feature = "http", feature = "mcp"))]
 use spacedeck::ledger::Ledger;
 use spacedeck::local::HostTransport;
 use spacedeck::plan::{self, PlanStore};
@@ -45,9 +46,9 @@ tokio::task_local! {
 
     /// Which face is being served, set by whichever one entered.
     ///
-    /// The HTTP routes call the MCP face's tools rather than reimplementing
-    /// them, so the tool bodies cannot name their own face any more: a
-    /// `run` from the cockpit that recorded itself as `mcp` would put the
+    /// HTTP and MCP call the same typed handlers, so those handlers
+    /// cannot name their own face: a `run` from the cockpit that recorded
+    /// itself as `mcp` would put the
     /// wrong word in the trail and in the usage counter. The default is
     /// [`Face::Mcp`], because that face is the one that reaches a tool without
     /// going through anything else.
@@ -129,6 +130,32 @@ pub enum FaceErrorKind {
 }
 
 impl FaceError {
+    /// Preserve the structured details and classification from a shared
+    /// operation without routing REST through a JSON-RPC error first.
+    #[cfg(any(feature = "http", feature = "mcp"))]
+    fn with_data(mut self, data: Option<Value>) -> Self {
+        if let Some(code) = data
+            .as_ref()
+            .and_then(|data| data.get("code"))
+            .and_then(Value::as_str)
+            .and_then(|code| code.parse().ok())
+        {
+            self.code = code;
+        }
+        self.data = data;
+        self
+    }
+
+    #[cfg(any(feature = "http", feature = "mcp"))]
+    pub(crate) fn refused_with_data(message: impl Into<String>, data: Option<Value>) -> Self {
+        Self::refused(message).with_data(data)
+    }
+
+    #[cfg(any(feature = "http", feature = "mcp"))]
+    pub(crate) fn internal_with_data(message: impl Into<String>, data: Option<Value>) -> Self {
+        Self::internal(message).with_data(data)
+    }
+
     /// A refusal with an explicit code.
     #[must_use]
     pub fn coded(code: ErrorCode, message: impl Into<String>) -> Self {
@@ -165,12 +192,10 @@ impl FaceError {
 impl From<rmcp::ErrorData> for FaceError {
     /// A refusal that came back from a tool, read as this face's own.
     ///
-    /// The HTTP routes call the MCP face's tools rather than reimplementing
-    /// them, so a refusal crosses one boundary on its way out. What has
-    /// to survive that crossing is the classification: the JSON-RPC code says
-    /// whose fault it was, and the `code` this server puts in `data` says
-    /// what kind of refusal it was. Losing either would make the HTTP face's
-    /// answers vaguer than the MCP face's for the same call.
+    /// Retained for callers converting MCP errors when both faces are built.
+    /// REST handlers now use typed operations directly. This compatibility
+    /// conversion preserves both the JSON-RPC fault class and the structured
+    /// `data.code` classification, including additional failure details.
     fn from(error: rmcp::ErrorData) -> Self {
         let coded = error
             .data
@@ -272,6 +297,7 @@ struct Inner {
     /// Deriving this from the audit path keeps the constructor's existing
     /// injection seam intact while preventing doctor and ledger reads from
     /// reopening the process-global state root.
+    #[cfg(any(feature = "http", feature = "mcp"))]
     ledger: Option<Ledger>,
     /// The `spacedeck schema` document, handed in by the CLI face.
     ///
@@ -454,6 +480,7 @@ impl Spacedeck {
         usage: Option<UsageCounter>,
         ring: Option<spacedeck::ring::Ring>,
     ) -> Self {
+        #[cfg(any(feature = "http", feature = "mcp"))]
         let ledger = audit.as_ref().and_then(|audit| {
             audit
                 .path()
@@ -478,6 +505,7 @@ impl Spacedeck {
                 plans,
                 audit,
                 usage,
+                #[cfg(any(feature = "http", feature = "mcp"))]
                 ledger,
                 schema: std::sync::OnceLock::new(),
                 watchers: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -508,6 +536,7 @@ impl Spacedeck {
 
     /// Whether this handle serves requests through the HTTP listener.
     #[must_use]
+    #[cfg(feature = "mcp")]
     pub(crate) fn is_http(&self) -> bool {
         self.over_http
     }
@@ -858,6 +887,7 @@ impl Spacedeck {
     /// from the environment of the blocking worker. That distinction keeps a
     /// test fixture and a service launched with explicit state on their own
     /// files.
+    #[cfg(any(feature = "http", feature = "mcp"))]
     pub(crate) fn doctor_stores(&self) -> spacedeck::doctor::LocalStores {
         spacedeck::doctor::LocalStores {
             audit: self.inner.audit.clone(),
@@ -870,6 +900,7 @@ impl Spacedeck {
 
     /// The ledger selected alongside this server's audit state.
     #[must_use]
+    #[cfg(any(feature = "http", feature = "mcp"))]
     pub(crate) fn ledger_store(&self) -> Option<&Ledger> {
         self.inner.ledger.as_ref()
     }
@@ -1159,7 +1190,7 @@ impl Spacedeck {
         &self,
         client: &spacedeck::jobs::JobClient<'_>,
         hosts: &[Host],
-        args: &crate::mcp::JobCancelArgs,
+        args: &crate::requests::JobCancelArgs,
     ) -> Result<ResolvedCancel, FaceError> {
         // This face has no `--all-mine`: an agent must not be able to stop
         // every job on the fleet with one argument it chose itself.
@@ -1541,17 +1572,19 @@ mod tests {
         let deck = deck("watcher-generation-exhaustion");
         let original = tokio::spawn(std::future::pending::<()>());
         let original_abort = original.abort_handle();
-        assert!(deck
-            .try_add_watcher(9, "spacedeck://jobs".to_owned(), original)
-            .is_some());
+        assert!(
+            deck.try_add_watcher(9, "spacedeck://jobs".to_owned(), original)
+                .is_some()
+        );
         deck.inner
             .next_watcher_generation
             .store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
         let replacement = tokio::spawn(std::future::pending::<()>());
         let replacement_abort = replacement.abort_handle();
-        assert!(deck
-            .try_add_watcher(9, "spacedeck://jobs".to_owned(), replacement)
-            .is_none());
+        assert!(
+            deck.try_add_watcher(9, "spacedeck://jobs".to_owned(), replacement)
+                .is_none()
+        );
         assert_eq!(deck.watcher_count(), 1);
         assert!(!original_abort.is_finished());
         tokio::time::timeout(std::time::Duration::from_secs(1), async {
@@ -1577,13 +1610,14 @@ mod tests {
         assert_eq!(deck.watcher_count(), MAX_LEGACY_WATCHERS);
 
         let overflow = tokio::spawn(std::future::pending::<()>());
-        assert!(deck
-            .try_add_watcher(
+        assert!(
+            deck.try_add_watcher(
                 MAX_LEGACY_WATCHERS,
                 "spacedeck://jobs/overflow/log".to_owned(),
                 overflow
             )
-            .is_none());
+            .is_none()
+        );
         assert_eq!(deck.watcher_count(), MAX_LEGACY_WATCHERS);
 
         for (session, uri) in registered {
@@ -1903,10 +1937,11 @@ tags = ["gpu"]
         let deck = deck("autoconfirm");
         let payload = serde_json::json!({"command": ["echo", "hi"]});
         let two = vec!["queue1".to_owned(), "queue2".to_owned()];
-        assert!(deck
-            .gate(&gate_for("run", &two, &payload, None))
-            .unwrap()
-            .is_none());
+        assert!(
+            deck.gate(&gate_for("run", &two, &payload, None))
+                .unwrap()
+                .is_none()
+        );
 
         let three = vec!["queue1".to_owned(), "queue2".to_owned(), "edge".to_owned()];
         let plan = deck

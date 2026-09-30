@@ -20,17 +20,17 @@ use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::FutureExt as _;
+use spacedeck::HostTransport;
+use spacedeck::Inventory;
 use spacedeck::job::JobStatus;
 use spacedeck::ledger::Ledger;
 use spacedeck::ssh::{SshConfigFile, SshTransport};
-use spacedeck::HostTransport;
-use spacedeck::Inventory;
+use spacedeck_tui::NativeOps;
 use spacedeck_tui::ops::{
     CancelRequest, FleetOps, Gated, JobRow, ResumeAnswer, ResumeRequest, RunAnswer, SubmitAnswer,
     SubmitRequest, SyncRequest, WatchControlId, WatchControlRequest, WatchKind, WatchSpec,
     WatchStartAnswer, WatchStartRequest,
 };
-use spacedeck_tui::NativeOps;
 
 const OP_TIMEOUT: Duration = Duration::from_secs(30);
 const EXERCISE_TIMEOUT: Duration = Duration::from_secs(180);
@@ -416,10 +416,12 @@ async fn exercise(ops: &NativeOps, fixture: &Fixture, watch: &mut Option<WatchCo
     assert!(sample.reachable, "target is unreachable: {sample:?}");
     assert_eq!(sample.gpus.len(), 1, "fake NVIDIA GPU missing: {sample:?}");
     assert_eq!(sample.gpus[0].name, "Fake NVIDIA", "GPU probe mismatch");
-    assert!(!bounded("trends", ops.trends())
-        .await
-        .expect("trends")
-        .is_empty());
+    assert!(
+        !bounded("trends", ops.trends())
+            .await
+            .expect("trends")
+            .is_empty()
+    );
 
     let ping = bounded("ping", ops.ping("target")).await.expect("ping");
     assert!(
@@ -430,10 +432,12 @@ async fn exercise(ops: &NativeOps, fixture: &Fixture, watch: &mut Option<WatchCo
         .await
         .expect("free slots");
     assert_eq!(free.get("target").map(|row| row.free), Some(1), "{free:?}");
-    assert!(!bounded("host detail", ops.host_detail("target"))
-        .await
-        .expect("host detail")
-        .is_empty());
+    assert!(
+        !bounded("host detail", ops.host_detail("target"))
+            .await
+            .expect("host detail")
+            .is_empty()
+    );
     let checks = bounded("doctor", ops.checks()).await.expect("doctor");
     assert!(
         checks
@@ -443,10 +447,11 @@ async fn exercise(ops: &NativeOps, fixture: &Fixture, watch: &mut Option<WatchCo
     );
     assert_eq!(ops.config_hosts().len(), 1);
     assert!(ops.config_sets().is_empty());
-    assert!(ops
-        .sync_profiles()
-        .iter()
-        .any(|row| row.name == "push-local"));
+    assert!(
+        ops.sync_profiles()
+            .iter()
+            .any(|row| row.name == "push-local")
+    );
     ops.note("run");
 
     let command = ["printf".to_owned(), "native-run-ok".to_owned()];
@@ -773,10 +778,12 @@ command = ["sleep", "30"]
         !ledger.rows.is_empty(),
         "ledger did not record completed jobs"
     );
-    assert!(bounded("plans", ops.plans())
-        .await
-        .expect("plans")
-        .is_empty());
+    assert!(
+        bounded("plans", ops.plans())
+            .await
+            .expect("plans")
+            .is_empty()
+    );
     fixture.assert_stores();
     assert!(
         !fixture.ssh_calls.exists()

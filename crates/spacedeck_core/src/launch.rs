@@ -40,7 +40,7 @@ use base64::Engine as _;
 
 use crate::job::{JobId, JobMeta, StateRoot};
 use crate::manifest::RenderedCommand;
-use crate::render::{append_process_group_probe, sh_quote, RenderError, Script};
+use crate::render::{RenderError, Script, append_process_group_probe, sh_quote};
 
 /// The workflow guard is normally an argv wrapper. Launch payloads are
 /// persisted as shell scripts, though, so quoting this source inline would
@@ -2682,11 +2682,7 @@ pub fn parse_claim(stdout: &str) -> Option<Vec<String>> {
             claimed = true;
         }
     }
-    if claimed {
-        Some(slots)
-    } else {
-        None
-    }
+    if claimed { Some(slots) } else { None }
 }
 
 #[cfg(test)]
@@ -2966,10 +2962,12 @@ mod tests {
         let parsed = parse_outcome(&response(&invalid, false), &id);
         assert_eq!(parsed.stderr_tail.as_deref(), Some("last\n"));
         assert!(parsed.stderr_tail_truncated);
-        assert!(parsed
-            .stderr_tail
-            .as_ref()
-            .is_some_and(|tail| tail.len() <= STDERR_TAIL_OUTPUT_BYTES));
+        assert!(
+            parsed
+                .stderr_tail
+                .as_ref()
+                .is_some_and(|tail| tail.len() <= STDERR_TAIL_OUTPUT_BYTES)
+        );
 
         let parsed = parse_outcome(&response(b"partial-leading\nknown\n", true), &id);
         assert_eq!(parsed.stderr_tail.as_deref(), Some("known\n"));
@@ -3146,13 +3144,17 @@ mod tests {
             "lost\n"
         );
         assert!(!PathBuf::from(root.active_entry(&id)).exists());
-        assert!(!PathBuf::from(&launch_spec.meta.slots[0])
-            .join(id.as_str())
-            .exists());
-        assert!(!PathBuf::from(root.path())
-            .join("claims")
-            .join(id.as_str())
-            .exists());
+        assert!(
+            !PathBuf::from(&launch_spec.meta.slots[0])
+                .join(id.as_str())
+                .exists()
+        );
+        assert!(
+            !PathBuf::from(root.path())
+                .join("claims")
+                .join(id.as_str())
+                .exists()
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -3787,9 +3789,11 @@ mod tests {
         let out = child.wait_with_output().unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(stdout.contains("result=failed"), "{stdout}");
-        assert!(!std::path::Path::new(&root.manifest_dir("broken"))
-            .join("manifest.toml")
-            .exists());
+        assert!(
+            !std::path::Path::new(&root.manifest_dir("broken"))
+                .join("manifest.toml")
+                .exists()
+        );
 
         let _ = std::fs::remove_dir_all(&home);
     }

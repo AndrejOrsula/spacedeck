@@ -25,8 +25,8 @@ use std::time::{Duration, Instant};
 
 use spacedeck_core::job::{JobId, JobMeta, JobStatus, PollReport, StateRoot};
 use spacedeck_core::launch::{
-    claim_slots_script, launch, outcome_script, parse_claim, parse_outcome, parse_prune,
-    parse_reclaim, poll_script, prune_script, reclaim_slot_script, LaunchSpec, PollScope, Reclaim,
+    LaunchSpec, PollScope, Reclaim, claim_slots_script, launch, outcome_script, parse_claim,
+    parse_outcome, parse_prune, parse_reclaim, poll_script, prune_script, reclaim_slot_script,
 };
 use spacedeck_core::manifest::RenderedCommand;
 use spacedeck_core::render::WireCommand;
@@ -277,16 +277,16 @@ fn start_controlled_job(
         let pgid = read(&dir, "pgid").parse::<u32>();
         let controller = read(&dir, "controller_pgid").parse::<u32>();
         let supervisor = read(&dir, "supervisor_pgid").parse::<u32>();
-        if let (Ok(pgid), Ok(controller), Ok(supervisor)) = (pgid, controller, supervisor) {
-            if read(&dir, "controller_ready") == "ready" {
-                return ControlledJob {
-                    id,
-                    dir,
-                    pgid,
-                    controller,
-                    supervisor,
-                };
-            }
+        if let (Ok(pgid), Ok(controller), Ok(supervisor)) = (pgid, controller, supervisor)
+            && read(&dir, "controller_ready") == "ready"
+        {
+            return ControlledJob {
+                id,
+                dir,
+                pgid,
+                controller,
+                supervisor,
+            };
         }
         std::thread::sleep(Duration::from_millis(25));
     }

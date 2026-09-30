@@ -276,7 +276,7 @@ fn first_difference(existing: &str, wanted: &str) -> String {
                     "line {line}:\n  on disk:   {}\n  generated: {}",
                     a.unwrap_or(ABSENT),
                     b.unwrap_or(ABSENT)
-                )
+                );
             }
         }
     }

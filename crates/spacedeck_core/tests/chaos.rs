@@ -16,15 +16,15 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use spacedeck_core::inventory::Host;
 use spacedeck_core::job::{JobId, JobStatus};
 use spacedeck_core::jobs::{CancelOutcome, JobClient, JobClientError, SubmitRequest};
 use spacedeck_core::manifest::{Manifest, RenderedCommand};
-use spacedeck_core::schedule::{drain, DrainOptions, SilentObserver};
+use spacedeck_core::schedule::{DrainOptions, SilentObserver, drain};
 use spacedeck_core::token::TokenClaim;
 use spacedeck_core::transport::{
     BoxFuture, ExecOutcome, LocalTransport, Transport, TransportError,

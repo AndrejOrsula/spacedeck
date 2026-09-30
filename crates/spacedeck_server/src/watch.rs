@@ -1238,14 +1238,14 @@ pub async fn start(
         ));
     }
     let prepared = prepare(deck, &request).await?;
-    if !request.plan && request.plan_token.is_none() {
-        if let Some(existing) = deck
+    if !request.plan
+        && request.plan_token.is_none()
+        && let Some(existing) = deck
             .watch_registry()
             .existing(&request.control_id, prepared.kind, &prepared.fingerprint)
             .map_err(registry_error)?
-        {
-            return Ok(WatchStartAnswer::Started(existing.started));
-        }
+    {
+        return Ok(WatchStartAnswer::Started(existing.started));
     }
     let names: Vec<String> = prepared
         .hosts
@@ -1338,18 +1338,18 @@ async fn prepare(
     canonical.snapshot.clone_from(&parts.snapshot);
     let mut fingerprint =
         serde_json::to_value(canonical).map_err(|error| FaceError::internal(error.to_string()))?;
-    if let Some(mkpath) = parts.mkpath {
-        if let Some(object) = fingerprint.as_object_mut() {
-            object.insert("effective_mkpath".to_owned(), serde_json::json!(mkpath));
-        }
+    if let Some(mkpath) = parts.mkpath
+        && let Some(object) = fingerprint.as_object_mut()
+    {
+        object.insert("effective_mkpath".to_owned(), serde_json::json!(mkpath));
     }
-    if !parts.transfer_bindings.is_empty() {
-        if let Some(object) = fingerprint.as_object_mut() {
-            object.insert(
-                "transfer_bindings".to_owned(),
-                serde_json::Value::Array(parts.transfer_bindings.clone()),
-            );
-        }
+    if !parts.transfer_bindings.is_empty()
+        && let Some(object) = fingerprint.as_object_mut()
+    {
+        object.insert(
+            "transfer_bindings".to_owned(),
+            serde_json::Value::Array(parts.transfer_bindings.clone()),
+        );
     }
     Ok(PreparedWatch {
         kind: parts.kind,
@@ -1520,19 +1520,19 @@ async fn prepare_gang(
     let snapshot = spacedeck::ops::snapshot_gang_watch(&client, &hosts, &spec)
         .await
         .map_err(core_gang_error)?;
-    if let Some(expected) = &request.snapshot {
-        if expected != &snapshot {
-            return Err(FaceError::refused(
-                "gang snapshot changed since the request was prepared",
-            ));
-        }
+    if let Some(expected) = &request.snapshot
+        && expected != &snapshot
+    {
+        return Err(FaceError::refused(
+            "gang snapshot changed since the request was prepared",
+        ));
     }
-    if let Some(policy) = request.on_worker_exit {
-        if policy != snapshot.policy {
-            return Err(FaceError::refused(
-                "on_worker_exit does not match the stored gang policy",
-            ));
-        }
+    if let Some(policy) = request.on_worker_exit
+        && policy != snapshot.policy
+    {
+        return Err(FaceError::refused(
+            "on_worker_exit does not match the stored gang policy",
+        ));
     }
     let summary = format!(
         "watch gang {:?} across {} member(s), policy {}",
@@ -1617,10 +1617,10 @@ fn local_path(source: &str) -> std::path::PathBuf {
             std::path::PathBuf::from,
         );
     }
-    if let Some(rest) = source.strip_prefix("~/") {
-        if let Some(home) = std::env::var_os("HOME") {
-            return std::path::PathBuf::from(home).join(rest);
-        }
+    if let Some(rest) = source.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return std::path::PathBuf::from(home).join(rest);
     }
     std::path::PathBuf::from(source)
 }

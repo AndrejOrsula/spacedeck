@@ -9,24 +9,24 @@
 
 use std::collections::BTreeSet;
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
     Arc,
+    atomic::{AtomicUsize, Ordering},
 };
 use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt as _;
+use rmcp::ClientServiceExt as _;
 use rmcp::model::{
     CallToolRequestParams, ClientCapabilities, ClientInfo, Implementation, ProtocolVersion,
 };
 use rmcp::service::ClientLifecycleMode;
 use rmcp::transport::StreamableHttpClientTransport;
-use rmcp::ClientServiceExt as _;
+use spacedeck::Inventory;
 use spacedeck::audit::AuditLog;
 use spacedeck::plan::PlanStore;
 use spacedeck::transport::{BoxFuture, ExecOutcome, Transport, TransportError};
-use spacedeck::Inventory;
 use spacedeck_server::Spacedeck;
 use tower::ServiceExt as _;
 
@@ -340,31 +340,29 @@ fn rows_by_id(body: &serde_json::Value, key: &str) -> serde_json::Map<String, se
 fn assert_liveness_rows(value: &serde_json::Value, found: &mut BTreeSet<String>) {
     match value {
         serde_json::Value::Object(object) => {
-            if let Some(title) = object.get("title").and_then(serde_json::Value::as_str) {
-                if matches!(
+            if let Some(title) = object.get("title").and_then(serde_json::Value::as_str)
+                && matches!(
                     title,
                     "ActiveJobRow" | "JobDetail" | "ManifestJobRow" | "RankRow"
-                ) {
-                    let properties = object
-                        .get("properties")
-                        .and_then(serde_json::Value::as_object)
-                        .expect("liveness row properties");
-                    assert!(
-                        properties.contains_key("liveness_error"),
-                        "{title} schema omitted liveness_error: {object:?}"
-                    );
-                    let required = object
-                        .get("required")
-                        .and_then(serde_json::Value::as_array)
-                        .is_some_and(|required| {
-                            required.iter().any(|field| field == "liveness_error")
-                        });
-                    assert!(
-                        !required,
-                        "{title} made liveness_error required: {object:?}"
-                    );
-                    found.insert(title.to_owned());
-                }
+                )
+            {
+                let properties = object
+                    .get("properties")
+                    .and_then(serde_json::Value::as_object)
+                    .expect("liveness row properties");
+                assert!(
+                    properties.contains_key("liveness_error"),
+                    "{title} schema omitted liveness_error: {object:?}"
+                );
+                let required = object
+                    .get("required")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|required| required.iter().any(|field| field == "liveness_error"));
+                assert!(
+                    !required,
+                    "{title} made liveness_error required: {object:?}"
+                );
+                found.insert(title.to_owned());
             }
             for child in object.values() {
                 assert_liveness_rows(child, found);

@@ -149,10 +149,10 @@ fn render_host(
     // staying authoritative for *how* to connect while the inventory says
     // *what* a host is.
     let _ = writeln!(out, "addr = {pattern:?}");
-    if let Some(hostname) = &entry.hostname {
-        if hostname != pattern {
-            let _ = writeln!(out, "# ~/.ssh/config resolves this to {hostname}");
-        }
+    if let Some(hostname) = &entry.hostname
+        && hostname != pattern
+    {
+        let _ = writeln!(out, "# ~/.ssh/config resolves this to {hostname}");
     }
     match shared_login_node(pattern, entry).or_else(|| jump_host(pattern, jumps)) {
         Some(reason) => {
@@ -566,9 +566,11 @@ Host queue1
             "{}",
             proposal.rendered
         );
-        assert!(!propose_inventory(CONFIG)
-            .rendered
-            .contains("max_hosts_per_op"));
+        assert!(
+            !propose_inventory(CONFIG)
+                .rendered
+                .contains("max_hosts_per_op")
+        );
     }
 
     /// The cockpit's preview and `config init --write` are the same renderer,

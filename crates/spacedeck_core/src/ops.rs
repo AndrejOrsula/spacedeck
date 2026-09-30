@@ -1448,13 +1448,13 @@ pub async fn capacity(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use std::collections::{HashMap, HashSet};
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use super::{
-        capacity, fleet_samples, locate_job, locate_session, lookup_job, peek_session, ping,
-        ping_all, sessions, FleetError, FleetErrorKind, JobLookup,
+        FleetError, FleetErrorKind, JobLookup, capacity, fleet_samples, locate_job, locate_session,
+        lookup_job, peek_session, ping, ping_all, sessions,
     };
     use crate::capability::JobSupport;
     use crate::telemetry::Sampler;
@@ -1712,15 +1712,19 @@ mod tests {
         assert_eq!(result[0].job_support, Some(JobSupport::Supported));
         assert_eq!(result[1].job_support, Some(JobSupport::Unsupported));
         assert_eq!(result[2].job_support, None);
-        assert!(result[2]
-            .job_support_error
-            .as_deref()
-            .is_some_and(|error| error.contains("capability unavailable")));
+        assert!(
+            result[2]
+                .job_support_error
+                .as_deref()
+                .is_some_and(|error| error.contains("capability unavailable"))
+        );
         assert_eq!(result[3].job_support, None);
-        assert!(result[3]
-            .job_support_error
-            .as_deref()
-            .is_some_and(|error| error.contains("timed out")));
+        assert!(
+            result[3]
+                .job_support_error
+                .as_deref()
+                .is_some_and(|error| error.contains("timed out"))
+        );
         for sample in &result {
             assert!(sample.reachable);
             assert_eq!(sample.error, None);
@@ -1816,10 +1820,12 @@ mod tests {
         )
         .await;
         assert_eq!(result[0].job_support, None);
-        assert!(result[0]
-            .job_support_error
-            .as_deref()
-            .is_some_and(|error| error.contains("timed out")));
+        assert!(
+            result[0]
+                .job_support_error
+                .as_deref()
+                .is_some_and(|error| error.contains("timed out"))
+        );
         assert!(result[0].reachable);
         assert_eq!(result[0].error, None);
         assert_eq!(result[0].slots, target.slots);
@@ -2792,14 +2798,14 @@ pub async fn lookup_job<'h>(
         match report {
             Ok(report) => {
                 evidence.answered = evidence.answered.saturating_add(1);
-                if found.is_none() {
-                    if let Some(observation) = report.jobs.iter().find(|job| &job.id == id) {
-                        found = Some(JobLocation {
-                            host,
-                            status: observation.reconcile(&report.boot_id),
-                            liveness_error: observation.liveness_error.clone(),
-                        });
-                    }
+                if found.is_none()
+                    && let Some(observation) = report.jobs.iter().find(|job| &job.id == id)
+                {
+                    found = Some(JobLocation {
+                        host,
+                        status: observation.reconcile(&report.boot_id),
+                        liveness_error: observation.liveness_error.clone(),
+                    });
                 }
             }
             Err(error) => evidence.record_failure(host, error),
@@ -3604,10 +3610,10 @@ mod watch_tests {
     #[cfg(feature = "system")]
     use super::validate_gang_snapshot_members;
     #[cfg(feature = "system")]
-    use super::{emit_bounded, missing_rank_sample, GangWatchMember, MISSING_RANK_SAMPLE_LIMIT};
+    use super::{GangWatchMember, MISSING_RANK_SAMPLE_LIMIT, emit_bounded, missing_rank_sample};
     use super::{
-        WatchControlId, WatchEventLog, WatchSurvivorCancellation, WatchWorkerExit,
-        WATCH_EVENT_BYTES_CAP,
+        WATCH_EVENT_BYTES_CAP, WatchControlId, WatchEventLog, WatchSurvivorCancellation,
+        WatchWorkerExit,
     };
 
     #[test]

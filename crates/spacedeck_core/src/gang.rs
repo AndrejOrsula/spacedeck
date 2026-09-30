@@ -428,10 +428,10 @@ impl Admission {
         // Only rank 0 gets the hostfile: it is the process that would run
         // `mpirun`, and handing every worker a path to a file only one of them
         // has is an invitation to a confusing failure.
-        if rank == 0 {
-            if let Some(path) = hostfile_path {
-                env.insert(Self::HOSTFILE_ENV.to_owned(), path.to_owned());
-            }
+        if rank == 0
+            && let Some(path) = hostfile_path
+        {
+            env.insert(Self::HOSTFILE_ENV.to_owned(), path.to_owned());
         }
         env
     }
@@ -495,15 +495,16 @@ fn endpoint_u32(addr: &str, port: u32) -> String {
 /// The fallback keeps old, unbracketed IPv4 endpoints readable and leaves an
 /// unbracketed IPv6 value intact rather than dropping its final hextet.
 fn endpoint_address(value: &str) -> &str {
-    if let Some(value) = value.strip_prefix('[') {
-        if let Some((address, _port)) = value.split_once("]:") {
-            return address;
-        }
+    if let Some(value) = value.strip_prefix('[')
+        && let Some((address, _port)) = value.split_once("]:")
+    {
+        return address;
     }
-    if let Some((address, port)) = value.rsplit_once(':') {
-        if port.parse::<u16>().is_ok() && !address.contains(':') {
-            return address;
-        }
+    if let Some((address, port)) = value.rsplit_once(':')
+        && port.parse::<u16>().is_ok()
+        && !address.contains(':')
+    {
+        return address;
     }
     value
 }
@@ -844,17 +845,17 @@ impl GangPlan {
             cap = limits.max_running_per_manifest;
             cap_name = "max_running_per_manifest";
         }
-        if let Some(manifest_cap) = self.max_parallel {
-            if manifest_cap < cap {
-                cap = manifest_cap;
-                cap_name = "max_parallel";
-            }
+        if let Some(manifest_cap) = self.max_parallel
+            && manifest_cap < cap
+        {
+            cap = manifest_cap;
+            cap_name = "max_parallel";
         }
-        if let Some(requested_cap) = max_parallel {
-            if requested_cap < cap {
-                cap = requested_cap;
-                cap_name = "max_parallel";
-            }
+        if let Some(requested_cap) = max_parallel
+            && requested_cap < cap
+        {
+            cap = requested_cap;
+            cap_name = "max_parallel";
         }
 
         // A full gang may not be silently serialized or truncated. A declared
@@ -1046,18 +1047,16 @@ impl GangPlan {
             .iter()
             .enumerate()
             .find(|(_, rank)| rank.rank == 0 && rank.on.is_none())
-        {
-            if !eligibility[rank_index]
+            && !eligibility[rank_index]
                 .iter()
                 .any(|&host_index| candidates[host_index].1 >= rank.slots)
-            {
-                let wanted = rank.slots;
-                return Err(AdmissionFailure::NoCoordinator {
-                    reason: format!(
-                        "it needs {wanted} slot(s) plus any tags it requires, and no candidate host had room"
-                    ),
-                });
-            }
+        {
+            let wanted = rank.slots;
+            return Err(AdmissionFailure::NoCoordinator {
+                reason: format!(
+                    "it needs {wanted} slot(s) plus any tags it requires, and no candidate host had room"
+                ),
+            });
         }
         if let Some(rank) = self.ranks.iter().find(|rank| rank.on.is_some()) {
             return Err(AdmissionFailure::RankUnplaceable {
@@ -2025,12 +2024,16 @@ env = { TOKEN = "{super-secret-placeholder}" }
             (host("b", &[], Some("10.254.0.3")), 4),
         ];
         let admission = plan.admit(&candidates, &always).unwrap();
-        assert!(admission
-            .environment("g", 0, None, Some("/state/hostfile"))
-            .contains_key("SPACEDECK_HOSTFILE"));
-        assert!(!admission
-            .environment("g", 1, None, Some("/state/hostfile"))
-            .contains_key("SPACEDECK_HOSTFILE"));
+        assert!(
+            admission
+                .environment("g", 0, None, Some("/state/hostfile"))
+                .contains_key("SPACEDECK_HOSTFILE")
+        );
+        assert!(
+            !admission
+                .environment("g", 1, None, Some("/state/hostfile"))
+                .contains_key("SPACEDECK_HOSTFILE")
+        );
     }
 
     #[test]

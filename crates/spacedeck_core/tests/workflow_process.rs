@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use spacedeck_core::inventory::Host;
-use spacedeck_core::render::{sh_quote, WireCommand};
+use spacedeck_core::render::{WireCommand, sh_quote};
 use spacedeck_core::transport::{LocalTransport, Transport as _};
 use spacedeck_core::workflow::{self, Acquire};
 

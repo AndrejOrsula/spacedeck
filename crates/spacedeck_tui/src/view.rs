@@ -8,15 +8,15 @@
 
 use std::fmt::Write as _;
 
+use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Row, Table, Tabs, Wrap};
-use ratatui::Frame;
 
 use crate::app::{
-    capacity_policy_summary, display_run_environment, format_gpu_memory, recovery_state_label, App,
-    Face, InputKind, Overlay, RunField, View,
+    App, Face, InputKind, Overlay, RunField, View, capacity_policy_summary,
+    display_run_environment, format_gpu_memory, recovery_state_label,
 };
 use spacedeck::capability::JobSupport;
 use spacedeck::inventory::Theme;
@@ -645,26 +645,25 @@ fn draw_fleet(frame: &mut Frame, area: Rect, app: &App) {
     // action goes to that host. The title says which, so `j` visibly moves and
     // `s` or `W` never act on a host nobody saw named.
     let mut title = title_for("Fleet", app, hint);
-    if let Some(host) = selected_host {
-        if let Some(group) = groups
+    if let Some(host) = selected_host
+        && let Some(group) = groups
             .iter()
             .find(|group| group.len() > 1 && group.iter().any(|sample| sample.host == host))
-        {
-            let position = group
-                .iter()
-                .position(|sample| sample.host == host)
-                .unwrap_or(0);
-            let name = if app.filter.is_empty() {
-                "Fleet".to_owned()
-            } else {
-                format!("Fleet /{}", app.filter)
-            };
-            title = format!(
-                "{name}: {host} ({} of {} in this folded row; u unfolds) — ?: keys",
-                position + 1,
-                group.len()
-            );
-        }
+    {
+        let position = group
+            .iter()
+            .position(|sample| sample.host == host)
+            .unwrap_or(0);
+        let name = if app.filter.is_empty() {
+            "Fleet".to_owned()
+        } else {
+            format!("Fleet /{}", app.filter)
+        };
+        title = format!(
+            "{name}: {host} ({} of {} in this folded row; u unfolds) — ?: keys",
+            position + 1,
+            group.len()
+        );
     }
     let table = Table::new(rows, widths)
         .header(Row::new(header_cells).style(header()))
@@ -1849,23 +1848,21 @@ fn tidy_separators(spans: &mut Vec<Span<'static>>) {
         let next_leads = spans
             .get(index + 1)
             .is_none_or(|next| next.content.starts_with("  |  "));
-        if next_leads {
-            if let Some(rest) = spans[index].content.strip_suffix("  |  ") {
-                spans[index].content = rest.to_owned().into();
-            }
+        if next_leads && let Some(rest) = spans[index].content.strip_suffix("  |  ") {
+            spans[index].content = rest.to_owned().into();
         }
     }
     // A busy marker with no status beside it reads "…", not "…   |".
     let lead = usize::from(spans.first().is_some_and(|span| span.content.trim() == "…"));
-    if let Some(first) = spans.get_mut(lead) {
-        if let Some(rest) = first.content.strip_prefix("  |  ") {
-            first.content = if lead == 1 {
-                format!("  {rest}")
-            } else {
-                rest.to_owned()
-            }
-            .into();
+    if let Some(first) = spans.get_mut(lead)
+        && let Some(rest) = first.content.strip_prefix("  |  ")
+    {
+        first.content = if lead == 1 {
+            format!("  {rest}")
+        } else {
+            rest.to_owned()
         }
+        .into();
     }
 }
 
@@ -2049,8 +2046,8 @@ fn listing_gap(empty: &str, noun: &str, unreachable: usize) -> String {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use ratatui::backend::TestBackend;
     use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
     use spacedeck::telemetry::{GpuSample, HostSample};
 
     use super::*;

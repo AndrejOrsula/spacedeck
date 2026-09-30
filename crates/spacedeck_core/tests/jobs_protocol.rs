@@ -5,8 +5,8 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
     Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
 
@@ -455,20 +455,24 @@ async fn manifest_bytes_use_complete_stdin_frame_and_never_command_text() {
                 toml.len()
             )
         );
-        assert!(!calls
-            .last()
-            .expect("manifest call")
-            .0
-            .contains("SPACEDECK_MANIFEST_V1"));
+        assert!(
+            !calls
+                .last()
+                .expect("manifest call")
+                .0
+                .contains("SPACEDECK_MANIFEST_V1")
+        );
     }
-    assert!(client
-        .store_manifest(
-            &target,
-            "manifest-a",
-            &"x".repeat(MANIFEST_FRAME_CEILING + 1)
-        )
-        .await
-        .is_err());
+    assert!(
+        client
+            .store_manifest(
+                &target,
+                "manifest-a",
+                &"x".repeat(MANIFEST_FRAME_CEILING + 1)
+            )
+            .await
+            .is_err()
+    );
     let _ = std::fs::remove_dir_all(root);
 }
 

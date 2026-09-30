@@ -14,12 +14,12 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt as _;
+use spacedeck::Inventory;
 use spacedeck::audit::AuditLog;
 use spacedeck::plan::PlanStore;
 use spacedeck::ssh::SshTransport;
-use spacedeck::Inventory;
-use spacedeck_server::http::{router, router_with_cockpit};
 use spacedeck_server::Spacedeck;
+use spacedeck_server::http::{router, router_with_cockpit};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tower::ServiceExt as _;
 
@@ -171,13 +171,15 @@ async fn compiled_shell_etags_follow_http_conditional_request_rules() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
-    assert!(response
-        .into_body()
-        .collect()
-        .await
-        .unwrap()
-        .to_bytes()
-        .is_empty());
+    assert!(
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty()
+    );
 
     let (status, headers, changed_body) =
         fetch_with_validator(app.clone(), "GET", "/", "\"different\"").await;

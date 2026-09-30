@@ -417,13 +417,15 @@ pub async fn send_bounded_chunks(
     }
 }
 
-/// Appends bytes to a bounded raw-output buffer without cutting a valid UTF-8
-/// prefix. Returns whether input was discarded.
+/// Appends the original byte prefix to a bounded raw-output buffer.
+/// Returns whether input was discarded or the full buffer ends in invalid UTF-8.
 ///
 /// A target may split a multi-byte sequence across channel packets. Incomplete
 /// bytes are retained below the cap and become valid when the next packet
-/// arrives; once the cap is full the incomplete suffix is dropped rather than
-/// decoded as a replacement character.
+/// arrives. A full buffer stays full until [`finalize_bounded_bytes`] removes
+/// its invalid suffix: trimming earlier would reopen capacity and stitch later
+/// bytes onto a prefix from before the discarded scalar. Callers must finalize
+/// before decoding a capped buffer, and must not append after finalization.
 pub fn retain_bounded_bytes(buffer: &mut Vec<u8>, data: &[u8], max_bytes: usize) -> bool {
     if buffer.len() >= max_bytes {
         return !data.is_empty();
@@ -431,15 +433,7 @@ pub fn retain_bounded_bytes(buffer: &mut Vec<u8>, data: &[u8], max_bytes: usize)
     let room = max_bytes - buffer.len();
     let count = data.len().min(room);
     buffer.extend_from_slice(&data[..count]);
-    let mut truncated = count < data.len();
-    if buffer.len() == max_bytes {
-        if let Err(error) = std::str::from_utf8(buffer) {
-            let valid = error.valid_up_to();
-            buffer.truncate(valid);
-            truncated = true;
-        }
-    }
-    truncated
+    count < data.len() || (buffer.len() == max_bytes && std::str::from_utf8(buffer).is_err())
 }
 
 /// Drops an incomplete or invalid UTF-8 suffix after the source reaches EOF.
@@ -755,7 +749,7 @@ impl Transport for LocalTransport {
         command: &'a str,
         stdin: Option<&'a [u8]>,
     ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
-        self.exec_limited(host, command, stdin, OUTPUT_CEILING_BYTES)
+        self.exec_local(host, command, stdin, None, OUTPUT_CEILING_BYTES)
     }
 
     fn exec_with_limit<'a>(
@@ -765,7 +759,7 @@ impl Transport for LocalTransport {
         stdin: Option<&'a [u8]>,
         max_bytes: usize,
     ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
-        self.exec_limited(host, command, stdin, max_bytes)
+        self.exec_local(host, command, stdin, None, max_bytes)
     }
 
     fn exec_streaming<'a>(
@@ -787,10 +781,12 @@ impl Transport for LocalTransport {
         max_bytes: usize,
     ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         if self.process.is_some() {
-            return self.exec_streaming_production(host, command, stdin, chunks, max_bytes);
+            return self.exec_local(host, command, stdin, Some(chunks), max_bytes);
         }
         Box::pin(async move {
-            let outcome = self.exec_limited(host, command, stdin, max_bytes).await?;
+            let outcome = self
+                .exec_local(host, command, stdin, None, max_bytes)
+                .await?;
             for (stream, text) in [
                 (crate::contract::Stream::Stdout, &outcome.stdout),
                 (crate::contract::Stream::Stderr, &outcome.stderr),
@@ -830,50 +826,31 @@ impl LocalTransport {
         child
     }
 
-    async fn spawn_child(
+    fn spawn_child(
         &self,
         host: &Host,
         command: &str,
-        stdin: Option<&[u8]>,
     ) -> Result<tokio::process::Child, TransportError> {
-        let mut child = self
-            .command(host, command)
+        self.command(host, command)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
+            // Cancellation owns this direct child only. Detached jobs already
+            // have their own sessions and launch-owned group control.
+            .kill_on_drop(true)
             .spawn()
             .map_err(|e| TransportError::ExecFailed {
                 host: host.name.clone(),
                 message: e.to_string(),
-            })?;
-
-        if let Some(mut pipe) = child.stdin.take() {
-            if let Some(bytes) = stdin {
-                // The environment payload, including any secrets, travels
-                // here and nowhere else. A failed or partial write
-                // leaves the child's read loop at EOF before its terminator,
-                // so it would run with some or none of its secrets and exit
-                // 0. The child already exists, so this is `PostSpawnFailed`:
-                // never a silent success and never a retry that
-                // starts a second copy.
-                pipe.write_all(bytes)
-                    .await
-                    .map_err(|e| TransportError::PostSpawnFailed {
-                        host: host.name.clone(),
-                        message: format!("could not send the environment payload: {e}"),
-                    })?;
-            }
-            drop(pipe);
-        }
-        Ok(child)
+            })
     }
 
-    fn exec_streaming_production<'a>(
+    fn exec_local<'a>(
         &'a self,
         host: &'a Host,
         command: &'a str,
         stdin: Option<&'a [u8]>,
-        chunks: tokio::sync::mpsc::Sender<Chunk>,
+        chunks: Option<tokio::sync::mpsc::Sender<Chunk>>,
         max_bytes: usize,
     ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         Box::pin(async move {
@@ -884,45 +861,54 @@ impl LocalTransport {
                 });
             }
 
-            let mut child = self.spawn_child(host, command, stdin).await?;
-            // From here on the child exists. A failure is `PostSpawnFailed`,
-            // never `ExecFailed`: the command may be running, and a caller
-            // that read this as "never started" would retry it.
+            let mut child = self.spawn_child(host, command)?;
+            // Every failure from here is post-spawn: a caller must never
+            // interpret a failed write/read/wait as permission to retry.
+            let failed = |message| TransportError::PostSpawnFailed {
+                host: host.name.clone(),
+                message,
+            };
+            let input = child
+                .stdin
+                .take()
+                .ok_or_else(|| failed("local stdin pipe was not available".to_owned()))?;
             let stdout = child
                 .stdout
                 .take()
-                .ok_or_else(|| TransportError::PostSpawnFailed {
-                    host: host.name.clone(),
-                    message: "local stdout pipe was not available".to_owned(),
-                })?;
+                .ok_or_else(|| failed("local stdout pipe was not available".to_owned()))?;
             let stderr = child
                 .stderr
                 .take()
-                .ok_or_else(|| TransportError::PostSpawnFailed {
-                    host: host.name.clone(),
-                    message: "local stderr pipe was not available".to_owned(),
-                })?;
-            let (stdout, stderr) = tokio::try_join!(
-                read_bounded_streaming(
+                .ok_or_else(|| failed("local stderr pipe was not available".to_owned()))?;
+            // A child may fill either output pipe before it reads input.
+            // Start all three directions together; each reader keeps draining
+            // after its retention cap or receiver closes.
+            let io = tokio::try_join!(
+                write_local_stdin(input, stdin),
+                read_local_output(
                     stdout,
                     max_bytes,
                     chunks.clone(),
-                    crate::contract::Stream::Stdout,
+                    crate::contract::Stream::Stdout
                 ),
-                read_bounded_streaming(stderr, max_bytes, chunks, crate::contract::Stream::Stderr,),
-            )
-            .map_err(|error| TransportError::PostSpawnFailed {
-                host: host.name.clone(),
-                message: error.to_string(),
-            })?;
-            let status = child
-                .wait()
-                .await
-                .map_err(|e| TransportError::PostSpawnFailed {
-                    host: host.name.clone(),
-                    message: e.to_string(),
-                })?;
-
+                read_local_output(stderr, max_bytes, chunks, crate::contract::Stream::Stderr),
+            );
+            let ((), stdout, stderr) = match io {
+                Ok(output) => output,
+                Err(error) => {
+                    // try_join drops the pipe futures before cleanup. Retain
+                    // the Child handle through wait instead of leaving a live
+                    // command or zombie after a failed environment write.
+                    let _ = child.start_kill();
+                    let cleanup = child.wait().await;
+                    let message = match cleanup {
+                        Ok(_) => error.to_string(),
+                        Err(wait) => format!("{error}; could not reap local child: {wait}"),
+                    };
+                    return Err(failed(message));
+                }
+            };
+            let status = child.wait().await.map_err(|e| failed(e.to_string()))?;
             Ok(ExecOutcome {
                 exit: status.code(),
                 stdout: String::from_utf8_lossy(&stdout.0).into_owned(),
@@ -931,67 +917,33 @@ impl LocalTransport {
             })
         })
     }
+}
 
-    fn exec_limited<'a>(
-        &'a self,
-        host: &'a Host,
-        command: &'a str,
-        stdin: Option<&'a [u8]>,
-        max_bytes: usize,
-    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
-        Box::pin(async move {
-            if self.unreachable.iter().any(|h| h == &host.name) {
-                return Err(TransportError::Unreachable {
-                    host: host.name.clone(),
-                    message: "simulated unreachable host".to_owned(),
-                });
-            }
-
-            let mut child = self.spawn_child(host, command, stdin).await?;
-
-            // From here on the child exists. A failure is `PostSpawnFailed`,
-            // never `ExecFailed`: the command may be running, and a caller
-            // that read this as "never started" would retry it.
-            let stdout = child
-                .stdout
-                .take()
-                .ok_or_else(|| TransportError::PostSpawnFailed {
-                    host: host.name.clone(),
-                    message: "local stdout pipe was not available".to_owned(),
-                })?;
-            let stderr = child
-                .stderr
-                .take()
-                .ok_or_else(|| TransportError::PostSpawnFailed {
-                    host: host.name.clone(),
-                    message: "local stderr pipe was not available".to_owned(),
-                })?;
-            // Read both pipes together. Reading one to EOF first can deadlock
-            // when the child fills the other pipe, while `wait_with_output`
-            // would retain an unbounded copy of both streams.
-            let (stdout, stderr) = tokio::try_join!(
-                read_bounded(stdout, max_bytes),
-                read_bounded(stderr, max_bytes),
+/// Delivers private framed input and closes the pipe to signal EOF.
+async fn write_local_stdin(
+    mut pipe: tokio::process::ChildStdin,
+    stdin: Option<&[u8]>,
+) -> Result<(), std::io::Error> {
+    if let Some(bytes) = stdin {
+        pipe.write_all(bytes).await.map_err(|error| {
+            std::io::Error::new(
+                error.kind(),
+                format!("could not send the environment payload: {error}"),
             )
-            .map_err(|error| TransportError::PostSpawnFailed {
-                host: host.name.clone(),
-                message: error.to_string(),
-            })?;
-            let status = child
-                .wait()
-                .await
-                .map_err(|e| TransportError::PostSpawnFailed {
-                    host: host.name.clone(),
-                    message: e.to_string(),
-                })?;
+        })?;
+    }
+    Ok(())
+}
 
-            Ok(ExecOutcome {
-                exit: status.code(),
-                stdout: String::from_utf8_lossy(&stdout.0).into_owned(),
-                stderr: String::from_utf8_lossy(&stderr.0).into_owned(),
-                truncated: stdout.1 || stderr.1,
-            })
-        })
+async fn read_local_output<R: AsyncRead + Unpin>(
+    reader: R,
+    max_bytes: usize,
+    chunks: Option<tokio::sync::mpsc::Sender<Chunk>>,
+    stream: crate::contract::Stream,
+) -> Result<(Vec<u8>, bool), std::io::Error> {
+    match chunks {
+        Some(chunks) => read_bounded_streaming(reader, max_bytes, chunks, stream).await,
+        None => read_bounded(reader, max_bytes).await,
     }
 }
 
@@ -1005,38 +957,46 @@ mod retry_tests {
         // The rule is not "could this succeed next time" but "could this have
         // already run". A host that was never reached demonstrably did not run
         // the command; every other failure might have.
-        assert!(TransportError::Unreachable {
-            host: "h".to_owned(),
-            message: "no route".to_owned(),
-        }
-        .is_retryable());
+        assert!(
+            TransportError::Unreachable {
+                host: "h".to_owned(),
+                message: "no route".to_owned(),
+            }
+            .is_retryable()
+        );
 
         // A timeout wraps connection *and* execution, so the command may be
         // running right now. `--retries 3` on a `git pull` that took a moment
         // too long used to mean three of them.
-        assert!(!TransportError::TimedOut {
-            host: "h".to_owned(),
-            timeout_ms: 30_000,
-        }
-        .is_retryable());
+        assert!(
+            !TransportError::TimedOut {
+                host: "h".to_owned(),
+                timeout_ms: 30_000,
+            }
+            .is_retryable()
+        );
 
         // Repeating an auth failure achieves nothing, and on a host with a
         // lockout policy achieves something worse.
-        assert!(!TransportError::AuthFailed {
-            host: "h".to_owned(),
-            message: "denied".to_owned(),
-        }
-        .is_retryable());
+        assert!(
+            !TransportError::AuthFailed {
+                host: "h".to_owned(),
+                message: "denied".to_owned(),
+            }
+            .is_retryable()
+        );
 
         // A channel that could not be opened means no exec request was written,
         // so the transport's own one-retry on a fresh session is safe. It is
         // still not *fan-out* retryable: the transport has already tried twice
         // by the time this reaches the executor.
-        assert!(!TransportError::ChannelOpenFailed {
-            host: "nova".to_owned(),
-            message: "channel open failed".to_owned(),
-        }
-        .is_retryable());
+        assert!(
+            !TransportError::ChannelOpenFailed {
+                host: "nova".to_owned(),
+                message: "channel open failed".to_owned(),
+            }
+            .is_retryable()
+        );
         assert_eq!(
             TransportError::ChannelOpenFailed {
                 host: "nova".to_owned(),
@@ -1048,11 +1008,13 @@ mod retry_tests {
 
         // The command was rejected before it started, but this variant is also
         // what a chained-ProxyJump refusal uses — retrying either is pointless.
-        assert!(!TransportError::ExecFailed {
-            host: "h".to_owned(),
-            message: "no channel".to_owned(),
-        }
-        .is_retryable());
+        assert!(
+            !TransportError::ExecFailed {
+                host: "h".to_owned(),
+                message: "no channel".to_owned(),
+            }
+            .is_retryable()
+        );
     }
 
     /// A failure after the child exists says so, names its host and is
@@ -1172,6 +1134,186 @@ mod tests {
     }
 
     conformance_suite!(local_transport, LocalTransport::new());
+
+    #[test]
+    fn retained_output_is_a_prefix_for_every_chunk_partition() {
+        for text in ["", "abc", "ab€cd", "aé中🦀z"] {
+            for cap in 0..=text.len() + 1 {
+                let mut expected = text.to_owned();
+                let expected_truncation = crate::contract::truncate_utf8(&mut expected, cap);
+                for first in 0..=text.len() {
+                    for second in first..=text.len() {
+                        let mut buffer = Vec::new();
+                        let mut truncated = false;
+                        for chunk in [
+                            &text.as_bytes()[..first],
+                            &text.as_bytes()[first..second],
+                            &text.as_bytes()[second..],
+                        ] {
+                            truncated |= retain_bounded_bytes(&mut buffer, chunk, cap);
+                            assert!(buffer.len() <= cap);
+                        }
+                        truncated |= finalize_bounded_bytes(&mut buffer);
+                        assert_eq!(
+                            buffer,
+                            expected.as_bytes(),
+                            "{text:?}, cap {cap}, cuts {first}/{second}"
+                        );
+                        assert_eq!(truncated, expected_truncation);
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_readers_never_refill_a_cut_scalar() {
+        for streaming in [false, true] {
+            let (mut writer, reader) = tokio::io::duplex(1);
+            let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+            let write = async move {
+                writer.write_all("ab€cd".as_bytes()).await.unwrap();
+            };
+            let read = async move {
+                if streaming {
+                    read_bounded_streaming(reader, 3, tx, crate::contract::Stream::Stdout).await
+                } else {
+                    drop(tx);
+                    read_bounded(reader, 3).await
+                }
+            };
+            let ((), output) = tokio::join!(write, read);
+            assert_eq!(output.unwrap(), (b"ab".to_vec(), true));
+            let mut streamed = String::new();
+            while let Some(chunk) = rx.recv().await {
+                streamed.push_str(&chunk.text);
+            }
+            assert_eq!(streamed, if streaming { "ab" } else { "" });
+        }
+    }
+
+    fn production_local() -> LocalTransport {
+        LocalTransport::new().with_process_context(LocalProcessContext {
+            home: std::env::var_os("HOME").unwrap().into(),
+            user: "fixture".to_owned(),
+            path: std::env::var("PATH").unwrap(),
+            lang: "C.UTF-8".to_owned(),
+            tmpdir: std::env::temp_dir(),
+            term: None,
+        })
+    }
+
+    async fn assert_duplex_execution(streaming: bool) {
+        // Both output pipes fill before the child reads stdin. A writer that
+        // waits for all input before starting its readers deadlocks here.
+        let command = r#"exec python3 -c 'import sys; sys.stdout.buffer.write(b"x" * 131072); sys.stdout.buffer.flush(); sys.stderr.buffer.write(b"z" * 131072); sys.stderr.buffer.flush(); data = sys.stdin.buffer.read(); sys.exit(0 if data == b"y" * 131072 else 42)'"#;
+        let input = vec![b'y'; 131_072];
+        let t = production_local();
+        let h = host("h");
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let output = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            if streaming {
+                t.exec_streaming_with_limit(&h, command, Some(&input), tx, 8)
+                    .await
+            } else {
+                drop(tx);
+                t.exec_with_limit(&h, command, Some(&input), 8).await
+            }
+        })
+        .await
+        .expect("local stdin and output must progress concurrently")
+        .unwrap();
+        assert_eq!(output.exit, Some(0));
+        assert_eq!(output.stdout, "xxxxxxxx");
+        assert_eq!(output.stderr, "zzzzzzzz");
+        assert!(output.truncated);
+        let mut stdout = String::new();
+        let mut stderr = String::new();
+        while let Some(chunk) = rx.recv().await {
+            match chunk.stream {
+                crate::contract::Stream::Stdout => stdout.push_str(&chunk.text),
+                crate::contract::Stream::Stderr => stderr.push_str(&chunk.text),
+            }
+        }
+        assert_eq!(
+            stdout,
+            if streaming {
+                output.stdout.as_str()
+            } else {
+                ""
+            }
+        );
+        assert_eq!(
+            stderr,
+            if streaming {
+                output.stderr.as_str()
+            } else {
+                ""
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn local_collected_execution_drains_while_writing_stdin() {
+        assert_duplex_execution(false).await;
+    }
+
+    #[tokio::test]
+    async fn local_streaming_execution_drains_while_writing_stdin() {
+        assert_duplex_execution(true).await;
+    }
+
+    #[tokio::test]
+    async fn closed_stream_receivers_do_not_block_duplex_execution() {
+        let t = production_local();
+        let input = vec![b'x'; 131_072];
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        drop(rx);
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            t.exec_streaming_with_limit(&host("h"), "cat", Some(&input), tx, 8),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(output.stdout, "xxxxxxxx");
+        assert_eq!(output.exit, Some(0));
+        assert!(output.truncated);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancelling_local_io_terminates_and_reaps_the_owned_child() {
+        let t = production_local();
+        let h = host("h");
+        let input = vec![b'x'; 131_072];
+        let pid = {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            let execution = t.exec_streaming_with_limit(
+                &h,
+                "exec python3 -c 'import os,time; print(os.getpid(), flush=True); time.sleep(30)'",
+                Some(&input),
+                tx,
+                64,
+            );
+            tokio::pin!(execution);
+            let chunk = tokio::select! {
+                output = &mut execution => panic!("child exited before cancellation: {output:?}"),
+                chunk = rx.recv() => chunk.unwrap(),
+                () = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("child did not start"),
+            };
+            chunk.text.trim().parse::<u32>().unwrap()
+            // Dropping execution closes its pipes and kills only its direct
+            // owned child. Tokio retains reaping responsibility.
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("cancelled transport child must be reaped");
+    }
 
     /// On the local transport: a command that closes its
     /// stdin before the environment payload has been written makes the write

@@ -562,10 +562,10 @@ pub fn resolve_hosts(
             }
         }
     }
-    if usage == Usage::Exec {
-        if let Some(refusal) = crate::inventory::no_exec_refusal(&hosts) {
-            return Err(HostSetError::NoExec { refusal });
-        }
+    if usage == Usage::Exec
+        && let Some(refusal) = crate::inventory::no_exec_refusal(&hosts)
+    {
+        return Err(HostSetError::NoExec { refusal });
     }
     Ok(hosts)
 }
@@ -1253,14 +1253,16 @@ work = ["edge", "relay01"]
             crate::exec::ExecError::TooManyHosts { count: 3, cap: 2 }.to_string()
         );
         // One under the cap is fine, so the comparison is not off by one.
-        assert!(resolve_hosts(
-            "@all",
-            &fleet(),
-            Allowlist::Enforced,
-            &limits(2),
-            Usage::ReadOnly
-        )
-        .is_ok());
+        assert!(
+            resolve_hosts(
+                "@all",
+                &fleet(),
+                Allowlist::Enforced,
+                &limits(2),
+                Usage::ReadOnly
+            )
+            .is_ok()
+        );
     }
 
     /// `@all` skips a `no-exec` host, but naming it does not, and that is the

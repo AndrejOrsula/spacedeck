@@ -8,12 +8,12 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt as _;
+use rmcp::ClientServiceExt as _;
 use rmcp::model::{
     CallToolRequestParams, ClientCapabilities, ClientInfo, Implementation, ProtocolVersion,
 };
 use rmcp::service::ClientLifecycleMode;
 use rmcp::transport::StreamableHttpClientTransport;
-use rmcp::ClientServiceExt as _;
 use spacedeck::transport::{BoxFuture, ExecOutcome, Transport, TransportError};
 use tower::ServiceExt as _;
 

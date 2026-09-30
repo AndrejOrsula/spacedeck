@@ -29,7 +29,7 @@ use serde::Serialize;
 
 use spacedeck::audit::AuditEntry;
 use spacedeck::capability::HostCapabilities;
-use spacedeck::contract::{Summary, SCHEMA};
+use spacedeck::contract::{SCHEMA, Summary};
 use spacedeck::doctor::{Check, Verdict};
 use spacedeck::job::{JobId, JobMeta, LifecycleEvent};
 use spacedeck::ledger::TallyRow;

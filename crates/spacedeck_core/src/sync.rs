@@ -263,9 +263,7 @@ pub enum SyncError {
         name: String,
     },
     /// `rsync_args` attempted to take ownership of the option terminator.
-    #[error(
-        "sync profile {name:?}: rsync_args cannot contain the standalone option terminator --"
-    )]
+    #[error("sync profile {name:?}: rsync_args cannot contain the standalone option terminator --")]
     RsyncArgsOptionTerminator {
         /// The profile name.
         name: String,
@@ -1471,7 +1469,7 @@ mod run {
 
     use futures::stream::StreamExt as _;
 
-    use super::{is_dry_run, validate_local_transfer, SyncCancellation, SyncError, Transfer};
+    use super::{SyncCancellation, SyncError, Transfer, is_dry_run, validate_local_transfer};
 
     /// Maximum output retained for either stream of one local process.
     pub const OUTPUT_CEILING_BYTES: usize = crate::transport::OUTPUT_CEILING_BYTES;
@@ -2189,10 +2187,10 @@ mod run {
                 Err(_) => outcome.verify_exit = Some(-1),
             }
         }
-        if outcome.ok() {
-            if let Some(destination) = destination.as_mut() {
-                destination.commit();
-            }
+        if outcome.ok()
+            && let Some(destination) = destination.as_mut()
+        {
+            destination.commit();
         }
         Ok(outcome)
     }
@@ -2409,8 +2407,8 @@ mod watch {
     #[cfg(test)]
     #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     mod tests {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::Duration;
 
         use super::{run_until_stopped, signal};
@@ -2561,8 +2559,8 @@ mod watch {
 #[cfg(all(test, feature = "system"))]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod watch_tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     #[tokio::test]
@@ -2618,11 +2616,11 @@ mod watch_tests {
 
 #[cfg(feature = "system")]
 pub use run::{
-    can_run_concurrently, execute, execute_all, execute_all_with_cancel, execute_with_cancel,
-    TransferOutcome,
+    TransferOutcome, can_run_concurrently, execute, execute_all, execute_all_with_cancel,
+    execute_with_cancel,
 };
 #[cfg(feature = "system")]
-pub use watch::{watch, watch_with_cancel, DEBOUNCE};
+pub use watch::{DEBOUNCE, watch, watch_with_cancel};
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -3035,8 +3033,10 @@ prune_empty_dirs = true
         ];
 
         let summary = profile.plan_summary("push", &transfers);
-        assert!(summary
-            .contains("(push) across 2 host(s); configured delete=on, configured verify=off"));
+        assert!(
+            summary
+                .contains("(push) across 2 host(s); configured delete=on, configured verify=off")
+        );
         let h2 = summary.find("  h2: push").unwrap();
         let h1 = summary.find("  h1: push").unwrap();
         assert!(

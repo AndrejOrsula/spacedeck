@@ -91,7 +91,7 @@ pub mod transport;
 pub use hostset::{Allowlist, HostCatalog, HostSet, HostSetError};
 pub use inventory::{Config, Host, Inventory, InventoryError, LocalIdentity};
 pub use job::{JobError, JobId, JobMeta, JobStatus, LogSlice, PollReport, StateRoot};
-pub use job_diagnostics::{summarize, TelemetryContext};
+pub use job_diagnostics::{TelemetryContext, summarize};
 pub use launch::{Launch, LaunchError, LaunchSpec};
 #[cfg(feature = "system")]
 pub use local::HostTransport;

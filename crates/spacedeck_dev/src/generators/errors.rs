@@ -19,7 +19,7 @@
 //! fires" made enforceable rather than aspirational.
 
 use crate::error::{Error, Result};
-use crate::generated_doc::{repo_root, GeneratedDoc};
+use crate::generated_doc::{GeneratedDoc, repo_root};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use syn::{Attribute, Expr, ExprLit, Fields, Item, ItemEnum, Lit, Meta, Variant};
@@ -380,7 +380,7 @@ fn render_exit_codes(out: &mut String) -> Result<()> {
                          determined from the source",
                         variant.ident
                     ),
-                ))
+                ));
             }
         };
         let meaning = doc_comment(&variant.attrs).ok_or_else(|| {
@@ -534,10 +534,10 @@ fn error_message(enum_name: &str, variant: &Variant) -> Result<String> {
     let mut template = None;
     attribute
         .parse_nested_meta(|meta| {
-            if let Ok(value) = meta.value() {
-                if let Ok(Lit::Str(literal)) = value.parse::<Lit>() {
-                    template = Some(literal.value());
-                }
+            if let Ok(value) = meta.value()
+                && let Ok(Lit::Str(literal)) = value.parse::<Lit>()
+            {
+                template = Some(literal.value());
             }
             Ok(())
         })
@@ -633,14 +633,14 @@ fn delink(text: &str) -> String {
         let current = chars[index];
         if current == '`' {
             in_code = !in_code;
-        } else if current == '[' && !in_code {
-            if let Some(close) = closing_bracket(&chars, index) {
-                if !matches!(chars.get(close + 1), Some('(' | '[')) {
-                    out.extend(&chars[index + 1..close]);
-                    index = close + 1;
-                    continue;
-                }
-            }
+        } else if current == '['
+            && !in_code
+            && let Some(close) = closing_bracket(&chars, index)
+            && !matches!(chars.get(close + 1), Some('(' | '['))
+        {
+            out.extend(&chars[index + 1..close]);
+            index = close + 1;
+            continue;
         }
         out.push(current);
         index += 1;

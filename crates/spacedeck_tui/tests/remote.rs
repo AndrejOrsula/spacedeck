@@ -8,16 +8,16 @@
 #![cfg(all(feature = "http", feature = "native"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::routing::{any, get};
 use axum::{Json, Router};
-use ratatui::backend::TestBackend;
 use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use spacedeck::Inventory;
 use spacedeck::plan::PlanStore;
 use spacedeck::ssh::{HostKeyPolicy, SshTransport};
-use spacedeck::Inventory;
 use spacedeck_tui::ops::{
     CancelRequest, Gated, ManifestInput, OpsError, ResumeAnswer, ResumeRequest, SubmitRequest,
     SyncRequest, WakeRequest,

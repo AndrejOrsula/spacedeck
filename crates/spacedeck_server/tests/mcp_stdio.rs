@@ -19,17 +19,17 @@ mod log_bounds_fixture;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use rmcp::ServiceExt as _;
 use rmcp::model::{
     CallToolRequestParams, ClientCapabilities, ClientInfo, Implementation, ProtocolVersion,
     TASKS_EXTENSION_ID,
 };
-use rmcp::ServiceExt as _;
+use spacedeck::Inventory;
 use spacedeck::audit::AuditLog;
 use spacedeck::plan::PlanStore;
 use spacedeck::ssh::SshTransport;
 use spacedeck::transport::LocalTransport;
 use spacedeck::usage::UsageCounter;
-use spacedeck::Inventory;
 use spacedeck_server::Spacedeck;
 
 const INVENTORY: &str = r#"
@@ -812,10 +812,10 @@ fn validates(
         value.as_object(),
     ) {
         for (name, property) in properties {
-            if let Some(held) = object.get(name) {
-                if !validates(document, property, held) {
-                    return false;
-                }
+            if let Some(held) = object.get(name)
+                && !validates(document, property, held)
+            {
+                return false;
             }
         }
     }
@@ -920,9 +920,11 @@ async fn a_wide_copy_is_a_plan_and_a_fetch_into_one_directory_is_refused() {
     .await;
     assert_eq!(body["confirmation_required"], true, "{body}");
     assert!(body["plan_token"].as_str().is_some_and(|t| !t.is_empty()));
-    assert!(body["summary"]
-        .as_str()
-        .is_some_and(|summary| summary.contains("Creation mode")));
+    assert!(
+        body["summary"]
+            .as_str()
+            .is_some_and(|summary| summary.contains("Creation mode"))
+    );
 
     // The creation mode is part of the private approval binding. An old wire
     // omission is false, so it cannot confirm a token minted with mkpath true.
@@ -1331,10 +1333,12 @@ async fn assert_mcp_log_continuations(
         }),
     )
     .await;
-    assert!(continuation["text"]
-        .as_str()
-        .unwrap()
-        .starts_with("BOUNDARY-NEXT"));
+    assert!(
+        continuation["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("BOUNDARY-NEXT")
+    );
     assert_eq!(continuation["next_offset"], serde_json::json!(ceiling + 32));
 }
 

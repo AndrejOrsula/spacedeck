@@ -20,14 +20,14 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use base64::Engine as _;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{Mutex, mpsc};
 
 use crate::capability::{self, Capabilities, JobSupport};
 use crate::inventory::Host;
 use crate::job::{JobId, JobMeta, JobStatus, LogSlice, PollReport, StateRoot};
 use crate::launch::{
-    self, claim_slots_script, launch, log_script, occupancy_script, poll_script, LaunchSpec,
-    PollScope,
+    self, LaunchSpec, PollScope, claim_slots_script, launch, log_script, occupancy_script,
+    poll_script,
 };
 use crate::manifest::RenderedCommand;
 use crate::render::{Script, WireCommand};
@@ -2412,21 +2412,21 @@ impl<'a> JobClient<'a> {
             }
             Err(error) => return Err(error),
         };
-        if let Some(metadata) = metadata {
-            if let Some(workflow) = metadata.workflow {
-                let response = crate::workflow::fence(self.transport, host, &workflow)
-                    .await
-                    .map_err(|error| JobClientError::WorkflowFenceFailed {
-                        host: host.name.clone(),
-                        reason: error.to_string(),
-                    })?;
-                workflow_fence_confirmed(&response).map_err(|reason| {
-                    JobClientError::WorkflowFenceFailed {
-                        host: host.name.clone(),
-                        reason,
-                    }
+        if let Some(metadata) = metadata
+            && let Some(workflow) = metadata.workflow
+        {
+            let response = crate::workflow::fence(self.transport, host, &workflow)
+                .await
+                .map_err(|error| JobClientError::WorkflowFenceFailed {
+                    host: host.name.clone(),
+                    reason: error.to_string(),
                 })?;
-            }
+            workflow_fence_confirmed(&response).map_err(|reason| {
+                JobClientError::WorkflowFenceFailed {
+                    host: host.name.clone(),
+                    reason,
+                }
+            })?;
         }
         let out = self
             .exec(
@@ -3306,10 +3306,10 @@ impl<'a> JobClient<'a> {
         manifest_id: &str,
     ) -> Result<Option<(String, String)>, JobClientError> {
         let home = crate::token::home(manifest_id, hosts);
-        if let Some(home) = home {
-            if let Ok(Some(text)) = self.read_manifest(home, manifest_id).await {
-                return Ok(Some((home.name.clone(), text)));
-            }
+        if let Some(home) = home
+            && let Ok(Some(text)) = self.read_manifest(home, manifest_id).await
+        {
+            return Ok(Some((home.name.clone(), text)));
         }
         for host in hosts {
             if home.is_some_and(|h| h.name == host.name) {
@@ -3341,10 +3341,10 @@ impl<'a> JobClient<'a> {
     ) -> Result<Option<(String, String)>, JobClientError> {
         let preferred = crate::token::home(manifest_id, hosts);
         let mut found: Option<(String, String)> = None;
-        if let Some(host) = preferred {
-            if let Some(text) = self.read_manifest(host, manifest_id).await? {
-                found = Some((host.name.clone(), text));
-            }
+        if let Some(host) = preferred
+            && let Some(text) = self.read_manifest(host, manifest_id).await?
+        {
+            found = Some((host.name.clone(), text));
         }
         for host in hosts {
             if preferred.is_some_and(|preferred| preferred.name == host.name) {
@@ -4272,10 +4272,10 @@ impl<'a> JobClient<'a> {
             .await?;
         let mut held = Vec::new();
         for line in out.lines() {
-            if let Some(value) = line.trim().strip_prefix("slot=") {
-                if let Ok(index) = value.parse() {
-                    held.push(index);
-                }
+            if let Some(value) = line.trim().strip_prefix("slot=")
+                && let Ok(index) = value.parse()
+            {
+                held.push(index);
             }
         }
         held.sort_unstable();
@@ -4794,13 +4794,13 @@ fn validate_gang_admission_shape(
             ),
         ));
     }
-    if let Some(limit) = plan.max_parallel {
-        if assignment_count > limit {
-            return Err(gang_invalid(
-                submission_id,
-                format!("admission has {assignment_count} ranks, above plan max_parallel {limit}"),
-            ));
-        }
+    if let Some(limit) = plan.max_parallel
+        && assignment_count > limit
+    {
+        return Err(gang_invalid(
+            submission_id,
+            format!("admission has {assignment_count} ranks, above plan max_parallel {limit}"),
+        ));
     }
     if admission.assignments.is_empty()
         || !admission
@@ -8172,25 +8172,29 @@ home=/home/user
     #[test]
     fn malformed_slot_claim_cannot_supply_a_release_path() {
         let root = StateRoot::under("/state", "machine-a");
-        assert!(parse_slot_claim(
-            "result=claimed\nslot=/state/machine-a/slots/1\n",
-            &root,
-            1,
-            2,
-        )
-        .is_ok());
+        assert!(
+            parse_slot_claim(
+                "result=claimed\nslot=/state/machine-a/slots/1\n",
+                &root,
+                1,
+                2,
+            )
+            .is_ok()
+        );
         assert!(matches!(
             parse_slot_claim("result=existing\n", &root, 1, 2),
             Ok(Some(SlotClaim::Existing))
         ));
         assert!(parse_slot_claim("result=claimed\nslot=/tmp/other\n", &root, 1, 2,).is_err());
-        assert!(parse_slot_claim(
-            "result=claimed\nslot=/state/machine-a/slots/01\n",
-            &root,
-            1,
-            2,
-        )
-        .is_err());
+        assert!(
+            parse_slot_claim(
+                "result=claimed\nslot=/state/machine-a/slots/01\n",
+                &root,
+                1,
+                2,
+            )
+            .is_err()
+        );
         assert!(parse_slot_claim("result=insufficient\nheld=3\n", &root, 1, 2).is_err());
     }
 

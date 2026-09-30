@@ -181,10 +181,12 @@ async fn canceled_initializer_releases_its_host_turnstile() {
     let first = tokio::spawn(context(client, target.clone()));
     transport.started.notified().await;
     first.abort();
-    assert!(first
-        .await
-        .expect_err("aborted initializer completed")
-        .is_cancelled());
+    assert!(
+        first
+            .await
+            .expect_err("aborted initializer completed")
+            .is_cancelled()
+    );
 
     let recovered =
         tokio::time::timeout(std::time::Duration::from_secs(1), context(client, target))
@@ -204,10 +206,12 @@ async fn raw_capability_cache_retries_after_cancel_and_tracks_identity_changes()
     let first = tokio::spawn(capabilities(client, target.clone()));
     transport.started.notified().await;
     first.abort();
-    assert!(first
-        .await
-        .expect_err("aborted raw initializer completed")
-        .is_cancelled());
+    assert!(
+        first
+            .await
+            .expect_err("aborted raw initializer completed")
+            .is_cancelled()
+    );
 
     client
         .capabilities(&target)

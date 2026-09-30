@@ -9,9 +9,9 @@ use spacedeck_tui::ops::CapacityRow;
 use spacedeck_tui::{App, View};
 
 #[cfg(not(target_arch = "wasm32"))]
-use ratatui::{backend::TestBackend, Terminal};
+use ratatui::{Terminal, backend::TestBackend};
 #[cfg(target_arch = "wasm32")]
-use ratzilla::ratatui::{backend::TestBackend, Terminal};
+use ratzilla::ratatui::{Terminal, backend::TestBackend};
 
 fn card(id: &str, state: RecoveryState, reason: &str) -> RecoveryCard {
     RecoveryCard {

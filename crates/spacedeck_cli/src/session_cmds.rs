@@ -19,8 +19,8 @@ use spacedeck::inventory::Host;
 use spacedeck::jobs::JobClient;
 use spacedeck::session::{self, Backend, Session};
 
-use crate::error::CliError;
 use crate::ExitCode;
+use crate::error::CliError;
 
 /// How much of a pane one peek returns, in lines.
 const DEFAULT_PEEK_LINES: u32 = 200;
@@ -491,11 +491,36 @@ pub async fn watch_session(
     let hint = backend_hint(args.backend.as_deref())?;
     let transport = crate::transport_for(cli)?;
     let client = JobClient::new(&transport);
-    let (host, backend) = locate(&client, hosts, host_name, session_name, hint).await?;
+    // Keep one listener for the whole watch. Creating it inside the interval
+    // leaves lookup and pane reads with the signal's default disposition, and
+    // recreating it each round leaves a gap in which Ctrl-C is lost.
+    let interrupted = tokio::signal::ctrl_c();
+    tokio::pin!(interrupted);
+
+    let (host, backend) = tokio::select! {
+        biased;
+        _ = &mut interrupted => {
+            if cli.json {
+                emit_json(&WatchSessionEvent::cancelled());
+            }
+            return Ok(ExitCode::Cancelled);
+        }
+        result = locate(&client, hosts, host_name, session_name, hint) => result?,
+    };
 
     let mut last: Option<Vec<u8>> = None;
     loop {
-        match client.peek(&host, backend, session_name, args.lines).await {
+        let result = tokio::select! {
+            biased;
+            _ = &mut interrupted => {
+                if cli.json {
+                    emit_json(&WatchSessionEvent::cancelled());
+                }
+                return Ok(ExitCode::Cancelled);
+            }
+            result = client.peek(&host, backend, session_name, args.lines) => result,
+        };
+        match result {
             Ok(pane) => {
                 if last.as_ref() != Some(&pane) {
                     emit(cli, host_name, session_name, backend, &pane);
@@ -517,19 +542,15 @@ pub async fn watch_session(
                 return Ok(ExitCode::PartialFailure);
             }
         }
-        // Ctrl-C is the ordinary way a watch ends, and it has to close the
-        // stream rather than have the process shot mid-line. The other three
-        // streaming verbs were fixed for this; this one is a fourth and was
-        // missed, so it exited 130 with no closing `summary` — a reader saw the
-        // output stop and could not tell that from a broken pipe.
         tokio::select! {
-            () = tokio::time::sleep(WATCH_INTERVAL) => {}
-            _ = tokio::signal::ctrl_c() => {
+            biased;
+            _ = &mut interrupted => {
                 if cli.json {
                     emit_json(&WatchSessionEvent::cancelled());
                 }
                 return Ok(ExitCode::Cancelled);
             }
+            () = tokio::time::sleep(WATCH_INTERVAL) => {}
         }
     }
 }
@@ -719,9 +740,9 @@ fn exec_replacing(argv: &[String]) -> std::io::Error {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use super::{backend_hint, sessions_exit_code, WatchSessionEvent};
-    use crate::error::CliError;
+    use super::{WatchSessionEvent, backend_hint, sessions_exit_code};
     use crate::ExitCode;
+    use crate::error::CliError;
     use spacedeck::jobs::JobClientError;
     use spacedeck::session::Backend;
     use spacedeck::transport::TransportError;

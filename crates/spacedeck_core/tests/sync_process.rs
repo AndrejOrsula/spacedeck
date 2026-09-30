@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use spacedeck_core::contract::AGGREGATE_OUTPUT_CEILING_BYTES;
 use spacedeck_core::sync::{
-    execute_all, execute_with_cancel, watch_with_cancel, SyncCancellation, SyncError, Transfer,
+    SyncCancellation, SyncError, Transfer, execute_all, execute_with_cancel, watch_with_cancel,
 };
 use spacedeck_core::transport::OUTPUT_CEILING_BYTES;
 
@@ -277,12 +277,16 @@ async fn aggregate_sync_output_is_bounded_in_transfer_order() {
         .sum();
     assert!(retained <= AGGREGATE_OUTPUT_CEILING_BYTES);
     let per_transfer = AGGREGATE_OUTPUT_CEILING_BYTES / transfers.len();
-    assert!(outcomes
-        .iter()
-        .all(|outcome| outcome.stdout.len() + outcome.stderr.len() <= per_transfer));
-    assert!(outcomes
-        .iter()
-        .all(|outcome| outcome.verify_exit == Some(0)));
+    assert!(
+        outcomes
+            .iter()
+            .all(|outcome| outcome.stdout.len() + outcome.stderr.len() <= per_transfer)
+    );
+    assert!(
+        outcomes
+            .iter()
+            .all(|outcome| outcome.verify_exit == Some(0))
+    );
     assert!(outcomes.iter().any(|outcome| outcome.truncated));
     std::fs::remove_dir_all(dir).ok();
 }

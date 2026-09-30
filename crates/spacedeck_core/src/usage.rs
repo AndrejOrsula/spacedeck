@@ -29,7 +29,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "system")]
-use crate::audit::{rfc3339_utc, Face};
+use crate::audit::{Face, rfc3339_utc};
 
 /// The `[usage]` table of `config.toml`.
 ///

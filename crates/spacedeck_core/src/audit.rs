@@ -646,15 +646,15 @@ tokio::task_local! {
 #[must_use]
 pub fn stamped(entry: &AuditEntry) -> AuditEntry {
     let mut stamped = entry.clone();
-    if stamped.client.is_none() {
-        if let Ok(Some(client)) = ACTOR.try_with(Clone::clone) {
-            stamped = stamped.client(client);
-        }
+    if stamped.client.is_none()
+        && let Ok(Some(client)) = ACTOR.try_with(Clone::clone)
+    {
+        stamped = stamped.client(client);
     }
-    if stamped.token.is_none() {
-        if let Ok(Some(name)) = AUTHORISED_BY.try_with(Clone::clone) {
-            stamped = stamped.token(name);
-        }
+    if stamped.token.is_none()
+        && let Ok(Some(name)) = AUTHORISED_BY.try_with(Clone::clone)
+    {
+        stamped = stamped.token(name);
     }
     stamped
 }
@@ -1161,9 +1161,11 @@ mod tests {
         let old = model_entry(Face::Cli, "submit")
             .on("@queues")
             .argv(["sweep.toml"]);
-        assert!(replay_of(&old)
-            .unwrap_err()
-            .contains("predates the manifest digest"));
+        assert!(
+            replay_of(&old)
+                .unwrap_err()
+                .contains("predates the manifest digest")
+        );
         let with = old.clone().digest(Some("abc".to_owned()));
         assert_eq!(
             replay_of(&with).unwrap(),
@@ -1174,14 +1176,18 @@ mod tests {
             }
         );
         let cancel = model_entry(Face::Cli, "cancel").argv(["sd-1"]);
-        assert!(replay_of(&cancel)
-            .unwrap_err()
-            .contains("only `run` and `submit`"));
+        assert!(
+            replay_of(&cancel)
+                .unwrap_err()
+                .contains("only `run` and `submit`")
+        );
         let mut unnamed = model_entry(Face::Cli, "run").on("edge").argv(["true"]);
         unnamed.id.clear();
-        assert!(replay_of(&unnamed)
-            .unwrap_err()
-            .contains("predates record ids"));
+        assert!(
+            replay_of(&unnamed)
+                .unwrap_err()
+                .contains("predates record ids")
+        );
     }
     use super::*;
 

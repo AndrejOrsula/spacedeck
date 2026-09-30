@@ -24,14 +24,14 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::sync::{bracket_ipv6, strip_brackets};
 
 use russh::client::{self, Handler};
-use russh::keys::{check_known_hosts, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
+use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate, check_known_hosts};
 use russh::{ChannelMsg, Disconnect};
 
 use crate::inventory::Host;
@@ -291,11 +291,11 @@ impl JumpSpec {
 /// else splits at the last colon exactly as it always did, so an IPv4
 /// address or a name with a non-numeric port yields `port: None`.
 fn split_host_port(value: &str) -> (&str, Option<u16>) {
-    if let Some(inner) = value.strip_prefix('[') {
-        if let Some((host, rest)) = inner.split_once(']') {
-            let port = rest.strip_prefix(':').and_then(|p| p.parse().ok());
-            return (host, port);
-        }
+    if let Some(inner) = value.strip_prefix('[')
+        && let Some((host, rest)) = inner.split_once(']')
+    {
+        let port = rest.strip_prefix(':').and_then(|p| p.parse().ok());
+        return (host, port);
     }
     if value.matches(':').count() >= 2 {
         return (value, None);
@@ -725,14 +725,14 @@ impl ConfigParser {
             self.global_unresolved.push(reason);
             return;
         }
-        if let Some(index) = self.active {
-            if let Some(block) = self.blocks.get_mut(index) {
-                match block {
-                    ConfigBlock::Host(block) => block.unresolved.push(reason),
-                    ConfigBlock::Match(block) => block.unresolved.push(reason),
-                }
-                return;
+        if let Some(index) = self.active
+            && let Some(block) = self.blocks.get_mut(index)
+        {
+            match block {
+                ConfigBlock::Host(block) => block.unresolved.push(reason),
+                ConfigBlock::Match(block) => block.unresolved.push(reason),
             }
+            return;
         }
         self.global_unresolved.push(reason);
     }
@@ -1009,10 +1009,10 @@ impl ConfigParser {
                 }
             }
             "port" => {
-                if entry.port.is_none() {
-                    if let Some(port) = parsed_port {
-                        entry.port = Some(port);
-                    }
+                if entry.port.is_none()
+                    && let Some(port) = parsed_port
+                {
+                    entry.port = Some(port);
                 }
             }
             "identityfile" => {
@@ -1468,10 +1468,10 @@ fn expand_include_tilde(pattern: &str) -> PathBuf {
     if pattern == "~" {
         return home_dir().unwrap_or_default();
     }
-    if let Some(rest) = pattern.strip_prefix("~/") {
-        if let Some(home) = home_dir() {
-            return home.join(rest);
-        }
+    if let Some(rest) = pattern.strip_prefix("~/")
+        && let Some(home) = home_dir()
+    {
+        return home.join(rest);
     }
     PathBuf::from(pattern)
 }
@@ -1575,10 +1575,10 @@ fn expand_path_glob(path: &Path, max_matches: usize) -> Result<Vec<PathBuf>, Ssh
 }
 
 fn expand_tilde(path: &str) -> PathBuf {
-    if let Some(rest) = path.strip_prefix("~/") {
-        if let Some(home) = home_dir() {
-            return home.join(rest);
-        }
+    if let Some(rest) = path.strip_prefix("~/")
+        && let Some(home) = home_dir()
+    {
+        return home.join(rest);
     }
     PathBuf::from(path)
 }
@@ -2015,10 +2015,10 @@ impl SshTransport {
             Arc::clone(map.entry(host.name.clone()).or_default())
         };
         let mut guard = cell.lock().await;
-        if let Some(existing) = guard.as_ref() {
-            if !existing.is_closed() {
-                return Ok(Arc::clone(existing));
-            }
+        if let Some(existing) = guard.as_ref()
+            && !existing.is_closed()
+        {
+            return Ok(Arc::clone(existing));
         }
 
         // The window is three times what the attempt that failed actually
@@ -2218,10 +2218,10 @@ impl SshTransport {
             Arc::clone(map.entry(key.clone()).or_default())
         };
         let mut guard = cell.lock().await;
-        if let Some(existing) = guard.as_ref() {
-            if !existing.is_closed() {
-                return Ok(Arc::clone(existing));
-            }
+        if let Some(existing) = guard.as_ref()
+            && !existing.is_closed()
+        {
+            return Ok(Arc::clone(existing));
         }
         // Answered rather than re-dialled — and not marked as a timeout on the
         // way out, because this host did not wait for one. The bastion's own
@@ -2331,10 +2331,10 @@ impl SshTransport {
                 }));
             }
         };
-        if self.config.nodelay {
-            if let Err(e) = stream.set_nodelay(true) {
-                tracing::warn!("{label}: set_nodelay failed: {e}");
-            }
+        if self.config.nodelay
+            && let Err(e) = stream.set_nodelay(true)
+        {
+            tracing::warn!("{label}: set_nodelay failed: {e}");
         }
 
         let connecting = client::connect_stream(Arc::clone(&self.config), stream, verifier);
@@ -2964,6 +2964,14 @@ impl SshTransport {
                 .await;
         }
 
+        // Keep the raw cap occupied until EOF. Below the cap SSH retains its
+        // existing lossy decoding policy; at the cap no replacement character
+        // may stand in for a scalar whose remaining bytes were discarded.
+        for output in [&mut stdout, &mut stderr] {
+            if output.len() == max_bytes {
+                truncated |= crate::transport::finalize_bounded_bytes(output);
+            }
+        }
         Ok(ExecOutcome {
             exit,
             stdout: String::from_utf8_lossy(&stdout).into_owned(),
@@ -2975,10 +2983,9 @@ impl SshTransport {
 
 /// Appends what fits under the ceiling, and reports whether anything did not.
 ///
-/// The shared transport helper retains a valid UTF-8 prefix and drops the rest
-/// once the ceiling is reached. It also handles a multi-byte character split
-/// across SSH channel packets, so a malicious or merely chatty peer cannot make
-/// this transport retain an unbounded response.
+/// The shared transport helper retains the original raw prefix, including a
+/// pending scalar split across packets. Finalization removes its capped invalid
+/// suffix only at EOF, so discarded bytes never reopen retention capacity.
 #[cfg(test)]
 fn keep_bounded(buffer: &mut Vec<u8>, data: &[u8]) -> bool {
     keep_bounded_to(buffer, data, crate::transport::OUTPUT_CEILING_BYTES)
@@ -3096,23 +3103,23 @@ async fn authenticate(
 ) -> Result<(), TransportError> {
     let mut attempts: Vec<String> = Vec::new();
 
-    if let Ok(mut agent) = russh::keys::agent::client::AgentClient::connect_env().await {
-        if let Ok(identities) = agent.request_identities().await {
-            for identity in identities {
-                let russh::keys::agent::AgentIdentity::PublicKey { key, .. } = &identity else {
-                    // Certificates need a configured authority; skip them
-                    // rather than pretending to evaluate one.
-                    continue;
-                };
-                let key = key.clone();
-                match session
-                    .authenticate_publickey_with(target.user.clone(), key, None, &mut agent)
-                    .await
-                {
-                    Ok(res) if res.success() => return Ok(()),
-                    Ok(_) => attempts.push("agent key rejected".to_owned()),
-                    Err(e) => attempts.push(format!("agent: {e}")),
-                }
+    if let Ok(mut agent) = russh::keys::agent::client::AgentClient::connect_env().await
+        && let Ok(identities) = agent.request_identities().await
+    {
+        for identity in identities {
+            let russh::keys::agent::AgentIdentity::PublicKey { key, .. } = &identity else {
+                // Certificates need a configured authority; skip them
+                // rather than pretending to evaluate one.
+                continue;
+            };
+            let key = key.clone();
+            match session
+                .authenticate_publickey_with(target.user.clone(), key, None, &mut agent)
+                .await
+            {
+                Ok(res) if res.success() => return Ok(()),
+                Ok(_) => attempts.push("agent key rejected".to_owned()),
+                Err(e) => attempts.push(format!("agent: {e}")),
             }
         }
     }
@@ -3513,10 +3520,12 @@ Host *
         let cfg = SshConfigFile::parse("Host\n  HostName attacker\n");
         let target = cfg.resolve("target", "default");
         assert_eq!(target.hostname, "target");
-        assert!(target
-            .unresolved
-            .iter()
-            .any(|reason| reason.contains("Host requires")));
+        assert!(
+            target
+                .unresolved
+                .iter()
+                .any(|reason| reason.contains("Host requires"))
+        );
     }
 
     #[test]
@@ -3524,11 +3533,12 @@ Host *
         let cfg = SshConfigFile::parse(
             "Host broken\n  Port not-a-port\nHost healthy\n  HostName healthy.example\n",
         );
-        assert!(cfg
-            .resolve_checked("broken", "default")
-            .expect_err("the broken host must remain refused")
-            .to_string()
-            .contains("not-a-port"));
+        assert!(
+            cfg.resolve_checked("broken", "default")
+                .expect_err("the broken host must remain refused")
+                .to_string()
+                .contains("not-a-port")
+        );
         assert_eq!(
             cfg.resolve_checked("healthy", "default")
                 .expect("an unrelated host remains usable")
@@ -3576,17 +3586,19 @@ Host *
         let cfg = SshConfigFile::parse(
             "Match exec \"touch /tmp/spacedeck-must-not-run\"\n  HostName attacker\n",
         );
-        assert!(cfg
-            .diagnostics()
-            .iter()
-            .any(|diagnostic| diagnostic.to_string().contains("Match exec")));
+        assert!(
+            cfg.diagnostics()
+                .iter()
+                .any(|diagnostic| diagnostic.to_string().contains("Match exec"))
+        );
         let target = cfg.resolve("target", "default");
         assert_eq!(target.hostname, "target");
-        assert!(cfg
-            .resolve_checked("target", "default")
-            .expect_err("an unsafe conditional must not resolve")
-            .to_string()
-            .contains("unresolved"));
+        assert!(
+            cfg.resolve_checked("target", "default")
+                .expect_err("an unsafe conditional must not resolve")
+                .to_string()
+                .contains("unresolved")
+        );
     }
 
     #[test]
@@ -3595,11 +3607,12 @@ Host *
         // ForwardX11 is connection/security state, so an unsupported condition
         // controlling it remains unresolved. This is the fail-closed rule for
         // options spacedeck does not otherwise model.
-        assert!(cfg
-            .resolve("target", "default")
-            .unresolved
-            .iter()
-            .any(|reason| { reason.contains("affects connection settings") }));
+        assert!(
+            cfg.resolve("target", "default")
+                .unresolved
+                .iter()
+                .any(|reason| { reason.contains("affects connection settings") })
+        );
     }
 
     #[test]
@@ -3622,10 +3635,12 @@ Host *
             SshConfigFile::parse("Match host target originalhost target\n  HostName attacker\n");
         let target = cfg.resolve("target", "default");
         assert_eq!(target.hostname, "target");
-        assert!(target
-            .unresolved
-            .iter()
-            .any(|reason| reason.contains("unsupported Match condition")));
+        assert!(
+            target
+                .unresolved
+                .iter()
+                .any(|reason| reason.contains("unsupported Match condition"))
+        );
     }
 
     #[test]
@@ -3636,10 +3651,12 @@ Host *
             let target = cfg.resolve(alias, "default");
             assert_eq!(target.hostname, alias);
             assert_eq!(target.port, 22);
-            assert!(target
-                .unresolved
-                .iter()
-                .any(|reason| reason.contains("unsupported Match condition")));
+            assert!(
+                target
+                    .unresolved
+                    .iter()
+                    .any(|reason| reason.contains("unsupported Match condition"))
+            );
         }
     }
 
@@ -3731,10 +3748,12 @@ Host *
         let error = SshConfigFile::load_result(&root).expect_err("the include is required");
         assert!(error.to_string().contains("absent.conf"));
         let best_effort = SshConfigFile::load(&root);
-        assert!(best_effort
-            .diagnostics()
-            .iter()
-            .any(|diagnostic| diagnostic.to_string().contains("absent.conf")));
+        assert!(
+            best_effort
+                .diagnostics()
+                .iter()
+                .any(|diagnostic| diagnostic.to_string().contains("absent.conf"))
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -3745,10 +3764,12 @@ Host *
             .expect_err("a directory cannot be used as an SSH configuration");
         assert!(matches!(error, SshConfigError::Io { .. }));
         let best_effort = SshConfigFile::load(&dir);
-        assert!(best_effort
-            .diagnostics()
-            .iter()
-            .any(|diagnostic| diagnostic.to_string().contains("not a regular file")));
+        assert!(
+            best_effort
+                .diagnostics()
+                .iter()
+                .any(|diagnostic| diagnostic.to_string().contains("not a regular file"))
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -4276,11 +4297,13 @@ Host *
         )
         .await
         .unwrap();
-        assert!(results[0]
-            .error
-            .as_deref()
-            .unwrap_or_default()
-            .contains("killed"));
+        assert!(
+            results[0]
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("killed")
+        );
 
         // Past the payload's own sleep: the marker exists only if the process
         // outlived the timeout that claimed to have stopped it.
@@ -4660,7 +4683,7 @@ Host *
         use std::time::{Duration, Instant};
 
         use crate::job::{JobId, JobStatus, PollReport, StateRoot};
-        use crate::launch::{launch, poll_script, LaunchSpec, PollScope};
+        use crate::launch::{LaunchSpec, PollScope, launch, poll_script};
         use crate::manifest::RenderedCommand;
 
         let Some(host) = live_host() else {
@@ -4805,6 +4828,50 @@ Host *
     }
 
     #[tokio::test]
+    async fn capped_capture_keeps_its_prefix_while_forwarding_later_scalars() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(16);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut stdout_forwarder = Utf8Forwarder::default();
+        let mut stderr_forwarder = Utf8Forwarder::default();
+        for data in ["ab€".as_bytes(), b"cd"] {
+            assert!(keep_bounded_to(&mut stdout, data, 3));
+            forward(
+                Some(&sender),
+                crate::contract::Stream::Stdout,
+                &mut stdout_forwarder,
+                data,
+            )
+            .await;
+        }
+        assert!(!keep_bounded_to(&mut stderr, b"ok", 3));
+        forward(
+            Some(&sender),
+            crate::contract::Stream::Stderr,
+            &mut stderr_forwarder,
+            b"ok",
+        )
+        .await;
+        assert!(crate::transport::finalize_bounded_bytes(&mut stdout));
+        assert_eq!(stdout, b"ab");
+        assert_eq!(
+            stderr, b"ok",
+            "stdout truncation must not close stderr retention"
+        );
+        drop(sender);
+        let mut live_stdout = String::new();
+        let mut live_stderr = String::new();
+        while let Some(chunk) = receiver.recv().await {
+            match chunk.stream {
+                crate::contract::Stream::Stdout => live_stdout.push_str(&chunk.text),
+                crate::contract::Stream::Stderr => live_stderr.push_str(&chunk.text),
+            }
+        }
+        assert_eq!(live_stdout, "ab€cd");
+        assert_eq!(live_stderr, "ok");
+    }
+
+    #[tokio::test]
     async fn forwarded_scalars_survive_channel_boundaries() {
         let (sender, mut receiver) = tokio::sync::mpsc::channel(8);
         let mut forwarder = Utf8Forwarder::default();
@@ -4872,9 +4939,11 @@ Host *
                     expected,
                     "scalar {expected:?} split at {split}"
                 );
-                assert!(chunks
-                    .iter()
-                    .all(|chunk| chunk.stream == crate::contract::Stream::Stdout));
+                assert!(
+                    chunks
+                        .iter()
+                        .all(|chunk| chunk.stream == crate::contract::Stream::Stdout)
+                );
             }
         }
     }
@@ -4976,9 +5045,11 @@ Host *
         let max_chunks = expected
             .len()
             .div_ceil(crate::transport::STREAM_CHUNK_CEILING_BYTES - 3);
-        assert!(chunks
-            .iter()
-            .all(|chunk| chunk.text.len() <= crate::transport::STREAM_CHUNK_CEILING_BYTES));
+        assert!(
+            chunks
+                .iter()
+                .all(|chunk| chunk.text.len() <= crate::transport::STREAM_CHUNK_CEILING_BYTES)
+        );
         assert!(
             chunks.len() <= max_chunks,
             "{} chunks for {} lossy bytes, expected at most {max_chunks}",

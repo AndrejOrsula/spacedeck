@@ -1,5 +1,5 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = [
     "crates/spacedeck_core", # fleet model, transport, exec — no UI deps
     "crates/spacedeck",      # facade: re-exports, feature wiring
@@ -13,7 +13,7 @@ members = [
 [workspace.package]
 version = "0.2.0"
 authors = ["Andrej Orsula <orsula.andrej@gmail.com>"]
-edition = "2021"
+edition = "2024"
 rust-version = "1.90"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/AndrejOrsula/spacedeck"

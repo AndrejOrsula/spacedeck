@@ -15,7 +15,7 @@ use std::time::Duration;
 use spacedeck_core::inventory::Host;
 use spacedeck_core::jobs::JobClient;
 use spacedeck_core::manifest::Manifest;
-use spacedeck_core::schedule::{drain, DrainObserver, DrainOptions, JobOutcome, Recorder};
+use spacedeck_core::schedule::{DrainObserver, DrainOptions, JobOutcome, Recorder, drain};
 use spacedeck_core::transport::LocalTransport;
 
 struct CountingObserver(AtomicUsize);

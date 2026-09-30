@@ -9,12 +9,12 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use spacedeck_core::Host;
 use spacedeck_core::render::sh_quote;
 use spacedeck_core::telemetry::Sampler;
 use spacedeck_core::transport::{
     BoxFuture, ExecOutcome, LocalTransport, Transport, TransportError,
 };
-use spacedeck_core::Host;
 
 struct DecoderFixture {
     directory: PathBuf,
@@ -35,6 +35,9 @@ impl DecoderFixture {
             calls: AtomicUsize::new(0),
         };
         fixture.set_decoder("#!/bin/sh\n[ \"$1\" = '-D' ] || exit 64\nexec /usr/bin/base64 -d\n");
+        // Decoder tests must not query the runner's GPUs or trigger recovery
+        // probes. Tests of GPU deadlines replace this private default stub.
+        install(&fixture, "nvidia-smi", "#!/bin/sh\nexit 0\n");
         fixture
     }
 
@@ -93,6 +96,7 @@ async fn telemetry_accepts_a_bsd_decoder_fixture_in_one_exec() {
     let taken = sampler.sample(&transport, &[host()], 1).await;
     assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
     assert!(taken[0].reachable);
+    assert!(taken[0].gpus.is_empty());
     assert!(taken[0].uptime_s.is_some() || taken[0].load.is_some());
 }
 

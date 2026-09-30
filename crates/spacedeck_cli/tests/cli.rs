@@ -578,10 +578,12 @@ fn a_json_failure_carries_its_class_beside_the_sentence() {
     assert_eq!(body["ok"], false);
     assert_eq!(body["command"], "run");
     assert_eq!(body["code"], "unknown_host");
-    assert!(body["error"]
-        .as_str()
-        .unwrap()
-        .contains("not in the inventory"));
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("not in the inventory")
+    );
     assert_eq!(body["host"], "stranger");
     // Nothing knows whether a retry would help, so the key is absent rather
     // than null: the fields are additive and omitted when unknown.
@@ -1249,10 +1251,12 @@ fn doctor_names_every_missing_thing_under_a_scratch_home() {
     assert!(config_detail.contains("none.toml"), "{config_detail}");
     assert!(config_detail.contains("config init"), "{config_detail}");
     assert_eq!(find("ssh-agent")["verdict"], "warn");
-    assert!(find("ssh-agent")["detail"]
-        .as_str()
-        .unwrap()
-        .contains("not set"));
+    assert!(
+        find("ssh-agent")["detail"]
+            .as_str()
+            .unwrap()
+            .contains("not set")
+    );
     assert_eq!(find("state")["verdict"], "ok");
     assert_eq!(
         find("audit")["detail"],
@@ -1346,10 +1350,12 @@ fn a_run_record_replays_with_its_argv_cwd_env_and_set_and_names_the_original() {
     assert_eq!(out.status.code(), Some(2));
     let body: serde_json::Value = serde_json::from_str(stdout(&out).trim()).unwrap();
     assert_eq!(body["code"], "invalid_arguments");
-    assert!(body["error"]
-        .as_str()
-        .unwrap()
-        .contains("give more of the id"));
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("give more of the id")
+    );
     let out = spacedeck_with_state(&dir, &["history", "--replay", "zzzz", "--plan"]);
     assert_eq!(out.status.code(), Some(2));
 }
@@ -2803,9 +2809,11 @@ fn every_config_listing_keeps_the_json_contract_and_all_is_a_set() {
 
     let body = json_body(&spacedeck(&["--json", "config", "sets"]));
     assert_eq!(body["groups"][0], "all", "{body}");
-    assert!(stdout(&spacedeck(&["config", "sets"]))
-        .lines()
-        .any(|l| l == "@all"));
+    assert!(
+        stdout(&spacedeck(&["config", "sets"]))
+            .lines()
+            .any(|l| l == "@all")
+    );
 }
 
 #[test]
@@ -2937,10 +2945,12 @@ fn the_served_faces_refuse_the_allowlist_override() {
         assert_eq!(out.status.code(), Some(2), "{argv:?}: {out:?}");
         let body = json_body(&out);
         assert_eq!(body["code"], "invalid_arguments", "{body}");
-        assert!(body["error"]
-            .as_str()
-            .unwrap()
-            .contains("--unsafe-any-host"));
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap()
+                .contains("--unsafe-any-host")
+        );
     }
 }
 
@@ -3258,9 +3268,11 @@ fn an_unreadable_include_is_named_in_json_config_check_and_in_doctor() {
         .unwrap_or_else(|| panic!("{body}"))
         .clone();
     assert_eq!(include["verdict"], "warn");
-    assert!(include["detail"]
-        .as_str()
-        .unwrap()
-        .contains("will not connect"));
+    assert!(
+        include["detail"]
+            .as_str()
+            .unwrap()
+            .contains("will not connect")
+    );
     let _ = std::fs::remove_dir_all(&home);
 }

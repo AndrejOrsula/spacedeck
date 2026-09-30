@@ -67,13 +67,13 @@ fn render_schema(schema: &Schema) -> Result<String> {
                 format!("{} has no command example", verb.name),
             ));
         }
-        if let Some(shape) = &output.shape {
-            if !schema.shapes.contains_key(shape) {
-                return Err(Error::unclassifiable(
-                    "cli",
-                    format!("{} names missing output shape {shape:?}", verb.name),
-                ));
-            }
+        if let Some(shape) = &output.shape
+            && !schema.shapes.contains_key(shape)
+        {
+            return Err(Error::unclassifiable(
+                "cli",
+                format!("{} names missing output shape {shape:?}", verb.name),
+            ));
         }
     }
     let mut out = String::new();
@@ -208,7 +208,9 @@ fn describe_output(kind: OutputKind) -> &'static str {
              fields of its own"
         }
         OutputKind::Text => "text for a person or a shell; `--json` does not apply",
-        OutputKind::None => "no CLI JSON result mode; stream roles below describe terminal, protocol or listener ownership",
+        OutputKind::None => {
+            "no CLI JSON result mode; stream roles below describe terminal, protocol or listener ownership"
+        }
     }
 }
 

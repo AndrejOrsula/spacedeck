@@ -7,8 +7,8 @@
 use std::path::{Component, Path};
 use std::time::Duration;
 
-use rmcp::handler::server::wrapper::Json;
 use rmcp::ErrorData;
+use rmcp::handler::server::wrapper::Json;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -663,13 +663,12 @@ fn prepare_copy(deck: &Spacedeck, args: &CopyArgs) -> Result<PreparedCopy, Error
         // A configured `mkpath` profile already carries its ordinary parent
         // wrapper. Workflow ownership must be the only remote wrapper, so
         // remove that unguarded option before binding the stage guard below.
-        if let Some(separator) = transfer.argv.iter().position(|argument| argument == "--") {
-            if let Some(wrapper) = transfer.argv[..separator]
+        if let Some(separator) = transfer.argv.iter().position(|argument| argument == "--")
+            && let Some(wrapper) = transfer.argv[..separator]
                 .iter()
                 .position(|argument| argument.starts_with("--rsync-path="))
-            {
-                transfer.argv.remove(wrapper);
-            }
+        {
+            transfer.argv.remove(wrapper);
         }
         let guarded_path =
             workflow::rsync_path_for_directory(&args.context, &args.stage, &args.destination)
@@ -957,19 +956,19 @@ fn transport_workflow_error(
 #[cfg(test)]
 mod tests {
     use super::{
-        control, is_rsync_daemon_destination, prepare_copy, query, reject_unsafe_rsync_args,
-        submit, submit_safe_argv, Action, ControlArgs, CopyArgs, QueryArgs, SubmitArgs,
-        DEFAULT_COPY_TIMEOUT,
+        Action, ControlArgs, CopyArgs, DEFAULT_COPY_TIMEOUT, QueryArgs, SubmitArgs, control,
+        is_rsync_daemon_destination, prepare_copy, query, reject_unsafe_rsync_args, submit,
+        submit_safe_argv,
     };
     use crate::answers;
     use crate::state::Spacedeck;
     use rmcp::handler::server::wrapper::Json;
+    use spacedeck::Inventory;
     use spacedeck::plan::PlanStore;
     use spacedeck::transport::{BoxFuture, ExecOutcome, Transport, TransportError};
     use spacedeck::workflow::{Acquire, Context};
-    use spacedeck::Inventory;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     struct RecordingTransport {
@@ -1142,12 +1141,14 @@ addr = "h1.example"
         assert_ne!(guarded, other);
         assert!(guarded.contains("SPACEDECK_SCRIPT_B64="), "{guarded}");
         assert!(guarded.contains("spacedeck-workflow"), "{guarded}");
-        assert!(spacedeck::workflow::rsync_path_for_directory(
-            &context("h1"),
-            "snapshot",
-            "~otheruser/workflow",
-        )
-        .is_err());
+        assert!(
+            spacedeck::workflow::rsync_path_for_directory(
+                &context("h1"),
+                "snapshot",
+                "~otheruser/workflow",
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1203,21 +1204,27 @@ addr = "h1.example"
         let prepared = prepare_copy(&deck, &args).unwrap();
         assert!(!prepared.transfer.destination_is_remote);
         assert!(prepared.transfer.mkpath);
-        assert!(prepared
-            .transfer
-            .argv
-            .first()
-            .is_some_and(|argument| argument == "python3"));
-        assert!(prepared
-            .transfer
-            .local
-            .as_ref()
-            .is_some_and(|local| local.parent_guarded));
-        assert!(prepared
-            .transfer
-            .argv
-            .iter()
-            .any(|argument| argument == "rsync"));
+        assert!(
+            prepared
+                .transfer
+                .argv
+                .first()
+                .is_some_and(|argument| argument == "python3")
+        );
+        assert!(
+            prepared
+                .transfer
+                .local
+                .as_ref()
+                .is_some_and(|local| local.parent_guarded)
+        );
+        assert!(
+            prepared
+                .transfer
+                .argv
+                .iter()
+                .any(|argument| argument == "rsync")
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

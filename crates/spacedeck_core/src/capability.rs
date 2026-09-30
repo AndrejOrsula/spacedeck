@@ -423,17 +423,17 @@ impl Capabilities {
     #[must_use]
     pub fn warnings(&self) -> Vec<String> {
         let mut out = Vec::new();
-        if let Some(tool) = &self.gpu_tool {
-            if !crate::telemetry::gpu_tool_is_readable(tool) {
-                // Silence here would be a lie by omission: the host would show
-                // an empty GPU column, indistinguishable from a machine that
-                // has none, and the scheduler would place work accordingly.
-                out.push(format!(
-                    "this host has {tool}-smi, which spacedeck cannot query yet: \
+        if let Some(tool) = &self.gpu_tool
+            && !crate::telemetry::gpu_tool_is_readable(tool)
+        {
+            // Silence here would be a lie by omission: the host would show
+            // an empty GPU column, indistinguishable from a machine that
+            // has none, and the scheduler would place work accordingly.
+            out.push(format!(
+                "this host has {tool}-smi, which spacedeck cannot query yet: \
                      its GPUs will not appear in `status` or `gpus`, and slots \
                      must be set explicitly in the inventory"
-                ));
-            }
+            ));
         }
         if self.wire_command_if_supported().is_none() {
             out.push(
@@ -557,10 +557,10 @@ pub fn looks_shared(fstype: Option<&str>, device: Option<&str>) -> bool {
         }
     }
     // `server:/export` is what every NFS mount's device column looks like.
-    if let Some(device) = device {
-        if device.contains(':') || device.starts_with("//") {
-            return true;
-        }
+    if let Some(device) = device
+        && (device.contains(':') || device.starts_with("//"))
+    {
+        return true;
     }
     false
 }
@@ -849,16 +849,22 @@ home=/home/user
                 .decoder,
             ["base64", "-D"]
         );
-        assert!(Capabilities::parse("base64=none")
-            .wire_command_if_supported()
-            .is_none());
-        assert!(Capabilities::parse("base64=untrusted")
-            .wire_command_if_supported()
-            .is_none());
-        assert!(Capabilities::parse("base64=untrusted")
-            .warnings()
-            .iter()
-            .any(|warning| warning.contains("no recognised base64 decoder")));
+        assert!(
+            Capabilities::parse("base64=none")
+                .wire_command_if_supported()
+                .is_none()
+        );
+        assert!(
+            Capabilities::parse("base64=untrusted")
+                .wire_command_if_supported()
+                .is_none()
+        );
+        assert!(
+            Capabilities::parse("base64=untrusted")
+                .warnings()
+                .iter()
+                .any(|warning| warning.contains("no recognised base64 decoder"))
+        );
         assert_eq!(
             Capabilities::parse("base64=untrusted")
                 .wire_command()
@@ -898,10 +904,11 @@ home=/home/user
     fn an_nfs_home_is_detected_from_either_the_type_or_the_device() {
         let c = Capabilities::parse(UNIVERSITY);
         assert!(c.home_shared);
-        assert!(c
-            .warnings()
-            .iter()
-            .any(|w| w.contains("$HOME looks shared")));
+        assert!(
+            c.warnings()
+                .iter()
+                .any(|w| w.contains("$HOME looks shared"))
+        );
 
         // The device column alone is enough, which matters because `stat -f`
         // is not universal.
@@ -916,10 +923,11 @@ home=/home/user
         assert_eq!(c.kill_user_processes, Some(true));
         assert!(!c.lingering);
         assert_eq!(c.job_support(), JobSupport::Unsupported);
-        assert!(c
-            .warnings()
-            .iter()
-            .any(|w| w.contains("loginctl enable-linger")));
+        assert!(
+            c.warnings()
+                .iter()
+                .any(|w| w.contains("loginctl enable-linger"))
+        );
     }
 
     #[test]

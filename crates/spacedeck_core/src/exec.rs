@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 use crate::contract::{HostResult, HostStatus, Stream, StreamEvent, Summary};
 use crate::inventory::Host;
 use crate::render::{RenderError, Script, WireCommand};
-use crate::transport::{Transport, TransportError, OUTPUT_CEILING_BYTES};
+use crate::transport::{OUTPUT_CEILING_BYTES, Transport, TransportError};
 
 /// Knobs for one fan-out.
 #[derive(Debug, Clone)]
@@ -1044,24 +1044,24 @@ async fn run_one(
                 // on to completion while this said the host had timed out.
                 // Dropping a channel signals nothing.
                 let mut note = None;
-                if matches!(err, TransportError::TimedOut { .. }) {
-                    if let Some(token) = &options.supervision {
-                        let killed = cancel_supervised(
-                            transport,
-                            std::slice::from_ref(host),
-                            token,
-                            DEFAULT_KILL_GRACE,
-                        )
-                        .await;
-                        note = Some(if killed.is_empty() {
-                            // Said, rather than assumed either way. The payload
-                            // may have finished in the meantime, or the host may
-                            // be too far gone to answer a second connection.
-                            "; the remote process could not be confirmed killed"
-                        } else {
-                            "; the remote process group was killed"
-                        });
-                    }
+                if matches!(err, TransportError::TimedOut { .. })
+                    && let Some(token) = &options.supervision
+                {
+                    let killed = cancel_supervised(
+                        transport,
+                        std::slice::from_ref(host),
+                        token,
+                        DEFAULT_KILL_GRACE,
+                    )
+                    .await;
+                    note = Some(if killed.is_empty() {
+                        // Said, rather than assumed either way. The payload
+                        // may have finished in the meantime, or the host may
+                        // be too far gone to answer a second connection.
+                        "; the remote process could not be confirmed killed"
+                    } else {
+                        "; the remote process group was killed"
+                    });
                 }
                 let mut result = HostResult::unreachable(
                     &host.name,
@@ -1274,7 +1274,7 @@ fn elapsed_ms(started: Instant) -> u64 {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use crate::contract::{fold_results, ExitCode};
+    use crate::contract::{ExitCode, fold_results};
     use crate::transport::LocalTransport;
 
     fn hosts(names: &[&str]) -> Vec<Host> {
@@ -1530,10 +1530,12 @@ mod tests {
             script.render().unwrap()
         );
         let watched = RunOptions::default();
-        assert!(supervised(&script, &watched)
-            .render()
-            .unwrap()
-            .contains("setsid"));
+        assert!(
+            supervised(&script, &watched)
+                .render()
+                .unwrap()
+                .contains("setsid")
+        );
     }
 
     #[tokio::test]
@@ -2053,10 +2055,12 @@ mod tests {
             "{results:?}"
         );
         assert_eq!(results[0].exit, None, "{results:?}");
-        assert!(results[0]
-            .error
-            .as_deref()
-            .is_some_and(|error| error.contains("reason=no_setsid")));
+        assert!(
+            results[0]
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("reason=no_setsid"))
+        );
     }
 
     #[tokio::test]
@@ -2224,9 +2228,11 @@ mod tests {
                 .count(),
             2
         );
-        assert!(events
-            .iter()
-            .any(|e| matches!(e, StreamEvent::Line { text, .. } if text == "hello")));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, StreamEvent::Line { text, .. } if text == "hello"))
+        );
     }
 
     /// A transport that reports output it had to cut short.

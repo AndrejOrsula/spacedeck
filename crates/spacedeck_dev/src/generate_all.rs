@@ -1,7 +1,7 @@
 //! The `generate-all` task: every generator, one run, one report.
 
 use crate::error::Result;
-use crate::generated_doc::{run_one, GeneratedDoc, Mode, Outcome};
+use crate::generated_doc::{GeneratedDoc, Mode, Outcome, run_one};
 use crate::generators::{
     cli::CliReference, configuration::ConfigurationReference, environment::EnvironmentReference,
     errors::ErrorCatalog, http::HttpReference, mcp::McpReference,

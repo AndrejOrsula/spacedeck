@@ -11,8 +11,8 @@
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 #[cfg(target_os = "linux")]
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -20,6 +20,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt as _;
+use rmcp::ClientServiceExt as _;
 use rmcp::model::{
     CallToolRequestParams, ClientCapabilities, ClientInfo, Implementation, ProtocolVersion,
 };
@@ -27,14 +28,13 @@ use rmcp::model::{
 use rmcp::model::{ReadResourceRequestParams, ResourceContents};
 use rmcp::service::ClientLifecycleMode;
 use rmcp::transport::StreamableHttpClientTransport;
-use rmcp::ClientServiceExt as _;
+use spacedeck::Inventory;
 use spacedeck::audit::AuditLog;
 use spacedeck::plan::PlanStore;
 use spacedeck::token::TokenAuthority;
 use spacedeck::transport::LocalTransport;
 #[cfg(target_os = "linux")]
 use spacedeck::usage::UsageCounter;
-use spacedeck::Inventory;
 use spacedeck_server::Spacedeck;
 use tower::ServiceExt as _;
 
@@ -441,18 +441,16 @@ impl ResourceFixture {
                 .jobs
                 .iter()
                 .find(|observation| observation.id.as_str() == job_id)
+                && observation.status.to_string() == "exited:0"
+                && !observation.group_alive
+                && !observation.supervisor_alive
+                && observation.liveness_error.is_none()
+                && directory_empty_or_missing(&self.state_root.join("active"))
+                && directory_tree_empty_or_missing(&self.state_root.join("slots"))
+                && directory_tree_empty_or_missing(&self.state_root.join("claims"))
+                && target_processes_absent(&self.state_root.join("jobs"))
             {
-                if observation.status.to_string() == "exited:0"
-                    && !observation.group_alive
-                    && !observation.supervisor_alive
-                    && observation.liveness_error.is_none()
-                    && directory_empty_or_missing(&self.state_root.join("active"))
-                    && directory_tree_empty_or_missing(&self.state_root.join("slots"))
-                    && directory_tree_empty_or_missing(&self.state_root.join("claims"))
-                    && target_processes_absent(&self.state_root.join("jobs"))
-                {
-                    return;
-                }
+                return;
             }
             assert!(
                 Instant::now() < deadline,
@@ -619,10 +617,10 @@ fn target_processes_absent(jobs_root: &std::path::Path) -> bool {
         let Ok(controller_pgid) = optional_identity(&path.join("controller_pgid")) else {
             return false;
         };
-        if let Some(controller_pgid) = controller_pgid {
-            if !process_identity_absent(controller_pgid) || !process_group_absent(controller_pgid) {
-                return false;
-            }
+        if let Some(controller_pgid) = controller_pgid
+            && (!process_identity_absent(controller_pgid) || !process_group_absent(controller_pgid))
+        {
+            return false;
         }
     }
     true
@@ -1607,20 +1605,26 @@ async fn rest_mcp_resource_managed_secret_projection() {
     assert_private_mode(&ledger_job_dir, 0o700);
     assert_private_mode(&ledger_env_path, 0o600);
     let ledger_env_bytes = std::fs::read(&ledger_env_path).expect("ledger private env");
-    assert!(ledger_env_bytes
-        .windows(RESOURCE_SECRET_B64.len())
-        .any(|window| window == RESOURCE_SECRET_B64.as_bytes()));
+    assert!(
+        ledger_env_bytes
+            .windows(RESOURCE_SECRET_B64.len())
+            .any(|window| window == RESOURCE_SECRET_B64.as_bytes())
+    );
     for entry in walk_files(&ledger_job_dir) {
         if entry.file_name().is_some_and(|name| name == "env") {
             continue;
         }
         let bytes = std::fs::read(&entry).expect("ledger target command record");
-        assert!(!bytes
-            .windows(RESOURCE_SECRET.len())
-            .any(|window| { window == RESOURCE_SECRET.as_bytes() }));
-        assert!(!bytes
-            .windows(RESOURCE_SECRET_B64.len())
-            .any(|window| { window == RESOURCE_SECRET_B64.as_bytes() }));
+        assert!(
+            !bytes
+                .windows(RESOURCE_SECRET.len())
+                .any(|window| { window == RESOURCE_SECRET.as_bytes() })
+        );
+        assert!(
+            !bytes
+                .windows(RESOURCE_SECRET_B64.len())
+                .any(|window| { window == RESOURCE_SECRET_B64.as_bytes() })
+        );
     }
 
     let history_request = Request::builder()
@@ -1742,9 +1746,11 @@ async fn rest_mcp_resource_managed_secret_projection() {
     let stored_manifest = std::fs::read_to_string(&manifest_path).expect("private stored manifest");
     assert!(stored_manifest.contains(RESOURCE_SECRET));
     let env_bytes = std::fs::read(&env_path).expect("private environment payload");
-    assert!(env_bytes
-        .windows(RESOURCE_SECRET_B64.len())
-        .any(|window| window == RESOURCE_SECRET_B64.as_bytes()));
+    assert!(
+        env_bytes
+            .windows(RESOURCE_SECRET_B64.len())
+            .any(|window| window == RESOURCE_SECRET_B64.as_bytes())
+    );
     for entry in walk_files(&job_dir) {
         if entry.file_name().is_some_and(|name| name == "env") {
             continue;

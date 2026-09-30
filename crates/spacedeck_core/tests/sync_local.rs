@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 
 use spacedeck_core::inventory::{Host, Inventory};
-use spacedeck_core::sync::{execute, SyncError, SyncProfile};
+use spacedeck_core::sync::{SyncError, SyncProfile, execute};
 use spacedeck_core::transport::LocalTransport;
 use spacedeck_core::workflow::{self, Acquire};
 
@@ -81,10 +81,12 @@ async fn local_push_default_keeps_missing_parent_refusal() {
         transfer.argv.last().unwrap(),
         &destination.display().to_string()
     );
-    assert!(!transfer
-        .argv
-        .iter()
-        .any(|argument| argument.contains("local:")));
+    assert!(
+        !transfer
+            .argv
+            .iter()
+            .any(|argument| argument.contains("local:"))
+    );
 
     let outcome = execute(&transfer, &[]).await.unwrap();
     assert_ne!(outcome.exit, 0);
@@ -269,10 +271,12 @@ async fn local_dry_run_flags_never_create_a_destination() {
         profile.mkpath = true;
         profile.rsync_args = vec![flag.to_owned()];
         let transfer = run_local(&profile, &local_host(), false);
-        assert!(!transfer
-            .argv
-            .iter()
-            .any(|argument| argument.starts_with("--rsync-path=")));
+        assert!(
+            !transfer
+                .argv
+                .iter()
+                .any(|argument| argument.starts_with("--rsync-path="))
+        );
         let outcome = execute(&transfer, &[]).await.unwrap();
         assert_ne!(outcome.exit, 0);
         assert!(!destination.parent().unwrap().exists());

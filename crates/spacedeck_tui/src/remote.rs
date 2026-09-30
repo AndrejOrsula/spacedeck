@@ -444,6 +444,41 @@ impl HttpOps {
         format!("{}{path}", self.base)
     }
 
+    /// Builds a session URL from literal identity components.
+    ///
+    /// The configured base may carry a path prefix, so append through the URL
+    /// path-segment API rather than joining strings. The URL builder encodes
+    /// each component exactly once; in particular, a slash or percent sign in
+    /// an identity remains data in that component.
+    fn session_url(&self, host: &str, session: &str) -> Result<reqwest::Url, OpsError> {
+        spacedeck::session::check_name(session).map_err(OpsError::from)?;
+        let alias = matches!(host, "." | "..") || matches!(session, "." | "..");
+        let mut url = reqwest::Url::parse(&self.base).map_err(|error| {
+            OpsError::transport(format!("invalid HTTP base URL: {error}"), false)
+        })?;
+        {
+            let mut segments = url.path_segments_mut().map_err(|()| {
+                OpsError::transport("the HTTP base URL cannot carry path segments", false)
+            })?;
+            segments
+                .pop_if_empty()
+                .push("api")
+                .push("v1")
+                .push("sessions");
+            if alias {
+                segments.push("peek");
+            } else {
+                segments.push(host).push(session);
+            }
+        }
+        if alias {
+            url.query_pairs_mut()
+                .append_pair("host", host)
+                .append_pair("session", session);
+        }
+        Ok(url)
+    }
+
     /// A JSON POST, read the same way a GET is.
     async fn post(
         &self,
@@ -466,9 +501,13 @@ impl HttpOps {
     }
 
     async fn get(&self, path: &str) -> Result<serde_json::Value, OpsError> {
+        self.get_url(self.url(path)).await
+    }
+
+    async fn get_url(&self, url: impl reqwest::IntoUrl) -> Result<serde_json::Value, OpsError> {
         let response = self
             .client
-            .get(self.url(path))
+            .get(url)
             .bearer_auth(&self.token)
             .send()
             .await
@@ -1562,11 +1601,8 @@ impl FleetOps for HttpOps {
         session: &'a str,
     ) -> OpsFuture<'a, Result<String, OpsError>> {
         Box::pin(async move {
-            let envelope: PeekEnvelope = Self::decode(
-                self.get(&format!("/api/v1/sessions/{host}/{session}"))
-                    .await?,
-                "session peek",
-            )?;
+            let url = self.session_url(host, session)?;
+            let envelope: PeekEnvelope = Self::decode(self.get_url(url).await?, "session peek")?;
             if envelope.host != host || envelope.session != session || envelope.backend.is_empty() {
                 return Err(OpsError::transport(
                     format!(
@@ -1869,6 +1905,119 @@ mod tests {
     use super::*;
     use crate::ops::{GangWatchMember, GangWatchSpec, OpsErrorKind, WatchControlId, WatchSpec};
     use reqwest::StatusCode;
+
+    #[cfg(feature = "native")]
+    struct EchoServer {
+        base: String,
+        requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        task: Option<tokio::task::JoinHandle<Result<(), std::io::Error>>>,
+    }
+
+    #[cfg(feature = "native")]
+    impl Drop for EchoServer {
+        fn drop(&mut self) {
+            if let Some(task) = self.task.take() {
+                task.abort();
+            }
+        }
+    }
+
+    #[cfg(feature = "native")]
+    impl EchoServer {
+        async fn start() -> Self {
+            use axum::routing::get;
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let bound = listener.local_addr().unwrap();
+            let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let router = axum::Router::new()
+                .route("/prefix/api/v1/sessions/peek", get(echo_alias_request))
+                .route(
+                    "/prefix/api/v1/sessions/{host}/{session}",
+                    get(echo_path_request),
+                )
+                .fallback(|| async { axum::http::StatusCode::NOT_FOUND })
+                .layer(axum::middleware::from_fn_with_state(
+                    std::sync::Arc::clone(&requests),
+                    record_echo_request,
+                ));
+            let task = tokio::spawn(async move { axum::serve(listener, router).await });
+            Self {
+                base: format!("http://{bound}/prefix"),
+                requests,
+                task: Some(task),
+            }
+        }
+
+        async fn stop(mut self) {
+            if let Some(task) = self.task.take() {
+                task.abort();
+                let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+                    .await
+                    .expect("echo server did not stop");
+                assert!(outcome.is_err_and(|error| error.is_cancelled()));
+            }
+        }
+    }
+
+    #[cfg(feature = "native")]
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct EchoAliasQuery {
+        host: String,
+        session: String,
+        backend: Option<String>,
+        lines: Option<u32>,
+    }
+
+    #[cfg(feature = "native")]
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct EchoPathQuery {
+        backend: Option<String>,
+        lines: Option<u32>,
+    }
+
+    #[cfg(feature = "native")]
+    fn echo_body(host: &str, session: &str) -> axum::response::Response {
+        use axum::response::IntoResponse as _;
+
+        axum::Json(serde_json::json!({
+            "schema": "spacedeck/v1",
+            "host": host,
+            "session": session,
+            "backend": "tmux",
+            "text": "echo",
+        }))
+        .into_response()
+    }
+
+    #[cfg(feature = "native")]
+    async fn record_echo_request(
+        state: axum::extract::State<std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
+        request: axum::extract::Request,
+        next: axum::middleware::Next,
+    ) -> axum::response::Response {
+        state.0.lock().unwrap().push(request.uri().to_string());
+        next.run(request).await
+    }
+
+    #[cfg(feature = "native")]
+    async fn echo_path_request(
+        axum::extract::Path((host, session)): axum::extract::Path<(String, String)>,
+        axum::extract::Query(EchoPathQuery { backend, lines }): axum::extract::Query<EchoPathQuery>,
+    ) -> axum::response::Response {
+        let _ = (backend, lines);
+        echo_body(&host, &session)
+    }
+
+    #[cfg(feature = "native")]
+    async fn echo_alias_request(
+        axum::extract::Query(query): axum::extract::Query<EchoAliasQuery>,
+    ) -> axum::response::Response {
+        let _ = (query.backend, query.lines);
+        echo_body(&query.host, &query.session)
+    }
 
     #[test]
     fn fleet_responses_preserve_measured_support_and_old_servers_remain_unknown() {
@@ -2343,17 +2492,20 @@ mod tests {
         // The host that ran and printed nothing does not share a row with the
         // two that were never reached; those two share one.
         assert_eq!(rows.len(), 2, "{rows:?}");
-        assert!(rows
-            .iter()
-            .any(|row| row.hosts == "up" && row.exit == Some(0)));
+        assert!(
+            rows.iter()
+                .any(|row| row.hosts == "up" && row.exit == Some(0))
+        );
         assert!(rows.iter().any(|row| row.hosts.contains("down")
             && row.hosts.contains("gone")
             && row.exit.is_none()));
         assert_eq!(outcomes.len(), 2);
-        assert!(outcomes
-            .iter()
-            .all(|outcome| outcome.status == HostStatus::Unreachable
-                && outcome.error.as_deref() == Some("192.0.2.1:22: No route to host")));
+        assert!(
+            outcomes
+                .iter()
+                .all(|outcome| outcome.status == HostStatus::Unreachable
+                    && outcome.error.as_deref() == Some("192.0.2.1:22: No route to host"))
+        );
     }
 
     #[test]
@@ -2546,6 +2698,123 @@ mod tests {
         assert_eq!(error.host.as_deref(), Some("edge"), "{error:?}");
         assert!(!error.retryable, "{error:?}");
         assert_eq!(error.message, "pane dump failed");
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn http_peek_keeps_literal_identity_and_prefix_for_path_route() {
+        let server = EchoServer::start().await;
+        let ops = HttpOps::new(&server.base, "test-token").unwrap();
+        let cases = [
+            ("edge", "main"),
+            ("peek", "main"),
+            ("host with space", "session with space"),
+            ("mix;?#[=]", "name;?#[=]"),
+            ("hôte λ", "séssion 🚀"),
+            ("host/part", "session/part"),
+            (r"host\part", r"session\part"),
+            ("host%2E", "session%2E"),
+        ];
+        for (host, session) in cases {
+            let text =
+                tokio::time::timeout(std::time::Duration::from_secs(2), ops.peek(host, session))
+                    .await
+                    .unwrap()
+                    .unwrap_or_else(|error| panic!("peek {host:?}/{session:?}: {error}"));
+            assert_eq!(text, "echo", "peek {host:?}/{session:?}");
+        }
+        let requests = server.requests.lock().unwrap().clone();
+        server.stop().await;
+
+        assert_eq!(requests.len(), cases.len(), "{requests:?}");
+        for (request, (host, session)) in requests.iter().zip(cases.iter().copied()) {
+            let parsed = reqwest::Url::parse(&format!("http://fixture{request}")).unwrap();
+            let path = parsed.path();
+            assert_eq!(
+                parsed.query(),
+                None,
+                "legacy path unexpectedly has query: {request}"
+            );
+            let suffix = path.strip_prefix("/prefix/api/v1/sessions/").unwrap();
+            let (raw_host, raw_session) = suffix.split_once('/').unwrap();
+            assert!(
+                !raw_session.contains('/'),
+                "session escaped as extra path: {request}"
+            );
+            assert!(!raw_host.contains(['/', '?', '#', '\\', ' ']));
+            assert!(!raw_session.contains(['/', '?', '#', '\\', ' ']));
+            if host == "host/part" || session == "session/part" {
+                assert!(
+                    raw_host.contains("%2F") || raw_session.contains("%2F"),
+                    "slash was not encoded as a path component: {request}"
+                );
+            }
+            if session == "session%2E" {
+                assert!(raw_session.contains("%252E"), "{request}");
+            }
+        }
+        assert_eq!(
+            requests[0].split('?').next(),
+            Some("/prefix/api/v1/sessions/edge/main"),
+            "ordinary names retain the legacy route"
+        );
+        assert_eq!(
+            requests[1].split('?').next(),
+            Some("/prefix/api/v1/sessions/peek/main"),
+            "a host named peek retains the legacy two-component route"
+        );
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn http_peek_uses_prefixed_query_alias_for_dot_components() {
+        let server = EchoServer::start().await;
+        let ops = HttpOps::new(&server.base, "test-token").unwrap();
+        let cases = [(".", "main"), ("edge", ".."), ("..", ".")];
+        for (host, session) in cases {
+            let text =
+                tokio::time::timeout(std::time::Duration::from_secs(2), ops.peek(host, session))
+                    .await
+                    .unwrap()
+                    .unwrap_or_else(|error| panic!("dot peek {host:?}/{session:?}: {error}"));
+            assert_eq!(text, "echo", "dot peek {host:?}/{session:?}");
+        }
+        let requests = server.requests.lock().unwrap().clone();
+        server.stop().await;
+
+        assert_eq!(requests.len(), cases.len(), "{requests:?}");
+        for (request, (host, session)) in requests.iter().zip(cases) {
+            let parsed = reqwest::Url::parse(&format!("http://fixture{request}")).unwrap();
+            assert_eq!(
+                parsed.path(),
+                "/prefix/api/v1/sessions/peek",
+                "dot identity used the wrong route: {request}"
+            );
+            let query: Vec<_> = parsed.query_pairs().into_owned().collect();
+            assert_eq!(query.len(), 2, "unexpected query fields: {request}");
+            let query: std::collections::BTreeMap<_, _> = query.into_iter().collect();
+            assert_eq!(query.get("host").map(String::as_str), Some(host));
+            assert_eq!(query.get("session").map(String::as_str), Some(session));
+            assert!(!query.contains_key("backend"), "{request}");
+            assert!(!query.contains_key("lines"), "{request}");
+        }
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn http_peek_refuses_empty_and_control_session_before_network() {
+        let server = EchoServer::start().await;
+        let ops = HttpOps::new(&server.base, "test-token").unwrap();
+        for session in ["", "bad\nname", "bad\u{7f}name"] {
+            let error =
+                tokio::time::timeout(std::time::Duration::from_secs(2), ops.peek("edge", session))
+                    .await
+                    .unwrap()
+                    .expect_err("invalid session unexpectedly reached HTTP");
+            assert_eq!(error.kind, OpsErrorKind::Refused, "{session:?}: {error:?}");
+        }
+        assert!(server.requests.lock().unwrap().is_empty());
+        server.stop().await;
     }
 
     #[test]

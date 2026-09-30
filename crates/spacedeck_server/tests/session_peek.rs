@@ -8,19 +8,19 @@
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt as _;
+use rmcp::ClientServiceExt as _;
 use rmcp::model::{
     CallToolRequestParams, ClientCapabilities, ClientInfo, Implementation, ProtocolVersion,
 };
 use rmcp::service::ClientLifecycleMode;
 use rmcp::transport::StreamableHttpClientTransport;
-use rmcp::ClientServiceExt as _;
 use spacedeck::transport::{BoxFuture, ExecOutcome, Transport, TransportError};
 use tower::ServiceExt as _;
 
@@ -59,6 +59,7 @@ struct Fixture {
 struct ScriptedTransport {
     reply: PaneReply,
     calls: Arc<AtomicUsize>,
+    session: String,
 }
 
 impl Transport for ScriptedTransport {
@@ -70,6 +71,7 @@ impl Transport for ScriptedTransport {
     ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
         let reply = self.reply;
+        let session = self.session.clone();
         Box::pin(async move {
             if matches!(reply, PaneReply::Unavailable) {
                 return Err(TransportError::Unreachable {
@@ -79,7 +81,7 @@ impl Transport for ScriptedTransport {
             }
             match call {
                 0 => Ok(probe_outcome()),
-                1 => Ok(list_outcome(reply)),
+                1 => Ok(list_outcome(reply, &session)),
                 _ => Ok(pane_outcome(reply)),
             }
         })
@@ -110,10 +112,10 @@ fn probe_outcome() -> ExecOutcome {
     }
 }
 
-fn list_outcome(reply: PaneReply) -> ExecOutcome {
+fn list_outcome(reply: PaneReply, session: &str) -> ExecOutcome {
     let stdout = match reply {
         PaneReply::Missing => "now\t1700000000\n".to_owned(),
-        _ => "now\t1700000000\ntmux\t1700000000\t0\t1\tmain\n".to_owned(),
+        _ => format!("now\t1700000000\ntmux\t1700000000\t0\t1\t{session}\n"),
     };
     ExecOutcome {
         exit: Some(0),
@@ -154,6 +156,10 @@ fn pane_outcome(reply: PaneReply) -> ExecOutcome {
 }
 
 fn fixture(reply: PaneReply, label: &str) -> Fixture {
+    fixture_with_session(reply, label, SESSION)
+}
+
+fn fixture_with_session(reply: PaneReply, label: &str, session: &str) -> Fixture {
     let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!(
         "spacedeck-session-peek-{}-{label}-{serial}",
@@ -177,6 +183,7 @@ fn fixture(reply: PaneReply, label: &str) -> Fixture {
     let transport = Arc::new(ScriptedTransport {
         reply,
         calls: Arc::clone(&calls),
+        session: session.to_owned(),
     });
     let deck = spacedeck_server::Spacedeck::new_with_transport(
         config,
@@ -404,6 +411,95 @@ async fn rest_peek_empty_pane_keeps_success_schema() {
     assert_eq!(body["text"], "", "{body}");
     assert!(body.get("ok").is_none(), "{body}");
     assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn rest_peek_query_alias_matches_legacy_envelope() {
+    let Fixture {
+        deck: legacy_deck,
+        calls: legacy_calls,
+        _root: _legacy_root,
+    } = fixture(PaneReply::Empty, "rest-legacy-parity");
+    let (legacy_status, legacy_body) = rest(
+        &spacedeck_server::http::router(legacy_deck, TOKEN.to_owned()),
+        "/api/v1/sessions/target/main?backend=tmux&lines=10",
+    )
+    .await;
+    assert_eq!(legacy_status, StatusCode::OK, "{legacy_body}");
+    assert_eq!(legacy_calls.load(Ordering::SeqCst), 3);
+
+    let Fixture {
+        deck: alias_deck,
+        calls: alias_calls,
+        _root: _alias_root,
+    } = fixture(PaneReply::Empty, "rest-alias-parity");
+    let (alias_status, alias_body) = rest(
+        &spacedeck_server::http::router(alias_deck, TOKEN.to_owned()),
+        "/api/v1/sessions/peek?host=target&session=main&backend=tmux&lines=10",
+    )
+    .await;
+    assert_eq!(alias_status, legacy_status, "{alias_body}");
+    assert_eq!(alias_body, legacy_body, "alias changed the pane envelope");
+    assert_eq!(alias_calls.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn rest_peek_query_alias_reads_literal_dot_sessions() {
+    for (index, session) in [".", ".."].into_iter().enumerate() {
+        let Fixture { deck, calls, _root } =
+            fixture_with_session(PaneReply::Empty, "rest-alias-dot", session);
+        let router = spacedeck_server::http::router(deck, TOKEN.to_owned());
+        let path =
+            format!("/api/v1/sessions/peek?host=target&session={session}&backend=tmux&lines=10");
+        let (status, body) = rest(&router, &path).await;
+        assert_eq!(status, StatusCode::OK, "{index}: {body}");
+        assert_eq!(body["host"], HOST, "{body}");
+        assert_eq!(body["session"], session, "{body}");
+        assert_eq!(body["backend"], "tmux", "{body}");
+        assert_eq!(body["text"], "", "{body}");
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn rest_peek_query_alias_requires_host_and_session() {
+    for path in [
+        "/api/v1/sessions/peek?session=main",
+        "/api/v1/sessions/peek?host=target",
+    ] {
+        let Fixture { deck, calls, _root } = fixture(PaneReply::Unavailable, "rest-alias-missing");
+        let router = spacedeck_server::http::router(deck, TOKEN.to_owned());
+        let (status, body) = rest(&router, path).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+        assert_eq!(body["code"], "invalid_arguments", "{path}: {body}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "{path}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn rest_peek_query_alias_rejects_unknown_duplicate_and_malformed_fields() {
+    let paths = [
+        "/api/v1/sessions/peek?host=target&session=main&unknown=1",
+        "/api/v1/sessions/peek?host=target&session=main&host=target",
+        "/api/v1/sessions/peek?host=target&session=main&session=main",
+        "/api/v1/sessions/peek?host=target&session=main&backend=tmux&backend=tmux",
+        "/api/v1/sessions/peek?host=target&session=main&lines=10&lines=10",
+        "/api/v1/sessions/peek?host=target&session=bad%0Aname&backend=tmux",
+        "/api/v1/sessions/peek?host=target&session=&backend=tmux",
+    ];
+    for (index, path) in paths.into_iter().enumerate() {
+        let Fixture { deck, calls, _root } = fixture(PaneReply::Unavailable, "rest-alias-invalid");
+        let router = spacedeck_server::http::router(deck, TOKEN.to_owned());
+        let (status, body) = rest(&router, path).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+        assert_eq!(body["ok"], false, "{path}: {body}");
+        assert_eq!(body["code"], "invalid_arguments", "{path}: {body}");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "{path}: transport call {index}"
+        );
+    }
 }
 
 #[tokio::test]

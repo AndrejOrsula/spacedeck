@@ -17,8 +17,8 @@
 //! `prompts/get` counts as a use, as `resources/read` does, so the counter can
 //! answer whether anyone ever typed them.
 
-use rmcp::model::{GetPromptResult, Prompt, PromptArgument, PromptMessage, Role};
 use rmcp::ErrorData;
+use rmcp::model::{GetPromptResult, Prompt, PromptArgument, PromptMessage, Role};
 
 /// Every prompt this face publishes, without starting a server.
 ///
@@ -59,9 +59,11 @@ pub fn prompt_manifest() -> Vec<Prompt> {
         Prompt::new(
             "drain-report",
             Some("Say how one manifest's sweep went, job by job, and what it cost."),
-            Some(vec![PromptArgument::new("manifest_id")
-                .with_description("The manifest's name, which is its id.")
-                .with_required(true)]),
+            Some(vec![
+                PromptArgument::new("manifest_id")
+                    .with_description("The manifest's name, which is its id.")
+                    .with_required(true),
+            ]),
         ),
     ]
 }
@@ -121,7 +123,7 @@ pub fn render(
                      drain-report"
                 ),
                 None,
-            ))
+            ));
         }
     };
 

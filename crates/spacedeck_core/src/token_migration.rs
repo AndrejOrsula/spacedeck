@@ -847,7 +847,7 @@ fn fragment(value: &str) -> String {
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 mod tests {
-    use super::{legacy_scan_script, MAX_LEGACY_SCAN_ENTRIES};
+    use super::{MAX_LEGACY_SCAN_ENTRIES, legacy_scan_script};
     use crate::job::StateRoot;
 
     #[test]

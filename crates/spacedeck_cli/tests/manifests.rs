@@ -5,8 +5,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 static FIXTURE_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -233,11 +233,13 @@ fn copy_mkpath_and_named_profile_plans_expose_the_effective_boolean() {
         ],
     );
     assert!(one_off["mkpath"].as_bool().is_some_and(|value| value));
-    assert!(one_off["transfers"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|transfer| transfer["mkpath"].as_bool().is_some_and(|value| value)));
+    assert!(
+        one_off["transfers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|transfer| transfer["mkpath"].as_bool().is_some_and(|value| value))
+    );
 
     let named = transfer_plan(&["--json", "sync", "push-code", "--plan"], &[]);
     assert!(named["mkpath"].as_bool().is_some_and(|value| value));
@@ -245,14 +247,18 @@ fn copy_mkpath_and_named_profile_plans_expose_the_effective_boolean() {
     let private = transfer_plan(&["--json", "sync", "plan-private", "--plan"], &[]);
     let private_transfer = &private["transfers"][0];
     assert_eq!(private_transfer["argv_redacted"], serde_json::json!(true));
-    assert!(!private_transfer["argv"]
-        .to_string()
-        .contains("PRIVATE_OPTION_VALUE"));
+    assert!(
+        !private_transfer["argv"]
+            .to_string()
+            .contains("PRIVATE_OPTION_VALUE")
+    );
 
     let mkpath = transfer_plan(&["--json", "sync", "plan-mkpath", "--plan"], &[]);
-    assert!(!mkpath["transfers"][0]["argv"]
-        .to_string()
-        .contains("--rsync-path"));
+    assert!(
+        !mkpath["transfers"][0]["argv"]
+            .to_string()
+            .contains("--rsync-path")
+    );
 
     let fetch = transfer_plan(
         &["--json", "fetch", "--plan"],

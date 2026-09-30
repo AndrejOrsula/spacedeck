@@ -213,9 +213,11 @@ mod tests {
             warnings: Vec::new(),
             error: Some("unreachable".to_owned()),
         };
-        assert!(validate_measured_alias_roots([(&host, &result)])
-            .unwrap()
-            .is_empty());
+        assert!(
+            validate_measured_alias_roots([(&host, &result)])
+                .unwrap()
+                .is_empty()
+        );
 
         let caps = capabilities("", "/home/user");
         let error = validate_alias_roots([(&host, &caps)]).unwrap_err();
