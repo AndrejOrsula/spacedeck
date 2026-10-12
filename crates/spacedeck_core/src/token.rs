@@ -51,12 +51,24 @@ pub const MAX_OWNER_BYTES: usize = 4096;
 /// Version of the stable submission identity derivation.
 pub const SUBMISSION_ID_VERSION: &str = "submission-v1";
 
-/// Version of the durable submission record stored below an authority claim.
+/// Legacy durable submission record version, readable for inspection only.
+pub const LEGACY_SUBMISSION_RECORD_VERSION: &str = "spacedeck/submission-v3";
+
+/// Current durable submission record version used for coordinated runs.
 ///
-/// Version two adds the immutable candidate-host snapshot. A reader must not
-/// recover a partial matrix from a record that cannot name every target that
-/// could already hold one of its stable member ids.
-pub const SUBMISSION_RECORD_VERSION: &str = "spacedeck/submission-v3";
+/// Exact-version readers predating coordinated runs reject this version before
+/// they can continue a token retry without the run permit boundary.
+pub const SUBMISSION_RECORD_VERSION: &str = "spacedeck/submission-v4";
+
+/// Classification of a recognized durable submission record version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmissionRecordVersion {
+    /// A legacy record that remains readable but cannot authorize coordinated
+    /// placement.
+    LegacyV3,
+    /// The current record version that fences older token retry readers.
+    CoordinatedV4,
+}
 
 /// Maximum number of members one durable submission can describe.
 pub const MAX_SUBMISSION_MEMBERS: usize = 16_384;
@@ -843,6 +855,47 @@ pub struct SubmissionRecord {
 }
 
 impl SubmissionRecord {
+    /// Classifies a recognized record version without validating its contents.
+    ///
+    /// `None` means the schema field is unknown. Call [`Self::validate`] or
+    /// [`Self::decode`] before trusting any record data.
+    #[must_use]
+    pub fn version_classification(&self) -> Option<SubmissionRecordVersion> {
+        match self.schema.as_str() {
+            LEGACY_SUBMISSION_RECORD_VERSION => Some(SubmissionRecordVersion::LegacyV3),
+            SUBMISSION_RECORD_VERSION => Some(SubmissionRecordVersion::CoordinatedV4),
+            _ => None,
+        }
+    }
+
+    /// Returns whether this record carries the coordinated v4 fence.
+    ///
+    /// This only classifies the schema field; callers must validate decoded
+    /// records before using their contents.
+    #[must_use]
+    pub fn is_coordinated(&self) -> bool {
+        self.version_classification() == Some(SubmissionRecordVersion::CoordinatedV4)
+    }
+
+    /// Validates a record before it is allowed to authorize coordinated work.
+    ///
+    /// Legacy records remain valid for inspection and round-tripping, but do
+    /// not carry the fence required for coordinated placement.
+    ///
+    /// # Errors
+    ///
+    /// Returns an invalid-record error when the record is malformed or is a
+    /// recognized legacy version.
+    pub fn validate_coordinated(&self) -> Result<(), AuthorityError> {
+        self.validate()?;
+        if !self.is_coordinated() {
+            return Err(invalid_submission_record(
+                "legacy submission record cannot authorize coordinated work",
+            ));
+        }
+        Ok(())
+    }
+
     /// Creates a pending record before target side effects.
     ///
     /// # Errors
@@ -954,7 +1007,7 @@ impl SubmissionRecord {
         reason = "all durable submission phase invariants are validated together"
     )]
     pub fn validate(&self) -> Result<(), AuthorityError> {
-        if self.schema != SUBMISSION_RECORD_VERSION {
+        if self.version_classification().is_none() {
             return Err(invalid_submission_record(
                 "unsupported submission record version",
             ));
@@ -2283,5 +2336,70 @@ mod tests {
     fn one_host_is_always_the_home() {
         let hosts = vec![host("only")];
         assert_eq!(home("anything", &hosts).unwrap().name, "only");
+    }
+
+    fn pending_submission_record() -> SubmissionRecord {
+        SubmissionRecord::new(
+            "a".repeat(64),
+            "manifest",
+            crate::manifest::ManifestKind::Matrix,
+            "b".repeat(64),
+            1,
+            SubmissionOptions {
+                allow_degraded: false,
+                drain_to_completion: false,
+                max_parallel: 1,
+                max_tenants: None,
+                retention_days: 1,
+                log_cap_bytes: 1,
+                env_passthrough: Vec::new(),
+            },
+            vec![SubmissionMember::new("matrix:0", 0)],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn new_submission_records_use_the_coordinated_version() {
+        let record = pending_submission_record();
+
+        assert_eq!(record.schema, SUBMISSION_RECORD_VERSION);
+        assert_eq!(
+            record.version_classification(),
+            Some(SubmissionRecordVersion::CoordinatedV4)
+        );
+        assert!(record.is_coordinated());
+        record.validate().unwrap();
+        record.validate_coordinated().unwrap();
+    }
+
+    #[test]
+    fn legacy_submission_records_decode_and_round_trip_without_upgrade() {
+        let mut value = serde_json::to_value(pending_submission_record()).unwrap();
+        value["schema"] = serde_json::Value::String(LEGACY_SUBMISSION_RECORD_VERSION.to_owned());
+        let encoded = serde_json::to_vec(&value).unwrap();
+
+        let record = SubmissionRecord::decode(&encoded).unwrap();
+        assert_eq!(
+            record.version_classification(),
+            Some(SubmissionRecordVersion::LegacyV3)
+        );
+        assert!(!record.is_coordinated());
+        assert_eq!(record.schema, LEGACY_SUBMISSION_RECORD_VERSION);
+        assert!(record.validate_coordinated().is_err());
+
+        let round_tripped = SubmissionRecord::decode(&record.encode().unwrap()).unwrap();
+        assert_eq!(round_tripped, record);
+        assert_eq!(round_tripped.schema, LEGACY_SUBMISSION_RECORD_VERSION);
+    }
+
+    #[test]
+    fn unknown_submission_record_version_is_not_classified_or_validated() {
+        let mut record = pending_submission_record();
+        record.schema = "spacedeck/submission-v5".to_owned();
+
+        assert_eq!(record.version_classification(), None);
+        assert!(!record.is_coordinated());
+        assert!(record.validate().is_err());
     }
 }

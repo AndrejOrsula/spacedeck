@@ -22,6 +22,7 @@ pub fn jobs() -> App {
     let mut app = base(View::Jobs);
     app.absorb_jobs(vec![JobRow {
         id: JOB_ID.to_owned(),
+        run_id: None,
         host: HOST.to_owned(),
         tag: None,
         manifest: Some("d075-diagnostic".to_owned()),

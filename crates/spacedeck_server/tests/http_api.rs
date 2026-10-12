@@ -16,10 +16,12 @@ mod log_bounds_fixture;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt as _;
+use spacedeck::HostTransport;
 use spacedeck::Inventory;
 use spacedeck::audit::{AuditLog, Face};
 use spacedeck::plan::{self, Gated, PlanStore, RunApproval};
-use spacedeck::ssh::SshTransport;
+use spacedeck::ssh::{SshConfigFile, SshTransport};
+use spacedeck::token::TokenAuthority;
 use spacedeck::transport::{BoxFuture, ExecOutcome, Transport, TransportError};
 use spacedeck_server::Spacedeck;
 use spacedeck_server::http::router;
@@ -30,6 +32,51 @@ use tower::ServiceExt as _;
 
 const TOKEN: &str = "correct-horse-battery-staple";
 static FIXTURE_SERIAL: AtomicU64 = AtomicU64::new(0);
+
+fn private_fixture_dir(name: &str) -> std::path::PathBuf {
+    let mut temp_root = std::env::temp_dir();
+    if !temp_root.is_absolute() {
+        temp_root = std::env::current_dir().unwrap().join(temp_root);
+    }
+    loop {
+        let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
+        let path = temp_root.join(format!(
+            "spacedeck-http-fixture-{}-{name}-{serial}",
+            std::process::id()
+        ));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        match builder.create(&path) {
+            Ok(()) => return path,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => panic!(
+                "create private fixture directory {}: {error}",
+                path.display()
+            ),
+        }
+    }
+}
+
+fn private_fixture_subdir(parent: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let path = parent.join(name);
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(&path).unwrap_or_else(|error| {
+        panic!(
+            "create private fixture directory {}: {error}",
+            path.display()
+        )
+    });
+    path
+}
 
 #[derive(Clone)]
 struct CountingTransport {
@@ -57,6 +104,32 @@ impl Transport for CountingTransport {
 
 fn deck(name: &str) -> Spacedeck {
     deck_with_dir(name).0
+}
+
+/// A six-host preview fleet plus a private local authority target.
+fn deck_with_authority(name: &str) -> Spacedeck {
+    let dir = private_fixture_dir(&format!("authority-{name}"));
+    let state_root = private_fixture_subdir(&dir, "authority-state");
+    let text = format!(
+        "[hosts.\"h[1-6]\"]\naddr = \"h[1-6].example\"\ntags = [\"gpu\"]\n\n[hosts.authority]\nlocal = true\npeer_addr = \"127.0.0.1\"\nstate_root = {:?}\n\n[groups]\nwork = [\"h[1-6]\"]\n",
+        state_root.display().to_string()
+    );
+    let (mut config, inventory) = Inventory::from_toml(&text).unwrap();
+    config.token_authority =
+        Some(TokenAuthority::new("authority", local_machine_id(), format!("http-{name}")).unwrap());
+    let transport = HostTransport::from_ssh(SshTransport::new(
+        SshConfigFile::default(),
+        "spacedeck-fixture".to_owned(),
+    ));
+    Spacedeck::new_with_transport(
+        config,
+        inventory,
+        Arc::new(transport),
+        PlanStore::at(dir.clone()),
+        Some(AuditLog::at(dir.join("audit.jsonl"))),
+        None,
+        None,
+    )
 }
 
 /// The identity the capability probe reports for this machine, mirrored so a
@@ -349,10 +422,13 @@ async fn every_route_the_cockpit_asks_for_answers_through_the_same_rails() {
         }),
     )] {
         let (status, answer) = call(deck("f2-gate"), post(path, &body)).await;
-        // A plan is 202, as `POST /api/v1/run` already answered it.
-        assert_eq!(status, StatusCode::ACCEPTED, "{path}: {answer}");
-        assert_eq!(answer["confirmation_required"], true, "{path}: {answer}");
-        assert!(answer["plan_token"].as_str().is_some_and(|t| !t.is_empty()));
+        // Coordinated submissions require an explicit authority even when
+        // they would otherwise stop at the approval-plan boundary.
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {answer}");
+        assert_eq!(
+            answer["run_error"]["kind"], "authority_required",
+            "{path}: {answer}"
+        );
     }
 
     // A wake needs a `mac` on every host in the set, and this fixture has
@@ -386,8 +462,8 @@ async fn every_route_the_cockpit_asks_for_answers_through_the_same_rails() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 
-    // A resume of a manifest this unreachable fleet could not be searched for
-    // says that, rather than that nobody submitted it.
+    // Placement-capable resume refuses before fleet contact when no run
+    // authority is configured.
     let (status, body) = call(
         deck("f2-resume"),
         post(
@@ -396,8 +472,8 @@ async fn every_route_the_cockpit_asks_for_answers_through_the_same_rails() {
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert_eq!(body["code"], "unreachable", "{body}");
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["run_error"]["kind"], "authority_required", "{body}");
 
     // Revoking a token that was never minted is not an error: the caller has
     // the outcome it wanted.
@@ -424,6 +500,17 @@ async fn every_route_the_cockpit_asks_for_answers_through_the_same_rails() {
     assert!(body["error"].as_str().is_some_and(|e| e.contains("nosuch")));
 }
 
+#[tokio::test]
+async fn http_capabilities_advertise_coordinated_runs() {
+    let (status, body) = call(
+        deck("coordinated-runs-capability"),
+        get("/api/v1/capabilities", Some(TOKEN)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["features"]["coordinated_runs"], true, "{body}");
+}
+
 /// The trail says which door was used.
 #[tokio::test]
 async fn a_route_records_itself_under_the_server_face() {
@@ -431,7 +518,7 @@ async fn a_route_records_itself_under_the_server_face() {
     // would file every cockpit action under `mcp`: the trail would say an
     // agent did what a person on a phone did. The face is scoped by whichever
     // one entered, so this is what pins it.
-    let deck = deck("f2-face");
+    let deck = deck_with_authority("f2-face");
     let dir = deck.audit_log().unwrap().path().to_path_buf();
     let (status, _) = call(
         deck,
@@ -833,7 +920,30 @@ async fn a_wide_run_answers_with_a_plan_rather_than_acting() {
 
 #[tokio::test]
 async fn a_submit_plan_exposes_safe_matrix_and_shell_command_previews() {
-    let deck = deck("submit-command-previews");
+    let name = "submit-command-previews";
+    let dir = private_fixture_dir(name);
+    let state_root = private_fixture_subdir(&dir, "authority-state");
+    let text = format!(
+        "[hosts.h1]\nlocal = true\npeer_addr = \"127.0.0.1\"\ntags = [\"gpu\"]\nstate_root = {:?}\n\n[hosts.\"h[2-6]\"]\naddr = \"h[2-6].example\"\ntags = [\"gpu\"]\nstate_root = {:?}\n\n[groups]\nwork = [\"h1\", \"h[2-6]\"]\n",
+        state_root.display().to_string(),
+        state_root.display().to_string()
+    );
+    let (mut config, inventory) = Inventory::from_toml(&text).unwrap();
+    config.token_authority =
+        Some(TokenAuthority::new("h1", local_machine_id(), "http-submit-previews").unwrap());
+    let transport = HostTransport::from_ssh(SshTransport::new(
+        SshConfigFile::default(),
+        "spacedeck-fixture".to_owned(),
+    ));
+    let deck = Spacedeck::new_with_transport(
+        config,
+        inventory,
+        Arc::new(transport),
+        PlanStore::at(dir.clone()),
+        Some(AuditLog::at(dir.join("audit.jsonl"))),
+        None,
+        None,
+    );
     let matrix = r#"
 [manifest]
 name = "preview-matrix"
@@ -888,6 +998,10 @@ env = { SECRET = "private-value" }
     assert!(!listed_text.contains("private-value"), "{listed}");
     assert!(!listed_text.contains("private/worktree"), "{listed}");
 
+    assert_shell_submit_plan_exposes_safe_command(deck).await;
+}
+
+async fn assert_shell_submit_plan_exposes_safe_command(deck: Spacedeck) {
     let shell = r#"
 [manifest]
 name = "preview-shell"
@@ -1845,6 +1959,90 @@ work = ["h[1-6]"]
     (deck, dir)
 }
 
+struct LocalAuthorityCountingTransport {
+    local: Arc<HostTransport>,
+    counting: CountingTransport,
+}
+
+impl Transport for LocalAuthorityCountingTransport {
+    fn exec<'a>(
+        &'a self,
+        host: &'a spacedeck::Host,
+        command: &'a str,
+        stdin: Option<&'a [u8]>,
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        if host.local {
+            self.local.exec(host, command, stdin)
+        } else {
+            self.counting.exec(host, command, stdin)
+        }
+    }
+
+    fn approval_identity(
+        &self,
+        host: &spacedeck::Host,
+    ) -> Result<serde_json::Value, TransportError> {
+        if host.local {
+            self.local.approval_identity(host)
+        } else {
+            self.counting.approval_identity(host)
+        }
+    }
+
+    fn wire_command_for<'a>(
+        &'a self,
+        host: &'a spacedeck::Host,
+        wire: &'a spacedeck::render::WireCommand,
+    ) -> BoxFuture<'a, Result<spacedeck::render::WireCommand, TransportError>> {
+        if host.local {
+            self.local.wire_command_for(host, wire)
+        } else {
+            self.counting.wire_command_for(host, wire)
+        }
+    }
+}
+
+/// The six fake operational hosts keep their counting behavior; the separate
+/// authority host is genuinely local and has a private state root.
+fn deck_counting_usage_with_authority(
+    name: &str,
+    calls: Arc<AtomicUsize>,
+) -> (Spacedeck, std::path::PathBuf) {
+    let dir = private_fixture_dir(&format!("usage-authority-{name}"));
+    let state_root = private_fixture_subdir(&dir, "authority-state");
+    let text = format!(
+        "[hosts.\"h[1-6]\"]\naddr = \"h[1-6].example\"\ntags = [\"gpu\"]\n\n[hosts.authority]\nlocal = true\npeer_addr = \"127.0.0.1\"\nstate_root = {:?}\n\n[groups]\nwork = [\"h[1-6]\"]\n",
+        state_root.display().to_string()
+    );
+    let (mut config, inventory) = Inventory::from_toml(&text).unwrap();
+    config.token_authority = Some(
+        TokenAuthority::new(
+            "authority",
+            local_machine_id(),
+            format!("http-usage-{name}"),
+        )
+        .unwrap(),
+    );
+    let local = Arc::new(HostTransport::from_ssh(SshTransport::new(
+        SshConfigFile::default(),
+        "spacedeck-fixture".to_owned(),
+    )));
+    let transport = LocalAuthorityCountingTransport {
+        local,
+        counting: CountingTransport { calls },
+    };
+    let deck = Spacedeck::new_with_transport(
+        config,
+        inventory,
+        Arc::new(transport),
+        PlanStore::at(dir.join("plans")),
+        Some(AuditLog::at(dir.join("audit.jsonl"))),
+        Some(spacedeck::usage::UsageCounter::at(dir.join("usage.tsv"))),
+        None,
+    );
+    (deck, dir)
+}
+
 /// The usage file's lines as `(face, verb)` pairs, in file order.
 fn usage_lines(dir: &std::path::Path) -> Vec<(String, String)> {
     std::fs::read_to_string(dir.join("usage.tsv"))
@@ -1868,12 +2066,7 @@ fn usage_lines(dir: &std::path::Path) -> Vec<(String, String)> {
 #[tokio::test]
 async fn each_http_call_counts_exactly_once_under_the_server_face() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let (deck, dir) = deck_counting_usage(
-        "a10",
-        Arc::new(CountingTransport {
-            calls: Arc::clone(&calls),
-        }),
-    );
+    let (deck, dir) = deck_counting_usage_with_authority("a10", Arc::clone(&calls));
 
     // Refused before the counter: a stranger's request is not a use.
     let (status, _) = call(deck.clone(), get("/api/v1/fleet", None)).await;
@@ -1886,10 +2079,13 @@ async fn each_http_call_counts_exactly_once_under_the_server_face() {
 
     let (status, body) = call(deck.clone(), get("/api/v1/fleet", Some(TOKEN))).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    // This transport answers every poll with nothing a poll can read, so the
-    // listing reached no host: 503, and still one use of the route.
-    let (status, body) = call(deck.clone(), get("/api/v1/jobs", Some(TOKEN))).await;
+    // Jobs defaults to @all, which includes the local authority host that
+    // answers. Select only the six mocked unreachable hosts to exercise
+    let (status, body) = call(deck.clone(), get("/api/v1/jobs?hosts=%40work", Some(TOKEN))).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["code"], "unreachable", "{body}");
+    assert_eq!(body["summary"]["hosts"], 6, "{body}");
+    assert_eq!(body["summary"]["unreachable"], 6, "{body}");
     let (status, body) = call(
         deck.clone(),
         post(

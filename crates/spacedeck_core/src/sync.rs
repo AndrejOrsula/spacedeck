@@ -1008,8 +1008,8 @@ pub(crate) fn bracket_ipv6(hostname: &str) -> String {
 /// syntax, if there is one.
 ///
 /// `rsync` hands a remote path to a shell on the far side: that is how `~`
-/// expands, and it is documented behaviour every profile in `04-cli-and-config`
-/// relies on. The same mechanism means a path containing `;`, `$(…)` or a
+/// expands, as used by the documented `@queues:~/ws` profile destination.
+/// The same mechanism means a path containing `;`, `$(…)` or a
 /// backtick is a command, on a machine the operator reached with an SSH key.
 /// This module already defends against *option* injection with `--`, and
 /// `render` exists so that nothing spacedeck sends is ever assembled by a shell;

@@ -18,11 +18,12 @@ use spacedeck::telemetry::HostSample;
 
 use crate::ops::{
     CancelAnswer, CancelRequest, Cancelled, CapacityRow, CheckRow, Counted, FleetOps,
-    GangWatchSnapshot, Gated, HistoryRow, JobDetail, JobRow, LedgerRow, Listing, LogChunk,
-    ManifestInput, Plan, PlanRow, ResumeAnswer, ResumeRequest, RunAnswer, RunRow, SessionRow,
-    SubmitAnswer, SubmitRequest, SyncAnswer, SyncRequest, SyncRow, Trends, WakeAnswer, WakeRequest,
-    WatchControlRequest, WatchEvent, WatchHeartbeat, WatchKind, WatchLifecycle, WatchPolicy,
-    WatchStartAnswer, WatchStartRequest, WatchStarted, WatchStatus, WatchStopped, Woken,
+    GangWatchSnapshot, Gated, HistoryRow, JobDetail, JobListing, JobRow, LedgerRow, Listing,
+    LogChunk, ManifestInput, Plan, PlanRow, ResumeAnswer, ResumeRequest, RunAnswer, RunRow,
+    SessionRow, SubmitAnswer, SubmitRequest, SyncAnswer, SyncRequest, SyncRow, Trends, WakeAnswer,
+    WakeRequest, WatchControlRequest, WatchEvent, WatchHeartbeat, WatchKind, WatchLifecycle,
+    WatchPolicy, WatchStartAnswer, WatchStartRequest, WatchStarted, WatchStatus, WatchStopped,
+    Woken,
 };
 
 /// A cockpit data source backed by the REST API.
@@ -63,6 +64,9 @@ struct CapabilityFeatures {
     typed_mutations: bool,
     #[serde(default)]
     interactive_watches: bool,
+    /// Manifest submissions and resumes use the durable run coordinator.
+    #[serde(default)]
+    coordinated_runs: bool,
 }
 
 /// How long a connection attempt to the server may take.
@@ -245,6 +249,37 @@ fn browser_unanswered(url: Option<&str>, detail: &str) -> String {
     } else {
         format!("cannot reach the spacedeck server{server}: {reason}")
     }
+}
+
+fn required_coordinated_run_id(
+    value: Option<&str>,
+    requested: Option<&str>,
+    operation: &str,
+) -> Result<String, OpsError> {
+    let value = value.ok_or_else(|| {
+        OpsError::transport(
+            format!("invalid {operation} response: coordinated run ID is missing"),
+            false,
+        )
+    })?;
+    let parsed = spacedeck::run::RunId::parse(value.to_owned()).map_err(|error| {
+        OpsError::transport(format!("invalid {operation} run ID: {error}"), false)
+    })?;
+    if requested.is_some_and(|requested| requested != parsed.as_str()) {
+        return Err(OpsError::transport(
+            format!("invalid {operation} response: selected run ID changed"),
+            false,
+        ));
+    }
+    Ok(parsed.as_str().to_owned())
+}
+
+fn require_coordinated_run_id(
+    value: Option<&str>,
+    requested: Option<&str>,
+    operation: &str,
+) -> Result<(), OpsError> {
+    required_coordinated_run_id(value, requested, operation).map(|_| ())
 }
 
 /// What a 401 says.
@@ -578,6 +613,24 @@ impl HttpOps {
         Ok(())
     }
 
+    /// Manifest placement must never be sent to a server that may ignore
+    /// coordinated-run identity and fall back to legacy name-only behavior.
+    async fn ensure_coordinated_run_capability(&self) -> Result<(), OpsError> {
+        self.ensure_capabilities().await?;
+        let supports_runs = self
+            .capabilities
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|caps| caps.features.coordinated_runs))
+            .unwrap_or(false);
+        if !supports_runs {
+            return Err(OpsError::unsupported(
+                "the server does not advertise coordinated manifest run support",
+            ));
+        }
+        Ok(())
+    }
+
     /// Parses the common plan envelope and retains the canonical request.
     fn plan<R>(body: &serde_json::Value, request: R) -> Result<Option<Plan<R>>, OpsError> {
         if !body
@@ -610,6 +663,7 @@ impl HttpOps {
             hosts: envelope.hosts,
             next_step: envelope.next_step,
             jobs: envelope.jobs,
+            run_id: envelope.run_id,
             request,
         }))
     }
@@ -629,13 +683,31 @@ impl HttpOps {
         body: serde_json::Value,
         request: &SubmitRequest,
     ) -> Result<Gated<SubmitAnswer, SubmitRequest>, OpsError> {
-        if let Some(plan) = Self::plan(&body, request.clone())? {
+        let mut canonical = request.clone();
+        if body
+            .get("confirmation_required")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+        {
+            let run_id = required_coordinated_run_id(
+                body.get("run_id").and_then(serde_json::Value::as_str),
+                request.run_id.as_deref(),
+                "submit plan",
+            )?;
+            canonical.run_id = Some(run_id);
+        }
+        if let Some(plan) = Self::plan(&body, canonical)? {
             if plan.action != "submit" {
                 return Err(OpsError::transport(
                     format!("invalid submit plan response: action {:?}", plan.action),
                     false,
                 ));
             }
+            require_coordinated_run_id(
+                plan.run_id.as_deref(),
+                plan.request.run_id.as_deref(),
+                "submit plan",
+            )?;
             return Ok(Gated::Plan(plan));
         }
         let answer = if body.get("idempotent") == Some(&serde_json::Value::Bool(true)) {
@@ -643,6 +715,11 @@ impl HttpOps {
         } else {
             SubmitAnswer::Placed(Self::decode(body, "submit")?)
         };
+        let run_id = match &answer {
+            SubmitAnswer::Already(answer) => answer.run_id.as_deref(),
+            SubmitAnswer::Placed(answer) => answer.run_id.as_deref(),
+        };
+        require_coordinated_run_id(run_id, request.run_id.as_deref(), "submit response")?;
         Ok(Gated::Completed(answer))
     }
 
@@ -651,13 +728,31 @@ impl HttpOps {
         body: serde_json::Value,
         request: &ResumeRequest,
     ) -> Result<Gated<ResumeAnswer, ResumeRequest>, OpsError> {
-        if let Some(plan) = Self::plan(&body, request.clone())? {
+        let mut canonical = request.clone();
+        if body
+            .get("confirmation_required")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+        {
+            let run_id = required_coordinated_run_id(
+                body.get("run_id").and_then(serde_json::Value::as_str),
+                request.run_id.as_deref(),
+                "resume plan",
+            )?;
+            canonical.run_id = Some(run_id);
+        }
+        if let Some(plan) = Self::plan(&body, canonical)? {
             if plan.action != "resume" {
                 return Err(OpsError::transport(
                     format!("invalid resume plan response: action {:?}", plan.action),
                     false,
                 ));
             }
+            require_coordinated_run_id(
+                plan.run_id.as_deref(),
+                plan.request.run_id.as_deref(),
+                "resume plan",
+            )?;
             return Ok(Gated::Plan(plan));
         }
         let answer = if body.get("placed_now").is_some() {
@@ -665,6 +760,11 @@ impl HttpOps {
         } else {
             ResumeAnswer::Placed(Self::decode(body, "resume")?)
         };
+        let run_id = match &answer {
+            ResumeAnswer::Preview(answer) => answer.run_id.as_deref(),
+            ResumeAnswer::Placed(answer) => answer.run_id.as_deref(),
+        };
+        require_coordinated_run_id(run_id, request.run_id.as_deref(), "resume response")?;
         Ok(Gated::Completed(answer))
     }
 
@@ -685,6 +785,97 @@ impl HttpOps {
         Ok(Gated::Completed(Self::decode(body, "sync")?))
     }
 
+    fn canonical_watch_plan_request(
+        body: &serde_json::Value,
+        request: &WatchStartRequest,
+        plan: &Plan<()>,
+    ) -> Result<WatchStartRequest, OpsError> {
+        let mut planned = request.clone();
+        planned.plan_only = false;
+        planned.plan_token = Some(plan.token.clone());
+        let crate::ops::WatchSpec::Gang(spec) = &mut planned.spec else {
+            return Ok(planned);
+        };
+        let snapshot = body
+            .get("snapshot")
+            .cloned()
+            .map(serde_json::from_value::<WatchSnapshotEnvelope>)
+            .transpose()
+            .map_err(|error| {
+                OpsError::transport(format!("invalid gang watch plan snapshot: {error}"), false)
+            })?
+            .and_then(|snapshot| snapshot_from_wire(Some(snapshot)))
+            .ok_or_else(|| {
+                OpsError::transport(
+                    "invalid gang watch plan: membership snapshot is missing",
+                    false,
+                )
+            })?;
+        if snapshot.manifest_id != spec.gang_id || snapshot.members.is_empty() {
+            return Err(OpsError::transport(
+                "invalid gang watch plan: membership snapshot does not match request",
+                false,
+            ));
+        }
+        match (plan.run_id.as_deref(), snapshot.run_id.as_ref()) {
+            (Some(plan_run_id), Some(snapshot_run_id)) => {
+                let run_id = required_coordinated_run_id(
+                    Some(plan_run_id),
+                    spec.run_id.as_ref().map(spacedeck::run::RunId::as_str),
+                    "gang watch plan",
+                )?;
+                if snapshot_run_id.as_str() != run_id.as_str() {
+                    return Err(OpsError::transport(
+                        "invalid gang watch plan: snapshot run ID does not match selector",
+                        false,
+                    ));
+                }
+                spec.run_id = Some(snapshot_run_id.clone());
+            }
+            (None, None) if spec.run_id.is_none() => {}
+            _ => {
+                return Err(OpsError::transport(
+                    "invalid gang watch plan: coordinated run selector and snapshot do not match",
+                    false,
+                ));
+            }
+        }
+        planned.snapshot = Some(snapshot);
+        Ok(planned)
+    }
+
+    fn validate_started_gang_snapshot(
+        request: &WatchStartRequest,
+        snapshot: Option<&GangWatchSnapshot>,
+    ) -> Result<(), OpsError> {
+        let crate::ops::WatchSpec::Gang(spec) = &request.spec else {
+            return Ok(());
+        };
+        let Some(snapshot) = snapshot else {
+            return Err(OpsError::transport(
+                "invalid gang watch start response: membership snapshot is missing",
+                false,
+            ));
+        };
+        if snapshot.manifest_id != spec.gang_id || snapshot.members.is_empty() {
+            return Err(OpsError::transport(
+                "invalid gang watch start response: membership snapshot does not match request",
+                false,
+            ));
+        }
+        if spec
+            .run_id
+            .as_ref()
+            .is_some_and(|requested| Some(requested) != snapshot.run_id.as_ref())
+        {
+            return Err(OpsError::transport(
+                "invalid gang watch start response: selected run ID changed",
+                false,
+            ));
+        }
+        Ok(())
+    }
+
     fn watch_start_answer(
         body: serde_json::Value,
         request: &WatchStartRequest,
@@ -696,13 +887,7 @@ impl HttpOps {
                     false,
                 ));
             }
-            let mut planned = request.clone();
-            // The returned request is the exact second-round shape. The
-            // server's private snapshot is retained when it is present in the
-            // caller's canonical request; secrets and control ids stay in this
-            // typed value and never enter the preview text.
-            planned.plan_only = false;
-            planned.plan_token = Some(plan.token.clone());
+            let planned = Self::canonical_watch_plan_request(&body, request, &plan)?;
             return Ok(WatchStartAnswer::Planned {
                 plan_token: plan.token,
                 expires_at: plan.expires_at,
@@ -719,12 +904,14 @@ impl HttpOps {
                 false,
             ));
         }
+        let snapshot = snapshot_from_wire(envelope.snapshot);
+        Self::validate_started_gang_snapshot(request, snapshot.as_ref())?;
         Ok(WatchStartAnswer::Started(WatchStarted {
             operation_id: envelope.operation_id,
             kind: envelope.kind,
             lifecycle: envelope.state,
             summary: envelope.summary,
-            snapshot: snapshot_from_wire(envelope.snapshot),
+            snapshot,
             lease_secs: envelope.lease_secs,
         }))
     }
@@ -836,6 +1023,8 @@ struct PlanEnvelope {
     next_step: String,
     #[serde(default)]
     jobs: Option<Vec<spacedeck::manifest::JobPreview>>,
+    #[serde(default)]
+    run_id: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -849,6 +1038,8 @@ struct RevokeEnvelope {
 #[derive(Debug, serde::Deserialize)]
 struct WatchSnapshotEnvelope {
     manifest_id: String,
+    #[serde(default)]
+    run_id: Option<spacedeck::run::RunId>,
     found_on: String,
     members: Vec<crate::ops::GangWatchMember>,
     policy: WatchPolicy,
@@ -889,13 +1080,17 @@ struct WatchStatusEnvelope {
 }
 
 fn watch_snapshot(snapshot: &GangWatchSnapshot) -> serde_json::Value {
-    serde_json::json!({
+    let mut body = serde_json::json!({
         "manifest_id": snapshot.manifest_id,
         "found_on": snapshot.found_on,
         "members": snapshot.members,
         "policy": snapshot.policy,
         "grace_secs": snapshot.grace_secs,
-    })
+    });
+    if let Some(run_id) = &snapshot.run_id {
+        body["run_id"] = serde_json::Value::String(run_id.as_str().to_owned());
+    }
+    body
 }
 
 fn watch_request(request: &WatchStartRequest) -> serde_json::Value {
@@ -920,7 +1115,7 @@ fn watch_request(request: &WatchStartRequest) -> serde_json::Value {
         ),
     };
     let on_worker_exit = snapshot.map(|snapshot| snapshot.policy);
-    serde_json::json!({
+    let mut body = serde_json::json!({
         "control_id": request.control_id.as_str(),
         "kind": kind,
         "profile": profile,
@@ -932,13 +1127,20 @@ fn watch_request(request: &WatchStartRequest) -> serde_json::Value {
         "plan": request.plan_only,
         "plan_token": request.plan_token,
         "snapshot": snapshot.map(watch_snapshot),
-    })
+    });
+    if let crate::ops::WatchSpec::Gang(spec) = &request.spec
+        && let Some(run_id) = &spec.run_id
+    {
+        body["run_id"] = serde_json::Value::String(run_id.as_str().to_owned());
+    }
+    body
 }
 
 fn snapshot_from_wire(snapshot: Option<WatchSnapshotEnvelope>) -> Option<GangWatchSnapshot> {
     let snapshot = snapshot?;
     Some(GangWatchSnapshot {
         manifest_id: snapshot.manifest_id,
+        run_id: snapshot.run_id,
         found_on: snapshot.found_on,
         members: snapshot.members,
         policy: snapshot.policy,
@@ -968,11 +1170,15 @@ struct JobsEnvelope {
 #[derive(Debug, serde::Deserialize)]
 struct JobsSummary {
     unreachable: usize,
+    #[serde(default)]
+    prune_failed: Vec<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
 struct JobEnvelopeRow {
     job_id: String,
+    #[serde(default)]
+    run_id: Option<String>,
     host: String,
     status: String,
     tag: Option<String>,
@@ -1252,6 +1458,14 @@ impl FleetOps for HttpOps {
 
     fn jobs(&self, all: bool) -> OpsFuture<'_, Result<Listing<JobRow>, OpsError>> {
         Box::pin(async move {
+            self.jobs_with_diagnostics(all)
+                .await
+                .map(|result| result.listing)
+        })
+    }
+
+    fn jobs_with_diagnostics(&self, all: bool) -> OpsFuture<'_, Result<JobListing, OpsError>> {
+        Box::pin(async move {
             let body = self.get(&format!("/api/v1/jobs?all={all}")).await?;
             let envelope: JobsEnvelope = Self::decode(body, "jobs")?;
             let rows = envelope
@@ -1266,6 +1480,7 @@ impl FleetOps for HttpOps {
                     })?;
                     Ok(JobRow {
                         id: row.job_id,
+                        run_id: row.run_id,
                         host: row.host,
                         tag: row.tag,
                         manifest: row.manifest_id,
@@ -1275,9 +1490,12 @@ impl FleetOps for HttpOps {
                     })
                 })
                 .collect::<Result<Vec<_>, OpsError>>()?;
-            Ok(Listing {
-                rows,
-                unreachable: envelope.summary.unreachable,
+            Ok(JobListing {
+                listing: Listing {
+                    rows,
+                    unreachable: envelope.summary.unreachable,
+                },
+                retention_warnings: envelope.summary.prune_failed,
             })
         })
     }
@@ -1535,6 +1753,11 @@ impl FleetOps for HttpOps {
             }
             Ok(JobDetail {
                 id: job.to_owned(),
+                run_id: report
+                    .meta
+                    .get("run_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned),
                 host: report.host,
                 // `exited(3)` is how a status carrying a code reads, and the
                 // number in it is the only place this face can learn one: the
@@ -1766,20 +1989,33 @@ impl FleetOps for HttpOps {
                     "a plan-only request cannot also consume a plan token",
                 ));
             }
-            self.ensure_capabilities().await?;
-            let body = self
-                .post(
-                    "/api/v1/submit",
-                    &serde_json::json!({
-                        "manifest": manifest,
-                        "idempotency_token": request.idempotency_token,
-                        "hosts": request.on,
-                        "drain": request.drain,
-                        "plan": request.plan_only,
-                        "plan_token": request.plan_token,
-                    }),
-                )
-                .await?;
+            if request.run_id.is_some() && request.plan_token.is_none() {
+                return Err(OpsError::refused(
+                    "a submit run ID is accepted only while confirming its plan",
+                ));
+            }
+            if request.plan_token.is_some() && request.run_id.is_none() {
+                return Err(OpsError::refused(
+                    "the coordinated run ID from the submit plan is required for confirmation",
+                ));
+            }
+            if let Some(run_id) = request.run_id.as_deref() {
+                spacedeck::run::RunId::parse(run_id.to_owned())
+                    .map_err(|error| OpsError::refused(error.to_string()))?;
+            }
+            self.ensure_coordinated_run_capability().await?;
+            let mut payload = serde_json::json!({
+                "manifest": manifest,
+                "idempotency_token": request.idempotency_token,
+                "hosts": request.on,
+                "drain": request.drain,
+                "plan": request.plan_only,
+                "plan_token": request.plan_token,
+            });
+            if let Some(run_id) = request.run_id.as_deref() {
+                payload["run_id"] = serde_json::Value::String(run_id.to_owned());
+            }
+            let body = self.post("/api/v1/submit", &payload).await?;
             Self::submit_answer(body, request)
         })
     }
@@ -1794,18 +2030,21 @@ impl FleetOps for HttpOps {
                     "a plan-only request cannot also consume a plan token",
                 ));
             }
-            self.ensure_capabilities().await?;
-            let body = self
-                .post(
-                    "/api/v1/resume",
-                    &serde_json::json!({
-                        "manifest_id": request.manifest_id,
-                        "hosts": request.on,
-                        "plan": request.plan_only,
-                        "plan_token": request.plan_token,
-                    }),
-                )
-                .await?;
+            if let Some(run_id) = request.run_id.as_deref() {
+                spacedeck::run::RunId::parse(run_id.to_owned())
+                    .map_err(|error| OpsError::refused(error.to_string()))?;
+            }
+            self.ensure_coordinated_run_capability().await?;
+            let mut payload = serde_json::json!({
+                "manifest_id": request.manifest_id,
+                "hosts": request.on,
+                "plan": request.plan_only,
+                "plan_token": request.plan_token,
+            });
+            if let Some(run_id) = request.run_id.as_deref() {
+                payload["run_id"] = serde_json::Value::String(run_id.to_owned());
+            }
+            let body = self.post("/api/v1/resume", &payload).await?;
             Self::resume_answer(body, request)
         })
     }
@@ -1847,6 +2086,9 @@ impl FleetOps for HttpOps {
                 ));
             }
             self.ensure_watch_capabilities().await?;
+            if matches!(&request.spec, crate::ops::WatchSpec::Gang(_)) {
+                self.ensure_coordinated_run_capability().await?;
+            }
             let body = self.post("/api/v1/watch", &watch_request(request)).await?;
             Self::watch_start_answer(body, request)
         })
@@ -1905,6 +2147,10 @@ mod tests {
     use super::*;
     use crate::ops::{GangWatchMember, GangWatchSpec, OpsErrorKind, WatchControlId, WatchSpec};
     use reqwest::StatusCode;
+
+    fn test_run_id(digit: char) -> spacedeck::run::RunId {
+        spacedeck::run::RunId::parse(digit.to_string().repeat(64)).expect("canonical test run ID")
+    }
 
     #[cfg(feature = "native")]
     struct EchoServer {
@@ -2960,6 +3206,7 @@ mod tests {
             status.snapshot,
             Some(GangWatchSnapshot {
                 manifest_id: "manifest-1".to_owned(),
+                run_id: None,
                 found_on: "edge".to_owned(),
                 members: vec![GangWatchMember {
                     job_id: "job-1".to_owned(),
@@ -2978,6 +3225,7 @@ mod tests {
             control_id: WatchControlId::new("browser-watch-control").expect("control id"),
             spec: WatchSpec::Gang(GangWatchSpec {
                 gang_id: "study-42".to_owned(),
+                run_id: None,
                 on: "@all".to_owned(),
                 interval_secs: 2,
                 grace_secs: 7,
@@ -2986,6 +3234,7 @@ mod tests {
             plan_token: Some("plan-1".to_owned()),
             snapshot: Some(GangWatchSnapshot {
                 manifest_id: "manifest-1".to_owned(),
+                run_id: None,
                 found_on: "edge".to_owned(),
                 members: vec![GangWatchMember {
                     job_id: "job-1".to_owned(),
@@ -3001,7 +3250,115 @@ mod tests {
         assert_eq!(body["on_worker_exit"], serde_json::json!("kill"));
         assert_eq!(body["snapshot"]["found_on"], serde_json::json!("edge"));
         assert_eq!(body["snapshot"]["policy"], serde_json::json!("kill"));
+        assert!(body.get("run_id").is_none());
+        assert!(body["snapshot"].get("run_id").is_none());
         assert!(body["snapshot"].get("manifest_host").is_none());
         assert!(body["snapshot"].get("on_worker_exit").is_none());
+
+        let run_id = test_run_id('1');
+        let mut selected = request;
+        let WatchSpec::Gang(spec) = &mut selected.spec else {
+            panic!("selected watch request must remain a gang");
+        };
+        spec.run_id = Some(run_id.clone());
+        selected.snapshot.as_mut().unwrap().run_id = Some(run_id.clone());
+        let body = watch_request(&selected);
+        assert_eq!(body["run_id"], serde_json::json!(run_id.as_str()));
+        assert_eq!(
+            body["snapshot"]["run_id"],
+            serde_json::json!(run_id.as_str())
+        );
+    }
+
+    #[test]
+    fn gang_watch_plan_binds_top_level_and_snapshot_run_identity() {
+        let run_id = test_run_id('2');
+        let request = WatchStartRequest {
+            control_id: WatchControlId::new("watch-plan-control").expect("control id"),
+            spec: WatchSpec::Gang(GangWatchSpec {
+                gang_id: "study-42".to_owned(),
+                run_id: None,
+                on: "@all".to_owned(),
+                interval_secs: 2,
+                grace_secs: 7,
+            }),
+            plan_only: true,
+            plan_token: None,
+            snapshot: None,
+        };
+        let body = serde_json::json!({
+            "confirmation_required": true,
+            "plan_token": "watch-plan",
+            "expires_at": 100,
+            "action": "watch",
+            "summary": "watch gang study-42",
+            "hosts": ["edge"],
+            "next_step": "confirm",
+            "run_id": run_id.as_str(),
+            "snapshot": {
+                "manifest_id": "study-42",
+                "run_id": run_id.as_str(),
+                "found_on": "authority",
+                "members": [{"job_id": "job-1", "host": "edge", "rank": 0}],
+                "policy": "kill",
+                "grace_secs": 7,
+            }
+        });
+
+        let answer = HttpOps::watch_start_answer(body, &request).expect("valid gang plan");
+        let WatchStartAnswer::Planned { request, .. } = answer else {
+            panic!("gang watch plan executed: {answer:?}");
+        };
+        let WatchSpec::Gang(spec) = request.spec else {
+            panic!("gang watch plan changed kind");
+        };
+        assert_eq!(spec.run_id, Some(run_id.clone()));
+        assert_eq!(
+            request
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.run_id.clone()),
+            Some(run_id)
+        );
+    }
+
+    #[test]
+    fn gang_watch_plan_refuses_changed_run_identity() {
+        let requested = test_run_id('3');
+        let resolved = test_run_id('4');
+        let request = WatchStartRequest {
+            control_id: WatchControlId::new("watch-plan-change").expect("control id"),
+            spec: WatchSpec::Gang(GangWatchSpec {
+                gang_id: "study-42".to_owned(),
+                run_id: Some(requested),
+                on: "@all".to_owned(),
+                interval_secs: 2,
+                grace_secs: 7,
+            }),
+            plan_only: true,
+            plan_token: None,
+            snapshot: None,
+        };
+        let body = serde_json::json!({
+            "confirmation_required": true,
+            "plan_token": "watch-plan",
+            "expires_at": 100,
+            "action": "watch",
+            "summary": "watch gang study-42",
+            "hosts": ["edge"],
+            "next_step": "confirm",
+            "run_id": resolved.as_str(),
+            "snapshot": {
+                "manifest_id": "study-42",
+                "run_id": resolved.as_str(),
+                "found_on": "authority",
+                "members": [{"job_id": "job-1", "host": "edge", "rank": 0}],
+                "policy": "kill",
+                "grace_secs": 7,
+            }
+        });
+
+        let error = HttpOps::watch_start_answer(body, &request).unwrap_err();
+        assert!(error.message.contains("selected run ID changed"), "{error}");
     }
 }

@@ -37,6 +37,15 @@ pub fn build(out: Option<PathBuf>) -> Result<()> {
 /// user's tools while subprocess fixtures exercise the same command and file
 /// boundaries without changing the process environment.
 fn build_at(root: &Path, out: Option<PathBuf>, cargo: &Path, wasm_bindgen: &Path) -> Result<()> {
+    let out = match out {
+        Some(out) if out.is_relative() => Some(
+            std::env::current_dir()
+                .map_err(|io| Error::io("current working directory", io))?
+                .join(out),
+        ),
+        out => out,
+    };
+
     // The same `target_dir` the artifact is read from, for the same reason: a
     // `CARGO_TARGET_DIR` pointing elsewhere would otherwise have the bundle
     // land in the repository while everything else it is built from does not.
@@ -383,6 +392,63 @@ mod tests {
             assert!(commands.contains("metadata --locked"), "{commands}");
             assert!(commands.contains("build --locked"), "{commands}");
         }
+    }
+
+    #[test]
+    fn relative_explicit_output_is_resolved_from_the_callers_working_directory() {
+        const CHILD_CWD: &str = "SPACDECK_COCKPIT_RELATIVE_OUT_TEST_CWD";
+        let relative_out = PathBuf::from("bundle output with spaces");
+        if let Some(caller_cwd) = std::env::var_os(CHILD_CWD) {
+            let fixture = Fixture::new("__VALID_METADATA__", 0, BuildMode::CreateArtifact, false);
+            let caller_out = PathBuf::from(caller_cwd).join(&relative_out);
+            let repo_out = fixture.root.join(&relative_out);
+
+            build_at(
+                &fixture.root,
+                Some(relative_out),
+                &fixture.cargo,
+                &fixture.wasm_bindgen,
+            )
+            .expect("valid metadata and locked build should bundle");
+
+            assert!(caller_out.join("cockpit.js").exists());
+            assert!(
+                !repo_out.exists(),
+                "relative output was also created under repository root"
+            );
+            return;
+        }
+
+        let owner = Fixture::new(
+            "__VALID_METADATA__",
+            0,
+            BuildMode::SucceedWithoutArtifact,
+            false,
+        );
+        let caller_cwd = owner.root.join("outside caller cwd");
+        fs::create_dir(&caller_cwd).expect("create private caller working directory");
+        let caller_out = caller_cwd.join(&relative_out).join("cockpit.js");
+        let output = Command::new(std::env::current_exe().expect("locate current test binary"))
+            .args([
+                "--exact",
+                "cockpit::tests::relative_explicit_output_is_resolved_from_the_callers_working_directory",
+                "--nocapture",
+            ])
+            .env(CHILD_CWD, &caller_cwd)
+            .current_dir(&caller_cwd)
+            .output()
+            .expect("run child test from private caller working directory");
+
+        assert!(
+            output.status.success(),
+            "child test failed\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            caller_out.is_file(),
+            "child output is missing from caller cwd"
+        );
     }
 
     #[test]

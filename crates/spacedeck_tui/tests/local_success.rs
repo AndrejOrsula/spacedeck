@@ -13,6 +13,7 @@
 )]
 
 use std::fmt::Debug;
+use std::fs::{File, FileTimes};
 use std::future::Future;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -22,7 +23,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use futures::FutureExt as _;
 use spacedeck::HostTransport;
 use spacedeck::Inventory;
-use spacedeck::job::JobStatus;
+use spacedeck::job::{JobId, JobStatus, StateRoot};
 use spacedeck::ledger::Ledger;
 use spacedeck::ssh::{SshConfigFile, SshTransport};
 use spacedeck_tui::NativeOps;
@@ -49,12 +50,90 @@ struct Fixture {
     state: PathBuf,
     tmp: PathBuf,
     target_state: PathBuf,
+    machine_id: String,
     config: PathBuf,
     tmux_socket: PathBuf,
     ssh_calls: PathBuf,
     gpu_calls: PathBuf,
     user: String,
     cleanup_verified: bool,
+}
+
+struct PruneRetentionFixture {
+    marker: PathBuf,
+    marker_bytes: Vec<u8>,
+    marker_modified: SystemTime,
+    ended: PathBuf,
+    ended_modified: SystemTime,
+    aged_ended_modified: Option<SystemTime>,
+    armed: bool,
+}
+
+impl PruneRetentionFixture {
+    fn corrupt_and_age(job_dir: &Path, expected_run_id: &str) -> Self {
+        let marker = job_dir.join("run_identity");
+        let ended = job_dir.join("ended");
+        let marker_bytes = std::fs::read(&marker).expect("read owned job run identity");
+        assert_eq!(
+            marker_bytes.as_slice(),
+            format!("v2:{expected_run_id}\n").as_bytes(),
+            "completed job does not have its expected coordinated run marker"
+        );
+        let marker_modified = std::fs::metadata(&marker)
+            .expect("owned job run identity metadata")
+            .modified()
+            .expect("owned job run identity modification time");
+        let ended_modified = std::fs::metadata(&ended)
+            .expect("owned ended marker metadata")
+            .modified()
+            .expect("owned ended marker modification time");
+        let mut fixture = Self {
+            marker,
+            marker_bytes,
+            marker_modified,
+            ended,
+            ended_modified,
+            aged_ended_modified: None,
+            armed: true,
+        };
+
+        std::fs::write(&fixture.marker, b"unknown\n").expect("corrupt owned run identity");
+        let old = SystemTime::now() - Duration::from_secs(8 * 24 * 60 * 60);
+        File::open(&fixture.ended)
+            .expect("open owned ended marker")
+            .set_times(FileTimes::new().set_modified(old))
+            .expect("age owned ended marker");
+        fixture.aged_ended_modified = Some(
+            std::fs::metadata(&fixture.ended)
+                .expect("aged ended marker metadata")
+                .modified()
+                .expect("aged ended marker modification time"),
+        );
+        fixture
+    }
+
+    fn restore(&mut self) {
+        self.restore_inner()
+            .expect("restore owned retention fixture");
+        self.armed = false;
+    }
+
+    fn restore_inner(&self) -> std::io::Result<()> {
+        std::fs::write(&self.marker, &self.marker_bytes)?;
+        File::open(&self.marker)?.set_times(FileTimes::new().set_modified(self.marker_modified))?;
+        File::open(&self.ended)?.set_times(FileTimes::new().set_modified(self.ended_modified))?;
+        Ok(())
+    }
+}
+
+impl Drop for PruneRetentionFixture {
+    fn drop(&mut self) {
+        if self.armed
+            && let Err(error) = self.restore_inner()
+        {
+            eprintln!("failed to restore owned retention fixture: {error}");
+        }
+    }
 }
 
 impl Fixture {
@@ -190,6 +269,7 @@ into = "~/pulled/{{host}}/"
             state,
             tmp,
             target_state,
+            machine_id,
             config,
             tmux_socket,
             ssh_calls,
@@ -338,6 +418,16 @@ where
     }
 }
 
+fn assert_canonical_run_id(run_id: &str) {
+    assert_eq!(run_id.len(), 64, "run ID is not 64 characters: {run_id:?}");
+    assert!(
+        run_id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+        "run ID is not lowercase hexadecimal: {run_id:?}"
+    );
+}
+
 async fn cancel_job(ops: &NativeOps, job: &str) {
     let result = bounded("cancel", ops.cancel(&CancelRequest::new(job)))
         .await
@@ -351,6 +441,87 @@ async fn cancel_job(ops: &NativeOps, job: &str) {
         cancelled.cancelled.iter().any(|row| row.job_id == job),
         "cancel omitted {job}: {cancelled:?}"
     );
+}
+
+async fn assert_retention_warning(
+    ops: &NativeOps,
+    fixture: &Fixture,
+    completed_job: &str,
+    completed_run_id: &str,
+    active_job: &str,
+) {
+    let job_id = JobId::parse(completed_job).expect("completed job ID");
+    let state_root = StateRoot::under(
+        &fixture.target_state_path().to_string_lossy(),
+        &fixture.machine_id,
+    );
+    let completed_job_dir = PathBuf::from(state_root.job_dir(&job_id));
+    let mut retention_fixture =
+        PruneRetentionFixture::corrupt_and_age(&completed_job_dir, completed_run_id);
+    let diagnostic_listing = bounded(
+        "jobs with retention warning",
+        ops.jobs_with_diagnostics(false),
+    )
+    .await
+    .expect("read jobs despite retention warning");
+    assert_eq!(
+        std::fs::read(&retention_fixture.marker).expect("corrupted run identity remains"),
+        b"unknown\n",
+        "retention sweep changed the unknown run identity"
+    );
+    assert!(
+        retention_fixture.ended.is_file(),
+        "retention sweep deleted the aged ended marker"
+    );
+    assert_eq!(
+        std::fs::metadata(&retention_fixture.ended)
+            .expect("aged ended marker remains")
+            .modified()
+            .expect("aged ended marker modification time remains"),
+        retention_fixture
+            .aged_ended_modified
+            .expect("recorded aged ended marker modification time"),
+        "retention sweep changed the aged ended marker"
+    );
+    retention_fixture.restore();
+    assert_eq!(
+        std::fs::read(&retention_fixture.marker).expect("restored run identity"),
+        retention_fixture.marker_bytes,
+        "run identity bytes were not restored"
+    );
+    assert_eq!(
+        std::fs::metadata(&retention_fixture.marker)
+            .expect("restored run identity metadata")
+            .modified()
+            .expect("restored run identity modification time"),
+        retention_fixture.marker_modified,
+        "run identity modification time was not restored"
+    );
+    assert_eq!(
+        std::fs::metadata(&retention_fixture.ended)
+            .expect("restored ended marker metadata")
+            .modified()
+            .expect("restored ended marker modification time"),
+        retention_fixture.ended_modified,
+        "ended marker modification time was not restored"
+    );
+    assert_eq!(
+        diagnostic_listing.retention_warnings.as_slice(),
+        &["target".to_owned()]
+    );
+    assert_eq!(diagnostic_listing.listing.unreachable, 0);
+    assert!(completed_job_dir.is_dir(), "aged job record was deleted");
+    let active_row = diagnostic_listing
+        .listing
+        .rows
+        .iter()
+        .find(|row| row.id == active_job)
+        .expect("active queue job remains readable");
+    assert!(
+        !active_row.status.is_terminal(),
+        "active queue status was lost: {active_row:?}"
+    );
+    assert_eq!(active_row.liveness_error, None, "{active_row:?}");
 }
 
 async fn cleanup(ops: &NativeOps, watch: &mut Option<WatchControlRequest>) -> Result<(), String> {
@@ -474,6 +645,10 @@ on = "target"
 command = ["sh", "-c", "printf 'native-job\\nresult: native-job\\n'; printf 'native-stderr\\n' >&2"]
 "#;
     let mut planned = SubmitRequest::text(success_manifest, "native-success-token");
+    assert!(
+        planned.run_id.is_none(),
+        "new submit must not choose a run ID"
+    );
     planned.on = Some("target".to_owned());
     planned.drain = true;
     planned.plan_only = true;
@@ -484,6 +659,9 @@ command = ["sh", "-c", "printf 'native-job\\nresult: native-job\\n'; printf 'nat
         panic!("submit plan did not return a plan");
     };
     assert!(plan.summary.contains("target"), "{plan:?}");
+    let success_run_id = plan.run_id.as_deref().expect("resolved submit run ID");
+    assert_canonical_run_id(success_run_id);
+    assert_eq!(plan.request.run_id.as_deref(), Some(success_run_id));
     let mut mismatch_plan = planned.clone();
     "native-success-mismatch-token".clone_into(&mut mismatch_plan.idempotency_token);
     mismatch_plan.on = Some("@all".to_owned());
@@ -493,19 +671,30 @@ command = ["sh", "-c", "printf 'native-job\\nresult: native-job\\n'; printf 'nat
     else {
         panic!("mismatch submit plan did not return a plan");
     };
+    let mismatch_token = mismatch.token.clone();
     let mut altered = mismatch.request;
     altered.plan_only = false;
-    altered.plan_token = Some(mismatch.token);
-    altered.on = Some("target".to_owned());
+    altered.plan_token = Some(mismatch_token.clone());
+    altered.run_id = Some("0".repeat(64));
     assert!(
-        bounded("altered submit confirmation", ops.submit(&altered))
+        bounded("altered submit run confirmation", ops.submit(&altered))
             .await
             .is_err(),
-        "changed submit request consumed an exact plan"
+        "changed submit run identity consumed an exact plan"
+    );
+    assert_eq!(
+        bounded(
+            "revoke altered submit plan",
+            ops.revoke_plan(&mismatch_token)
+        )
+        .await
+        .expect("revoke altered submit plan"),
+        format!("{mismatch_token} revoked")
     );
     let mut confirmed = plan.request.clone();
     confirmed.plan_only = false;
     confirmed.plan_token = Some(plan.token);
+    assert_eq!(confirmed.run_id.as_deref(), Some(success_run_id));
     let Gated::Completed(SubmitAnswer::Placed(submitted)) =
         bounded("successful submit", ops.submit(&confirmed))
             .await
@@ -515,6 +704,7 @@ command = ["sh", "-c", "printf 'native-job\\nresult: native-job\\n'; printf 'nat
     };
     assert!(submitted.ok, "successful submit failed: {submitted:?}");
     assert_eq!(submitted.total, 1);
+    assert_eq!(submitted.run_id.as_deref(), Some(success_run_id));
     let success_job = submitted
         .finished
         .first()
@@ -558,9 +748,13 @@ max_parallel = 1
 item = ["one", "two"]
 
 [job]
-command = ["sleep", "30"]
+command = ["sleep", "300"]
 "#;
     let mut queue = SubmitRequest::text(queue_manifest, "native-queue-token");
+    assert!(
+        queue.run_id.is_none(),
+        "new matrix submit must not choose a run ID"
+    );
     queue.on = Some("target".to_owned());
     let Gated::Completed(SubmitAnswer::Placed(queued)) =
         bounded("queue submit", ops.submit(&queue))
@@ -571,7 +765,12 @@ command = ["sleep", "30"]
     };
     assert_eq!(queued.total, 2, "{queued:?}");
     assert_eq!(queued.running.len(), 1, "{queued:?}");
+    let queue_run_id = queued.run_id.as_deref().expect("coordinated matrix run ID");
+    assert_canonical_run_id(queue_run_id);
     let first_queue_job = queued.running[0].job_id.clone();
+
+    assert_retention_warning(ops, fixture, &success_job, success_run_id, &first_queue_job).await;
+
     cancel_job(ops, &first_queue_job).await;
     let mut free_after_cancel = false;
     for _ in 0..40 {
@@ -592,6 +791,7 @@ command = ["sleep", "30"]
     );
 
     let mut resume_plan = ResumeRequest::new("native-queue");
+    resume_plan.run_id = Some(queue_run_id.to_owned());
     resume_plan.on = Some("target".to_owned());
     resume_plan.plan_only = true;
     let Gated::Plan(resume) = bounded("resume plan", ops.resume(&resume_plan))
@@ -600,6 +800,7 @@ command = ["sleep", "30"]
     else {
         panic!("resume did not return a plan");
     };
+    assert_eq!(resume.run_id.as_deref(), Some(queue_run_id));
     let mut resume_mismatch_plan = ResumeRequest::new("native-queue");
     resume_mismatch_plan.on = Some("@all".to_owned());
     resume_mismatch_plan.plan_only = true;
@@ -610,19 +811,33 @@ command = ["sleep", "30"]
     else {
         panic!("mismatch resume plan did not return a plan");
     };
+    let resume_mismatch_token = resume_mismatch.token.clone();
     let mut resume_altered = resume_mismatch.request;
     resume_altered.plan_only = false;
-    resume_altered.plan_token = Some(resume_mismatch.token);
-    resume_altered.on = Some("target".to_owned());
+    resume_altered.plan_token = Some(resume_mismatch_token.clone());
+    resume_altered.run_id = Some("0".repeat(64));
     assert!(
-        bounded("altered resume confirmation", ops.resume(&resume_altered))
-            .await
-            .is_err(),
-        "changed resume request consumed an exact plan"
+        bounded(
+            "altered resume run confirmation",
+            ops.resume(&resume_altered)
+        )
+        .await
+        .is_err(),
+        "changed resume run identity consumed an exact plan"
+    );
+    assert_eq!(
+        bounded(
+            "revoke altered resume plan",
+            ops.revoke_plan(&resume_mismatch_token)
+        )
+        .await
+        .expect("revoke altered resume plan"),
+        format!("{resume_mismatch_token} revoked")
     );
     let mut resume_confirm = resume.request;
     resume_confirm.plan_only = false;
     resume_confirm.plan_token = Some(resume.token);
+    assert_eq!(resume_confirm.run_id.as_deref(), Some(queue_run_id));
     let Gated::Completed(ResumeAnswer::Placed(resumed)) =
         bounded("resume", ops.resume(&resume_confirm))
             .await
@@ -631,6 +846,7 @@ command = ["sleep", "30"]
         panic!("resume did not place remaining jobs");
     };
     assert!(resumed.ok, "resume failed: {resumed:?}");
+    assert_eq!(resumed.run_id.as_deref(), Some(queue_run_id));
     assert_eq!(resumed.already_placed, 1, "{resumed:?}");
     let resumed_job = resumed
         .running

@@ -208,6 +208,7 @@ fn job_id(suffix: char) -> JobId {
 fn meta(id: &JobId, cap_bytes: u64, slots: Vec<String>) -> JobMeta {
     JobMeta {
         schema: "spacedeck/v1".to_owned(),
+        run_id: None,
         job_id: id.clone(),
         manifest_id: None,
         workflow: None,

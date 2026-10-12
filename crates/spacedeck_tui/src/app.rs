@@ -24,9 +24,9 @@ use std::fmt::{self, Debug, Write as _};
 use std::time::Duration;
 
 use crate::ops::{
-    CancelRequest, CapacityRow, ConfigHostRow, HistoryRow, JobDetail, JobRow, Listing, LogChunk,
-    PlanRow, ResumeRequest, RunRow, SessionRow, SetRow, SubmitRequest, SyncRequest, SyncRow,
-    WakeRequest, WatchControlId, WatchEvent, WatchKind, WatchLifecycle, WatchStartRequest,
+    CancelRequest, CapacityRow, ConfigHostRow, HistoryRow, JobDetail, JobListing, JobRow, Listing,
+    LogChunk, PlanRow, ResumeRequest, RunRow, SessionRow, SetRow, SubmitRequest, SyncRequest,
+    SyncRow, WakeRequest, WatchControlId, WatchEvent, WatchKind, WatchLifecycle, WatchStartRequest,
 };
 use spacedeck::recovery::{CapacityPolicy, RecoveryState};
 use spacedeck::telemetry::{GpuMemoryStatus, GpuSample, HostSample};
@@ -340,6 +340,8 @@ pub enum Effect {
     WatchGangStart {
         /// Stored gang or manifest identity.
         gang_id: String,
+        /// Exact coordinated run to supervise, when selected from a job row.
+        run_id: Option<String>,
         /// Host-set expression used to locate every admitted rank.
         on: String,
         /// Whether to ask for a preview rather than attach supervision.
@@ -366,6 +368,8 @@ pub enum Effect {
     Resume {
         /// The manifest id.
         manifest: String,
+        /// An optional coordinated run identity.
+        run_id: Option<String>,
         /// An optional search or placement host-set narrowing.
         on: Option<String>,
     },
@@ -506,9 +510,15 @@ impl Debug for Effect {
                 .field("on", on)
                 .field("plan", plan)
                 .finish(),
-            Self::WatchGangStart { gang_id, on, plan } => formatter
+            Self::WatchGangStart {
+                gang_id,
+                run_id,
+                on,
+                plan,
+            } => formatter
                 .debug_struct("WatchGangStart")
                 .field("gang_id", gang_id)
+                .field("run_id", run_id)
                 .field("on", on)
                 .field("plan", plan)
                 .finish(),
@@ -527,9 +537,14 @@ impl Debug for Effect {
                 .field("on", on)
                 .field("plan", plan)
                 .finish(),
-            Self::Resume { manifest, on } => formatter
+            Self::Resume {
+                manifest,
+                run_id,
+                on,
+            } => formatter
                 .debug_struct("Resume")
                 .field("manifest", manifest)
+                .field("run_id", run_id)
                 .field("on", on)
                 .finish(),
             Self::Plans => formatter.write_str("Plans"),
@@ -1356,7 +1371,10 @@ pub const COMMAND_VERBS: [(&str, &str); 16] = [
     ("sessions", "re-read the session list"),
     ("history", "re-read the audit history"),
     ("sync", "sync <profile> [--on <set>]: plan it"),
-    ("resume", "resume <manifest-id> [--on <set>]: plan it"),
+    (
+        "resume",
+        "resume <manifest-id> [--run-id <id>] [--on <set>]: plan it",
+    ),
     ("shell", "shell <host>"),
     ("submit", "submit <file> [--on <set>]: plan it"),
     ("config", "re-read the configuration and plan tokens"),
@@ -1450,6 +1468,8 @@ pub struct App {
     pub watch_summary: Option<String>,
     /// Gang identity of the active watch, when it supervises a gang.
     pub watch_gang_id: Option<String>,
+    /// Coordinated run identity of the active gang watch, when available.
+    pub watch_run_id: Option<String>,
     /// Bounded progress events returned by the backend.
     pub watch_events: Vec<WatchEvent>,
     /// Number of events discarded by the backend's bounded history.
@@ -1665,6 +1685,10 @@ pub struct App {
     pub sessions_loaded: bool,
     /// Hosts that did not answer the last job listing.
     pub jobs_unreachable: usize,
+    /// Hosts whose retained jobs could not be pruned by the last successful
+    /// jobs listing. A `View::Jobs` entry in [`Self::load_errors`] means these
+    /// warnings describe the last successful listing and are stale.
+    pub jobs_retention_warnings: Vec<String>,
     /// Hosts that did not answer the last session listing.
     pub sessions_unreachable: usize,
     /// The inventory's host names, when the data source can read them, so the
@@ -2550,15 +2574,21 @@ impl App {
                 None => Effect::None,
             },
             Key::Char('w') => {
-                let Some(gang_id) = self.selected_job().and_then(|job| job.gang.clone()) else {
+                let Some(job) = self.selected_job() else {
+                    "select a gang job to watch".clone_into(&mut self.status);
+                    return Effect::None;
+                };
+                let Some(gang_id) = job.gang.clone() else {
                     "selected job has no gang to watch".clone_into(&mut self.status);
                     return Effect::None;
                 };
+                let run_id = job.run_id.clone();
                 if self.watch_operation.is_some()
                     && self.watch_lifecycle.is_some_and(WatchLifecycle::attached)
                 {
                     if self.watch_kind == Some(WatchKind::Gang)
                         && self.watch_gang_id.as_deref() == Some(gang_id.as_str())
+                        && self.watch_run_id == run_id
                     {
                         return Effect::WatchStop;
                     }
@@ -2569,6 +2599,7 @@ impl App {
                 self.clear_watch_state();
                 Effect::WatchGangStart {
                     gang_id,
+                    run_id,
                     on: "@all".to_owned(),
                     plan: true,
                 }
@@ -2583,17 +2614,7 @@ impl App {
                     Effect::None
                 }
             }
-            Key::Char('R') => {
-                let Some(manifest) = self.selected_job().and_then(|j| j.manifest.clone()) else {
-                    "this job names no manifest, so there is nothing to resume"
-                        .clone_into(&mut self.status);
-                    return Effect::None;
-                };
-                Effect::Confirm {
-                    plan: format!("resume manifest {manifest}: place whatever is left of it"),
-                    then: Box::new(Effect::Resume { manifest, on: None }),
-                }
-            }
+            Key::Char('R') => self.resume_selected_job(),
             Key::Char('a') => {
                 self.jobs_all = !self.jobs_all;
                 self.clamp_cursors();
@@ -2627,6 +2648,36 @@ impl App {
         }
     }
 
+    /// Plans a resume for the selected job's manifest and coordinated run.
+    ///
+    /// Keeping this action separate keeps `jobs_key` focused on dispatch while
+    /// preserving the selected row's immutable target through confirmation.
+    fn resume_selected_job(&mut self) -> Effect {
+        let Some(job) = self.selected_job() else {
+            "select a job with a manifest before resuming it".clone_into(&mut self.status);
+            return Effect::None;
+        };
+        let Some(manifest) = job.manifest.clone() else {
+            "this job names no manifest, so there is nothing to resume"
+                .clone_into(&mut self.status);
+            return Effect::None;
+        };
+        let Some(run_id) = job.run_id.clone() else {
+            "selected job has no coordinated run ID; choose a coordinated run explicitly before resuming"
+                .clone_into(&mut self.status);
+            return Effect::None;
+        };
+        let plan = format!("resume manifest {manifest} run {run_id}: place whatever is left");
+        Effect::Confirm {
+            plan,
+            then: Box::new(Effect::Resume {
+                manifest,
+                run_id: Some(run_id),
+                on: None,
+            }),
+        }
+    }
+
     /// Clears a watch handle and its private control identity, for logout or
     /// before a fresh plan. This does not request backend cleanup; the caller
     /// must capture the handle and request that separately when needed.
@@ -2635,6 +2686,7 @@ impl App {
         self.watch_control_id = None;
         self.watch_kind = None;
         self.watch_gang_id = None;
+        self.watch_run_id = None;
         self.watch_lifecycle = None;
         self.watch_summary = None;
         self.watch_events.clear();
@@ -3554,6 +3606,32 @@ impl App {
         Ok(on)
     }
 
+    /// `--run-id <id>` from a command line, if it was given.
+    fn run_id_option(argv: &[String]) -> Result<Option<String>, String> {
+        let mut run_id = None;
+        let mut index = 1;
+        while index < argv.len() {
+            if argv[index] == "--" {
+                break;
+            }
+            if argv[index] == "--run-id" {
+                let Some(value) = argv.get(index + 1) else {
+                    return Err("--run-id needs a value".to_owned());
+                };
+                if value.starts_with('-') || value.is_empty() {
+                    return Err("--run-id needs a value".to_owned());
+                }
+                if run_id.replace(value.clone()).is_some() {
+                    return Err("--run-id may only be given once".to_owned());
+                }
+                index += 2;
+            } else {
+                index += 1;
+            }
+        }
+        Ok(run_id)
+    }
+
     /// The first argument that is neither a flag nor a flag's value.
     ///
     /// Deliberately tiny: this parses the handful of shapes the cockpit's `:`
@@ -3571,7 +3649,7 @@ impl App {
                 return None;
             }
             if arg.starts_with('-') {
-                skip = arg == "--on";
+                skip = matches!(arg.as_str(), "--on" | "--run-id");
                 continue;
             }
             return Some(arg.clone());
@@ -3740,11 +3818,16 @@ impl App {
         // verb, which is a command line agreeing to something it then ignores.
         if verb != "run" {
             let takes_on = matches!(verb, "resume" | "sync" | "submit");
+            let takes_run_id = verb == "resume";
             if let Some(flag) = argv
                 .iter()
                 .skip(1)
                 .take_while(|arg| arg.as_str() != "--")
-                .find(|arg| arg.starts_with('-') && !(takes_on && arg.as_str() == "--on"))
+                .find(|arg| {
+                    arg.starts_with('-')
+                        && !(takes_on && arg.as_str() == "--on")
+                        && !(takes_run_id && arg.as_str() == "--run-id")
+                })
             {
                 return Err(format!(
                     "{verb} {flag} is not available on the cockpit's command line; \
@@ -3807,9 +3890,16 @@ impl App {
             ),
             "resume" => {
                 let on = Self::on_option(argv)?;
+                let run_id = Self::run_id_option(argv)?;
                 Self::positional(argv).map_or_else(
                     || Err("resume needs a manifest id".to_owned()),
-                    |manifest| Ok(Effect::Resume { manifest, on }),
+                    |manifest| {
+                        Ok(Effect::Resume {
+                            manifest,
+                            run_id,
+                            on,
+                        })
+                    },
                 )
             }
             "shell" => Self::positional(argv).map_or_else(
@@ -4584,6 +4674,7 @@ impl App {
     /// Records a job table, keeping the cursor inside the list.
     pub fn absorb_jobs(&mut self, jobs: Vec<JobRow>) {
         self.jobs = jobs;
+        self.jobs_retention_warnings.clear();
         self.jobs_loaded = true;
         self.load_errors.remove(&View::Jobs);
         self.clamp_cursors();
@@ -4593,6 +4684,22 @@ impl App {
     pub fn absorb_jobs_listing(&mut self, listing: Listing<JobRow>) {
         self.jobs_unreachable = listing.unreachable;
         self.absorb_jobs(listing.rows);
+    }
+
+    /// Records a jobs listing and its retention diagnostics as one successful
+    /// refresh, keeping the cursor inside the replaced rows.
+    ///
+    /// Rows, unreachable hosts and retention warnings belong to the same
+    /// observation. A failed refresh uses [`Self::load_failed`] instead, which
+    /// preserves this last successful result; its `View::Jobs` load error is
+    /// the sole indication that the retained warnings are stale.
+    pub fn absorb_jobs_with_diagnostics(&mut self, result: JobListing) {
+        self.jobs = result.listing.rows;
+        self.jobs_unreachable = result.listing.unreachable;
+        self.jobs_retention_warnings = result.retention_warnings;
+        self.jobs_loaded = true;
+        self.load_errors.remove(&View::Jobs);
+        self.clamp_cursors();
     }
 
     /// Records a session list, keeping the cursor inside it.
@@ -4672,6 +4779,7 @@ impl App {
             format!("status      {}", detail.status),
             format!("tag         {}", detail.tag.as_deref().unwrap_or("-")),
             format!("manifest    {}", detail.manifest.as_deref().unwrap_or("-")),
+            format!("run ID      {}", detail.run_id.as_deref().unwrap_or("-")),
             format!("gang        {}", detail.gang.as_deref().unwrap_or("-")),
             format!(
                 "exit        {}",
@@ -4829,6 +4937,7 @@ mod tests {
     fn job(id: &str) -> JobRow {
         JobRow {
             id: id.to_owned(),
+            run_id: None,
             host: "edge".to_owned(),
             tag: None,
             manifest: None,
@@ -4850,6 +4959,133 @@ mod tests {
         let mut app = App::new(Vec::new());
         app.jobs = vec![job("sd-a"), job("sd-b"), job("sd-c")];
         app
+    }
+
+    #[test]
+    fn jobs_diagnostics_keep_rows_unreachable_and_liveness_distinct() {
+        let mut app = App::new(Vec::new());
+        let mut row = job("sd-a");
+        row.liveness_error = Some("status probe timed out".to_owned());
+
+        app.absorb_jobs_with_diagnostics(JobListing {
+            listing: Listing {
+                rows: vec![row],
+                unreachable: 2,
+            },
+            retention_warnings: vec!["edge".to_owned()],
+        });
+
+        assert_eq!(app.jobs.len(), 1);
+        assert_eq!(
+            app.jobs[0].liveness_error.as_deref(),
+            Some("status probe timed out")
+        );
+        assert_eq!(app.jobs_unreachable, 2);
+        assert_eq!(app.jobs_retention_warnings, ["edge"]);
+        assert!(!app.load_errors.contains_key(&View::Jobs));
+    }
+
+    #[test]
+    fn successful_jobs_refresh_replaces_rows_counts_and_warnings() {
+        let mut app = App::new(Vec::new());
+        app.absorb_jobs_with_diagnostics(JobListing {
+            listing: Listing {
+                rows: vec![job("old")],
+                unreachable: 3,
+            },
+            retention_warnings: vec!["edge".to_owned()],
+        });
+        app.load_failed(View::Jobs, "temporary read failure");
+
+        app.absorb_jobs_with_diagnostics(JobListing {
+            listing: Listing {
+                rows: vec![job("new")],
+                unreachable: 1,
+            },
+            retention_warnings: Vec::new(),
+        });
+
+        assert_eq!(
+            app.jobs
+                .iter()
+                .map(|row| row.id.as_str())
+                .collect::<Vec<_>>(),
+            ["new"]
+        );
+        assert_eq!(app.jobs_unreachable, 1);
+        assert!(app.jobs_retention_warnings.is_empty());
+        assert!(!app.load_errors.contains_key(&View::Jobs));
+    }
+
+    #[test]
+    fn legacy_jobs_absorption_clears_retention_warnings() {
+        let mut app = App::new(Vec::new());
+        app.absorb_jobs_with_diagnostics(JobListing {
+            listing: Listing::complete(vec![job("old")]),
+            retention_warnings: vec!["edge".to_owned()],
+        });
+
+        app.absorb_jobs(vec![job("plain")]);
+        assert!(app.jobs_retention_warnings.is_empty());
+
+        app.absorb_jobs_with_diagnostics(JobListing {
+            listing: Listing::complete(vec![job("old")]),
+            retention_warnings: vec!["edge".to_owned()],
+        });
+        app.absorb_jobs_listing(Listing {
+            rows: vec![job("listed")],
+            unreachable: 4,
+        });
+        assert!(app.jobs_retention_warnings.is_empty());
+        assert_eq!(app.jobs_unreachable, 4);
+    }
+
+    #[test]
+    fn failed_jobs_refresh_keeps_last_result_and_marks_it_stale_by_load_error() {
+        let mut app = App::new(Vec::new());
+        app.absorb_jobs_with_diagnostics(JobListing {
+            listing: Listing {
+                rows: vec![job("retained")],
+                unreachable: 2,
+            },
+            retention_warnings: vec!["edge".to_owned()],
+        });
+
+        app.load_failed(View::Jobs, "jobs service unavailable");
+
+        assert_eq!(
+            app.jobs
+                .iter()
+                .map(|row| row.id.as_str())
+                .collect::<Vec<_>>(),
+            ["retained"]
+        );
+        assert_eq!(app.jobs_unreachable, 2);
+        assert_eq!(app.jobs_retention_warnings, ["edge"]);
+        assert_eq!(
+            app.load_errors.get(&View::Jobs).map(String::as_str),
+            Some("jobs service unavailable")
+        );
+    }
+
+    #[test]
+    fn jobs_diagnostic_absorption_preserves_input_and_in_range_cursor() {
+        let mut app = App::new(Vec::new());
+        app.view = View::Jobs;
+        app.job_cursor = 1;
+        app.input = Some(Input {
+            kind: InputKind::Filter,
+            buffer: "sd-".to_owned(),
+        });
+        let input = app.input.clone();
+
+        app.absorb_jobs_with_diagnostics(JobListing {
+            listing: Listing::complete(vec![job("sd-a"), job("sd-b"), job("sd-c")]),
+            retention_warnings: Vec::new(),
+        });
+
+        assert_eq!(app.input, input);
+        assert_eq!(app.job_cursor, 1);
     }
 
     #[test]
@@ -6165,7 +6401,8 @@ mod tests {
     #[test]
     fn a_typed_plan_keeps_its_canonical_request_until_y_is_executed() {
         let mut app = app();
-        let request = SubmitRequest::text("name = 'sweep'", "submit-1");
+        let mut request = SubmitRequest::text("name = 'sweep'", "submit-1");
+        request.run_id = Some("d".repeat(64));
         app.set_pending_plan(PendingPlan::Submit(request.clone()));
         app.show_confirmation(
             "submit sweep\nhosts: edge\nconfirm".to_owned(),
@@ -6327,22 +6564,18 @@ mod tests {
         assert!(app.status.contains("allowlist"), "{}", app.status);
     }
 
-    /// A `:` line and its CLI twin reach the same seam method.
-    ///
-    /// On the parsed argv rather than on a fleet, which is what makes it a test
-    /// at all. The point of `:` is that the cockpit supports every use case
-    /// without a screen per verb — which is only true if the verbs mean the
-    /// same thing here as they do at a shell prompt.
+    fn parse_command_line(line: &str) -> Result<Effect, String> {
+        App::parse_command(
+            &line
+                .split_whitespace()
+                .map(ToOwned::to_owned)
+                .collect::<Vec<_>>(),
+        )
+    }
+
     #[test]
-    fn the_command_line_reaches_the_same_seam_the_cli_verb_does() {
-        let parse = |line: &str| {
-            App::parse_command(
-                &line
-                    .split_whitespace()
-                    .map(ToOwned::to_owned)
-                    .collect::<Vec<_>>(),
-            )
-        };
+    fn run_command_line_preserves_cli_argv_fields() {
+        let parse = parse_command_line;
 
         assert_eq!(
             parse("run --on @work -- uptime").unwrap(),
@@ -6382,6 +6615,17 @@ mod tests {
                 env: Vec::new(),
             }
         );
+    }
+
+    /// A `:` line and its CLI twin reach the same seam method.
+    ///
+    /// On the parsed argv rather than on a fleet, which is what makes it a test
+    /// at all. The point of `:` is that the cockpit supports every use case
+    /// without a screen per verb — which is only true if the verbs mean the
+    /// same thing here as they do at a shell prompt.
+    #[test]
+    fn the_command_line_reaches_the_same_seam_the_cli_verb_does() {
+        let parse = parse_command_line;
         assert_eq!(parse("status").unwrap(), Effect::RefreshFleet);
         assert_eq!(parse("jobs").unwrap(), Effect::RefreshJobs);
         assert_eq!(
@@ -6403,6 +6647,7 @@ mod tests {
             parse("resume sweep").unwrap(),
             Effect::Resume {
                 manifest: "sweep".to_owned(),
+                run_id: None,
                 on: None,
             }
         );
@@ -6410,7 +6655,25 @@ mod tests {
             parse("resume sweep --on @work").unwrap(),
             Effect::Resume {
                 manifest: "sweep".to_owned(),
+                run_id: None,
                 on: Some("@work".to_owned()),
+            }
+        );
+        let run_id = "0123456789abcdef".repeat(4);
+        assert_eq!(
+            parse(&format!("resume sweep --run-id {run_id} --on @work")).unwrap(),
+            Effect::Resume {
+                manifest: "sweep".to_owned(),
+                run_id: Some(run_id.clone()),
+                on: Some("@work".to_owned()),
+            }
+        );
+        assert_eq!(
+            parse(&format!("resume --run-id {run_id} sweep")).unwrap(),
+            Effect::Resume {
+                manifest: "sweep".to_owned(),
+                run_id: Some(run_id),
+                on: None,
             }
         );
 
@@ -6437,6 +6700,12 @@ mod tests {
             parse("resume sweep --on").is_err(),
             "missing narrowing value"
         );
+        assert!(parse("resume sweep --run-id").is_err(), "missing run id");
+        assert!(
+            parse("resume sweep --run-id first --run-id second").is_err(),
+            "duplicate run id"
+        );
+        assert!(parse("jobs --run-id x").is_err(), "unsupported selector");
         assert!(parse("resume sweep --on @work --unknown").is_err());
     }
 
@@ -6728,8 +6997,10 @@ mod tests {
     fn jobs_watch_key_plans_the_selected_gang_and_keeps_its_target() {
         let mut app = app();
         app.view = View::Jobs;
+        let run_id = "5".repeat(64);
         let mut selected = job("gang-rank-0");
         selected.gang = Some("study-42".to_owned());
+        selected.run_id = Some(run_id.clone());
         let other = job("other-rank-0");
         app.absorb_jobs(vec![selected, other]);
 
@@ -6738,6 +7009,7 @@ mod tests {
             effect,
             Effect::WatchGangStart {
                 gang_id: "study-42".to_owned(),
+                run_id: Some(run_id.clone()),
                 on: "@all".to_owned(),
                 plan: true,
             }
@@ -6746,7 +7018,7 @@ mod tests {
         // The confirmation owns the exact target. A cursor move while the
         // plan is on screen cannot retarget it to another gang.
         app.show_confirmation(
-            "watch gang study-42".to_owned(),
+            format!("watch gang study-42 run {run_id}"),
             effect.clone(),
             Some("watch-plan".to_owned()),
             Some(42),
@@ -6771,6 +7043,7 @@ mod tests {
         app.watch_operation = Some("watch-1".to_owned());
         app.watch_kind = Some(WatchKind::Gang);
         app.watch_gang_id = Some("study-a".to_owned());
+        app.watch_run_id = None;
         app.watch_lifecycle = Some(WatchLifecycle::Running);
 
         assert_eq!(app.on_key(Key::Char('w')), Effect::WatchStop);
@@ -6783,6 +7056,43 @@ mod tests {
             app.on_key(Key::Char('w')),
             Effect::WatchGangStart { .. }
         ));
+    }
+
+    #[test]
+    fn jobs_watch_key_does_not_stop_a_different_run_of_the_same_gang() {
+        let mut app = app();
+        app.view = View::Jobs;
+        let mut selected = job("gang-rank-0");
+        selected.gang = Some("study-a".to_owned());
+        selected.run_id = Some("a".repeat(64));
+        app.absorb_jobs(vec![selected]);
+        app.watch_operation = Some("watch-1".to_owned());
+        app.watch_kind = Some(WatchKind::Gang);
+        app.watch_gang_id = Some("study-a".to_owned());
+        app.watch_run_id = Some("b".repeat(64));
+        app.watch_lifecycle = Some(WatchLifecycle::Running);
+
+        assert_eq!(app.on_key(Key::Char('w')), Effect::None);
+        assert!(app.status.contains("another watch"), "{}", app.status);
+    }
+
+    #[test]
+    fn jobs_watch_key_keeps_name_only_selection_for_legacy_rows() {
+        let mut app = app();
+        app.view = View::Jobs;
+        let mut selected = job("legacy-rank-0");
+        selected.gang = Some("study-legacy".to_owned());
+        app.absorb_jobs(vec![selected]);
+
+        assert_eq!(
+            app.on_key(Key::Char('w')),
+            Effect::WatchGangStart {
+                gang_id: "study-legacy".to_owned(),
+                run_id: None,
+                on: "@all".to_owned(),
+                plan: true,
+            }
+        );
     }
 
     #[test]
@@ -6801,20 +7111,45 @@ mod tests {
         assert_eq!(app.on_key(Key::Char('R')), Effect::None);
         assert!(app.status.contains("manifest"), "{}", app.status);
 
+        let run_id = "a".repeat(64);
         let mut with = job("sd-d");
         with.manifest = Some("sweep".to_owned());
+        with.run_id = Some(run_id.clone());
         app.absorb_jobs(vec![with]);
         assert_eq!(app.on_key(Key::Char('R')), Effect::None);
-        let Overlay::Confirm { then, .. } = app.overlay.clone() else {
+        let Overlay::Confirm { plan, then } = app.overlay.clone() else {
             panic!("resume should ask first, overlay was {:?}", app.overlay);
         };
+        assert!(plan.contains(&run_id), "{plan}");
         assert_eq!(
             *then,
             Effect::Resume {
                 manifest: "sweep".to_owned(),
+                run_id: Some(run_id),
                 on: None,
             }
         );
+    }
+
+    #[test]
+    fn jobs_resume_key_refuses_legacy_selection_with_same_name_coordinated_run() {
+        let mut app = app();
+        app.view = View::Jobs;
+        let mut legacy = job("legacy-job");
+        legacy.manifest = Some("sweep".to_owned());
+        let mut coordinated = job("coordinated-job");
+        coordinated.manifest = Some("sweep".to_owned());
+        coordinated.run_id = Some("b".repeat(64));
+        app.absorb_jobs(vec![legacy, coordinated]);
+
+        assert_eq!(
+            app.selected_job().map(|row| row.id.as_str()),
+            Some("legacy-job")
+        );
+        assert_eq!(app.on_key(Key::Char('R')), Effect::None);
+        assert!(!matches!(app.overlay, Overlay::Confirm { .. }));
+        assert!(app.status.contains("coordinated run ID"), "{}", app.status);
+        assert!(app.status.contains("explicitly"), "{}", app.status);
     }
 
     /// The default submit token changes between cockpits and not within one.
@@ -7207,6 +7542,7 @@ mod tests {
         let mut app = App::new(Vec::new());
         let detail = JobDetail {
             id: "sd-01JTESTTESTTESTTESTTESTTJA".to_owned(),
+            run_id: Some("c".repeat(64)),
             host: "h1".to_owned(),
             status: "killed".to_owned(),
             events: vec![
@@ -7224,6 +7560,7 @@ mod tests {
         // The facts first, then the journal as a labelled section: the status
         // row is untouched by anything the journal says.
         assert_eq!(body[1], "status      killed");
+        assert_eq!(body[4], format!("run ID      {}", "c".repeat(64)));
         let start = body
             .iter()
             .position(|row| row.starts_with("events"))

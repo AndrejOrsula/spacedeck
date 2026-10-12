@@ -615,6 +615,8 @@ struct SubmitBody {
     /// Required, as on the MCP face: a retry after a timeout is the ordinary
     /// case, and without a token the retry places the work twice.
     idempotency_token: String,
+    /// Run ID echoed from a pending coordinated submit plan.
+    run_id: Option<String>,
     hosts: Option<String>,
     #[serde(alias = "plan_only")]
     plan: Option<bool>,
@@ -626,6 +628,8 @@ struct SubmitBody {
 #[serde(deny_unknown_fields)]
 struct ResumeBody {
     manifest_id: String,
+    /// Selects the exact coordinated run; omission requires one catalog match.
+    run_id: Option<String>,
     hosts: Option<String>,
     plan: Option<bool>,
     plan_token: Option<String>,
@@ -1497,6 +1501,7 @@ async fn capabilities(
             safe_plan_summaries: true,
             typed_mutations: true,
             interactive_watches: true,
+            coordinated_runs: true,
         },
     })
     .into_response()
@@ -1653,12 +1658,14 @@ async fn jobs(
     // an operator who drives the fleet from the cockpit collected nothing
     // before, and every job directory holds the mode-0600 `env` file the
     // retention window is what bounds.
-    let listing = spacedeck::listing::list_jobs(
+    let listing = spacedeck::listing::list_jobs_with_run_authority(
         &client,
         &hosts,
         scope,
         api.deck.config().defaults.max_concurrent.max(1),
         spacedeck::listing::Retention::Days(api.deck.config().defaults.job_retention_days),
+        api.deck.config().token_authority.as_ref(),
+        api.deck.inventory().hosts(),
     )
     .await;
     let unreachable = listing.unreachable;
@@ -1681,6 +1688,9 @@ async fn jobs(
             });
             if let Some(error) = &row.liveness_error {
                 body["liveness_error"] = json!(error);
+            }
+            if let Some(run_id) = &row.run_id {
+                body["run_id"] = json!(run_id.as_str());
             }
             body
         })
@@ -2383,6 +2393,7 @@ async fn submit(
         manifest: body.manifest,
         drain: body.drain,
         idempotency_token: body.idempotency_token,
+        run_id: body.run_id,
         hosts: body.hosts,
         plan: body.plan,
         plan_token: body.plan_token,
@@ -2401,11 +2412,12 @@ async fn resume(
     }
     let args = crate::requests::ResumeArgs {
         manifest_id: body.manifest_id,
+        run_id: body.run_id,
         hosts: body.hosts,
         plan: body.plan,
         plan_token: body.plan_token,
     };
-    served(&api, "resume", api.deck.resume_operation(args)).await
+    Box::pin(served(&api, "resume", api.deck.resume_operation(args))).await
 }
 
 /// Execute a named sync profile, or plan it.
@@ -3767,6 +3779,22 @@ mod tests {
         assert_unknown_field_is_rejected::<ResumeBody>(serde_json::json!({
             "manifest_id": "manifest"
         }));
+        let run_id = "a".repeat(64);
+        let selected = serde_json::from_value::<ResumeBody>(serde_json::json!({
+            "manifest_id": "manifest",
+            "run_id": run_id
+        }))
+        .expect("resume accepts an optional run selector");
+        assert_eq!(selected.run_id.as_deref(), Some(run_id.as_str()));
+        let submit_run_id = "b".repeat(64);
+        let submit = serde_json::from_value::<SubmitBody>(serde_json::json!({
+            "manifest": "[manifest]\\nname = 'sweep'\\n",
+            "idempotency_token": "retry-token",
+            "run_id": submit_run_id,
+            "plan_token": "approval"
+        }))
+        .expect("submit confirmation accepts its planned run identity");
+        assert_eq!(submit.run_id.as_deref(), Some(submit_run_id.as_str()));
         assert_unknown_field_is_rejected::<SyncBody>(serde_json::json!({
             "profile": "profile"
         }));

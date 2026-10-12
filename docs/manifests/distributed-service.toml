@@ -13,7 +13,7 @@ on_worker_exit = "kill"
 
 [job]
 
-env = { NCCL_SOCKET_IFNAME = "eth0", UCX_NET_DEVICES = "eth0" }
+env = { MODEL = "your-model-id-or-container-path", NCCL_SOCKET_IFNAME = "eth0", UCX_NET_DEVICES = "eth0" }
 command = ["docker", "run", "--rm", "--gpus", "all", "--network", "host", "--ipc", "host",
            "-e", "NCCL_SOCKET_IFNAME", "-e", "UCX_NET_DEVICES",
            "nvcr.io/nvidia/vllm:pinned-by-you", "ray", "start", "--block", "--address", "{coord}"]
@@ -21,6 +21,6 @@ command = ["docker", "run", "--rm", "--gpus", "all", "--network", "host", "--ipc
 [rank.0]
 
 command = ["docker", "run", "--rm", "--gpus", "all", "--network", "host", "--ipc", "host",
-           "-e", "NCCL_SOCKET_IFNAME", "-e", "UCX_NET_DEVICES",
+           "-e", "NCCL_SOCKET_IFNAME", "-e", "UCX_NET_DEVICES", "-e", "MODEL",
            "nvcr.io/nvidia/vllm:pinned-by-you", "sh", "-c",
-           "ray start --head --port={coord_port} && vllm serve $MODEL --tensor-parallel-size {world_size} --distributed-executor-backend ray --host 0.0.0.0 --port 8000"]
+           "ray start --head --port={coord_port} && vllm serve \"$MODEL\" --tensor-parallel-size {world_size} --distributed-executor-backend ray --host 0.0.0.0 --port 8000"]

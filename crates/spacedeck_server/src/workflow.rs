@@ -406,6 +406,7 @@ pub async fn submit(
         env: environment,
         tag: Some(format!("workflow:{}", args.stage)),
         manifest_id: None,
+        run_id: None,
         gang_id: None,
         rank: None,
         axes: std::collections::BTreeMap::new(),

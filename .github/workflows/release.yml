@@ -27,8 +27,8 @@ permissions:
 env:
   MSRV: "1.90"
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-  # Native and WASM commands use the checked-out workspace target.  The build
-  # job gives each cross target its own runner-temp directory below.
+  # Native and WASM commands use the checked-out workspace target. Each build
+  # matrix target has a private cross-output directory below its job root.
   CARGO_TARGET_DIR: target
   CARGO_TERM_COLOR: always
 
@@ -42,6 +42,25 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: ./.github/actions/ci-environment
+
+      - name: verify private Node for release verification
+        run: |
+          set -euo pipefail
+          test "$SPACEDECK_CI_TOOLS" = "$SPACEDECK_CI_ROOT/tools"
+          node_path="$SPACEDECK_CI_TOOLS/bin/node"
+          test "$SPACEDECK_VERIFY_NODE" = "$node_path"
+          test -f "$node_path"
+          test -x "$node_path"
+          test ! -L "$node_path"
+          test "$(command -v node)" = "$node_path"
+          node_version="$("$node_path" --version)"
+          case "$node_version" in
+            v24.*) ;;
+            *) echo "Expected Node 24 at $node_path, found $node_version" >&2; exit 1 ;;
+          esac
+          printf 'Private Node: %s (%s)\n' "$node_path" "$node_version"
+
       - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master @ 2026-09-03
         with:
           toolchain: ${{ env.MSRV }}
@@ -51,6 +70,7 @@ jobs:
       - name: verify release version before validation or build
         run: |
           set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           version="${RELEASE_TAG#v}"
           cargo metadata --locked --offline --no-deps --format-version 1 |
             python3 .github/scripts/check-release-version.py --version "$version"
@@ -77,6 +97,27 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: ./.github/actions/ci-environment
+        with:
+          suffix: ${{ matrix.target }}
+
+      - name: verify private Node for release verification
+        run: |
+          set -euo pipefail
+          test "$SPACEDECK_CI_TOOLS" = "$SPACEDECK_CI_ROOT/tools"
+          node_path="$SPACEDECK_CI_TOOLS/bin/node"
+          test "$SPACEDECK_VERIFY_NODE" = "$node_path"
+          test -f "$node_path"
+          test -x "$node_path"
+          test ! -L "$node_path"
+          test "$(command -v node)" = "$node_path"
+          node_version="$("$node_path" --version)"
+          case "$node_version" in
+            v24.*) ;;
+            *) echo "Expected Node 24 at $node_path, found $node_version" >&2; exit 1 ;;
+          esac
+          printf 'Private Node: %s (%s)\n' "$node_path" "$node_version"
+
       - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master @ 2026-09-03
         with:
           toolchain: ${{ env.MSRV }}
@@ -90,7 +131,7 @@ jobs:
         run: |
           set -euo pipefail
           expected=0.2.5
-          tool_root="${RUNNER_TEMP:-$PWD/target}/spacedeck-tools"
+          tool_root="$SPACEDECK_CI_TOOLS"
           mkdir -p "$tool_root/bin"
           if "$tool_root/bin/cross" --version 2>/dev/null | awk 'NR == 1 { print; exit }' | grep -Fqx "cross $expected"; then
             echo "cross $expected"
@@ -110,23 +151,19 @@ jobs:
         # Neither is present in cross's pinned image, so override host-only
         # build settings at the command boundary.  The target linker comes
         # from the image's target environment.
-        env:
-          # Keep cross output separate from the native/WASM workspace target
-          # and from the other matrix target's host build-script cache.
-          CROSS_TARGET_DIR: ${{ runner.temp }}/spacedeck-cross/${{ matrix.target }}
         run: >-
           cross build --config 'build.rustc-wrapper=""'
           --config 'target.x86_64-unknown-linux-gnu.linker="cc"'
           --config 'target.x86_64-unknown-linux-gnu.rustflags=[]'
           --release --locked -p spacedeck_cli --target ${{ matrix.target }}
-          --target-dir "$CROSS_TARGET_DIR"
+          --target-dir "$SPACEDECK_CI_ROOT/cross/${{ matrix.target }}"
 
       - name: package and verify the rehearsal artifact
         env:
           TARGET: ${{ matrix.target }}
-          CROSS_TARGET_DIR: ${{ runner.temp }}/spacedeck-cross/${{ matrix.target }}
         run: |
           set -euo pipefail
+          CROSS_TARGET_DIR="$SPACEDECK_CI_ROOT/cross/$TARGET"
           version="${RELEASE_TAG#v}"
           if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
             echo "invalid release version: $version" >&2
@@ -134,6 +171,7 @@ jobs:
           fi
           staging="spacedeck-${version}-${TARGET}"
           archive="${staging}.tar.gz"
+          umask 022
           test -x "$CROSS_TARGET_DIR/${TARGET}/release/spacedeck"
           test -s cockpit/cockpit.js
           test -s cockpit/cockpit_bg.wasm
@@ -145,6 +183,7 @@ jobs:
           mkdir "$staging"
           cp "$CROSS_TARGET_DIR/${TARGET}/release/spacedeck" "$staging/"
           revision="$(git rev-parse HEAD)"
+          test "$revision" = "$GITHUB_SHA"
           repository="$(
             cargo metadata --locked --offline --no-deps --format-version 1 |
               python3 -c 'import json, sys; metadata = json.load(sys.stdin); members = set(metadata["workspace_members"]); packages = [p for p in metadata["packages"] if p["id"] in members and p["name"] == "spacedeck_cli"]; assert len(packages) == 1; print(packages[0]["repository"])'
@@ -154,29 +193,32 @@ jobs:
           cp LICENSE-APACHE LICENSE-MIT "$staging/"
           cp "$webpki_license" "$staging/LICENSE-CDLA-Permissive-2.0"
           cp -r cockpit "$staging/cockpit"
+          chmod 755 "$staging" "$staging/cockpit" "$staging/spacedeck"
+          chmod 644 "$staging/README.md" "$staging/CHANGELOG.md" \
+            "$staging/LICENSE-APACHE" "$staging/LICENSE-MIT" \
+            "$staging/LICENSE-CDLA-Permissive-2.0" \
+            "$staging/cockpit/cockpit.js" "$staging/cockpit/cockpit_bg.wasm"
           tar czf "$archive" "$staging"
           sha256sum "$archive" > "${archive}.sha256"
 
-          sha256sum --check --strict "${archive}.sha256"
-          contents="$(mktemp)"
-          trap 'rm -f -- "$contents"' EXIT
-          tar -tzf "$archive" > "$contents"
-          for path in "$staging/spacedeck" "$staging/README.md" "$staging/CHANGELOG.md" \
-            "$staging/LICENSE-APACHE" "$staging/LICENSE-MIT" \
-            "$staging/LICENSE-CDLA-Permissive-2.0" "$staging/cockpit/cockpit.js" \
-            "$staging/cockpit/cockpit_bg.wasm"; do
-            grep -Fqx "$path" "$contents"
-          done
-          test "$(wc -l < "${archive}.sha256")" -eq 1
-          echo "verified $archive"
+          native=()
+          if [[ "$TARGET" == x86_64-unknown-linux-musl ]]; then
+            native=(--run-native)
+          fi
+          python3 -B .github/scripts/verify-release.py \
+            --archive "$archive" --checksum "${archive}.sha256" \
+            --target "$TARGET" --repository "$repository" \
+            --revision "$revision" --version "$version" \
+            --evidence "${staging}.verification.json" "${native[@]}"
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: ${{ matrix.target }}
           if-no-files-found: error
           path: |
             spacedeck-*.tar.gz
             spacedeck-*.tar.gz.sha256
+            spacedeck-*.verification.json
 
   publish:
     needs: build
@@ -193,7 +235,9 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: ./.github/actions/ci-environment
+
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           path: artifacts
           merge-multiple: true
@@ -229,4 +273,4 @@ jobs:
             exit 1
           fi
           gh release create "$GITHUB_REF_NAME" --draft --title "$GITHUB_REF_NAME" \
-            --notes-file "$notes" artifacts/*
+            --notes-file "$notes" artifacts/*.tar.gz artifacts/*.tar.gz.sha256

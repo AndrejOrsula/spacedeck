@@ -36,9 +36,9 @@ two sides settled on, and the extension identifiers it listed under
 `capabilities.extensions`, sorted — under a `client` key, absent on records
 from the other faces. That is how "does the user's client support
 `io.modelcontextprotocol/tasks`" is answered from `spacedeck history --json`
-rather than from a vendor's announcement, and it is the measurement the
-long-running-task shapes wait on. A client that
-declares no extension has no `extensions` key.
+rather than from a vendor's announcement. These declarations record client
+capabilities; they do not enable task or elicitation support in spacedeck.
+A client that declares no extension has no `extensions` key.
 
 The record also carries what the client declared it can be *asked* to do, as a
 sorted `capabilities` list beside `extensions`: `elicitation`,
@@ -98,7 +98,7 @@ Every refusal carries a `code` from `errors.md`. An argument that does not deser
 | [`plans_list`](#plans_list) | read-only | The plan tokens this fleet has minted and not yet consumed. |
 | [`plans_revoke`](#plans_revoke) | mutating | Withdraw a plan token before it is used or expires. |
 | [`replay`](#replay) | mutating | Run an earlier record again, exactly as it ran. |
-| [`resume`](#resume) | mutating | Re-adopt a stored manifest and place matrix work that is left. |
+| [`resume`](#resume) | mutating | Re-adopt a coordinated run and place what is left. |
 | [`run`](#run) | mutating | Run one command across a host set and fold identical answers together. |
 | [`submit`](#submit) | mutating | Queue a manifest's jobs onto the fleet. |
 | [`sync`](#sync) | mutating | Execute a named sync profile. |
@@ -163,6 +163,7 @@ Answers one of these shapes:
 | `liveness_errors` | `array of object` | Liveness diagnostics found while preparing a resume plan. Absent for ordinary plans and when every retained job had definite liveness. |
 | `next_step` | `string` | What to do with the token. |
 | `plan_token` | `string` | The one-shot token that authorises the same call again. |
+| `run_id` | `string` | Coordinated run identity to echo when confirming a submit plan. |
 | `summary` | `string` | Safe human-readable operation preview; sync includes per-host transfer lines. |
 
 | Field | Type | What it holds |
@@ -225,6 +226,7 @@ Answers one of these shapes:
 | `liveness_errors` | `array of object` | Liveness diagnostics found while preparing a resume plan. Absent for ordinary plans and when every retained job had definite liveness. |
 | `next_step` | `string` | What to do with the token. |
 | `plan_token` | `string` | The one-shot token that authorises the same call again. |
+| `run_id` | `string` | Coordinated run identity to echo when confirming a submit plan. |
 | `summary` | `string` | Safe human-readable operation preview; sync includes per-host transfer lines. |
 
 | Field | Type | What it holds |
@@ -364,6 +366,7 @@ Answers one of these shapes:
 | `liveness_errors` | `array of object` | Liveness diagnostics found while preparing a resume plan. Absent for ordinary plans and when every retained job had definite liveness. |
 | `next_step` | `string` | What to do with the token. |
 | `plan_token` | `string` | The one-shot token that authorises the same call again. |
+| `run_id` | `string` | Coordinated run identity to echo when confirming a submit plan. |
 | `summary` | `string` | Safe human-readable operation preview; sync includes per-host transfer lines. |
 
 | Field | Type | What it holds |
@@ -620,6 +623,7 @@ something else.
 | `plan` | `boolean` | no | Preview and mint a confirmation token without replaying the record. |
 | `plan_token` | `string` | no | A token from a previous call's plan. |
 | `record_id` | `string` | yes | The record's id, or enough of its start to name one record. |
+| `run_id` | `string` | no | Run ID returned by a pending replayed-submit plan. |
 
 Answers:
 
@@ -633,28 +637,24 @@ Answers:
 | `liveness_errors` | `array of object` | Liveness diagnostics found while preparing a resume plan. Absent for ordinary plans and when every retained job had definite liveness. |
 | `next_step` | `string` | What to do with the token. |
 | `plan_token` | `string` | The one-shot token that authorises the same call again. |
+| `run_id` | `string` | Coordinated run identity to echo when confirming a submit plan. |
 | `summary` | `string` | Safe human-readable operation preview; sync includes per-host transfer lines. |
 
 ### `resume`
 
-Re-adopt a stored manifest and place matrix work that is left.
-The whole point, reachable from an agent: the manifest's text and
-every job it produced live on the targets, so this works from a process
-that has never seen the file. An agent whose session ended mid-drain had
-no way back before this — the jobs kept running, and nothing would ever
-place the rest of the queue.
-It places what fits and returns, rather than draining to completion. A
-tool call that blocked for the length of a sweep is not a tool an agent
-can use; poll `job_status`, and call this again for the rest. A partial
-gang restart is refused because its original admission and peer world
-must remain fixed.
+Re-adopt a coordinated run and place what is left. Optional `run_id`
+selects one exact submission when the manifest name has multiple runs;
+omission succeeds only for one catalog match. Legacy state is readable
+but cannot authorize placement. A partial gang restart remains refused
+because its original admission and peer world must remain fixed.
 
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
-| `hosts` | `string` | no | Host-set expression narrowing a matrix resume: the rest is placed only on hosts in both this set and each job's own `on`, never outside it. Also where the manifest is searched for without a token authority; defaults to `@all`. Hosts it leaves out are still read, and one that does not answer is named in `unread_excluded` rather than refused. |
+| `hosts` | `string` | no | Host-set expression narrowing a matrix resume: the rest is placed only on hosts in both this set and each job's own `on`, never outside it. Unanswered excluded hosts are reported in `unread_excluded`, but that does not free uncertain permits or authorize replacements. Missing records for submitted permits can still refuse resume. |
 | `manifest_id` | `string` | yes | The manifest's name, as its `[manifest] name` gives it. |
 | `plan` | `boolean` | no | Report what is left and place nothing. |
 | `plan_token` | `string` | no | A token from a previous `resume` answer, to confirm it. |
+| `run_id` | `string` | no | Select one coordinated run when the manifest name has multiple runs. Omit only when the authority catalog contains exactly one run. |
 
 Answers:
 
@@ -668,6 +668,7 @@ Answers:
 | `liveness_errors` | `array of object` | Liveness diagnostics found while preparing a resume plan. Absent for ordinary plans and when every retained job had definite liveness. |
 | `next_step` | `string` | What to do with the token. |
 | `plan_token` | `string` | The one-shot token that authorises the same call again. |
+| `run_id` | `string` | Coordinated run identity to echo when confirming a submit plan. |
 | `summary` | `string` | Safe human-readable operation preview; sync includes per-host transfer lines. |
 
 ### `run`
@@ -698,6 +699,7 @@ Answers one of these shapes:
 | `liveness_errors` | `array of object` | Liveness diagnostics found while preparing a resume plan. Absent for ordinary plans and when every retained job had definite liveness. |
 | `next_step` | `string` | What to do with the token. |
 | `plan_token` | `string` | The one-shot token that authorises the same call again. |
+| `run_id` | `string` | Coordinated run identity to echo when confirming a submit plan. |
 | `summary` | `string` | Safe human-readable operation preview; sync includes per-host transfer lines. |
 
 | Field | Type | What it holds |
@@ -722,6 +724,7 @@ retry launches a second copy of work that is already running.
 | `manifest` | `string` | yes | The manifest, as inline TOML. |
 | `plan` | `boolean` | no | Preview and mint a confirmation token without storing or launching the manifest. |
 | `plan_token` | `string` | no | A token from a previous call's plan. |
+| `run_id` | `string` | no | Run ID returned by a pending submit plan, required when confirming it. A caller cannot choose the identity on an initial submit. |
 
 Answers:
 
@@ -735,6 +738,7 @@ Answers:
 | `liveness_errors` | `array of object` | Liveness diagnostics found while preparing a resume plan. Absent for ordinary plans and when every retained job had definite liveness. |
 | `next_step` | `string` | What to do with the token. |
 | `plan_token` | `string` | The one-shot token that authorises the same call again. |
+| `run_id` | `string` | Coordinated run identity to echo when confirming a submit plan. |
 | `summary` | `string` | Safe human-readable operation preview; sync includes per-host transfer lines. |
 
 ### `sync`
@@ -760,6 +764,7 @@ Answers one of these shapes:
 | `liveness_errors` | `array of object` | Liveness diagnostics found while preparing a resume plan. Absent for ordinary plans and when every retained job had definite liveness. |
 | `next_step` | `string` | What to do with the token. |
 | `plan_token` | `string` | The one-shot token that authorises the same call again. |
+| `run_id` | `string` | Coordinated run identity to echo when confirming a submit plan. |
 | `summary` | `string` | Safe human-readable operation preview; sync includes per-host transfer lines. |
 
 | Field | Type | What it holds |
@@ -821,6 +826,7 @@ Answers one of these shapes:
 | `liveness_errors` | `array of object` | Liveness diagnostics found while preparing a resume plan. Absent for ordinary plans and when every retained job had definite liveness. |
 | `next_step` | `string` | What to do with the token. |
 | `plan_token` | `string` | The one-shot token that authorises the same call again. |
+| `run_id` | `string` | Coordinated run identity to echo when confirming a submit plan. |
 | `summary` | `string` | Safe human-readable operation preview; sync includes per-host transfer lines. |
 
 | Field | Type | What it holds |
@@ -874,6 +880,7 @@ Start an owned, bounded sync or gang watch.
 | `plan` | `boolean` | no | Explicit plan-only request. |
 | `plan_token` | `string` | no | One-shot approval token. |
 | `profile` | `string` | no | Configured push profile for a sync watch. |
+| `run_id` | `string` | no | Optional coordinated run selector for a gang watch. Omitted resolves a unique coordinated run, or uses legacy v1-only discovery when none exist. |
 | `snapshot` | `object` | no | Client supplied only on a confirmation round after the server's plan. |
 
 Answers one of these shapes:
@@ -888,6 +895,7 @@ Answers one of these shapes:
 | `liveness_errors` | `array of object` | Liveness diagnostics found while preparing a resume plan. Absent for ordinary plans and when every retained job had definite liveness. |
 | `next_step` | `string` | What to do with the token. |
 | `plan_token` | `string` | The one-shot token that authorises the same call again. |
+| `run_id` | `string` | Coordinated run identity to echo when confirming a submit plan. |
 | `summary` | `string` | Safe human-readable operation preview; sync includes per-host transfer lines. |
 
 | Field | Type | What it holds |
@@ -984,6 +992,7 @@ Answers one of these shapes:
 | `liveness_errors` | `array of object` | Liveness diagnostics found while preparing a resume plan. Absent for ordinary plans and when every retained job had definite liveness. |
 | `next_step` | `string` | What to do with the token. |
 | `plan_token` | `string` | The one-shot token that authorises the same call again. |
+| `run_id` | `string` | Coordinated run identity to echo when confirming a submit plan. |
 | `summary` | `string` | Safe human-readable operation preview; sync includes per-host transfer lines. |
 
 | Field | Type | What it holds |
@@ -1019,6 +1028,7 @@ Answers one of these shapes:
 | `liveness_errors` | `array of object` | Liveness diagnostics found while preparing a resume plan. Absent for ordinary plans and when every retained job had definite liveness. |
 | `next_step` | `string` | What to do with the token. |
 | `plan_token` | `string` | The one-shot token that authorises the same call again. |
+| `run_id` | `string` | Coordinated run identity to echo when confirming a submit plan. |
 | `summary` | `string` | Safe human-readable operation preview; sync includes per-host transfer lines. |
 
 | Field | Type | What it holds |
@@ -1079,6 +1089,7 @@ Answers one of these shapes:
 | `liveness_errors` | `array of object` | Liveness diagnostics found while preparing a resume plan. Absent for ordinary plans and when every retained job had definite liveness. |
 | `next_step` | `string` | What to do with the token. |
 | `plan_token` | `string` | The one-shot token that authorises the same call again. |
+| `run_id` | `string` | Coordinated run identity to echo when confirming a submit plan. |
 | `summary` | `string` | Safe human-readable operation preview; sync includes per-host transfer lines. |
 
 | Field | Type | What it holds |

@@ -266,7 +266,7 @@ enum Answer {
         /// The trend series per host, read after the sweep.
         crate::ops::Trends,
     ),
-    Jobs(Result<Listing<JobRow>, ops::OpsError>),
+    Jobs(Result<crate::ops::JobListing, ops::OpsError>),
     Sessions(Result<Listing<ops::SessionRow>, ops::OpsError>),
     Logs {
         job: String,
@@ -298,7 +298,7 @@ enum Answer {
     },
     Cancel {
         result: Result<crate::ops::CancelAnswer, ops::OpsError>,
-        jobs: Option<Listing<JobRow>>,
+        jobs: Option<Result<crate::ops::JobListing, ops::OpsError>>,
     },
     Ping(Result<String, ops::OpsError>),
     FreeSlots(Result<std::collections::BTreeMap<String, ops::CapacityRow>, ops::OpsError>),
@@ -516,7 +516,8 @@ fn start_sweep<'a>(app: &mut App, ops: &'a dyn FleetOps, repeek: bool) -> Option
         }
         View::Jobs => {
             let all = app.jobs_all;
-            let future = Box::pin(async move { Answer::Jobs(ops.jobs(all).await) });
+            let future =
+                Box::pin(async move { Answer::Jobs(ops.jobs_with_diagnostics(all).await) });
             Some(attach_ticket(app, &Effect::RefreshJobs, future))
         }
         View::Logs if app.follow && app.log_job.is_some() => {
@@ -589,7 +590,9 @@ fn start<'a>(app: &mut App, ops: &'a dyn FleetOps, effect: Effect) -> Option<Ans
             let fleet = ops.fleet().await;
             Answer::Fleet(fleet, ops.trends().await.unwrap_or_default())
         }),
-        Effect::RefreshJobs => Box::pin(async move { Answer::Jobs(ops.jobs(all).await) }),
+        Effect::RefreshJobs => {
+            Box::pin(async move { Answer::Jobs(ops.jobs_with_diagnostics(all).await) })
+        }
         Effect::RefreshSessions => Box::pin(async move { Answer::Sessions(ops.sessions().await) }),
         Effect::FetchLogs => {
             let job = app.log_job.clone()?;
@@ -700,7 +703,7 @@ fn start<'a>(app: &mut App, ops: &'a dyn FleetOps, effect: Effect) -> Option<Ans
             Box::pin(async move {
                 let result = ops.cancel(&request).await;
                 let jobs = if matches!(&result, Ok(crate::ops::Gated::Completed(_))) {
-                    ops.jobs(all).await.ok()
+                    Some(ops.jobs_with_diagnostics(all).await)
                 } else {
                     None
                 };
@@ -763,17 +766,32 @@ fn start<'a>(app: &mut App, ops: &'a dyn FleetOps, effect: Effect) -> Option<Ans
             crate::ops::WatchSpec::Sync(crate::ops::SyncWatchSpec { profile, on }),
             plan,
         )?,
-        Effect::WatchGangStart { gang_id, on, plan } => watch_start_future(
-            app,
-            ops,
-            crate::ops::WatchSpec::Gang(crate::ops::GangWatchSpec {
-                gang_id,
-                on,
-                interval_secs: 2,
-                grace_secs: spacedeck::launch::DEFAULT_KILL_GRACE_SECS,
-            }),
+        Effect::WatchGangStart {
+            gang_id,
+            run_id,
+            on,
             plan,
-        )?,
+        } => {
+            let run_id = match run_id.map(spacedeck::run::RunId::parse).transpose() {
+                Ok(run_id) => run_id,
+                Err(error) => {
+                    app.fail(format!("invalid gang watch run identity: {error}"));
+                    return None;
+                }
+            };
+            watch_start_future(
+                app,
+                ops,
+                crate::ops::WatchSpec::Gang(crate::ops::GangWatchSpec {
+                    gang_id,
+                    run_id,
+                    on,
+                    interval_secs: 2,
+                    grace_secs: spacedeck::launch::DEFAULT_KILL_GRACE_SECS,
+                }),
+                plan,
+            )?
+        }
         Effect::WatchHeartbeat => {
             let operation_id = app.watch_operation.clone().or_else(|| {
                 app.fail("no backend watch is active");
@@ -847,6 +865,7 @@ fn start<'a>(app: &mut App, ops: &'a dyn FleetOps, effect: Effect) -> Option<Ans
                 idempotency_token: token,
                 on,
                 drain: app.submit_drain,
+                run_id: None,
                 // A modal's local confirmation is not the typed backend plan.
                 // If the operator pressed Enter without first asking for a
                 // preview, make this call the preview and keep the mutation
@@ -865,8 +884,13 @@ fn start<'a>(app: &mut App, ops: &'a dyn FleetOps, effect: Effect) -> Option<Ans
                 Answer::Submit { result }
             })
         }
-        Effect::Resume { manifest, on } => {
+        Effect::Resume {
+            manifest,
+            run_id,
+            on,
+        } => {
             let mut request = crate::ops::ResumeRequest::new(manifest);
+            request.run_id = run_id;
             request.on = on;
             if let Some(pending) = app.take_pending_resume() {
                 request = pending;
@@ -1066,55 +1090,70 @@ fn recent_manifests(history: &[ops::HistoryRow], available: Vec<String>) -> Vec<
 
 #[cfg(feature = "native")]
 fn submit_status(answer: &crate::ops::SubmitAnswer) -> String {
-    match answer {
-        crate::ops::SubmitAnswer::Already(answer) => {
+    let (status, run_id) = match answer {
+        crate::ops::SubmitAnswer::Already(answer) => (
             format!(
                 "submit {} already applied: {}",
                 answer.manifest_id, answer.note
-            )
-        }
-        crate::ops::SubmitAnswer::Placed(answer) => format!(
-            "submit {}: {} job(s), {} running, {} unplaced{}",
-            answer.manifest_id,
-            answer.total,
-            answer.running.len(),
-            answer.unplaced.len(),
-            if answer.note.is_empty() {
-                String::new()
-            } else {
-                format!(" — {}", answer.note)
-            }
+            ),
+            answer.run_id.as_deref(),
         ),
-    }
+        crate::ops::SubmitAnswer::Placed(answer) => (
+            format!(
+                "submit {}: {} job(s), {} running, {} unplaced{}",
+                answer.manifest_id,
+                answer.total,
+                answer.running.len(),
+                answer.unplaced.len(),
+                if answer.note.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {}", answer.note)
+                }
+            ),
+            answer.run_id.as_deref(),
+        ),
+    };
+    prepend_run_identity(status, run_id)
 }
 
 #[cfg(feature = "native")]
 fn resume_status(answer: &crate::ops::ResumeAnswer) -> String {
-    let status = match answer {
-        crate::ops::ResumeAnswer::Preview(answer) => format!(
-            "resume {}: {} remaining, {} already placed",
-            answer.manifest_id, answer.remaining, answer.already_placed
+    let (status, run_id, errors) = match answer {
+        crate::ops::ResumeAnswer::Preview(answer) => (
+            format!(
+                "resume {}: {} remaining, {} already placed",
+                answer.manifest_id, answer.remaining, answer.already_placed
+            ),
+            answer.run_id.as_deref(),
+            &answer.liveness_errors,
         ),
-        crate::ops::ResumeAnswer::Placed(answer) => format!(
-            "resume {}: {} remaining, {} running, {} unplaced{}",
-            answer.manifest_id,
-            answer.remaining,
-            answer.running.len(),
-            answer.unplaced.len(),
-            if answer.note.is_empty() {
-                String::new()
-            } else {
-                format!(" — {}", answer.note)
-            }
+        crate::ops::ResumeAnswer::Placed(answer) => (
+            format!(
+                "resume {}: {} remaining, {} running, {} unplaced{}",
+                answer.manifest_id,
+                answer.remaining,
+                answer.running.len(),
+                answer.unplaced.len(),
+                if answer.note.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {}", answer.note)
+                }
+            ),
+            answer.run_id.as_deref(),
+            &answer.liveness_errors,
         ),
     };
-    append_resume_liveness(
-        status,
-        match answer {
-            crate::ops::ResumeAnswer::Preview(answer) => &answer.liveness_errors,
-            crate::ops::ResumeAnswer::Placed(answer) => &answer.liveness_errors,
-        },
-    )
+    append_resume_liveness(prepend_run_identity(status, run_id), errors)
+}
+
+#[cfg(feature = "native")]
+fn prepend_run_identity(mut status: String, run_id: Option<&str>) -> String {
+    if let Some(run_id) = run_id {
+        status.insert_str(0, &format!("run-id {run_id}; "));
+    }
+    status
 }
 
 #[cfg(feature = "native")]
@@ -1224,10 +1263,10 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
         Answer::Fleet(Err(error), _) => {
             app.load_failed(View::Fleet, fresh.stale(View::Fleet, error.message));
         }
-        Answer::Jobs(Ok(listing)) => {
+        Answer::Jobs(Ok(result)) => {
             fresh.mark(View::Jobs);
-            app.status = crate::app::jobs_summary(&listing);
-            app.absorb_jobs_listing(listing);
+            app.status = crate::app::jobs_summary(&result.listing);
+            app.absorb_jobs_with_diagnostics(result);
         }
         Answer::Jobs(Err(error)) => {
             app.load_failed(View::Jobs, fresh.stale(View::Jobs, error.message));
@@ -1340,8 +1379,19 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
                     // status line does not look like a clean success.
                     app.fail(cancel_status(&answer));
                 }
-                if let Some(listing) = jobs {
-                    app.absorb_jobs(listing.rows);
+                match jobs {
+                    Some(Ok(result)) => {
+                        fresh.mark(View::Jobs);
+                        let cancel_status = app.status.clone();
+                        app.absorb_jobs_with_diagnostics(result);
+                        app.status = cancel_status;
+                    }
+                    Some(Err(error)) => {
+                        let cancel_status = app.status.clone();
+                        app.load_failed(View::Jobs, fresh.stale(View::Jobs, error.message));
+                        app.status = cancel_status;
+                    }
+                    None => {}
                 }
             }
         },
@@ -1382,6 +1432,18 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
             }) => {
                 request.plan_only = false;
                 request.plan_token = Some(plan_token.clone());
+                let run_id = request
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.run_id.as_ref())
+                    .map(|run_id| run_id.as_str().to_owned())
+                    .or_else(|| match &request.spec {
+                        crate::ops::WatchSpec::Gang(spec) => spec
+                            .run_id
+                            .as_ref()
+                            .map(|run_id| run_id.as_str().to_owned()),
+                        crate::ops::WatchSpec::Sync(_) => None,
+                    });
                 let effect = match &request.spec {
                     crate::ops::WatchSpec::Sync(spec) => Effect::WatchStart {
                         profile: spec.profile.clone(),
@@ -1390,11 +1452,18 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
                     },
                     crate::ops::WatchSpec::Gang(spec) => Effect::WatchGangStart {
                         gang_id: spec.gang_id.clone(),
+                        run_id: spec
+                            .run_id
+                            .as_ref()
+                            .map(|run_id| run_id.as_str().to_owned()),
                         on: spec.on.clone(),
                         plan: false,
                     },
                 };
                 app.set_pending_plan(crate::app::PendingPlan::Watch(request));
+                let summary = run_id.map_or(summary.clone(), |run_id| {
+                    format!("{summary}\nrun ID {run_id}")
+                });
                 app.show_confirmation(
                     format!("{summary}\n\nplan token {plan_token}\n\npress y to attach the watch"),
                     effect,
@@ -1410,6 +1479,11 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
                     .snapshot
                     .as_ref()
                     .map(|snapshot| snapshot.manifest_id.clone());
+                app.watch_run_id = started
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.run_id.as_ref())
+                    .map(|run_id| run_id.as_str().to_owned());
                 app.watch_lifecycle = Some(started.lifecycle);
                 app.watch_summary = Some(started.summary.clone());
                 app.watch_events.clear();
@@ -1423,7 +1497,15 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
                         format!("watch {}", watch_lifecycle_text(started.lifecycle)),
                     );
                 }
-                app.status = format!("watch started: {}", watch_lifecycle_text(started.lifecycle));
+                app.status = app.watch_run_id.as_ref().map_or_else(
+                    || format!("watch started: {}", watch_lifecycle_text(started.lifecycle)),
+                    |run_id| {
+                        format!(
+                            "watch started for run-id {run_id}: {}",
+                            watch_lifecycle_text(started.lifecycle)
+                        )
+                    },
+                );
             }
         },
         Answer::WatchHeartbeat(result) => match result {
@@ -1450,6 +1532,11 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
                     .snapshot
                     .as_ref()
                     .map(|snapshot| snapshot.manifest_id.clone());
+                app.watch_run_id = answer
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.run_id.as_ref())
+                    .map(|run_id| run_id.as_str().to_owned());
                 app.watch_lifecycle = Some(answer.lifecycle);
                 app.watch_events = answer.events;
                 app.watch_dropped_events = answer.dropped_events;
@@ -1463,10 +1550,13 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
                     );
                 }
                 let event = app.watch_events.last().map(|event| event.text.as_str());
-                app.status = event.map_or_else(
+                let status = event.map_or_else(
                     || format!("watch {}", watch_lifecycle_text(answer.lifecycle)),
                     |text| format!("watch {}: {text}", watch_lifecycle_text(answer.lifecycle)),
                 );
+                app.status = app.watch_run_id.as_ref().map_or(status.clone(), |run_id| {
+                    format!("run-id {run_id}; {status}")
+                });
             }
             Err(error) => app.fail(error.message),
         },
@@ -1480,6 +1570,7 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
                 app.watch_control_id = None;
                 app.watch_kind = None;
                 app.watch_gang_id = None;
+                app.watch_run_id = None;
                 app.status = answer.summary;
             }
             Err(error) => app.fail(error.message),
@@ -1493,6 +1584,7 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
             Ok(crate::ops::Gated::Plan(plan)) => {
                 let token = (!plan.token.is_empty()).then(|| plan.token.clone());
                 let expires_at = (plan.expires_at != 0).then_some(plan.expires_at);
+                let run_id = plan.run_id.clone();
                 let mut request = plan.request;
                 request.plan_only = false;
                 request.plan_token.clone_from(&token);
@@ -1507,7 +1599,7 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
                         text.clone()
                     }
                 };
-                let plan_text = crate::app::plan_text_with_jobs(
+                let mut plan_text = crate::app::plan_text_with_jobs(
                     &plan.summary,
                     &plan.hosts,
                     plan.jobs.as_deref().unwrap_or(&[]),
@@ -1517,6 +1609,12 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
                     &plan.hosts,
                     plan.jobs.as_deref().unwrap_or(&[]),
                 );
+                if let Some(run_id) = run_id.as_deref() {
+                    let identity = format!("run ID {run_id}");
+                    plan_text.push('\n');
+                    plan_text.push_str(&identity);
+                    app.submit_plan_lines.push(identity);
+                }
                 app.submit_plan_token.clone_from(&token);
                 app.submit_plan_expires_at = expires_at;
                 app.set_pending_plan(crate::app::PendingPlan::Submit(request.clone()));
@@ -1542,7 +1640,17 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
             }
         },
         Answer::Resume { result, .. } => match result {
-            Err(error) => app.fail(error.message),
+            Err(error) => {
+                let refused = error.kind == crate::ops::OpsErrorKind::Refused;
+                let message = error.message;
+                app.fail(message.clone());
+                if refused {
+                    app.show_detail(
+                        "resume refused".to_owned(),
+                        message.lines().map(ToOwned::to_owned).collect(),
+                    );
+                }
+            }
             Ok(crate::ops::Gated::Plan(plan)) => {
                 let token = (!plan.token.is_empty()).then(|| plan.token.clone());
                 let expires_at = (plan.expires_at != 0).then_some(plan.expires_at);
@@ -1550,15 +1658,25 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
                 request.plan_only = false;
                 request.plan_token.clone_from(&token);
                 let manifest = request.manifest_id.clone();
+                let run_id = request.run_id.clone();
                 let on = request.on.clone();
                 app.set_pending_plan(crate::app::PendingPlan::Resume(request.clone()));
+                let mut summary = crate::app::plan_text_with_jobs(
+                    &plan.summary,
+                    &plan.hosts,
+                    plan.jobs.as_deref().unwrap_or(&[]),
+                );
+                if let Some(run_id) = run_id.as_deref() {
+                    summary.push_str("\nrun ID ");
+                    summary.push_str(run_id);
+                }
                 app.show_confirmation(
-                    crate::app::plan_text_with_jobs(
-                        &plan.summary,
-                        &plan.hosts,
-                        plan.jobs.as_deref().unwrap_or(&[]),
-                    ),
-                    Effect::Resume { manifest, on },
+                    summary,
+                    Effect::Resume {
+                        manifest,
+                        run_id,
+                        on,
+                    },
                     token,
                     expires_at,
                     Some(plan.action),
@@ -2379,12 +2497,12 @@ mod theme_tests {
 #[cfg(all(test, feature = "native"))]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod sweep_tests {
-    use super::{Answer, Freshness, absorb};
+    use super::{Answer, Freshness, absorb, finish_request, start, start_fenced, start_sweep};
     use crate::View;
     use crate::app::App;
     use crate::ops::{
-        CancelAnswer, CancelRequest, CannedOps, FleetOps, Gated, JobRow, Listing, LogChunk,
-        OpsError, OpsFuture, Plan, ResumeAnswer, ResumeRequest, RunAnswer,
+        CancelAnswer, CancelRequest, CannedOps, FleetOps, Gated, JobListing, JobRow, Listing,
+        LogChunk, OpsError, OpsFuture, Plan, ResumeAnswer, ResumeRequest, RunAnswer,
     };
     use spacedeck::telemetry::{GpuSample, HostSample};
     use std::sync::{Arc, Mutex};
@@ -2393,6 +2511,8 @@ mod sweep_tests {
     struct ResumeRecordingOps {
         canned: CannedOps,
         requests: Arc<Mutex<Vec<ResumeRequest>>>,
+        diagnostic_jobs: Arc<Mutex<std::collections::VecDeque<Result<JobListing, OpsError>>>>,
+        cancel_completed: bool,
     }
 
     impl FleetOps for ResumeRecordingOps {
@@ -2402,6 +2522,17 @@ mod sweep_tests {
 
         fn jobs(&self, all: bool) -> OpsFuture<'_, Result<Listing<JobRow>, OpsError>> {
             self.canned.jobs(all)
+        }
+
+        fn jobs_with_diagnostics(&self, all: bool) -> OpsFuture<'_, Result<JobListing, OpsError>> {
+            Box::pin(async move {
+                if let Ok(mut results) = self.diagnostic_jobs.lock()
+                    && let Some(result) = results.pop_front()
+                {
+                    return result;
+                }
+                self.canned.jobs(all).await.map(JobListing::from)
+            })
         }
 
         fn logs<'a>(
@@ -2431,7 +2562,22 @@ mod sweep_tests {
             &'a self,
             request: &'a CancelRequest,
         ) -> OpsFuture<'a, Result<CancelAnswer, OpsError>> {
-            self.canned.cancel(request)
+            if self.cancel_completed {
+                Box::pin(async {
+                    Ok(Gated::Completed(crate::ops::Cancelled {
+                        schema: "spacedeck/v1".to_owned(),
+                        ok: true,
+                        cancelled: Vec::new(),
+                        summary: crate::ops::CancelSummary {
+                            total: 0,
+                            not_stopped: 0,
+                        },
+                        unreachable: Vec::new(),
+                    }))
+                })
+            } else {
+                self.canned.cancel(request)
+            }
         }
 
         fn ssh_target(&self, host: &str) -> Option<String> {
@@ -2450,10 +2596,14 @@ mod sweep_tests {
                     .expect("resume request lock")
                     .push(request.clone());
                 if request.plan_only {
+                    let run_id = request.run_id.clone().unwrap_or_else(|| "a".repeat(64));
+                    let mut request = request;
+                    request.run_id = Some(run_id.clone());
                     Ok(Gated::Plan(Plan {
                         token: "resume-plan".to_owned(),
                         expires_at: u64::MAX,
                         action: "resume".to_owned(),
+                        run_id: Some(run_id),
                         summary: "resume narrowed manifest\nLiveness uncertain for retained \
                             job(s):\n  sd-01JQZ000000000000000000000 on work-1: \
                             process_group_liveness_unknown"
@@ -2469,6 +2619,7 @@ mod sweep_tests {
                             schema: "spacedeck/v1".to_owned(),
                             ok: true,
                             manifest_id: request.manifest_id,
+                            run_id: request.run_id.clone(),
                             found_on: "work-1".to_owned(),
                             total: 1,
                             already_placed: 1,
@@ -2490,6 +2641,7 @@ mod sweep_tests {
     fn job(id: &str) -> JobRow {
         JobRow {
             id: id.to_owned(),
+            run_id: None,
             host: "edge".to_owned(),
             tag: None,
             manifest: None,
@@ -2504,11 +2656,14 @@ mod sweep_tests {
         let ops = ResumeRecordingOps {
             canned: CannedOps::default(),
             requests: Arc::new(Mutex::new(Vec::new())),
+            diagnostic_jobs: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            cancel_completed: false,
         };
         let mut app = App::new(Vec::new());
         let mut fresh = Freshness::default();
         let effect = crate::Effect::Resume {
             manifest: "sweep".to_owned(),
+            run_id: None,
             on: Some("@work".to_owned()),
         };
         let first = super::start(&mut app, &ops, effect).expect("resume plan request");
@@ -2521,10 +2676,12 @@ mod sweep_tests {
             panic!("resume plan did not ask for confirmation")
         };
         assert!(plan.contains("process_group_liveness_unknown"), "{plan}");
+        assert!(plan.contains(&"a".repeat(64)), "{plan}");
         assert_eq!(
             *then,
             crate::Effect::Resume {
                 manifest: "sweep".to_owned(),
+                run_id: Some("a".repeat(64)),
                 on: Some("@work".to_owned()),
             }
         );
@@ -2535,14 +2692,199 @@ mod sweep_tests {
         let requests = ops.requests.lock().expect("resume request lock");
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[1].on, Some("@work".to_owned()));
+        assert_eq!(requests[1].run_id, Some("a".repeat(64)));
         assert!(!requests[1].plan_only);
         assert_eq!(requests[1].plan_token.as_deref(), Some("resume-plan"));
         assert!(app.status.contains("work-1"), "{}", app.status);
+        assert!(app.status.contains(&format!("run-id {}", "a".repeat(64))));
         assert!(
             app.status.contains("process_group_liveness_unknown"),
             "{}",
             app.status
         );
+    }
+
+    #[tokio::test]
+    async fn explicit_resume_run_id_survives_preview_and_approval() {
+        let run_id = "c".repeat(64);
+        let ops = ResumeRecordingOps {
+            canned: CannedOps::default(),
+            requests: Arc::new(Mutex::new(Vec::new())),
+            diagnostic_jobs: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            cancel_completed: false,
+        };
+        let mut app = App::new(Vec::new());
+        let mut fresh = Freshness::default();
+        let effect = crate::Effect::Resume {
+            manifest: "sweep".to_owned(),
+            run_id: Some(run_id.clone()),
+            on: None,
+        };
+        let preview = super::start(&mut app, &ops, effect).expect("resume plan request");
+        absorb(&mut app, &mut fresh, &ops, preview.await);
+
+        let crate::app::Overlay::Confirm { then, .. } = app.overlay.clone() else {
+            panic!("resume plan did not ask for confirmation")
+        };
+        assert_eq!(
+            *then,
+            crate::Effect::Resume {
+                manifest: "sweep".to_owned(),
+                run_id: Some(run_id.clone()),
+                on: None,
+            }
+        );
+
+        let approved = app.on_key(crate::Key::Char('y'));
+        let placement = super::start(&mut app, &ops, approved).expect("approved resume");
+        absorb(&mut app, &mut fresh, &ops, placement.await);
+        let requests = ops.requests.lock().expect("resume request lock");
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].run_id, Some(run_id.clone()));
+        assert_eq!(requests[1].run_id, Some(run_id.clone()));
+        assert!(app.status.contains(&format!("run-id {run_id}")));
+    }
+
+    #[test]
+    fn typed_resume_refusal_is_retained_in_the_scrollable_detail_overlay() {
+        let ids = ["a".repeat(64), "b".repeat(64), "c".repeat(64)];
+        let message = format!(
+            "ambiguous run; use resume sweep --run-id ID\ncandidate IDs:\n{}",
+            ids.join("\n")
+        );
+        let ops = CannedOps::default();
+        let mut app = App::new(Vec::new());
+        let mut fresh = Freshness::default();
+        absorb(
+            &mut app,
+            &mut fresh,
+            &ops,
+            Answer::Resume {
+                result: Err(crate::ops::OpsError::refused(message.clone())),
+            },
+        );
+
+        assert_eq!(app.failure.as_deref(), Some(message.as_str()));
+        let crate::app::Overlay::Detail { title, body } = app.overlay else {
+            panic!("refusal should open its scrollable details")
+        };
+        assert_eq!(title, "resume refused");
+        assert_eq!(body.join("\n"), message);
+    }
+
+    #[test]
+    fn submit_status_exposes_full_run_identity_for_new_and_replayed_submissions() {
+        let run_id = "b".repeat(64);
+        let replay = crate::ops::SubmitAnswer::Already(crate::ops::AlreadySubmitted {
+            schema: "spacedeck/v1".to_owned(),
+            ok: true,
+            idempotent: true,
+            manifest_id: "sweep".to_owned(),
+            run_id: Some(run_id.clone()),
+            note: "same token".to_owned(),
+        });
+        let placed = crate::ops::SubmitAnswer::Placed(crate::ops::Submitted {
+            schema: "spacedeck/v1".to_owned(),
+            ok: true,
+            manifest_id: "sweep".to_owned(),
+            run_id: Some(run_id.clone()),
+            total: 0,
+            finished: Vec::new(),
+            running: Vec::new(),
+            unplaced: Vec::new(),
+            note: String::new(),
+        });
+
+        assert!(super::submit_status(&replay).contains(&format!("run-id {run_id}")));
+        assert!(super::submit_status(&placed).contains(&format!("run-id {run_id}")));
+    }
+
+    #[test]
+    fn gang_watch_plan_keeps_the_selected_run_in_the_confirmation_request() {
+        let run_id = "e".repeat(64);
+        let typed_run_id = spacedeck::run::RunId::parse(run_id.clone()).unwrap();
+        let snapshot = crate::ops::GangWatchSnapshot {
+            manifest_id: "study-42".to_owned(),
+            run_id: Some(typed_run_id.clone()),
+            found_on: "edge".to_owned(),
+            members: Vec::new(),
+            policy: crate::ops::WatchPolicy::Kill,
+            grace_secs: 5,
+        };
+        let request = crate::ops::WatchStartRequest {
+            control_id: crate::ops::WatchControlId::new("tui-watch-test-0001")
+                .expect("watch control identity"),
+            spec: crate::ops::WatchSpec::Gang(crate::ops::GangWatchSpec {
+                gang_id: "study-42".to_owned(),
+                run_id: Some(typed_run_id),
+                on: "@all".to_owned(),
+                interval_secs: 2,
+                grace_secs: 5,
+            }),
+            plan_only: true,
+            plan_token: None,
+            snapshot: Some(snapshot),
+        };
+        let ops = CannedOps::default();
+        let mut app = App::new(Vec::new());
+        let mut fresh = Freshness::default();
+
+        absorb(
+            &mut app,
+            &mut fresh,
+            &ops,
+            Answer::WatchStart {
+                result: Ok(crate::ops::WatchStartAnswer::Planned {
+                    plan_token: "watch-plan".to_owned(),
+                    expires_at: u64::MAX,
+                    summary: "watch gang study-42".to_owned(),
+                    request,
+                }),
+            },
+        );
+
+        let crate::app::Overlay::Confirm { plan, then } = app.overlay.clone() else {
+            panic!("gang watch plan should ask for confirmation")
+        };
+        assert!(plan.contains(&run_id), "{plan}");
+        assert_eq!(
+            *then,
+            crate::Effect::WatchGangStart {
+                gang_id: "study-42".to_owned(),
+                run_id: Some(run_id.clone()),
+                on: "@all".to_owned(),
+                plan: false,
+            }
+        );
+        let Some(crate::app::PendingPlan::Watch(request)) = app.pending_plan else {
+            panic!("canonical watch request should remain pending")
+        };
+        assert_eq!(
+            request
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.run_id.as_ref()),
+            Some(&spacedeck::run::RunId::parse(run_id).unwrap())
+        );
+    }
+
+    #[test]
+    fn malformed_explicit_gang_watch_run_id_fails_closed() {
+        let ops = CannedOps::default();
+        let mut app = App::new(Vec::new());
+        let future = start(
+            &mut app,
+            &ops,
+            crate::Effect::WatchGangStart {
+                gang_id: "study-42".to_owned(),
+                run_id: Some("legacy-name".to_owned()),
+                on: "@all".to_owned(),
+                plan: true,
+            },
+        );
+
+        assert!(future.is_none());
+        assert!(app.status.contains("invalid gang watch run identity"));
     }
 
     /// The read-path counter hears about a view the person opened and about a
@@ -2584,7 +2926,7 @@ mod sweep_tests {
             &mut app,
             &mut fresh,
             &CannedOps::default(),
-            Answer::Jobs(Ok(Listing::complete(vec![job("sd-1")]))),
+            Answer::Jobs(Ok(JobListing::from(Listing::complete(vec![job("sd-1")])))),
         );
         assert_eq!(app.jobs.len(), 1);
         assert!(!app.alarm);
@@ -2613,9 +2955,115 @@ mod sweep_tests {
         assert_eq!(app.status, "down");
     }
 
+    fn job_result(id: &str, retention_warnings: &[&str]) -> JobListing {
+        JobListing {
+            listing: Listing::complete(vec![job(id)]),
+            retention_warnings: retention_warnings
+                .iter()
+                .map(|warning| (*warning).to_owned())
+                .collect(),
+        }
+    }
+
+    fn diagnostic_ops(
+        results: Vec<Result<JobListing, OpsError>>,
+        cancel_completed: bool,
+    ) -> ResumeRecordingOps {
+        ResumeRecordingOps {
+            canned: CannedOps::default(),
+            requests: Arc::new(Mutex::new(Vec::new())),
+            diagnostic_jobs: Arc::new(Mutex::new(results.into())),
+            cancel_completed,
+        }
+    }
+
+    #[tokio::test]
+    async fn native_jobs_refresh_keeps_diagnostics_clears_them_and_dates_failures() {
+        let ops = diagnostic_ops(
+            vec![
+                Ok(job_result("sd-initial", &["edge"])),
+                Ok(job_result("sd-refreshed", &[])),
+                Err("jobs refresh failed".into()),
+            ],
+            false,
+        );
+        let mut app = App::new(Vec::new());
+        let mut fresh = Freshness::default();
+        app.view = View::Jobs;
+
+        let mut initial = start_sweep(&mut app, &ops, false).expect("initial jobs sweep");
+        let answer = initial.future.as_mut().await;
+        finish_request(&mut app, &mut fresh, &ops, &initial, answer);
+        assert_eq!(app.jobs[0].id, "sd-initial");
+        assert_eq!(app.jobs_retention_warnings, vec!["edge"]);
+
+        let mut refresh = start_fenced(&mut app, &ops, &crate::Effect::RefreshJobs)
+            .expect("explicit jobs refresh");
+        let answer = refresh.future.as_mut().await;
+        finish_request(&mut app, &mut fresh, &ops, &refresh, answer);
+        assert_eq!(app.jobs[0].id, "sd-refreshed");
+        assert!(app.jobs_retention_warnings.is_empty());
+
+        let mut failed =
+            start_fenced(&mut app, &ops, &crate::Effect::RefreshJobs).expect("failed jobs refresh");
+        let answer = failed.future.as_mut().await;
+        finish_request(&mut app, &mut fresh, &ops, &failed, answer);
+        assert_eq!(app.jobs[0].id, "sd-refreshed");
+        assert!(app.load_errors.contains_key(&View::Jobs));
+        assert!(app.alarm);
+    }
+
+    #[tokio::test]
+    async fn native_cancel_refresh_keeps_retention_diagnostics_and_cancel_status() {
+        let ops = diagnostic_ops(vec![Ok(job_result("sd-after-cancel", &["edge"]))], true);
+        let mut app = App::new(Vec::new());
+        let mut fresh = Freshness::default();
+        let answer = start(
+            &mut app,
+            &ops,
+            crate::Effect::Cancel {
+                job: "sd-before-cancel".to_owned(),
+            },
+        )
+        .expect("cancel operation");
+
+        absorb(&mut app, &mut fresh, &ops, answer.await);
+        assert_eq!(app.jobs[0].id, "sd-after-cancel");
+        assert_eq!(app.jobs_retention_warnings, vec!["edge"]);
+        assert_eq!(app.status, "cancel: 0/0 job(s) stopped");
+        assert!(!app.alarm);
+
+        let failed_ops = diagnostic_ops(vec![Err("post-cancel refresh failed".into())], true);
+        let mut retained = App::new(Vec::new());
+        retained.absorb_jobs_with_diagnostics(JobListing {
+            listing: Listing::complete(vec![job("sd-retained")]),
+            retention_warnings: vec!["old-host".to_owned()],
+        });
+        let answer = start(
+            &mut retained,
+            &failed_ops,
+            crate::Effect::Cancel {
+                job: "sd-before-cancel".to_owned(),
+            },
+        )
+        .expect("cancel operation with failed refresh");
+        absorb(
+            &mut retained,
+            &mut Freshness::default(),
+            &failed_ops,
+            answer.await,
+        );
+        assert_eq!(retained.jobs[0].id, "sd-retained");
+        assert_eq!(retained.jobs_retention_warnings, vec!["old-host"]);
+        assert!(retained.load_errors.contains_key(&View::Jobs));
+        assert_eq!(retained.status, "cancel: 0/0 job(s) stopped");
+        assert!(retained.alarm, "refresh failure must remain signaled");
+    }
+
     #[test]
     fn an_authoritative_expired_gang_watch_is_shown_as_unsupervised() {
         let mut app = App::new(Vec::new());
+        let run_id = "f".repeat(64);
         app.watch_operation = Some("watch-1".to_owned());
         app.watch_kind = Some(crate::ops::WatchKind::Gang);
         app.watch_gang_id = Some("study-42".to_owned());
@@ -2632,6 +3080,7 @@ mod sweep_tests {
                 error: None,
                 snapshot: Some(crate::ops::GangWatchSnapshot {
                     manifest_id: "study-42".to_owned(),
+                    run_id: Some(spacedeck::run::RunId::parse(run_id.clone()).unwrap()),
                     found_on: "edge".to_owned(),
                     members: Vec::new(),
                     policy: crate::ops::WatchPolicy::Notify,
@@ -2646,7 +3095,9 @@ mod sweep_tests {
             Some(crate::ops::WatchLifecycle::Unsupervised)
         );
         assert_eq!(app.watch_gang_id.as_deref(), Some("study-42"));
+        assert_eq!(app.watch_run_id.as_deref(), Some(run_id.as_str()));
         assert!(app.status.contains("unsupervised"), "{}", app.status);
+        assert!(app.status.contains(&format!("run-id {run_id}")));
     }
 
     /// Hosts that could not be asked are said, not swallowed.
@@ -2658,10 +3109,10 @@ mod sweep_tests {
             &mut app,
             &mut fresh,
             &CannedOps::default(),
-            Answer::Jobs(Ok(Listing {
+            Answer::Jobs(Ok(JobListing::from(Listing {
                 rows: vec![job("sd-1")],
                 unreachable: 2,
-            })),
+            }))),
         );
         assert_eq!(
             app.status,

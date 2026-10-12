@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 static FIXTURE_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -18,12 +19,39 @@ fn fixture_dir(kind: &str) -> PathBuf {
     ))
 }
 
-fn fixture_path() -> std::ffi::OsString {
-    let mut paths = vec![PathBuf::from("/tmp/spacedeck-features-btnzcb8y/bin")];
-    if let Some(path) = std::env::var_os("PATH") {
-        paths.extend(std::env::split_paths(&path));
+fn private_cli_command(kind: &str) -> (PathBuf, Command) {
+    let dir = fixture_dir(kind);
+    let paths = [
+        ("HOME", "home"),
+        ("XDG_CACHE_HOME", "cache"),
+        ("XDG_CONFIG_HOME", "config"),
+        ("XDG_DATA_HOME", "data"),
+        ("XDG_STATE_HOME", "state"),
+        ("XDG_RUNTIME_DIR", "runtime"),
+        ("XDG_CONFIG_DIRS", "config-dirs"),
+        ("XDG_DATA_DIRS", "data-dirs"),
+        ("TMPDIR", "tmp"),
+    ];
+    for (_, name) in paths {
+        std::fs::create_dir_all(dir.join(name)).unwrap();
     }
-    std::env::join_paths(paths).expect("fixture PATH")
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.join("runtime"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+    }
+
+    let path = std::env::var_os("PATH").expect("test runner PATH");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_spacedeck"));
+    command
+        .env_clear()
+        .env("PATH", path)
+        .env("SPACEDECK_CONFIG", config_path());
+    for (variable, name) in paths {
+        command.env(variable, dir.join(name));
+    }
+    (dir, command)
 }
 
 /// A fleet with the three shapes the manifests ask for: a GPU workstation, four
@@ -55,6 +83,9 @@ gpus = 1
 addr = "archive[1-3].example"
 tags = ["archive"]
 slots = 1
+
+[groups]
+queues = ["queue[1-4]"]
 
 [sync.push-code]
 direction = "push"
@@ -102,23 +133,11 @@ fn manifest(name: &str) -> PathBuf {
 /// Plans a manifest with `--json`, against the fixture fleet and a disposable
 /// state directory.
 fn plan(name: &str, extra: &[&str]) -> serde_json::Value {
-    let dir = fixture_dir("state");
-    std::fs::create_dir_all(&dir).unwrap();
-    for name in ["home", "config", "cache", "tmp", "state"] {
-        std::fs::create_dir_all(dir.join(name)).unwrap();
-    }
-    let state = dir.join("state");
+    let (dir, mut command) = private_cli_command("state");
     let path = manifest(name);
     let mut args = vec!["--json", "submit", "--plan", path.to_str().unwrap()];
     args.extend_from_slice(extra);
-    let out: Output = Command::new(env!("CARGO_BIN_EXE_spacedeck"))
-        .env("SPACEDECK_CONFIG", config_path())
-        .env("HOME", dir.join("home"))
-        .env("XDG_STATE_HOME", &state)
-        .env("XDG_CONFIG_HOME", dir.join("config"))
-        .env("XDG_CACHE_HOME", dir.join("cache"))
-        .env("TMPDIR", dir.join("tmp"))
-        .env("PATH", fixture_path())
+    let out: Output = command
         .args(&args)
         .output()
         .expect("failed to run the spacedeck binary");
@@ -134,21 +153,8 @@ fn plan(name: &str, extra: &[&str]) -> serde_json::Value {
 }
 
 fn transfer_plan(args: &[&str], paths: &[String]) -> serde_json::Value {
-    let dir = fixture_dir("transfer");
-    std::fs::create_dir_all(&dir).unwrap();
-    for name in ["home", "config", "cache", "tmp", "state"] {
-        std::fs::create_dir_all(dir.join(name)).unwrap();
-    }
-    let state = dir.join("state");
-    let config = config_path();
-    let out: Output = Command::new(env!("CARGO_BIN_EXE_spacedeck"))
-        .env("SPACEDECK_CONFIG", config)
-        .env("HOME", dir.join("home"))
-        .env("XDG_STATE_HOME", &state)
-        .env("XDG_CONFIG_HOME", dir.join("config"))
-        .env("XDG_CACHE_HOME", dir.join("cache"))
-        .env("TMPDIR", dir.join("tmp"))
-        .env("PATH", fixture_path())
+    let (dir, mut command) = private_cli_command("transfer");
+    let out: Output = command
         .args(args)
         .args(paths)
         .output()
@@ -173,18 +179,555 @@ fn candidates(plan: &serde_json::Value) -> Vec<String> {
         .collect()
 }
 
+fn assert_queue_inference_recipe(
+    prepared: &spacedeck::schedule::PreparedGang,
+    previews: &[spacedeck::manifest::JobPreview],
+    admission: &spacedeck::gang::Admission,
+) {
+    assert_eq!(prepared.plan.workers, 2);
+    assert!(prepared.plan.ranks.iter().all(|rank| rank.slots == 1));
+    assert!(
+        prepared
+            .plan
+            .ranks
+            .iter()
+            .all(|rank| { rank.require.len() == 1 && rank.require[0] == "gpu" })
+    );
+    assert_eq!(admission.coord_addr, "queue1.example");
+    assert_eq!(admission.world_size, 2);
+    assert_eq!(admission.coord_port, 6379);
+    let rendezvous = admission.rendezvous("distributed-service-fixture", 0, None);
+    assert_eq!(rendezvous["world_size"], "2");
+    assert_eq!(rendezvous["coord"], "queue1.example:6379");
+
+    let coordinator = match &previews[0].command {
+        spacedeck::manifest::RenderedCommand::Argv(argv) => argv,
+        spacedeck::manifest::RenderedCommand::Shell(_) => {
+            panic!("queue coordinator must retain argv boundaries")
+        }
+    };
+    let shell = coordinator
+        .iter()
+        .position(|argument| argument == "-c")
+        .expect("queue coordinator invokes sh -c");
+    assert!(shell > 0);
+    assert_eq!(coordinator[shell - 1], "sh");
+    assert_eq!(coordinator.len(), shell + 2);
+    assert_eq!(
+        coordinator[shell + 1],
+        "ray start --head --port={coord_port} && vllm serve \"$MODEL\" --tensor-parallel-size {world_size} --distributed-executor-backend ray --host 0.0.0.0 --port 8000"
+    );
+
+    let worker = match &previews[1].command {
+        spacedeck::manifest::RenderedCommand::Argv(argv) => argv,
+        spacedeck::manifest::RenderedCommand::Shell(_) => {
+            panic!("queue worker must retain argv boundaries")
+        }
+    };
+    assert!(
+        worker
+            .windows(2)
+            .any(|pair| pair[0] == "--address" && pair[1] == "{coord}")
+    );
+}
+
+#[cfg(target_os = "linux")]
 #[test]
-fn the_seed_sweep_plans_five_seeds_by_three_algorithms_onto_the_gpu_hosts() {
+fn queue_coordinator_passes_the_model_as_one_container_argument() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = fixture_dir("queue-model-handoff");
+    std::fs::create_dir(&dir).expect("create unique model-handoff fixture root");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+        .expect("restrict model-handoff fixture root");
+    let mut cleanup = RemoveFixture::new(dir.clone());
+    let fake_bin = dir.join("bin");
+    std::fs::create_dir_all(&fake_bin).unwrap();
+
+    let model = format!(
+        "org/model with spaces; '$HOME' $(touch {}) [literal]*",
+        dir.join("shell-injection-marker").display()
+    );
+    let mut manifest = spacedeck::manifest::Manifest::from_toml(
+        &std::fs::read_to_string(manifest("distributed-service.toml")).unwrap(),
+    )
+    .unwrap();
+    manifest.job.env.insert("MODEL".to_owned(), model.clone());
+    let manifest_text = toml::to_string(&manifest).unwrap();
+
+    let (config, inventory) = spacedeck::inventory::Inventory::from_toml(CONFIG).unwrap();
+    let prepared = spacedeck::schedule::prepare_submission(
+        &manifest_text,
+        None,
+        None,
+        &config.limits,
+        &|expression| {
+            spacedeck::hostset::resolve_hosts(
+                expression,
+                &inventory,
+                spacedeck::hostset::Allowlist::Enforced,
+                &config.limits,
+                spacedeck::hostset::Usage::Exec,
+            )
+            .map_err(|error| error.to_string())
+        },
+    )
+    .unwrap();
+    let spacedeck::schedule::PreparedSubmission::Gang(prepared) = prepared else {
+        panic!("distributed-service must prepare as a gang");
+    };
+    let candidates: Vec<_> = prepared
+        .hosts
+        .iter()
+        .map(|host| (host.clone(), host.slots))
+        .collect();
+    let admission = prepared
+        .plan
+        .admit(&candidates, &|expression, host| {
+            prepared
+                .host_sets
+                .get(expression)
+                .is_some_and(|hosts| hosts.contains(&host.name))
+        })
+        .unwrap();
+    let mut vars = admission.rendezvous("queue-model-fixture", 0, None);
+    vars.insert("job_id".to_owned(), "queue-model-rank0".to_owned());
+    vars.insert("host".to_owned(), "queue1.example".to_owned());
+    let rendered =
+        spacedeck::manifest::render_job(&prepared.plan.ranks[0].job, &prepared.plan.name, vars)
+            .unwrap();
+    assert_eq!(rendered.env.get("MODEL"), Some(&model));
+    let spacedeck::manifest::RenderedCommand::Argv(command) = rendered.command else {
+        panic!("queue coordinator must retain argv boundaries");
+    };
+
+    let capture = dir.join("vllm-argv");
+    write_fake_container_tools(&fake_bin, &capture);
+
+    let mut docker = Command::new(fake_bin.join("docker"));
+    docker.args(&command[1..]).env_clear();
+    for (key, value) in &rendered.env {
+        docker.env(key, value);
+    }
+    let output = run_fixture_command(docker, &mut cleanup, Duration::from_secs(5), 4096)
+        .unwrap_or_else(|error| panic!("fake container command failed: {error}"));
+    assert!(
+        output.status.success(),
+        "fake container invocation failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let actual: Vec<_> = std::fs::read_to_string(&capture)
+        .expect("vLLM stub must run inside fake container")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        actual,
+        vec![
+            "serve".to_owned(),
+            model.clone(),
+            "--tensor-parallel-size".to_owned(),
+            "2".to_owned(),
+            "--distributed-executor-backend".to_owned(),
+            "ray".to_owned(),
+            "--host".to_owned(),
+            "0.0.0.0".to_owned(),
+            "--port".to_owned(),
+            "8000".to_owned(),
+        ]
+    );
+    assert!(!dir.join("shell-injection-marker").exists());
+    cleanup.remove_and_assert_absent();
+}
+
+#[cfg(target_os = "linux")]
+fn write_fake_container_tools(fake_bin: &Path, capture: &Path) {
+    write_fixture_executable(
+        &fake_bin.join("docker"),
+        &format!(
+            "#!/bin/sh\nset -eu\nforward_model=0\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in\n    -e) [ \"$2\" = MODEL ] && forward_model=1; shift 2 ;;\n    nvcr.io/nvidia/vllm:pinned-by-you) shift; break ;;\n    *) shift ;;\n  esac\ndone\n[ \"$#\" -eq 3 ] && [ \"$1\" = sh ] && [ \"$2\" = -c ]\nif [ \"$forward_model\" -eq 1 ]; then\n  exec /usr/bin/env -i PATH={} MODEL=\"${{MODEL?}}\" /bin/sh -c \"$3\"\nelse\n  exec /usr/bin/env -i PATH={} /bin/sh -c \"$3\"\nfi\n",
+            shell_quote(fake_bin.to_str().unwrap()),
+            shell_quote(fake_bin.to_str().unwrap()),
+        ),
+    );
+    write_fixture_executable(&fake_bin.join("ray"), "#!/bin/sh\nexit 0\n");
+    write_fixture_executable(
+        &fake_bin.join("vllm"),
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\n",
+            shell_quote(capture.to_str().unwrap()),
+        ),
+    );
+}
+
+#[cfg(target_os = "linux")]
+struct RemoveFixture {
+    path: PathBuf,
+    child_quiescent: bool,
+    preserve_reason: Option<String>,
+    removed: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl RemoveFixture {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            child_quiescent: true,
+            preserve_reason: None,
+            removed: false,
+        }
+    }
+
+    fn child_started(&mut self) {
+        self.child_quiescent = false;
+    }
+
+    fn child_quiescence_proven(&mut self) {
+        self.child_quiescent = true;
+    }
+
+    fn preserve(&mut self, reason: impl Into<String>) {
+        self.preserve_reason = Some(reason.into());
+    }
+
+    fn remove_and_assert_absent(&mut self) {
+        assert!(self.child_quiescent, "fixture child cleanup is unproven");
+        std::fs::remove_dir_all(&self.path).expect("remove model-handoff fixture root");
+        assert!(
+            !self.path.exists(),
+            "model-handoff fixture root remains after removal: {}",
+            self.path.display()
+        );
+        self.removed = true;
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for RemoveFixture {
+    fn drop(&mut self) {
+        if self.removed {
+            return;
+        }
+        if let Some(reason) = &self.preserve_reason {
+            eprintln!(
+                "retained model-handoff fixture {}: {reason}",
+                self.path.display()
+            );
+            return;
+        }
+        if !self.child_quiescent {
+            eprintln!(
+                "retained model-handoff fixture {}; child cleanup is unproven",
+                self.path.display()
+            );
+            return;
+        }
+        match std::fs::remove_dir_all(&self.path) {
+            Ok(()) if !self.path.exists() => {}
+            Ok(()) => eprintln!(
+                "retained model-handoff fixture {}; absence check failed",
+                self.path.display()
+            ),
+            Err(error) => eprintln!(
+                "retained model-handoff fixture {}; removal failed: {error}",
+                self.path.display()
+            ),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_fixture_command(
+    mut command: Command,
+    fixture: &mut RemoveFixture,
+    timeout: std::time::Duration,
+    output_limit: usize,
+) -> Result<Output, String> {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
+    command
+        .process_group(0)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("spawn fake container command: {error}"))?;
+    let process_group = child.id();
+    fixture.child_started();
+
+    let overflow = Arc::new(AtomicBool::new(false));
+    let stdout = capture_fixture_pipe(
+        child.stdout.take().expect("stdout pipe configured"),
+        output_limit,
+        Arc::clone(&overflow),
+    );
+    let stderr = capture_fixture_pipe(
+        child.stderr.take().expect("stderr pipe configured"),
+        output_limit,
+        Arc::clone(&overflow),
+    );
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if overflow.load(Ordering::Relaxed) {
+            terminate_fixture_group(&mut child, process_group, fixture)?;
+            return Err(format!("fake command output exceeded {output_limit} bytes"));
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if let Err(error) = wait_fixture_group_absent(process_group, Duration::from_secs(1))
+                {
+                    fixture.preserve(format!(
+                        "parent exited but process group {process_group} remains or is uncertain: {error}"
+                    ));
+                    return Err("fake command left an unproven process group".to_owned());
+                }
+                break status;
+            }
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(None) => {
+                terminate_fixture_group(&mut child, process_group, fixture)?;
+                return Err(format!("fake command exceeded {timeout:?}"));
+            }
+            Err(error) => {
+                terminate_fixture_group(&mut child, process_group, fixture)?;
+                return Err(format!("poll fake command: {error}"));
+            }
+        }
+    };
+    fixture.child_quiescence_proven();
+    let stdout = stdout
+        .join()
+        .map_err(|_| "stdout capture thread panicked".to_owned())?
+        .map_err(|error| format!("read fake command stdout: {error}"))?;
+    let stderr = stderr
+        .join()
+        .map_err(|_| "stderr capture thread panicked".to_owned())?
+        .map_err(|error| format!("read fake command stderr: {error}"))?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn capture_fixture_pipe<R>(
+    mut reader: R,
+    limit: usize,
+    overflow: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::thread::JoinHandle<std::io::Result<Vec<u8>>>
+where
+    R: std::io::Read + Send + 'static,
+{
+    std::thread::spawn(move || {
+        use std::sync::atomic::Ordering;
+
+        let mut captured = Vec::with_capacity(limit.min(1024));
+        let mut chunk = [0_u8; 1024];
+        loop {
+            let read = reader.read(&mut chunk)?;
+            if read == 0 {
+                return Ok(captured);
+            }
+            let next_len = captured.len().saturating_add(read);
+            if next_len <= limit {
+                captured.extend_from_slice(&chunk[..read]);
+            } else {
+                overflow.store(true, Ordering::Relaxed);
+            }
+        }
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn terminate_fixture_group(
+    child: &mut std::process::Child,
+    process_group: u32,
+    fixture: &mut RemoveFixture,
+) -> Result<(), String> {
+    use std::process::Stdio;
+    use std::time::Instant;
+
+    match child.try_wait() {
+        Ok(Some(_)) => {
+            if let Err(error) = wait_fixture_group_absent(process_group, Duration::from_secs(1)) {
+                fixture.preserve(format!(
+                    "child reaped but process group {process_group} remains or is uncertain: {error}"
+                ));
+                return Err(error);
+            }
+            fixture.child_quiescence_proven();
+            return Ok(());
+        }
+        Ok(None) => {}
+        Err(error) => {
+            // The child handle remains authoritative. Do not signal a numeric
+            // process-group id while child liveness is uncertain.
+            let _ = child.kill();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                match child.try_wait() {
+                    Ok(Some(_)) => {
+                        if let Err(group_error) =
+                            wait_fixture_group_absent(process_group, Duration::from_secs(1))
+                        {
+                            fixture.preserve(format!(
+                                "child reaped but process group {process_group} remains or is uncertain: {group_error}"
+                            ));
+                            return Err(group_error);
+                        }
+                        fixture.child_quiescence_proven();
+                        return Ok(());
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                    Err(poll_error) => {
+                        fixture.preserve(format!(
+                            "could not poll child {} after {error}: {poll_error}",
+                            child.id()
+                        ));
+                        return Err(format!("could not reap child {}", child.id()));
+                    }
+                }
+            }
+            fixture.preserve(format!("could not reap child {} after {error}", child.id()));
+            return Err(format!("could not reap fake child {}", child.id()));
+        }
+    }
+
+    // The still-unreaped child pins its PID and process-group id. Once its
+    // parent is reaped, this function never signals that numeric group id.
+    let group = format!("-{process_group}");
+    let _ = Command::new("/bin/kill")
+        .args(["-KILL", "--", &group])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = child.kill();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                if let Err(error) = wait_fixture_group_absent(process_group, Duration::from_secs(1))
+                {
+                    fixture.preserve(format!(
+                        "child reaped but process group {process_group} remains or is uncertain: {error}"
+                    ));
+                    return Err(error);
+                }
+                fixture.child_quiescence_proven();
+                return Ok(());
+            }
+            Ok(None) => {}
+            Err(error) => {
+                fixture.preserve(format!(
+                    "could not poll child {} during cleanup: {error}",
+                    child.id()
+                ));
+                return Err(format!(
+                    "could not poll child {} during cleanup",
+                    child.id()
+                ));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    fixture.preserve(format!(
+        "could not prove child {} and group {process_group} stopped",
+        child.id()
+    ));
+    Err(format!(
+        "could not prove fake command child/group cleanup for {process_group}"
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn wait_fixture_group_absent(
+    process_group: u32,
+    timeout: std::time::Duration,
+) -> Result<(), String> {
+    use std::time::Instant;
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        if !linux_process_group_present(process_group)? {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("process group {process_group} is still present"));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_group_present(process_group: u32) -> Result<bool, String> {
+    let entries = std::fs::read_dir("/proc").map_err(|error| format!("read /proc: {error}"))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("read /proc entry: {error}"))?;
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .bytes()
+            .all(|byte| byte.is_ascii_digit())
+        {
+            continue;
+        }
+        let stat_path = entry.path().join("stat");
+        let stat = match std::fs::read_to_string(&stat_path) {
+            Ok(stat) => stat,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("read {}: {error}", stat_path.display())),
+        };
+        let end = stat
+            .rfind(')')
+            .ok_or_else(|| format!("malformed process stat at {}", stat_path.display()))?;
+        let fields: Vec<_> = stat[end + 1..].split_whitespace().collect();
+        let found_group = fields
+            .get(2)
+            .ok_or_else(|| format!("missing process group at {}", stat_path.display()))?
+            .parse::<u32>()
+            .map_err(|error| {
+                format!("invalid process group at {}: {error}", stat_path.display())
+            })?;
+        if found_group == process_group {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(target_os = "linux")]
+fn write_fixture_executable(path: &Path, contents: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::write(path, contents).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+#[test]
+fn the_seed_sweep_plans_five_seeds_by_two_algorithms_onto_the_gpu_hosts() {
     let plan = plan("seed-sweep.toml", &[]);
     let jobs = plan["jobs"].as_array().unwrap();
-    assert_eq!(jobs.len(), 15, "five seeds by three algorithms");
-    // The cartesian product, not fifteen copies of one point: every job differs
+    assert_eq!(jobs.len(), 10, "five seeds by two supported algorithms");
+    // The cartesian product, not ten copies of one point: every job differs
     // from every other, which is the property a hand-edited sweep loses first.
     let mut points: Vec<String> = jobs.iter().map(|j| j["axes"].to_string()).collect();
     points.sort();
     points.dedup();
-    assert_eq!(points.len(), 15);
-    // One slot each: the GPU suites these trainers ship own the device.
+    assert_eq!(points.len(), 10);
+    // Each planned job consumes one configured slot.
     assert!(jobs.iter().all(|j| j["slots"] == 1));
     assert_eq!(
         candidates(&plan),
@@ -197,18 +740,24 @@ fn the_seed_sweep_plans_five_seeds_by_three_algorithms_onto_the_gpu_hosts() {
         .iter()
         .find(|job| job["axes"]["seed"] == "0" && job["axes"]["algo"] == "ppo")
         .expect("seed 0 ppo point");
+    for job in jobs {
+        let seed = job["axes"]["seed"].as_str().unwrap();
+        let algo = job["axes"]["algo"].as_str().unwrap();
+        assert!(matches!(algo, "ppo" | "sac"));
+        assert_eq!(
+            job["command"],
+            serde_json::json!([
+                "./train",
+                "run",
+                "--config",
+                format!("configs/{algo}-s{seed}.toml"),
+            ]),
+            "each point needs its pre-generated producer config"
+        );
+    }
     assert_eq!(
         command["command"],
-        serde_json::json!([
-            "./train",
-            "run",
-            "--config",
-            "configs/ppo.toml",
-            "--seed",
-            "0",
-            "--run-dir",
-            "~/runs/seed-sweep/{job_id}"
-        ])
+        serde_json::json!(["./train", "run", "--config", "configs/ppo-s0.toml"])
     );
     assert!(
         command.get("cwd").is_none(),
@@ -354,13 +903,10 @@ fn the_hpo_gang_places_the_tuner_on_one_host_and_a_trial_worker_on_each_other() 
 
 #[test]
 fn every_documented_manifest_parses_and_expands() {
-    // `distributed-service.toml` used `{IMAGE}` from `env` in its command, which
-    // is not a template variable, and was refused before any inventory
-    // lookup: the flagship example did not parse. Every file is planned here,
-    // occupancy, and these `.example` hosts answer nothing, so a gang is
-    let dir =
-        std::env::temp_dir().join(format!("spacedeck-manifests-state-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    // Matrices retain CLI preview coverage. Gang planning and admission use
+    // only the core's pure APIs and declared fixture occupancy; the documented
+    // `.example` addresses are never contacted.
+    let (config, inventory) = spacedeck::inventory::Inventory::from_toml(CONFIG).unwrap();
     let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/manifests");
     let mut checked = 0;
     for entry in std::fs::read_dir(docs).unwrap() {
@@ -368,25 +914,75 @@ fn every_documented_manifest_parses_and_expands() {
         if path.extension().is_none_or(|e| e != "toml") {
             continue;
         }
-        let out: Output = Command::new(env!("CARGO_BIN_EXE_spacedeck"))
-            .env("SPACEDECK_CONFIG", config_path())
-            .env("XDG_STATE_HOME", &dir)
-            .args([
-                "--json",
-                "submit",
-                "--plan",
-                path.to_str().unwrap(),
-                "--on",
-                "edge,queue[1-4],archive[1-3]",
-            ])
-            .output()
-            .expect("failed to run the spacedeck binary");
-        let body: serde_json::Value = serde_json::from_slice(&out.stdout)
-            .unwrap_or_else(|e| panic!("{}: not JSON ({e}): {out:?}", path.display()));
-        match out.status.code() {
-            Some(0) => {}
-            Some(3) => assert_eq!(body["code"], "unreachable", "{}: {body}", path.display()),
-            other => panic!("{}: exit {other:?}: {body}", path.display()),
+        let text = std::fs::read_to_string(&path).unwrap();
+        let parsed = spacedeck::manifest::Manifest::from_toml(&text)
+            .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        match parsed.manifest.kind {
+            spacedeck::manifest::ManifestKind::Matrix => {
+                let name = path.file_name().unwrap().to_str().unwrap();
+                let body = plan(name, &["--on", "edge,queue[1-4],archive[1-3]"]);
+                let jobs = body["jobs"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{}: no matrix jobs in {body}", path.display()));
+                assert!(!jobs.is_empty(), "{}: expanded to no jobs", path.display());
+            }
+            spacedeck::manifest::ManifestKind::Gang => {
+                let prepared = spacedeck::schedule::prepare_submission(
+                    &text,
+                    None,
+                    None,
+                    &config.limits,
+                    &|expression| {
+                        spacedeck::hostset::resolve_hosts(
+                            expression,
+                            &inventory,
+                            spacedeck::hostset::Allowlist::Enforced,
+                            &config.limits,
+                            spacedeck::hostset::Usage::Exec,
+                        )
+                        .map_err(|error| error.to_string())
+                    },
+                )
+                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+                let spacedeck::schedule::PreparedSubmission::Gang(prepared) = prepared else {
+                    panic!("{}: expected a gang", path.display());
+                };
+                let previews = prepared
+                    .plan
+                    .command_previews()
+                    .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+                assert_eq!(previews.len(), prepared.plan.workers as usize);
+                assert_eq!(previews.first().and_then(|preview| preview.rank), Some(0));
+
+                // The fixture declares every candidate idle. Admission is
+                // still rank-aware: it honors each resolved rank host set,
+                // tag requirement and slot count without asking any target.
+                let candidates: Vec<_> = prepared
+                    .hosts
+                    .iter()
+                    .map(|host| (host.clone(), host.slots))
+                    .collect();
+                let admission = prepared
+                    .plan
+                    .admit(&candidates, &|expression, host| {
+                        prepared
+                            .host_sets
+                            .get(expression)
+                            .is_some_and(|hosts| hosts.contains(&host.name))
+                    })
+                    .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+                assert_eq!(admission.world_size, prepared.plan.workers);
+                assert_eq!(admission.assignments.len(), prepared.plan.workers as usize);
+                let placed: std::collections::BTreeSet<_> = admission
+                    .assignments
+                    .iter()
+                    .map(|assignment| assignment.host.as_str())
+                    .collect();
+                assert_eq!(placed.len(), admission.assignments.len());
+                if prepared.manifest.manifest.name == "distributed-service" {
+                    assert_queue_inference_recipe(&prepared, &previews, &admission);
+                }
+            }
         }
         checked += 1;
     }

@@ -26,13 +26,15 @@ use crate::capability::{self, Capabilities, JobSupport};
 use crate::inventory::Host;
 use crate::job::{JobId, JobMeta, JobStatus, LogSlice, PollReport, StateRoot};
 use crate::launch::{
-    self, LaunchSpec, PollScope, claim_slots_script, launch, log_script, occupancy_script,
-    poll_script,
+    self, LaunchSpec, PollScope, PruneCandidate, PruneIdentity, claim_slots_script, launch,
+    log_script, occupancy_script, poll_script,
 };
 use crate::manifest::RenderedCommand;
 use crate::render::{Script, WireCommand};
 use crate::token::{AuthorityClaim, SubmissionRecord, TokenAuthority, TokenIdentity, TokenOwner};
-use crate::transport::{Chunk, Transport, TransportError};
+use crate::transport::{BoxFuture, Chunk, Transport, TransportError};
+
+pub mod run;
 
 /// Maximum bytes returned by one log read or one frame in a follow stream.
 ///
@@ -202,6 +204,40 @@ pub enum JobClientError {
     /// The session layer refused, or could not read what came back.
     #[error(transparent)]
     Session(#[from] crate::session::SessionError),
+    /// A target acknowledged a coordinated job, but durable run progress could
+    /// not be recorded. Reconcile the run before retrying.
+    #[error(
+        "target {host} acknowledged job {job_id} for run {run_id}, member {member_id}, but durable run progress failed: {source}; reconcile before retrying"
+    )]
+    AcknowledgedRunProgress {
+        /// Durable coordinated run identity.
+        run_id: crate::run::RunId,
+        /// Manifest member whose target job was acknowledged.
+        member_id: String,
+        /// Exact acknowledged target job identity.
+        job_id: String,
+        /// Acknowledged target host, distinct from the host of the progress failure.
+        host: String,
+        /// Typed cause from durable progress recording.
+        #[source]
+        source: Box<JobClientError>,
+    },
+    /// A later gang rank failed after earlier ranks acknowledged their jobs.
+    /// Reconcile every listed target before retrying the submission.
+    #[error(
+        "gang launch for submission {submission_id} partially failed after acknowledging {} rank(s) [{}]: {source}",
+        .acknowledged.len(),
+        GangAcknowledgementDisplay(.acknowledged)
+    )]
+    PartialGangLaunch {
+        /// Stable submission identity used for rank ids and hostfile state.
+        submission_id: String,
+        /// Target acknowledgements received before the launch failure.
+        acknowledged: Vec<GangRankAcknowledgement>,
+        /// Original launch or cleanup failure.
+        #[source]
+        source: Box<JobClientError>,
+    },
     /// A workflow-attributed submission was invalid before any target
     /// transport or mutation was attempted.
     #[error("workflow job on {host} is invalid: {reason}")]
@@ -228,6 +264,11 @@ pub enum JobClientError {
         "idempotency token claims need an explicit [token_authority] (locator, machine_id and namespace); no claim was attempted"
     )]
     TokenAuthorityRequired,
+    /// Coordinated manifest operations need an explicit stable token authority.
+    #[error(
+        "coordinated manifest operations need an explicit [token_authority] (locator, machine_id and namespace); no run sidecar was accessed"
+    )]
+    RunAuthorityRequired,
     /// The configured authority resolved to a host with a different identity.
     #[error(
         "token authority host {host} reports machine id {found:?}, but configuration pins {expected:?}; refusing to claim"
@@ -284,6 +325,54 @@ pub enum JobClientError {
         host: String,
         /// Parsing or validation detail.
         message: String,
+    },
+    /// A coordinated run sidecar could not be read or durably published.
+    #[error("coordinated run sidecar on {host} is unavailable: {message}")]
+    RunSidecarUnavailable {
+        /// Inventory name of the authority host.
+        host: String,
+        /// Target or transport evidence for the refusal.
+        message: String,
+    },
+    /// A coordinated run sidecar returned malformed or inconsistent data.
+    #[error("coordinated run sidecar on {host} returned an invalid answer: {message}")]
+    RunSidecarProtocol {
+        /// Inventory name of the authority host.
+        host: String,
+        /// Parsing or validation detail.
+        message: String,
+    },
+    /// An explicit run ID has no committed sidecar under that manifest name.
+    #[error("coordinated run {run_id} for manifest {manifest_id:?} was not found")]
+    RunNotFound {
+        /// Manifest name used to derive the bounded catalog path.
+        manifest_id: String,
+        /// Canonical explicit run identity.
+        run_id: String,
+    },
+    /// A concurrent writer advanced the run record after this caller read it.
+    #[error(
+        "coordinated run sidecar on {host} changed concurrently (expected revision {expected_revision}/{expected_digest}, found {actual_revision}/{actual_digest}); reread before retrying"
+    )]
+    RunRecordConflict {
+        /// Inventory name of the authority host.
+        host: String,
+        /// Revision this caller intended to replace.
+        expected_revision: u64,
+        /// Digest this caller intended to replace.
+        expected_digest: String,
+        /// Revision found by the target.
+        actual_revision: u64,
+        /// Digest found by the target.
+        actual_digest: String,
+    },
+    /// The run-wide permit cap is currently full; the member remains queued.
+    #[error("coordinated run {run_id} is at its max_parallel cap of {cap}; member remains queued")]
+    RunCapacityFull {
+        /// Canonical run identity whose permits are at capacity.
+        run_id: String,
+        /// Persisted run-wide parallelism cap.
+        cap: usize,
     },
     /// The host carries jobs with a weaker guarantee, and the caller did not
     /// opt in.
@@ -462,6 +551,9 @@ pub enum JobClientError {
         /// Maximum bytes accepted in one frame.
         ceiling: u64,
     },
+    /// A streaming log follow cannot make progress with an empty frame limit.
+    #[error("log follow requires a positive per-frame byte limit")]
+    LogFollowZeroBytes,
     /// A remote command exited non-zero.
     #[error("{operation} on {host} failed with exit {exit}: {stderr}")]
     RemoteFailed {
@@ -525,6 +617,75 @@ pub enum JobClientError {
     },
 }
 
+impl JobClientError {
+    /// Returns the host where this failure originated, when known.
+    ///
+    /// [`Self::AcknowledgedRunProgress`] carries an acknowledged target in its
+    /// own `host` field; this accessor follows its source so that target is not
+    /// mistaken for the host where durable progress failed.
+    #[must_use]
+    pub fn host(&self) -> Option<&str> {
+        match self {
+            Self::Transport(error) => Some(error.host()),
+            Self::Session(error) => match error {
+                crate::session::SessionError::NoSuchSession { host, .. }
+                | crate::session::SessionError::NotLocal { host }
+                | crate::session::SessionError::MalformedPeek { host, .. } => Some(host),
+                crate::session::SessionError::Transport { source, .. } => Some(source.host()),
+                crate::session::SessionError::MalformedTarget { .. }
+                | crate::session::SessionError::MalformedName { .. } => None,
+            },
+            Self::AcknowledgedRunProgress { source, .. }
+            | Self::PartialGangLaunch { source, .. }
+            | Self::GangCleanupUnresolved { source, .. } => source.host(),
+            Self::WorkflowInvalid { host, .. }
+            | Self::WorkflowFenceFailed { host, .. }
+            | Self::AuthorityIdentityMismatch { host, .. }
+            | Self::TokenProtocol { host, .. }
+            | Self::TokenAuthorityUnavailable { host, .. }
+            | Self::SubmissionRecordUnavailable { host, .. }
+            | Self::SubmissionRecordConflict { host, .. }
+            | Self::SubmissionRecordProtocol { host, .. }
+            | Self::RunSidecarUnavailable { host, .. }
+            | Self::RunSidecarProtocol { host, .. }
+            | Self::RunRecordConflict { host, .. }
+            | Self::JobsDegraded { host, .. }
+            | Self::JobsUnsupported { host, .. }
+            | Self::NoMachineId { host }
+            | Self::TooManyTenants { host, .. }
+            | Self::NoCapacity { host, .. }
+            | Self::TenantLeaseIndeterminate { host, .. }
+            | Self::LaunchIndeterminate { host, .. }
+            | Self::ManifestStoreIndeterminate { host, .. }
+            | Self::IdempotencyConflict { host, .. }
+            | Self::RemoteFailed { host, .. }
+            | Self::NoSuchJob { host, .. }
+            | Self::SchemaMismatch { host, .. }
+            | Self::CorruptMetadata { host, .. } => Some(host),
+            Self::Launch(_)
+            | Self::Job(_)
+            | Self::Authority(_)
+            | Self::TokenAuthorityRequired
+            | Self::RunAuthorityRequired
+            | Self::RunNotFound { .. }
+            | Self::RunCapacityFull { .. }
+            | Self::ManifestTooLarge { .. }
+            | Self::GangLaunchInvalid { .. }
+            | Self::LogReadTooLarge { .. }
+            | Self::LogFollowZeroBytes => None,
+        }
+    }
+}
+
+fn prune_protocol_error(host: &Host, message: String) -> JobClientError {
+    JobClientError::RemoteFailed {
+        operation: "prune retention protocol".to_owned(),
+        host: host.name.clone(),
+        exit: 0,
+        stderr: message,
+    }
+}
+
 /// The knobs a gang launch shares across every rank.
 ///
 /// A struct rather than three more parameters: `launch_gang` already takes the
@@ -540,19 +701,77 @@ pub struct GangLaunchOptions {
     pub env_passthrough: Vec<String>,
     /// Cap on zero-slot jobs per host. Gangs routinely have a zero-slot rank.
     pub max_tenants: Option<usize>,
+    /// Coordinated run identity shared by every rank's launch metadata.
+    pub run_id: Option<crate::run::RunId>,
+}
+
+/// One rank acknowledgement retained when a later gang launch fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GangRankAcknowledgement {
+    /// Zero-based gang rank.
+    pub rank: u32,
+    /// Inventory name of the target that acknowledged this rank.
+    pub host: String,
+    /// Immutable job identity returned by the target.
+    pub job_id: JobId,
+    /// Whether this call created the target job or reconciled an existing one.
+    pub origin: SubmitOrigin,
+}
+
+struct GangAcknowledgementDisplay<'a>(&'a [GangRankAcknowledgement]);
+
+impl std::fmt::Display for GangAcknowledgementDisplay<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (index, acknowledgement) in self.0.iter().enumerate() {
+            if index > 0 {
+                formatter.write_str(", ")?;
+            }
+            write!(
+                formatter,
+                "rank {} on {} job {} ({})",
+                acknowledgement.rank,
+                acknowledgement.host,
+                acknowledgement.job_id,
+                match acknowledgement.origin {
+                    SubmitOrigin::Created => "created",
+                    SubmitOrigin::Existing => "existing",
+                }
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Receives a gang rank acknowledgement before launch advances to the next rank.
+pub(crate) trait GangAcknowledgementSink: Send {
+    fn acknowledged(
+        &mut self,
+        acknowledgement: GangRankAcknowledgement,
+    ) -> BoxFuture<'_, Result<(), JobClientError>>;
+}
+
+struct IgnoreGangAcknowledgements;
+
+impl GangAcknowledgementSink for IgnoreGangAcknowledgements {
+    fn acknowledged(
+        &mut self,
+        _acknowledgement: GangRankAcknowledgement,
+    ) -> BoxFuture<'_, Result<(), JobClientError>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// Inputs shared by the validation, preparation and publication phases of a
 /// gang launch.
-struct GangLaunchRequest<'a> {
-    hosts: &'a [Host],
-    plan: &'a crate::gang::GangPlan,
-    admission: &'a crate::gang::Admission,
-    gang_id: &'a str,
-    submission_id: &'a str,
-    created_at_ms: u64,
-    options: &'a GangLaunchOptions,
-    effective_environment: &'a crate::env::CapturedEnvironment,
+pub(crate) struct GangLaunchRequest<'a> {
+    pub(crate) hosts: &'a [Host],
+    pub(crate) plan: &'a crate::gang::GangPlan,
+    pub(crate) admission: &'a crate::gang::Admission,
+    pub(crate) gang_id: &'a str,
+    pub(crate) submission_id: &'a str,
+    pub(crate) created_at_ms: u64,
+    pub(crate) options: &'a GangLaunchOptions,
+    pub(crate) effective_environment: &'a crate::env::CapturedEnvironment,
 }
 
 /// One rank prepared for submission after every local check has passed.
@@ -591,6 +810,8 @@ pub struct SubmitRequest {
     pub tag: Option<String>,
     /// The manifest this job came from, if any.
     pub manifest_id: Option<String>,
+    /// Coordinated run identity for a manifest member, when present.
+    pub run_id: Option<crate::run::RunId>,
     /// The gang this job is a rank of, if any.
     ///
     /// `JobMeta` has carried this field and `rank` since that change and `submit` set
@@ -644,6 +865,7 @@ impl Default for SubmitRequest {
             env: std::collections::BTreeMap::new(),
             tag: None,
             manifest_id: None,
+            run_id: None,
             gang_id: None,
             rank: None,
             axes: std::collections::BTreeMap::new(),
@@ -1624,7 +1846,7 @@ impl<'a> JobClient<'a> {
     /// Submits one job and records whether this invocation created its target
     /// record. Gang rollback must cancel only records it owns: a concurrent
     /// retry can reconcile an already-created rank successfully.
-    async fn submit_with_origin(
+    pub(crate) async fn submit_with_origin(
         &self,
         host: &Host,
         request: &SubmitRequest,
@@ -2023,6 +2245,7 @@ impl<'a> JobClient<'a> {
                 schema: crate::contract::SCHEMA.to_owned(),
                 job_id: id.clone(),
                 manifest_id: request.manifest_id.clone(),
+                run_id: None,
                 gang_id: request.gang_id.clone(),
                 rank: request.rank,
                 tag: request.tag.clone(),
@@ -2040,6 +2263,9 @@ impl<'a> JobClient<'a> {
                     .map(|_| request.workflow_external_work),
             },
         );
+        if let Some(run_id) = request.run_id.clone() {
+            spec = spec.with_run_id(run_id);
+        }
         spec.cwd.clone_from(&request.cwd);
         spec.env.clone_from(&request.env);
         spec.log_cap_bytes = request.log_cap_bytes;
@@ -2492,7 +2718,7 @@ impl<'a> JobClient<'a> {
         // misinterpretation instead of a refusal. Compared rather than parsed:
         // the contract is one string, and a client that does not recognise it
         // has nothing to fall back on.
-        if meta.schema != crate::contract::SCHEMA {
+        if !meta.is_supported_version() {
             return Err(JobClientError::SchemaMismatch {
                 id: id.to_string(),
                 host: host.name.clone(),
@@ -2525,7 +2751,8 @@ impl<'a> JobClient<'a> {
             })
     }
 
-    /// Removes finished job directories older than `days`, and says how many.
+    /// Removes old verified legacy jobs. Coordinated and unrecognized jobs
+    /// require authority-aware retention and cause this operation to fail.
     ///
     /// The architecture's "garbage-collected on next contact", which nothing was doing. Best
     /// effort by nature: a host that cannot be reached simply keeps its
@@ -2533,19 +2760,101 @@ impl<'a> JobClient<'a> {
     ///
     /// # Errors
     ///
-    /// [`JobClientError::Transport`].
+    /// Returns [`JobClientError::Transport`] when the host cannot answer,
+    /// [`JobClientError::RemoteFailed`] for a malformed retention frame or a
+    /// target-side recheck/removal failure, [`JobClientError::NoSuchJob`] or
+    /// [`JobClientError::CorruptMetadata`] when a legacy candidate's metadata
+    /// is absent or unreadable, and [`JobClientError::SchemaMismatch`] when it
+    /// does not carry the exact legacy schema/run-id pairing.
     pub async fn prune(&self, host: &Host, days: u32) -> Result<usize, JobClientError> {
+        let candidates = self.prune_candidates(host, days).await?;
+        if let Some(candidate) = candidates
+            .iter()
+            .find(|candidate| candidate.identity != PruneIdentity::Legacy)
+        {
+            return Err(prune_protocol_error(
+                host,
+                format!(
+                    "job {} is coordinated or has unknown identity; retention authority required",
+                    candidate.job_id
+                ),
+            ));
+        }
+        for candidate in &candidates {
+            let metadata = self.meta(host, &candidate.job_id).await?;
+            if metadata.job_id != candidate.job_id
+                || metadata.schema != crate::contract::SCHEMA
+                || metadata.run_id.is_some()
+            {
+                return Err(prune_protocol_error(
+                    host,
+                    format!(
+                        "job {} metadata does not match its verified legacy candidate identity",
+                        candidate.job_id
+                    ),
+                ));
+            }
+        }
+        self.prune_selected_candidates(host, days, &candidates)
+            .await
+    }
+
+    /// Lists bounded expired target jobs with their proven identity.
+    pub(crate) async fn prune_candidates(
+        &self,
+        host: &Host,
+        days: u32,
+    ) -> Result<Vec<PruneCandidate>, JobClientError> {
         let context = self.context(host).await?;
         let out = self
             .exec(
                 host,
                 &context,
-                "prune",
-                &launch::prune_script(&context.state_root, days),
+                "prune candidates",
+                &launch::prune_candidates_script(&context.state_root, days),
                 None,
             )
             .await?;
-        Ok(launch::parse_prune(&out))
+        launch::parse_prune_candidates(&out).map_err(|message| prune_protocol_error(host, message))
+    }
+
+    /// Deletes selected legacy or authority-approved coordinated candidates.
+    ///
+    /// The target repeats age, active-index, directory, ended-marker and exact
+    /// identity checks immediately before removal. Batches cap the command
+    /// size and a count mismatch is a retention failure.
+    pub(crate) async fn prune_selected_candidates(
+        &self,
+        host: &Host,
+        days: u32,
+        candidates: &[PruneCandidate],
+    ) -> Result<usize, JobClientError> {
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+        if candidates.len() > launch::MAX_PRUNE_CANDIDATES
+            || candidates
+                .iter()
+                .any(|candidate| candidate.identity == PruneIdentity::Unknown)
+        {
+            return Err(prune_protocol_error(
+                host,
+                "invalid or over-limit selected prune candidates".to_owned(),
+            ));
+        }
+        let context = self.context(host).await?;
+        let mut removed = 0;
+        for batch in candidates.chunks(launch::MAX_PRUNE_BATCH) {
+            let script = launch::prune_selected_script(&context.state_root, days, batch)
+                .ok_or_else(|| prune_protocol_error(host, "invalid prune batch".to_owned()))?;
+            let out = self
+                .exec(host, &context, "prune selected", &script, None)
+                .await?;
+            let count = launch::parse_prune_selected(&out, batch.len())
+                .map_err(|message| prune_protocol_error(host, message))?;
+            removed += count;
+        }
+        Ok(removed)
     }
 
     /// How many process groups are using this host's GPUs and are not ours.
@@ -2644,6 +2953,7 @@ impl<'a> JobClient<'a> {
     ///
     /// # Errors
     ///
+    /// [`JobClientError::LogFollowZeroBytes`] when `max_bytes` is zero,
     /// [`JobClientError::Job`] when a frame is malformed, or
     /// [`JobClientError::Transport`] when probing the host fails before the
     /// stream can start.
@@ -2657,6 +2967,9 @@ impl<'a> JobClient<'a> {
         records: mpsc::Sender<LogFollowRecord>,
     ) -> Result<LogFollowReport, JobClientError> {
         check_log_bound(max_bytes)?;
+        if max_bytes == 0 {
+            return Err(JobClientError::LogFollowZeroBytes);
+        }
         let context = self.context(host).await?;
         let script = log_follow_script(&context.state_root, id, stderr, offset, max_bytes);
         let command = context.wire.render(&script);
@@ -2976,7 +3289,30 @@ impl<'a> JobClient<'a> {
         owner: &TokenOwner,
         record: &SubmissionRecord,
     ) -> Result<(), JobClientError> {
-        self.store_submission_record_cas_inner(authority, inventory, token, owner, None, record)
+        let identity = authority.token(token)?;
+        self.store_submission_record_with_identity(authority, inventory, &identity, owner, record)
+            .await
+    }
+
+    /// Publishes a submission record using an already persisted token identity.
+    ///
+    /// This supports coordinated runs whose durable authority stores the
+    /// digest identity but deliberately does not retain the caller's raw token.
+    /// The identity must still belong to this configured authority namespace.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same authority, durability, conflict, and protocol errors
+    /// as [`Self::store_submission_record`].
+    pub async fn store_submission_record_with_identity(
+        &self,
+        authority: &TokenAuthority,
+        inventory: &[Host],
+        identity: &TokenIdentity,
+        owner: &TokenOwner,
+        record: &SubmissionRecord,
+    ) -> Result<(), JobClientError> {
+        self.store_submission_record_cas_inner(authority, inventory, identity, owner, None, record)
             .await
     }
 
@@ -3008,10 +3344,43 @@ impl<'a> JobClient<'a> {
         expected: &SubmissionRecord,
         record: &SubmissionRecord,
     ) -> Result<(), JobClientError> {
+        let identity = authority.token(token)?;
+        self.store_submission_record_cas_with_identity(
+            authority, inventory, &identity, owner, expected, record,
+        )
+        .await
+    }
+
+    /// Atomically replaces a record by its persisted token identity.
+    ///
+    /// The raw caller token is not needed because `TokenIdentity` is already
+    /// the namespace-scoped, digest-only authority key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JobClientError::Authority`] for an invalid authority or
+    /// identity, [`JobClientError::AuthorityIdentityMismatch`] when the
+    /// resolved host does not match the authority's pinned machine identity,
+    /// [`JobClientError::TokenAuthorityUnavailable`] when the authority cannot
+    /// be reached, [`JobClientError::SubmissionRecordProtocol`] when the
+    /// identity belongs to another authority namespace or the helper returns
+    /// a malformed answer, [`JobClientError::SubmissionRecordConflict`] when
+    /// the stored digest differs from `expected`, and
+    /// [`JobClientError::SubmissionRecordUnavailable`] when the target cannot
+    /// provide the durable update.
+    pub async fn store_submission_record_cas_with_identity(
+        &self,
+        authority: &TokenAuthority,
+        inventory: &[Host],
+        identity: &TokenIdentity,
+        owner: &TokenOwner,
+        expected: &SubmissionRecord,
+        record: &SubmissionRecord,
+    ) -> Result<(), JobClientError> {
         self.store_submission_record_cas_inner(
             authority,
             inventory,
-            token,
+            identity,
             owner,
             Some(expected),
             record,
@@ -3023,12 +3392,12 @@ impl<'a> JobClient<'a> {
         &self,
         authority: &TokenAuthority,
         inventory: &[Host],
-        token: &str,
+        identity: &TokenIdentity,
         owner: &TokenOwner,
         expected: Option<&SubmissionRecord>,
         record: &SubmissionRecord,
     ) -> Result<(), JobClientError> {
-        let identity = authority.token(token)?;
+        validate_authority_token_identity(authority, identity)?;
         let bytes = record
             .encode()
             .map_err(|error| JobClientError::SubmissionRecordProtocol {
@@ -3064,7 +3433,7 @@ impl<'a> JobClient<'a> {
                 "submission record store",
                 &submission_record_store_script(
                     &context.state_root,
-                    &identity,
+                    identity,
                     owner,
                     expected_digest.as_deref(),
                 ),
@@ -3106,6 +3475,34 @@ impl<'a> JobClient<'a> {
         owner: &TokenOwner,
     ) -> Result<Option<SubmissionRecord>, JobClientError> {
         let identity = authority.token(token)?;
+        self.read_submission_record_with_identity(authority, inventory, &identity, owner)
+            .await
+    }
+
+    /// Reads the durable submission record using a persisted token identity.
+    ///
+    /// `None` means the claim is valid but its record has not been published;
+    /// callers must retain the claim and report reconciliation required. A
+    /// malformed record is an error rather than an empty result.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JobClientError::Authority`] for an invalid authority or
+    /// identity, [`JobClientError::AuthorityIdentityMismatch`] when the
+    /// resolved host does not match the authority's pinned machine identity,
+    /// [`JobClientError::TokenAuthorityUnavailable`] when the authority cannot
+    /// be reached, [`JobClientError::SubmissionRecordUnavailable`] when the
+    /// record cannot be read, and [`JobClientError::SubmissionRecordProtocol`]
+    /// when the identity belongs to another namespace or the response is
+    /// malformed or owned by another caller.
+    pub async fn read_submission_record_with_identity(
+        &self,
+        authority: &TokenAuthority,
+        inventory: &[Host],
+        identity: &TokenIdentity,
+        owner: &TokenOwner,
+    ) -> Result<Option<SubmissionRecord>, JobClientError> {
+        validate_authority_token_identity(authority, identity)?;
         let (host, context) = self
             .authority_context(authority, inventory)
             .await
@@ -3115,7 +3512,7 @@ impl<'a> JobClient<'a> {
                 host,
                 &context,
                 "submission record read",
-                &submission_record_read_script(&context.state_root, &identity, owner),
+                &submission_record_read_script(&context.state_root, identity, owner),
                 None,
             )
             .await
@@ -3874,6 +4271,43 @@ impl<'a> JobClient<'a> {
         options: &GangLaunchOptions,
         effective_environment: &crate::env::CapturedEnvironment,
     ) -> Result<Vec<(u32, String, JobId)>, JobClientError> {
+        self.launch_gang_with_submission_id_at_and_environment_with_origin(
+            hosts,
+            plan,
+            admission,
+            gang_id,
+            submission_id,
+            created_at_ms,
+            options,
+            effective_environment,
+        )
+        .await
+        .map(|ranks| {
+            ranks
+                .into_iter()
+                .map(|(rank, host, id, _origin)| (rank, host, id))
+                .collect()
+        })
+    }
+
+    /// Launches a gang and preserves whether this caller created or reconciled
+    /// each deterministic rank. Coordinated schedulers use this to run
+    /// placement observers only for ranks created by this invocation.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "retain the shared gang transaction and compatibility argument set"
+    )]
+    pub(crate) async fn launch_gang_with_submission_id_at_and_environment_with_origin(
+        &self,
+        hosts: &[Host],
+        plan: &crate::gang::GangPlan,
+        admission: &crate::gang::Admission,
+        gang_id: &str,
+        submission_id: &str,
+        created_at_ms: u64,
+        options: &GangLaunchOptions,
+        effective_environment: &crate::env::CapturedEnvironment,
+    ) -> Result<Vec<(u32, String, JobId, SubmitOrigin)>, JobClientError> {
         let input = GangLaunchRequest {
             hosts,
             plan,
@@ -3884,13 +4318,15 @@ impl<'a> JobClient<'a> {
             options,
             effective_environment,
         };
-        self.launch_gang_request(&input).await
+        let mut sink = IgnoreGangAcknowledgements;
+        self.launch_gang_request(&input, &mut sink).await
     }
 
-    async fn launch_gang_request(
+    pub(crate) async fn launch_gang_request(
         &self,
         input: &GangLaunchRequest<'_>,
-    ) -> Result<Vec<(u32, String, JobId)>, JobClientError> {
+        sink: &mut dyn GangAcknowledgementSink,
+    ) -> Result<Vec<(u32, String, JobId, SubmitOrigin)>, JobClientError> {
         validate_gang_launch_request(input)?;
         let prepared = self.prepare_gang_launch(input).await?;
         self.write_hostfile(
@@ -3903,6 +4339,7 @@ impl<'a> JobClient<'a> {
 
         let mut launched = Vec::with_capacity(prepared.ranks.len());
         let mut owned = Vec::with_capacity(prepared.ranks.len());
+        let mut acknowledged = Vec::with_capacity(prepared.ranks.len());
         for rank in prepared.ranks {
             let PreparedGangRank {
                 assignment,
@@ -3910,25 +4347,42 @@ impl<'a> JobClient<'a> {
                 request,
             } = rank;
             match self.submit_with_origin(&host, &request).await {
-                Ok((id, SubmitOrigin::Created)) => {
-                    let record = (assignment.rank, host.name.clone(), id);
-                    launched.push(record.clone());
-                    owned.push(record);
-                }
-                Ok((id, SubmitOrigin::Existing)) => {
-                    launched.push((assignment.rank, host.name.clone(), id));
+                Ok((id, origin)) => {
+                    launched.push((assignment.rank, host.name.clone(), id.clone(), origin));
+                    if origin == SubmitOrigin::Created {
+                        owned.push((assignment.rank, host.name.clone(), id.clone()));
+                    }
+                    let acknowledgement = GangRankAcknowledgement {
+                        rank: assignment.rank,
+                        host: host.name.clone(),
+                        job_id: id,
+                        origin,
+                    };
+                    acknowledged.push(acknowledgement.clone());
+                    sink.acknowledged(acknowledgement).await?;
                 }
                 Err(error) => {
-                    if let Some(cleanup) = self.unwind_gang(input.hosts, &owned, input.plan).await {
-                        return Err(JobClientError::GangCleanupUnresolved {
+                    let source = if let Some(cleanup) =
+                        self.unwind_gang(input.hosts, &owned, input.plan).await
+                    {
+                        JobClientError::GangCleanupUnresolved {
                             submission_id: input.submission_id.to_owned(),
                             source: Box::new(error),
                             unresolved: cleanup.unresolved,
                             first_job_id: cleanup.first_job_id,
                             reason: cleanup.reason,
-                        });
+                        }
+                    } else {
+                        error
+                    };
+                    if acknowledged.is_empty() {
+                        return Err(source);
                     }
-                    return Err(error);
+                    return Err(JobClientError::PartialGangLaunch {
+                        submission_id: input.submission_id.to_owned(),
+                        acknowledged,
+                        source: Box::new(source),
+                    });
                 }
             }
         }
@@ -4348,8 +4802,10 @@ enum ExistingJobState {
 
 /// Whether one submit invocation created or reconciled a deterministic job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SubmitOrigin {
+pub enum SubmitOrigin {
+    /// This invocation created and acknowledged the target job.
     Created,
+    /// This invocation reconciled an existing deterministic target job.
     Existing,
 }
 
@@ -4381,6 +4837,7 @@ fn metadata_matches(meta: &JobMeta, expected: &JobMeta, expected_slots: usize) -
     meta.schema == expected.schema
         && meta.job_id == expected.job_id
         && meta.manifest_id == expected.manifest_id
+        && meta.run_id == expected.run_id
         && meta.gang_id == expected.gang_id
         && meta.rank == expected.rank
         && meta.tag == expected.tag
@@ -4614,6 +5071,7 @@ fn prepare_gang_rank(
             .tag
             .or_else(|| Some(format!("{}-r{}", input.plan.name, assignment.rank))),
         manifest_id: Some(input.plan.name.clone()),
+        run_id: input.options.run_id.clone(),
         gang_id: Some(input.gang_id.to_owned()),
         rank: Some(assignment.rank),
         axes: std::collections::BTreeMap::from([
@@ -5345,6 +5803,26 @@ fn require_durable_authority_capability(
         host: host.name.clone(),
         message: "target capability probe did not report has_python3=yes; refusing durable authority mutation".to_owned(),
     })
+}
+
+/// Validates a digest-only token identity supplied by a coordinated run.
+///
+/// Persisted run records intentionally retain the identity rather than the
+/// caller's raw token. The namespace must still match the configured authority
+/// before any target path is derived.
+fn validate_authority_token_identity(
+    authority: &TokenAuthority,
+    identity: &TokenIdentity,
+) -> Result<(), JobClientError> {
+    authority.validate()?;
+    identity.validate()?;
+    if identity.namespace != authority.namespace {
+        return Err(JobClientError::SubmissionRecordProtocol {
+            host: authority.locator.clone(),
+            message: "token identity belongs to a different authority namespace".to_owned(),
+        });
+    }
+    Ok(())
 }
 
 /// Validates the inputs accepted by the compatibility token protocol.
@@ -7755,6 +8233,7 @@ home=/home/user
             schema: crate::contract::SCHEMA.to_owned(),
             job_id: JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap(),
             manifest_id: None,
+            run_id: None,
             gang_id: None,
             rank: None,
             tag: Some("workflow:stage".to_owned()),
@@ -7858,6 +8337,7 @@ home=/home/user
                 schema: crate::contract::SCHEMA.to_owned(),
                 job_id: JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap(),
                 manifest_id: None,
+                run_id: None,
                 gang_id: None,
                 rank: None,
                 tag: Some("workflow:stage".to_owned()),
@@ -8351,6 +8831,56 @@ home=/home/user
         }
     }
 
+    struct CorruptLegacyPruneTransport {
+        calls: std::sync::atomic::AtomicUsize,
+        id: JobId,
+    }
+
+    impl Transport for CorruptLegacyPruneTransport {
+        fn exec<'a>(
+            &'a self,
+            _host: &'a Host,
+            _command: &'a str,
+            _stdin: Option<&'a [u8]>,
+        ) -> crate::transport::BoxFuture<'a, Result<crate::transport::ExecOutcome, TransportError>>
+        {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let id = self.id.clone();
+            Box::pin(async move {
+                let stdout = match call {
+                    0 => follow_probe().stdout,
+                    1 => format!(
+                        "prune-candidates-v1\ncandidate\t{id}\tlegacy\ncount\t1\ncomplete\n"
+                    ),
+                    2 => format!(
+                        "{{\"schema\":\"{}\",\"job_id\":\"{id}\",broken",
+                        crate::contract::SCHEMA
+                    ),
+                    _ => panic!("unexpected prune transport request {call}"),
+                };
+                Ok(crate::transport::ExecOutcome {
+                    exit: Some(0),
+                    stdout,
+                    stderr: String::new(),
+                    truncated: false,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn prune_preserves_corrupt_legacy_json_before_selected_deletion() {
+        let id = JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap();
+        let transport = CorruptLegacyPruneTransport {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            id,
+        };
+        let client = JobClient::new(&transport);
+        let error = client.prune(&follow_host(), 7).await.unwrap_err();
+        assert!(matches!(error, JobClientError::CorruptMetadata { .. }));
+        assert_eq!(transport.calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
     fn follow_probe() -> crate::transport::ExecOutcome {
         crate::transport::ExecOutcome {
             exit: Some(0),
@@ -8417,6 +8947,74 @@ home=/home/user
                 outcome
             })
         }
+    }
+
+    struct CountingFollowTransport {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Transport for CountingFollowTransport {
+        fn exec<'a>(
+            &'a self,
+            _host: &'a Host,
+            _command: &'a str,
+            _stdin: Option<&'a [u8]>,
+        ) -> crate::transport::BoxFuture<'a, Result<crate::transport::ExecOutcome, TransportError>>
+        {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move { Ok(follow_probe()) })
+        }
+
+        fn exec_streaming<'a>(
+            &'a self,
+            _host: &'a Host,
+            _command: &'a str,
+            _stdin: Option<&'a [u8]>,
+            _sender: tokio::sync::mpsc::Sender<Chunk>,
+        ) -> crate::transport::BoxFuture<'a, Result<crate::transport::ExecOutcome, TransportError>>
+        {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move { Ok(follow_probe()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn zero_byte_log_follow_is_rejected_before_transport() {
+        let transport = CountingFollowTransport {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let client = JobClient::new(&transport);
+        let (sender, _receiver) = mpsc::channel(1);
+        let result = client
+            .log_follow(
+                &follow_host(),
+                &JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap(),
+                false,
+                0,
+                0,
+                sender,
+            )
+            .await;
+
+        let error = result.expect_err("zero-byte streaming limit was accepted");
+        assert!(matches!(error, JobClientError::LogFollowZeroBytes));
+        assert_eq!(
+            crate::contract::ErrorCode::from(&error),
+            crate::contract::ErrorCode::InvalidArguments
+        );
+        assert_eq!(transport.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn finite_log_bounds_keep_zero_and_oversized_read_behavior() {
+        assert_eq!(check_log_bound(0), Ok(()));
+        assert_eq!(
+            check_log_bound(LOG_FOLLOW_CHUNK_BYTES + 1),
+            Err(JobClientError::LogReadTooLarge {
+                requested: LOG_FOLLOW_CHUNK_BYTES + 1,
+                ceiling: LOG_FOLLOW_CHUNK_BYTES,
+            })
+        );
     }
 
     #[tokio::test]

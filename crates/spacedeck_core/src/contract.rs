@@ -459,7 +459,10 @@ impl From<&crate::schedule::ResumeError> for ErrorCode {
         use crate::schedule::ResumeError as E;
 
         match error {
-            E::NotStored { .. } => Self::NotFound,
+            E::AmbiguousRuns { .. }
+            | E::LegacyPlacementRefused { .. }
+            | E::RunCapIncrease { .. } => Self::InvalidArguments,
+            E::UnknownRun { .. } | E::NotStored { .. } => Self::NotFound,
             E::Stored { .. } => Self::InvalidManifest,
             E::Hosts(_) => Self::InvalidHostSet,
             // The narrowing parsed and resolved, but its intersection with a
@@ -479,6 +482,30 @@ impl From<&crate::schedule::ResumeError> for ErrorCode {
 }
 
 #[cfg(feature = "system")]
+impl From<&crate::schedule::SubmitError> for ErrorCode {
+    fn from(error: &crate::schedule::SubmitError) -> Self {
+        use crate::schedule::SubmitError as E;
+
+        match error {
+            E::Client(inner) => Self::from(inner),
+            E::RunCoordinationRequired | E::RunIdNotSelectable | E::RunCapIncrease { .. } => {
+                Self::InvalidArguments
+            }
+            E::RunSelection(inner) => Self::from(inner.as_ref()),
+            E::RunProgressUnknown { .. }
+            | E::TokenExecutionUnknown { .. }
+            | E::PreLaunchHook { .. }
+            | E::TokenPending { .. } => Self::Internal,
+            E::TokenConflict { .. } | E::GangAdmission(_) => Self::InvalidArguments,
+            E::Fingerprint(_) => Self::InvalidManifest,
+            E::ManifestStore { source, .. } | E::ManifestStoreIndeterminate { source, .. } => {
+                Self::from(source.as_ref())
+            }
+        }
+    }
+}
+
+#[cfg(feature = "system")]
 impl From<&crate::jobs::JobClientError> for ErrorCode {
     fn from(error: &crate::jobs::JobClientError) -> Self {
         use crate::jobs::JobClientError as E;
@@ -486,7 +513,11 @@ impl From<&crate::jobs::JobClientError> for ErrorCode {
         match error {
             E::Transport(_) => Self::Unreachable,
             E::Session(inner) => Self::from(inner),
+            E::AcknowledgedRunProgress { source, .. } | E::PartialGangLaunch { source, .. } => {
+                Self::from(source.as_ref())
+            }
             E::NoSuchJob { .. } => Self::NotFound,
+            E::LogFollowZeroBytes => Self::InvalidArguments,
             _ => Self::Internal,
         }
     }
@@ -1298,6 +1329,136 @@ mod tests {
         for (error, expected) in cases {
             assert_eq!(ErrorCode::from(&error), expected, "{error}");
         }
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn coordinated_run_selection_errors_keep_existing_error_codes() {
+        use crate::schedule::{ResumeError as R, SubmitError};
+
+        let run_id = crate::run::RunId::parse("a".repeat(64)).unwrap();
+        let cases = [
+            (
+                R::AmbiguousRuns {
+                    name: "sweep".to_owned(),
+                    run_ids: vec![run_id.clone()],
+                },
+                ErrorCode::InvalidArguments,
+            ),
+            (
+                R::UnknownRun {
+                    name: "sweep".to_owned(),
+                    run_id: run_id.clone(),
+                },
+                ErrorCode::NotFound,
+            ),
+            (
+                R::LegacyPlacementRefused {
+                    name: "sweep".to_owned(),
+                },
+                ErrorCode::InvalidArguments,
+            ),
+            (
+                R::RunCapIncrease {
+                    run_id: run_id.clone(),
+                    persisted: 2,
+                    requested: 3,
+                },
+                ErrorCode::InvalidArguments,
+            ),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(ErrorCode::from(&error), expected, "{error}");
+        }
+
+        let submit = SubmitError::RunSelection(Box::new(R::UnknownRun {
+            name: "sweep".to_owned(),
+            run_id,
+        }));
+        assert_eq!(ErrorCode::from(&submit), ErrorCode::NotFound);
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn acknowledged_run_progress_preserves_its_source_error_code() {
+        let error = crate::jobs::JobClientError::AcknowledgedRunProgress {
+            run_id: crate::run::RunId::parse("a".repeat(64)).expect("valid run ID"),
+            member_id: "member-1".to_owned(),
+            job_id: "job-1".to_owned(),
+            host: "target".to_owned(),
+            source: Box::new(crate::jobs::JobClientError::Transport(
+                crate::transport::TransportError::Unreachable {
+                    host: "authority".to_owned(),
+                    message: "connection refused".to_owned(),
+                },
+            )),
+        };
+
+        assert_eq!(ErrorCode::from(&error), ErrorCode::Unreachable);
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn partial_gang_launch_preserves_its_source_error_code() {
+        let error = crate::jobs::JobClientError::PartialGangLaunch {
+            submission_id: "sweep-1".to_owned(),
+            acknowledged: vec![crate::jobs::GangRankAcknowledgement {
+                rank: 0,
+                host: "rank-host".to_owned(),
+                job_id: crate::job::JobId::parse("sd-00000000000000000000000000")
+                    .expect("valid job ID"),
+                origin: crate::jobs::SubmitOrigin::Created,
+            }],
+            source: Box::new(crate::jobs::JobClientError::Transport(
+                crate::transport::TransportError::Unreachable {
+                    host: "failure-host".to_owned(),
+                    message: "connection refused".to_owned(),
+                },
+            )),
+        };
+
+        assert_eq!(ErrorCode::from(&error), ErrorCode::Unreachable);
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn partial_gang_cleanup_keeps_the_existing_internal_classification() {
+        use crate::jobs::JobClientError as E;
+
+        let error = E::PartialGangLaunch {
+            submission_id: "sweep-1".to_owned(),
+            acknowledged: vec![crate::jobs::GangRankAcknowledgement {
+                rank: 0,
+                host: "rank-host".to_owned(),
+                job_id: crate::job::JobId::parse("sd-00000000000000000000000000")
+                    .expect("valid job ID"),
+                origin: crate::jobs::SubmitOrigin::Created,
+            }],
+            source: Box::new(E::GangCleanupUnresolved {
+                submission_id: "sweep-1".to_owned(),
+                source: Box::new(E::Transport(
+                    crate::transport::TransportError::Unreachable {
+                        host: "failure-host".to_owned(),
+                        message: "connection refused".to_owned(),
+                    },
+                )),
+                unresolved: 1,
+                first_job_id: "rank-0-job".to_owned(),
+                reason: "cancel was not confirmed".to_owned(),
+            }),
+        };
+
+        assert_eq!(error.host(), Some("failure-host"));
+        assert_eq!(ErrorCode::from(&error), ErrorCode::Internal);
+        assert!(matches!(
+            &error,
+            E::PartialGangLaunch { source, .. }
+                if matches!(
+                    source.as_ref(),
+                    E::GangCleanupUnresolved { source, .. }
+                        if matches!(source.as_ref(), E::Transport(_))
+                )
+        ));
     }
 
     #[cfg(feature = "system")]

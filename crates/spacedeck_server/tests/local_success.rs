@@ -700,6 +700,11 @@ async fn rest_local_success_paths_use_real_target_state() {
     .await;
     assert_ok(status, &body);
     assert_eq!(body["manifest_id"], "rest-detail", "{body}");
+    let detail_run_id = body["run_id"]
+        .as_str()
+        .expect("REST submit run ID")
+        .to_owned();
+    assert_eq!(detail_run_id.len(), 64, "{body}");
     let detail_id = body["finished"][0]["job_id"]
         .as_str()
         .expect("REST finished job id")
@@ -719,7 +724,7 @@ async fn rest_local_success_paths_use_real_target_state() {
             .as_array()
             .expect("REST job rows")
             .iter()
-            .any(|row| row["job_id"] == detail_id),
+            .any(|row| row["job_id"] == detail_id && row["run_id"] == detail_run_id),
         "{body}"
     );
 
@@ -836,6 +841,10 @@ async fn rest_local_success_paths_use_real_target_state() {
     .await;
     assert_ok(status, &body);
     assert_eq!(body["total"], 2, "{body}");
+    let queue_run_id = body["run_id"]
+        .as_str()
+        .expect("REST queue run ID")
+        .to_owned();
     assert_eq!(body["running"].as_array().map(Vec::len), Some(1), "{body}");
     assert!(
         body["note"]
@@ -855,12 +864,14 @@ async fn rest_local_success_paths_use_real_target_state() {
         "/api/v1/resume",
         Some(serde_json::json!({
             "manifest_id": "rest-resume",
+            "run_id": queue_run_id.clone(),
             "hosts": "target"
         })),
     )
     .await;
     assert_ok(status, &body);
     assert_eq!(body["manifest_id"], "rest-resume", "{body}");
+    assert_eq!(body["run_id"], queue_run_id, "{body}");
     assert_eq!(body["already_placed"], 1, "{body}");
     assert_eq!(body["unplaced"].as_array().map(Vec::len), Some(0), "{body}");
     assert_eq!(body["running"].as_array().map(Vec::len), Some(1), "{body}");
@@ -1178,6 +1189,11 @@ async fn mcp_stdio_local_success_paths_use_real_target_state() {
         )
         .await;
     assert_eq!(body["manifest_id"], "mcp-detail", "{body}");
+    let detail_run_id = body["run_id"]
+        .as_str()
+        .expect("MCP submit run ID")
+        .to_owned();
+    assert_eq!(detail_run_id.len(), 64, "{body}");
     let detail_id = body["finished"][0]["job_id"]
         .as_str()
         .expect("MCP finished job id")
@@ -1287,6 +1303,10 @@ async fn mcp_stdio_local_success_paths_use_real_target_state() {
         )
         .await;
     assert_eq!(body["total"], 2, "{body}");
+    let queue_run_id = body["run_id"]
+        .as_str()
+        .expect("MCP queue run ID")
+        .to_owned();
     assert_eq!(body["running"].as_array().map(Vec::len), Some(1), "{body}");
     assert!(
         body["note"]
@@ -1303,10 +1323,15 @@ async fn mcp_stdio_local_success_paths_use_real_target_state() {
     let body = session
         .call(
             "resume",
-            serde_json::json!({"manifest_id": "mcp-resume", "hosts": "target"}),
+            serde_json::json!({
+                "manifest_id": "mcp-resume",
+                "run_id": queue_run_id.clone(),
+                "hosts": "target"
+            }),
         )
         .await;
     assert_eq!(body["manifest_id"], "mcp-resume", "{body}");
+    assert_eq!(body["run_id"], queue_run_id, "{body}");
     assert_eq!(body["already_placed"], 1, "{body}");
     assert_eq!(body["unplaced"].as_array().map(Vec::len), Some(0), "{body}");
     assert_eq!(body["running"].as_array().map(Vec::len), Some(1), "{body}");

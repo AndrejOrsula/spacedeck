@@ -11,14 +11,12 @@ sync_after = ["pull-logs"]
 
 [matrix]
 seed = [0, 1, 2, 3, 4]
-algo = ["ppo", "sac", "td3"]
+algo = ["ppo", "sac"]
 
 [job]
 cwd = "~/src/example-project"
 tag = "{algo}-s{seed}"
 command = [
   "./train", "run",
-  "--config", "configs/{algo}.toml",
-  "--seed", "{seed}",
-  "--run-dir", "~/runs/seed-sweep/{job_id}",
+  "--config", "configs/{algo}-s{seed}.toml",
 ]

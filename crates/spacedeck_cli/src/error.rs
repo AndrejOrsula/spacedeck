@@ -167,6 +167,35 @@ impl From<JobClientError> for CliError {
             // JobClient classification used to turn malformed pane data into
             // an unreachable host and discard the host carried by the cause.
             JobClientError::Session(session) => Self::from(session),
+            error @ JobClientError::AcknowledgedRunProgress { .. } => {
+                let code = ErrorCode::from(&error);
+                let host = error.host().map(str::to_owned);
+                let mut classified = Self::total_failure(error.to_string())
+                    .with_code(code)
+                    .with_retryable(false);
+                if let Some(host) = host {
+                    classified = classified.with_host(host);
+                }
+                classified
+            }
+            error @ JobClientError::PartialGangLaunch { .. } => {
+                // Earlier ranks may still be live after a later rank fails.
+                // Preserve the launch failure's class and host, but never
+                // describe a partially acknowledged gang as safe to retry.
+                let source = match &error {
+                    JobClientError::PartialGangLaunch { source, .. } => source.as_ref(),
+                    other => other,
+                };
+                let code = ErrorCode::from(source);
+                let host = source.host().map(str::to_owned);
+                let mut classified = Self::total_failure(error.to_string())
+                    .with_code(code)
+                    .with_retryable(false);
+                if let Some(host) = host {
+                    classified = classified.with_host(host);
+                }
+                classified
+            }
             error => {
                 let code = ErrorCode::from(&error);
                 let exit = exit_for(code);
@@ -430,6 +459,33 @@ mod tests {
         assert_eq!(e.code, Some(ErrorCode::Unreachable));
         assert_eq!(e.host.as_deref(), Some("edge"));
         assert_eq!(e.retryable, Some(false));
+    }
+
+    #[test]
+    fn partial_gang_launch_preserves_source_class_and_failure_host_without_retry() {
+        let error = JobClientError::PartialGangLaunch {
+            submission_id: "submission-a".to_owned(),
+            acknowledged: vec![spacedeck::jobs::GangRankAcknowledgement {
+                rank: 0,
+                host: "alpha".to_owned(),
+                job_id: spacedeck::job::JobId::mint(),
+                origin: spacedeck::jobs::SubmitOrigin::Created,
+            }],
+            source: Box::new(JobClientError::RemoteFailed {
+                operation: "launch gang rank".to_owned(),
+                host: "beta".to_owned(),
+                exit: 23,
+                stderr: "rank launch refused".to_owned(),
+            }),
+        };
+
+        let classified = CliError::from(error.clone());
+        assert_eq!(classified.exit, ExitCode::TotalFailure);
+        assert_eq!(classified.code, Some(ErrorCode::Internal));
+        assert_eq!(classified.host.as_deref(), Some("beta"));
+        assert_eq!(classified.retryable, Some(false));
+        assert!(classified.message.contains("submission-a"));
+        assert!(classified.message.contains("rank launch refused"));
     }
 
     #[test]

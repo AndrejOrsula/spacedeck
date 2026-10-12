@@ -1,9 +1,9 @@
 //! REST and MCP submit retries share one durable target-side submission.
 //!
-//! This drives both service faces against one [`Spacedeck`] and one real
-//! [`LocalTransport`]. The target writes a marker once for each submission
-//! member; retries must return the typed idempotent answer without adding
-//! marker lines or target job records.
+//! This drives both service faces against one [`Spacedeck`] and one
+//! [`HostTransport`] routed to a private local target. The target writes a
+//! marker once for each submission member; retries must return the typed
+//! idempotent answer without adding marker lines or target job records.
 
 #![cfg(all(feature = "http", feature = "mcp-http"))]
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
@@ -28,13 +28,13 @@ use rmcp::model::{
 use rmcp::model::{ReadResourceRequestParams, ResourceContents};
 use rmcp::service::ClientLifecycleMode;
 use rmcp::transport::StreamableHttpClientTransport;
-use spacedeck::Inventory;
 use spacedeck::audit::AuditLog;
 use spacedeck::plan::PlanStore;
+use spacedeck::ssh::{SshConfigFile, SshTransport};
 use spacedeck::token::TokenAuthority;
-use spacedeck::transport::LocalTransport;
 #[cfg(target_os = "linux")]
 use spacedeck::usage::UsageCounter;
+use spacedeck::{HostTransport, Inventory};
 use spacedeck_server::Spacedeck;
 use tower::ServiceExt as _;
 
@@ -55,6 +55,18 @@ const RESOURCE_STDOUT: &str = "r26-public-stdout\n";
 const RESOURCE_STDERR: &str = "r26-public-stderr\n";
 static FIXTURE_SERIAL: AtomicU64 = AtomicU64::new(0);
 
+fn create_private_directory(path: &std::path::Path) {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder
+        .create(path)
+        .expect("exclusive private fixture directory");
+}
+
 struct Fixture {
     deck: Spacedeck,
     root: PathBuf,
@@ -74,19 +86,24 @@ impl Fixture {
 
     fn new_with_ledger(inject_ledger: bool) -> Self {
         let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
+        let mut root = std::env::temp_dir().join(format!(
             "spacedeck-submission-parity-{}-{serial}",
             std::process::id()
         ));
-        let _ = std::fs::remove_dir_all(&root);
+        if !root.is_absolute() {
+            root = std::env::current_dir()
+                .expect("fixture current directory")
+                .join(root);
+        }
+        create_private_directory(&root);
         let target_root = root.join("target");
-        std::fs::create_dir_all(&target_root).expect("target fixture root");
+        create_private_directory(&target_root);
         let marker = target_root.join("marker");
         // The server selects its ledger beside the injected audit path.
         let audit = root.join("audit.jsonl");
         let ledger = root.join("ledger.jsonl");
         let config_text = format!(
-            "[defaults]\nmax_concurrent = 1\njob_retention_days = 0\n\n[hosts.target]\naddr = \"target\"\npeer_addr = \"127.0.0.1\"\nstate_root = {:?}\n\n[groups]\nwork = [\"target\"]\n",
+            "[defaults]\nmax_concurrent = 1\njob_retention_days = 0\n\n[hosts.target]\nlocal = true\npeer_addr = \"127.0.0.1\"\nstate_root = {:?}\n\n[groups]\nwork = [\"target\"]\n",
             target_root.display().to_string()
         );
         let (mut config, inventory) = Inventory::from_toml(&config_text).expect("fixture config");
@@ -101,7 +118,10 @@ impl Fixture {
         let deck = Spacedeck::new_with_transport(
             config,
             inventory,
-            Arc::new(LocalTransport::new()),
+            Arc::new(HostTransport::from_ssh(SshTransport::new(
+                SshConfigFile::default(),
+                "spacedeck-fixture".to_owned(),
+            ))),
             PlanStore::at(root.join("plans")),
             inject_ledger.then(|| AuditLog::at(audit)),
             None,
@@ -246,10 +266,8 @@ impl ResourceFixture {
         };
         let target_base = root.join("target");
         let bin = root.join("bin");
-        let transport_tmp = root.join("transport-tmp");
         mkdir_0700(&target_base);
         mkdir_0700(&bin);
-        mkdir_0700(&transport_tmp);
         for name in ["ssh", "nvidia-smi", "rocm-smi", "xpu-smi"] {
             write_executable(&bin.join(name), "#!/bin/sh\nexit 127\n");
         }
@@ -259,7 +277,7 @@ impl ResourceFixture {
         let receipt = root.join("receipt");
         let ledger_receipt = root.join("ledger-receipt");
         let config_text = format!(
-            "[defaults]\nmax_concurrent = 1\njob_retention_days = 0\n\n[limits]\nautoconfirm_max_hosts = 1\nmax_jobs_per_manifest = 4\nmax_running_per_manifest = 1\n\n[hosts.target]\naddr = \"target\"\npeer_addr = \"127.0.0.1\"\npath = {:?}\nstate_root = {:?}\nslots = 1\n\n[groups]\nwork = [\"target\"]\n",
+            "[defaults]\nmax_concurrent = 1\njob_retention_days = 0\n\n[limits]\nautoconfirm_max_hosts = 1\nmax_jobs_per_manifest = 4\nmax_running_per_manifest = 1\n\n[hosts.target]\nlocal = true\npeer_addr = \"127.0.0.1\"\npath = {:?}\nstate_root = {:?}\nslots = 1\n\n[groups]\nwork = [\"target\"]\n",
             format!("{}:/usr/bin:/bin", bin.display()),
             target_base.display().to_string(),
         );
@@ -272,7 +290,10 @@ impl ResourceFixture {
         let deck = Spacedeck::new_with_transport(
             config,
             inventory,
-            Arc::new(LocalTransport::new().with_tmpdir(transport_tmp)),
+            Arc::new(HostTransport::from_ssh(SshTransport::new(
+                SshConfigFile::default(),
+                "spacedeck-fixture".to_owned(),
+            ))),
             PlanStore::at(root.join("plans")),
             Some(AuditLog::at(root.join("audit.jsonl"))),
             Some(UsageCounter::at(root.join("usage.tsv"))),
@@ -342,8 +363,9 @@ impl ResourceFixture {
         token: &str,
         plan: Option<bool>,
         plan_token: Option<&str>,
+        run_id: Option<&str>,
     ) -> Request<Body> {
-        self.rest_submit_request_with_drain(token, false, plan, plan_token)
+        self.rest_submit_request_with_drain(token, false, plan, plan_token, run_id)
     }
 
     fn rest_submit_request_with_drain(
@@ -352,9 +374,10 @@ impl ResourceFixture {
         drain: bool,
         plan: Option<bool>,
         plan_token: Option<&str>,
+        run_id: Option<&str>,
     ) -> Request<Body> {
         let manifest = serde_json::Value::String(self.manifest.clone());
-        Self::rest_submit_manifest_request(&manifest, token, drain, plan, plan_token)
+        Self::rest_submit_manifest_request(&manifest, token, drain, plan, plan_token, run_id)
     }
 
     fn rest_submit_manifest_request(
@@ -363,6 +386,7 @@ impl ResourceFixture {
         drain: bool,
         plan: Option<bool>,
         plan_token: Option<&str>,
+        run_id: Option<&str>,
     ) -> Request<Body> {
         let mut body = serde_json::json!({
             "manifest": manifest,
@@ -375,6 +399,9 @@ impl ResourceFixture {
         }
         if let Some(plan_token) = plan_token {
             body["plan_token"] = serde_json::json!(plan_token);
+        }
+        if let Some(run_id) = run_id {
+            body["run_id"] = serde_json::json!(run_id);
         }
         Request::builder()
             .uri("/api/v1/submit")
@@ -870,6 +897,31 @@ async fn rest_submit(
     )
 }
 
+fn resume_request(
+    manifest_id: &str,
+    run_id: Option<&str>,
+    plan: Option<bool>,
+    plan_token: Option<&str>,
+) -> Request<Body> {
+    let mut body = serde_json::json!({"manifest_id": manifest_id, "hosts": "target"});
+    if let Some(run_id) = run_id {
+        body["run_id"] = serde_json::json!(run_id);
+    }
+    if let Some(plan) = plan {
+        body["plan"] = serde_json::json!(plan);
+    }
+    if let Some(plan_token) = plan_token {
+        body["plan_token"] = serde_json::json!(plan_token);
+    }
+    Request::builder()
+        .uri("/api/v1/resume")
+        .method("POST")
+        .header("Authorization", format!("Bearer {API_TOKEN}"))
+        .header("Content-Type", "application/json")
+        .body(Body::from(body.to_string()))
+        .expect("resume request")
+}
+
 async fn connect_mcp(uri: &str) -> rmcp::service::RunningService<rmcp::RoleClient, ClientInfo> {
     let mut config =
         rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig::with_uri(uri);
@@ -908,6 +960,19 @@ fn assert_placed_for(body: &serde_json::Value, manifest_id: &str, total: usize) 
     assert_eq!(body["finished"].as_array().map(Vec::len), Some(2), "{body}");
     assert_eq!(body["running"].as_array().map(Vec::len), Some(0), "{body}");
     assert_eq!(body["unplaced"].as_array().map(Vec::len), Some(0), "{body}");
+    assert_run_id(body);
+}
+
+fn assert_run_id(body: &serde_json::Value) -> &str {
+    let run_id = body["run_id"].as_str().expect("coordinated run ID");
+    assert_eq!(run_id.len(), 64, "{body}");
+    assert!(
+        run_id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+        "run ID is not canonical lowercase hexadecimal: {body}"
+    );
+    run_id
 }
 
 fn assert_placed(body: &serde_json::Value) {
@@ -983,9 +1048,11 @@ async fn rest_retry_and_mcp_retry_share_one_durable_submission() {
     let (status, first) = rest_submit(&app, fixture.rest_request(token)).await;
     assert_eq!(status, StatusCode::OK, "{first}");
     assert_placed(&first);
+    let first_run_id = assert_run_id(&first).to_owned();
 
     let (status, rest_retry) = rest_submit(&app, fixture.rest_request(token)).await;
     assert_eq!(status, StatusCode::OK, "{rest_retry}");
+    assert_eq!(assert_run_id(&rest_retry), first_run_id, "{rest_retry}");
     let rest_owner = assert_already_done(&rest_retry);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -997,6 +1064,7 @@ async fn rest_retry_and_mcp_retry_share_one_durable_submission() {
     });
     let client = connect_mcp(&uri).await;
     let mcp_retry = mcp_submit(&client, fixture.mcp_arguments(token)).await;
+    assert_eq!(assert_run_id(&mcp_retry), first_run_id, "{mcp_retry}");
     let mcp_owner = assert_already_done(&mcp_retry);
     assert_eq!(mcp_owner, rest_owner);
     client.cancel().await.ok();
@@ -1191,12 +1259,15 @@ async fn mcp_retry_and_rest_retry_share_one_durable_submission() {
 
     let first = mcp_submit(&client, fixture.mcp_arguments(token)).await;
     assert_placed(&first);
+    let first_run_id = assert_run_id(&first).to_owned();
     let mcp_retry = mcp_submit(&client, fixture.mcp_arguments(token)).await;
+    assert_eq!(assert_run_id(&mcp_retry), first_run_id, "{mcp_retry}");
     let mcp_owner = assert_already_done(&mcp_retry);
 
     let rest_app = spacedeck_server::http::router(fixture.deck.clone(), API_TOKEN.to_owned());
     let (status, rest_retry) = rest_submit(&rest_app, fixture.rest_request(token)).await;
     assert_eq!(status, StatusCode::OK, "{rest_retry}");
+    assert_eq!(assert_run_id(&rest_retry), first_run_id, "{rest_retry}");
     let rest_owner = assert_already_done(&rest_retry);
     assert_eq!(rest_owner, mcp_owner);
 
@@ -1204,6 +1275,257 @@ async fn mcp_retry_and_rest_retry_share_one_durable_submission() {
     client.cancel().await.ok();
     server.abort();
     let _ = server.await;
+}
+
+async fn submit_two_independent_runs(fixture: &Fixture, app: &axum::Router) -> (String, String) {
+    let (status, first) = rest_submit(app, fixture.rest_request("independent-run-one")).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let first_run_id = assert_run_id(&first).to_owned();
+    let (status, second) = rest_submit(app, fixture.rest_request("independent-run-two")).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    let second_run_id = assert_run_id(&second).to_owned();
+    assert_ne!(
+        first_run_id, second_run_id,
+        "independent submits shared a run"
+    );
+    (first_run_id, second_run_id)
+}
+
+async fn assert_resume_selector_is_ambiguous(app: &axum::Router, expected_run_ids: &[&str]) {
+    let request = Request::builder()
+        .uri("/api/v1/resume")
+        .method("POST")
+        .header("Authorization", format!("Bearer {API_TOKEN}"))
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            serde_json::json!({"manifest_id": MANIFEST_ID, "hosts": "target"}).to_string(),
+        ))
+        .expect("ambiguous resume request");
+    let (status, ambiguous) = rest_submit(app, request).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{ambiguous}");
+    assert_eq!(ambiguous["run_error"]["schema"], "spacedeck/run-error-v1");
+    assert_eq!(ambiguous["run_error"]["kind"], "ambiguous_run");
+    let candidates = ambiguous["run_error"]["candidate_run_ids"]
+        .as_array()
+        .expect("ambiguous resume lists candidate IDs");
+    assert_eq!(candidates.len(), expected_run_ids.len(), "{ambiguous}");
+    for run_id in expected_run_ids {
+        assert!(
+            candidates.contains(&serde_json::json!(run_id)),
+            "{ambiguous}"
+        );
+    }
+}
+
+async fn assert_unknown_resume_run_is_not_found(app: &axum::Router) {
+    let request = Request::builder()
+        .uri("/api/v1/resume")
+        .method("POST")
+        .header("Authorization", format!("Bearer {API_TOKEN}"))
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "manifest_id": MANIFEST_ID,
+                "run_id": "f".repeat(64),
+                "hosts": "target"
+            })
+            .to_string(),
+        ))
+        .expect("unknown selected resume request");
+    let (status, unknown) = rest_submit(app, request).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{unknown}");
+    assert_eq!(unknown["run_error"]["kind"], "unknown_run");
+    assert_eq!(unknown["run_error"]["run_id"], "f".repeat(64));
+}
+
+async fn assert_changed_catalog_approval_is_spent(
+    fixture: &Fixture,
+    app: &axum::Router,
+    first_run_id: &str,
+    second_run_id: &str,
+    third_run_id: &str,
+    plan_token: &str,
+) {
+    assert_resume_selector_is_ambiguous(app, &[first_run_id, second_run_id, third_run_id]).await;
+    let marker_before_refusal = fixture.marker_lines();
+    let ledger_before_refusal = fixture.ledger_lines();
+    assert_eq!(marker_before_refusal.len(), 6, "completed run markers");
+    assert_eq!(
+        ledger_before_refusal.len(),
+        6,
+        "completed run ledger entries"
+    );
+    let (status, changed_catalog) = rest_submit(
+        app,
+        resume_request(MANIFEST_ID, Some(first_run_id), None, Some(plan_token)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{changed_catalog}");
+    assert_eq!(changed_catalog["code"], "plan_refused", "{changed_catalog}");
+    let diagnostic = changed_catalog
+        .to_string()
+        .chars()
+        .take(2_048)
+        .collect::<String>();
+    assert!(
+        changed_catalog["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("now spent")),
+        "HTTP {status}, error envelope: {diagnostic}"
+    );
+    let (status, spent_token) = rest_submit(
+        app,
+        resume_request(MANIFEST_ID, Some(first_run_id), None, Some(plan_token)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{spent_token}");
+    assert_eq!(
+        spent_token["code"], "plan_refused",
+        "HTTP {status}, error envelope: {spent_token}"
+    );
+    assert!(
+        spent_token["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("unknown, already used, or revoked")),
+        "HTTP {status}, error envelope: {spent_token}"
+    );
+    assert_eq!(fixture.marker_lines(), marker_before_refusal);
+    assert_eq!(fixture.ledger_lines(), ledger_before_refusal);
+    assert_resume_selector_is_ambiguous(app, &[first_run_id, second_run_id, third_run_id]).await;
+}
+
+#[tokio::test]
+async fn resume_requires_a_stable_run_selector_when_manifest_has_multiple_runs() {
+    let fixture = Fixture::new();
+    let app = spacedeck_server::http::router(fixture.deck.clone(), API_TOKEN.to_owned());
+    let (first_run_id, second_run_id) = submit_two_independent_runs(&fixture, &app).await;
+    assert_resume_selector_is_ambiguous(&app, &[first_run_id.as_str(), second_run_id.as_str()])
+        .await;
+
+    let (status, plan) = rest_submit(
+        &app,
+        resume_request(MANIFEST_ID, Some(&first_run_id), Some(true), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{plan}");
+    assert_eq!(assert_run_id(&plan), first_run_id, "{plan}");
+    let plan_token = plan["plan_token"]
+        .as_str()
+        .expect("selected resume plan token");
+    let (status, changed_selector) = rest_submit(
+        &app,
+        resume_request(MANIFEST_ID, Some(&second_run_id), None, Some(plan_token)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{changed_selector}");
+    assert_eq!(
+        changed_selector["code"], "plan_refused",
+        "{changed_selector}"
+    );
+
+    let (status, catalog_plan) = rest_submit(
+        &app,
+        resume_request(MANIFEST_ID, Some(&first_run_id), Some(true), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{catalog_plan}");
+    let catalog_plan_token = catalog_plan["plan_token"]
+        .as_str()
+        .expect("catalog-bound resume plan token");
+    let (status, third) = rest_submit(&app, fixture.rest_request("independent-run-three")).await;
+    assert_eq!(status, StatusCode::OK, "{third}");
+    let third_run_id = assert_run_id(&third);
+    assert_ne!(third_run_id, first_run_id);
+    assert_ne!(third_run_id, second_run_id);
+    assert_changed_catalog_approval_is_spent(
+        &fixture,
+        &app,
+        &first_run_id,
+        &second_run_id,
+        third_run_id,
+        catalog_plan_token,
+    )
+    .await;
+
+    let request = Request::builder()
+        .uri("/api/v1/resume")
+        .method("POST")
+        .header("Authorization", format!("Bearer {API_TOKEN}"))
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "manifest_id": MANIFEST_ID,
+                "run_id": first_run_id,
+                "hosts": "target"
+            })
+            .to_string(),
+        ))
+        .expect("selected resume request");
+    let (status, selected) = rest_submit(&app, request).await;
+    assert_eq!(status, StatusCode::OK, "{selected}");
+    assert_eq!(assert_run_id(&selected), first_run_id, "{selected}");
+
+    assert_unknown_resume_run_is_not_found(&app).await;
+}
+
+#[tokio::test]
+async fn a_name_only_resume_plan_confirms_with_its_resolved_run_id() {
+    let fixture = Fixture::new();
+    let app = spacedeck_server::http::router(fixture.deck.clone(), API_TOKEN.to_owned());
+    let (status, submitted) = rest_submit(&app, fixture.rest_request("name-only-resume")).await;
+    assert_eq!(status, StatusCode::OK, "{submitted}");
+    let submitted_run_id = assert_run_id(&submitted).to_owned();
+
+    let (status, plan) =
+        rest_submit(&app, resume_request(MANIFEST_ID, None, Some(true), None)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{plan}");
+    assert_eq!(assert_run_id(&plan), submitted_run_id, "{plan}");
+    let plan_token = plan["plan_token"].as_str().expect("resume plan token");
+
+    let (status, resumed) = rest_submit(
+        &app,
+        resume_request(MANIFEST_ID, Some(&submitted_run_id), None, Some(plan_token)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resumed}");
+    assert_eq!(assert_run_id(&resumed), submitted_run_id, "{resumed}");
+}
+
+#[tokio::test]
+async fn a_legacy_manifest_is_readable_but_cannot_authorize_resume_placement() {
+    let fixture = Fixture::new();
+    let host = fixture
+        .deck
+        .inventory()
+        .hosts()
+        .first()
+        .expect("fixture host");
+    spacedeck::jobs::JobClient::new(fixture.deck.transport())
+        .store_manifest(host, MANIFEST_ID, &fixture.manifest)
+        .await
+        .expect("write legacy name-path manifest in private fixture state");
+
+    let app = spacedeck_server::http::router(fixture.deck.clone(), API_TOKEN.to_owned());
+    let request = Request::builder()
+        .uri("/api/v1/resume")
+        .method("POST")
+        .header("Authorization", format!("Bearer {API_TOKEN}"))
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            serde_json::json!({"manifest_id": MANIFEST_ID, "hosts": "target"}).to_string(),
+        ))
+        .expect("legacy resume request");
+    let (status, refused) = rest_submit(&app, request).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert_eq!(
+        refused["run_error"]["schema"], "spacedeck/run-error-v1",
+        "{refused}"
+    );
+    assert_eq!(
+        refused["run_error"]["kind"], "legacy_placement_refused",
+        "{refused}"
+    );
+    assert!(fixture.marker_lines().is_empty(), "{refused}");
 }
 
 #[tokio::test]
@@ -1311,12 +1633,23 @@ async fn rest_mcp_resource_managed_secret_projection() {
 
     let token = "r26-resource-token";
     let app_for_plan = spacedeck_server::http::router(fixture.deck.clone(), API_TOKEN.to_owned());
+    let (status, refused_run_id) = rest_submit(
+        &app_for_plan,
+        fixture.rest_submit_request("caller-chosen-run", None, None, Some(&"f".repeat(64))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused_run_id}");
+    assert_eq!(
+        refused_run_id["run_error"]["kind"], "run_id_not_selectable",
+        "{refused_run_id}"
+    );
     let (status, plan) = rest_submit(
         &app_for_plan,
-        fixture.rest_submit_request(token, Some(true), None),
+        fixture.rest_submit_request(token, Some(true), None, None),
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{plan}");
+    let planned_run_id = assert_run_id(&plan).to_owned();
     assert_no_secret(&plan.to_string(), "REST submit plan");
     let plan_token = plan["plan_token"].as_str().expect("plan token");
     let (status, plans) = rest_submit(
@@ -1340,7 +1673,7 @@ async fn rest_mcp_resource_managed_secret_projection() {
 
     let (status, submitted) = rest_submit(
         &app_for_plan,
-        fixture.rest_submit_request(token, None, Some(plan_token)),
+        fixture.rest_submit_request(token, None, Some(plan_token), Some(&planned_run_id)),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{submitted}");
@@ -1349,6 +1682,7 @@ async fn rest_mcp_resource_managed_secret_projection() {
         "{submitted}"
     );
     assert_eq!(submitted["total"], 1, "{submitted}");
+    assert_eq!(assert_run_id(&submitted), planned_run_id, "{submitted}");
     assert_eq!(
         submitted["finished"].as_array().map(Vec::len),
         Some(0),
@@ -1585,6 +1919,7 @@ async fn rest_mcp_resource_managed_secret_projection() {
             true,
             None,
             None,
+            None,
         ),
     )
     .await;
@@ -1731,16 +2066,21 @@ async fn rest_mcp_resource_managed_secret_projection() {
         "injected ledger did not contain the terminal job: {injected_ledger}"
     );
     let job_dir = fixture.state_root.join("jobs").join(&job_id);
-    let manifest_path = fixture
-        .state_root
-        .join("manifests")
-        .join(RESOURCE_MANIFEST_ID)
-        .join("manifest.toml");
+    let manifest_catalog =
+        fixture
+            .state_root
+            .join("runs")
+            .join(spacedeck::jobs::run::run_manifest_directory_digest(
+                RESOURCE_MANIFEST_ID,
+            ));
+    let run_dir = manifest_catalog.join(&planned_run_id);
+    let manifest_path = run_dir.join("manifest.snapshot");
     let env_path = job_dir.join("env");
     assert_private_mode(&fixture.root, 0o700);
     assert_private_mode(&fixture.state_root, 0o700);
     assert_private_mode(&job_dir, 0o700);
-    assert_private_mode(manifest_path.parent().expect("manifest directory"), 0o700);
+    assert_private_mode(&manifest_catalog, 0o700);
+    assert_private_mode(&run_dir, 0o700);
     assert_private_mode(&manifest_path, 0o600);
     assert_private_mode(&env_path, 0o600);
     let stored_manifest = std::fs::read_to_string(&manifest_path).expect("private stored manifest");

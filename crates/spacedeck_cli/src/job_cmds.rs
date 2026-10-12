@@ -16,6 +16,7 @@ use spacedeck::jobs::{
     CancelOutcome, JobClient, JobClientError, LogFollowEnd, LogFollowRecord, LogFollowReport,
 };
 use spacedeck::manifest::{Command as ManifestCommand, Manifest};
+use spacedeck::ops::run_gang_watch;
 use spacedeck::recovery::CapacityPolicy;
 use spacedeck::schedule::{self, DrainObserver, JobOutcome};
 
@@ -64,7 +65,7 @@ pub struct SubmitArgs {
     #[arg(long)]
     pub allow_degraded: bool,
 
-    /// Most jobs from this manifest running at once.
+    /// Maximum jobs this coordinated run may hold at once; callers share this cap.
     #[arg(long, value_name = "N")]
     pub max_parallel: Option<usize>,
 
@@ -76,8 +77,9 @@ pub struct SubmitArgs {
     ///
     /// The token's record lives on a target, not here, because the case it
     /// exists for is a client that died between launching and recording.
-    /// A repeat reports what the first submit produced and changes
-    /// nothing.
+    /// A repeat recovers the same run and its results, and may place
+    /// remaining work within its shared cap. It does not replay completed
+    /// members or completed hooks.
     #[arg(long, value_name = "TOKEN")]
     pub token: Option<String>,
 
@@ -139,6 +141,13 @@ fn classify_submit(error: &spacedeck::schedule::SubmitError) -> CliError {
 
     let message = error.to_string();
     match error {
+        E::RunCoordinationRequired
+        | E::RunIdNotSelectable
+        | E::RunCapIncrease { .. }
+        | E::RunProgressUnknown { .. } => CliError::classified(message, ErrorCode::from(error)),
+        E::RunSelection(inner) => {
+            CliError::classified(inner.to_string(), ErrorCode::from(inner.as_ref()))
+        }
         E::Client(inner) => CliError::from(inner.clone()),
         // Another client holds the token right now; the same call later can
         // succeed and nothing was placed here.
@@ -154,43 +163,36 @@ fn classify_submit(error: &spacedeck::schedule::SubmitError) -> CliError {
     }
 }
 
-/// A `sync_before` hook that failed after the matrix claim ran.
-///
-/// The token is claimed and the manifest is stored by then, so this is never
-/// exit 2 whatever the hook said: a profile that is not in the configuration
-/// is an `internal` total failure here, and a host that did not answer keeps
-/// its own `unreachable` class, host and retryability.
-fn hook_failure_after_claim(error: CliError) -> CliError {
-    let code = match error.code {
-        Some(ErrorCode::Unreachable) => ErrorCode::Unreachable,
-        _ => ErrorCode::Internal,
-    };
-    error.with_exit(ExitCode::TotalFailure).with_code(code)
-}
-
-/// Reports a matrix failure between the claim and the first placement.
-///
-/// Under `--json` the claim has started the NDJSON stream, so the failure
-/// closes it with a `summary` line rather than falling through to the error
-/// envelope of a verb that ran nothing.
-fn report_post_claim_failure(cli: &crate::Cli, error: &CliError) -> ExitCode {
-    if cli.json {
-        println!("{}", failure_summary("submit", error, false, false));
-    } else {
-        eprintln!("spacedeck: {}", error.message);
-        eprintln!(
-            "  the manifest is stored on the fleet and no job was placed; \
-             `spacedeck resume` picks it up once the cause is fixed"
-        );
-    }
-    error.exit
-}
-
 /// A resume that could not find or read what it was asked to continue.
 fn classify_resume(error: spacedeck::schedule::ResumeError, on: &str) -> CliError {
     use spacedeck::schedule::ResumeError as E;
 
     match error {
+        E::AmbiguousRuns { name, run_ids } => CliError::usage(format!(
+            "manifest {name:?} has multiple coordinated runs; select one with --run-id: {}",
+            run_ids
+                .iter()
+                .map(spacedeck::run::RunId::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
+        .with_code(ErrorCode::InvalidArguments),
+        E::UnknownRun { name, run_id } => CliError::not_found(format!(
+            "coordinated run {} for manifest {name:?} does not exist",
+            run_id.as_str()
+        )),
+        legacy @ E::LegacyPlacementRefused { .. } => {
+            CliError::classified(legacy.to_string(), ErrorCode::from(&legacy))
+        }
+        E::RunCapIncrease {
+            run_id,
+            persisted,
+            requested,
+        } => CliError::usage(format!(
+            "coordinated run {} has immutable max_parallel {persisted}; requested {requested}",
+            run_id.as_str()
+        ))
+        .with_code(ErrorCode::InvalidArguments),
         E::NotStored { name } => CliError::not_found(format!(
             "no stored manifest {name:?} on any host matching {on}; submit it once with \
              `spacedeck submit` and it will be resumable afterwards"
@@ -234,6 +236,21 @@ fn classify_resume(error: spacedeck::schedule::ResumeError, on: &str) -> CliErro
     }
 }
 
+/// Classifies a refusal after a coordinated run has been selected.
+fn classify_coordinated_resume(error: spacedeck::schedule::CoordinatedResumeError) -> CliError {
+    use spacedeck::schedule::CoordinatedResumeError as E;
+
+    match error {
+        E::Client(inner) => CliError::from(inner),
+        identity @ E::Identity { .. } => {
+            CliError::classified(identity.to_string(), ErrorCode::InvalidManifest)
+        }
+        cap @ E::CapIncrease { .. } => {
+            CliError::usage(cap.to_string()).with_code(ErrorCode::InvalidArguments)
+        }
+    }
+}
+
 /// A gang watch that could not take its first snapshot.
 fn classify_gang_watch(error: spacedeck::ops::GangWatchError) -> CliError {
     use spacedeck::ops::GangWatchError as E;
@@ -241,6 +258,21 @@ fn classify_gang_watch(error: spacedeck::ops::GangWatchError) -> CliError {
     let message = error.to_string();
     match error {
         E::Polling(inner) => CliError::from(inner),
+        E::NoCoordinatedRun { gang_id } => CliError::classified(
+            format!(
+                "gang {gang_id:?} has no coordinated run record; legacy state is inspection-only"
+            ),
+            ErrorCode::InvalidManifest,
+        ),
+        E::AmbiguousRuns { gang_id, run_ids } => CliError::usage(format!(
+            "gang {gang_id:?} has multiple coordinated runs; select one with --run-id: {}",
+            run_ids
+                .iter()
+                .map(spacedeck::run::RunId::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
+        .with_code(ErrorCode::InvalidArguments),
         E::NotFound { .. } | E::EmptyMembership { .. } => CliError::not_found(message),
         E::Manifest(_) | E::Gang(_) => CliError::classified(message, ErrorCode::InvalidManifest),
         // A host did not answer for a rank, so the world size is not known;
@@ -892,6 +924,28 @@ fn drain_failure(
 ) -> ExitCode {
     let indeterminate = submission_error_is_indeterminate(error);
     let classified = CliError::from(error.clone());
+    drain_failure_classified(
+        cli,
+        command,
+        observer,
+        &classified,
+        &error.to_string(),
+        indeterminate,
+        claimed,
+    )
+}
+
+/// Reports a drain refusal after its source error has been mapped to the CLI
+/// contract. Coordinated resume errors share the same stage accounting.
+fn drain_failure_classified(
+    cli: &crate::Cli,
+    command: &str,
+    observer: &Printer,
+    classified: &CliError,
+    message: &str,
+    indeterminate: bool,
+    claimed: bool,
+) -> ExitCode {
     let code = if indeterminate {
         // A lost launch or authority acknowledgement may have left work (or
         // its lease) on a target even when no observer callback arrived. It is
@@ -903,21 +957,24 @@ fn drain_failure(
     } else {
         observer.failure_code(classified.exit)
     };
-    let message = error.to_string();
     if cli.json {
-        println!(
-            "{}",
-            failure_summary(
-                command,
-                &classified,
-                observer.anything_placed(),
-                indeterminate
-            )
+        let mut body = failure_summary(
+            command,
+            classified,
+            observer.anything_placed(),
+            indeterminate,
         );
+        attach_run_id(&mut body, observer.run_id.as_deref());
+        println!("{body}");
     } else {
+        if let Some(run_id) = observer.run_id.as_deref() {
+            eprintln!("run {run_id}");
+        }
         eprintln!("spacedeck: {message}");
         if indeterminate {
-            eprintln!("  the target may have accepted the operation; reconcile before retrying");
+            eprintln!(
+                "  execution or durable progress may differ; reconcile target state before retrying"
+            );
         } else if observer.anything_placed() {
             eprintln!(
                 "  jobs were already placed before this failure; \
@@ -944,6 +1001,8 @@ fn submission_error_is_indeterminate(error: &spacedeck::jobs::JobClientError) ->
         | spacedeck::jobs::JobClientError::SubmissionRecordProtocol { .. }
         | spacedeck::jobs::JobClientError::SubmissionRecordUnavailable { .. }
         | spacedeck::jobs::JobClientError::SubmissionRecordConflict { .. }
+        | spacedeck::jobs::JobClientError::PartialGangLaunch { .. }
+        | spacedeck::jobs::JobClientError::AcknowledgedRunProgress { .. }
         | spacedeck::jobs::JobClientError::Transport(
             spacedeck::transport::TransportError::TimedOut { .. },
         ) => true,
@@ -960,8 +1019,13 @@ fn submit_error_is_indeterminate(error: &spacedeck::schedule::SubmitError) -> bo
         spacedeck::schedule::SubmitError::Client(error) => submission_error_is_indeterminate(error),
         spacedeck::schedule::SubmitError::ManifestStoreIndeterminate { .. }
         | spacedeck::schedule::SubmitError::TokenExecutionUnknown { .. }
-        | spacedeck::schedule::SubmitError::PreLaunchHook { .. } => true,
-        spacedeck::schedule::SubmitError::ManifestStore { .. }
+        | spacedeck::schedule::SubmitError::PreLaunchHook { .. }
+        | spacedeck::schedule::SubmitError::RunProgressUnknown { .. } => true,
+        spacedeck::schedule::SubmitError::RunCoordinationRequired
+        | spacedeck::schedule::SubmitError::RunSelection(_)
+        | spacedeck::schedule::SubmitError::RunIdNotSelectable
+        | spacedeck::schedule::SubmitError::RunCapIncrease { .. }
+        | spacedeck::schedule::SubmitError::ManifestStore { .. }
         | spacedeck::schedule::SubmitError::TokenPending { .. }
         | spacedeck::schedule::SubmitError::TokenConflict { .. }
         | spacedeck::schedule::SubmitError::GangAdmission(_)
@@ -1033,6 +1097,8 @@ fn attach_class(body: &mut serde_json::Value, error: &CliError) {
 /// Prints a drain's progress as it happens.
 struct Printer {
     json: bool,
+    /// Durable manifest lineage, when this is a coordinated submission.
+    run_id: Option<String>,
     /// How many jobs this drain has placed on a host.
     ///
     /// The exit code depends on it. The CLI spec's table gives 2 to "nothing was
@@ -1079,16 +1145,15 @@ impl DrainObserver for Printer {
         self.placed
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if self.json {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "schema": spacedeck::contract::SCHEMA,
-                    "type": "job_placed",
-                    "job_id": outcome.id,
-                    "host": outcome.host,
-                    "tag": outcome.tag,
-                })
-            );
+            let mut body = serde_json::json!({
+                "schema": spacedeck::contract::SCHEMA,
+                "type": "job_placed",
+                "job_id": outcome.id,
+                "host": outcome.host,
+                "tag": outcome.tag,
+            });
+            attach_run_id(&mut body, self.run_id.as_deref());
+            println!("{body}");
         } else {
             eprintln!(
                 "placed  {}  {}  {}",
@@ -1101,23 +1166,30 @@ impl DrainObserver for Printer {
 
     fn finished(&self, outcome: &JobOutcome) {
         if self.json {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "schema": spacedeck::contract::SCHEMA,
-                    "type": "job_finished",
-                    "job_id": outcome.id,
-                    "host": outcome.host,
-                    "tag": outcome.tag,
-                    "status": outcome.status.to_string(),
-                })
-            );
+            let mut body = serde_json::json!({
+                "schema": spacedeck::contract::SCHEMA,
+                "type": "job_finished",
+                "job_id": outcome.id,
+                "host": outcome.host,
+                "tag": outcome.tag,
+                "status": outcome.status.to_string(),
+            });
+            attach_run_id(&mut body, self.run_id.as_deref());
+            println!("{body}");
         } else {
             eprintln!(
                 "done    {}  {}  {}",
                 outcome.id, outcome.host, outcome.status
             );
         }
+    }
+}
+
+/// Adds the coordinated lineage to successful output without changing legacy
+/// command shapes that do not have one.
+fn attach_run_id(body: &mut serde_json::Value, run_id: Option<&str>) {
+    if let (Some(run_id), Some(map)) = (run_id, body.as_object_mut()) {
+        map.insert("run_id".to_owned(), serde_json::json!(run_id));
     }
 }
 
@@ -1197,25 +1269,21 @@ pub async fn submit(
     })?;
 
     let placement = Placement::of(prepared.manifest().manifest.on.as_str(), prepared.hosts());
+    let mut options = submit_options(config, args.token.clone(), args.allow_degraded, args.drain);
+    let run_id = spacedeck::schedule::submission_run_id(&prepared, &options)
+        .map_err(|error| classify_submit(&error))?;
+    options.run_id = Some(run_id.clone());
     if args.plan {
-        plan_submission(cli, &prepared, config).await?;
+        plan_submission(cli, &prepared, config, &run_id).await?;
         return Ok((ExitCode::Success, placement));
     }
 
-    if args.token.as_deref().is_some_and(|token| !token.is_empty())
-        && config.token_authority.is_none()
-    {
-        return Err(CliError::usage(
-            spacedeck::jobs::JobClientError::TokenAuthorityRequired.to_string(),
-        ));
-    }
+    let authority = config.token_authority.as_ref().ok_or_else(|| {
+        classify_submit(&spacedeck::schedule::SubmitError::RunCoordinationRequired)
+    })?;
 
     let transport = crate::transport_for(cli)?;
-    let client = match config.token_authority.clone() {
-        Some(authority) => JobClient::with_authority(&transport, authority),
-        None => JobClient::new(&transport),
-    };
-    let options = submit_options(config, args.token.clone(), args.allow_degraded, args.drain);
+    let client = JobClient::with_authority(&transport, authority.clone());
     let context = SubmitContext {
         cli,
         args,
@@ -1226,11 +1294,17 @@ pub async fn submit(
     };
 
     match &prepared {
-        spacedeck::schedule::PreparedSubmission::Matrix(prepared) => {
-            submit_matrix(&context, prepared, &client, &options).await
+        spacedeck::schedule::PreparedSubmission::Matrix(matrix) => {
+            Box::pin(submit_matrix(
+                &context, matrix, &prepared, &client, &options, authority, &run_id,
+            ))
+            .await
         }
-        spacedeck::schedule::PreparedSubmission::Gang(prepared) => {
-            submit_gang_shared(&context, prepared, &client, &options).await
+        spacedeck::schedule::PreparedSubmission::Gang(gang) => {
+            submit_gang_shared(
+                &context, gang, &prepared, &client, &options, authority, &run_id,
+            )
+            .await
         }
     }
 }
@@ -1243,6 +1317,7 @@ async fn plan_submission(
     cli: &crate::Cli,
     prepared: &spacedeck::schedule::PreparedSubmission,
     config: &spacedeck::Config,
+    run_id: &spacedeck::run::RunId,
 ) -> Result<(), CliError> {
     match prepared {
         spacedeck::schedule::PreparedSubmission::Matrix(prepared) => {
@@ -1253,6 +1328,7 @@ async fn plan_submission(
                 &prepared.hosts,
                 &prepared.expression,
                 config,
+                run_id.as_str(),
             )?;
         }
         spacedeck::schedule::PreparedSubmission::Gang(prepared) => {
@@ -1285,59 +1361,11 @@ async fn plan_submission(
                 &admission,
                 Some(&capacity_policies),
                 true,
+                Some(run_id.as_str()),
             )?;
         }
     }
     Ok(())
-}
-
-/// The result of the durable matrix claim, including the one terminal path
-/// that must be reported without entering the drain.
-enum MatrixClaim {
-    Claimed(Box<spacedeck::schedule::Claimed>),
-    Indeterminate,
-}
-
-/// Claims and publishes a matrix manifest before any hook or launch runs.
-async fn claim_matrix(
-    context: &SubmitContext<'_>,
-    prepared: &spacedeck::schedule::Prepared,
-    client: &JobClient<'_>,
-    options: &spacedeck::schedule::SubmitOptions,
-) -> Result<MatrixClaim, CliError> {
-    let claimed = if let Some(authority) = context.config.token_authority.as_ref() {
-        spacedeck::schedule::claim_store_and_prune_with_authority(
-            client,
-            prepared,
-            options,
-            authority,
-            context.inventory,
-        )
-        .await
-    } else {
-        spacedeck::schedule::claim_store_and_prune(client, prepared, options).await
-    };
-    match claimed {
-        Ok(claimed) => Ok(MatrixClaim::Claimed(Box::new(claimed))),
-        Err(error) if submit_error_is_indeterminate(&error) => {
-            report_indeterminate_submit(context.cli, &error);
-            Ok(MatrixClaim::Indeterminate)
-        }
-        Err(error) => Err(classify_submit(&error)),
-    }
-}
-
-/// Reports a matrix claim whose target-side result cannot be known locally.
-fn report_indeterminate_submit(cli: &crate::Cli, error: &spacedeck::schedule::SubmitError) {
-    if cli.json {
-        println!(
-            "{}",
-            failure_summary("submit", &classify_submit(error), false, true)
-        );
-    } else {
-        eprintln!("spacedeck: {error}");
-        eprintln!("  the target may have accepted the operation; reconcile before retrying");
-    }
 }
 
 /// Reports idempotency and retention warnings after a matrix claim.
@@ -1361,95 +1389,6 @@ fn report_manifest_storage(
     }
 }
 
-/// Drains a claimed matrix and runs its post-drain hook.
-async fn drain_matrix(
-    context: &SubmitContext<'_>,
-    prepared: &spacedeck::schedule::Prepared,
-    client: &JobClient<'_>,
-    options: &spacedeck::schedule::SubmitOptions,
-    claimed: &spacedeck::schedule::Claimed,
-) -> Result<(ExitCode, Placement), CliError> {
-    // Fatal if it fails, unlike `sync_after`: the whole point of
-    // `sync_before = ["push-code"]` is that the jobs run against what was just
-    // pushed, so a manifest whose push failed must not be placed.
-    let placement = Placement::of(&prepared.expression, &prepared.hosts);
-    if let Err(error) = run_sync_hooks(
-        context.cli,
-        context.config,
-        context.hosts_for,
-        &prepared.manifest.manifest.sync_before,
-        "sync_before",
-        true,
-    )
-    .await
-    {
-        let error = hook_failure_after_claim(error);
-        return Ok((report_post_claim_failure(context.cli, &error), placement));
-    }
-
-    let printer = Printer {
-        json: context.cli.json,
-        placed: std::sync::atomic::AtomicUsize::new(0),
-    };
-    let observer = recorder(
-        &printer,
-        context.ledger.clone(),
-        &prepared.manifest.manifest.name,
-        context.config,
-        &warn_to_stderr,
-    );
-    let Some(submission_id) = claimed.submission_id.as_deref() else {
-        let error = CliError::total_failure("submission identity was not captured")
-            .with_code(ErrorCode::Internal);
-        return Ok((report_post_claim_failure(context.cli, &error), placement));
-    };
-    let drained = drain_until_interrupted(
-        spacedeck::schedule::drain_prepared_with_submission_id_and_environment(
-            client,
-            prepared,
-            options,
-            &observer,
-            submission_id,
-            claimed.submission_created_at_ms,
-            &claimed.effective_environment,
-        ),
-    )
-    .await;
-    let report = match drained {
-        Some(Ok(report)) => report,
-        Some(Err(error)) => {
-            return Ok((
-                drain_failure(context.cli, "submit", &printer, &error, true),
-                placement,
-            ));
-        }
-        None => {
-            return Ok((
-                interrupted(
-                    context.cli,
-                    "submit",
-                    &printer,
-                    &prepared.manifest.manifest.name,
-                ),
-                Placement::of(&prepared.expression, &prepared.hosts),
-            ));
-        }
-    };
-    summarise(
-        context.cli.json,
-        "submit",
-        &report,
-        prepared.planned.len(),
-        &prune_failed_names(&claimed.prune_failed),
-    );
-
-    after_the_drain(context, prepared, context.args.drain).await;
-    Ok((
-        drain_exit_code(&report),
-        Placement::of(&prepared.expression, &prepared.hosts),
-    ))
-}
-
 /// Executes an ordinary matrix after preparation.
 ///
 /// The claim/store half remains separate so `sync_before` runs after the
@@ -1457,50 +1396,15 @@ async fn drain_matrix(
 async fn submit_matrix(
     context: &SubmitContext<'_>,
     prepared: &spacedeck::schedule::Prepared,
-    client: &JobClient<'_>,
-    options: &spacedeck::schedule::SubmitOptions,
-) -> Result<(ExitCode, Placement), CliError> {
-    if let Some(authority) = context.config.token_authority.as_ref() {
-        return submit_matrix_at_authority(context, prepared, client, options, authority).await;
-    }
-    let claimed = match claim_matrix(context, prepared, client, options).await? {
-        MatrixClaim::Claimed(claimed) => claimed,
-        MatrixClaim::Indeterminate => {
-            return Ok((
-                ExitCode::TotalFailure,
-                Placement::of(&prepared.expression, &prepared.hosts),
-            ));
-        }
-    };
-    if let Some(owner) = claimed.already_done.as_deref() {
-        report_idempotent(
-            context.cli,
-            context.args.token.as_deref().unwrap_or_default(),
-            owner,
-        );
-        return Ok((
-            ExitCode::Success,
-            Placement::of(&prepared.expression, &prepared.hosts),
-        ));
-    }
-    report_manifest_storage(
-        context.cli,
-        claimed.stored_on.as_deref(),
-        &claimed.prune_failed,
-    );
-    drain_matrix(context, prepared, client, options, &claimed).await
-}
-
-/// Keeps CLI hooks and output around the shared durable submission protocol.
-async fn submit_matrix_at_authority(
-    context: &SubmitContext<'_>,
-    prepared: &spacedeck::schedule::Prepared,
+    submission: &spacedeck::schedule::PreparedSubmission,
     client: &JobClient<'_>,
     options: &spacedeck::schedule::SubmitOptions,
     authority: &spacedeck::token::TokenAuthority,
+    run_id: &spacedeck::run::RunId,
 ) -> Result<(ExitCode, Placement), CliError> {
     let printer = Printer {
         json: context.cli.json,
+        run_id: Some(run_id.as_str().to_owned()),
         placed: std::sync::atomic::AtomicUsize::new(0),
     };
     let observer = recorder(
@@ -1510,10 +1414,10 @@ async fn submit_matrix_at_authority(
         context.config,
         &warn_to_stderr,
     );
-    let submitted = drain_until_interrupted(
-        spacedeck::schedule::submit_manifest_with_authority_and_hook(
+    let submitted = Box::pin(drain_until_interrupted(
+        spacedeck::schedule::submit_prepared_with_run_authority_and_hook(
             client,
-            prepared,
+            submission,
             options,
             authority,
             context.inventory,
@@ -1533,7 +1437,7 @@ async fn submit_matrix_at_authority(
                 })
             },
         ),
-    )
+    ))
     .await;
     let code = match submitted {
         None => interrupted(
@@ -1543,29 +1447,47 @@ async fn submit_matrix_at_authority(
             &prepared.manifest.manifest.name,
         ),
         Some(Err(error)) => report_matrix_submit_failure(context.cli, &printer, &error),
-        Some(Ok(spacedeck::schedule::Submitted::AlreadyDone { owner })) => {
-            report_idempotent(
-                context.cli,
-                context.args.token.as_deref().unwrap_or_default(),
-                &owner,
-            );
-            ExitCode::Success
-        }
-        Some(Ok(spacedeck::schedule::Submitted::Placed(submitted))) => {
-            report_manifest_storage(
-                context.cli,
-                submitted.stored_on.as_deref(),
-                &submitted.prune_failed,
-            );
-            summarise(
-                context.cli.json,
-                "submit",
-                &submitted.report,
-                prepared.planned.len(),
-                &prune_failed_names(&submitted.prune_failed),
-            );
-            after_the_drain(context, prepared, context.args.drain).await;
-            drain_exit_code(&submitted.report)
+        Some(Ok(submitted)) => {
+            if submitted.run_id != *run_id {
+                return Err(CliError::total_failure(
+                    "coordinated submit returned a different run identity than its plan",
+                )
+                .with_code(ErrorCode::Internal));
+            }
+            match submitted.outcome {
+                spacedeck::schedule::SubmittedSubmission::AlreadyDone { owner } => {
+                    report_idempotent(
+                        context.cli,
+                        context.args.token.as_deref().unwrap_or_default(),
+                        &owner,
+                        Some(submitted.run_id.as_str()),
+                    );
+                    ExitCode::Success
+                }
+                spacedeck::schedule::SubmittedSubmission::Matrix(report) => {
+                    report_manifest_storage(
+                        context.cli,
+                        report.stored_on.as_deref(),
+                        &report.prune_failed,
+                    );
+                    summarise(
+                        context.cli.json,
+                        "submit",
+                        &report.report,
+                        prepared.planned.len(),
+                        &prune_failed_names(&report.prune_failed),
+                        Some(submitted.run_id.as_str()),
+                    );
+                    after_the_drain(context, prepared, context.args.drain).await;
+                    drain_exit_code(&report.report)
+                }
+                spacedeck::schedule::SubmittedSubmission::Gang(_) => {
+                    return Err(CliError::total_failure(
+                        "core returned a gang result for a matrix manifest; refusing to interpret it",
+                    )
+                    .with_code(ErrorCode::Internal));
+                }
+            }
         }
     };
     Ok((code, Placement::of(&prepared.expression, &prepared.hosts)))
@@ -1582,19 +1504,23 @@ fn report_matrix_submit_failure(
     let indeterminate = submit_error_is_indeterminate(error);
     let classified = classify_submit(error);
     if cli.json {
-        println!(
-            "{}",
-            failure_summary(
-                "submit",
-                &classified,
-                printer.anything_placed(),
-                indeterminate
-            )
+        let mut body = failure_summary(
+            "submit",
+            &classified,
+            printer.anything_placed(),
+            indeterminate,
         );
+        attach_run_id(&mut body, printer.run_id.as_deref());
+        println!("{body}");
     } else {
+        if let Some(run_id) = printer.run_id.as_deref() {
+            eprintln!("run {run_id}");
+        }
         eprintln!("spacedeck: {error}");
         if indeterminate {
-            eprintln!("  target or hook progress is uncertain; reconcile before retrying");
+            eprintln!(
+                "  execution or durable progress may differ; reconcile target state before retrying"
+            );
         }
     }
     if indeterminate {
@@ -1651,22 +1577,49 @@ async fn after_the_drain(
 async fn submit_gang_shared(
     context: &SubmitContext<'_>,
     prepared: &spacedeck::schedule::PreparedGang,
+    submission: &spacedeck::schedule::PreparedSubmission,
     client: &JobClient<'_>,
     options: &spacedeck::schedule::SubmitOptions,
+    authority: &spacedeck::token::TokenAuthority,
+    run_id: &spacedeck::run::RunId,
 ) -> Result<(ExitCode, Placement), CliError> {
     let observer = GangObserver::default();
-    let submitted = submit_gang_core(context, prepared, client, options, &observer).await;
+    let submitted = spacedeck::schedule::submit_prepared_with_run_authority_and_hook(
+        client,
+        submission,
+        options,
+        authority,
+        context.inventory,
+        &observer,
+        || gang_before_launch(context, prepared),
+    )
+    .await;
     let submitted = match submitted {
         Ok(submitted) => submitted,
-        Err(error) => return Ok(report_gang_failure(context, prepared, &observer, &error)),
+        Err(error) => {
+            return Ok(report_gang_failure(
+                context,
+                prepared,
+                &observer,
+                run_id.as_str(),
+                &error,
+            ));
+        }
     };
 
-    match submitted {
+    if submitted.run_id != *run_id {
+        return Err(CliError::total_failure(
+            "coordinated submit returned a different run identity than its plan",
+        )
+        .with_code(ErrorCode::Internal));
+    }
+    match submitted.outcome {
         spacedeck::schedule::SubmittedSubmission::AlreadyDone { owner } => {
             report_idempotent(
                 context.cli,
                 context.args.token.as_deref().unwrap_or_default(),
                 &owner,
+                Some(submitted.run_id.as_str()),
             );
             Ok((
                 ExitCode::Success,
@@ -1679,41 +1632,8 @@ async fn submit_gang_shared(
         )
         .with_code(ErrorCode::Internal)),
         spacedeck::schedule::SubmittedSubmission::Gang(report) => {
-            finish_gang_submission(context, prepared, *report).await
+            finish_gang_submission(context, prepared, *report, authority, &submitted.run_id).await
         }
-    }
-}
-
-/// Runs the durable gang claim and pre-launch hook in the core's fixed order.
-async fn submit_gang_core(
-    context: &SubmitContext<'_>,
-    prepared: &spacedeck::schedule::PreparedGang,
-    client: &JobClient<'_>,
-    options: &spacedeck::schedule::SubmitOptions,
-    observer: &GangObserver,
-) -> Result<spacedeck::schedule::SubmittedSubmission, spacedeck::schedule::SubmitError> {
-    if let Some(authority) = context.config.token_authority.as_ref() {
-        spacedeck::schedule::submit_gang_with_hook(
-            client,
-            prepared,
-            options,
-            Some(authority),
-            context.inventory,
-            observer,
-            || gang_before_launch(context, prepared),
-        )
-        .await
-    } else {
-        spacedeck::schedule::submit_gang_with_hook(
-            client,
-            prepared,
-            options,
-            None,
-            &[],
-            observer,
-            || gang_before_launch(context, prepared),
-        )
-        .await
     }
 }
 
@@ -1741,6 +1661,7 @@ fn report_gang_failure(
     context: &SubmitContext<'_>,
     prepared: &spacedeck::schedule::PreparedGang,
     observer: &GangObserver,
+    run_id: &str,
     error: &spacedeck::schedule::SubmitError,
 ) -> (ExitCode, Placement) {
     let indeterminate = submit_error_is_indeterminate(error);
@@ -1759,12 +1680,16 @@ fn report_gang_failure(
         let mut body = failure_summary("submit", &classified, placed, indeterminate);
         if let Some(map) = body.as_object_mut() {
             map.insert("kind".to_owned(), serde_json::json!("gang"));
+            map.insert("run_id".to_owned(), serde_json::json!(run_id));
         }
         println!("{body}");
     } else {
+        eprintln!("run {run_id}");
         eprintln!("spacedeck: {error}");
         if indeterminate {
-            eprintln!("  the target may have accepted the operation; reconcile before retrying");
+            eprintln!(
+                "  execution or durable progress may differ; reconcile target state before retrying"
+            );
         }
     }
     (code, Placement::of(&prepared.expression, &prepared.hosts))
@@ -1775,6 +1700,8 @@ async fn finish_gang_submission(
     context: &SubmitContext<'_>,
     prepared: &spacedeck::schedule::PreparedGang,
     report: spacedeck::schedule::GangSubmitReport,
+    authority: &spacedeck::token::TokenAuthority,
+    run_id: &spacedeck::run::RunId,
 ) -> Result<(ExitCode, Placement), CliError> {
     show_admission(
         context.cli,
@@ -1783,6 +1710,7 @@ async fn finish_gang_submission(
         &report.admission,
         None,
         false,
+        Some(run_id.as_str()),
     )?;
     warn_prune_failures(&report.prune_failed);
 
@@ -1795,6 +1723,7 @@ async fn finish_gang_submission(
                 "command": "submit",
                 "kind": "gang",
                 "gang": prepared.manifest.manifest.name,
+                "run_id": run_id.as_str(),
                 "launched": report.launched.iter().map(|(rank, host, id)| serde_json::json!({
                     "rank": rank, "host": host, "job_id": id,
                 })).collect::<Vec<_>>(),
@@ -1825,12 +1754,11 @@ async fn finish_gang_submission(
 
     let code = if context.args.drain {
         supervise_gang(
-            context.cli,
-            context.args,
+            context,
             &prepared.manifest,
             &prepared.hosts,
-            context.hosts_for,
-            context.config,
+            authority,
+            run_id,
         )
         .await?
     } else {
@@ -1892,25 +1820,28 @@ async fn drain_until_interrupted<T, E>(
 
 /// What an interrupted drain says on the way out.
 ///
-/// The count is what reached a host, because that is the number that decides
-/// what `resume` has left to do — and, under the design, the exit code: something was
-/// executed, so this is 4 and never 2.
+/// The count records placements observed before interruption. An in-flight
+/// target acknowledgement can precede its observer callback, so resume must
+/// reconcile durable state rather than infer remaining work from this count.
+/// Under the design, interruption is exit 4 rather than an unconfirmed total refusal.
 fn interrupted(cli: &crate::Cli, verb: &str, printer: &Printer, manifest: &str) -> ExitCode {
     let placed = printer.placed.load(std::sync::atomic::Ordering::Relaxed);
     if cli.json {
-        println!(
-            "{}",
-            serde_json::json!({
-                "schema": spacedeck::contract::SCHEMA,
-                "ok": false,
-                "command": verb,
-                "type": "summary",
-                "interrupted": true,
-                "placed": placed,
-                "manifest": manifest,
-            })
-        );
+        let mut body = serde_json::json!({
+            "schema": spacedeck::contract::SCHEMA,
+            "ok": false,
+            "command": verb,
+            "type": "summary",
+            "interrupted": true,
+            "placed": placed,
+            "manifest": manifest,
+        });
+        attach_run_id(&mut body, printer.run_id.as_deref());
+        println!("{body}");
     } else {
+        if let Some(run_id) = printer.run_id.as_deref() {
+            println!("run {run_id}");
+        }
         // The count is the returned outcome; the resume command is guidance.
         println!("interrupted: {placed} job(s) were placed and are still running");
         eprintln!("  `spacedeck resume {manifest}` picks the queue up");
@@ -1928,6 +1859,7 @@ fn submit_options(
 ) -> spacedeck::schedule::SubmitOptions {
     spacedeck::schedule::SubmitOptions {
         token,
+        run_id: None,
         allow_degraded,
         drain_to_completion,
         retention_days: config.defaults.job_retention_days,
@@ -1968,20 +1900,22 @@ fn prune_failed_names(failures: &[spacedeck::schedule::PruneFailure]) -> Vec<Str
 }
 
 /// Says that an idempotency token had already been spent, and by whom.
-fn report_idempotent(cli: &crate::Cli, token: &str, owner: &str) {
+fn report_idempotent(cli: &crate::Cli, token: &str, owner: &str, run_id: Option<&str>) {
     if cli.json {
-        println!(
-            "{}",
-            serde_json::json!({
-                "schema": spacedeck::contract::SCHEMA,
-                "ok": true,
-                "command": "submit",
-                "idempotent": true,
-                "token": token,
-                "owner": owner,
-            })
-        );
+        let mut body = serde_json::json!({
+            "schema": spacedeck::contract::SCHEMA,
+            "ok": true,
+            "command": "submit",
+            "idempotent": true,
+            "token": token,
+            "owner": owner,
+        });
+        attach_run_id(&mut body, run_id);
+        println!("{body}");
     } else {
+        if let Some(run_id) = run_id {
+            println!("run {run_id}");
+        }
         println!("token {token} was already used by {owner}; nothing submitted");
     }
 }
@@ -2044,6 +1978,16 @@ struct SubmitContext<'a> {
     ledger: Option<spacedeck::ledger::Ledger>,
 }
 
+/// Shared inputs for coordinated and inspection-only resume paths.
+struct ResumeContext<'a, 'client> {
+    cli: &'a crate::Cli,
+    args: &'a ResumeArgs,
+    client: &'a JobClient<'client>,
+    config: &'a spacedeck::Config,
+    inventory: &'a [Host],
+    hosts_for: &'a (dyn Fn(&str) -> Result<Vec<Host>, CliError> + Sync),
+}
+
 /// A resolver as the core's preparation seams take it: the sentence alone.
 ///
 /// The core resolves host sets through `Result<Vec<Host>, String>` and wraps
@@ -2086,6 +2030,7 @@ fn plan_json(
     expression: &str,
     shell_form: bool,
     unknown: &[&String],
+    run_id: &str,
 ) {
     let jobs: Vec<_> = previews.iter().map(preview_json).collect();
     println!(
@@ -2096,6 +2041,8 @@ fn plan_json(
             "command": "submit",
             "plan": true,
             "manifest": manifest.manifest.name,
+            "run_id": run_id,
+            "run_id_status": "proposed",
             "on": expression,
             "shell_form": shell_form,
             "candidates": hosts.iter().map(|h| &h.name).collect::<Vec<_>>(),
@@ -2117,6 +2064,7 @@ fn plan(
     hosts: &[Host],
     expression: &str,
     config: &spacedeck::Config,
+    run_id: &str,
 ) -> Result<(), CliError> {
     let previews = spacedeck::manifest::preview_matrix(manifest, planned)
         .map_err(|error| preview_error(&error))?;
@@ -2137,7 +2085,9 @@ fn plan(
         .filter(|name| spacedeck::sync::lookup(&config.sync, name).is_err())
         .collect();
     if json {
-        plan_json(manifest, &previews, hosts, expression, shell_form, &unknown);
+        plan_json(
+            manifest, &previews, hosts, expression, shell_form, &unknown, run_id,
+        );
         return Ok(());
     }
 
@@ -2147,6 +2097,7 @@ fn plan(
         planned.len(),
         hosts.len()
     );
+    println!("  proposed run {run_id}");
     // Before the jobs, because that is when it happens — and because a
     // `sync_before` that fails stops the submit, so it is the first thing that
     // can go wrong. `--plan` promises "exactly what would happen"; a plan that
@@ -2245,6 +2196,7 @@ fn report_resume_state(
     cli: &crate::Cli,
     args: &ResumeArgs,
     found: &spacedeck::schedule::Resumption,
+    run_id: Option<&str>,
 ) -> Result<(), CliError> {
     let total = found.planned.len();
     let remaining = found.remaining.len();
@@ -2259,8 +2211,12 @@ fn report_resume_state(
     // same rule.
     let will_drain = !args.plan && remaining > 0;
     if cli.json {
-        println!("{}", resume_head_json(args, found, will_drain)?);
+        println!("{}", resume_head_json(args, found, will_drain, run_id)?);
         return Ok(());
+    }
+
+    if let Some(run_id) = run_id {
+        println!("run {run_id}");
     }
 
     println!(
@@ -2297,6 +2253,7 @@ fn resume_head_json(
     args: &ResumeArgs,
     found: &spacedeck::schedule::Resumption,
     will_drain: bool,
+    run_id: Option<&str>,
 ) -> Result<serde_json::Value, CliError> {
     let total = found.planned.len();
     let remaining = found.remaining.len();
@@ -2334,6 +2291,7 @@ fn resume_head_json(
     if will_drain && let Some(map) = body.as_object_mut() {
         map.insert("type".to_owned(), serde_json::json!("manifest"));
     }
+    attach_run_id(&mut body, run_id);
     Ok(body)
 }
 
@@ -2381,6 +2339,7 @@ fn summary_body(
     report: &schedule::DrainReport,
     total: usize,
     prune_failed: &[String],
+    run_id: Option<&str>,
 ) -> serde_json::Value {
     let mut body = serde_json::json!({
         "schema": spacedeck::contract::SCHEMA,
@@ -2416,6 +2375,7 @@ fn summary_body(
     {
         map.insert("prune_failed".to_owned(), serde_json::json!(prune_failed));
     }
+    attach_run_id(&mut body, run_id);
     body
 }
 
@@ -2425,10 +2385,15 @@ fn summarise(
     report: &schedule::DrainReport,
     total: usize,
     prune_failed: &[String],
+    run_id: Option<&str>,
 ) {
     if json {
-        println!("{}", summary_body(command, report, total, prune_failed));
+        let body = summary_body(command, report, total, prune_failed, run_id);
+        println!("{body}");
         return;
+    }
+    if let Some(run_id) = run_id {
+        println!("run {run_id}");
     }
     let placed = report.finished.len() + report.running.len();
     println!(
@@ -2496,6 +2461,12 @@ fn row_as_json(row: &spacedeck::listing::JobRecord) -> serde_json::Value {
     if let Some(error) = row.liveness_error.as_deref() {
         body["liveness_error"] = serde_json::json!(error);
     }
+    if let Some(run_id) = row.run_id.as_ref() {
+        body["run_id"] = serde_json::json!(run_id.as_str());
+    }
+    if let Some(error) = row.run_id_error.as_deref() {
+        body["run_id_error"] = serde_json::json!(error);
+    }
     body
 }
 
@@ -2505,9 +2476,20 @@ pub async fn list(
     hosts: &[Host],
     retention_days: u32,
     concurrency: usize,
+    authority: Option<&spacedeck::token::TokenAuthority>,
+    inventory: &[Host],
 ) -> Result<ExitCode, CliError> {
     if !args.watch {
-        return list_once(cli, args, hosts, retention_days, concurrency).await;
+        return list_once(
+            cli,
+            args,
+            hosts,
+            retention_days,
+            concurrency,
+            authority,
+            inventory,
+        )
+        .await;
     }
     let interval = crate::parse_duration(&args.interval)
         .map_err(|e| crate::invalid_arguments(format!("--interval {}: {e}", args.interval)))?;
@@ -2522,7 +2504,17 @@ pub async fn list(
                 // A tick that fails is said, not swallowed: a watch that loops
                 // silently over a broken transport looks like a fleet with no
                 // jobs. It keeps going, because the next tick may answer.
-                if let Err(message) = list_once(cli, args, hosts, retention_days, concurrency).await {
+                if let Err(message) = list_once(
+                    cli,
+                    args,
+                    hosts,
+                    retention_days,
+                    concurrency,
+                    authority,
+                    inventory,
+                )
+                .await
+                {
                     eprintln!("spacedeck: {message}");
                 }
                 tokio::time::sleep(interval).await;
@@ -2541,6 +2533,8 @@ async fn list_once(
     hosts: &[Host],
     retention_days: u32,
     concurrency: usize,
+    authority: Option<&spacedeck::token::TokenAuthority>,
+    inventory: &[Host],
 ) -> Result<ExitCode, CliError> {
     let transport = crate::transport_for(cli)?;
     let client = JobClient::new(&transport);
@@ -2555,12 +2549,14 @@ async fn list_once(
     } else {
         spacedeck::launch::PollScope::Active
     };
-    let listing = spacedeck::listing::list_jobs(
+    let listing = spacedeck::listing::list_jobs_with_run_authority(
         &client,
         hosts,
         scope,
         concurrency,
         listing_retention(args, retention_days),
+        authority,
+        inventory,
     )
     .await;
     for host in &listing.prune_failed {
@@ -4916,12 +4912,20 @@ pub struct ResumeArgs {
     #[arg(value_name = "MANIFEST-ID")]
     pub manifest_id: String,
 
-    /// Narrow where the rest may be placed: only hosts in both SET and the
-    /// manifest's own `on` (or a job's `on`). Never widens. Also where the
-    /// stored manifest is searched for; without it, `@all`.
+    /// Select this exact coordinated run, even when it is the only match;
+    /// unknown explicit IDs never fall back to name lookup.
+    /// Omit for a unique coordinated match. Legacy state remains `--plan` only.
+    #[arg(long, value_name = "RUN-ID")]
+    pub run_id: Option<String>,
+
+    /// Narrow matrix placement to SET intersected with each original host
+    /// constraint; never widen. Gang supervision keeps the selected run's
+    /// full membership. Uncertain held permits remain counted when SET omits
+    /// their pinned host.
     ///
-    /// Hosts that could hold a point are still read. One that does not answer
-    /// refuses the resume unless SET leaves it out, and then it is named.
+    /// Coordinated runs load their immutable snapshot from the configured
+    /// authority. Legacy name-path state remains available to `resume --plan`
+    /// within the selected host set, but cannot authorize placement.
     #[arg(long, value_name = "SET")]
     pub on: Option<String>,
 
@@ -4933,7 +4937,8 @@ pub struct ResumeArgs {
     #[arg(long)]
     pub allow_degraded: bool,
 
-    /// Most jobs from this manifest running at once.
+    /// Per-caller ceiling for new placements. May lower, never raise, the
+    /// run's persisted shared cap; a lower value does not change other callers' cap.
     #[arg(long, value_name = "N")]
     pub max_parallel: Option<usize>,
 }
@@ -4950,6 +4955,18 @@ impl ResumeArgs {
     pub fn search_expression(&self) -> &str {
         self.on.as_deref().unwrap_or("@all")
     }
+
+    /// Parses the optional canonical coordinator identity before any contact.
+    fn coordinated_run_id(&self) -> Result<Option<spacedeck::run::RunId>, CliError> {
+        self.run_id
+            .as_deref()
+            .map(spacedeck::run::RunId::parse)
+            .transpose()
+            .map_err(|error| {
+                CliError::usage(format!("invalid --run-id: {error}"))
+                    .with_code(ErrorCode::InvalidArguments)
+            })
+    }
 }
 
 /// Re-adopts an already stored gang without inventing replacement ranks.
@@ -4958,20 +4975,83 @@ impl ResumeArgs {
 /// the running world, and launching the whole plan again would duplicate every
 /// rank. Reusing the existing `watch` supervision loop keeps rank identities,
 /// rendezvous facts and lifecycle state intact.
-async fn resume_gang(
+fn report_gang_resume_plan(
     cli: &crate::Cli,
-    args: &ResumeArgs,
-    client: &JobClient<'_>,
+    manifest: &Manifest,
+    run_id: Option<&spacedeck::run::RunId>,
+    existing: &[(String, spacedeck::job::JobMeta, JobStatus, Option<String>)],
+    unread_excluded: &[String],
+) {
+    if cli.json {
+        let mut body = serde_json::json!({
+            "schema": spacedeck::contract::SCHEMA,
+            "ok": true,
+            "command": "resume",
+            "kind": "gang",
+            "manifest": manifest.manifest.name,
+            "plan": true,
+            "ranks": existing.iter().map(|(host, meta, status, liveness_error)| {
+                let mut row = serde_json::json!({
+                    "rank": meta.rank.or_else(|| meta.axes.get("rank").and_then(|rank| rank.parse().ok())),
+                    "host": host,
+                    "job_id": meta.job_id,
+                    "status": status.to_string(),
+                });
+                if let Some(error) = liveness_error.as_deref() {
+                    row["liveness_error"] = serde_json::json!(error);
+                }
+                row
+            }).collect::<Vec<_>>(),
+            "unread_excluded": unread_excluded,
+            "note": "resume re-attaches supervision; it does not add ranks to a co-scheduled gang",
+        });
+        attach_run_id(&mut body, run_id.map(spacedeck::run::RunId::as_str));
+        println!("{body}");
+    } else {
+        if let Some(run_id) = run_id {
+            println!("run {}", run_id.as_str());
+        }
+        println!(
+            "gang {} — resume would re-attach supervision to {} retained rank(s)",
+            manifest.manifest.name,
+            existing.len()
+        );
+        for (host, meta, status, liveness_error) in existing {
+            println!(
+                "  rank {:>2}  {host:<12}  {}  {status}",
+                meta.rank
+                    .or_else(|| meta.axes.get("rank").and_then(|rank| rank.parse().ok()))
+                    .map_or_else(|| "?".to_owned(), |rank| rank.to_string()),
+                meta.job_id
+            );
+            if let Some(error) = liveness_error.as_deref() {
+                println!("    liveness unknown: {error}");
+            }
+        }
+    }
+}
+
+async fn resume_gang(
+    context: &ResumeContext<'_, '_>,
+    authority: Option<&spacedeck::token::TokenAuthority>,
+    selected_run: Option<&spacedeck::run::RunRecord>,
     manifest: &Manifest,
     hosts: &[Host],
-    hosts_for: &(dyn Fn(&str) -> Result<Vec<Host>, CliError> + Sync),
-    config: &spacedeck::Config,
 ) -> Result<ExitCode, CliError> {
+    let ResumeContext {
+        cli,
+        args,
+        client,
+        config,
+        inventory,
+        hosts_for,
+    } = context;
+    let run_id = selected_run.map(|record| &record.run_id);
     let plan = spacedeck::gang::GangPlan::from_manifest(manifest)
         .map_err(|e| CliError::classified(e.to_string(), ErrorCode::InvalidManifest))?;
     let GangRead {
         ranks: existing,
-        read_hosts,
+        read_hosts: _read_hosts,
         unread_excluded,
     } = read_gang_ranks(
         client,
@@ -4982,61 +5062,47 @@ async fn resume_gang(
         args.on.as_deref(),
         hosts_for,
         config.defaults.max_concurrent.max(1),
+        selected_run,
     )
     .await?;
     warn_gang_unread_excluded(&unread_excluded);
     if args.plan {
-        if cli.json {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "schema": spacedeck::contract::SCHEMA,
-                    "ok": true,
-                    "command": "resume",
-                    "kind": "gang",
-                    "manifest": manifest.manifest.name,
-                    "plan": true,
-                    "ranks": existing.iter().map(|(host, meta, status, liveness_error)| {
-                        let mut row = serde_json::json!({
-                            "rank": meta.rank.or_else(|| meta.axes.get("rank").and_then(|rank| rank.parse().ok())),
-                            "host": host,
-                            "job_id": meta.job_id,
-                            "status": status.to_string(),
-                        });
-                        if let Some(error) = liveness_error.as_deref() {
-                            row["liveness_error"] = serde_json::json!(error);
-                        }
-                        row
-                    }).collect::<Vec<_>>(),
-                    "unread_excluded": unread_excluded,
-                    "note": "resume re-attaches supervision; it does not add ranks to a co-scheduled gang",
-                })
-            );
-        } else {
-            println!(
-                "gang {} — resume would re-attach supervision to {} retained rank(s)",
-                manifest.manifest.name,
-                existing.len()
-            );
-            for (host, meta, status, liveness_error) in &existing {
-                println!(
-                    "  rank {:>2}  {host:<12}  {}  {status}",
-                    meta.rank
-                        .or_else(|| meta.axes.get("rank").and_then(|rank| rank.parse().ok()))
-                        .map_or_else(|| "?".to_owned(), |rank| rank.to_string()),
-                    meta.job_id
-                );
-                if let Some(error) = liveness_error.as_deref() {
-                    println!("    liveness unknown: {error}");
-                }
-            }
-        }
+        report_gang_resume_plan(cli, manifest, run_id, &existing, &unread_excluded);
         return Ok(ExitCode::Success);
+    }
+
+    let Some(run_id) = run_id else {
+        return Err(CliError::classified(
+            format!(
+                "manifest {:?} has no coordinated run record; legacy state is inspection-only",
+                args.manifest_id
+            ),
+            ErrorCode::InvalidManifest,
+        ));
+    };
+    if cli.json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema": spacedeck::contract::SCHEMA,
+                "type": "manifest",
+                "ok": true,
+                "command": "resume",
+                "kind": "gang",
+                "manifest": manifest.manifest.name,
+                "run_id": run_id.as_str(),
+            })
+        );
+    } else {
+        println!("run {}", run_id.as_str());
     }
 
     let watch_args = WatchArgs {
         gang_id: args.manifest_id.clone(),
-        on: args.search_expression().to_owned(),
+        run_id: Some(run_id.as_str().to_owned()),
+        // A resumed gang is supervised as its complete original world; resume's
+        // `--on` narrows discovery only and cannot narrow gang membership.
+        on: "@all".to_owned(),
         interval: DEFAULT_GANG_WATCH_INTERVAL_SECS,
     };
     // Supervision polls every host that was read and answered, not only
@@ -5044,7 +5110,21 @@ async fn resume_gang(
     // handing `watch` the narrowed set hid every rank outside it and a live
     // rank looked missing. A host left out as gone for good is not
     // passed on, because `watch` reads strictly and would refuse on it.
-    let code = watch(cli, &watch_args, &read_hosts).await?;
+    let authority = authority
+        .or(config.token_authority.as_ref())
+        .ok_or_else(|| {
+            classify_submit(&spacedeck::schedule::SubmitError::RunCoordinationRequired)
+        })?;
+    let code = watch_selected(
+        cli,
+        &watch_args,
+        client,
+        authority,
+        inventory,
+        inventory,
+        run_id,
+    )
+    .await?;
     if let Err(error) = run_sync_hooks(
         cli,
         config,
@@ -5085,9 +5165,11 @@ struct GangRead {
 /// host-set error rather than read on less. A rank's own `on` that no longer
 /// resolves adds nothing, as for a matrix job.
 ///
-/// `--on` never narrows the read. An unanswered host is tolerated only when
-/// `--on` is given and leaves it out, and is then named in
-/// [`GangRead::unread_excluded`], by the rule a matrix resume follows.
+/// For legacy inspection, `--on` never narrows the read. An unanswered host
+/// is tolerated only when `--on` is given and leaves it out, and is then named
+/// in [`GangRead::unread_excluded`], by the rule a matrix resume follows.
+/// Coordinated placement additionally filters retained jobs through the exact
+/// selected run's member and permit identities.
 #[allow(clippy::too_many_arguments)]
 async fn read_gang_ranks(
     client: &JobClient<'_>,
@@ -5098,6 +5180,7 @@ async fn read_gang_ranks(
     narrowing: Option<&str>,
     hosts_for: &(dyn Fn(&str) -> Result<Vec<Host>, CliError> + Sync),
     concurrency: usize,
+    selected_run: Option<&spacedeck::run::RunRecord>,
 ) -> Result<GangRead, CliError> {
     let narrowed: Option<std::collections::BTreeSet<String>> = narrowing
         .map(|expression| {
@@ -5121,9 +5204,35 @@ async fn read_gang_ranks(
             read_hosts.push(host);
         }
     }
-    let read = client
+    let mut read = client
         .jobs_of_manifest_counted(&read_hosts, manifest_id, concurrency)
         .await;
+    if let Some(record) = selected_run {
+        read.jobs.retain(|(host, meta, _)| {
+            let Some(rank) = meta.rank.or_else(|| {
+                meta.axes
+                    .get("rank")
+                    .and_then(|value| value.parse::<u32>().ok())
+            }) else {
+                return false;
+            };
+            let member_id = format!("gang-rank:{rank}");
+            record.members.iter().any(|member| member.id == member_id)
+                && record.permits.iter().any(|permit| {
+                    permit.member_id == member_id
+                        && permit.job_id == meta.job_id.as_str()
+                        && permit.host == host.as_str()
+                })
+                && meta.run_id.as_ref() == Some(&record.run_id)
+        });
+        let retained_jobs: std::collections::BTreeSet<_> = read
+            .jobs
+            .iter()
+            .map(|(host, meta, _)| (host.clone(), meta.job_id.clone()))
+            .collect();
+        read.liveness_errors
+            .retain(|identity, _| retained_jobs.contains(identity));
+    }
     let (ranks, unread_excluded) = retained_gang_ranks(
         manifest_id,
         narrowing.unwrap_or("@all"),
@@ -5299,24 +5408,31 @@ async fn find_stored_resume(
 /// Finds the matrix points left by a stored submission and decides whether to
 /// print a plan or drain them.
 async fn resume_matrix(
-    cli: &crate::Cli,
-    args: &ResumeArgs,
-    client: &JobClient<'_>,
-    config: &spacedeck::Config,
-    search_hosts: &[Host],
-    hosts_for: &(dyn Fn(&str) -> Result<Vec<Host>, CliError> + Sync),
+    context: &ResumeContext<'_, '_>,
+    authority: &spacedeck::token::TokenAuthority,
+    run_id: &spacedeck::run::RunId,
     ledger: Option<spacedeck::ledger::Ledger>,
 ) -> Result<ExitCode, CliError> {
+    let ResumeContext {
+        cli,
+        args,
+        client,
+        config,
+        inventory,
+        hosts_for,
+    } = context;
     // Find, parse, expand, subtract what is already on the fleet, resolve —
     // all of it in core, so a resume from the cockpit decides the same
     // things this one does. `--on` goes in as the narrowing of the manifest
     // core actually loads: it intersects each job's own host set and never
     // replaces it.
     let resolve = |expression: &str| hosts_for(expression).map_err(|error| error.message);
-    let found = spacedeck::schedule::find_resumption(
+    let found = spacedeck::schedule::find_coordinated_resumption(
         client,
-        search_hosts,
+        authority,
+        inventory,
         &args.manifest_id,
+        Some(run_id),
         args.max_parallel,
         &config.limits,
         &resolve,
@@ -5326,60 +5442,95 @@ async fn resume_matrix(
     .await
     .map_err(|e| classify_resume(e, args.search_expression()))?;
 
-    report_resume_state(cli, args, &found)?;
+    report_resume_state(cli, args, &found.inner, Some(found.run_id.as_str()))?;
 
-    if args.plan || found.remaining.is_empty() {
-        if found.remaining.is_empty() && !cli.json {
+    if args.plan || found.inner.remaining.is_empty() {
+        if found.inner.remaining.is_empty() && !cli.json {
             println!("nothing left to place");
         }
         return Ok(ExitCode::Success);
     }
 
-    drain_resume(cli, args, client, config, hosts_for, &found, ledger).await
+    Box::pin(drain_resume(context, authority, &found, ledger)).await
 }
 
 /// Drains the points a matrix resume found, then runs its post-drain hook.
 async fn drain_resume(
-    cli: &crate::Cli,
-    args: &ResumeArgs,
-    client: &JobClient<'_>,
-    config: &spacedeck::Config,
-    hosts_for: &(dyn Fn(&str) -> Result<Vec<Host>, CliError> + Sync),
-    found: &spacedeck::schedule::Resumption,
+    context: &ResumeContext<'_, '_>,
+    authority: &spacedeck::token::TokenAuthority,
+    found: &spacedeck::schedule::CoordinatedResumption,
     ledger: Option<spacedeck::ledger::Ledger>,
 ) -> Result<ExitCode, CliError> {
+    let ResumeContext {
+        cli,
+        args,
+        client,
+        config,
+        inventory,
+        hosts_for,
+    } = context;
     let printer = Printer {
         json: cli.json,
+        run_id: Some(found.run_id.as_str().to_owned()),
         placed: std::sync::atomic::AtomicUsize::new(0),
     };
     let observer = recorder(
         &printer,
         ledger,
-        &found.manifest.manifest.name,
+        &found.inner.manifest.manifest.name,
         config,
         &warn_to_stderr,
     );
     // A resume drains to completion: it exists to finish a queue.
-    let options = submit_options(config, None, args.allow_degraded, true);
-    let drained = drain_until_interrupted(spacedeck::schedule::resume_manifest(
-        client, found, &options, &observer,
+    let mut options = submit_options(config, None, args.allow_degraded, true);
+    options.run_id = Some(found.run_id.clone());
+    let drained = Box::pin(drain_until_interrupted(
+        spacedeck::schedule::resume_coordinated_manifest(
+            client, found, &options, authority, inventory, &observer,
+        ),
     ))
     .await;
     let report = match drained {
         Some(Ok(report)) => report,
-        Some(Err(error)) => return Ok(drain_failure(cli, "resume", &printer, &error, false)),
+        Some(Err(error)) => {
+            let indeterminate = match &error {
+                spacedeck::schedule::CoordinatedResumeError::Client(inner) => {
+                    submission_error_is_indeterminate(inner)
+                }
+                spacedeck::schedule::CoordinatedResumeError::Identity { .. }
+                | spacedeck::schedule::CoordinatedResumeError::CapIncrease { .. } => false,
+            };
+            let classified = classify_coordinated_resume(error);
+            let message = classified.message.clone();
+            return Ok(drain_failure_classified(
+                cli,
+                "resume",
+                &printer,
+                &classified,
+                &message,
+                indeterminate,
+                false,
+            ));
+        }
         None => {
             return Ok(interrupted(
                 cli,
                 "resume",
                 &printer,
-                &found.manifest.manifest.name,
+                &found.inner.manifest.manifest.name,
             ));
         }
     };
     // `resume` does not prune: it is picking up a queue somebody else's submit
     // already tidied for.
-    summarise(cli.json, "resume", &report, found.remaining.len(), &[]);
+    summarise(
+        cli.json,
+        "resume",
+        &report.report,
+        found.inner.remaining.len(),
+        &[],
+        Some(report.run_id.as_str()),
+    );
 
     // `resume` drains to completion, so this *is* where the last job reaches a
     // terminal state — and it ran nowhere else. A manifest submitted without
@@ -5392,7 +5543,7 @@ async fn drain_resume(
         cli,
         config,
         hosts_for,
-        &found.manifest.manifest.sync_after,
+        &found.inner.manifest.manifest.sync_after,
         "sync_after",
         false,
     )
@@ -5401,7 +5552,65 @@ async fn drain_resume(
         eprintln!("spacedeck: sync_after: {error}");
     }
 
-    Ok(drain_exit_code(&report))
+    Ok(drain_exit_code(&report.report))
+}
+
+/// Keeps legacy manifest reads available for a read-only plan. Such state has
+/// no run identity and can never authorize placement or gang reattachment.
+async fn resume_legacy_plan(
+    cli: &crate::Cli,
+    args: &ResumeArgs,
+    client: &JobClient<'_>,
+    config: &spacedeck::Config,
+    search_hosts: &[Host],
+    hosts_for: &(dyn Fn(&str) -> Result<Vec<Host>, CliError> + Sync),
+) -> Result<ExitCode, CliError> {
+    if !args.plan || args.run_id.is_some() {
+        return Err(CliError::classified(
+            format!(
+                "manifest {:?} has no coordinated run record; legacy state is inspection-only",
+                args.manifest_id
+            ),
+            ErrorCode::InvalidManifest,
+        ));
+    }
+    if let StoredResume::Gang(stored) = find_stored_resume(
+        client,
+        search_hosts,
+        &args.manifest_id,
+        args.search_expression(),
+    )
+    .await?
+    {
+        let context = ResumeContext {
+            cli,
+            args,
+            client,
+            config,
+            inventory: search_hosts,
+            hosts_for,
+        };
+        return resume_gang(&context, None, None, stored.as_ref(), search_hosts).await;
+    }
+
+    let resolve = |expression: &str| hosts_for(expression).map_err(|error| error.message);
+    let found = spacedeck::schedule::find_resumption(
+        client,
+        search_hosts,
+        &args.manifest_id,
+        args.max_parallel,
+        &config.limits,
+        &resolve,
+        config.defaults.max_concurrent.max(1),
+        args.on.as_deref(),
+    )
+    .await
+    .map_err(|error| classify_resume(error, args.search_expression()))?;
+    report_resume_state(cli, args, &found, None)?;
+    if found.remaining.is_empty() && !cli.json {
+        println!("nothing left to place");
+    }
+    Ok(ExitCode::Success)
 }
 
 /// `spacedeck resume`.
@@ -5424,6 +5633,12 @@ pub async fn resume(
     // stored manifest.
     hosts_for: &(dyn Fn(&str) -> Result<Vec<Host>, CliError> + Sync),
 ) -> Result<ExitCode, CliError> {
+    let requested_run_id = args.coordinated_run_id()?;
+    if config.token_authority.is_none() && (!args.plan || requested_run_id.is_some()) {
+        return Err(classify_submit(
+            &spacedeck::schedule::SubmitError::RunCoordinationRequired,
+        ));
+    }
     let transport = crate::transport_for(cli)?;
     let client = match config.token_authority.clone() {
         Some(authority) => JobClient::with_authority(&transport, authority),
@@ -5436,35 +5651,74 @@ pub async fn resume(
     // expression for what a matrix resume may launch.
     let search_hosts = resume_search_hosts(hosts, config, inventory);
 
-    // `find_resumption` is intentionally a matrix queue operation. Inspect a
-    // stored gang before calling it so a gang never reaches matrix expansion
-    // and is never relaunched with fresh rank ids. Gang ranks are a single
-    // co-scheduled admission; `watch` is the safe re-adoption operation.
-    // A stored matrix and a missing manifest both go on to `find_resumption`,
-    // which loads the manifest itself and gives a missing one its refusal.
-    if let StoredResume::Gang(stored) = find_stored_resume(
+    let Some(authority) = config.token_authority.as_ref() else {
+        return resume_legacy_plan(cli, args, &client, config, &search_hosts, hosts_for).await;
+    };
+    let selected = match spacedeck::schedule::select_coordinated_run(
         &client,
-        &search_hosts,
+        authority,
+        inventory,
         &args.manifest_id,
-        args.search_expression(),
+        requested_run_id.as_ref(),
     )
-    .await?
+    .await
     {
-        return resume_gang(
-            cli,
-            args,
-            &client,
-            stored.as_ref(),
-            &search_hosts,
-            hosts_for,
-            config,
-        )
-        .await;
+        Ok(selected) => selected,
+        Err(spacedeck::schedule::ResumeError::LegacyPlacementRefused { .. })
+            if args.plan && requested_run_id.is_none() =>
+        {
+            return resume_legacy_plan(cli, args, &client, config, &search_hosts, hosts_for).await;
+        }
+        Err(error) => return Err(classify_resume(error, args.search_expression())),
+    };
+
+    let selected_run_id = selected.record.run_id.clone();
+    let context = ResumeContext {
+        cli,
+        args,
+        client: &client,
+        config,
+        inventory,
+        hosts_for,
+    };
+    match selected.record.kind {
+        spacedeck::manifest::ManifestKind::Gang => {
+            let text = std::str::from_utf8(&selected.snapshot).map_err(|error| {
+                CliError::classified(
+                    format!("coordinated run snapshot is not UTF-8 TOML: {error}"),
+                    ErrorCode::InvalidManifest,
+                )
+            })?;
+            let manifest = Manifest::from_toml(text).map_err(|error| {
+                CliError::classified(
+                    format!("coordinated run snapshot is invalid: {error}"),
+                    ErrorCode::InvalidManifest,
+                )
+            })?;
+            if manifest.manifest.name != args.manifest_id
+                || manifest.manifest.kind != spacedeck::manifest::ManifestKind::Gang
+            {
+                return Err(CliError::classified(
+                    "coordinated run snapshot does not match its manifest selector",
+                    ErrorCode::InvalidManifest,
+                ));
+            }
+            resume_gang(
+                &context,
+                Some(authority),
+                Some(&selected.record),
+                &manifest,
+                &search_hosts,
+            )
+            .await
+        }
+        spacedeck::manifest::ManifestKind::Matrix => {
+            let ledger = (!args.plan)
+                .then(spacedeck::ledger::Ledger::discover)
+                .flatten();
+            Box::pin(resume_matrix(&context, authority, &selected_run_id, ledger)).await
+        }
     }
-    let ledger = (!args.plan)
-        .then(spacedeck::ledger::Ledger::discover)
-        .flatten();
-    resume_matrix(cli, args, &client, config, &search_hosts, hosts_for, ledger).await
 }
 
 /// A fresh capacity policy observed while preparing a gang plan.
@@ -5490,6 +5744,7 @@ fn show_admission(
     admission: &spacedeck::gang::Admission,
     capacity_policies: Option<&[CapacityObservation]>,
     is_plan: bool,
+    run_id: Option<&str>,
 ) -> Result<(), CliError> {
     let previews = plan
         .command_previews()
@@ -5508,6 +5763,7 @@ fn show_admission(
             "command": "submit",
             "kind": "gang",
             "gang": manifest.manifest.name,
+            "run_id": run_id,
             "world_size": admission.world_size,
             "asked_for": plan.workers,
             "coord": coord,
@@ -5524,6 +5780,7 @@ fn show_admission(
         });
         if is_plan {
             body["plan"] = serde_json::json!(true);
+            body["run_id_status"] = serde_json::json!("proposed");
         }
         if let Some(policies) = capacity_policies {
             body["capacity_policies"] = serde_json::json!(
@@ -5538,6 +5795,13 @@ fn show_admission(
         }
         println!("{body}");
         return Ok(());
+    }
+    if let Some(run_id) = run_id {
+        if is_plan {
+            println!("proposed run {run_id}");
+        } else {
+            println!("run {run_id}");
+        }
     }
     println!(
         "gang {} — {} rank(s) admitted of {} asked for",
@@ -5706,22 +5970,34 @@ async fn gang_candidates<'h>(
 /// one caller who had asked for supervision was the one caller never told there
 /// was none.
 async fn supervise_gang(
-    cli: &crate::Cli,
-    args: &SubmitArgs,
+    context: &SubmitContext<'_>,
     manifest: &Manifest,
-    hosts: &[Host],
-    hosts_for: &dyn Fn(&str) -> Result<Vec<Host>, CliError>,
-    config: &spacedeck::Config,
+    selected_hosts: &[Host],
+    authority: &spacedeck::token::TokenAuthority,
+    run_id: &spacedeck::run::RunId,
 ) -> Result<ExitCode, CliError> {
     let watch_args = WatchArgs {
         gang_id: manifest.manifest.name.clone(),
-        on: args
+        run_id: Some(run_id.as_str().to_owned()),
+        on: context
+            .args
             .on
             .clone()
             .unwrap_or_else(|| manifest.manifest.on.clone()),
         interval: DEFAULT_GANG_WATCH_INTERVAL_SECS,
     };
-    let code = watch(cli, &watch_args, hosts).await?;
+    let transport = crate::transport_for(context.cli)?;
+    let client = JobClient::with_authority(&transport, authority.clone());
+    let code = watch_selected(
+        context.cli,
+        &watch_args,
+        &client,
+        authority,
+        context.inventory,
+        selected_hosts,
+        run_id,
+    )
+    .await?;
 
     // The last rank has reached a terminal state, which is where `sync_after`
     // is documented to fire. Not fatal: the ranks have run and their results
@@ -5731,9 +6007,9 @@ async fn supervise_gang(
     // `sync_after` that could not fetch results leaves the drain's own outcome
     // as the exit code.
     if let Err(error) = run_sync_hooks(
-        cli,
-        config,
-        hosts_for,
+        context.cli,
+        context.config,
+        context.hosts_for,
         &manifest.manifest.sync_after,
         "sync_after",
         false,
@@ -5801,6 +6077,10 @@ pub struct WatchArgs {
     #[arg(value_name = "GANG-ID")]
     pub gang_id: String,
 
+    /// Select one coordinated run when a manifest name has several lineages.
+    #[arg(long = "run-id", value_name = "RUN_ID")]
+    pub run_id: Option<String>,
+
     /// Host-set expression to search. Defaults to `@all`.
     #[arg(long, value_name = "SET", default_value = "@all")]
     pub on: String,
@@ -5815,13 +6095,33 @@ pub struct WatchArgs {
     pub interval: u64,
 }
 
+impl WatchArgs {
+    fn coordinated_run_id(&self) -> Result<Option<spacedeck::run::RunId>, CliError> {
+        self.run_id
+            .as_deref()
+            .map(spacedeck::run::RunId::parse)
+            .transpose()
+            .map_err(|error| {
+                CliError::usage(format!("invalid --run-id: {error}"))
+                    .with_code(ErrorCode::InvalidArguments)
+            })
+    }
+}
+
 /// The `summary` that closes a `watch`.
 ///
 /// Every terminal path had one under `--json`: none. The verb emits
 /// `worker_exited` events, so it is a stream, and the design says a stream is "closed
 /// by a final `summary`" — a reader got the events and then silence, which is
 /// what a broken pipe looks like too.
-fn close_gang_stream(cli: &crate::Cli, gang_id: &str, total: usize, outcome: &str, ok: bool) {
+fn close_gang_stream(
+    cli: &crate::Cli,
+    gang_id: &str,
+    total: usize,
+    outcome: &str,
+    ok: bool,
+    run_id: Option<&str>,
+) {
     if !cli.json {
         return;
     }
@@ -5832,7 +6132,9 @@ fn close_gang_stream(cli: &crate::Cli, gang_id: &str, total: usize, outcome: &st
         outcome: outcome.to_owned(),
         summary: GangWatchSummary { total },
     };
-    println!("{}", serde_json::json!(event));
+    let mut body = serde_json::json!(event);
+    attach_run_id(&mut body, run_id);
+    println!("{body}");
 }
 
 /// The label a worker's exit is announced under.
@@ -5858,6 +6160,7 @@ fn report_worker_exit(
     gang_id: &str,
     worker: spacedeck::ops::WatchWorkerExit,
     policy: spacedeck::ops::WatchPolicy,
+    run_id: Option<&str>,
 ) {
     if cli.json {
         let event = GangWatchEvent::WorkerExited {
@@ -5869,7 +6172,9 @@ fn report_worker_exit(
             status: worker.status,
             policy: format!("{policy:?}"),
         };
-        println!("{}", serde_json::json!(event));
+        let mut body = serde_json::json!(event);
+        attach_run_id(&mut body, run_id);
+        println!("{body}");
     } else {
         let policy = match policy {
             spacedeck::ops::WatchPolicy::Kill => spacedeck::gang::OnWorkerExit::Kill,
@@ -5902,21 +6207,107 @@ fn report_worker_exit(
 pub async fn watch(
     cli: &crate::Cli,
     args: &WatchArgs,
-    hosts: &[Host],
+    selected_hosts: &[Host],
+    config: &spacedeck::Config,
+    inventory: &[Host],
 ) -> Result<ExitCode, CliError> {
-    use spacedeck::ops::{GangWatchSpec, WatchLifecycle, run_gang_watch, snapshot_gang_watch};
-
+    let requested_run_id = args.coordinated_run_id()?;
+    let authority = config.token_authority.as_ref().ok_or_else(|| {
+        classify_submit(&spacedeck::schedule::SubmitError::RunCoordinationRequired)
+    })?;
     let transport = crate::transport_for(cli)?;
-    let client = JobClient::new(&transport);
-    let spec = GangWatchSpec {
+    let client = JobClient::with_authority(&transport, authority.clone());
+    let selected = match spacedeck::schedule::select_coordinated_run(
+        &client,
+        authority,
+        inventory,
+        &args.gang_id,
+        requested_run_id.as_ref(),
+    )
+    .await
+    {
+        Ok(selected) => selected,
+        Err(spacedeck::schedule::ResumeError::LegacyPlacementRefused { .. })
+            if requested_run_id.is_none() =>
+        {
+            let spec = spacedeck::ops::GangWatchSpec {
+                gang_id: args.gang_id.clone(),
+                run_id: None,
+                on: args.on.clone(),
+                interval_secs: args.interval.max(1),
+                grace_secs: spacedeck::launch::DEFAULT_KILL_GRACE_SECS,
+            };
+            let snapshot = spacedeck::ops::snapshot_gang_watch(&client, selected_hosts, &spec)
+                .await
+                .map_err(classify_gang_watch)?;
+            return watch_snapshot(cli, args, selected_hosts, &client, snapshot).await;
+        }
+        Err(error) => return Err(classify_resume(error, &args.on)),
+    };
+    if selected.record.kind != spacedeck::manifest::ManifestKind::Gang {
+        return Err(CliError::classified(
+            format!("manifest {:?} is not a gang run", args.gang_id),
+            ErrorCode::InvalidManifest,
+        ));
+    }
+    if !cli.json {
+        println!("run {}", selected.record.run_id.as_str());
+    }
+    watch_selected(
+        cli,
+        args,
+        &client,
+        authority,
+        inventory,
+        selected_hosts,
+        &selected.record.run_id,
+    )
+    .await
+}
+
+/// Starts supervision from one selected coordinated run.
+async fn watch_selected(
+    cli: &crate::Cli,
+    args: &WatchArgs,
+    client: &JobClient<'_>,
+    authority: &spacedeck::token::TokenAuthority,
+    inventory: &[Host],
+    selected_hosts: &[Host],
+    run_id: &spacedeck::run::RunId,
+) -> Result<ExitCode, CliError> {
+    let spec = spacedeck::ops::GangWatchSpec {
         gang_id: args.gang_id.clone(),
+        run_id: Some(run_id.clone()),
         on: args.on.clone(),
         interval_secs: args.interval.max(1),
         grace_secs: spacedeck::launch::DEFAULT_KILL_GRACE_SECS,
     };
-    let snapshot = snapshot_gang_watch(&client, hosts, &spec)
-        .await
-        .map_err(classify_gang_watch)?;
+    let snapshot = spacedeck::ops::snapshot_gang_watch_with_authority(
+        client,
+        authority,
+        inventory,
+        selected_hosts,
+        &spec,
+    )
+    .await
+    .map_err(classify_gang_watch)?;
+    watch_snapshot(cli, args, selected_hosts, client, snapshot).await
+}
+
+/// Runs a core-validated fixed-membership watch snapshot.
+async fn watch_snapshot(
+    cli: &crate::Cli,
+    args: &WatchArgs,
+    hosts: &[Host],
+    client: &JobClient<'_>,
+    snapshot: spacedeck::ops::GangWatchSnapshot,
+) -> Result<ExitCode, CliError> {
+    use spacedeck::ops::WatchLifecycle;
+
+    // Keep output identity independent of the snapshot moved into the watch
+    // future. The closure needs this stable borrow for its full polling life.
+    let selected_run_id = snapshot.run_id.clone();
+    let run_id = selected_run_id.as_ref().map(spacedeck::run::RunId::as_str);
     let total = snapshot.members.len();
     let policy = snapshot.policy;
     let (cancel, mut cancelled) = tokio::sync::watch::channel(false);
@@ -5924,14 +6315,14 @@ pub async fn watch(
     let mut uncertain_cancellation = false;
     let result = {
         let operation = run_gang_watch(
-            &client,
+            client,
             hosts.to_vec(),
             snapshot,
-            std::time::Duration::from_secs(spec.interval_secs),
+            std::time::Duration::from_secs(args.interval.max(1)),
             &mut cancelled,
             |event| {
                 if let Some(worker) = event.worker_exit {
-                    report_worker_exit(cli, &args.gang_id, worker, policy);
+                    report_worker_exit(cli, &args.gang_id, worker, policy, run_id);
                 } else if !cli.json {
                     println!("{}", event.text);
                 }
@@ -5973,6 +6364,7 @@ pub async fn watch(
         total,
         outcome,
         code == ExitCode::Success,
+        run_id,
     );
     Ok(code)
 }
@@ -5980,8 +6372,134 @@ pub async fn watch(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use super::{CancelOutcome, death_event, status_worth_reading};
+    use super::{
+        CancelOutcome, classify_resume, classify_submit, death_event, status_worth_reading,
+    };
     use clap::Parser as _;
+
+    #[test]
+    fn coordinated_resume_selector_failures_keep_typed_cli_classes() {
+        let id = spacedeck::run::RunId::parse("a".repeat(64)).expect("canonical run id");
+        let ambiguous = classify_resume(
+            spacedeck::schedule::ResumeError::AmbiguousRuns {
+                name: "sweep".to_owned(),
+                run_ids: vec![
+                    id.clone(),
+                    spacedeck::run::RunId::parse("b".repeat(64)).expect("second run id"),
+                ],
+            },
+            "@all",
+        );
+        assert_eq!(ambiguous.exit, spacedeck::contract::ExitCode::Usage);
+        assert_eq!(
+            ambiguous.code,
+            Some(spacedeck::contract::ErrorCode::InvalidArguments)
+        );
+        assert!(ambiguous.message.contains("--run-id"));
+
+        let unknown = classify_resume(
+            spacedeck::schedule::ResumeError::UnknownRun {
+                name: "sweep".to_owned(),
+                run_id: id,
+            },
+            "@all",
+        );
+        assert_eq!(unknown.exit, spacedeck::contract::ExitCode::Usage);
+        assert_eq!(unknown.code, Some(spacedeck::contract::ErrorCode::NotFound));
+
+        let legacy = classify_resume(
+            spacedeck::schedule::ResumeError::LegacyPlacementRefused {
+                name: "sweep".to_owned(),
+            },
+            "@all",
+        );
+        assert_eq!(legacy.exit, spacedeck::contract::ExitCode::Usage);
+        assert_eq!(
+            legacy.code,
+            Some(spacedeck::contract::ErrorCode::InvalidArguments)
+        );
+    }
+
+    #[test]
+    fn submit_run_selection_errors_use_core_error_codes() {
+        let error = classify_submit(&spacedeck::schedule::SubmitError::RunSelection(Box::new(
+            spacedeck::schedule::ResumeError::UnknownRun {
+                name: "sweep".to_owned(),
+                run_id: spacedeck::run::RunId::parse("a".repeat(64)).expect("canonical run id"),
+            },
+        )));
+        assert_eq!(error.exit, spacedeck::contract::ExitCode::Usage);
+        assert_eq!(error.code, Some(spacedeck::contract::ErrorCode::NotFound));
+    }
+
+    #[test]
+    fn resume_run_id_is_optional_and_requires_canonical_lowercase_hex() {
+        let omitted = crate::Cli::try_parse_from(["spacedeck", "resume", "sweep"])
+            .expect("resume without a selector remains valid");
+        let Some(crate::Command::Resume(args)) = omitted.command else {
+            panic!("expected resume command");
+        };
+        assert_eq!(args.coordinated_run_id().unwrap(), None);
+
+        let selected = crate::Cli::try_parse_from([
+            "spacedeck",
+            "resume",
+            "sweep",
+            "--run-id",
+            &"a".repeat(64),
+        ])
+        .expect("canonical selector parses");
+        let Some(crate::Command::Resume(args)) = selected.command else {
+            panic!("expected resume command");
+        };
+        assert_eq!(
+            args.coordinated_run_id().unwrap().unwrap().as_str(),
+            "a".repeat(64)
+        );
+
+        let malformed = crate::Cli::try_parse_from([
+            "spacedeck",
+            "resume",
+            "sweep",
+            "--run-id",
+            &"A".repeat(64),
+        ])
+        .expect("clap preserves selector for typed validation");
+        let Some(crate::Command::Resume(args)) = malformed.command else {
+            panic!("expected resume command");
+        };
+        let error = args
+            .coordinated_run_id()
+            .expect_err("uppercase is noncanonical");
+        assert_eq!(
+            error.code,
+            Some(spacedeck::contract::ErrorCode::InvalidArguments)
+        );
+    }
+
+    #[test]
+    fn watch_run_id_is_optional_and_uses_the_same_canonical_selector() {
+        let omitted = crate::Cli::try_parse_from(["spacedeck", "watch", "gang"])
+            .expect("watch without a selector remains valid");
+        let Some(crate::Command::Watch(args)) = omitted.command else {
+            panic!("expected watch command");
+        };
+        assert_eq!(args.coordinated_run_id().unwrap(), None);
+
+        let malformed =
+            crate::Cli::try_parse_from(["spacedeck", "watch", "gang", "--run-id", &"A".repeat(64)])
+                .expect("clap preserves selector for typed validation");
+        let Some(crate::Command::Watch(args)) = malformed.command else {
+            panic!("expected watch command");
+        };
+        let error = args
+            .coordinated_run_id()
+            .expect_err("uppercase is noncanonical");
+        assert_eq!(
+            error.code,
+            Some(spacedeck::contract::ErrorCode::InvalidArguments)
+        );
+    }
 
     #[test]
     fn gang_capacity_plan_line_keeps_explicit_warning_and_unknown_diagnostic() {
@@ -6252,6 +6770,8 @@ mod tests {
                 .map(|raw| spacedeck::job::JobObservation {
                     id: spacedeck::job::JobId::parse(raw).expect("test job id"),
                     status: spacedeck::job::JobStatus::Running,
+                    run_id: None,
+                    run_id_error: None,
                     liveness_error: None,
                     pgid: None,
                     group_alive: true,
@@ -6393,6 +6913,7 @@ mod tests {
     fn printer() -> super::Printer {
         super::Printer {
             json: false,
+            run_id: None,
             placed: std::sync::atomic::AtomicUsize::new(0),
         }
     }
@@ -6466,27 +6987,51 @@ mod tests {
     }
 
     #[test]
-    fn a_hook_that_fails_after_the_claim_is_an_internal_total_failure() {
-        // A profile that is not configured is a usage error on its own, but
-        // the claim has run: never 2, and the class says the submit itself
-        // broke rather than the fleet.
-        let missing = hook_failure_after_claim(
-            CliError::usage("sync_before: no sync profile \"push-code\"")
-                .with_code(ErrorCode::InvalidArguments),
-        );
-        assert_eq!(missing.exit, ExitCode::TotalFailure);
-        assert_eq!(missing.code, Some(ErrorCode::Internal));
+    fn coordinated_prelaunch_errors_keep_claim_and_uncertainty_reporting() {
+        let run_id = spacedeck::run::RunId::parse("a".repeat(64)).expect("canonical run id");
+        let errors = [
+            spacedeck::schedule::SubmitError::PreLaunchHook {
+                detail: "sync_before: no sync profile \"push-code\"".to_owned(),
+            },
+            spacedeck::schedule::SubmitError::RunProgressUnknown {
+                run_id,
+                detail: "the durable hook completion is unknown".to_owned(),
+            },
+            spacedeck::schedule::SubmitError::TokenExecutionUnknown {
+                token: "test-token".to_owned(),
+                owner: "run-owner".to_owned(),
+                detail: "no execution proof".to_owned(),
+            },
+        ];
+        let cli = crate::Cli {
+            config: None,
+            json: false,
+            unsafe_any_host: false,
+            command: None,
+            implicit_tui: false,
+        };
 
-        // A host that did not answer keeps its own class, host and retry.
-        let unreachable = hook_failure_after_claim(CliError::from(unreachable_edge()));
-        assert_eq!(unreachable.exit, ExitCode::TotalFailure);
-        assert_eq!(unreachable.code, Some(ErrorCode::Unreachable));
-        assert_eq!(unreachable.host.as_deref(), Some("edge"));
-        assert_eq!(unreachable.retryable, Some(true));
-
-        let body = failure_summary("submit", &missing, false, false);
-        assert_eq!(body["type"], "summary");
-        assert_eq!(body["code"], "internal");
+        for error in errors {
+            let classified = classify_submit(&error);
+            let indeterminate = super::submit_error_is_indeterminate(&error);
+            let body = failure_summary("submit", &classified, false, indeterminate);
+            assert_eq!(classified.exit, ExitCode::TotalFailure, "{error}");
+            assert_eq!(
+                super::report_matrix_submit_failure(&cli, &printer(), &error),
+                ExitCode::TotalFailure,
+                "{error}"
+            );
+            if matches!(
+                error,
+                spacedeck::schedule::SubmitError::PreLaunchHook { .. }
+                    | spacedeck::schedule::SubmitError::RunProgressUnknown { .. }
+            ) {
+                assert_eq!(classified.code, Some(ErrorCode::Internal), "{error}");
+            }
+            assert!(indeterminate, "{error}");
+            assert_eq!(body["ok"], false, "{error}");
+            assert_eq!(body["indeterminate"], true, "{error}");
+        }
     }
 
     #[test]
@@ -6571,6 +7116,113 @@ mod tests {
                 wanted: 1,
             }
         ));
+    }
+
+    #[test]
+    fn acknowledged_run_progress_loss_is_indeterminate_before_observer_placement() {
+        let run_id = spacedeck::run::RunId::parse("c".repeat(64)).expect("canonical run id");
+        let job_id = "sd-01M0Q9KG24AKFRJAP7M14T8P3F";
+        let error = spacedeck::jobs::JobClientError::AcknowledgedRunProgress {
+            run_id: run_id.clone(),
+            member_id: "member-7".to_owned(),
+            job_id: job_id.to_owned(),
+            host: "acknowledged-target".to_owned(),
+            source: Box::new(spacedeck::jobs::JobClientError::RunSidecarUnavailable {
+                host: "authority-store".to_owned(),
+                message: "write acknowledgement was lost".to_owned(),
+            }),
+        };
+
+        assert_eq!(error.host(), Some("authority-store"));
+
+        let classified = super::CliError::from(error.clone());
+        assert_eq!(classified.exit, spacedeck::contract::ExitCode::TotalFailure);
+        assert_eq!(
+            classified.code,
+            Some(spacedeck::contract::ErrorCode::Internal)
+        );
+        assert_eq!(classified.host.as_deref(), Some("authority-store"));
+        assert_eq!(classified.retryable, Some(false));
+        for context in [run_id.as_str(), "member-7", job_id, "acknowledged-target"] {
+            assert!(
+                classified.message.contains(context),
+                "classified error lost context {context:?}: {}",
+                classified.message
+            );
+        }
+        let indeterminate = super::submission_error_is_indeterminate(&error);
+        assert!(
+            indeterminate,
+            "acknowledged target work makes progress loss indeterminate"
+        );
+        let summary = super::failure_summary("submit", &classified, false, indeterminate);
+        assert_eq!(summary["indeterminate"], true);
+        assert_eq!(summary["placed_before_failure"], false);
+        assert_eq!(summary["host"], "authority-store");
+        assert_eq!(summary["retryable"], false);
+        assert_eq!(summary["error"], classified.message);
+    }
+
+    #[test]
+    fn partial_gang_failure_keeps_acknowledged_observer_count_and_is_not_retryable() {
+        use spacedeck::schedule::DrainObserver as _;
+
+        let error = spacedeck::jobs::JobClientError::PartialGangLaunch {
+            submission_id: "submission-a".to_owned(),
+            acknowledged: vec![spacedeck::jobs::GangRankAcknowledgement {
+                rank: 0,
+                host: "alpha".to_owned(),
+                job_id: spacedeck::job::JobId::mint(),
+                origin: spacedeck::jobs::SubmitOrigin::Created,
+            }],
+            source: Box::new(spacedeck::jobs::JobClientError::RemoteFailed {
+                operation: "launch gang rank".to_owned(),
+                host: "beta".to_owned(),
+                exit: 23,
+                stderr: "rank launch refused".to_owned(),
+            }),
+        };
+        let classified = super::CliError::from(error.clone());
+        let observer = super::GangObserver::default();
+        observer.placed(&spacedeck::schedule::JobOutcome {
+            index: 0,
+            id: spacedeck::job::JobId::mint(),
+            host: "alpha".to_owned(),
+            tag: None,
+            status: spacedeck::job::JobStatus::Running,
+            slots: 1,
+            placed_at_unix_ms: 0,
+        });
+
+        let indeterminate = super::submission_error_is_indeterminate(&error);
+        let summary = super::failure_summary(
+            "submit",
+            &classified,
+            observer.anything_placed(),
+            indeterminate,
+        );
+        assert_eq!(observer.placed_count(), 1);
+        assert_eq!(classified.exit, spacedeck::contract::ExitCode::TotalFailure);
+        assert_eq!(
+            classified.code,
+            Some(spacedeck::contract::ErrorCode::Internal)
+        );
+        assert_eq!(classified.host.as_deref(), Some("beta"));
+        assert_eq!(classified.retryable, Some(false));
+        assert!(indeterminate);
+        assert_eq!(summary["ok"], false);
+        assert_eq!(summary["placed_before_failure"], true);
+        assert_eq!(summary["indeterminate"], true);
+        assert_eq!(summary["code"], "internal");
+        assert_eq!(summary["host"], "beta");
+        assert_eq!(summary["retryable"], false);
+        assert!(summary["error"].as_str().unwrap().contains("submission-a"));
+        assert!(
+            summary["error"]
+                .as_str()
+                .unwrap()
+                .contains("rank launch refused")
+        );
     }
 
     #[test]
@@ -6732,6 +7384,8 @@ mod tests {
             job_id: id.clone(),
             tag: None,
             manifest_id: None,
+            run_id: None,
+            run_id_error: None,
             gang_id: None,
             status: spacedeck::job::JobStatus::Running,
             liveness_error: None,
@@ -6746,6 +7400,15 @@ mod tests {
         let body = super::row_as_json(&uncertain);
         assert_eq!(body["liveness_error"], "process_group_liveness_unknown");
         assert_eq!(body["status"], "running");
+
+        let coordinated = spacedeck::listing::JobRecord {
+            run_id: Some(spacedeck::run::RunId::parse("c".repeat(64)).expect("fixture run id")),
+            run_id_error: Some("run_id_mismatch".to_owned()),
+            ..uncertain
+        };
+        let body = super::row_as_json(&coordinated);
+        assert_eq!(body["run_id"], "c".repeat(64));
+        assert_eq!(body["run_id_error"], "run_id_mismatch");
     }
 
     // A gang where every rank exited zero used to announce "killing the gang"
@@ -6792,6 +7455,124 @@ mod tests {
             state_root: None,
             mac: None,
         }
+    }
+
+    #[cfg(unix)]
+    fn private_cli_fixture_root(label: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::DirBuilderExt as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+        let temporary = std::env::temp_dir();
+        assert!(temporary.is_absolute(), "temporary root must be absolute");
+        for _ in 0..64 {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos());
+            let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let root = temporary.join(format!(
+                "spacedeck-cli-{label}-{}-{nonce}-{sequence}",
+                std::process::id()
+            ));
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(0o700);
+            match builder.create(&root) {
+                Ok(()) => {
+                    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+                        .expect("restrict exclusive fixture root");
+                    assert!(root.is_absolute(), "fixture root must be absolute");
+                    let metadata = std::fs::metadata(&root).expect("fixture root metadata");
+                    assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+                    return root;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("create exclusive fixture root: {error}"),
+            }
+        }
+        panic!("could not allocate a unique private fixture root");
+    }
+
+    #[cfg(unix)]
+    fn assert_private_fixture_dir(path: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        assert!(path.is_absolute(), "fixture state root must be absolute");
+        let metadata = std::fs::metadata(path).expect("fixture state root metadata");
+        assert!(metadata.is_dir(), "fixture state root must be a directory");
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_fixture_run_member_quiescence(
+        client: &spacedeck::jobs::JobClient<'_>,
+        host: &Host,
+        run: &spacedeck::run::RunRecord,
+    ) {
+        assert_eq!(run.members.len(), 1, "fixture run must have one member");
+        assert_eq!(
+            run.permits.len(),
+            1,
+            "fixture run must have one member permit"
+        );
+        let permit = &run.permits[0];
+        assert_eq!(
+            permit.member_id, run.members[0].id,
+            "fixture permit must identify the complete member set"
+        );
+        assert_eq!(permit.host, host.name, "fixture permit host must be pinned");
+        let job_id = spacedeck::job::JobId::parse(&permit.job_id)
+            .expect("fixture permit contains a canonical job id");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            // All already enumerates retained jobs; extra IDs would duplicate
+            // their rows. Filter the complete decoded report by the permit's
+            // exact ID so another member cannot establish quiescence.
+            let report = client
+                .poll_scoped(host, &[], spacedeck::launch::PollScope::All)
+                .await
+                .expect("poll exact fixture run member for cleanup proof");
+            let members: Vec<_> = report
+                .jobs
+                .iter()
+                .filter(|observation| observation.id == job_id)
+                .collect();
+            assert!(
+                members.len() <= 1,
+                "exact permit id has duplicate observations"
+            );
+            if let Some(member) = members.first()
+                && member.run_id.as_ref() == Some(&run.run_id)
+                && member.run_id_error.is_none()
+                && member.manifest.as_deref() == Some(run.manifest_id.as_str())
+                && member.liveness_error.is_none()
+                && member.status.is_terminal()
+                && !member.group_alive
+                && !member.supervisor_alive
+                && member.reconcile(&report.boot_id).is_terminal()
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!(
+            "retain private fixture root until exact run member is terminal and diagnostic-free"
+        );
+    }
+
+    #[cfg(unix)]
+    fn local_fixture_host_transport() -> spacedeck::local::HostTransport {
+        spacedeck::local::HostTransport::from_ssh(spacedeck::ssh::SshTransport::new(
+            spacedeck::ssh::SshConfigFile::default(),
+            "fixture-user".to_owned(),
+        ))
+    }
+
+    #[cfg(unix)]
+    fn assert_local_fixture_identity(transport: &spacedeck::local::HostTransport, host: &Host) {
+        let identity = spacedeck::transport::Transport::approval_identity(transport, host)
+            .expect("local fixture approval identity");
+        assert_eq!(identity["backend"], "local");
     }
 
     const FOLLOW_JOB_ID: &str = "sd-01M0Q9KG24AKFRJAP7M14T8P3F";
@@ -7452,12 +8233,12 @@ command = ["true"]
     fn a_drain_closes_under_the_verb_that_ran_it() {
         // The closer hardcoded "submit" whatever had called it, so `resume`
         // finished by filing its own result under a different command.
+        let run_id = "d".repeat(64);
+        let resume = summary_body("resume", &empty_report(), 0, &[], Some(&run_id));
+        assert_eq!(resume["command"], "resume");
+        assert_eq!(resume["run_id"], run_id);
         assert_eq!(
-            summary_body("resume", &empty_report(), 0, &[])["command"],
-            "resume"
-        );
-        assert_eq!(
-            summary_body("submit", &empty_report(), 0, &[])["command"],
+            summary_body("submit", &empty_report(), 0, &[], None)["command"],
             "submit"
         );
     }
@@ -7469,7 +8250,7 @@ command = ["true"]
         // line did not, so the one line a reader waits for was the one that did
         // not answer to the rule.
         assert_eq!(
-            summary_body("submit", &empty_report(), 0, &[])["type"],
+            summary_body("submit", &empty_report(), 0, &[], None)["type"],
             "summary"
         );
     }
@@ -7487,12 +8268,7 @@ command = ["true"]
     async fn an_authority_matrix_replay_runs_the_hook_and_job_once() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let root = std::env::temp_dir().join(format!(
-            "spacedeck-cli-authority-matrix-replay-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("test root");
+        let root = private_cli_fixture_root("authority-matrix-replay");
         let state_root = root.join("state");
         let source = root.join("source");
         let destination = root.join("destination");
@@ -7520,15 +8296,17 @@ command = ["true"]
             .expect("fake ssh permissions");
 
         let mut target = test_host("authority");
+        target.local = true;
         target.state_root = Some(state_root.to_string_lossy().into_owned());
-        let inventory = vec![target.clone()];
+        let sync_host = test_host("sync");
+        let inventory = vec![target.clone(), sync_host.clone()];
         let hosts_for = |expression: &str| -> Result<Vec<Host>, CliError> {
-            if expression == "authority" {
-                Ok(inventory.clone())
-            } else {
-                Err(CliError::usage(format!(
+            match expression {
+                "authority" => Ok(vec![target.clone()]),
+                "sync" => Ok(vec![sync_host.clone()]),
+                _ => Err(CliError::usage(format!(
                     "unknown test host set {expression:?}"
-                )))
+                ))),
             }
         };
 
@@ -7550,7 +8328,7 @@ command = ["true"]
             spacedeck::sync::SyncProfile {
                 direction: spacedeck::sync::Direction::Push,
                 sources: vec![source.to_string_lossy().into_owned()],
-                to: Some(format!("authority:{}", destination.display())),
+                to: Some(format!("sync:{}", destination.display())),
                 from: None,
                 into: None,
                 include: Vec::new(),
@@ -7607,8 +8385,10 @@ command = ["true"]
             inventory: &inventory,
             ledger: Some(spacedeck::ledger::Ledger::at(root.join("ledger.jsonl"))),
         };
-        let options = spacedeck::schedule::SubmitOptions {
+        let submission = spacedeck::schedule::PreparedSubmission::Matrix(prepared.clone());
+        let mut options = spacedeck::schedule::SubmitOptions {
             token: args.token.clone(),
+            run_id: None,
             allow_degraded: false,
             drain_to_completion: true,
             retention_days: 0,
@@ -7617,17 +8397,40 @@ command = ["true"]
             max_tenants: Some(config.limits.max_tenants),
             sampler: None,
         };
-        let transport = spacedeck::transport::LocalTransport::new();
+        let run_id = spacedeck::schedule::submission_run_id(&submission, &options)
+            .expect("stable coordinated run id");
+        options.run_id = Some(run_id.clone());
+        assert!(target.local, "authority host must use local routing");
+        assert!(prepared.hosts.iter().all(|host| host.local));
+        assert!(state_root.is_absolute());
+        let transport = local_fixture_host_transport();
+        assert_local_fixture_identity(&transport, &target);
         let client = spacedeck::jobs::JobClient::with_authority(&transport, authority.clone());
 
-        let first = submit_matrix_at_authority(&context, &prepared, &client, &options, &authority)
-            .await
-            .expect("first authority-backed submit");
+        let first = Box::pin(submit_matrix(
+            &context,
+            &prepared,
+            &submission,
+            &client,
+            &options,
+            &authority,
+            &run_id,
+        ))
+        .await
+        .expect("first authority-backed submit");
         assert_eq!(first.0, ExitCode::Success);
 
-        let second = submit_matrix_at_authority(&context, &prepared, &client, &options, &authority)
-            .await
-            .expect("replayed authority-backed submit");
+        let second = Box::pin(submit_matrix(
+            &context,
+            &prepared,
+            &submission,
+            &client,
+            &options,
+            &authority,
+            &run_id,
+        ))
+        .await
+        .expect("replayed authority-backed submit");
         assert_eq!(second.0, ExitCode::Success);
 
         let hook_runs = std::fs::read_to_string(&hook_marker)
@@ -7640,6 +8443,7 @@ command = ["true"]
             "x",
             "the completed token replay launched the matrix job again"
         );
+        assert_private_fixture_dir(&state_root);
         let ledger = context.ledger.as_ref().expect("fixture ledger");
         let entries = ledger
             .read(
@@ -7653,26 +8457,25 @@ command = ["true"]
             "replay must not duplicate the ledger entry"
         );
 
-        let _ = std::fs::remove_dir_all(root);
+        let selected = spacedeck::schedule::select_coordinated_run(
+            &client,
+            &authority,
+            &inventory,
+            "matrix-replay",
+            Some(&run_id),
+        )
+        .await
+        .expect("select completed matrix fixture run");
+        assert_eq!(selected.record.run_id, run_id);
+        wait_for_fixture_run_member_quiescence(&client, &target, &selected.record).await;
+
+        std::fs::remove_dir_all(&root).expect("remove completed matrix fixture root");
+        assert!(!root.exists(), "matrix fixture root remains after cleanup");
     }
 
     /// A `sync_before` that fails runs after the claim stored the manifest,
     /// so the submit exits 3 and places nothing: never 2, because a retry is
     /// not free.
-    /// Whether any file under `dir` has exactly `text` as its contents.
-    fn tree_contains_file_with(dir: &std::path::Path, text: &str) -> bool {
-        std::fs::read_dir(dir).is_ok_and(|entries| {
-            entries.flatten().any(|entry| {
-                let path = entry.path();
-                if path.is_dir() {
-                    tree_contains_file_with(&path, text)
-                } else {
-                    std::fs::read_to_string(&path).is_ok_and(|body| body == text)
-                }
-            })
-        })
-    }
-
     #[cfg(unix)]
     #[allow(
         clippy::too_many_lines,
@@ -7680,12 +8483,7 @@ command = ["true"]
     )]
     #[tokio::test]
     async fn a_matrix_whose_hook_fails_after_the_claim_exits_three_and_places_nothing() {
-        let root = std::env::temp_dir().join(format!(
-            "spacedeck-cli-matrix-hook-failure-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("test root");
+        let root = private_cli_fixture_root("matrix-hook-failure");
         let state_root = root.join("state");
         let source = root.join("source");
         std::fs::create_dir_all(&source).expect("source directory");
@@ -7693,19 +8491,31 @@ command = ["true"]
         let launch_marker = root.join("launch-runs");
 
         let mut target = test_host("local");
+        target.local = true;
         target.state_root = Some(state_root.to_string_lossy().into_owned());
-        let inventory = vec![target.clone()];
+        let sync_host = test_host("sync");
+        let inventory = vec![target.clone(), sync_host.clone()];
         let hosts_for = |expression: &str| -> Result<Vec<Host>, CliError> {
-            if expression == "local" {
-                Ok(inventory.clone())
-            } else {
-                Err(CliError::usage(format!(
+            match expression {
+                "local" => Ok(vec![target.clone()]),
+                "sync" => Ok(vec![sync_host.clone()]),
+                _ => Err(CliError::usage(format!(
                     "unknown test host set {expression:?}"
-                )))
+                ))),
             }
         };
 
-        let mut config = spacedeck::Config::default();
+        let machine_id = std::fs::read_to_string("/etc/machine-id")
+            .expect("machine id")
+            .trim()
+            .to_owned();
+        let authority =
+            spacedeck::token::TokenAuthority::new("local", machine_id, "cli-matrix-hook-failure")
+                .expect("authority");
+        let mut config = spacedeck::Config {
+            token_authority: Some(authority.clone()),
+            ..spacedeck::Config::default()
+        };
         config.defaults.max_concurrent = 1;
         config.defaults.job_retention_days = 0;
         config.sync.insert(
@@ -7713,7 +8523,7 @@ command = ["true"]
             spacedeck::sync::SyncProfile {
                 direction: spacedeck::sync::Direction::Push,
                 sources: vec![source.to_string_lossy().into_owned()],
-                to: Some(format!("local:{}", root.join("destination").display())),
+                to: Some(format!("sync:{}", root.join("destination").display())),
                 from: None,
                 into: None,
                 include: Vec::new(),
@@ -7760,8 +8570,6 @@ command = ["true"]
             allow_degraded: false,
             max_parallel: None,
             on: None,
-            // No token: a claim without an authority is the manifest store
-            // alone, which is enough to have executed something.
             token: None,
             replay_of: None,
         };
@@ -7773,26 +8581,50 @@ command = ["true"]
             inventory: &inventory,
             ledger: Some(spacedeck::ledger::Ledger::at(root.join("ledger.jsonl"))),
         };
-        let options = submit_options(&config, args.token.clone(), false, true);
-        let transport = spacedeck::transport::LocalTransport::new();
-        let client = spacedeck::jobs::JobClient::new(&transport);
+        let submission = spacedeck::schedule::PreparedSubmission::Matrix(prepared.clone());
+        let mut options = submit_options(&config, args.token.clone(), false, true);
+        let run_id = spacedeck::schedule::submission_run_id(&submission, &options)
+            .expect("independent coordinated run id");
+        options.run_id = Some(run_id.clone());
+        assert!(target.local, "authority host must use local routing");
+        assert!(prepared.hosts.iter().all(|host| host.local));
+        assert!(state_root.is_absolute());
+        let transport = local_fixture_host_transport();
+        assert_local_fixture_identity(&transport, &target);
+        let client = spacedeck::jobs::JobClient::with_authority(&transport, authority.clone());
 
-        let (code, _) = submit_matrix(&context, &prepared, &client, &options)
-            .await
-            .expect("a failed hook after the claim is reported on the stream, not returned");
+        let (code, _) = Box::pin(submit_matrix(
+            &context,
+            &prepared,
+            &submission,
+            &client,
+            &options,
+            &authority,
+            &run_id,
+        ))
+        .await
+        .expect("a failed hook after run claim is reported on the stream, not returned");
         assert_eq!(code, ExitCode::TotalFailure);
         assert!(
             !launch_marker.exists(),
             "no job may be placed when its sync_before did not complete"
         );
-        // The claim ran before the hook: the manifest is on the target, which
-        // is exactly why this failure is never "nothing was executed".
-        assert!(
-            tree_contains_file_with(&state_root, &manifest_text),
-            "the manifest was stored by the claim before the hook ran"
-        );
+        // The run identity was committed before the hook: it remains
+        // selectable even though no target job was launched.
+        let selected = spacedeck::schedule::select_coordinated_run(
+            &client,
+            &authority,
+            &inventory,
+            "matrix-hook-failure",
+            Some(&run_id),
+        )
+        .await
+        .expect("run sidecar survives prelaunch hook failure");
+        assert_eq!(selected.record.run_id, run_id);
+        assert_private_fixture_dir(&state_root);
 
-        let _ = std::fs::remove_dir_all(root);
+        std::fs::remove_dir_all(&root).expect("remove unlaunched matrix fixture root");
+        assert!(!root.exists(), "matrix fixture root remains after cleanup");
     }
 
     /// B06: the CLI gang path shares the durable submission record with the
@@ -7803,16 +8635,12 @@ command = ["true"]
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn a_cli_gang_retry_with_one_token_launches_each_rank_once() {
-        let root = std::env::temp_dir().join(format!(
-            "spacedeck-cli-gang-token-retry-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("test root");
+        let root = private_cli_fixture_root("gang-token-retry");
         let state_root = root.join("state");
         let launch_marker = root.join("launch-runs");
 
         let mut target = test_host("authority");
+        target.local = true;
         target.peer_addr = Some("127.0.0.1".to_owned());
         target.state_root = Some(state_root.to_string_lossy().into_owned());
         let inventory = vec![target.clone()];
@@ -7884,8 +8712,10 @@ command = ["true"]
             inventory: &inventory,
             ledger: Some(spacedeck::ledger::Ledger::at(root.join("ledger.jsonl"))),
         };
-        let options = spacedeck::schedule::SubmitOptions {
+        let submission = spacedeck::schedule::PreparedSubmission::Gang(prepared.clone());
+        let mut options = spacedeck::schedule::SubmitOptions {
             token: args.token.clone(),
+            run_id: None,
             allow_degraded: false,
             drain_to_completion: false,
             retention_days: 0,
@@ -7894,19 +8724,41 @@ command = ["true"]
             max_tenants: Some(config.limits.max_tenants),
             sampler: None,
         };
-        let transport = spacedeck::transport::LocalTransport::new();
+        let run_id = spacedeck::schedule::submission_run_id(&submission, &options)
+            .expect("stable coordinated run id");
+        options.run_id = Some(run_id.clone());
+        assert!(target.local, "authority host must use local routing");
+        assert!(prepared.hosts.iter().all(|host| host.local));
+        assert!(state_root.is_absolute());
+        let transport = local_fixture_host_transport();
+        assert_local_fixture_identity(&transport, &target);
         let client = spacedeck::jobs::JobClient::with_authority(&transport, authority.clone());
 
-        let first = submit_gang_shared(&context, &prepared, &client, &options)
-            .await
-            .expect("first authority-backed gang submit");
+        let first = submit_gang_shared(
+            &context,
+            &prepared,
+            &submission,
+            &client,
+            &options,
+            &authority,
+            &run_id,
+        )
+        .await
+        .expect("first authority-backed gang submit");
         assert_eq!(first.0, ExitCode::Success);
 
         let observer = GangObserver::default();
-        let second = submit_gang_core(&context, &prepared, &client, &options, &observer)
-            .await
-            .expect("replayed authority-backed gang submit");
-        match second {
+        let second = spacedeck::schedule::submit_prepared_with_run_authority(
+            &client,
+            &submission,
+            &options,
+            &authority,
+            &inventory,
+            &observer,
+        )
+        .await
+        .expect("replayed authority-backed gang submit");
+        match second.outcome {
             spacedeck::schedule::SubmittedSubmission::AlreadyDone { owner } => {
                 assert_eq!(owner.len(), 64, "{owner}");
                 assert!(
@@ -7941,7 +8793,20 @@ command = ["true"]
             "rank 0 must launch exactly once across the retry"
         );
 
-        let _ = std::fs::remove_dir_all(root);
+        let selected = spacedeck::schedule::select_coordinated_run(
+            &client,
+            &authority,
+            &inventory,
+            "gang-retry",
+            Some(&run_id),
+        )
+        .await
+        .expect("select completed gang fixture run");
+        assert_eq!(selected.record.run_id, run_id);
+        wait_for_fixture_run_member_quiescence(&client, &target, &selected.record).await;
+        assert_private_fixture_dir(&state_root);
+        std::fs::remove_dir_all(&root).expect("remove quiescent gang fixture root");
+        assert!(!root.exists(), "gang fixture root remains after cleanup");
     }
 
     /// A host that refuses every connection. The first exec a client makes
@@ -8194,6 +9059,7 @@ command = ["true"]
             Some("a"),
             &resolve,
             2,
+            None,
         )
         .await
         .expect("the rank on b is read");
@@ -8217,6 +9083,7 @@ command = ["true"]
                 narrowing,
                 &resolve,
                 2,
+                None,
             )
             .await
             else {
@@ -8237,6 +9104,7 @@ command = ["true"]
             Some("a"),
             &resolve,
             2,
+            None,
         )
         .await
         else {
@@ -8276,8 +9144,18 @@ command = ["true"]
         // The stored `on` no longer resolves: refused, not read on less.
         let gone = Manifest::from_toml(&text.replace("on = \"a,b\"", "on = \"a,c\""))
             .expect("gang manifest");
-        let Err(error) =
-            read_gang_ranks(&client, "g", &gone, &plan, &search, Some("a"), &resolve, 2).await
+        let Err(error) = read_gang_ranks(
+            &client,
+            "g",
+            &gone,
+            &plan,
+            &search,
+            Some("a"),
+            &resolve,
+            2,
+            None,
+        )
+        .await
         else {
             panic!("an unresolvable stored on refuses");
         };
@@ -8310,6 +9188,7 @@ command = ["true"]
             existing: Vec::new(),
             liveness_errors,
             hosts: vec![test_host("a")],
+            observation_hosts: vec![test_host("a"), test_host("b")],
             host_sets: std::collections::BTreeMap::new(),
             unread_excluded: vec!["b".to_owned()],
         };
@@ -8318,8 +9197,10 @@ command = ["true"]
         let Some(crate::Command::Resume(args)) = cli.command else {
             panic!("expected resume command");
         };
-        let head = resume_head_json(&args, &found, true).expect("resume preview");
+        let run_id = "a".repeat(64);
+        let head = resume_head_json(&args, &found, true, Some(&run_id)).expect("resume preview");
         assert_eq!(head["unread_excluded"], serde_json::json!(["b"]));
+        assert_eq!(head["run_id"], run_id);
         assert_eq!(head["candidates"], serde_json::json!(["a"]));
         assert_eq!(head["type"], "manifest");
         assert_eq!(head["remaining"], 2);
@@ -8339,7 +9220,7 @@ command = ["true"]
             unread_excluded: Vec::new(),
             ..found
         };
-        let head = resume_head_json(&args, &found, false).expect("resume preview");
+        let head = resume_head_json(&args, &found, false, None).expect("resume preview");
         assert_eq!(head["unread_excluded"], serde_json::json!([]));
         assert!(head.get("type").is_none());
     }
@@ -8429,6 +9310,7 @@ command = ["true"]
         let id = JobId::parse(FOLLOW_JOB_ID).expect("fixture id");
         let meta = spacedeck::JobMeta {
             schema: "spacedeck.job/1".to_owned(),
+            run_id: None,
             job_id: id.clone(),
             manifest_id: Some("llm".to_owned()),
             workflow: None,
@@ -8899,6 +9781,7 @@ mod resume_tests {
     ) -> (String, spacedeck::JobMeta, spacedeck::job::JobStatus) {
         let meta = spacedeck::JobMeta {
             schema: "spacedeck.job/1".to_owned(),
+            run_id: None,
             job_id: spacedeck::job::JobId::parse("sd-01M0Q9KG24AKFRJAP7M14T8P3F").unwrap(),
             manifest_id: Some("sweep".to_owned()),
             workflow: None,

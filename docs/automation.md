@@ -17,6 +17,7 @@ $ spacedeck --json jobs
 $ spacedeck --json job <id>
 $ spacedeck --json logs <id> --offset 0
 $ spacedeck run --script - --on @queues
+$ spacedeck run --env TOKEN --on @queues -- sh -c 'exec ./train --mode fast'
 ```
 
 `run` takes argv, not one quoted shell command. Use explicit `sh -c` for pipes,
@@ -24,6 +25,9 @@ globs or substitutions. Put spacedeck flags before the command and `--` before
 remote argv; flags after the command belong to the remote program. Base64 script
 delivery handles the login shell; do not add another encoding layer.
 `--script -` reads the script from stdin.
+Use `--cwd DIR` to select a target working directory. `--env NAME` forwards a
+set local variable as private channel data; the value stays out of argv and
+public plans. Do not put secrets in command arguments or script text.
 
 Host selectors: one alias, `queue[1-10]`, `@group`, `%tag`, comma union,
 `@group!host` exclusion. Inventory is the allowlist; `@all` excludes `no-exec`.
@@ -43,8 +47,11 @@ inspect `type` on the first object. A failed stream's final summary carries
 command-specific output. Parser failures can print usage even with `--json`.
 Use the command's schema, not a universal assumed results array.
 
-[Exit codes] classify the
-client operation, never the payload. Inspect `ok`, per-host status/exit/error,
+Exit codes classify the client operation, never the payload: 0 is success, 1
+partial failure or warning, 2 invalid input/configuration or confirmed missing
+object, 3 total execution/query failure or unreachable fleet, and 4 client
+cancellation. Payload exit status remains data. `config check` and `doctor` use
+0/1/3 for clean/warn/fail. Inspect `ok`, per-host status/exit/error,
 `code`, `retryable` and incomplete/unreadable counts. Branch on codes, not prose.
 No host answering is `unreachable`; confirmed absence is `not_found`. A query
 can succeed while the job it describes failed. `run` folds equivalent outcomes;
@@ -63,17 +70,49 @@ to configured policy: inspect the plan, then repeat the same arguments with its
 one-shot `plan_token`. Changed effective inputs invalidate approval. Plan tokens
 expire and can be revoked; they are distinct from submission idempotency tokens.
 
-Use a stable `--token` for a submission retry. It requires configured
-`[token_authority]` with a pinned machine identity and namespace shared by
-clients. Never invent a new token or namespace to bypass an uncertain result.
-An authority outage refuses new claims; existing jobs continue. Legacy migration
-requires a complete scan and fencing old writers; see
+Matrix and gang submissions, and any resume that can place work, require a
+configured `[token_authority]`. Configure an explicit absolute effective
+`state_root` on the authority host; a per-host value is effective when present,
+otherwise `[defaults].state_root` applies. Pin the host's measured machine
+identity and keep the namespace, authority host and state root stable across
+clients. For example, replace the example host and identity with values from
+the checked inventory and authority host:
+
+```toml
+[hosts.controller]
+addr = "controller.example"
+state_root = "/var/lib/spacedeck"
+
+[token_authority]
+locator = "controller"
+machine_id = "PINNED-MEASURED-MACHINE-ID"
+namespace = "my-fleet"
+```
+
+The effective root must be absolute and explicitly configured. Missing or
+changed authority identity, unsupported locking or durable writes, or an
+authority outage refuses manifest placement. Existing jobs continue. Do not
+change the authority namespace or root to get past a refusal. A stable
+`--token` makes a retry of the same submission share its run; keep that token
+unchanged while reconciling an uncertain result. An untokened submission gets
+a fresh run ID each time, even for identical manifest content, so repeat it
+only when a separate run is intended.
+
+Coordinated submit and resume results expose a run ID; legacy inspection-only
+resume plans do not. Resume with
+`spacedeck resume MANIFEST --run-id ID` to select one exact run. Name-only
+resume works only when that manifest name has exactly one coordinated run;
+multiple matches require choosing a listed ID, and an unknown ID never falls
+back to name lookup. Legacy job metadata remains readable for inspection but
+cannot authorize new placement, even when it is the only visible match.
+Legacy migration requires a complete scan and fencing old writers; see
 [rollback rules].
 
-Jobs survive client loss; their records live on targets. Resume recovers the
-stored manifest. Narrowing may restrict placement, never widen it; incomplete
-reads must remain visible. An uncertain gang admission needs reconciliation,
-not a fresh submission. 
+Ordinary foreground `run` and standalone detached-job operations keep their
+existing behavior. Jobs survive client loss; their records live on targets.
+Narrowing may restrict placement, never widen it; incomplete reads must remain
+visible. An uncertain gang admission needs reconciliation, not a fresh
+submission.
 
 Cancellation is confirmed only by terminated, killed or already-gone results.
 Indeterminate, unkillable, stale-boot, failed or unreachable outcomes are not
@@ -139,3 +178,23 @@ Sessions are interactive tmux/zellij presence, not jobs. List/peek are read-only
 peek reads the focused pane without moving focus. `attach` prints an SSH argv
 unless `--exec` is requested. Preserve its final remote-command argument as one
 word; do not split or re-quote it. Never disturb an operator's active session.
+
+## Workflow
+
+Manifest templates use `{{` and `}}` for literal braces; `{{{{` emits `{{`.
+Preview a manifest with `spacedeck submit ppo-sweep.toml --plan` and inspect its
+rendered commands before submission.
+
+Check configuration and capacity, plan the matrix or gang, present the resolved
+plan for approval when required, then submit with a stable token. Poll status,
+read only new log bytes, and report per-host failures and result lines. After a
+disconnect, resume with the stored identity and reconcile uncertainty before a
+retry. Keep a gang watch alive only while claiming supervision. This workflow
+needs no raw SSH and works on GPU-less fleets.
+
+For remote MCP or HTTP mutations, read the safety capabilities first and treat
+an absent `features.coordinated_runs` as `false`; do not submit a matrix or gang
+or resume placement unless it is explicitly `true`. A remote submit preview
+returns the minted run ID. Echo that same ID with its one-shot `plan_token` to
+confirm; approval is bound to the run identity. Resume previews likewise bind
+the selected run ID, so a changed or missing selection needs a fresh preview.

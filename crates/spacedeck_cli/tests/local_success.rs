@@ -16,7 +16,7 @@
 
 use std::fmt::Write as _;
 use std::io::Read as _;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -45,6 +45,40 @@ struct Spawned {
     stderr_path: PathBuf,
 }
 
+#[derive(Default)]
+struct TargetStateSnapshot {
+    active: Vec<String>,
+    retained: Vec<spacedeck::job::JobId>,
+}
+
+struct ReleaseGate {
+    path: PathBuf,
+    released: bool,
+}
+
+impl ReleaseGate {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            released: false,
+        }
+    }
+
+    fn release(&mut self) -> std::io::Result<()> {
+        if !self.released {
+            std::fs::write(&self.path, b"release")?;
+            self.released = true;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ReleaseGate {
+    fn drop(&mut self) {
+        let _ = self.release();
+    }
+}
+
 impl Drop for Spawned {
     fn drop(&mut self) {
         if !matches!(self.child.try_wait(), Ok(Some(_))) {
@@ -63,6 +97,8 @@ struct Fixture {
     config_home: PathBuf,
     cache: PathBuf,
     data: PathBuf,
+    config_dirs: PathBuf,
+    data_dirs: PathBuf,
     runtime: PathBuf,
     tmp: PathBuf,
     target_root: PathBuf,
@@ -110,6 +146,8 @@ impl Fixture {
         let config_home = root.join("config-home");
         let cache = root.join("cache");
         let data = root.join("data");
+        let config_dirs = root.join("config-dirs");
+        let data_dirs = root.join("data-dirs");
         let runtime = root.join("runtime");
         let tmp = root.join("tmp");
         let target_root = root.join("target-state");
@@ -121,14 +159,22 @@ impl Fixture {
             &config_home,
             &cache,
             &data,
+            &config_dirs,
+            &data_dirs,
             &runtime,
             &tmp,
-            &target_root,
             &bin,
             &source,
         ] {
             std::fs::create_dir_all(dir).expect("create fixture directory");
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                .expect("restrict fixture directory");
         }
+        std::fs::create_dir(&target_root).expect("create exclusive fixture target root");
+        std::fs::set_permissions(&target_root, std::fs::Permissions::from_mode(0o700))
+            .expect("restrict fixture target root");
+        assert!(root.is_absolute(), "fixture root must be absolute");
+        assert!(target_root.is_absolute(), "target state must be absolute");
 
         let tmux_socket = root.join("t.sock");
         let ssh_calls = root.join("ssh.calls");
@@ -220,6 +266,8 @@ into = "~/pulled/{{host}}/"
             config_home,
             cache,
             data,
+            config_dirs,
+            data_dirs,
             runtime,
             tmp,
             target_root,
@@ -248,6 +296,8 @@ into = "~/pulled/{{host}}/"
             .env("XDG_CONFIG_HOME", &self.config_home)
             .env("XDG_CACHE_HOME", &self.cache)
             .env("XDG_DATA_HOME", &self.data)
+            .env("XDG_CONFIG_DIRS", &self.config_dirs)
+            .env("XDG_DATA_DIRS", &self.data_dirs)
             .env("XDG_STATE_HOME", &self.state)
             .env("XDG_RUNTIME_DIR", &self.runtime)
             .env("PATH", format!("{}:/usr/bin:/bin", self.bin.display()))
@@ -332,6 +382,22 @@ into = "~/pulled/{{host}}/"
         }
     }
 
+    fn wait_running(&self, id: &str) {
+        let deadline = Instant::now() + COMMAND_TIMEOUT;
+        loop {
+            let body = self.json(&["--json", "jobs", "--on", "local", "--all"]);
+            let running = body["results"]
+                .as_array()
+                .and_then(|rows| rows.iter().find(|row| row["job_id"] == id))
+                .is_some_and(|row| row["status"] == "running");
+            if running {
+                return;
+            }
+            assert!(Instant::now() < deadline, "job {id} did not start running");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     fn assert_operator_untouched(&self) {
         for sentinel in &self.operator_sentinels {
             assert_eq!(
@@ -391,16 +457,16 @@ into = "~/pulled/{{host}}/"
         jobs
     }
 
-    fn cleanup_active_jobs(&self) -> bool {
+    fn cleanup_active_jobs(&self) -> Result<(), String> {
         let deadline = Instant::now() + CLEANUP_TIMEOUT;
         while Instant::now() < deadline {
-            let jobs = self.active_jobs();
+            let jobs = self.active_jobs_for_cleanup()?;
             if jobs.is_empty() {
-                return true;
+                return self.prove_retained_jobs_quiescent();
             }
             for job in jobs {
                 if Instant::now() >= deadline {
-                    return false;
+                    return Err("cleanup deadline expired before all owned cancels ran".to_owned());
                 }
                 let args = vec![
                     "--json".to_owned(),
@@ -419,7 +485,262 @@ into = "~/pulled/{{host}}/"
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        self.active_jobs().is_empty()
+        let remaining = self.active_jobs_for_cleanup()?;
+        if remaining.is_empty() {
+            self.prove_retained_jobs_quiescent()
+        } else {
+            Err(format!(
+                "active private jobs remain after bounded cancellation: {remaining:?}"
+            ))
+        }
+    }
+
+    fn active_jobs_for_cleanup(&self) -> Result<Vec<String>, String> {
+        Ok(self.target_state_snapshot()?.active)
+    }
+
+    fn prove_retained_jobs_quiescent(&self) -> Result<(), String> {
+        let expected = self.target_state_snapshot()?.retained;
+
+        let host = spacedeck::inventory::Host {
+            name: "local".to_owned(),
+            addr: "local".to_owned(),
+            local: true,
+            peer_addr: None,
+            tags: Vec::new(),
+            gpus: 0,
+            slots: 1,
+            slots_explicit: true,
+            strict_gpu: false,
+            path: None,
+            state_root: Some(self.target_root.to_string_lossy().into_owned()),
+            mac: None,
+        };
+        let transport =
+            spacedeck::local::HostTransport::from_ssh(spacedeck::ssh::SshTransport::new(
+                spacedeck::ssh::SshConfigFile::default(),
+                self.user.clone(),
+            ));
+        let client = spacedeck::jobs::JobClient::new(&transport);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| format!("create bounded fixture cleanup runtime: {error}"))?;
+
+        runtime.block_on(async {
+            let deadline = tokio::time::Instant::now() + CLEANUP_TIMEOUT;
+            let mut last = "all-jobs cleanup proof did not complete".to_owned();
+            loop {
+                let poll = tokio::time::timeout_at(
+                    deadline,
+                    client.poll_scoped(&host, &[], spacedeck::launch::PollScope::All),
+                )
+                .await
+                .map_err(|_| format!("{last}; cleanup poll deadline expired"))?
+                .map_err(|error| format!("complete private all-jobs poll failed: {error}"))?;
+
+                let mut observed = std::collections::BTreeMap::new();
+                for observation in &poll.jobs {
+                    let id = observation.id.clone();
+                    if observed.insert(id.clone(), observation).is_some() {
+                        return Err(format!("duplicate all-jobs observation for {id}"));
+                    }
+                }
+                let expected_set = expected.iter().cloned().collect::<std::collections::BTreeSet<_>>();
+                let observed_set = observed.keys().cloned().collect::<std::collections::BTreeSet<_>>();
+                if expected_set != observed_set {
+                    last = format!(
+                        "all-jobs poll identity set differed from retained target directories: expected={expected_set:?}, observed={observed_set:?}"
+                    );
+                } else if let Some((id, observation)) = observed.iter().find(|(_, observation)| {
+                    !observation.status.is_terminal()
+                        || observation.group_alive
+                        || observation.supervisor_alive
+                        || observation.liveness_error.is_some()
+                        || observation.run_id_error.is_some()
+                }) {
+                    last = format!(
+                        "job {id} lacks terminal, diagnostic-free quiescence: status={:?}, group_alive={}, supervisor_alive={}, liveness_error={:?}, run_id_error={:?}",
+                        observation.status,
+                        observation.group_alive,
+                        observation.supervisor_alive,
+                        observation.liveness_error,
+                        observation.run_id_error
+                    );
+                } else {
+                    return Ok(());
+                }
+
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(last);
+                }
+                tokio::time::sleep(remaining.min(Duration::from_millis(100))).await;
+            }
+        })
+    }
+
+    fn target_state_snapshot(&self) -> Result<TargetStateSnapshot, String> {
+        fn require_private_directory(path: &Path, description: &str) -> Result<(), String> {
+            let metadata = std::fs::symlink_metadata(path)
+                .map_err(|error| format!("inspect {description} {}: {error}", path.display()))?;
+            if !metadata.file_type().is_dir() || metadata.mode() & 0o777 != 0o700 {
+                return Err(format!(
+                    "{description} is not a private non-symlink directory: {}",
+                    path.display()
+                ));
+            }
+            Ok(())
+        }
+
+        fn validate_job_tree(path: &Path) -> Result<(), String> {
+            let entries = std::fs::read_dir(path)
+                .map_err(|error| format!("read retained job state {}: {error}", path.display()))?;
+            for entry in entries {
+                let entry = entry.map_err(|error| {
+                    format!("read retained job entry under {}: {error}", path.display())
+                })?;
+                let entry_path = entry.path();
+                let metadata = std::fs::symlink_metadata(&entry_path).map_err(|error| {
+                    format!(
+                        "inspect retained job state {}: {error}",
+                        entry_path.display()
+                    )
+                })?;
+                if metadata.file_type().is_dir() {
+                    validate_job_tree(&entry_path)?;
+                } else if !metadata.file_type().is_file() {
+                    return Err(format!(
+                        "symlink or unsupported file type in retained job state: {}",
+                        entry_path.display()
+                    ));
+                }
+            }
+            Ok(())
+        }
+
+        fn visit(path: &Path, snapshot: &mut TargetStateSnapshot) -> Result<(), String> {
+            let entries = std::fs::read_dir(path).map_err(|error| {
+                format!("read private target state {}: {error}", path.display())
+            })?;
+            for entry in entries {
+                let entry = entry.map_err(|error| {
+                    format!(
+                        "read private target state entry under {}: {error}",
+                        path.display()
+                    )
+                })?;
+                let entry_path = entry.path();
+                let file_type = entry.file_type().map_err(|error| {
+                    format!(
+                        "inspect private target state {}: {error}",
+                        entry_path.display()
+                    )
+                })?;
+                if file_type.is_symlink() {
+                    return Err(format!(
+                        "symlink in private target state: {}",
+                        entry_path.display()
+                    ));
+                }
+                if !file_type.is_dir() && !file_type.is_file() {
+                    return Err(format!(
+                        "unsupported file type in private target state: {}",
+                        entry_path.display()
+                    ));
+                }
+                if !file_type.is_dir() {
+                    continue;
+                }
+                let directory = entry.file_name();
+                if directory == "active" {
+                    for active in std::fs::read_dir(&entry_path).map_err(|error| {
+                        format!(
+                            "read private active index {}: {error}",
+                            entry_path.display()
+                        )
+                    })? {
+                        let active = active.map_err(|error| {
+                            format!(
+                                "read private active entry under {}: {error}",
+                                entry_path.display()
+                            )
+                        })?;
+                        let active_path = active.path();
+                        if !active
+                            .file_type()
+                            .map_err(|error| {
+                                format!(
+                                    "inspect private active entry {}: {error}",
+                                    active_path.display()
+                                )
+                            })?
+                            .is_file()
+                        {
+                            return Err(format!(
+                                "non-file in private active index: {}",
+                                active_path.display()
+                            ));
+                        }
+                        let name = active.file_name().into_string().map_err(|_| {
+                            format!("non-UTF-8 private active job ID: {}", active_path.display())
+                        })?;
+                        spacedeck::job::JobId::parse(&name).map_err(|error| {
+                            format!("invalid private active job ID {name:?}: {error}")
+                        })?;
+                        snapshot.active.push(name);
+                    }
+                } else if directory == "jobs" {
+                    for job in std::fs::read_dir(&entry_path).map_err(|error| {
+                        format!("read retained jobs under {}: {error}", entry_path.display())
+                    })? {
+                        let job = job.map_err(|error| {
+                            format!("read retained job under {}: {error}", entry_path.display())
+                        })?;
+                        let job_path = job.path();
+                        if !job
+                            .file_type()
+                            .map_err(|error| {
+                                format!("inspect retained job {}: {error}", job_path.display())
+                            })?
+                            .is_dir()
+                        {
+                            return Err(format!(
+                                "non-directory in retained jobs: {}",
+                                job_path.display()
+                            ));
+                        }
+                        let name = job.file_name().into_string().map_err(|_| {
+                            format!("non-UTF-8 retained job ID: {}", job_path.display())
+                        })?;
+                        let id = spacedeck::job::JobId::parse(&name).map_err(|error| {
+                            format!("invalid retained job ID {name:?}: {error}")
+                        })?;
+                        validate_job_tree(&job_path)?;
+                        snapshot.retained.push(id);
+                    }
+                } else {
+                    visit(&entry_path, snapshot)?;
+                }
+            }
+            Ok(())
+        }
+
+        let mut snapshot = TargetStateSnapshot::default();
+        if self.target_root.parent() != Some(self.root.as_path()) {
+            return Err("private target root is outside the fixture root".to_owned());
+        }
+        require_private_directory(&self.root, "fixture root")?;
+        require_private_directory(&self.target_root, "private target root")?;
+        visit(&self.target_root, &mut snapshot)?;
+        snapshot.active.sort();
+        snapshot.retained.sort();
+        if snapshot.active.windows(2).any(|pair| pair[0] == pair[1])
+            || snapshot.retained.windows(2).any(|pair| pair[0] == pair[1])
+        {
+            return Err("duplicate job identity in private target state".to_owned());
+        }
+        Ok(snapshot)
     }
 
     fn wait_for_no_active_jobs(&self) {
@@ -488,10 +809,18 @@ impl Drop for Fixture {
         // Cancel those private jobs before removing their marker root;
         // every cleanup command and poll has its own finite deadline.
         let clean = self.cleanup_active_jobs();
-        if failed || !clean {
+        if failed {
             eprintln!("retained failed local CLI fixture: {}", self.root.display());
-        } else {
-            let _ = std::fs::remove_dir_all(&self.root);
+        } else if let Err(error) = clean {
+            eprintln!(
+                "retained local CLI fixture without cleanup proof: {}; {error}",
+                self.root.display()
+            );
+        } else if let Err(error) = std::fs::remove_dir_all(&self.root) {
+            eprintln!(
+                "could not remove proven local CLI fixture {}: {error}",
+                self.root.display()
+            );
         }
     }
 }
@@ -619,6 +948,629 @@ fn wait_for_first_line(path: &Path, timeout: Duration) -> String {
     }
 }
 
+fn wait_for_file(path: &Path, timeout: Duration, label: &str) {
+    let deadline = Instant::now() + timeout;
+    while !path.is_file() {
+        assert!(Instant::now() < deadline, "{label} did not appear");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn process_groups_started(path: &Path) -> Vec<i32> {
+    std::fs::read_to_string(path)
+        .expect("read private job process-group log")
+        .lines()
+        .map(|line| {
+            line.split_whitespace()
+                .nth(1)
+                .expect("job process-group log field")
+                .parse()
+                .expect("job process-group id")
+        })
+        .collect()
+}
+
+fn process_group_is_alive(pgid: i32) -> bool {
+    let kill = if Path::new("/usr/bin/kill").is_file() {
+        "/usr/bin/kill"
+    } else {
+        "/bin/kill"
+    };
+    Command::new(kill)
+        .args(["-0", "--", &format!("-{pgid}")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn wait_for_process_groups_to_exit(path: &Path) {
+    let groups = process_groups_started(path);
+    assert!(!groups.is_empty(), "no job process groups recorded");
+    let deadline = Instant::now() + CLEANUP_TIMEOUT;
+    loop {
+        let alive = groups
+            .iter()
+            .copied()
+            .filter(|pgid| process_group_is_alive(*pgid))
+            .collect::<Vec<_>>();
+        if alive.is_empty() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "job process groups remained alive: {alive:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn parse_framed_ndjson(output: &Output, args: &[&str]) -> Vec<Value> {
+    let bytes = &output.stdout;
+    assert!(!bytes.is_empty(), "empty NDJSON stdout for {args:?}");
+    assert_eq!(
+        bytes.last(),
+        Some(&b'\n'),
+        "NDJSON lacks final LF for {args:?}"
+    );
+
+    bytes[..bytes.len() - 1]
+        .split(|byte| *byte == b'\n')
+        .map(|line| {
+            assert!(!line.is_empty(), "blank NDJSON record for {args:?}");
+            assert!(!line.contains(&b'\r'), "CR in NDJSON record for {args:?}");
+            serde_json::from_slice(line)
+                .unwrap_or_else(|error| panic!("malformed NDJSON from {args:?}: {error}"))
+        })
+        .collect()
+}
+
+fn assert_stream_closes_for(events: &[Value], hosts: &[&str]) {
+    let summaries = events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| event["type"] == "summary")
+        .collect::<Vec<_>>();
+    assert_eq!(summaries.len(), 1, "expected one summary: {events:?}");
+    assert_eq!(summaries[0].0, events.len() - 1, "summary must be final");
+
+    for host in hosts {
+        let done = events
+            .iter()
+            .enumerate()
+            .filter(|(_, event)| event["type"] == "host_done" && event["host"] == *host)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            done.len(),
+            1,
+            "expected one host_done for {host}: {events:?}"
+        );
+        assert!(
+            events.iter().enumerate().all(|(index, event)| {
+                event["host"] != *host || event["type"] != "line" || index < done[0].0
+            }),
+            "host_done preceded a line for {host}: {events:?}"
+        );
+    }
+}
+
+#[test]
+fn local_cli_run_stream_emits_framed_ndjson_for_success_and_failures() {
+    let fixture = Fixture::new();
+    let stream_tool = fixture.bin.join("sd-stream-output");
+    write_executable(
+        &stream_tool,
+        "#!/bin/sh\nprintf '%s\\n' 'stdout-é'\nprintf '%s\\n' 'literal\\n雪'\nprintf '%s\\n' 'stderr-λ' >&2\n",
+    );
+
+    let missing_root = fixture.root.join("missing-target-state");
+    std::fs::create_dir(&missing_root).expect("create second private target root");
+    let missing_path = toml_string("/usr/bin:/bin");
+    let missing_root = toml_string(&missing_root.display().to_string());
+    let mut config = std::fs::read_to_string(&fixture.config).expect("read private fixture config");
+    write!(
+        config,
+        "\n[hosts.missing]\nlocal = true\nslots = 1\npath = {missing_path}\nstate_root = {missing_root}\n",
+    )
+    .expect("append second private local host");
+    std::fs::write(&fixture.config, config).expect("write private fixture config");
+
+    let success_args = [
+        "--json",
+        "run",
+        "--on",
+        "local",
+        "--stream",
+        "--",
+        "sd-stream-output",
+    ];
+    let success = fixture.run(&success_args);
+    assert_eq!(success.status.code(), Some(0));
+    let success_events = parse_framed_ndjson(&success, &success_args);
+    assert!(
+        success_events
+            .iter()
+            .all(|event| event["schema"] == "spacedeck/v1")
+    );
+    assert_stream_closes_for(&success_events, &["local"]);
+    let success_lines = success_events
+        .iter()
+        .filter(|event| event["type"] == "line")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        success_lines.len(),
+        3,
+        "success stream lines: {success_events:?}"
+    );
+    assert!(success_lines.iter().any(|event| {
+        event["host"] == "local" && event["stream"] == "stdout" && event["text"] == "stdout-é"
+    }));
+    assert!(success_lines.iter().any(|event| {
+        event["host"] == "local" && event["stream"] == "stdout" && event["text"] == r"literal\n雪"
+    }));
+    assert!(success_lines.iter().any(|event| {
+        event["host"] == "local" && event["stream"] == "stderr" && event["text"] == "stderr-λ"
+    }));
+    let escaped_literal = "\"text\":\"literal\\\\n雪\"".as_bytes();
+    assert!(
+        success
+            .stdout
+            .windows(escaped_literal.len())
+            .any(|window| window == escaped_literal),
+        "raw NDJSON did not escape literal backslash-n as JSON: {}",
+        String::from_utf8_lossy(&success.stdout)
+    );
+    let done = success_events
+        .iter()
+        .find(|event| event["type"] == "host_done")
+        .expect("success host_done");
+    assert_eq!(done["host"], "local");
+    assert_eq!(done["status"], "ok");
+    assert_eq!(done["exit"], 0);
+    let summary = success_events.last().expect("success summary");
+    assert_eq!(summary["ok"], true);
+    assert_eq!(summary["summary"]["total"], 1);
+    assert_eq!(summary["summary"]["ok"], 1);
+    assert_eq!(summary["summary"]["failed"], 0);
+
+    let partial_args = [
+        "--json",
+        "run",
+        "--on",
+        "local,missing",
+        "--stream",
+        "--",
+        "sd-stream-output",
+    ];
+    let partial = fixture.run(&partial_args);
+    assert_eq!(partial.status.code(), Some(1));
+    let partial_events = parse_framed_ndjson(&partial, &partial_args);
+    assert!(
+        partial_events
+            .iter()
+            .all(|event| event["schema"] == "spacedeck/v1")
+    );
+    assert_stream_closes_for(&partial_events, &["local", "missing"]);
+    let partial_done = partial_events
+        .iter()
+        .filter(|event| event["type"] == "host_done")
+        .collect::<Vec<_>>();
+    assert_eq!(partial_done.len(), 2);
+    assert!(partial_done.iter().any(|event| {
+        event["host"] == "local" && event["status"] == "ok" && event["exit"] == 0
+    }));
+    assert!(partial_done.iter().any(|event| {
+        event["host"] == "missing" && event["status"] == "failed" && event["exit"] == 127
+    }));
+    let partial_summary = partial_events.last().expect("partial summary");
+    assert_eq!(partial_summary["ok"], false);
+    assert_eq!(partial_summary["summary"]["total"], 2);
+    assert_eq!(partial_summary["summary"]["ok"], 1);
+    assert_eq!(partial_summary["summary"]["failed"], 1);
+    assert_eq!(partial_summary["summary"]["unreachable"], 0);
+
+    let missing_executable = fixture.root.join("never-created-stream-payload");
+    assert!(
+        !missing_executable.exists(),
+        "all-fail payload unexpectedly exists"
+    );
+    let missing_executable = missing_executable
+        .to_str()
+        .expect("missing payload path is UTF-8");
+    let failure_args = [
+        "--json",
+        "run",
+        "--on",
+        "local,missing",
+        "--stream",
+        "--",
+        missing_executable,
+    ];
+    let failure = fixture.run(&failure_args);
+    assert_eq!(failure.status.code(), Some(3));
+    let failure_events = parse_framed_ndjson(&failure, &failure_args);
+    assert!(
+        failure_events
+            .iter()
+            .all(|event| event["schema"] == "spacedeck/v1")
+    );
+    assert_stream_closes_for(&failure_events, &["local", "missing"]);
+    let failure_done = failure_events
+        .iter()
+        .filter(|event| event["type"] == "host_done")
+        .collect::<Vec<_>>();
+    assert_eq!(failure_done.len(), 2);
+    assert!(
+        failure_done
+            .iter()
+            .all(|event| { event["status"] == "failed" && event["exit"] == 127 })
+    );
+    let failure_summary = failure_events.last().expect("failure summary");
+    assert_eq!(failure_summary["ok"], false);
+    assert_eq!(failure_summary["summary"]["total"], 2);
+    assert_eq!(failure_summary["summary"]["ok"], 0);
+    assert_eq!(failure_summary["summary"]["failed"], 2);
+    assert_eq!(failure_summary["summary"]["unreachable"], 0);
+
+    fixture.assert_operator_untouched();
+    assert!(
+        fixture.active_jobs().is_empty(),
+        "stream run left private active jobs"
+    );
+    assert!(
+        !fixture.ssh_calls.exists()
+            || std::fs::read(&fixture.ssh_calls)
+                .unwrap_or_default()
+                .is_empty(),
+        "local stream run invoked SSH"
+    );
+}
+
+#[test]
+fn local_cli_run_selection_is_exact_and_legacy_state_cannot_place() {
+    let fixture = Fixture::new();
+    let manifest = fixture.root.join("selection.toml");
+    std::fs::write(
+        &manifest,
+        r#"[manifest]
+name = "selection"
+on = "local"
+
+[job]
+command = ["true"]
+"#,
+    )
+    .expect("write coordinated selection manifest");
+    let path = manifest.to_str().expect("selection manifest path UTF-8");
+
+    let first = fixture.json_lines(&["--json", "submit", "--drain", path]);
+    let second = fixture.json_lines(&["--json", "submit", "--drain", path]);
+    let first_run_id = first
+        .iter()
+        .find_map(|line| line["run_id"].as_str())
+        .expect("first independent run id")
+        .to_owned();
+    let second_run_id = second
+        .iter()
+        .find_map(|line| line["run_id"].as_str())
+        .expect("second independent run id")
+        .to_owned();
+    assert_ne!(
+        first_run_id, second_run_id,
+        "explicit submits are independent runs"
+    );
+    assert!(first.iter().all(|line| line["run_id"] == first_run_id));
+    assert!(second.iter().all(|line| line["run_id"] == second_run_id));
+
+    let ambiguous_args = ["--json", "resume", "selection", "--on", "local"];
+    let ambiguous = fixture.run(&ambiguous_args);
+    assert_eq!(ambiguous.status.code(), Some(2));
+    let ambiguous = one_json(&ambiguous, &ambiguous_args);
+    assert_eq!(ambiguous["schema"], "spacedeck/v1");
+    assert_eq!(ambiguous["ok"], false);
+    assert_eq!(ambiguous["code"], "invalid_arguments");
+    let ambiguous_error = ambiguous["error"].as_str().expect("ambiguity message");
+    assert!(ambiguous_error.contains("--run-id"), "{ambiguous_error}");
+    assert!(ambiguous_error.contains(&first_run_id), "{ambiguous_error}");
+    assert!(
+        ambiguous_error.contains(&second_run_id),
+        "{ambiguous_error}"
+    );
+
+    let selected = fixture.json(&[
+        "--json",
+        "resume",
+        "selection",
+        "--run-id",
+        &first_run_id,
+        "--on",
+        "local",
+        "--plan",
+    ]);
+    assert_eq!(selected["command"], "resume");
+    assert_eq!(selected["schema"], "spacedeck/v1");
+    assert_eq!(selected["run_id"], first_run_id);
+
+    let unknown_run_id = if first_run_id == "f".repeat(64) || second_run_id == "f".repeat(64) {
+        "e".repeat(64)
+    } else {
+        "f".repeat(64)
+    };
+    let unknown_args = [
+        "--json",
+        "resume",
+        "selection",
+        "--run-id",
+        &unknown_run_id,
+        "--on",
+        "local",
+    ];
+    let unknown = fixture.run(&unknown_args);
+    assert_eq!(unknown.status.code(), Some(2));
+    let unknown = one_json(&unknown, &unknown_args);
+    assert_eq!(unknown["schema"], "spacedeck/v1");
+    assert_eq!(unknown["ok"], false);
+    assert_eq!(unknown["code"], "not_found");
+    assert!(
+        unknown["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(&unknown_run_id),
+        "explicit unknown ID must not fall back to the manifest name: {unknown}"
+    );
+
+    let legacy_name = "legacy-selection";
+    let legacy_dir = fixture.target_root.join("manifests").join(legacy_name);
+    std::fs::create_dir_all(&legacy_dir).expect("create legacy manifest directory");
+    std::fs::write(
+        legacy_dir.join("manifest.toml"),
+        format!(
+            "[manifest]\nname = {legacy_name:?}\non = \"local\"\n\n[job]\ncommand = [\"true\"]\n"
+        ),
+    )
+    .expect("write legacy name-path manifest");
+    let legacy_args = ["--json", "resume", legacy_name, "--on", "local"];
+    let legacy = fixture.run(&legacy_args);
+    assert_eq!(legacy.status.code(), Some(2));
+    let legacy = one_json(&legacy, &legacy_args);
+    assert_eq!(legacy["schema"], "spacedeck/v1");
+    assert_eq!(legacy["ok"], false);
+    assert_eq!(legacy["code"], "invalid_arguments");
+    assert!(
+        legacy["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("legacy state is inspection-only"),
+        "legacy name-path state must refuse placement: {legacy}"
+    );
+    assert!(
+        fixture.active_jobs().is_empty(),
+        "run selection fixture left active jobs"
+    );
+    fixture.assert_operator_untouched();
+}
+
+#[test]
+fn legacy_gang_watch_falls_back_only_for_an_empty_catalog() {
+    fn private_directory(path: &Path) {
+        std::fs::create_dir_all(path).expect("create private fixture state directory");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .expect("restrict private fixture state directory");
+    }
+
+    fn private_file(path: &Path, contents: &[u8]) {
+        std::fs::write(path, contents).expect("write private fixture state file");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .expect("restrict private fixture state file");
+    }
+
+    let fixture = Fixture::new();
+    let machine_id = std::fs::read_to_string("/etc/machine-id")
+        .expect("read local machine id for the private fixture")
+        .trim()
+        .to_owned();
+    let state_root =
+        spacedeck::job::StateRoot::under(&fixture.target_root.to_string_lossy(), &machine_id);
+    let state_root_dir = PathBuf::from(state_root.path());
+    private_directory(&state_root_dir);
+    private_directory(&state_root_dir.join("jobs"));
+    private_directory(&state_root_dir.join("manifests"));
+    let gang_id = "legacy-watch";
+    let manifest_dir = PathBuf::from(state_root.manifest_dir(gang_id));
+    private_directory(&manifest_dir);
+    private_file(
+        &manifest_dir.join("manifest.toml"),
+        r#"[manifest]
+name = "legacy-watch"
+kind = "gang"
+workers = 1
+min_workers = 1
+on = "local"
+on_worker_exit = "ignore"
+
+[job]
+command = ["true"]
+"#
+        .as_bytes(),
+    );
+
+    let legacy_id = spacedeck::job::JobId::parse("sd-01M1HCZPRJTK0RXK0JM3BKNJQ0")
+        .expect("canonical legacy job id");
+    let coordinated_id = spacedeck::job::JobId::parse("sd-01M1HCZPRJTK0RXK0JM3BKNJQ1")
+        .expect("canonical coordinated job id");
+    let run_id = spacedeck::run::RunId::parse("a".repeat(64)).expect("canonical run id");
+    for (id, coordinated) in [(&legacy_id, false), (&coordinated_id, true)] {
+        let mut axes = std::collections::BTreeMap::new();
+        axes.insert("rank".to_owned(), "0".to_owned());
+        axes.insert("world_size".to_owned(), "1".to_owned());
+        let mut meta = spacedeck::job::JobMeta {
+            schema: spacedeck::contract::SCHEMA.to_owned(),
+            run_id: None,
+            job_id: id.clone(),
+            manifest_id: Some(gang_id.to_owned()),
+            gang_id: Some(gang_id.to_owned()),
+            rank: Some(0),
+            tag: None,
+            host: "local".to_owned(),
+            owner: fixture.user.clone(),
+            submitted_at: "2026-10-12T00:00:00Z".to_owned(),
+            slots: Vec::new(),
+            log_cap_bytes: 1024,
+            axes,
+            workflow: None,
+            workflow_stage: None,
+            workflow_external_work: None,
+        };
+        if coordinated {
+            meta.set_run_id(run_id.clone());
+        }
+        let job_dir = PathBuf::from(state_root.job_dir(id));
+        private_directory(&job_dir);
+        private_file(
+            &job_dir.join("meta.json"),
+            &serde_json::to_vec(&meta).expect("serialize private gang metadata"),
+        );
+        private_file(&job_dir.join("status"), b"exited:0\n");
+        if coordinated {
+            private_file(
+                &job_dir.join("run_identity"),
+                format!("v2:{run_id}\n").as_bytes(),
+            );
+        } else {
+            private_file(&job_dir.join("run_identity"), b"legacy\n");
+        }
+    }
+
+    let watch_args = [
+        "--json",
+        "watch",
+        gang_id,
+        "--on",
+        "local",
+        "--interval",
+        "1",
+    ];
+    let watch = fixture.json_lines(&watch_args);
+    let worker_events = watch
+        .iter()
+        .filter(|line| line["type"] == "worker_exited")
+        .collect::<Vec<_>>();
+    assert_eq!(worker_events.len(), 1, "legacy watch events: {watch:?}");
+    assert_eq!(worker_events[0]["job_id"], legacy_id.as_str());
+    assert!(watch.iter().all(|line| line.get("run_id").is_none()));
+    let summary = watch
+        .iter()
+        .find(|line| line["type"] == "summary")
+        .expect("legacy watch summary");
+    assert_eq!(summary["summary"]["total"], 1);
+
+    let absent_run_id = "f".repeat(64);
+    let explicit_args = [
+        "--json",
+        "watch",
+        gang_id,
+        "--run-id",
+        &absent_run_id,
+        "--on",
+        "local",
+        "--interval",
+        "1",
+    ];
+    let explicit = fixture.run(&explicit_args);
+    assert_eq!(explicit.status.code(), Some(2));
+    let explicit_lines = parse_json_lines(&explicit, &explicit_args);
+    let explicit_error = explicit_lines
+        .first()
+        .expect("explicit unknown run id error envelope");
+    assert_eq!(explicit_error["ok"], false);
+    assert_eq!(explicit_error["code"], "not_found");
+    assert!(
+        explicit_error["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(&absent_run_id),
+        "explicit selector error must identify {absent_run_id}: {explicit_error}"
+    );
+    assert!(
+        explicit_lines
+            .iter()
+            .all(|line| { !matches!(line["type"].as_str(), Some("worker_exited" | "summary")) }),
+        "an explicit unknown selector must not emit a legacy watch event: {explicit_lines:?}"
+    );
+    fixture.assert_operator_untouched();
+}
+
+#[test]
+fn coordinated_matrix_watch_keeps_invalid_manifest_classification() {
+    let fixture = Fixture::new();
+    let manifest_path = fixture.root.join("matrix-watch.toml");
+    std::fs::write(
+        &manifest_path,
+        r#"[manifest]
+name = "matrix-watch"
+kind = "matrix"
+on = "local"
+
+[job]
+command = ["true"]
+"#,
+    )
+    .expect("write private matrix manifest");
+    let manifest_path = manifest_path.to_str().expect("manifest path utf8");
+    let submitted = fixture.json_lines(&[
+        "--json",
+        "submit",
+        "--drain",
+        "--token",
+        "matrix-watch-token",
+        manifest_path,
+    ]);
+    let run_id = submitted
+        .iter()
+        .find_map(|line| line["run_id"].as_str())
+        .expect("coordinated matrix run id")
+        .to_owned();
+    assert!(
+        submitted
+            .iter()
+            .any(|line| line["type"] == "summary" && line["ok"] == true),
+        "private matrix submit did not complete successfully: {submitted:?}"
+    );
+
+    for selector in [None, Some(run_id.as_str())] {
+        let mut args = vec![
+            "--json",
+            "watch",
+            "matrix-watch",
+            "--on",
+            "local",
+            "--interval",
+            "1",
+        ];
+        if let Some(selector) = selector {
+            args.push("--run-id");
+            args.push(selector);
+        }
+        let output = fixture.run(&args);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "watching a matrix run must be a usage refusal"
+        );
+        let error = one_json(&output, &args);
+        assert_eq!(error["ok"], false);
+        assert_eq!(error["code"], "invalid_manifest");
+        assert!(
+            error["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("not a gang run"),
+            "wrong-kind refusal lost its established message: {error}"
+        );
+    }
+    fixture.assert_operator_untouched();
+}
+
 #[test]
 fn local_cli_success_matrix() {
     let fixture = Fixture::new();
@@ -695,6 +1647,14 @@ command = ["sh", "-c", "printf 'job-output\\n'; printf 'job-error\\n' >&2"]
         .find(|line| line["type"] == "job_placed")
         .expect("submit placement event");
     let job_id = placed["job_id"].as_str().expect("job id").to_owned();
+    let run_id = placed["run_id"]
+        .as_str()
+        .expect("coordinated submit run id")
+        .to_owned();
+    assert!(
+        submit.iter().all(|line| line["run_id"] == run_id),
+        "every submit event must carry its coordinated run id: {submit:?}"
+    );
     let finished = submit
         .iter()
         .find(|line| line["type"] == "job_finished")
@@ -707,6 +1667,8 @@ command = ["sh", "-c", "printf 'job-output\\n'; printf 'job-error\\n' >&2"]
         .expect("submit summary");
     assert_eq!(summary["ok"], true);
     assert_eq!(summary["summary"]["ok"], 1);
+    assert_eq!(summary["schema"], "spacedeck/v1");
+    assert_eq!(summary["run_id"], run_id);
 
     let duplicate = fixture.json(&[
         "--json",
@@ -718,6 +1680,10 @@ command = ["sh", "-c", "printf 'job-output\\n'; printf 'job-error\\n' >&2"]
     ]);
     assert_eq!(duplicate["command"], "submit");
     assert_eq!(duplicate["idempotent"], true);
+    assert_eq!(
+        duplicate["run_id"], run_id,
+        "token retry keeps run identity"
+    );
 
     let jobs = fixture.json(&["--json", "jobs", "--on", "local", "--all"]);
     assert_eq!(jobs["command"], "jobs");
@@ -836,9 +1802,28 @@ command = ["sleep", "30"]
     assert!(watch_lines.iter().any(|line| line["type"] == "summary"));
 
     let resume_manifest = fixture.root.join("resume.toml");
+    let resume_started = fixture.root.join("resume.started");
+    let resume_release = fixture.root.join("resume.release");
+    let mut resume_gate = ReleaseGate::new(resume_release.clone());
+    // Covers submit's remainder, wait_running plus its last query, plan, resume,
+    // the post-resume query, and one full command-timeout margin.
+    let gate_deadline_secs = COMMAND_TIMEOUT.as_secs().saturating_mul(7);
+    let held_job = r"import os, sys, time
+started, release, timeout_secs = sys.argv[1:]
+with open(started, 'a') as log:
+    log.write('%d %d\\n' % (os.getpid(), os.getpgid(0)))
+    log.flush()
+deadline = time.monotonic() + float(timeout_secs)
+while not os.path.exists(release):
+    if time.monotonic() >= deadline:
+        raise SystemExit(124)
+    time.sleep(0.01)
+";
+    let held_job_toml = format!("\"{}\"", held_job.replace('\n', "\\n"));
     std::fs::write(
         &resume_manifest,
-        r#"[manifest]
+        format!(
+            r#"[manifest]
 name = "resume"
 on = "local"
 max_parallel = 1
@@ -847,21 +1832,59 @@ max_parallel = 1
 seed = ["one", "two"]
 
 [job]
-command = ["sh", "-c", "printf 'resume-{seed}\\n'; sleep 3"]
+command = ["python3", "-c", {job}, {started}, {release}, {deadline}]
 "#,
+            job = held_job_toml,
+            started = toml_string(&resume_started.display().to_string()),
+            release = toml_string(&resume_release.display().to_string()),
+            deadline = toml_string(&gate_deadline_secs.to_string()),
+        ),
     )
     .expect("write resume manifest");
     let resume_path = resume_manifest.to_str().expect("resume path utf8");
     let resume_submit =
         fixture.json_lines(&["--json", "submit", "--token", "resume-token", resume_path]);
+    let initial_job = resume_submit
+        .iter()
+        .find(|line| line["type"] == "job_placed")
+        .and_then(|line| line["job_id"].as_str())
+        .expect("initial resume placement")
+        .to_owned();
+    let resume_run_id = resume_submit
+        .iter()
+        .find_map(|line| line["run_id"].as_str())
+        .expect("coordinated resume submit run id")
+        .to_owned();
     assert!(
         resume_submit
             .iter()
-            .any(|line| line["type"] == "job_placed")
+            .all(|line| line["run_id"] == resume_run_id),
+        "every initial submit event must carry its run id: {resume_submit:?}"
     );
-    let resume_plan = fixture.json(&["--json", "resume", "resume", "--on", "local", "--plan"]);
+    assert_eq!(
+        resume_submit
+            .iter()
+            .filter(|line| line["type"] == "job_placed")
+            .count(),
+        1,
+        "max_parallel=1 must initially place one point"
+    );
+    wait_for_file(&resume_started, COMMAND_TIMEOUT, "resume job start marker");
+    fixture.wait_running(&initial_job);
+    let resume_plan = fixture.json(&[
+        "--json",
+        "resume",
+        "resume",
+        "--run-id",
+        &resume_run_id,
+        "--on",
+        "local",
+        "--plan",
+    ]);
     assert_eq!(resume_plan["command"], "resume");
     assert_eq!(resume_plan["plan"], true);
+    assert_eq!(resume_plan["schema"], "spacedeck/v1");
+    assert_eq!(resume_plan["run_id"], resume_run_id);
     assert!(
         resume_plan["remaining"].as_u64().unwrap_or(0) >= 1,
         "{resume_plan}"
@@ -870,21 +1893,204 @@ command = ["sh", "-c", "printf 'resume-{seed}\\n'; sleep 3"]
         "--json".to_owned(),
         "resume".to_owned(),
         "resume".to_owned(),
+        "--run-id".to_owned(),
+        resume_run_id.clone(),
         "--on".to_owned(),
         "local".to_owned(),
     ];
-    let resumed_output = fixture.run_owned(&resumed_args);
-    assert_eq!(
-        resumed_output.status.code(),
-        Some(3),
-        "resume partial placement failed\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&resumed_output.stdout),
-        String::from_utf8_lossy(&resumed_output.stderr)
+    let mut resumed = fixture.spawn_captured(&resumed_args);
+    let resume_head = wait_for_first_line(&resumed.stdout_path, COMMAND_TIMEOUT);
+    let resume_head: Value = serde_json::from_str(&resume_head).expect("resume head JSON");
+    assert_eq!(resume_head["command"], "resume");
+    assert_eq!(resume_head["type"], "manifest");
+    assert_eq!(resume_head["schema"], "spacedeck/v1");
+    assert_eq!(resume_head["run_id"], resume_run_id);
+    assert_eq!(resume_head["plan"], false);
+    assert_eq!(resume_head["remaining"], 1);
+    assert_eq!(resume_head["already_placed"], 1);
+    assert!(
+        resumed
+            .child
+            .try_wait()
+            .expect("poll draining resume child")
+            .is_none(),
+        "resume completed before the held job released capacity"
     );
-    let resumed = parse_json_lines(&resumed_output, &["--json", "resume", "resume"]);
-    assert!(resumed.iter().any(|line| line["type"] == "summary"));
-    assert!(resumed.iter().any(|line| line["ok"] == true));
+    assert_eq!(fixture.active_jobs(), vec![initial_job.clone()]);
+    assert_eq!(
+        std::fs::read_to_string(&resume_started)
+            .expect("read initial job start")
+            .lines()
+            .count(),
+        1,
+        "pending matrix point launched before capacity release"
+    );
+    resume_gate
+        .release()
+        .expect("release bounded resume job gate");
+    let resumed_output = wait_captured(resumed, COMMAND_TIMEOUT, "draining matrix resume");
+    assert_eq!(resumed_output.status.code(), Some(0), "resume should drain");
+    let resumed_lines = parse_json_lines(&resumed_output, &["--json", "resume", "resume"]);
+    let resumed_placements = resumed_lines
+        .iter()
+        .filter(|line| line["type"] == "job_placed")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        resumed_placements.len(),
+        1,
+        "resume must place the pending matrix point exactly once"
+    );
+    let pending_job = resumed_placements[0]["job_id"]
+        .as_str()
+        .expect("pending resumed job id");
+    assert_ne!(pending_job, initial_job, "resume replayed the prior job");
+    let resumed_finishes = resumed_lines
+        .iter()
+        .filter(|line| line["type"] == "job_finished")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        resumed_finishes.len(),
+        1,
+        "resume must report only the pending matrix point"
+    );
+    assert_eq!(resumed_finishes[0]["job_id"], pending_job);
+    assert_eq!(resumed_finishes[0]["status"], "exited:0");
+    let resume_summary = resumed_lines
+        .iter()
+        .find(|line| line["type"] == "summary")
+        .expect("successful resume summary");
+    assert_eq!(resume_summary["ok"], true);
+    assert_eq!(resume_summary["run_id"], resume_run_id);
+    assert_eq!(resume_summary["summary"]["placed"], 1);
+    assert_eq!(resume_summary["summary"]["unplaced"], 0);
+    assert_eq!(resume_summary["unplaced"].as_array().map(Vec::len), Some(0));
+    assert_eq!(
+        std::fs::read_to_string(&resume_started)
+            .expect("read both matrix job starts")
+            .lines()
+            .count(),
+        2,
+        "initial and pending matrix points must each start once"
+    );
+    fixture.wait_terminal(&initial_job);
     fixture.wait_for_no_active_jobs();
+    wait_for_process_groups_to_exit(&resume_started);
+
+    let refusal_manifest = fixture.root.join("refusal.toml");
+    let refusal_started = fixture.root.join("refusal.started");
+    let completed_job = toml_string(
+        "import os, sys; open(sys.argv[1], 'a').write('%d %d\\n' % (os.getpid(), os.getpgid(0)))",
+    );
+    std::fs::write(
+        &refusal_manifest,
+        format!(
+            r#"[manifest]
+name = "refusal"
+on = "local"
+max_parallel = 1
+
+[matrix]
+seed = ["one", "two"]
+
+[job]
+command = ["python3", "-c", {job}, {started}]
+"#,
+            job = completed_job,
+            started = toml_string(&refusal_started.display().to_string()),
+        ),
+    )
+    .expect("write capacity-refusal matrix");
+    let refusal_path = refusal_manifest.to_str().expect("refusal manifest path");
+    let refusal_submit =
+        fixture.json_lines(&["--json", "submit", "--token", "refusal-token", refusal_path]);
+    let completed_prior = refusal_submit
+        .iter()
+        .find(|line| line["type"] == "job_placed")
+        .and_then(|line| line["job_id"].as_str())
+        .expect("refusal matrix initial placement")
+        .to_owned();
+    fixture.wait_terminal(&completed_prior);
+    assert!(
+        fixture.active_jobs().is_empty(),
+        "refusal matrix prior must be terminal before foreign admission"
+    );
+    wait_for_process_groups_to_exit(&refusal_started);
+
+    let unrelated_manifest = fixture.root.join("unrelated-held.toml");
+    let unrelated_started = fixture.root.join("unrelated.started");
+    let unrelated_release = fixture.root.join("unrelated.release");
+    let mut unrelated_gate = ReleaseGate::new(unrelated_release.clone());
+    let unrelated_job = held_job_toml.clone();
+    std::fs::write(
+        &unrelated_manifest,
+        format!(
+            r#"[manifest]
+name = "unrelated-held"
+on = "local"
+
+[job]
+command = ["python3", "-c", {job}, {started}, {release}, {deadline}]
+"#,
+            job = unrelated_job,
+            started = toml_string(&unrelated_started.display().to_string()),
+            release = toml_string(&unrelated_release.display().to_string()),
+            deadline = toml_string(&gate_deadline_secs.to_string()),
+        ),
+    )
+    .expect("write unrelated capacity holder");
+    let unrelated_path = unrelated_manifest
+        .to_str()
+        .expect("unrelated manifest path");
+    let unrelated_submit = fixture.json_lines(&[
+        "--json",
+        "submit",
+        "--token",
+        "unrelated-token",
+        unrelated_path,
+    ]);
+    let unrelated_id = unrelated_submit
+        .iter()
+        .find(|line| line["type"] == "job_placed")
+        .and_then(|line| line["job_id"].as_str())
+        .expect("unrelated holder placement")
+        .to_owned();
+    wait_for_file(
+        &unrelated_started,
+        COMMAND_TIMEOUT,
+        "unrelated holder start",
+    );
+    fixture.wait_running(&unrelated_id);
+
+    let refusal_args = vec![
+        "--json".to_owned(),
+        "resume".to_owned(),
+        "refusal".to_owned(),
+        "--on".to_owned(),
+        "local".to_owned(),
+    ];
+    let refusal = fixture.run_owned(&refusal_args);
+    unrelated_gate
+        .release()
+        .expect("release unrelated capacity holder");
+    fixture.wait_terminal(&unrelated_id);
+    fixture.wait_for_no_active_jobs();
+    wait_for_process_groups_to_exit(&unrelated_started);
+    assert_eq!(
+        refusal.status.code(),
+        Some(3),
+        "resume capacity refusal failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&refusal.stdout),
+        String::from_utf8_lossy(&refusal.stderr)
+    );
+    let refusal_lines = parse_json_lines(&refusal, &["--json", "resume", "refusal"]);
+    let refusal_summary = refusal_lines
+        .iter()
+        .find(|line| line["type"] == "summary")
+        .expect("capacity refusal summary");
+    assert_eq!(refusal_summary["ok"], false);
+    assert_eq!(refusal_summary["summary"]["placed"], 0);
+    assert_eq!(refusal_summary["summary"]["unplaced"], 1);
+    assert_eq!(refusal_summary["unplaced"][0]["index"], 1);
 
     let pushed = fixture.json(&["--json", "sync", "push-local"]);
     assert_eq!(pushed["command"], "sync");

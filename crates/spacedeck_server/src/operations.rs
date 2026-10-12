@@ -34,17 +34,6 @@ struct GangResume {
     unread_excluded: Vec<String>,
 }
 
-/// What `resume` found stored under a manifest id, before it takes the
-/// kind-specific path.
-enum StoredResume {
-    /// Not stored on any host that answered, with every host answering, or a
-    /// matrix manifest: both are `find_resumption`'s to answer, from the
-    /// manifest it loads itself.
-    NotGang,
-    /// A gang, inspected completely.
-    Gang(Box<GangResume>),
-}
-
 struct TransferRequest<'a> {
     verb: &'static str,
     profile: &'a spacedeck::sync::SyncProfile,
@@ -53,6 +42,56 @@ struct TransferRequest<'a> {
     plan_only: bool,
     argv: Vec<String>,
     payload: Value,
+}
+
+struct MatrixResumeContext<'a, 'client> {
+    client: &'a spacedeck::jobs::JobClient<'client>,
+    authority: &'a spacedeck::token::TokenAuthority,
+    args: &'a ResumeArgs,
+    found: schedule::CoordinatedResumption,
+    expression: &'a str,
+    authority_pin: &'a spacedeck::run::RunAuthorityPin,
+    catalog_run_ids: &'a [spacedeck::run::RunId],
+}
+
+struct PreparedServerSubmission {
+    authority: spacedeck::token::TokenAuthority,
+    prepared: schedule::PreparedSubmission,
+    names: Vec<String>,
+    expression: String,
+    total: usize,
+    command_previews: Vec<spacedeck::manifest::JobPreview>,
+    submit_options: schedule::SubmitOptions,
+    run_id: spacedeck::run::RunId,
+    manifest_fingerprint: String,
+    approval_config: Value,
+    approval_targets: Value,
+    approval_authority_pin: spacedeck::run::RunAuthorityPin,
+}
+
+struct MatrixResumeApproval<'a, 'client> {
+    client: &'a spacedeck::jobs::JobClient<'client>,
+    authority: &'a spacedeck::token::TokenAuthority,
+    args: &'a ResumeArgs,
+    run_id: &'a spacedeck::run::RunId,
+    inner: &'a schedule::Resumption,
+    expression: &'a str,
+    authority_pin: &'a spacedeck::run::RunAuthorityPin,
+    catalog_run_ids: &'a [spacedeck::run::RunId],
+    command_previews: Vec<spacedeck::manifest::JobPreview>,
+    names: Vec<String>,
+    summary: String,
+    resume_options: schedule::SubmitOptions,
+}
+
+struct MatrixResumeExecution<'a, 'client> {
+    client: &'a spacedeck::jobs::JobClient<'client>,
+    authority: &'a spacedeck::token::TokenAuthority,
+    args: &'a ResumeArgs,
+    found: schedule::CoordinatedResumption,
+    expression: &'a str,
+    names: Vec<String>,
+    resume_options: schedule::SubmitOptions,
 }
 
 impl Spacedeck {
@@ -457,12 +496,14 @@ impl Spacedeck {
         // returned them unsorted, where the CLI sorted by id. The retention
         // sweep travels with the listing, which is how an agent-only
         // operator collects finished job directories at all.
-        let listing = spacedeck::listing::list_jobs(
+        let listing = spacedeck::listing::list_jobs_with_run_authority(
             &client,
             &hosts,
             spacedeck::launch::PollScope::Active,
             self.config().defaults.max_concurrent.max(1),
             spacedeck::listing::Retention::Days(self.config().defaults.job_retention_days),
+            self.config().token_authority.as_ref(),
+            self.inventory().hosts(),
         )
         .await;
         let active = listing
@@ -472,6 +513,7 @@ impl Spacedeck {
                 host: row.host.clone(),
                 job_id: row.job_id.clone(),
                 status: row.status.to_string(),
+                run_id: row.run_id.as_ref().map(|run_id| run_id.as_str().to_owned()),
                 liveness_error: row.liveness_error.clone(),
             })
             .collect();
@@ -592,6 +634,10 @@ impl Spacedeck {
                 .map(|(host, meta, status)| answers::ManifestJobRow {
                     host: host.clone(),
                     job_id: meta.job_id.clone(),
+                    run_id: meta
+                        .run_id
+                        .as_ref()
+                        .map(|run_id| run_id.as_str().to_owned()),
                     tag: meta.tag.clone(),
                     axes: meta.axes.clone(),
                     status: status.to_string(),
@@ -962,12 +1008,59 @@ impl Spacedeck {
         &self,
         args: SubmitArgs,
     ) -> Result<answers::Gated<answers::Submit>, FaceError> {
+        let prepared = self.prepare_server_submission(&args).await?;
+        if let Some(plan) = self.plan_server_submission(&args, &prepared)? {
+            return Ok(answers::Gated::Plan(plan));
+        }
+        self.execute_submission(
+            &prepared.prepared,
+            &prepared.submit_options,
+            prepared.names,
+            prepared.expression,
+            prepared.total,
+            &prepared.authority,
+        )
+        .await
+    }
+
+    async fn prepare_server_submission(
+        &self,
+        args: &SubmitArgs,
+    ) -> Result<PreparedServerSubmission, FaceError> {
+        if args.plan_token.is_none() && args.run_id.is_some() {
+            return Err(FaceError::refused_with_data(
+                "run_id is server-minted on an initial submit; only echo a planned run_id with plan_token",
+                Some(json!({
+                    "code": spacedeck::contract::ErrorCode::InvalidArguments,
+                    "run_error": {
+                        "schema": "spacedeck/run-error-v1",
+                        "kind": "run_id_not_selectable",
+                    },
+                })),
+            ));
+        }
+        if args.plan_token.is_some() && args.run_id.is_none() {
+            return Err(FaceError::refused_with_data(
+                "confirming a coordinated submit requires the run_id returned by its plan",
+                Some(json!({
+                    "code": spacedeck::contract::ErrorCode::InvalidArguments,
+                    "run_error": {
+                        "schema": "spacedeck/run-error-v1",
+                        "kind": "planned_run_id_required",
+                    },
+                })),
+            ));
+        }
         if args.idempotency_token.is_empty() {
             return Err(FaceError::refused_with_data(
                 "idempotency_token is required and may not be empty",
                 None,
             ));
         }
+        // Resolve the configured authority before parsing or resolving the
+        // requested manifest. A planned or submitted operation must never
+        // exist without the explicit absolute root that owns its run catalog.
+        let (authority, _) = self.require_run_authority()?;
         // Read, override, expand, resolve and dispatch by manifest kind — in
         // core, so this face cannot drift from the command line about
         // where a manifest's jobs may land. A gang stays a gang all the way to
@@ -989,82 +1082,116 @@ impl Spacedeck {
         let command_previews = submission_command_previews(&prepared)
             .map_err(|error| FaceError::refused_with_data(error.to_string(), None))?;
         let drain_all = args.drain.unwrap_or(false);
-        let submit_options = self.submit_options(Some(args.idempotency_token.clone()), drain_all);
+        let mut submit_options =
+            self.submit_options(Some(args.idempotency_token.clone()), drain_all);
+        submit_options.run_id = parse_run_selector(args.run_id.as_deref())?;
+        // Initial submits have no caller selector and preview the token-derived
+        // identity. A confirmation already carries the identity bound by its
+        // plan; let the approval gate consume or refuse that request before the
+        // coordinated submit path validates it against the idempotency token.
+        let run_id = match &submit_options.run_id {
+            Some(run_id) => run_id.clone(),
+            None => {
+                schedule::submission_run_id(&prepared, &submit_options).map_err(submit_error)?
+            }
+        };
+        submit_options.run_id = Some(run_id.clone());
         let effective_manifest_fingerprint = prepared
             .manifest()
             .effective_fingerprint()
             .map_err(|e| FaceError::refused_with_data(e.to_string(), None))?;
         let approval_config = self.approval_config();
         let approval_targets = self.approval_targets(prepared.hosts());
+        // Bind approvals to the freshly measured physical authority. A stable
+        // token authority name alone does not prove that its target root, UID,
+        // or transport endpoint still identifies the same run catalog.
+        let client = self.job_client();
+        let approval_authority_pin = client
+            .measure_run_authority_pin(Some(&authority), self.inventory().hosts())
+            .await
+            .map_err(FaceError::from)?;
+        Ok(PreparedServerSubmission {
+            authority,
+            prepared,
+            names,
+            expression,
+            total,
+            command_previews,
+            submit_options,
+            run_id,
+            manifest_fingerprint: effective_manifest_fingerprint,
+            approval_config,
+            approval_targets,
+            approval_authority_pin,
+        })
+    }
 
-        // A token claim is the only submit step that needs the configured
-        // authority. A wide first call is still allowed to mint a local
-        // approval plan; the authority is required before the confirming call
-        // (or an automatically confirmed small call), before that plan token
-        // can be consumed or any target-side state is touched.
-        if !args.plan.unwrap_or(false)
-            && (args.plan_token.is_some()
-                || prepared.hosts().len() <= self.config().limits.autoconfirm_max_hosts)
-        {
-            let _ = self.require_token_authority()?;
-        }
-
+    fn plan_server_submission(
+        &self,
+        args: &SubmitArgs,
+        submission: &PreparedServerSubmission,
+    ) -> Result<Option<answers::PlanRequired>, FaceError> {
         // The plan names the job set, not the placement: placement is
         // recomputed at drain time by design, and implying host-level approval
         // would be a promise this cannot keep.
         let mut summary = format!(
-            "submit {} manifest {:?}: {} job(s), placed among {} candidate host(s) ({}). \
+            "submit {} manifest {:?} as run {}: {} job(s), placed among {} candidate host(s) ({}). \
              Placement is chosen at drain time, so this approves the job set rather \
              than a host assignment.",
-            match prepared.kind() {
+            match submission.prepared.kind() {
                 spacedeck::manifest::ManifestKind::Matrix => "matrix",
                 spacedeck::manifest::ManifestKind::Gang => "gang",
             },
-            prepared.manifest().manifest.name,
-            total,
-            names.len(),
-            names.join(", ")
+            submission.prepared.manifest().manifest.name,
+            submission.run_id.as_str(),
+            submission.total,
+            submission.names.len(),
+            submission.names.join(", ")
         );
-        spacedeck::manifest::append_command_previews(&mut summary, &command_previews);
+        spacedeck::manifest::append_command_previews(&mut summary, &submission.command_previews);
         if let Some(plan) = self.gate_with_plan(
             &crate::state::Gate {
                 face: self.face(),
                 action: "submit",
                 token: args.plan_token.as_deref(),
                 summary: &summary,
-                on: &expression,
-                argv: vec![prepared.manifest().manifest.name.clone()],
-                hosts: &names,
+                on: &submission.expression,
+                argv: vec![
+                    submission.prepared.manifest().manifest.name.clone(),
+                    submission.run_id.as_str().to_owned(),
+                ],
+                hosts: &submission.names,
                 payload: json!({
-                    "manifest_id": prepared.manifest().manifest.name.clone(),
-                    "manifest_digest": effective_manifest_fingerprint,
-                    "kind": match prepared.kind() {
+                    "manifest_id": submission.prepared.manifest().manifest.name.clone(),
+                    "run_id": submission.run_id.as_str(),
+                    "manifest_digest": submission.manifest_fingerprint,
+                    "kind": match submission.prepared.kind() {
                         spacedeck::manifest::ManifestKind::Matrix => "matrix",
                         spacedeck::manifest::ManifestKind::Gang => "gang",
                     },
-                    "hosts": expression.clone(),
-                    "drain": drain_all,
+                    "hosts": submission.expression.clone(),
+                    "drain": submission.submit_options.drain_to_completion,
                     "idempotency_token": args.idempotency_token.clone(),
-                    "max_parallel": prepared.max_parallel(),
-                    "allow_degraded": submit_options.allow_degraded,
-                    "retention_days": submit_options.retention_days,
-                    "concurrency": submit_options.concurrency,
-                    "env_passthrough": submit_options.env_passthrough.clone(),
-                    "max_tenants": submit_options.max_tenants,
-                    "config": approval_config,
-                    "targets": approval_targets,
+                    "max_parallel": submission.prepared.max_parallel(),
+                    "allow_degraded": submission.submit_options.allow_degraded,
+                    "retention_days": submission.submit_options.retention_days,
+                    "concurrency": submission.submit_options.concurrency,
+                    "env_passthrough": submission.submit_options.env_passthrough.clone(),
+                    "max_tenants": submission.submit_options.max_tenants,
+                    "config": submission.approval_config,
+                    "targets": submission.approval_targets,
+                    "authority": submission.approval_authority_pin,
                 }),
                 plan_only: false,
             },
             args.plan.unwrap_or(false),
         )? {
             let mut plan = plan;
-            plan.jobs = command_previews;
-            return Ok(answers::Gated::Plan(plan));
+            plan.run_id = Some(submission.run_id.as_str().to_owned());
+            plan.jobs.clone_from(&submission.command_previews);
+            return Ok(Some(plan));
         }
-
-        self.execute_submission(&prepared, &submit_options, names, expression, total)
-            .await
+        Ok(None)
     }
 
     async fn execute_submission(
@@ -1074,22 +1201,24 @@ impl Spacedeck {
         names: Vec<String>,
         expression: String,
         total: usize,
+        authority: &spacedeck::token::TokenAuthority,
     ) -> Result<answers::Gated<answers::Submit>, FaceError> {
         let drain_all = submit_options.drain_to_completion;
         let client = self.job_client();
-        let (authority, _) = self.require_token_authority()?;
-        let submitted = schedule::submit_prepared_with_authority(
+        let submitted = schedule::submit_prepared_with_run_authority(
             &client,
             prepared,
             submit_options,
-            &authority,
+            authority,
             self.inventory().hosts(),
             &schedule::Recorder::for_manifest(&prepared.manifest().manifest.name)
                 .with_ledger(self.ledger_store().cloned())
                 .with_job_done(self.config().hooks.job_done.clone()),
         )
         .await
-        .map_err(|e| FaceError::internal_with_data(e.to_string(), None))?;
+        .map_err(submit_error)?;
+        let run_id = submitted.run_id.as_str().to_owned();
+        let submitted = submitted.outcome;
 
         let (finished, running, unplaced, ok, note) = match submitted {
             schedule::SubmittedSubmission::AlreadyDone { owner } => {
@@ -1099,6 +1228,7 @@ impl Spacedeck {
                         ok: true,
                         idempotent: true,
                         manifest_id: owner,
+                        run_id,
                         note: "this idempotency token was already used; nothing was submitted"
                             .to_owned(),
                     },
@@ -1152,7 +1282,7 @@ impl Spacedeck {
             &AuditEntry::new(self.face(), "submit")
                 .on(&expression)
                 .hosts(names.clone())
-                .argv([prepared.manifest().manifest.name.clone()]),
+                .argv([prepared.manifest().manifest.name.clone(), run_id.clone()]),
         );
         Ok(answers::Gated::Done(answers::Submit::Placed(Box::new(
             answers::Submitted {
@@ -1165,6 +1295,7 @@ impl Spacedeck {
                 // allowed to disagree about whether the work succeeded.
                 ok,
                 manifest_id: prepared.manifest().manifest.name.clone(),
+                run_id,
                 total,
                 finished,
                 running,
@@ -1363,48 +1494,63 @@ impl Spacedeck {
     ) -> Result<answers::Gated<answers::ResumeAnswer>, FaceError> {
         let expression = args.hosts.clone().unwrap_or_else(|| "@all".to_owned());
         let client = self.job_client();
+        let requested_run_id = parse_run_selector(args.run_id.as_deref())?;
+        let (authority, authority_host) = self.require_run_authority()?;
+        let selected = schedule::select_coordinated_run(
+            &client,
+            &authority,
+            self.inventory().hosts(),
+            &args.manifest_id,
+            requested_run_id.as_ref(),
+        )
+        .await
+        .map_err(|error| coordinated_selection_error(&error))?;
+        let run_id = selected.record.run_id.clone();
+        let selected_authority_pin = selected.record.authority.clone();
+        let selected_run_ids = selected.run_ids.clone();
 
-        // A configured authority is the one stable home for a manifest. The
-        // placement set may be narrowed or reordered between calls, so using
-        // the caller's candidates as the search source would make resume
-        // depend on whichever worker happened to be selected first. Keep the
-        // legacy search only for deployments that predate the authority
-        // setting; they retain their hash-derived manifest homes.
-        let search = if self.token_authority().is_some() {
-            let (_, authority_host) = self.require_token_authority()?;
-            vec![authority_host]
-        } else {
-            self.exec_hosts(&expression)?
-        };
+        // The run-scoped immutable snapshot, rather than a mutable name-path
+        // copy on a worker, is the manifest authority for both kinds.
+        let stored_text = String::from_utf8(selected.snapshot).map_err(|error| {
+            FaceError::internal_with_data(
+                format!(
+                    "coordinated run {} has a non-UTF-8 manifest snapshot: {error}",
+                    run_id.as_str()
+                ),
+                Some(json!({
+                    "code": spacedeck::contract::ErrorCode::Internal,
+                    "run_error": {
+                        "schema": "spacedeck/run-error-v1",
+                        "kind": "invalid_snapshot",
+                        "run_id": run_id.as_str(),
+                    }
+                })),
+            )
+        })?;
 
-        // `Manifest::expand` intentionally rejects gangs. Inspect the stored
-        // kind first so a partial gang resume is refused rather than falling
-        // through the matrix-only resumption API.
-        if let StoredResume::Gang(gang) = self
-            .find_gang_resume(&client, &search, &args.manifest_id, args.hosts.as_deref())
-            .await?
-        {
-            return Self::resume_gang(&args, *gang);
+        if selected.record.kind == spacedeck::manifest::ManifestKind::Gang {
+            let search = vec![authority_host];
+            let gang = self
+                .find_gang_resume(
+                    &client,
+                    &search,
+                    &args.manifest_id,
+                    &run_id,
+                    &stored_text,
+                    args.hosts.as_deref(),
+                )
+                .await?;
+            return Self::resume_gang(&args, &run_id, *gang);
         }
 
-        // Find, parse, expand, subtract what already ran, resolve — in core.
-        // `search` is where the stored manifest is looked for; the
-        // candidates come from the manifest's own expression, narrowed by each
-        // job's `on`, exactly as at submit. Retained jobs are read across both,
-        // so a point already on a worker is not placed again when the search
-        // was the token authority alone.
-        //
-        // An explicit `hosts` is the narrowing of the manifest core loads, the
-        // CLI's `--on` exactly: it intersects each remaining job's own
-        // host set and never replaces it, so `hosts: "queue9"` cannot place
-        // outside a stored `on = "@queues"`. Without `hosts` there is no
-        // narrowing, and the stored expressions resolve as they always have.
         let narrowing = args.hosts.as_deref();
         let resolve = |on: &str| self.exec_hosts(on);
-        let found = schedule::find_resumption(
+        let found = schedule::find_coordinated_resumption(
             &client,
-            &search,
+            &authority,
+            self.inventory().hosts(),
             &args.manifest_id,
+            requested_run_id.as_ref(),
             None,
             &self.config().limits,
             &|on| resolve(on).map_err(|e| e.to_string()),
@@ -1412,71 +1558,234 @@ impl Spacedeck {
             narrowing,
         )
         .await
-        .map_err(|e| match e {
-            schedule::ResumeError::NotStored { name } => FaceError::refused_with_data(
-                format!(
-                    "no stored manifest {name:?} on any host matching {expression}; submit it \
-                     once and it becomes resumable"
-                ),
-                None,
-            ),
-            // The advice names this face's own lever, so it is one an agent
-            // can act on: a `hosts` that leaves a dead host out lets the
-            // resume proceed past it, and names it.
-            unreachable @ schedule::ResumeError::Unreachable { .. } => {
-                let mut error = resume_error(&unreachable);
-                error.message = format!(
-                    "{}; nothing was placed. Bring the hosts back, or narrow `hosts` to leave out \
-                     one you know is gone for good",
-                    error.message
-                );
-                error
-            }
-            other => resume_error(&other),
-        })?;
+        .map_err(|error| resume_error(&error))?;
 
-        self.resume_matrix(&client, &args, found, &expression).await
+        if found.record.authority != selected_authority_pin {
+            return Err(FaceError::refused_with_data(
+                "the coordinated run authority changed while preparing resume approval; request a fresh plan",
+                Some(json!({
+                    "code": spacedeck::contract::ErrorCode::InvalidArguments,
+                    "run_error": {
+                        "schema": "spacedeck/run-error-v1",
+                        "kind": "authority_changed",
+                        "run_id": run_id.as_str(),
+                    },
+                })),
+            ));
+        }
+
+        self.resume_matrix(MatrixResumeContext {
+            client: &client,
+            authority: &authority,
+            args: &args,
+            found,
+            expression: &expression,
+            authority_pin: &selected_authority_pin,
+            catalog_run_ids: &selected_run_ids,
+        })
+        .await
     }
 
     async fn resume_matrix(
         &self,
-        client: &spacedeck::jobs::JobClient<'_>,
-        args: &ResumeArgs,
-        found: schedule::Resumption,
-        expression: &str,
+        context: MatrixResumeContext<'_, '_>,
     ) -> Result<answers::Gated<answers::ResumeAnswer>, FaceError> {
+        let MatrixResumeContext {
+            client,
+            authority,
+            args,
+            found,
+            expression,
+            authority_pin,
+            catalog_run_ids,
+        } = context;
+        let run_id = found.run_id.clone();
+        let inner = &found.inner;
         let command_previews =
-            spacedeck::manifest::preview_matrix(&found.manifest, &found.remaining)
+            spacedeck::manifest::preview_matrix(&inner.manifest, &inner.remaining)
                 .map_err(|error| FaceError::refused_with_data(error.to_string(), None))?;
 
-        if found.remaining.is_empty() && !args.plan.unwrap_or(false) && args.plan_token.is_none() {
+        if inner.remaining.is_empty() && !args.plan.unwrap_or(false) && args.plan_token.is_none() {
             return Ok(answers::Gated::Done(answers::ResumeAnswer::Preview(
-                matrix_resume_preview(&args.manifest_id, &found, command_previews),
+                matrix_resume_preview(&args.manifest_id, &run_id, inner, command_previews),
             )));
         }
 
-        let approval_hosts = self.resume_approval_hosts(&found, args.hosts.as_deref())?;
+        let approval_hosts = self.resume_approval_hosts(inner, args.hosts.as_deref())?;
         let names: Vec<String> = approval_hosts.iter().map(|h| h.name.clone()).collect();
 
         // Gated like `submit`, because it is a submit: this places work on
         // machines, and an agent that had a gated `submit` refused must not
         // find the same placement ungated one verb over.
         let mut summary = format!(
-            "resume manifest {:?}: {} of {} job(s) left, placed among {} candidate host(s) ({}). \
+            "resume manifest {:?} run {}: {} of {} job(s) left, placed among {} candidate host(s) ({}). \
              Placement is chosen at drain time, so this approves the job set rather \
              than a host assignment.",
             args.manifest_id,
-            found.remaining.len(),
-            found.planned.len(),
+            run_id.as_str(),
+            inner.remaining.len(),
+            inner.planned.len(),
             names.len(),
             names.join(", ")
         );
         spacedeck::manifest::append_command_previews(&mut summary, &command_previews);
-        if !found.unread_excluded.is_empty() {
-            summary.push_str(&unread_excluded_note(&found.unread_excluded));
+        if !inner.unread_excluded.is_empty() {
+            summary.push_str(&unread_excluded_note(&inner.unread_excluded));
         }
-        append_resume_liveness_summary(&mut summary, &found.liveness_errors);
-        let resume_options = self.submit_options(None, false);
+        append_resume_liveness_summary(&mut summary, &inner.liveness_errors);
+        let mut resume_options = self.submit_options(None, false);
+        // Preserve the caller's selector for core's confirmation-time check;
+        // the resolved run identity is bound separately in the approval payload.
+        resume_options.run_id = parse_run_selector(args.run_id.as_deref())?;
+        if let Some(plan) = self
+            .plan_matrix_resume(MatrixResumeApproval {
+                client,
+                authority,
+                args,
+                run_id: &run_id,
+                inner,
+                expression,
+                authority_pin,
+                catalog_run_ids,
+                command_previews,
+                names: names.clone(),
+                summary,
+                resume_options: resume_options.clone(),
+            })
+            .await?
+        {
+            return Ok(answers::Gated::Plan(plan));
+        }
+
+        self.execute_matrix_resume(MatrixResumeExecution {
+            client,
+            authority,
+            args,
+            found,
+            expression,
+            names,
+            resume_options,
+        })
+        .await
+    }
+
+    async fn execute_matrix_resume(
+        &self,
+        execution: MatrixResumeExecution<'_, '_>,
+    ) -> Result<answers::Gated<answers::ResumeAnswer>, FaceError> {
+        let MatrixResumeExecution {
+            client,
+            authority,
+            args,
+            found,
+            expression,
+            names,
+            resume_options,
+        } = execution;
+        let run_id = found.run_id.clone();
+        let inner = &found.inner;
+        // Placed, not drained: an agent's call returns, and the queue is
+        // picked up by the next `resume`.
+        let drained = schedule::resume_coordinated_manifest(
+            client,
+            &found,
+            &resume_options,
+            authority,
+            self.inventory().hosts(),
+            &schedule::Recorder::for_manifest(&inner.manifest.manifest.name)
+                .with_ledger(self.ledger_store().cloned())
+                .with_job_done(self.config().hooks.job_done.clone()),
+        )
+        .await
+        .map_err(coordinated_resume_error)?;
+        if drained.run_id != run_id {
+            return Err(FaceError::internal_with_data(
+                "coordinated resume returned a different run identity than the approved selector",
+                Some(json!({
+                    "code": spacedeck::contract::ErrorCode::Internal,
+                    "run_error": {
+                        "schema": "spacedeck/run-error-v1",
+                        "kind": "resume_identity_changed",
+                        "selected_run_id": run_id.as_str(),
+                        "returned_run_id": drained.run_id.as_str(),
+                    },
+                })),
+            ));
+        }
+        let report = drained.report;
+
+        self.record(
+            &AuditEntry::new(self.face(), "resume")
+                .on(expression)
+                .hosts(names)
+                .argv([args.manifest_id.clone(), run_id.as_str().to_owned()]),
+        );
+        Ok(answers::Gated::Done(answers::ResumeAnswer::Placed(
+            Box::new(answers::Resume {
+                schema: answers::schema(),
+                ok: report.unplaced.is_empty(),
+                manifest_id: args.manifest_id.clone(),
+                run_id: run_id.as_str().to_owned(),
+                found_on: inner.found_on.clone(),
+                total: inner.planned.len(),
+                already_placed: inner.existing.len(),
+                remaining: inner.remaining.len(),
+                running: running_jobs(&report.running),
+                unplaced: unplaced_jobs(&report.unplaced),
+                note: "what fitted now was placed; call resume again for the rest".to_owned(),
+                unread_excluded: inner.unread_excluded.clone(),
+                liveness_errors: resume_liveness_errors(&inner.liveness_errors),
+            }),
+        )))
+    }
+
+    async fn plan_matrix_resume(
+        &self,
+        approval: MatrixResumeApproval<'_, '_>,
+    ) -> Result<Option<answers::PlanRequired>, FaceError> {
+        let MatrixResumeApproval {
+            client,
+            authority,
+            args,
+            run_id,
+            inner,
+            expression,
+            authority_pin,
+            catalog_run_ids,
+            command_previews,
+            names,
+            summary,
+            resume_options,
+        } = approval;
+        // Discovery and approval-host resolution can take time. Re-measure
+        // the configured authority and catalog immediately before consuming
+        // or minting the approval so neither can drift underneath the gate.
+        let latest = schedule::select_coordinated_run(
+            client,
+            authority,
+            self.inventory().hosts(),
+            &args.manifest_id,
+            Some(run_id),
+        )
+        .await
+        .map_err(|error| coordinated_selection_error(&error))?;
+        let authority_changed = !latest.record.authority.eq(authority_pin);
+        let catalog_changed = latest.run_ids.as_slice() != catalog_run_ids;
+        if authority_changed || catalog_changed || !latest.record.run_id.eq(run_id) {
+            return Err(FaceError::refused_with_data(
+                "the selected run authority or catalog changed while preparing resume approval; request a fresh plan",
+                Some(json!({
+                    "code": spacedeck::contract::ErrorCode::InvalidArguments,
+                    "run_error": {
+                        "schema": "spacedeck/run-error-v1",
+                        "kind": "selection_changed",
+                        "run_id": run_id.as_str(),
+                        "authority_changed": authority_changed,
+                        "catalog_changed": catalog_changed,
+                    },
+                })),
+            ));
+        }
         if let Some(mut plan) = self.gate_with_plan(
             &crate::state::Gate {
                 face: self.face(),
@@ -1484,68 +1793,36 @@ impl Spacedeck {
                 token: args.plan_token.as_deref(),
                 summary: &summary,
                 on: expression,
-                argv: vec![args.manifest_id.clone()],
+                argv: vec![args.manifest_id.clone(), run_id.as_str().to_owned()],
                 hosts: &names,
                 payload: json!({
                     "manifest_id": args.manifest_id.clone(),
+                    "run_id": run_id.as_str(),
+                    "authority": authority_pin,
+                    "catalog_run_ids": catalog_run_ids.iter().map(spacedeck::run::RunId::as_str).collect::<Vec<_>>(),
                     "hosts": expression,
-                    "remaining": found.remaining.iter().map(|job| job.index).collect::<Vec<_>>(),
-                    "candidates": names.clone(),
-                    "unread_excluded": found.unread_excluded.clone(),
-                    "manifest": found.manifest.clone(),
-                    "max_parallel": found.max_parallel,
-                    "host_sets": found.host_sets.clone(),
+                    "remaining": inner.remaining.iter().map(|job| job.index).collect::<Vec<_>>(),
+                    "candidates": names,
+                    "unread_excluded": inner.unread_excluded.clone(),
+                    "manifest": inner.manifest.clone(),
+                    "max_parallel": inner.max_parallel,
+                    "host_sets": inner.host_sets.clone(),
                     "allow_degraded": resume_options.allow_degraded,
                     "retention_days": resume_options.retention_days,
                     "concurrency": resume_options.concurrency,
-                    "env_passthrough": resume_options.env_passthrough.clone(),
+                    "env_passthrough": resume_options.env_passthrough,
                     "max_tenants": resume_options.max_tenants,
                 }),
                 plan_only: false,
             },
             args.plan.unwrap_or(false),
         )? {
-            plan.liveness_errors = resume_liveness_errors(&found.liveness_errors);
-            let mut plan = plan;
+            plan.run_id = Some(run_id.as_str().to_owned());
+            plan.liveness_errors = resume_liveness_errors(&inner.liveness_errors);
             plan.jobs = command_previews;
-            return Ok(answers::Gated::Plan(plan));
+            return Ok(Some(plan));
         }
-
-        // Placed, not drained: an agent's call returns, and the queue is
-        // picked up by the next `resume`.
-        let report = schedule::resume_manifest(
-            client,
-            &found,
-            &resume_options,
-            &schedule::Recorder::for_manifest(&found.manifest.manifest.name)
-                .with_ledger(self.ledger_store().cloned())
-                .with_job_done(self.config().hooks.job_done.clone()),
-        )
-        .await
-        .map_err(|e| FaceError::internal_with_data(e.to_string(), None))?;
-
-        self.record(
-            &AuditEntry::new(self.face(), "resume")
-                .on(expression)
-                .hosts(names)
-                .argv([args.manifest_id.clone()]),
-        );
-        Ok(answers::Gated::Done(answers::ResumeAnswer::Placed(
-            Box::new(answers::Resume {
-                schema: answers::schema(),
-                ok: report.unplaced.is_empty(),
-                manifest_id: args.manifest_id.clone(),
-                found_on: found.found_on.clone(),
-                total: found.planned.len(),
-                already_placed: found.existing.len(),
-                remaining: found.remaining.len(),
-                running: running_jobs(&report.running),
-                unplaced: unplaced_jobs(&report.unplaced),
-                note: "what fitted now was placed; call resume again for the rest".to_owned(),
-                unread_excluded: found.unread_excluded.clone(),
-                liveness_errors: resume_liveness_errors(&found.liveness_errors),
-            }),
-        )))
+        Ok(None)
     }
 
     fn resume_approval_hosts(
@@ -1597,15 +1874,9 @@ impl Spacedeck {
         Ok(approval_hosts)
     }
 
-    /// Finds a stored gang and computes whether all ranks are present.
-    ///
-    /// A stored matrix manifest comes back as [`StoredResume::NotGang`]; the
-    /// matrix path loads it again through `find_resumption`, which is where an
-    /// explicit `hosts` narrows it.
-    ///
-    /// The manifest itself comes from the configured authority when one is
-    /// present, while existing rank state is reconciled across every host on
-    /// which the stored gang could have placed a rank. A worker set is one
+    /// Computes whether all ranks from an immutable coordinated snapshot are
+    /// present, reconciling target jobs across every possible placement host.
+    /// A worker set is one
     /// unit: every retained job must carry valid rank metadata before the
     /// server can call the set complete. Status is retained for the preview,
     /// but does not change rank completeness.
@@ -1615,45 +1886,29 @@ impl Spacedeck {
         client: &spacedeck::jobs::JobClient<'_>,
         search: &[spacedeck::Host],
         manifest_id: &str,
+        run_id: &spacedeck::run::RunId,
+        text: &str,
         narrowing: Option<&str>,
-    ) -> Result<StoredResume, FaceError> {
-        // Counted, not lenient: a stored gang whose only copy is on a host that
-        // did not answer was "no gang here", and the matrix path then called it
-        // "not stored". Missing falls through to `find_resumption`,
-        // which gives the caller the not-stored refusal.
-        let (found_on, text) = match client.find_manifest_counted(search, manifest_id).await {
-            spacedeck::jobs::ManifestSearch::Found { host, text } => (host, text),
-            spacedeck::jobs::ManifestSearch::Missing => return Ok(StoredResume::NotGang),
-            spacedeck::jobs::ManifestSearch::Unanswered(unanswered) => {
-                let error = schedule::ResumeError::unreachable(manifest_id, unanswered)
-                    .ok_or_else(|| {
-                        FaceError::internal_with_data("an unanswered search named no host", None)
-                    })?;
-                return Err(resume_error(&error));
-            }
-        };
-        let manifest = spacedeck::manifest::Manifest::from_toml(&text)
+    ) -> Result<Box<GangResume>, FaceError> {
+        let found_on = search
+            .first()
+            .map_or_else(String::new, |host| host.name.clone());
+        let manifest = spacedeck::manifest::Manifest::from_toml(text)
             .map_err(|error| FaceError::internal_with_data(error.to_string(), None))?;
-        if manifest.manifest.kind != spacedeck::manifest::ManifestKind::Gang {
-            return Ok(StoredResume::NotGang);
-        }
         // The stored manifest's default set is required for a complete read,
         // but a rank-specific `on` may have disappeared since admission. CLI
         // resume treats that historical set as adding no hosts, so keep the
         // shared gang plan while making only the default expression strict.
         let manifest_on = manifest.manifest.on.clone();
-        let prepared = schedule::prepare_submission(
-            &text,
-            None,
-            None,
-            &self.config().limits,
-            &|on| match self.exec_hosts(on) {
+        let prepared =
+            schedule::prepare_submission(text, None, None, &self.config().limits, &|on| match self
+                .exec_hosts(on)
+            {
                 Ok(hosts) => Ok(hosts),
                 Err(_error) if on != manifest_on => Ok(Vec::new()),
                 Err(error) => Err(error.to_string()),
-            },
-        )
-        .map_err(|error| FaceError::internal_with_data(error.to_string(), None))?;
+            })
+            .map_err(|error| FaceError::internal_with_data(error.to_string(), None))?;
         let schedule::PreparedSubmission::Gang(prepared) = prepared else {
             return Err(FaceError::internal_with_data(
                 "stored gang manifest was prepared as a matrix",
@@ -1712,6 +1967,17 @@ impl Spacedeck {
                 self.config().defaults.max_concurrent.max(1),
             )
             .await;
+        // A manifest name can own several coordinated runs. Retain only the
+        // selected run's ranks before validating its fixed gang world.
+        read.jobs
+            .retain(|(_, meta, _)| meta.run_id.as_ref() == Some(run_id));
+        let selected_job_ids = read
+            .jobs
+            .iter()
+            .map(|(_, meta, _)| meta.job_id.clone())
+            .collect::<std::collections::BTreeSet<_>>();
+        read.liveness_errors
+            .retain(|(_, job_id), _| selected_job_ids.contains(job_id));
         let mut unread_excluded = Vec::new();
         if let Some(narrowed) = &narrowed {
             read.unreachable.retain(|(host, _)| {
@@ -1775,19 +2041,20 @@ impl Spacedeck {
                 .cloned()
                 .collect()
         };
-        Ok(StoredResume::Gang(Box::new(GangResume {
+        Ok(Box::new(GangResume {
             found_on,
             existing,
             liveness_errors,
             admitted_world_size: usize::try_from(validated.world_size).unwrap_or(usize::MAX),
             remaining,
             unread_excluded,
-        })))
+        }))
     }
 
     /// Reports a stored gang, refusing a partial restart.
     fn resume_gang(
         args: &ResumeArgs,
+        run_id: &spacedeck::run::RunId,
         gang: GangResume,
     ) -> Result<answers::Gated<answers::ResumeAnswer>, FaceError> {
         let GangResume {
@@ -1817,6 +2084,11 @@ impl Spacedeck {
                 Some(json!({
                     "code": "invalid_arguments",
                     "unread_excluded": unread_excluded,
+                        "run_error": {
+                            "schema": "spacedeck/run-error-v1",
+                            "kind": "partial_gang_resume_refused",
+                            "run_id": run_id.as_str(),
+                        },
                 })),
             ));
         }
@@ -1825,6 +2097,7 @@ impl Spacedeck {
                 schema: answers::schema(),
                 ok: true,
                 manifest_id: args.manifest_id.clone(),
+                run_id: run_id.as_str().to_owned(),
                 found_on,
                 total: admitted_world_size,
                 already_placed: existing.len(),
@@ -2179,53 +2452,151 @@ pub(crate) fn cancel_answer(
 
 /// The error a resume failure carries, classified from the core's own error.
 ///
-/// Still an internal JSON-RPC error, as every resume failure but "not stored"
-/// was, but no longer a bare one: `data` carries the core's code, the host when
+/// Still an internal JSON-RPC error for core discovery failures, but no longer
+/// a bare one: `data` carries the core's code, the host when
 /// there is exactly one, the retryability and, for `unreachable`, every host
 /// that could not be read. A resume that could not read the fleet is
 /// `unreachable` — 503 over HTTP — never an unclassified internal error.
 /// A retained record that could not be read carries `records`, each
 /// with the host, job id and job directory the message sends the operator to.
 fn resume_error(error: &schedule::ResumeError) -> FaceError {
-    let mut data = json!({
-        "code": spacedeck::contract::ErrorCode::from(error),
-        "host": error.host(),
-    });
-    // Sent only when it is known: an unreadable record is `false`, a
-    // transport failure says for itself, and a manifest, host-set or
-    // not-stored refusal omits it rather than claiming `false`.
-    if let Some(retryable) = error.retryable() {
-        data["retryable"] = json!(retryable);
-    }
+    crate::state::resume_error(error)
+}
+
+pub(crate) fn coordinated_selection_error(error: &schedule::ResumeError) -> FaceError {
+    crate::state::coordinated_selection_error(error)
+}
+
+fn parse_run_selector(raw: Option<&str>) -> Result<Option<spacedeck::run::RunId>, FaceError> {
+    raw.map(spacedeck::run::RunId::parse)
+        .transpose()
+        .map_err(|error| {
+            FaceError::refused_with_data(
+                format!("invalid coordinated run_id: {error}"),
+                Some(json!({
+                    "code": spacedeck::contract::ErrorCode::InvalidArguments,
+                    "run_error": {
+                        "schema": "spacedeck/run-error-v1",
+                        "kind": "invalid_run_id",
+                    }
+                })),
+            )
+        })
+}
+
+fn coordinated_resume_error(error: schedule::CoordinatedResumeError) -> FaceError {
     match error {
-        schedule::ResumeError::Unreachable {
-            hosts, retryable, ..
-        } => {
-            data["hosts"] = json!(hosts);
-            // Always sent for an unreachable fleet, by the every-host rule: an
-            // unanswered host whose retryability is unknown counts as not
-            // retryable.
-            data["retryable"] = json!(retryable.unwrap_or(false));
-        }
-        schedule::ResumeError::UnreadableRecord { records, .. } => {
-            data["records"] = records
-                .iter()
-                .map(|record| {
-                    json!({
-                        "host": record.host,
-                        "job_id": record.job_id.to_string(),
-                        "path": record.path,
-                    })
-                })
-                .collect();
-        }
-        _ => {}
+        schedule::CoordinatedResumeError::Client(error) => coordinated_job_client_error(error),
+        schedule::CoordinatedResumeError::Identity {
+            manifest_id,
+            run_id,
+            detail,
+        } => FaceError::refused_with_data(
+            format!(
+                "coordinated run {} for manifest {:?} cannot resume: {detail}",
+                run_id.as_str(),
+                manifest_id
+            ),
+            Some(json!({
+                "code": spacedeck::contract::ErrorCode::InvalidArguments,
+                "run_error": {
+                    "schema": "spacedeck/run-error-v1",
+                    "kind": "identity_mismatch",
+                    "manifest_id": manifest_id,
+                    "run_id": run_id.as_str(),
+                    "detail": detail,
+                },
+            })),
+        ),
+        schedule::CoordinatedResumeError::CapIncrease {
+            run_id,
+            persisted,
+            requested,
+        } => FaceError::refused_with_data(
+            format!(
+                "coordinated run {} has immutable max_parallel {persisted}; requested {requested}",
+                run_id.as_str()
+            ),
+            Some(json!({
+                "code": spacedeck::contract::ErrorCode::InvalidArguments,
+                "run_error": {
+                    "schema": "spacedeck/run-error-v1",
+                    "kind": "cap_increase_refused",
+                    "run_id": run_id.as_str(),
+                    "persisted_max_parallel": persisted,
+                    "requested_max_parallel": requested,
+                },
+            })),
+        ),
     }
-    FaceError::internal_with_data(error.to_string(), Some(data))
+}
+
+/// Preserve the typed classification and diagnostic while exposing the
+/// failure-origin host and retryability when the job client knows them.
+fn coordinated_job_client_error(error: spacedeck::jobs::JobClientError) -> FaceError {
+    let host = error.host().map(str::to_owned);
+    let (source_code, retryable) = match &error {
+        spacedeck::jobs::JobClientError::Transport(transport) => {
+            (None, Some(transport.is_retryable()))
+        }
+        spacedeck::jobs::JobClientError::AcknowledgedRunProgress { .. } => (None, Some(false)),
+        spacedeck::jobs::JobClientError::PartialGangLaunch { source, .. } => (
+            Some(FaceError::from(source.as_ref().clone()).code),
+            Some(false),
+        ),
+        _ => (None, None),
+    };
+    let mut face_error = FaceError::from(error);
+    if let Some(source_code) = source_code {
+        face_error.code = source_code;
+    }
+    if face_error.code == spacedeck::contract::ErrorCode::Unreachable {
+        face_error.kind = crate::state::FaceErrorKind::Internal;
+    }
+    if host.is_some() || retryable.is_some() {
+        let mut data = json!({"code": face_error.code});
+        if let Some(host) = host {
+            data["host"] = json!(host);
+        }
+        if let Some(retryable) = retryable {
+            data["retryable"] = json!(retryable);
+        }
+        face_error.data = Some(data);
+    }
+    face_error
+}
+
+fn submit_error(error: schedule::SubmitError) -> FaceError {
+    match error {
+        schedule::SubmitError::RunCoordinationRequired => FaceError::refused_with_data(
+            "manifest submissions require the configured coordinated-run authority",
+            Some(json!({
+                "code": spacedeck::contract::ErrorCode::InvalidArguments,
+                "run_error": {
+                    "schema": "spacedeck/run-error-v1",
+                    "kind": "coordination_required",
+                },
+            })),
+        ),
+        schedule::SubmitError::RunIdNotSelectable => FaceError::refused_with_data(
+            "run IDs are selected only by token retry or resume; a new submission cannot choose one",
+            Some(json!({
+                "code": spacedeck::contract::ErrorCode::InvalidArguments,
+                "run_error": {
+                    "schema": "spacedeck/run-error-v1",
+                    "kind": "run_id_not_selectable",
+                },
+            })),
+        ),
+        schedule::SubmitError::RunSelection(error) => coordinated_selection_error(&error),
+        schedule::SubmitError::Client(error) => coordinated_job_client_error(error),
+        other => FaceError::internal_with_data(other.to_string(), None),
+    }
 }
 
 fn matrix_resume_preview(
     manifest_id: &str,
+    run_id: &spacedeck::run::RunId,
     found: &schedule::Resumption,
     jobs: Vec<spacedeck::manifest::JobPreview>,
 ) -> answers::ResumePreview {
@@ -2233,6 +2604,7 @@ fn matrix_resume_preview(
         schema: answers::schema(),
         ok: true,
         manifest_id: manifest_id.to_owned(),
+        run_id: run_id.as_str().to_owned(),
         found_on: found.found_on.clone(),
         total: found.planned.len(),
         already_placed: found.existing.len(),
@@ -2460,4 +2832,208 @@ async fn cancel_targets(
         results.push(row);
     }
     results
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod coordinated_run_tests {
+    use super::*;
+
+    fn acknowledged_progress_error() -> spacedeck::jobs::JobClientError {
+        spacedeck::jobs::JobClientError::AcknowledgedRunProgress {
+            run_id: spacedeck::run::RunId::parse("e".repeat(64)).unwrap(),
+            member_id: "member-0".to_owned(),
+            job_id: "sd-job-acknowledged".to_owned(),
+            host: "worker.example".to_owned(),
+            source: Box::new(spacedeck::jobs::JobClientError::Transport(
+                spacedeck::transport::TransportError::Unreachable {
+                    host: "authority.example".to_owned(),
+                    message: "run progress write failed".to_owned(),
+                },
+            )),
+        }
+    }
+
+    fn partial_gang_launch_error() -> spacedeck::jobs::JobClientError {
+        spacedeck::jobs::JobClientError::PartialGangLaunch {
+            submission_id: "submission-1".to_owned(),
+            acknowledged: vec![spacedeck::jobs::GangRankAcknowledgement {
+                rank: 0,
+                host: "worker.example".to_owned(),
+                job_id: JobId::parse("sd-01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap(),
+                origin: spacedeck::jobs::SubmitOrigin::Created,
+            }],
+            source: Box::new(spacedeck::jobs::JobClientError::Transport(
+                spacedeck::transport::TransportError::Unreachable {
+                    host: "authority.example".to_owned(),
+                    message: "gang progress write failed".to_owned(),
+                },
+            )),
+        }
+    }
+
+    #[test]
+    fn ambiguous_run_error_lists_selectable_ids() {
+        let first = spacedeck::run::RunId::parse("a".repeat(64)).unwrap();
+        let second = spacedeck::run::RunId::parse("b".repeat(64)).unwrap();
+        let error = coordinated_selection_error(&schedule::ResumeError::AmbiguousRuns {
+            name: "sweep".to_owned(),
+            run_ids: vec![first, second],
+        });
+        assert_eq!(error.code, spacedeck::contract::ErrorCode::InvalidArguments);
+        let data = error.data.expect("structured run-selection details");
+        assert_eq!(data["run_error"]["schema"], "spacedeck/run-error-v1");
+        assert_eq!(data["run_error"]["kind"], "ambiguous_run");
+        assert_eq!(data["run_error"]["candidate_run_ids"][0], "a".repeat(64));
+        assert_eq!(data["run_error"]["candidate_run_ids"][1], "b".repeat(64));
+    }
+
+    #[test]
+    fn explicit_unknown_run_stays_not_found_and_invalid_selector_is_typed() {
+        let run_id = spacedeck::run::RunId::parse("c".repeat(64)).unwrap();
+        let error = coordinated_selection_error(&schedule::ResumeError::UnknownRun {
+            name: "sweep".to_owned(),
+            run_id,
+        });
+        assert_eq!(error.code, spacedeck::contract::ErrorCode::NotFound);
+        assert_eq!(
+            error.data.expect("structured unknown run details")["run_error"]["kind"],
+            "unknown_run"
+        );
+
+        let invalid = parse_run_selector(Some("short")).unwrap_err();
+        assert_eq!(
+            invalid.code,
+            spacedeck::contract::ErrorCode::InvalidArguments
+        );
+        assert_eq!(
+            invalid.data.expect("structured invalid selector details")["run_error"]["kind"],
+            "invalid_run_id"
+        );
+    }
+
+    #[test]
+    fn immutable_run_cap_refusal_is_versioned_and_typed() {
+        let run_id = spacedeck::run::RunId::parse("d".repeat(64)).unwrap();
+        let error = resume_error(&schedule::ResumeError::RunCapIncrease {
+            run_id,
+            persisted: 2,
+            requested: 4,
+        });
+        assert_eq!(error.code, spacedeck::contract::ErrorCode::InvalidArguments);
+        let data = error.data.expect("structured run-cap details");
+        assert_eq!(data["run_error"]["schema"], "spacedeck/run-error-v1");
+        assert_eq!(data["run_error"]["kind"], "cap_increase_refused");
+        assert_eq!(data["run_error"]["persisted_max_parallel"], 2);
+        assert_eq!(data["run_error"]["requested_max_parallel"], 4);
+    }
+
+    #[test]
+    fn coordinated_resume_transport_error_retains_source_host_and_retryability() {
+        let error = coordinated_resume_error(schedule::CoordinatedResumeError::Client(
+            spacedeck::jobs::JobClientError::Transport(
+                spacedeck::transport::TransportError::Unreachable {
+                    host: "authority.example".to_owned(),
+                    message: "run catalog is unavailable".to_owned(),
+                },
+            ),
+        ));
+
+        assert_eq!(error.code, spacedeck::contract::ErrorCode::Unreachable);
+        let data = error.data.expect("host and retryability details");
+        assert_eq!(data["host"], "authority.example");
+        assert_eq!(data["retryable"], true);
+    }
+
+    #[test]
+    fn coordinated_resume_acknowledgment_keeps_failure_and_target_context_separate() {
+        let error = coordinated_resume_error(schedule::CoordinatedResumeError::Client(
+            acknowledged_progress_error(),
+        ));
+
+        assert_eq!(error.code, spacedeck::contract::ErrorCode::Unreachable);
+        assert!(error.message.contains("target worker.example acknowledged"));
+        assert!(error.message.contains("run progress write failed"));
+        assert!(error.message.contains("reconcile before retrying"));
+        let data = error.data.expect("failure host and non-retryable outcome");
+        assert_eq!(data["host"], "authority.example");
+        assert_eq!(data["retryable"], false);
+    }
+
+    #[test]
+    fn strict_submit_acknowledgment_retains_failure_and_target_context() {
+        let error = submit_error(schedule::SubmitError::Client(acknowledged_progress_error()));
+
+        assert_eq!(error.code, spacedeck::contract::ErrorCode::Unreachable);
+        assert!(error.message.contains("target worker.example acknowledged"));
+        assert!(error.message.contains("run progress write failed"));
+        assert!(error.message.contains("reconcile before retrying"));
+        let data = error.data.expect("failure host and non-retryable outcome");
+        assert_eq!(data["host"], "authority.example");
+        assert_eq!(data["retryable"], false);
+    }
+
+    #[test]
+    fn partial_gang_launch_keeps_source_classification_and_refuses_automatic_retry() {
+        let error = submit_error(schedule::SubmitError::Client(partial_gang_launch_error()));
+
+        assert_eq!(error.code, spacedeck::contract::ErrorCode::Unreachable);
+        assert!(error.message.contains("rank 0 on worker.example"));
+        assert!(error.message.contains("gang progress write failed"));
+        let data = error
+            .data
+            .as_ref()
+            .expect("failure host and non-retryable outcome");
+        assert_eq!(data["host"], "authority.example");
+        assert_eq!(data["retryable"], false);
+
+        let rpc = rmcp::ErrorData::from(error);
+        assert_eq!(rpc.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+        let rpc_data = rpc.data.expect("typed failure details in the RPC envelope");
+        assert_eq!(
+            rpc_data["code"],
+            json!(spacedeck::contract::ErrorCode::Unreachable)
+        );
+        assert_eq!(rpc_data["host"], "authority.example");
+        assert_eq!(rpc_data["retryable"], false);
+        assert!(rpc.message.contains("rank 0 on worker.example"));
+    }
+
+    #[test]
+    fn strict_submit_job_failures_are_rpc_internal_errors_with_details() {
+        let direct = rmcp::ErrorData::from(submit_error(schedule::SubmitError::Client(
+            spacedeck::jobs::JobClientError::Transport(
+                spacedeck::transport::TransportError::Unreachable {
+                    host: "authority.example".to_owned(),
+                    message: "run catalog is unavailable".to_owned(),
+                },
+            ),
+        )));
+        assert_eq!(direct.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+        let direct_data = direct.data.expect("transport failure details");
+        assert_eq!(
+            direct_data["code"],
+            json!(spacedeck::contract::ErrorCode::Unreachable)
+        );
+        assert_eq!(direct_data["host"], "authority.example");
+        assert_eq!(direct_data["retryable"], true);
+
+        let acknowledged = rmcp::ErrorData::from(submit_error(schedule::SubmitError::Client(
+            acknowledged_progress_error(),
+        )));
+        assert_eq!(acknowledged.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+        let acknowledged_data = acknowledged.data.expect("acknowledged progress details");
+        assert_eq!(
+            acknowledged_data["code"],
+            json!(spacedeck::contract::ErrorCode::Unreachable)
+        );
+        assert_eq!(acknowledged_data["host"], "authority.example");
+        assert_eq!(acknowledged_data["retryable"], false);
+        assert!(
+            acknowledged
+                .message
+                .contains("target worker.example acknowledged")
+        );
+        assert!(acknowledged.message.contains("reconcile before retrying"));
+    }
 }

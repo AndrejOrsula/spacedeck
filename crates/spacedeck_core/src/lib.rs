@@ -23,6 +23,7 @@ pub mod job_diagnostics;
 pub mod recovery;
 pub mod render;
 pub mod ring;
+pub mod run;
 pub mod wake;
 pub mod workflow;
 

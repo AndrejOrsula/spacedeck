@@ -26,6 +26,8 @@ use spacedeck::telemetry::HostSample;
 pub struct JobRow {
     /// The job.
     pub id: String,
+    /// Durable manifest run identity, when this is a coordinated job.
+    pub run_id: Option<String>,
     /// Where it runs.
     pub host: String,
     /// Its label, when the manifest gave it one.
@@ -193,6 +195,9 @@ pub struct HistoryRow {
 pub struct JobDetail {
     /// The job.
     pub id: String,
+    /// Durable manifest run identity, when this is a coordinated job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     /// Where it ran.
     pub host: String,
     /// Where it is in its life.
@@ -284,6 +289,27 @@ impl<T> Listing<T> {
     }
 }
 
+/// A jobs listing and any hosts whose retained jobs could not be pruned.
+///
+/// Retention warnings are separate from readable rows and unreachable-host
+/// counts: a host can answer with jobs even when cleanup on that host failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobListing {
+    /// Readable job rows and hosts that did not answer.
+    pub listing: Listing<JobRow>,
+    /// Hosts where retention cleanup failed.
+    pub retention_warnings: Vec<String>,
+}
+
+impl From<Listing<JobRow>> for JobListing {
+    fn from(listing: Listing<JobRow>) -> Self {
+        Self {
+            listing,
+            retention_warnings: Vec::new(),
+        }
+    }
+}
+
 /// One host's answer to an interactive fan-out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunRow {
@@ -350,6 +376,8 @@ pub struct SubmitRequest {
     pub manifest: ManifestInput,
     /// Fleet-wide idempotency token.
     pub idempotency_token: String,
+    /// Run identity resolved by a plan and retained only for confirmation.
+    pub run_id: Option<String>,
     /// Optional host-set narrowing.
     pub on: Option<String>,
     /// Whether to keep placing until every job is done.
@@ -372,6 +400,7 @@ impl SubmitRequest {
         Self {
             manifest: ManifestInput::Text(manifest.into()),
             idempotency_token: idempotency_token.into(),
+            run_id: None,
             on: None,
             drain: false,
             plan_only: false,
@@ -386,6 +415,7 @@ impl SubmitRequest {
         Self {
             manifest: ManifestInput::File(path.into()),
             idempotency_token: idempotency_token.into(),
+            run_id: None,
             on: None,
             drain: false,
             plan_only: false,
@@ -400,6 +430,8 @@ impl SubmitRequest {
 pub struct ResumeRequest {
     /// Manifest identity.
     pub manifest_id: String,
+    /// Select exactly one coordinated run when a manifest has several.
+    pub run_id: Option<String>,
     /// Optional search or candidate host-set narrowing.
     pub on: Option<String>,
     /// Ask for a preview and approval token without executing.
@@ -414,6 +446,7 @@ impl ResumeRequest {
     pub fn new(manifest_id: impl Into<String>) -> Self {
         Self {
             manifest_id: manifest_id.into(),
+            run_id: None,
             on: None,
             plan_only: false,
             plan_token: None,
@@ -472,6 +505,8 @@ pub struct Plan<R> {
     /// the shared face preserve their plan response while newer native and
     /// HTTP paths show the same redacted command matrix.
     pub jobs: Option<Vec<spacedeck::manifest::JobPreview>>,
+    /// Durable run identity, when the backend has resolved one for the plan.
+    pub run_id: Option<String>,
     /// Canonical request to send on confirmation.
     pub request: R,
 }
@@ -705,6 +740,9 @@ pub struct AlreadySubmitted {
     pub idempotent: bool,
     /// Existing manifest identity.
     pub manifest_id: String,
+    /// Durable run identity, when this submission was coordinated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     /// Safe explanation.
     pub note: String,
 }
@@ -718,6 +756,9 @@ pub struct Submitted {
     pub ok: bool,
     /// Manifest identity.
     pub manifest_id: String,
+    /// Durable run identity for this submission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     /// Number of expanded jobs.
     pub total: usize,
     /// Jobs that finished.
@@ -749,6 +790,9 @@ pub struct ResumePreview {
     pub ok: bool,
     /// Manifest identity.
     pub manifest_id: String,
+    /// Durable run identity selected for this preview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     /// Host where the stored manifest was found.
     pub found_on: String,
     /// Number of expanded jobs.
@@ -777,6 +821,9 @@ pub struct Resumed {
     pub ok: bool,
     /// Manifest identity.
     pub manifest_id: String,
+    /// Durable run identity selected for this resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     /// Host where the stored manifest was found.
     pub found_on: String,
     /// Number of expanded jobs.
@@ -971,6 +1018,14 @@ pub trait FleetOps: Threadsafe {
     /// so listing them means reading job directories — a different, more
     /// expensive read that the default should not pay for.
     fn jobs(&self, all: bool) -> OpsFuture<'_, Result<Listing<JobRow>, OpsError>>;
+
+    /// Jobs plus retention cleanup warnings, when the backend can report them.
+    ///
+    /// The default keeps existing implementations compatible and reports no
+    /// warnings while preserving their existing jobs result.
+    fn jobs_with_diagnostics(&self, all: bool) -> OpsFuture<'_, Result<JobListing, OpsError>> {
+        Box::pin(async move { self.jobs(all).await.map(JobListing::from) })
+    }
 
     /// A slice of one job's log.
     ///
@@ -1599,6 +1654,7 @@ impl FleetOps for CannedOps {
                 hosts: vec![request.host.clone()],
                 next_step: "press y to wake it".to_owned(),
                 jobs: None,
+                run_id: None,
                 request: request.clone(),
             }))
         })
@@ -1643,8 +1699,8 @@ mod native {
     use super::{
         AlreadySubmitted, CancelAnswer, CancelRequest, CancelSummary, CancelUnreachable, Cancelled,
         CancelledJob, CapacityRow, CheckRow, ConfigHostRow, FinishedJob, FleetOps,
-        GangWatchSnapshot, Gated, HistoryRow, IDLE_WINDOW_MS, JobDetail, JobRow, LedgerRow,
-        Listing, LogChunk, ManifestInput, OpsFuture, Plan, PlanRow, ResumeAnswer,
+        GangWatchSnapshot, Gated, HistoryRow, IDLE_WINDOW_MS, JobDetail, JobListing, JobRow,
+        LedgerRow, Listing, LogChunk, ManifestInput, OpsFuture, Plan, PlanRow, ResumeAnswer,
         ResumeLivenessError, ResumePreview, ResumeRequest, Resumed, RunAnswer, RunRow, RunningJob,
         SessionRow, SetRow, SubmitAnswer, SubmitRequest, Submitted, SyncAnswer, SyncRequest,
         SyncResult, SyncRow, SyncSummary, Synced, UnplacedJob, WATCH_ACTIVE_HARD_CAP,
@@ -1797,6 +1853,7 @@ mod native {
     struct PreparedSubmit {
         request: SubmitRequest,
         prepared: spacedeck::schedule::Prepared,
+        authority_pin: spacedeck::run::RunAuthorityPin,
         names: Vec<String>,
         jobs: Vec<spacedeck::manifest::JobPreview>,
         summary: String,
@@ -1805,6 +1862,7 @@ mod native {
     struct PreparedResume {
         request: ResumeRequest,
         found: spacedeck::schedule::Resumption,
+        coordinated: Option<spacedeck::schedule::CoordinatedResumption>,
         search_expression: String,
         names: Vec<String>,
         jobs: Vec<spacedeck::manifest::JobPreview>,
@@ -2238,6 +2296,32 @@ mod native {
             spacedeck::exec::RunOptions::for_commands(&self.config.defaults)
         }
 
+        /// Refuses an incomplete coordinated-run authority before any host
+        /// probe or target contact.
+        fn coordinated_authority(&self) -> Result<&spacedeck::token::TokenAuthority, OpsError> {
+            let authority = self.config.token_authority.as_ref().ok_or_else(|| {
+                OpsError::refused(
+                    spacedeck::schedule::SubmitError::RunCoordinationRequired.to_string(),
+                )
+            })?;
+            let host = authority
+                .host(self.inventory.hosts())
+                .map_err(|error| OpsError::refused(error.to_string()))?;
+            let Some(state_root) = host.state_root.as_deref() else {
+                return Err(OpsError::refused(format!(
+                    "coordinated-run authority host {} requires an explicitly configured absolute state_root",
+                    host.name
+                )));
+            };
+            if !std::path::Path::new(state_root).is_absolute() {
+                return Err(OpsError::refused(format!(
+                    "coordinated-run authority host {} state_root is not absolute",
+                    host.name
+                )));
+            }
+            Ok(authority)
+        }
+
         /// The deployment's half of a submit's options, as the other faces
         /// build it from the same configuration.
         fn submit_options(
@@ -2254,6 +2338,7 @@ mod native {
                 env_passthrough: self.config.defaults.env_passthrough.clone(),
                 max_tenants: Some(self.config.limits.max_tenants),
                 sampler: Some(std::sync::Arc::clone(&self.sampler)),
+                run_id: None,
             }
         }
 
@@ -2380,6 +2465,7 @@ mod native {
                 hosts,
                 next_step: format!("confirm this {action} in the cockpit to execute"),
                 jobs: None,
+                run_id: None,
                 request,
             })
         }
@@ -2506,6 +2592,7 @@ mod native {
                 hosts: binding.hosts.clone(),
                 next_step: format!("confirm this {} in the cockpit to execute", binding.action),
                 jobs: None,
+                run_id: None,
                 request,
             })
         }
@@ -2565,6 +2652,9 @@ mod native {
 
         fn resume_gate_argv(request: &ResumeRequest, search_expression: &str) -> Vec<String> {
             let mut argv = vec![request.manifest_id.clone()];
+            if let Some(run_id) = &request.run_id {
+                argv.extend(["--run-id".to_owned(), run_id.clone()]);
+            }
             if request.on.is_some() {
                 argv.extend(["--on".to_owned(), search_expression.to_owned()]);
             }
@@ -2608,6 +2698,8 @@ mod native {
                     "kind": "submit",
                     "manifest": source,
                     "manifest_fingerprint": manifest_fingerprint,
+                    "run_id": request.run_id,
+                    "authority_pin": prepared.authority_pin,
                     "content_identity": request.content_identity,
                     "idempotency_token": request.idempotency_token,
                     "on": request.on,
@@ -2647,6 +2739,11 @@ mod native {
                 &serde_json::json!({
                     "kind": "resume",
                     "manifest_id": request.manifest_id,
+                    "run_id": request.run_id,
+                    "authority_pin": prepared
+                        .coordinated
+                        .as_ref()
+                        .map(|resume| &resume.record.authority),
                     "on": request.on,
                     "search_expression": prepared.search_expression,
                     "found_on": prepared.found.found_on,
@@ -2727,10 +2824,14 @@ mod native {
                         vec![spec.profile.clone(), "--on".to_owned(), on],
                     )
                 }
-                WatchSpec::Gang(spec) => (
-                    spec.on.clone(),
-                    vec![spec.gang_id.clone(), "--on".to_owned(), spec.on.clone()],
-                ),
+                WatchSpec::Gang(spec) => {
+                    let mut argv = vec![spec.gang_id.clone()];
+                    if let Some(run_id) = &spec.run_id {
+                        argv.extend(["--run-id".to_owned(), run_id.as_str().to_owned()]);
+                    }
+                    argv.extend(["--on".to_owned(), spec.on.clone()]);
+                    (spec.on.clone(), argv)
+                }
             }
         }
 
@@ -3103,6 +3204,84 @@ mod native {
             Ok(effective)
         }
 
+        async fn prepare_gang_watch(
+            &self,
+            spec: &super::GangWatchSpec,
+            approved_snapshot: Option<&super::GangWatchSnapshot>,
+        ) -> Result<
+            (
+                Vec<Host>,
+                super::GangWatchSpec,
+                super::GangWatchSnapshot,
+                String,
+            ),
+            OpsError,
+        > {
+            let mut spec = spec.clone();
+            let coordinated_requested =
+                spec.run_id.is_some() || self.config.token_authority.is_some();
+            let hosts = if coordinated_requested {
+                self.exec_hosts(&spec.on).map_err(OpsError::refused)?
+            } else {
+                self.resolve_hosts(&spec.on)
+            };
+            if hosts.is_empty() {
+                return Err(OpsError::not_found(format!("{} matched no hosts", spec.on)));
+            }
+            let client = self.job_client();
+            let snapshot = if coordinated_requested {
+                let authority = self.coordinated_authority()?;
+                match spacedeck::ops::snapshot_gang_watch_with_authority(
+                    &client,
+                    authority,
+                    self.inventory.hosts(),
+                    &hosts,
+                    &spec,
+                )
+                .await
+                {
+                    Ok(snapshot) => {
+                        spec.run_id.clone_from(&snapshot.run_id);
+                        snapshot
+                    }
+                    Err(spacedeck::ops::GangWatchError::NoCoordinatedRun { .. })
+                        if spec.run_id.is_none() =>
+                    {
+                        if approved_snapshot.is_some_and(|snapshot| snapshot.run_id.is_some()) {
+                            return Err(OpsError::refused(
+                                "the coordinated gang run from the watch plan no longer exists",
+                            ));
+                        }
+                        spacedeck::ops::snapshot_gang_watch(&client, &hosts, &spec)
+                            .await
+                            .map_err(|error| OpsError::refused(error.to_string()))?
+                    }
+                    Err(error) => return Err(OpsError::refused(error.to_string())),
+                }
+            } else {
+                spacedeck::ops::snapshot_gang_watch(&client, &hosts, &spec)
+                    .await
+                    .map_err(|error| OpsError::refused(error.to_string()))?
+            };
+            if snapshot.manifest_id != spec.gang_id || snapshot.members.is_empty() {
+                return Err(OpsError::refused(
+                    "the gang snapshot does not match the requested operation",
+                ));
+            }
+            if approved_snapshot.is_some_and(|approved| approved != &snapshot) {
+                return Err(OpsError::refused(
+                    "gang membership changed after planning; create a new watch plan",
+                ));
+            }
+            let summary = format!(
+                "watch gang {:?} across {} member(s), policy {:?}",
+                spec.gang_id,
+                snapshot.members.len(),
+                snapshot.policy
+            );
+            Ok((hosts, spec, snapshot, summary))
+        }
+
         async fn prepare_watch(
             &self,
             request: &WatchStartRequest,
@@ -3127,29 +3306,10 @@ mod native {
                     )
                 }
                 WatchSpec::Gang(spec) => {
-                    let hosts = self.resolve_hosts(&spec.on);
-                    if hosts.is_empty() {
-                        return Err(OpsError::not_found(format!("{} matched no hosts", spec.on)));
-                    }
-                    let snapshot = if let Some(snapshot) = request.snapshot.clone() {
-                        if snapshot.manifest_id != spec.gang_id || snapshot.members.is_empty() {
-                            return Err(OpsError::refused(
-                                "the gang snapshot does not match the requested operation",
-                            ));
-                        }
-                        snapshot
-                    } else {
-                        let client = self.job_client();
-                        spacedeck::ops::snapshot_gang_watch(&client, &hosts, spec)
-                            .await
-                            .map_err(|error| OpsError::refused(error.to_string()))?
-                    };
-                    let summary = format!(
-                        "watch gang {:?} across {} member(s), policy {:?}",
-                        spec.gang_id,
-                        snapshot.members.len(),
-                        snapshot.policy
-                    );
+                    let (hosts, spec, snapshot, summary) = self
+                        .prepare_gang_watch(spec, request.snapshot.as_ref())
+                        .await?;
+                    effective_request.spec = WatchSpec::Gang(spec);
                     (hosts, None, Some(snapshot), summary)
                 }
             };
@@ -3194,6 +3354,11 @@ mod native {
                 },
                 request.clone(),
             )?;
+            let mut plan = plan;
+            plan.run_id = snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.run_id.as_ref())
+                .map(|run_id| run_id.as_str().to_owned());
             self.watch_plans
                 .lock()
                 .map_err(|_| OpsError::new(OpsErrorKind::Other, "watch plan lock poisoned"))?
@@ -3409,6 +3574,12 @@ mod native {
             &self,
             request: &SubmitRequest,
         ) -> Result<PreparedSubmit, OpsError> {
+            let authority = self.coordinated_authority()?;
+            let authority_pin = self
+                .job_client()
+                .measure_run_authority_pin(Some(authority), self.inventory.hosts())
+                .await
+                .map_err(|error| OpsError::refused(error.to_string()))?;
             let (text, identity) = self
                 .read_manifest(&request.manifest, request.content_identity.as_deref())
                 .await?;
@@ -3444,6 +3615,7 @@ mod native {
             Ok(PreparedSubmit {
                 request: canonical,
                 prepared,
+                authority_pin,
                 names,
                 jobs,
                 summary,
@@ -3452,8 +3624,17 @@ mod native {
 
         fn plan_submit(
             &self,
-            prepared: PreparedSubmit,
+            mut prepared: PreparedSubmit,
         ) -> Result<Gated<SubmitAnswer, SubmitRequest>, OpsError> {
+            let options = self.submit_options(
+                Some(prepared.request.idempotency_token.clone()),
+                prepared.request.drain,
+            );
+            let submission =
+                spacedeck::schedule::PreparedSubmission::Matrix(prepared.prepared.clone());
+            let run_id = spacedeck::schedule::submission_run_id(&submission, &options)
+                .map_err(|error| OpsError::refused(error.to_string()))?;
+            prepared.request.run_id = Some(run_id.as_str().to_owned());
             let payload = self.submit_approval_payload(&prepared.request, &prepared)?;
             let PreparedSubmit {
                 request,
@@ -3461,6 +3642,7 @@ mod native {
                 names,
                 jobs,
                 summary,
+                ..
             } = prepared;
             self.record(
                 &spacedeck::audit::AuditEntry::new(spacedeck::audit::Face::Tui, "submit")
@@ -3482,42 +3664,98 @@ mod native {
                 },
                 request,
             )?;
+            plan.run_id = plan.request.run_id.clone();
             plan.jobs = Some(jobs);
             Ok(Gated::Plan(plan))
+        }
+
+        async fn authorize_submit(
+            &self,
+            prepared: &PreparedSubmit,
+        ) -> Result<
+            (
+                spacedeck::schedule::SubmitOptions,
+                spacedeck::token::TokenAuthority,
+            ),
+            OpsError,
+        > {
+            let request = &prepared.request;
+            let token = request.plan_token.as_deref();
+            if request.run_id.is_some() && token.is_none() {
+                return Err(OpsError::refused(
+                    "a submit run ID is accepted only while confirming its plan",
+                ));
+            }
+            if token.is_some() && request.run_id.is_none() {
+                return Err(OpsError::refused(
+                    "the coordinated run ID from the submit plan is required for confirmation",
+                ));
+            }
+            let selected_run_id = request
+                .run_id
+                .as_deref()
+                .map(|value| {
+                    spacedeck::run::RunId::parse(value.to_owned())
+                        .map_err(|error| OpsError::refused(error.to_string()))
+                })
+                .transpose()?;
+            let authority = self.coordinated_authority()?;
+            if token.is_some() {
+                let current_pin = self
+                    .job_client()
+                    .measure_run_authority_pin(Some(authority), self.inventory.hosts())
+                    .await
+                    .map_err(|error| OpsError::refused(error.to_string()))?;
+                if current_pin != prepared.authority_pin {
+                    return Err(OpsError::refused(
+                        "the coordinated-run authority changed after the submit plan; create a new plan",
+                    ));
+                }
+            }
+            let mut options =
+                self.submit_options(Some(request.idempotency_token.clone()), request.drain);
+            options.run_id.clone_from(&selected_run_id);
+            let submission =
+                spacedeck::schedule::PreparedSubmission::Matrix(prepared.prepared.clone());
+            let expected_run_id = spacedeck::schedule::submission_run_id(&submission, &options)
+                .map_err(|error| OpsError::refused(error.to_string()))?;
+            if selected_run_id
+                .as_ref()
+                .is_some_and(|selected| selected != &expected_run_id)
+            {
+                return Err(OpsError::refused(
+                    "the coordinated run ID changed after the submit plan; create a new plan",
+                ));
+            }
+            options.run_id = Some(expected_run_id.clone());
+            if let Some(token) = token {
+                let mut canonical_request = request.clone();
+                canonical_request.run_id = Some(expected_run_id.as_str().to_owned());
+                let payload = self.submit_approval_payload(&canonical_request, prepared)?;
+                let binding = NativePlanBinding {
+                    action: "submit".to_owned(),
+                    summary: "native submit confirmation".to_owned(),
+                    on: prepared.prepared.expression.clone(),
+                    argv: Self::submit_gate_argv(
+                        request,
+                        &prepared.prepared.manifest.manifest.name,
+                    ),
+                    hosts: prepared.names.clone(),
+                    payload,
+                };
+                self.consume_bound_plan(token, &binding)?;
+            }
+            Ok((options, authority.clone()))
         }
 
         async fn execute_submit(
             &self,
             prepared: PreparedSubmit,
         ) -> Result<Gated<SubmitAnswer, SubmitRequest>, OpsError> {
-            let token = prepared.request.plan_token.clone();
-            let payload = token
-                .as_deref()
-                .map(|_| self.submit_approval_payload(&prepared.request, &prepared))
-                .transpose()?;
+            let (options, authority) = self.authorize_submit(&prepared).await?;
             let PreparedSubmit {
-                request,
-                prepared,
-                names,
-                ..
+                prepared, names, ..
             } = prepared;
-            if let (Some(token), Some(payload)) = (token.as_deref(), payload) {
-                let on = prepared.expression.clone();
-                let argv = Self::submit_gate_argv(&request, &prepared.manifest.manifest.name);
-                self.consume_bound_plan(
-                    token,
-                    &NativePlanBinding {
-                        action: "submit".to_owned(),
-                        summary: "native submit confirmation".to_owned(),
-                        on,
-                        argv,
-                        hosts: names.clone(),
-                        payload,
-                    },
-                )?;
-            }
-            let options =
-                self.submit_options(Some(request.idempotency_token.clone()), request.drain);
             let recorder =
                 spacedeck::schedule::Recorder::for_manifest(&prepared.manifest.manifest.name)
                     .with_ledger(self.ledger.clone())
@@ -3527,31 +3765,17 @@ mod native {
             // pinned authority, as the CLI and the server claim it;
             // without one configured, a token is refused rather than swept
             // across whatever the inventory holds today.
-            let submitted = match self.config.token_authority.clone() {
-                Some(authority) => {
-                    let client =
-                        JobClient::with_authority(self.transport.as_ref(), authority.clone());
-                    spacedeck::schedule::submit_manifest_with_authority(
-                        &client,
-                        &prepared,
-                        &options,
-                        &authority,
-                        &self.hosts,
-                        &recorder,
-                    )
-                    .await
-                }
-                None if !request.idempotency_token.is_empty() => {
-                    return Err(OpsError::refused(
-                        spacedeck::jobs::JobClientError::TokenAuthorityRequired.to_string(),
-                    ));
-                }
-                None => {
-                    let client = self.job_client();
-                    spacedeck::schedule::submit_manifest(&client, &prepared, &options, &recorder)
-                        .await
-                }
-            }
+            let authority = authority.clone();
+            let client = JobClient::with_authority(self.transport.as_ref(), authority.clone());
+            let submitted = spacedeck::schedule::submit_prepared_with_run_authority(
+                &client,
+                &spacedeck::schedule::PreparedSubmission::Matrix(prepared.clone()),
+                &options,
+                &authority,
+                &self.hosts,
+                &recorder,
+            )
+            .await
             .map_err(|e| e.to_string())?;
             self.record(
                 &spacedeck::audit::AuditEntry::new(spacedeck::audit::Face::Tui, "submit")
@@ -3559,25 +3783,31 @@ mod native {
                     .hosts(names)
                     .argv([prepared.manifest.manifest.name.clone()]),
             );
-            Ok(Gated::Completed(Self::submit_answer(&prepared, submitted)))
+            Ok(Gated::Completed(Self::submit_answer(
+                &prepared,
+                &submitted.run_id,
+                submitted.outcome,
+            )?))
         }
 
         fn submit_answer(
             prepared: &spacedeck::schedule::Prepared,
-            submitted: spacedeck::schedule::Submitted,
-        ) -> SubmitAnswer {
+            run_id: &spacedeck::run::RunId,
+            submitted: spacedeck::schedule::SubmittedSubmission,
+        ) -> Result<SubmitAnswer, OpsError> {
             match submitted {
-                spacedeck::schedule::Submitted::AlreadyDone { owner } => {
-                    SubmitAnswer::Already(AlreadySubmitted {
+                spacedeck::schedule::SubmittedSubmission::AlreadyDone { owner } => {
+                    Ok(SubmitAnswer::Already(AlreadySubmitted {
                         schema: "spacedeck/v1".to_owned(),
                         ok: true,
                         idempotent: true,
                         manifest_id: owner,
+                        run_id: Some(run_id.as_str().to_owned()),
                         note: "this idempotency token was already used; nothing was submitted"
                             .to_owned(),
-                    })
+                    }))
                 }
-                spacedeck::schedule::Submitted::Placed(placed) => {
+                spacedeck::schedule::SubmittedSubmission::Matrix(placed) => {
                     let report = placed.report;
                     let finished = report
                         .finished
@@ -3606,17 +3836,21 @@ mod native {
                             reason: reason.clone(),
                         })
                         .collect();
-                    SubmitAnswer::Placed(Submitted {
+                    Ok(SubmitAnswer::Placed(Submitted {
                         schema: "spacedeck/v1".to_owned(),
                         ok: report.failed() == 0 && report.unplaced.is_empty(),
                         manifest_id: prepared.manifest.manifest.name.clone(),
+                        run_id: Some(run_id.as_str().to_owned()),
                         total: prepared.planned.len(),
                         finished,
                         running,
                         unplaced,
                         note: "watch the Jobs tab for live status".to_owned(),
-                    })
+                    }))
                 }
+                spacedeck::schedule::SubmittedSubmission::Gang(_) => Err(OpsError::refused(
+                    "the matrix submit adapter received a coordinated gang outcome",
+                )),
             }
         }
 
@@ -3624,30 +3858,26 @@ mod native {
             &self,
             request: &ResumeRequest,
         ) -> Result<PreparedResume, OpsError> {
+            let authority = self.coordinated_authority()?;
             let client = self.job_client();
             let search_expression = request.on.as_deref().unwrap_or("@all");
-            let mut search = self.exec_hosts(search_expression)?;
-            // A stable token authority may hold the only manifest copy even
-            // when the original submit was narrowed, so it joins the search as
-            // it does for the CLI's `resume`.
-            if let Some(authority) = self
-                .config
-                .token_authority
-                .as_ref()
-                .and_then(|authority| authority.host(self.inventory.hosts()).ok())
-                && !search.iter().any(|host| host.name == authority.name)
-            {
-                search.push(authority.clone());
-            }
-            // An explicit `on` is the narrowing of the manifest core loads, as
-            // the CLI's `--on` and MCP's `hosts` are: it intersects
-            // each remaining job's own host set and never replaces it, and a
-            // host it leaves out that does not answer is named rather than
-            // refused.
-            let found = spacedeck::schedule::find_resumption(
+            // The coordinated finder resolves selection from the pinned
+            // authority, then applies this expression only as placement
+            // narrowing while preserving the original observation set.
+            let requested_run_id = request
+                .run_id
+                .as_deref()
+                .map(|value| {
+                    spacedeck::run::RunId::parse(value.to_owned())
+                        .map_err(|error| OpsError::refused(error.to_string()))
+                })
+                .transpose()?;
+            let coordinated = spacedeck::schedule::find_coordinated_resumption(
                 &client,
-                &search,
+                authority,
+                self.inventory.hosts(),
                 &request.manifest_id,
+                requested_run_id.as_ref(),
                 None,
                 &self.config.limits,
                 &|expression| self.exec_hosts(expression),
@@ -3656,6 +3886,9 @@ mod native {
             )
             .await
             .map_err(|error| resume_error(&error))?;
+            let mut canonical_request = request.clone();
+            canonical_request.run_id = Some(coordinated.run_id.as_str().to_owned());
+            let found = coordinated.inner.clone();
             let names: Vec<String> = found.hosts.iter().map(|host| host.name.clone()).collect();
             let mut summary = format!(
                 "resume manifest {:?}: {} of {} job(s) left, placed among {} candidate host(s) ({})",
@@ -3691,8 +3924,9 @@ mod native {
                 }
             }
             Ok(PreparedResume {
-                request: request.clone(),
+                request: canonical_request,
                 found,
+                coordinated: Some(coordinated),
                 search_expression: search_expression.to_owned(),
                 names,
                 jobs,
@@ -3733,7 +3967,48 @@ mod native {
                 request,
             )?;
             plan.jobs = Some(jobs);
+            plan.run_id = plan.request.run_id.clone();
             Ok(Gated::Plan(plan))
+        }
+
+        fn resumed_answer(
+            request: &ResumeRequest,
+            found: spacedeck::schedule::Resumption,
+            run_id: &spacedeck::run::RunId,
+            report: &spacedeck::schedule::DrainReport,
+        ) -> Resumed {
+            let running = report
+                .running
+                .iter()
+                .map(|job| RunningJob {
+                    job_id: job.id.to_string(),
+                    host: job.host.clone(),
+                    tag: job.tag.clone(),
+                })
+                .collect();
+            let unplaced = report
+                .unplaced
+                .iter()
+                .map(|(index, reason)| UnplacedJob {
+                    index: *index,
+                    reason: reason.clone(),
+                })
+                .collect();
+            Resumed {
+                schema: "spacedeck/v1".to_owned(),
+                ok: report.unplaced.is_empty(),
+                manifest_id: request.manifest_id.clone(),
+                run_id: Some(run_id.as_str().to_owned()),
+                found_on: found.found_on,
+                total: found.planned.len(),
+                already_placed: found.existing.len(),
+                remaining: found.remaining.len(),
+                running,
+                unplaced,
+                note: "what fitted now was placed; call resume again for the rest".to_owned(),
+                unread_excluded: found.unread_excluded,
+                liveness_errors: resume_liveness_errors(&found.liveness_errors),
+            }
         }
 
         async fn execute_resume(
@@ -3748,6 +4023,7 @@ mod native {
             let PreparedResume {
                 request,
                 found,
+                coordinated,
                 search_expression,
                 names,
                 ..
@@ -3771,6 +4047,7 @@ mod native {
                     schema: "spacedeck/v1".to_owned(),
                     ok: true,
                     manifest_id: request.manifest_id.clone(),
+                    run_id: request.run_id.clone(),
                     found_on: found.found_on.clone(),
                     total: found.planned.len(),
                     already_placed: found.existing.len(),
@@ -3780,54 +4057,36 @@ mod native {
                     liveness_errors: resume_liveness_errors(&found.liveness_errors),
                 })));
             }
+            let coordinated = coordinated.ok_or_else(|| {
+                OpsError::refused("coordinated resume selection was lost before placement")
+            })?;
+            let authority = self.coordinated_authority()?.clone();
             let client = self.job_client();
-            let report = spacedeck::schedule::resume_manifest(
+            let mut options = self.submit_options(None, false);
+            options.run_id = Some(coordinated.run_id.clone());
+            let drained = spacedeck::schedule::resume_coordinated_manifest(
                 &client,
-                &found,
-                &self.submit_options(None, false),
+                &coordinated,
+                &options,
+                &authority,
+                self.inventory.hosts(),
                 &spacedeck::schedule::Recorder::for_manifest(&found.manifest.manifest.name)
                     .with_ledger(self.ledger.clone())
                     .with_job_done(self.config.hooks.job_done.clone()),
             )
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|error| coordinated_resume_ops_error(&error))?;
+            let run_id = drained.run_id;
+            let report = drained.report;
             self.record(
                 &spacedeck::audit::AuditEntry::new(spacedeck::audit::Face::Tui, "resume")
                     .on(&found.manifest.manifest.on)
                     .hosts(names)
                     .argv([request.manifest_id.clone()]),
             );
-            let running = report
-                .running
-                .iter()
-                .map(|job| RunningJob {
-                    job_id: job.id.to_string(),
-                    host: job.host.clone(),
-                    tag: job.tag.clone(),
-                })
-                .collect();
-            let unplaced = report
-                .unplaced
-                .iter()
-                .map(|(index, reason)| UnplacedJob {
-                    index: *index,
-                    reason: reason.clone(),
-                })
-                .collect();
-            Ok(Gated::Completed(ResumeAnswer::Placed(Resumed {
-                schema: "spacedeck/v1".to_owned(),
-                ok: report.unplaced.is_empty(),
-                manifest_id: request.manifest_id.clone(),
-                found_on: found.found_on,
-                total: found.planned.len(),
-                already_placed: found.existing.len(),
-                remaining: found.remaining.len(),
-                running,
-                unplaced,
-                note: "what fitted now was placed; call resume again for the rest".to_owned(),
-                unread_excluded: found.unread_excluded,
-                liveness_errors: resume_liveness_errors(&found.liveness_errors),
-            })))
+            Ok(Gated::Completed(ResumeAnswer::Placed(
+                Self::resumed_answer(&request, found, &run_id, &report),
+            )))
         }
     }
 
@@ -4018,6 +4277,35 @@ mod native {
     /// beside itself. The message says so, so the person reads "nothing was
     /// started" rather than a bare transport error.
     fn resume_error(error: &spacedeck::schedule::ResumeError) -> OpsError {
+        match error {
+            spacedeck::schedule::ResumeError::AmbiguousRuns { name, run_ids } => {
+                let candidates = run_ids
+                    .iter()
+                    .map(spacedeck::run::RunId::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return OpsError::refused(format!(
+                    "ambiguous coordinated runs for {name:?}; select with `resume {name} --run-id ID`; candidate IDs: {candidates}"
+                ));
+            }
+            spacedeck::schedule::ResumeError::UnknownRun { name, run_id } => {
+                return OpsError::refused(format!(
+                    "coordinated run {run_id} for manifest {name:?} does not exist; no name-only fallback was attempted"
+                ));
+            }
+            spacedeck::schedule::ResumeError::LegacyPlacementRefused { name } => {
+                return OpsError::refused(format!(
+                    "manifest {name:?} has no coordinated run record; legacy state is inspection-only and cannot authorize placement"
+                ));
+            }
+            spacedeck::schedule::ResumeError::Client(source) => {
+                let mut out = OpsError::from(source.clone());
+                out.message =
+                    format!("resume refused before placement; nothing was started twice: {source}");
+                return out;
+            }
+            _ => {}
+        }
         let spacedeck::schedule::ResumeError::Unreachable {
             name,
             hosts,
@@ -4044,6 +4332,20 @@ mod native {
             out = out.on_host(host);
         }
         out
+    }
+
+    fn coordinated_resume_ops_error(
+        error: &spacedeck::schedule::CoordinatedResumeError,
+    ) -> OpsError {
+        match error {
+            spacedeck::schedule::CoordinatedResumeError::Client(source) => {
+                OpsError::from(source.clone())
+            }
+            spacedeck::schedule::CoordinatedResumeError::Identity { .. }
+            | spacedeck::schedule::CoordinatedResumeError::CapIncrease { .. } => {
+                OpsError::refused(error.to_string())
+            }
+        }
     }
 
     /// A listing no host answered, as the failure it is.
@@ -4110,6 +4412,14 @@ mod native {
 
         fn jobs(&self, all: bool) -> OpsFuture<'_, Result<Listing<JobRow>, OpsError>> {
             Box::pin(async move {
+                self.jobs_with_diagnostics(all)
+                    .await
+                    .map(|listing| listing.listing)
+            })
+        }
+
+        fn jobs_with_diagnostics(&self, all: bool) -> OpsFuture<'_, Result<JobListing, OpsError>> {
+            Box::pin(async move {
                 let client = self.job_client();
                 let scope = if all {
                     spacedeck::launch::PollScope::All
@@ -4123,12 +4433,14 @@ mod native {
                 // against a 0.15 s baseline. An unreachable host still
                 // contributes nothing rather than failing the whole view, and
                 // is still counted, so the gap is announced rather than hidden.
-                let listing = spacedeck::listing::list_jobs(
+                let listing = spacedeck::listing::list_jobs_with_run_authority(
                     &client,
                     &self.hosts,
                     scope,
                     self.read_concurrency(),
                     spacedeck::listing::Retention::Days(self.config.defaults.job_retention_days),
+                    self.config.token_authority.as_ref(),
+                    self.inventory.hosts(),
                 )
                 .await;
                 if let Some(error) =
@@ -4152,6 +4464,7 @@ mod native {
                     .into_iter()
                     .map(|row| JobRow {
                         id: row.job_id.to_string(),
+                        run_id: row.run_id.map(|run_id| run_id.to_string()),
                         host: row.host,
                         tag: row.tag,
                         manifest: row.manifest_id,
@@ -4160,9 +4473,12 @@ mod native {
                         liveness_error: row.liveness_error,
                     })
                     .collect();
-                Ok(Listing {
-                    rows,
-                    unreachable: listing.unreachable,
+                Ok(JobListing {
+                    listing: Listing {
+                        rows,
+                        unreachable: listing.unreachable,
+                    },
+                    retention_warnings: listing.prune_failed,
                 })
             })
         }
@@ -4607,6 +4923,7 @@ mod native {
                 extra.extend(meta.axes.iter().map(|(k, v)| (k.clone(), v.clone())));
                 Ok(JobDetail {
                     id: job.to_owned(),
+                    run_id: meta.run_id.as_ref().map(ToString::to_string),
                     host: host.name.clone(),
                     status: status
                         .as_ref()
@@ -5258,16 +5575,31 @@ mod native {
             request: &'a SubmitRequest,
         ) -> OpsFuture<'a, Result<Gated<SubmitAnswer, SubmitRequest>, OpsError>> {
             Box::pin(async move {
+                if self.config.token_authority.is_none() {
+                    return Err(OpsError::refused(
+                        spacedeck::schedule::SubmitError::RunCoordinationRequired.to_string(),
+                    ));
+                }
                 if request.plan_only && request.plan_token.is_some() {
                     return Err(OpsError::refused(
                         "a submit plan request cannot also consume a plan token",
+                    ));
+                }
+                if request.run_id.is_some() && request.plan_token.is_none() {
+                    return Err(OpsError::refused(
+                        "a submit run ID is accepted only while confirming its plan",
+                    ));
+                }
+                if request.plan_token.is_some() && request.run_id.is_none() {
+                    return Err(OpsError::refused(
+                        "the coordinated run ID from the submit plan is required for confirmation",
                     ));
                 }
                 let prepared = self.prepare_submit(request).await?;
                 if request.plan_only {
                     self.plan_submit(prepared)
                 } else {
-                    self.execute_submit(prepared).await
+                    Box::pin(self.execute_submit(prepared)).await
                 }
             })
         }
@@ -5451,11 +5783,98 @@ mod native {
             CancelRequest, CancelSummary, CancelUnreachable, Cancelled, CancelledJob, Inventory,
             JobHostCache, MAX_JOB_HOST_CACHE_ENTRIES, NativeOps, NativePlanBinding, NativeWatch,
             NativeWatchStatus, NativeWatchWorker, PreparedResume, PreparedSync, ResumeRequest,
-            SubmitRequest, SyncRequest,
+            SubmitRequest, SyncRequest, coordinated_resume_ops_error, resume_error,
         };
         use crate::FleetOps;
         use spacedeck::ssh::SshConfigFile;
         use spacedeck::ssh::SshTransport;
+
+        #[test]
+        fn ambiguous_resume_diagnostic_keeps_every_run_selector() {
+            let run_ids = [
+                spacedeck::run::RunId::parse("0".repeat(64)).expect("first run ID"),
+                spacedeck::run::RunId::parse("1".repeat(64)).expect("second run ID"),
+                spacedeck::run::RunId::parse("2".repeat(64)).expect("third run ID"),
+            ];
+            let error = resume_error(&spacedeck::schedule::ResumeError::AmbiguousRuns {
+                name: "manifest".to_owned(),
+                run_ids: run_ids.to_vec(),
+            });
+
+            assert_eq!(error.kind, super::super::OpsErrorKind::Refused);
+            assert!(error.message.contains("resume manifest --run-id ID"));
+            for run_id in run_ids {
+                assert!(error.message.contains(run_id.as_str()), "{error}");
+            }
+        }
+
+        #[test]
+        fn resume_candidate_identity_transport_refuses_with_host_context() {
+            // Coordinated resume validates each immutable candidate identity
+            // before it scans retained jobs. An unavailable candidate reaches
+            // this typed Client variant, rather than the legacy Unreachable
+            // aggregate, and must still be shown as a transport refusal.
+            let error = spacedeck::schedule::ResumeError::Client(
+                spacedeck::jobs::JobClientError::Transport(
+                    spacedeck::transport::TransportError::Unreachable {
+                        host: "edge".to_owned(),
+                        message: "connection refused".to_owned(),
+                    },
+                ),
+            );
+            let error = resume_error(&error);
+
+            assert_eq!(error.kind, super::super::OpsErrorKind::Transport, "{error}");
+            assert_eq!(error.host.as_deref(), Some("edge"), "{error}");
+            assert!(error.message.contains("resume"), "{error}");
+            assert!(
+                error.message.contains("nothing was started twice"),
+                "{error}"
+            );
+        }
+
+        #[test]
+        fn coordinated_resume_client_transport_keeps_typed_context() {
+            let error = spacedeck::schedule::CoordinatedResumeError::Client(
+                spacedeck::jobs::JobClientError::Transport(
+                    spacedeck::transport::TransportError::Unreachable {
+                        host: "edge".to_owned(),
+                        message: "connection refused".to_owned(),
+                    },
+                ),
+            );
+            let error = coordinated_resume_ops_error(&error);
+
+            assert_eq!(error.kind, super::super::OpsErrorKind::Transport, "{error}");
+            assert_eq!(error.host.as_deref(), Some("edge"), "{error}");
+            assert!(error.retryable, "{error}");
+            assert!(error.message.contains("could not reach edge"), "{error}");
+        }
+
+        #[test]
+        fn coordinated_resume_identity_and_cap_errors_are_refusals() {
+            let run_id = spacedeck::run::RunId::parse("0".repeat(64)).unwrap();
+            let errors = [
+                spacedeck::schedule::CoordinatedResumeError::Identity {
+                    manifest_id: "m".to_owned(),
+                    run_id: run_id.clone(),
+                    detail: "snapshot changed".to_owned(),
+                },
+                spacedeck::schedule::CoordinatedResumeError::CapIncrease {
+                    run_id,
+                    persisted: 2,
+                    requested: 3,
+                },
+            ];
+
+            for source in errors {
+                let expected_message = source.to_string();
+                let error = coordinated_resume_ops_error(&source);
+                assert_eq!(error.kind, super::super::OpsErrorKind::Refused, "{error}");
+                assert!(!error.retryable, "{error}");
+                assert_eq!(error.message, expected_message);
+            }
+        }
 
         fn scratch_config(label: &str) -> std::path::PathBuf {
             use std::sync::atomic::{AtomicUsize, Ordering};
@@ -5576,6 +5995,14 @@ command = ["true"]
             label: &str,
             transport: SshTransport,
         ) -> (NativeOps, std::path::PathBuf) {
+            native_plan_ops_configured(label, transport, false)
+        }
+
+        fn native_plan_ops_configured(
+            label: &str,
+            transport: SshTransport,
+            coordinated: bool,
+        ) -> (NativeOps, std::path::PathBuf) {
             use std::sync::atomic::{AtomicUsize, Ordering};
 
             static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -5585,7 +6012,40 @@ command = ["true"]
                 std::process::id()
             ));
             let _ = std::fs::remove_dir_all(&state);
-            let (mut config, inventory) = Inventory::from_toml("[hosts.edge]\n").unwrap();
+            let inventory_text = if coordinated {
+                std::fs::create_dir(&state).expect("create private native plan root");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700))
+                        .expect("secure private native plan root");
+                }
+                let machine_id: String = ["/etc/machine-id", "/var/lib/dbus/machine-id"]
+                    .into_iter()
+                    .find_map(|path| std::fs::read_to_string(path).ok())
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or_else(|| {
+                        std::process::Command::new("uname")
+                            .arg("-n")
+                            .output()
+                            .expect("read local authority machine identity")
+                            .stdout
+                            .into_iter()
+                            .take_while(|byte| !byte.is_ascii_whitespace())
+                            .map(char::from)
+                            .collect()
+                    });
+                format!(
+                    "[hosts.edge]\nlocal = true\nstate_root = {:?}\n\
+                     \n[token_authority]\nlocator = \"edge\"\nmachine_id = {machine_id:?}\n\
+                     namespace = \"tui-native-plan\"\n",
+                    state.to_string_lossy()
+                )
+            } else {
+                "[hosts.edge]\n".to_owned()
+            };
+            let (mut config, inventory) = Inventory::from_toml(&inventory_text).unwrap();
             config.sync.insert(
                 "push".to_owned(),
                 spacedeck::sync::SyncProfile::copy("edge", vec!["/tmp".to_owned()], "/tmp"),
@@ -5833,35 +6293,24 @@ command = ["true"]
         }
 
         #[tokio::test]
-        async fn native_resume_with_an_unreachable_host_refuses_and_names_it() {
+        async fn native_resume_without_authority_refuses_before_transport() {
             let (ops, state) =
-                native_plan_ops_with_transport("resume-unreachable", refusing_transport());
-            let mut request = ResumeRequest::new("native-plan");
-            request.plan_only = true;
+                native_plan_ops_with_transport("resume-authority-required", refusing_transport());
+            let request = ResumeRequest::new("native-plan");
             let error = ops
                 .resume(&request)
                 .await
-                .expect_err("a resume that could not read every host must refuse");
-            assert_eq!(error.kind, super::super::OpsErrorKind::Transport, "{error}");
-            assert_eq!(error.host.as_deref(), Some("edge"), "{error}");
-            assert!(error.message.contains("refused"), "{error}");
-            assert!(error.message.contains("(edge)"), "{error}");
+                .expect_err("coordinated resume must require its configured authority");
+            assert_eq!(error.kind, super::super::OpsErrorKind::Refused, "{error}");
             assert!(
-                error.message.contains("nothing was started twice"),
+                error.message.contains("coordinated-run authority"),
                 "{error}"
             );
-            // The cockpit has no host-set field for resume, so the advice
-            // names the lever that exists.
-            assert!(error.message.contains("--on <set>"), "{error}");
-            // A narrowed request whose search itself cannot answer still
-            // refuses rather than reading the fleet as empty.
-            request.on = Some("edge".to_owned());
-            let error = ops
-                .resume(&request)
-                .await
-                .expect_err("a narrowed resume that could not read its host must refuse");
-            assert_eq!(error.kind, super::super::OpsErrorKind::Transport, "{error}");
-            assert_eq!(error.host.as_deref(), Some("edge"), "{error}");
+            assert_eq!(
+                ops.transport.ssh().connections_opened(),
+                0,
+                "missing authority must refuse before contacting a target"
+            );
             let _ = std::fs::remove_dir_all(state);
         }
 
@@ -5996,10 +6445,71 @@ command = ["true"]
         }
 
         fn native_plan_ops(label: &str) -> (NativeOps, std::path::PathBuf) {
-            native_plan_ops_with_transport(
+            native_plan_ops_configured(
                 label,
                 SshTransport::new(SshConfigFile::default(), "nobody".to_owned()),
+                true,
             )
+        }
+
+        fn native_plan_ops_with_local_authority(
+            label: &str,
+            transport: SshTransport,
+        ) -> (NativeOps, std::path::PathBuf) {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let suffix = NEXT.fetch_add(1, Ordering::Relaxed);
+            let state = std::env::temp_dir().join(format!(
+                "spacedeck-tui-native-plan-local-auth-{}-{label}-{suffix}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&state);
+            std::fs::create_dir(&state).expect("create private native plan root");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700))
+                    .expect("secure private native plan root");
+            }
+            let authority_root = state.join("authority-state");
+            std::fs::create_dir(&authority_root).expect("create private authority state root");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&authority_root, std::fs::Permissions::from_mode(0o700))
+                    .expect("secure private authority state root");
+            }
+            let machine_id: String = ["/etc/machine-id", "/var/lib/dbus/machine-id"]
+                .into_iter()
+                .find_map(|path| std::fs::read_to_string(path).ok())
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| {
+                    std::process::Command::new("uname")
+                        .arg("-n")
+                        .output()
+                        .expect("read local authority machine identity")
+                        .stdout
+                        .into_iter()
+                        .take_while(|byte| !byte.is_ascii_whitespace())
+                        .map(char::from)
+                        .collect()
+                });
+            // Keep the inventory address equal to the SSH alias below; the
+            // ephemeral port is selected by this alias in SshConfigFile.
+            let inventory_text = format!(
+                "[hosts.edge]\naddr = \"edge\"\n\
+                 [hosts.authority]\nlocal = true\nstate_root = {:?}\n\
+                 \n[token_authority]\nlocator = \"authority\"\nmachine_id = {machine_id:?}\n\
+                 namespace = \"tui-native-plan-local-auth\"\n",
+                authority_root.to_string_lossy()
+            );
+            let (config, inventory) = Inventory::from_toml(&inventory_text).unwrap();
+            let mut ops = NativeOps::new_with_ledger(config, inventory, transport, None).unwrap();
+            ops.plans = Some(spacedeck::plan::PlanStore::at(state.join("plans")));
+            ops.audit = None;
+            (ops, state)
         }
 
         #[tokio::test]
@@ -6073,7 +6583,10 @@ command = ["true"]
         /// build.
         #[tokio::test]
         async fn a_wake_plan_for_a_host_without_a_mac_is_refused_before_confirmation() {
-            let (ops, state) = native_plan_ops("wake-no-mac");
+            let (ops, state) = native_plan_ops_with_local_authority(
+                "wake-no-mac",
+                SshTransport::new(SshConfigFile::default(), "nobody".to_owned()),
+            );
             let mut request = crate::ops::WakeRequest::new("edge");
             request.plan_only = true;
             let error = ops.wake(&request).await.unwrap_err();
@@ -6123,9 +6636,15 @@ command = ["true"]
             let store = ops.plans.clone().unwrap();
             let opened = ops.transport.ssh().connections_opened();
 
-            let submit_plan = expired_plan(&store, "submit");
             let mut submit = SubmitRequest::text(PLAN_MANIFEST, "");
-            submit.plan_token = Some(submit_plan.token);
+            submit.plan_only = true;
+            let plan = match ops.submit(&submit).await.unwrap() {
+                super::super::Gated::Plan(plan) => plan,
+                super::super::Gated::Completed(_) => panic!("plan-only submit executed"),
+            };
+            submit = plan.request;
+            submit.plan_only = false;
+            submit.plan_token = Some(expired_plan(&store, "submit").token);
             let error = ops.submit(&submit).await.unwrap_err();
             assert_eq!(error.kind, super::super::OpsErrorKind::Refused);
             assert!(error.message.contains("expired"), "{error}");
@@ -6147,6 +6666,7 @@ command = ["true"]
             let prepared = PreparedResume {
                 request: ResumeRequest {
                     manifest_id: "native-plan".to_owned(),
+                    run_id: None,
                     on: None,
                     plan_only: false,
                     plan_token: Some(resume_plan.token),
@@ -6159,10 +6679,12 @@ command = ["true"]
                     liveness_errors: std::collections::BTreeMap::new(),
                     remaining: Vec::new(),
                     hosts: ops.hosts.clone(),
+                    observation_hosts: ops.hosts.clone(),
                     host_sets: std::collections::BTreeMap::new(),
                     max_parallel: 1,
                     unread_excluded: Vec::new(),
                 },
+                coordinated: None,
                 search_expression: "edge".to_owned(),
                 names: vec!["edge".to_owned()],
                 jobs: Vec::new(),
@@ -6250,7 +6772,7 @@ command = ["true"]
             )
             .with_connect_timeout(Duration::from_millis(50))
             .with_handshake_timeout(Duration::from_millis(50));
-            let (ops, state) = native_plan_ops_with_transport("duplicate", transport);
+            let (ops, state) = native_plan_ops_with_local_authority("duplicate", transport);
 
             let mut request = SubmitRequest::text(PLAN_MANIFEST, "");
             request.plan_only = true;
@@ -6266,7 +6788,7 @@ command = ["true"]
             let first = ops.submit(&confirmation).await;
             assert!(
                 first.is_err(),
-                "the fake SSH endpoint cannot execute a submit"
+                "the fake SSH endpoint cannot execute a submit: {first:?}"
             );
             tokio::time::timeout(Duration::from_secs(1), async {
                 while accepted.load(Ordering::SeqCst) == 0 {
@@ -6274,7 +6796,15 @@ command = ["true"]
                 }
             })
             .await
-            .expect("the first confirmation should reach the fake endpoint");
+            .unwrap_or_else(|_| {
+                panic!(
+                    "the first confirmation should reach the fake endpoint: {}",
+                    first
+                        .as_ref()
+                        .err()
+                        .map_or_else(String::new, ToString::to_string)
+                )
+            });
             let started = accepted.load(Ordering::SeqCst);
             let second = ops.submit(&confirmation).await.unwrap_err();
             assert_eq!(second.kind, super::super::OpsErrorKind::Refused);
@@ -6291,18 +6821,20 @@ command = ["true"]
 
         #[tokio::test]
         async fn a_native_tokened_submit_without_an_authority_is_refused_before_transport() {
-            let (ops, state) = native_plan_ops("token-authority-required");
+            let (ops, state) = native_plan_ops_with_transport(
+                "token-authority-required",
+                SshTransport::new(SshConfigFile::default(), "nobody".to_owned()),
+            );
             assert!(ops.config.token_authority.is_none());
             let request = SubmitRequest::text(PLAN_MANIFEST, "tokened-without-authority");
             let error = ops.submit(&request).await.unwrap_err();
             assert_eq!(error.kind, super::super::OpsErrorKind::Refused);
             assert!(
-                error
-                    .message
-                    .contains("idempotency token claims need an explicit [token_authority]"),
+                error.message.contains(
+                    "manifest submissions require the configured coordinated-run authority"
+                ),
                 "{error}"
             );
-            assert!(error.message.contains("no claim was attempted"), "{error}");
             assert_eq!(
                 ops.transport.ssh().connections_opened(),
                 0,
@@ -6312,46 +6844,55 @@ command = ["true"]
         }
 
         #[tokio::test]
-        async fn a_native_untokened_submit_without_an_authority_reaches_the_transport() {
-            use std::sync::Arc;
-            use std::sync::atomic::{AtomicUsize, Ordering};
-            use std::time::Duration;
-
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let accepted = Arc::new(AtomicUsize::new(0));
-            let count = Arc::clone(&accepted);
-            let accept_task = tokio::spawn(async move {
-                while let Ok((stream, _)) = listener.accept().await {
-                    count.fetch_add(1, Ordering::SeqCst);
-                    drop(stream);
-                }
-            });
-            let transport = SshTransport::new(
-                SshConfigFile::parse(&format!("Host edge\n  HostName 127.0.0.1\n  Port {port}\n")),
-                "nobody".to_owned(),
-            )
-            .with_connect_timeout(Duration::from_millis(50))
-            .with_handshake_timeout(Duration::from_millis(50));
-            let (ops, state) = native_plan_ops_with_transport("untokened", transport);
+        async fn a_native_untokened_submit_without_an_authority_is_refused_before_transport() {
+            let (ops, state) = native_plan_ops_with_transport(
+                "untokened",
+                SshTransport::new(SshConfigFile::default(), "nobody".to_owned()),
+            );
             assert!(ops.config.token_authority.is_none());
 
             let request = SubmitRequest::text(PLAN_MANIFEST, "");
             let error = ops.submit(&request).await.unwrap_err();
+            assert_eq!(error.kind, super::super::OpsErrorKind::Refused);
             assert!(
-                !error.message.contains("token_authority"),
-                "an empty token must take the untokened path, not the authority guard: {error}"
+                error.message.contains("coordinated-run authority"),
+                "{error}"
             );
-            tokio::time::timeout(Duration::from_secs(1), async {
-                while accepted.load(Ordering::SeqCst) == 0 {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .expect("the untokened submit should reach the fake endpoint");
-
-            accept_task.abort();
+            assert_eq!(
+                ops.transport.ssh().connections_opened(),
+                0,
+                "an uncoordinated submission must stop before transport"
+            );
             let _ = std::fs::remove_dir_all(state);
+        }
+
+        #[tokio::test]
+        async fn a_native_submit_with_a_relative_authority_root_is_refused_before_transport() {
+            let dir = std::env::temp_dir().join(format!(
+                "spacedeck-tui-relative-authority-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let config_text = "[hosts.edge]\nstate_root = \"relative/state\"\n\
+                               \n[token_authority]\nlocator = \"edge\"\n\
+                               machine_id = \"fixture-machine\"\nnamespace = \"fixture\"\n";
+            let (config, inventory) = Inventory::from_toml(config_text).unwrap();
+            let transport = SshTransport::new(SshConfigFile::default(), "nobody".to_owned());
+            let mut ops = NativeOps::new_with_ledger(config, inventory, transport, None).unwrap();
+            ops.plans = Some(spacedeck::plan::PlanStore::at(&dir));
+            ops.audit = None;
+
+            let error = ops
+                .submit(&SubmitRequest::text(PLAN_MANIFEST, ""))
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind, super::super::OpsErrorKind::Refused);
+            assert!(
+                error.message.contains("state_root is not absolute"),
+                "{error}"
+            );
+            assert_eq!(ops.transport.ssh().connections_opened(), 0);
+            let _ = std::fs::remove_dir_all(dir);
         }
 
         async fn assert_duplicate_resume(ops: &NativeOps) {
@@ -6360,6 +6901,7 @@ command = ["true"]
             let make_resume = |token: String| PreparedResume {
                 request: ResumeRequest {
                     manifest_id: "native-plan".to_owned(),
+                    run_id: None,
                     on: None,
                     plan_only: false,
                     plan_token: Some(token),
@@ -6372,10 +6914,12 @@ command = ["true"]
                     liveness_errors: std::collections::BTreeMap::new(),
                     remaining: Vec::new(),
                     hosts: Vec::new(),
+                    observation_hosts: Vec::new(),
                     host_sets: std::collections::BTreeMap::new(),
                     max_parallel: 1,
                     unread_excluded: Vec::new(),
                 },
+                coordinated: None,
                 search_expression: "edge".to_owned(),
                 names: vec!["edge".to_owned()],
                 jobs: Vec::new(),
@@ -6463,7 +7007,7 @@ command = ["true"]
         #[tokio::test]
         async fn native_resume_and_sync_duplicate_confirmations_are_refused() {
             let (ops, state) = native_plan_ops("duplicate-empty");
-            assert_duplicate_resume(&ops).await;
+            Box::pin(assert_duplicate_resume(&ops)).await;
             assert_duplicate_sync(&ops).await;
             assert_eq!(ops.transport.ssh().connections_opened(), 0);
             let _ = std::fs::remove_dir_all(state);
@@ -6749,6 +7293,7 @@ tags = ["no-exec"]
             .unwrap();
             let snapshot = super::GangWatchSnapshot {
                 manifest_id: "gang-1".to_owned(),
+                run_id: None,
                 found_on: "edge".to_owned(),
                 members: vec![spacedeck::ops::GangWatchMember {
                     job_id: "job-1".to_owned(),

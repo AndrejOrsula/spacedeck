@@ -20,6 +20,7 @@ use crate::inventory::Host;
 use crate::job::{JobId, JobStatus};
 use crate::jobs::JobClient;
 use crate::launch::PollScope;
+use crate::token::TokenAuthority;
 
 /// One job, as every face reports it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -28,6 +29,14 @@ pub struct JobRecord {
     pub host: String,
     /// The job's id.
     pub job_id: JobId,
+    /// Coordinated manifest run identity, when reported from valid v2
+    /// metadata by the batched poll.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<crate::run::RunId>,
+    /// Why a coordinated run identity could not be established from v2
+    /// metadata. Legacy v1 records leave this absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id_error: Option<String>,
     /// The label the manifest gave it, if any.
     pub tag: Option<String>,
     /// The manifest that produced it, if any.
@@ -88,6 +97,26 @@ pub async fn list_jobs(
     concurrency: usize,
     retention: Retention,
 ) -> JobListing {
+    list_jobs_with_run_authority(client, hosts, scope, concurrency, retention, None, hosts).await
+}
+
+/// Every job the fleet is running, or has run, in one answer, with coordinated
+/// retention authorized against the caller's configured token authority.
+///
+/// `hosts` selects which hosts to list. `inventory` remains the full inventory
+/// used to validate run membership, even when the listing is narrowed. A
+/// retention sweep is best-effort and reports failures through
+/// [`JobListing::prune_failed`]. `Retention::Skip` and `Retention::Days(0)` do
+/// not contact the authority or sweep any host.
+pub async fn list_jobs_with_run_authority(
+    client: &JobClient<'_>,
+    hosts: &[Host],
+    scope: PollScope,
+    concurrency: usize,
+    retention: Retention,
+    authority: Option<&TokenAuthority>,
+    inventory: &[Host],
+) -> JobListing {
     let mut listing = JobListing::default();
 
     if let Retention::Days(days) = retention
@@ -95,7 +124,7 @@ pub async fn list_jobs(
     {
         let mut sweeps = Vec::with_capacity(hosts.len());
         for host in hosts {
-            sweeps.push(client.prune(host, days));
+            sweeps.push(client.prune_with_run_authority(host, days, authority, inventory));
         }
         for (host, outcome) in hosts
             .iter()
@@ -142,6 +171,8 @@ pub async fn list_jobs(
             listing.rows.push(JobRecord {
                 host: host.name.clone(),
                 job_id: observation.id.clone(),
+                run_id: observation.run_id.clone(),
+                run_id_error: observation.run_id_error.clone(),
                 tag: observation.tag.clone(),
                 manifest_id: observation.manifest.clone(),
                 gang_id: observation.gang.clone(),
@@ -155,4 +186,73 @@ pub async fn list_jobs(
     // faces sorted and two did not, so the same fleet answered in two orders.
     listing.rows.sort_by(|a, b| a.job_id.cmp(&b.job_id));
     listing
+}
+
+#[cfg(test)]
+mod tests {
+    use super::JobRecord;
+    use crate::job::{JobId, JobStatus};
+
+    #[test]
+    fn legacy_job_record_serialization_omits_run_identity_fields() {
+        let record = JobRecord {
+            host: "edge".to_owned(),
+            job_id: JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap(),
+            run_id: None,
+            run_id_error: None,
+            tag: None,
+            manifest_id: None,
+            gang_id: None,
+            status: JobStatus::Running,
+            liveness_error: None,
+        };
+        let value = serde_json::to_value(record).unwrap();
+        assert!(value.get("run_id").is_none());
+        assert!(value.get("run_id_error").is_none());
+    }
+
+    #[test]
+    fn coordinated_job_record_serializes_its_run_id_and_diagnostic() {
+        let run_id = crate::run::RunId::parse(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        .unwrap();
+        let record = JobRecord {
+            host: "edge".to_owned(),
+            job_id: JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap(),
+            run_id: Some(run_id.clone()),
+            run_id_error: None,
+            tag: None,
+            manifest_id: Some("sweep".to_owned()),
+            gang_id: None,
+            status: JobStatus::Running,
+            liveness_error: None,
+        };
+        let value = serde_json::to_value(record).unwrap();
+        assert_eq!(
+            value.get("run_id").and_then(serde_json::Value::as_str),
+            Some(run_id.as_str())
+        );
+        assert!(value.get("run_id_error").is_none());
+
+        let diagnostic = JobRecord {
+            host: "edge".to_owned(),
+            job_id: JobId::parse("sd-01JTESTTESTTESTTESTTESTTEF").unwrap(),
+            run_id: None,
+            run_id_error: Some("coordinated metadata is missing run_id".to_owned()),
+            tag: None,
+            manifest_id: Some("sweep".to_owned()),
+            gang_id: None,
+            status: JobStatus::Running,
+            liveness_error: None,
+        };
+        let value = serde_json::to_value(diagnostic).unwrap();
+        assert!(value.get("run_id").is_none());
+        assert_eq!(
+            value
+                .get("run_id_error")
+                .and_then(serde_json::Value::as_str),
+            Some("coordinated metadata is missing run_id")
+        );
+    }
 }

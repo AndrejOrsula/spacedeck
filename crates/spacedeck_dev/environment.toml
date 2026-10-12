@@ -102,8 +102,41 @@ scope = "developer"
 origin = "read"
 summary = """
 A host-set expression to launch the live gang test against, in the shape \
-`--on` takes. Unset, that test skips — a gang needs several real hosts that can \
-reach each other, which is the one thing a loopback cannot stand in for."""
+`--on` takes. The test is `#[ignore]` by default; when explicitly selected, an \
+unset or blank value fails its prerequisite. A gang needs several real hosts \
+that can reach each other, which a loopback cannot stand in for. The fixture \
+also requires an explicit `SPACEDECK_CONFIG` and private local state; its \
+copied inventory isolates the selected hosts' target state."""
+
+[vars.XDG_CONFIG_DIRS]
+scope = "developer"
+origin = "read"
+summary = "Explicit private configuration search directory required by selected live fixtures. It must exist beneath the same owned mode-0700 ancestor as HOME and the other fixture roots; directory lists are not accepted."
+
+[vars.XDG_CACHE_HOME]
+scope = "developer"
+origin = "read"
+summary = "Explicit private cache directory required by selected live fixtures, beneath the same owned mode-0700 ancestor as HOME and the other fixture roots."
+
+[vars.XDG_DATA_HOME]
+scope = "developer"
+origin = "read"
+summary = "Explicit private data directory required by selected live fixtures, beneath the same owned mode-0700 ancestor as HOME and the other fixture roots."
+
+[vars.XDG_DATA_DIRS]
+scope = "developer"
+origin = "read"
+summary = "Explicit private data search directory required by selected live fixtures. It must exist beneath the same owned mode-0700 ancestor as HOME and the other fixture roots; directory lists are not accepted."
+
+[vars.XDG_RUNTIME_DIR]
+scope = "developer"
+origin = "read"
+summary = "Explicit private runtime directory required by selected live fixtures, beneath the same owned mode-0700 ancestor as HOME and the other fixture roots."
+
+[vars.LC_ALL]
+scope = "developer"
+origin = "read"
+summary = "Optional locale override retained in the live gang fixture's otherwise cleared CLI child environment."
 
 [vars.SPACEDECK_HOSTFILE]
 scope = "user"
@@ -117,16 +150,18 @@ lives inside the job directory so two gangs launched together cannot overwrite \
 each other's. The rendezvous set beside it — `SPACEDECK_RANK`, \
 `SPACEDECK_WORLD_SIZE`, `SPACEDECK_COORD_ADDR`, `SPACEDECK_COORD_PORT`, \
 `SPACEDECK_ROLE`, `SPACEDECK_PEERS` and the rest — is generated from the \
-admission rather than named in the code, so it is documented with the gang \
-schema in the design documents rather than here."""
+admission rather than named in the code; the gang schema and \
+`crates/spacedeck_core/src/gang.rs` own those fields."""
 
 [vars.SPACEDECK_LIVE_HOST]
 scope = "developer"
 origin = "read"
 summary = """
-An SSH alias to run the `#[ignore]`d live tests against: \
-`SPACEDECK_LIVE_HOST=<alias> cargo test --features system -- --ignored`. \
-Unset, those tests skip."""
+An SSH alias for explicitly selected `#[ignore]` live tests. An unset or blank \
+value fails their prerequisite. Use authorized host/workload scope and private \
+HOME, every XDG root and TMPDIR; the TUI fixtures require these paths beneath \
+one owned mode-0700 ancestor. Read each test's additional prerequisites before \
+selection, including prepared sessions where required."""
 
 [vars.SPACEDECK_SERVE_TOKEN]
 scope = "user"
@@ -322,3 +357,58 @@ summary = "Selects the isolated remote-TUI successful-operation test child with 
 scope = "developer"
 origin = "read"
 summary = "Explicitly regenerates the shared success recording after a real isolated LocalTransport job succeeds through HTTP/HttpOps; ordinary tests only compare the recorded facts."
+
+[vars.SPACEDECK_PACKAGED_MCP_BINARY]
+scope = "developer"
+origin = "read"
+summary = "Selects the exact spacedeck executable used by the official-SDK packaged MCP acceptance test. Unset, Cargo's test binary is used for local calibration."
+
+[vars.SPACEDECK_PACKAGED_MCP_MODE]
+scope = "developer"
+origin = "read"
+summary = "Selects `local-calibration` (the default) or `archive` MCP acceptance. Archive mode requires the release-verifier evidence record and matching archive, source archive, and selected binary SHA-256 values."
+
+[vars.SPACEDECK_PACKAGED_MCP_ARCHIVE]
+scope = "developer"
+origin = "read"
+summary = "Exact downloaded release archive whose SHA-256 is checked in archive-bound packaged MCP acceptance."
+
+[vars.SPACEDECK_PACKAGED_MCP_VERIFICATION_RECORD]
+scope = "developer"
+origin = "read"
+summary = "JSON evidence emitted by .github/scripts/verify-release.py for the exact release archive and extracted CLI binary used in archive-bound packaged MCP acceptance."
+
+[vars.SPACEDECK_PACKAGED_MCP_SOURCE_ARCHIVE]
+scope = "developer"
+origin = "read"
+summary = "Source archive whose bytes are checked against the expected source SHA-256; the verifier's repository/revision identity label and external build provenance remain separate evidence."
+
+[vars.SPACEDECK_PACKAGED_MCP_EXPECTED_ARCHIVE_SHA256]
+scope = "developer"
+origin = "read"
+summary = "Expected SHA-256 of the exact downloaded release archive used by archive-bound packaged MCP acceptance."
+
+[vars.SPACEDECK_PACKAGED_MCP_EXPECTED_SOURCE_SHA256]
+scope = "developer"
+origin = "read"
+summary = "Expected SHA-256 of the source archive recorded with packaged MCP results; local calibration may report this when supplied."
+
+[vars.SPACEDECK_PACKAGED_MCP_EXPECTED_BINARY_SHA256]
+scope = "developer"
+origin = "read"
+summary = "Expected SHA-256 of the selected unpacked spacedeck executable used by archive-bound packaged MCP acceptance."
+
+[vars.SPACEDECK_PACKAGED_MCP_EVIDENCE]
+scope = "developer"
+origin = "read"
+summary = "Caller-selected directory for durable packaged MCP acceptance JSON and transcript evidence. Unset, the test writes them beneath its private fixture root, which is removed during cleanup."
+
+[vars.SPACEDECK_BOUNDED_CHILD_SLEEP]
+scope = "developer"
+origin = "read"
+summary = "Test-only delay used by the bounded subprocess fixture to exercise deadline cleanup without launching external work."
+
+[vars.SPACEDECK_BOUNDED_CHILD_PID]
+scope = "developer"
+origin = "read"
+summary = "Test-only path where the bounded subprocess fixture records its child PID for timeout cleanup verification."

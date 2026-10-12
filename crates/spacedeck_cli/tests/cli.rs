@@ -1439,6 +1439,15 @@ fn a_manifest_on_stdin_plans_what_the_same_file_would_and_a_set_narrows_it() {
     );
     let expected: serde_json::Value = serde_json::from_slice(&from_path.stdout).unwrap();
     assert_eq!(expected["jobs"].as_array().unwrap().len(), 6);
+    assert_eq!(expected["run_id_status"], "proposed");
+    let run_id = expected["run_id"].as_str().expect("planned run identity");
+    assert_eq!(run_id.len(), 64, "{run_id}");
+    assert!(
+        run_id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+        "{run_id}"
+    );
 
     // The same document, read from standard input. An agent composing a
     // manifest had to write a file first.
@@ -1459,9 +1468,20 @@ fn a_manifest_on_stdin_plans_what_the_same_file_would_and_a_set_narrows_it() {
     let piped = child.wait_with_output().unwrap();
     assert_eq!(piped.status.code(), Some(0));
     let from_stdin: serde_json::Value = serde_json::from_slice(&piped.stdout).unwrap();
+    assert_eq!(from_stdin["run_id_status"], "proposed");
     assert_eq!(
         from_stdin["jobs"], expected["jobs"],
         "the same set of points"
+    );
+    let stdin_run_id = from_stdin["run_id"]
+        .as_str()
+        .expect("stdin plan run identity");
+    assert_eq!(stdin_run_id.len(), 64, "{stdin_run_id}");
+    assert!(
+        stdin_run_id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+        "{stdin_run_id}"
     );
 
     // One column of the matrix: "seed 3 again", without editing the file.
@@ -2333,22 +2353,62 @@ fn a_cancel_plan_that_could_not_see_any_host_is_unreachable() {
 }
 
 #[test]
-fn a_resume_that_could_not_search_every_host_is_unreachable_not_unstored() {
-    // A stored manifest not found while some host did not answer may
-    // be on that host; "no stored manifest" would send the caller to submit
-    // it again beside itself.
+fn a_resume_without_configured_authority_is_refused_before_host_search() {
+    // Coordinated discovery requires a pinned authority. The shared
+    // fixture deliberately has none, so this must remain a typed usage refusal
+    // rather than being classified as an unreachable search or missing run.
     let out = spacedeck(&["--json", "resume", "sweep", "--on", "ghost[1-2]"]);
-    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
     let body = json_body(&out);
     assert_eq!(body["ok"], false, "{body}");
     assert_eq!(body["command"], "resume", "{body}");
-    assert_eq!(body["code"], "unreachable", "{body}");
+    assert_eq!(body["code"], "invalid_arguments", "{body}");
     let error = body["error"].as_str().unwrap();
     assert!(
-        error.contains("ghost1") && error.contains("ghost2"),
+        error.contains("configured coordinated-run authority"),
         "{body}"
     );
-    assert!(!error.contains("no stored manifest"), "{body}");
+}
+
+#[test]
+fn resume_rejects_a_noncanonical_run_id_before_contacting_hosts() {
+    let run_id = "A".repeat(64);
+    let out = spacedeck(&["--json", "resume", "sweep", "--run-id", &run_id]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let body = json_body(&out);
+    assert_eq!(body["ok"], false, "{body}");
+    assert_eq!(body["command"], "resume", "{body}");
+    assert_eq!(body["code"], "invalid_arguments", "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("--run-id"),
+        "{body}"
+    );
+}
+
+#[test]
+fn a_new_submit_without_pinned_authority_is_refused_before_host_contact() {
+    let dir = state_dir().join("submit-without-authority");
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = dir.join("sweep.toml");
+    std::fs::write(
+        &manifest,
+        "[manifest]\nname = \"authority-required\"\non = \"edge\"\n\n[job]\ncommand = [\"true\"]\n",
+    )
+    .unwrap();
+
+    let out = spacedeck_with_state(&dir, &["--json", "submit", manifest.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let body = json_body(&out);
+    assert_eq!(body["ok"], false, "{body}");
+    assert_eq!(body["command"], "submit", "{body}");
+    assert_eq!(body["code"], "invalid_arguments", "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("coordinated-run authority"),
+        "{body}"
+    );
 }
 
 #[test]

@@ -76,6 +76,13 @@ impl StorePaths {
             "spacedeck-x2-local-remote-{}-{stamp}",
             std::process::id()
         ));
+        std::fs::create_dir(&root).expect("create exclusive private fixture root");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+                .expect("restrict fixture root permissions");
+        }
         let source = root.join("source");
         let bin = root.join("bin");
         let target_data = root.join("target-data");
@@ -942,6 +949,9 @@ command = ["sleep", "8"]
     assert!(gang.ok, "gang submit failed: {gang:?}");
     assert_eq!(gang.total, 1);
     assert_eq!(gang.running.len(), 1, "{gang:?}");
+    let gang_run_id = gang.run_id.clone().expect("coordinated gang run id");
+    let gang_run_selector = spacedeck::run::RunId::parse(gang_run_id.clone())
+        .expect("canonical coordinated gang run id");
     let gang_job = gang.running[0].job_id.clone();
 
     let control_id = WatchControlId::new("x2-gang-watch-control").expect("watch control id");
@@ -949,6 +959,7 @@ command = ["sleep", "8"]
         control_id: control_id.clone(),
         spec: WatchSpec::Gang(GangWatchSpec {
             gang_id: "x2-gang".to_owned(),
+            run_id: Some(gang_run_selector),
             on: "target".to_owned(),
             interval_secs: 1,
             grace_secs: 1,
@@ -972,6 +983,11 @@ command = ["sleep", "8"]
     assert!(!started.operation_id.is_empty());
     let snapshot = started.snapshot.as_ref().expect("gang watch snapshot");
     assert_eq!(snapshot.manifest_id, "x2-gang");
+    assert_eq!(
+        snapshot.run_id.as_ref().map(spacedeck::run::RunId::as_str),
+        Some(gang_run_id.as_str()),
+        "watch snapshot did not preserve the selected coordinated run"
+    );
     assert_eq!(snapshot.members.len(), 1);
     assert_eq!(snapshot.members[0].job_id, gang_job);
 

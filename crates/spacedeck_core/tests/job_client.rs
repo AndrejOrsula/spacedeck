@@ -30,6 +30,10 @@ impl Fixture {
             std::env::temp_dir().join(format!("spacedeck-client-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
+        Self::at_root(root, slots)
+    }
+
+    fn at_root(root: PathBuf, slots: u32) -> Self {
         Self {
             host: Host {
                 name: "sandbox".to_owned(),
@@ -355,6 +359,498 @@ async fn the_listing_collects_what_the_retention_window_has_released() {
     assert!(ids.contains(&recent.to_string()), "{ids:?}");
 }
 
+/// A quiescent v2 job stays readable while its coordinated permit is held;
+/// low-level prune has no authority to discard that evidence.
+#[tokio::test]
+async fn prune_preserves_a_quiescent_coordinated_job_with_a_held_permit() {
+    use spacedeck_core::run::RunPermitState;
+
+    let mut fixture_owner = ResumeCapFixture::new("prune-held-run", 1);
+    fixture_owner.fixture_mut().host.local = true;
+    let fixture = fixture_owner.fixture();
+    let env_root = fixture.root.join("isolated-environment");
+    create_prune_environment(&env_root);
+
+    let transport = IsolatedPruneLocal {
+        inner: std::sync::Arc::new(explicit_local_host_transport()),
+        root: env_root,
+        authority_locator: fixture.host.name.clone(),
+        authority_contacts: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    };
+    let client = JobClient::new(&transport);
+    let hosts = vec![fixture.host.clone()];
+    let authority = explicit_run_authority(&client, &fixture.host, "prune-held-run-test").await;
+    let (run_id, job_id) = submit_quiescent_prune_job(&client, fixture, &authority, &hosts).await;
+    let job_dir = fixture.job_dir(&job_id);
+    let machine_dir = job_dir
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("job directory has no machine directory");
+    assert!(
+        !machine_dir
+            .join(spacedeck_core::job::ACTIVE_DIR)
+            .join(job_id.to_string())
+            .exists(),
+        "terminal job remained in the active index"
+    );
+    let meta_path = job_dir.join("meta.json");
+    let metadata_before = std::fs::read(&meta_path).expect("coordinated job metadata missing");
+    let meta = client.meta(&fixture.host, &job_id).await.unwrap();
+    assert_eq!(meta.run_id.as_ref(), Some(&run_id));
+
+    let record_before = client
+        .read_run_with_authority(Some(&authority), &hosts, "prune-held-run", &run_id)
+        .await
+        .unwrap();
+    let permit_before = record_before
+        .record
+        .permits
+        .iter()
+        .find(|permit| permit.job_id == job_id.to_string())
+        .expect("coordinated job has no durable permit");
+    assert_eq!(permit_before.host, fixture.host.name);
+    assert_eq!(permit_before.state, RunPermitState::Submitted);
+
+    let age = std::process::Command::new("touch")
+        .arg("-d")
+        .arg("10 days ago")
+        .arg(job_dir.join("ended"))
+        .status()
+        .unwrap();
+    assert!(age.success(), "the fixture could not age the ended marker");
+
+    // This client uses the ordinary low-level prune API. Its result may be a
+    // typed retention failure, but it must never make held run evidence vanish.
+    let prune_outcome = client.prune(&fixture.host, 1).await;
+    assert!(
+        matches!(
+            &prune_outcome,
+            Err(JobClientError::RemoteFailed { operation, stderr, .. })
+                if operation == "prune retention protocol"
+                    && stderr.contains("coordinated")
+        ),
+        "plain prune must refuse coordinated records: {prune_outcome:?}"
+    );
+    assert!(
+        job_dir.is_dir(),
+        "low-level prune removed a held coordinated job: {prune_outcome:?}"
+    );
+    assert_eq!(
+        std::fs::read(&meta_path).expect("prune removed coordinated metadata"),
+        metadata_before,
+        "prune changed the held job evidence"
+    );
+    let retained = client.meta(&fixture.host, &job_id).await.unwrap();
+    assert_eq!(retained.run_id.as_ref(), Some(&run_id));
+    let record_after = client
+        .read_run_with_authority(Some(&authority), &hosts, "prune-held-run", &run_id)
+        .await
+        .unwrap();
+    let permit_after = record_after
+        .record
+        .permits
+        .iter()
+        .find(|permit| permit.job_id == job_id.to_string())
+        .expect("prune removed the held run permit");
+    assert_eq!(permit_after.host, fixture.host.name);
+    assert_eq!(permit_after.state, RunPermitState::Submitted);
+
+    let root = fixture.root.clone();
+    fixture_owner.cleanup_proven();
+    drop(fixture_owner);
+    assert!(
+        !root.exists(),
+        "prune fixture remained after proven cleanup"
+    );
+}
+
+async fn submit_quiescent_prune_job(
+    client: &JobClient<'_>,
+    fixture: &Fixture,
+    authority: &spacedeck_core::token::TokenAuthority,
+    hosts: &[Host],
+) -> (spacedeck_core::run::RunId, spacedeck_core::job::JobId) {
+    use spacedeck_core::schedule::{
+        SubmittedSubmission, prepare_submission, submit_prepared_with_run_authority,
+    };
+
+    let manifest_text = r#"
+[manifest]
+name = "prune-held-run"
+on = "sandbox"
+max_parallel = 1
+
+[matrix]
+seed = ["only"]
+
+[job]
+command = ["sh", "-c", "sleep 2; exit 0"]
+"#;
+    let resolve = |_: &str| Ok(hosts.to_vec());
+    let limits = spacedeck_core::inventory::Limits::default();
+    let prepared = prepare_submission(manifest_text, None, None, &limits, &resolve).unwrap();
+    let submitted = submit_prepared_with_run_authority(
+        client,
+        &prepared,
+        &spacedeck_core::schedule::SubmitOptions::default(),
+        authority,
+        hosts,
+        &spacedeck_core::schedule::SilentObserver,
+    )
+    .await
+    .unwrap();
+    let run_id = submitted.run_id;
+    let job_id = match submitted.outcome {
+        SubmittedSubmission::Matrix(report) => report
+            .report
+            .running
+            .first()
+            .expect("nonwaiting coordinated submit did not leave its point running")
+            .id
+            .clone(),
+        other => panic!("expected a coordinated matrix submission, got {other:?}"),
+    };
+    assert_eq!(
+        await_resume_cap_settled(client, &fixture.host, &job_id).await,
+        JobStatus::Exited(0)
+    );
+    (run_id, job_id)
+}
+
+async fn submit_successful_selector_run(
+    client: &JobClient<'_>,
+    prepared: &spacedeck_core::schedule::PreparedSubmission,
+    options: &spacedeck_core::schedule::SubmitOptions,
+    authority: &spacedeck_core::token::TokenAuthority,
+    hosts: &[Host],
+) -> spacedeck_core::run::RunId {
+    use spacedeck_core::schedule::{SubmittedSubmission, submit_prepared_with_run_authority};
+
+    let submitted = submit_prepared_with_run_authority(
+        client,
+        prepared,
+        options,
+        authority,
+        hosts,
+        &spacedeck_core::schedule::SilentObserver,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        submitted.outcome,
+        SubmittedSubmission::Matrix(ref report) if report.report.succeeded() == 1
+    ));
+    submitted.run_id
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "keep two-run prune refusal, skip-listing, and authorized retention assertions together"
+)]
+#[tokio::test]
+async fn coordinated_prune_requires_authority_then_releases_only_its_exact_members() {
+    use spacedeck_core::launch::PollScope;
+    use spacedeck_core::listing::{Retention, list_jobs_with_run_authority};
+    use spacedeck_core::run::RunPermitState;
+
+    let mut alpha_owner = ResumeCapFixture::new("prune-authority-alpha", 2);
+    let mut beta_owner = ResumeCapFixture::new("prune-authority-beta", 2);
+    let alpha = alpha_owner.fixture_mut();
+    alpha.host.name = "alpha".to_owned();
+    alpha.host.addr = "alpha".to_owned();
+    alpha.host.local = true;
+    let beta = beta_owner.fixture_mut();
+    beta.host.name = "beta".to_owned();
+    beta.host.addr = "beta".to_owned();
+    beta.host.local = true;
+    let env_root = alpha.root.join("isolated-environment");
+    create_prune_environment(&env_root);
+
+    let (alpha_poll_tx, _alpha_poll_rx) = tokio::sync::mpsc::unbounded_channel();
+    let poll_transport = std::sync::Arc::new(ResumeCapPollTrace {
+        inner: explicit_local_host_transport(),
+        alpha_unavailable: std::sync::atomic::AtomicBool::new(false),
+        gated_alpha_polls: std::sync::atomic::AtomicUsize::new(0),
+        alpha_poll: alpha_poll_tx,
+        continue_poll: std::sync::Arc::new(tokio::sync::Semaphore::new(0)),
+    });
+    let authority_contacts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let transport = IsolatedPruneLocal {
+        inner: poll_transport.clone(),
+        root: env_root,
+        authority_locator: beta.host.name.clone(),
+        authority_contacts: authority_contacts.clone(),
+    };
+    let client = JobClient::new(&transport);
+    let hosts = vec![alpha.host.clone(), beta.host.clone()];
+    let authority = explicit_run_authority(&client, &beta.host, "prune-authority-test").await;
+
+    let (first_run, first_job) =
+        submit_held_prune_member(&client, &authority, &hosts, &alpha.host, "prune-first").await;
+    let (second_run, second_job) =
+        submit_held_prune_member(&client, &authority, &hosts, &alpha.host, "prune-second").await;
+    let first_dir = alpha.job_dir(&first_job);
+    let second_dir = alpha.job_dir(&second_job);
+    assert_ne!(first_run, second_run);
+    age_prune_job(&first_dir);
+    age_prune_job(&second_dir);
+
+    let held_before = [
+        ("prune-first", &first_run, &first_job),
+        ("prune-second", &second_run, &second_job),
+    ];
+    for (manifest_id, run_id, job_id) in held_before {
+        assert_eq!(
+            read_prune_permit(&client, &authority, &hosts, manifest_id, run_id, job_id).await,
+            RunPermitState::Submitted
+        );
+    }
+
+    let missing_authority = client
+        .prune_with_run_authority(&alpha.host, 1, None, &hosts)
+        .await;
+    assert!(
+        matches!(
+            &missing_authority,
+            Err(JobClientError::RemoteFailed { operation, stderr, .. })
+                if operation == "prune retention protocol" && stderr.contains("authority required")
+        ),
+        "prune without authority did not refuse coordinated candidates: {missing_authority:?}"
+    );
+    assert_held_prune_evidence(
+        &client,
+        &authority,
+        &hosts,
+        alpha,
+        &[
+            ("prune-first", &first_run, &first_job, &first_dir),
+            ("prune-second", &second_run, &second_job, &second_dir),
+        ],
+        RunPermitState::Submitted,
+    )
+    .await;
+
+    let mut changed_authority = authority.clone();
+    changed_authority.machine_id = "different-machine".to_owned();
+    let changed = client
+        .prune_with_run_authority(&alpha.host, 1, Some(&changed_authority), &hosts)
+        .await;
+    assert!(
+        matches!(&changed, Err(JobClientError::RunSidecarUnavailable { .. })),
+        "prune accepted an authority pinned to another machine: {changed:?}"
+    );
+    assert_held_prune_evidence(
+        &client,
+        &authority,
+        &hosts,
+        alpha,
+        &[
+            ("prune-first", &first_run, &first_job, &first_dir),
+            ("prune-second", &second_run, &second_job, &second_dir),
+        ],
+        RunPermitState::Submitted,
+    )
+    .await;
+
+    // Retention::Skip lists both rows without consulting even a malformed
+    // authority or issuing any run-sidecar command.
+    authority_contacts.store(0, std::sync::atomic::Ordering::Release);
+    for supplied_authority in [None, Some(&changed_authority)] {
+        let listing = list_jobs_with_run_authority(
+            &client,
+            std::slice::from_ref(&alpha.host),
+            PollScope::All,
+            2,
+            Retention::Skip,
+            supplied_authority,
+            &hosts,
+        )
+        .await;
+        let row_ids: Vec<_> = listing.rows.iter().map(|row| row.job_id.clone()).collect();
+        assert!(
+            row_ids.contains(&first_job),
+            "first run row missing: {row_ids:?}"
+        );
+        assert!(
+            row_ids.contains(&second_job),
+            "second run row missing: {row_ids:?}"
+        );
+        assert!(listing.prune_failed.is_empty(), "{listing:?}");
+        assert_eq!(
+            authority_contacts.load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "Retention::Skip contacted run authority"
+        );
+    }
+
+    // The injected poll fault affects alpha's liveness observation only; beta
+    // remains available as the configured sidecar authority.
+    poll_transport
+        .alpha_unavailable
+        .store(true, std::sync::atomic::Ordering::Release);
+    let uncertain = client
+        .prune_with_run_authority(&alpha.host, 1, Some(&authority), &hosts)
+        .await;
+    assert!(
+        uncertain
+            .as_ref()
+            .is_err_and(|error| error.to_string().contains("simulated excluded-host outage")),
+        "uncertain liveness did not fail closed: {uncertain:?}"
+    );
+    poll_transport
+        .alpha_unavailable
+        .store(false, std::sync::atomic::Ordering::Release);
+    assert_held_prune_evidence(
+        &client,
+        &authority,
+        &hosts,
+        alpha,
+        &[
+            ("prune-first", &first_run, &first_job, &first_dir),
+            ("prune-second", &second_run, &second_job, &second_dir),
+        ],
+        RunPermitState::Submitted,
+    )
+    .await;
+
+    let removed = client
+        .prune_with_run_authority(&alpha.host, 1, Some(&authority), &hosts)
+        .await
+        .unwrap();
+    assert_eq!(removed, 2);
+    assert!(!first_dir.exists(), "first eligible run job was retained");
+    assert!(!second_dir.exists(), "second eligible run job was retained");
+    for (manifest_id, run_id, job_id) in [
+        ("prune-first", &first_run, &first_job),
+        ("prune-second", &second_run, &second_job),
+    ] {
+        let stored = client
+            .read_run_with_authority(Some(&authority), &hosts, manifest_id, run_id)
+            .await
+            .unwrap();
+        let permit = stored
+            .record
+            .permits
+            .iter()
+            .find(|permit| permit.job_id == job_id.to_string())
+            .expect("authorized prune removed the exact permit tombstone");
+        assert_eq!(permit.host, "alpha");
+        assert_eq!(permit.job_id, job_id.to_string());
+        assert_eq!(permit.state, RunPermitState::Released);
+        let runs = client
+            .list_runs_with_authority(Some(&authority), &hosts, manifest_id)
+            .await
+            .unwrap();
+        assert_eq!(runs.len(), 1, "unrelated run catalog entry changed");
+        assert_eq!(runs[0].run_id.as_str(), run_id.as_str());
+    }
+
+    let alpha_root = alpha.root.clone();
+    let beta_root = beta.root.clone();
+    alpha_owner.cleanup_proven();
+    beta_owner.cleanup_proven();
+    drop(alpha_owner);
+    drop(beta_owner);
+    assert!(!alpha_root.exists(), "alpha prune fixture remained");
+    assert!(!beta_root.exists(), "beta prune fixture remained");
+}
+
+#[tokio::test]
+async fn coordinated_prune_still_requires_fresh_diagnostics_for_released_permits() {
+    let mut fixture_owner = ResumeCapFixture::new("prune-released-diagnostics", 1);
+    fixture_owner.fixture_mut().host.name = "alpha".to_owned();
+    fixture_owner.fixture_mut().host.addr = "alpha".to_owned();
+    fixture_owner.fixture_mut().host.local = true;
+    let fixture = fixture_owner.fixture();
+    let env_root = fixture.root.join("isolated-environment");
+    create_prune_environment(&env_root);
+    let (alpha_poll_tx, _alpha_poll_rx) = tokio::sync::mpsc::unbounded_channel();
+    let poll_transport = std::sync::Arc::new(ResumeCapPollTrace {
+        inner: explicit_local_host_transport(),
+        alpha_unavailable: std::sync::atomic::AtomicBool::new(false),
+        gated_alpha_polls: std::sync::atomic::AtomicUsize::new(0),
+        alpha_poll: alpha_poll_tx,
+        continue_poll: std::sync::Arc::new(tokio::sync::Semaphore::new(0)),
+    });
+    let transport = IsolatedPruneLocal {
+        inner: poll_transport.clone(),
+        root: env_root,
+        authority_locator: fixture.host.name.clone(),
+        authority_contacts: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    };
+    let client = JobClient::new(&transport);
+    let hosts = vec![fixture.host.clone()];
+    let authority = explicit_run_authority(&client, &fixture.host, "prune-released-test").await;
+    let (run_id, job_id) =
+        submit_held_prune_member(&client, &authority, &hosts, &fixture.host, "prune-released")
+            .await;
+    let job_dir = fixture.job_dir(&job_id);
+    release_prune_member(
+        &client,
+        &authority,
+        &hosts,
+        "prune-released",
+        &run_id,
+        &job_id,
+    )
+    .await;
+    assert_eq!(
+        read_prune_permit(
+            &client,
+            &authority,
+            &hosts,
+            "prune-released",
+            &run_id,
+            &job_id
+        )
+        .await,
+        spacedeck_core::run::RunPermitState::Released
+    );
+    age_prune_job(&job_dir);
+
+    poll_transport
+        .alpha_unavailable
+        .store(true, std::sync::atomic::Ordering::Release);
+    let uncertain = client
+        .prune_with_run_authority(&fixture.host, 1, Some(&authority), &hosts)
+        .await;
+    assert!(
+        uncertain
+            .as_ref()
+            .is_err_and(|error| error.to_string().contains("simulated excluded-host outage")),
+        "released permit bypassed fresh liveness diagnostics: {uncertain:?}"
+    );
+    poll_transport
+        .alpha_unavailable
+        .store(false, std::sync::atomic::Ordering::Release);
+    assert!(job_dir.is_dir(), "uncertain poll deleted the released job");
+    assert_eq!(
+        read_prune_permit(
+            &client,
+            &authority,
+            &hosts,
+            "prune-released",
+            &run_id,
+            &job_id
+        )
+        .await,
+        spacedeck_core::run::RunPermitState::Released
+    );
+
+    assert_eq!(
+        client
+            .prune_with_run_authority(&fixture.host, 1, Some(&authority), &hosts)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(!job_dir.exists(), "proven released job was not pruned");
+    let root = fixture.root.clone();
+    fixture_owner.cleanup_proven();
+    drop(fixture_owner);
+    assert!(!root.exists(), "released-prune fixture remained");
+}
+
 #[tokio::test]
 async fn a_full_host_refuses_the_next_job_rather_than_overcommitting() {
     let fixture = Fixture::new("full", 1);
@@ -432,6 +928,26 @@ async fn a_log_is_read_by_offset_and_never_split_mid_character() {
 
     let stderr = client.log(&fixture.host, &id, true, 0, 1024).await.unwrap();
     assert_eq!(stderr.text(), "x");
+}
+
+#[tokio::test]
+async fn a_finite_zero_byte_log_read_returns_an_empty_slice() {
+    let fixture = Fixture::new("empty-log-read", 1);
+    let transport = LocalTransport::new();
+    let client = JobClient::new(&transport);
+    let id = client
+        .submit(&fixture.host, &request(&["sh", "-c", "printf hello"]))
+        .await
+        .unwrap();
+    assert_eq!(
+        await_terminal(&client, &fixture.host, &id).await,
+        JobStatus::Exited(0)
+    );
+
+    let slice = client.log(&fixture.host, &id, false, 0, 0).await.unwrap();
+    assert!(slice.data.is_empty());
+    assert_eq!(slice.next_offset, 0);
+    assert_eq!(slice.size, 5);
 }
 
 #[tokio::test]
@@ -582,7 +1098,8 @@ impl spacedeck_core::schedule::DrainObserver for Recorder {
 async fn draining_a_matrix_runs_every_point_and_respects_the_parallelism_cap() {
     use spacedeck_core::schedule::{DrainOptions, drain};
 
-    let fixture = Fixture::new("drain", 2);
+    let mut fixture_owner = ResumeCapFixture::new("drain", 2);
+    let fixture = fixture_owner.fixture();
     let transport = LocalTransport::new();
     let client = JobClient::new(&transport);
 
@@ -616,18 +1133,40 @@ tag = "s{seed}"
         .await
         .unwrap();
 
+    let mut placed = recorder.placed.lock().unwrap().clone();
+    placed.sort();
+
+    let mut cleanup_proven =
+        report.finished.len() == 4 && report.running.is_empty() && report.unplaced.is_empty();
+    for outcome in &report.finished {
+        let settled = await_resume_cap_settled(&client, &fixture.host, &outcome.id).await;
+        cleanup_proven &= outcome.status.is_terminal() && settled == outcome.status;
+    }
+    // Capture occupancy after every reported job is proven quiescent and before
+    // dropping the private fixture that owns its target state.
+    let final_free = client.occupancy(&fixture.host).await.unwrap().free();
+    let fixture_root = fixture.root.clone();
+    if cleanup_proven {
+        fixture_owner.cleanup_proven();
+    }
+    drop(fixture_owner);
+    assert!(
+        cleanup_proven,
+        "drain jobs did not all reach proven cleanup"
+    );
+    assert!(
+        !fixture_root.exists(),
+        "drain fixture remained after proven cleanup"
+    );
+
     assert_eq!(report.finished.len(), 4, "{:?}", report.unplaced);
     assert_eq!(report.succeeded(), 4);
     assert!(report.running.is_empty());
     assert!(report.unplaced.is_empty(), "{:?}", report.unplaced);
-
-    let mut placed = recorder.placed.lock().unwrap().clone();
-    placed.sort();
     assert_eq!(placed, vec!["s0", "s1", "s2", "s3"]);
     assert_eq!(recorder.finished.lock().unwrap().len(), 4);
-
     // Every lease is back: the drain left the fleet as it found it.
-    assert_eq!(client.occupancy(&fixture.host).await.unwrap().free(), 2);
+    assert_eq!(final_free, 2);
 }
 
 #[tokio::test]
@@ -956,6 +1495,1923 @@ tag = "s{seed}"
     }
 }
 
+struct ResumeCapRelease {
+    path: PathBuf,
+    released: bool,
+}
+
+impl ResumeCapRelease {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            released: false,
+        }
+    }
+
+    fn release(&mut self) -> std::io::Result<()> {
+        if !self.released {
+            std::fs::write(&self.path, b"release")?;
+            self.released = true;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ResumeCapRelease {
+    fn drop(&mut self) {
+        let _ = self.release();
+    }
+}
+
+struct ResumeCapFixture {
+    fixture: Option<Fixture>,
+    cleanup_proven: bool,
+}
+
+impl ResumeCapFixture {
+    fn new(name: &str, slots: u32) -> Self {
+        use std::os::unix::fs::DirBuilderExt as _;
+
+        let id = spacedeck_core::job::JobId::mint();
+        let root = std::env::temp_dir().join(format!(
+            "spacedeck-client-{}-{name}-{}",
+            std::process::id(),
+            id.as_str()
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "could not create unique resume fixture root {}: {error}",
+                    root.display()
+                )
+            });
+        Self {
+            fixture: Some(Fixture::at_root(root, slots)),
+            cleanup_proven: false,
+        }
+    }
+
+    fn fixture(&self) -> &Fixture {
+        self.fixture.as_ref().unwrap()
+    }
+
+    fn fixture_mut(&mut self) -> &mut Fixture {
+        self.fixture.as_mut().unwrap()
+    }
+
+    fn cleanup_proven(&mut self) {
+        self.cleanup_proven = true;
+    }
+}
+
+impl Drop for ResumeCapFixture {
+    fn drop(&mut self) {
+        if !self.cleanup_proven
+            && let Some(fixture) = self.fixture.take()
+        {
+            // Keep target records and process evidence for recovery when a
+            // panic or uncertain poll prevents us from proving full cleanup.
+            std::mem::forget(fixture);
+        }
+    }
+}
+
+async fn explicit_run_authority(
+    client: &JobClient<'_>,
+    host: &Host,
+    namespace: &str,
+) -> spacedeck_core::token::TokenAuthority {
+    let capabilities = client.capabilities(host).await.unwrap();
+    spacedeck_core::token::TokenAuthority::new(
+        host.name.clone(),
+        capabilities.machine_id.clone().unwrap(),
+        namespace,
+    )
+    .unwrap()
+}
+
+/// Coordinated fixtures mark every target `local`, so `HostTransport` supplies
+/// production local approval identity and execution without opening SSH.
+fn explicit_local_host_transport() -> spacedeck_core::HostTransport {
+    spacedeck_core::HostTransport::from_ssh(spacedeck_core::ssh::SshTransport::new(
+        spacedeck_core::ssh::SshConfigFile::default(),
+        "fixture-user".to_owned(),
+    ))
+}
+
+struct IsolatedPruneLocal {
+    inner: std::sync::Arc<dyn spacedeck_core::transport::Transport>,
+    root: PathBuf,
+    authority_locator: String,
+    authority_contacts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl IsolatedPruneLocal {
+    fn scoped_command(&self, command: &str) -> String {
+        let assignments = [
+            ("HOME", "home"),
+            ("XDG_CONFIG_HOME", "xdg-config"),
+            ("XDG_CACHE_HOME", "xdg-cache"),
+            ("XDG_DATA_HOME", "xdg-data"),
+            ("XDG_CONFIG_DIRS", "xdg-config-dirs"),
+            ("XDG_DATA_DIRS", "xdg-data-dirs"),
+            ("XDG_STATE_HOME", "xdg-state"),
+            ("XDG_RUNTIME_DIR", "xdg-runtime"),
+            ("TMPDIR", "tmp"),
+            ("TMP", "tmp"),
+            ("TEMP", "tmp"),
+        ];
+        let mut scoped = String::new();
+        for (key, directory) in assignments {
+            let path = self.root.join(directory).to_string_lossy().into_owned();
+            scoped.push_str(key);
+            scoped.push_str("='");
+            scoped.push_str(&path.replace('\'', "'\\''"));
+            scoped.push_str("'; export ");
+            scoped.push_str(key);
+            scoped.push_str("; ");
+        }
+        scoped.push_str(command);
+        scoped
+    }
+}
+
+impl spacedeck_core::transport::Transport for IsolatedPruneLocal {
+    fn approval_identity(
+        &self,
+        host: &Host,
+    ) -> Result<serde_json::Value, spacedeck_core::transport::TransportError> {
+        if host.name == self.authority_locator {
+            self.authority_contacts
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        spacedeck_core::transport::Transport::approval_identity(self.inner.as_ref(), host)
+    }
+
+    fn wire_command_for<'a>(
+        &'a self,
+        host: &'a Host,
+        wire: &'a spacedeck_core::render::WireCommand,
+    ) -> spacedeck_core::transport::BoxFuture<
+        'a,
+        Result<spacedeck_core::render::WireCommand, spacedeck_core::transport::TransportError>,
+    > {
+        spacedeck_core::transport::Transport::wire_command_for(self.inner.as_ref(), host, wire)
+    }
+
+    fn exec<'a>(
+        &'a self,
+        host: &'a Host,
+        command: &'a str,
+        stdin: Option<&'a [u8]>,
+    ) -> spacedeck_core::transport::BoxFuture<
+        'a,
+        Result<spacedeck_core::transport::ExecOutcome, spacedeck_core::transport::TransportError>,
+    > {
+        let is_run_sidecar = command
+            .split_whitespace()
+            .filter_map(|word| word.strip_prefix("SPACEDECK_SCRIPT_B64="))
+            .any(|encoded| {
+                use base64::Engine as _;
+                base64::engine::general_purpose::STANDARD
+                    .decode(encoded)
+                    .ok()
+                    .and_then(|bytes| String::from_utf8(bytes).ok())
+                    .is_some_and(|script| script.contains("SPACDECK_RUN_REGISTER_V1"))
+            });
+        if is_run_sidecar {
+            self.authority_contacts
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        let command = self.scoped_command(command);
+        Box::pin(async move { self.inner.exec(host, &command, stdin).await })
+    }
+}
+
+fn create_private_dir(path: &std::path::Path) {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(path)
+        .unwrap_or_else(|error| panic!("private fixture directory {}: {error}", path.display()));
+    assert_eq!(
+        std::fs::metadata(path)
+            .expect("private fixture directory metadata")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700,
+        "{} must be owner-only",
+        path.display()
+    );
+}
+
+fn create_prune_environment(root: &std::path::Path) {
+    create_private_dir(root);
+    for name in [
+        "home",
+        "xdg-config",
+        "xdg-cache",
+        "xdg-data",
+        "xdg-config-dirs",
+        "xdg-data-dirs",
+        "xdg-state",
+        "xdg-runtime",
+        "tmp",
+    ] {
+        create_private_dir(&root.join(name));
+    }
+}
+
+async fn submit_held_prune_member(
+    client: &JobClient<'_>,
+    authority: &spacedeck_core::token::TokenAuthority,
+    inventory: &[Host],
+    target: &Host,
+    manifest_id: &str,
+) -> (spacedeck_core::run::RunId, spacedeck_core::job::JobId) {
+    use spacedeck_core::schedule::{
+        SubmittedSubmission, prepare_submission, submit_prepared_with_run_authority,
+    };
+
+    let manifest_text = format!(
+        r#"
+[manifest]
+name = "{manifest_id}"
+on = "{}"
+max_parallel = 1
+
+[matrix]
+seed = ["only"]
+
+[job]
+command = ["sh", "-c", "sleep 2; exit 0"]
+"#,
+        target.name
+    );
+    let targets = vec![target.clone()];
+    let resolve = |expression: &str| {
+        if expression == target.name {
+            Ok(targets.clone())
+        } else {
+            Err(format!(
+                "unexpected prune fixture host expression {expression:?}"
+            ))
+        }
+    };
+    let limits = spacedeck_core::inventory::Limits::default();
+    let prepared = prepare_submission(&manifest_text, None, None, &limits, &resolve).unwrap();
+    let submitted = submit_prepared_with_run_authority(
+        client,
+        &prepared,
+        &spacedeck_core::schedule::SubmitOptions::default(),
+        authority,
+        inventory,
+        &spacedeck_core::schedule::SilentObserver,
+    )
+    .await
+    .unwrap();
+    let run_id = submitted.run_id;
+    let job_id = match submitted.outcome {
+        SubmittedSubmission::Matrix(report) => report
+            .report
+            .running
+            .first()
+            .expect("nonwaiting coordinated submit did not leave its point running")
+            .id
+            .clone(),
+        other => panic!("expected coordinated matrix submission, got {other:?}"),
+    };
+    assert_eq!(
+        await_resume_cap_settled(client, target, &job_id).await,
+        JobStatus::Exited(0)
+    );
+    (run_id, job_id)
+}
+
+fn age_prune_job(job_dir: &std::path::Path) {
+    let age = std::process::Command::new("touch")
+        .arg("-d")
+        .arg("10 days ago")
+        .arg(job_dir.join("ended"))
+        .status()
+        .unwrap();
+    assert!(
+        age.success(),
+        "could not age ended marker in {}",
+        job_dir.display()
+    );
+}
+
+async fn read_prune_permit(
+    client: &JobClient<'_>,
+    authority: &spacedeck_core::token::TokenAuthority,
+    inventory: &[Host],
+    manifest_id: &str,
+    run_id: &spacedeck_core::run::RunId,
+    job_id: &spacedeck_core::job::JobId,
+) -> spacedeck_core::run::RunPermitState {
+    client
+        .read_run_with_authority(Some(authority), inventory, manifest_id, run_id)
+        .await
+        .unwrap()
+        .record
+        .permits
+        .into_iter()
+        .find(|permit| permit.job_id == job_id.to_string())
+        .expect("coordinated job has no durable permit")
+        .state
+}
+
+async fn release_prune_member(
+    client: &JobClient<'_>,
+    authority: &spacedeck_core::token::TokenAuthority,
+    inventory: &[Host],
+    manifest_id: &str,
+    run_id: &spacedeck_core::run::RunId,
+    job_id: &spacedeck_core::job::JobId,
+) {
+    let stored = client
+        .read_run_with_authority(Some(authority), inventory, manifest_id, run_id)
+        .await
+        .unwrap();
+    let permit = stored
+        .record
+        .permits
+        .iter()
+        .find(|permit| permit.job_id == job_id.to_string())
+        .expect("coordinated job has no durable permit");
+    let report = client
+        .poll_scoped(
+            inventory
+                .iter()
+                .find(|host| host.name == permit.host)
+                .expect("permit host missing from inventory"),
+            std::slice::from_ref(job_id),
+            spacedeck_core::launch::PollScope::All,
+        )
+        .await
+        .unwrap();
+    let observation = report
+        .jobs
+        .iter()
+        .find(|row| row.id == *job_id)
+        .expect("fresh poll omitted coordinated job");
+    let evidence = spacedeck_core::run::RunReleaseEvidence::from_observation(
+        &stored.record,
+        &permit.member_id,
+        &permit.host,
+        &report.boot_id,
+        observation,
+    )
+    .unwrap();
+    let mut next = stored.record.clone();
+    next.release_member(evidence).unwrap();
+    client
+        .compare_exchange_run_with_authority(
+            Some(authority),
+            inventory,
+            manifest_id,
+            run_id,
+            &stored.record,
+            &next,
+        )
+        .await
+        .unwrap();
+}
+
+async fn assert_held_prune_evidence(
+    client: &JobClient<'_>,
+    authority: &spacedeck_core::token::TokenAuthority,
+    inventory: &[Host],
+    target: &Fixture,
+    members: &[(
+        &str,
+        &spacedeck_core::run::RunId,
+        &spacedeck_core::job::JobId,
+        &std::path::Path,
+    )],
+    expected_state: spacedeck_core::run::RunPermitState,
+) {
+    for &(manifest_id, run_id, job_id, directory) in members {
+        assert!(directory.is_dir(), "prune removed held job {job_id}");
+        assert_eq!(
+            read_prune_permit(client, authority, inventory, manifest_id, run_id, job_id).await,
+            expected_state
+        );
+        let meta = client.meta(&target.host, job_id).await.unwrap();
+        assert_eq!(meta.run_id.as_ref(), Some(run_id));
+    }
+}
+
+#[tokio::test]
+async fn coordinated_resume_requires_a_unique_run_or_an_explicit_selector() {
+    use spacedeck_core::run::RunId;
+    use spacedeck_core::schedule::ResumeError;
+    use spacedeck_core::schedule::{SubmitOptions, prepare_submission, select_coordinated_run};
+
+    let mut fixture_owner = ResumeCapFixture::new("coordinated-selector", 2);
+    fixture_owner.fixture_mut().host.local = true;
+    let fixture = fixture_owner.fixture();
+    let transport = explicit_local_host_transport();
+    let client = JobClient::new(&transport);
+    let hosts = vec![fixture.host.clone()];
+    let resolve = |_: &str| Ok(hosts.clone());
+    let limits = spacedeck_core::inventory::Limits::default();
+    let authority =
+        explicit_run_authority(&client, &fixture.host, "coordinated-selector-test").await;
+    let manifest_text = r#"
+[manifest]
+name = "coordinated-selector"
+on = "sandbox"
+
+[matrix]
+seed = ["only"]
+
+[job]
+command = ["true"]
+"#;
+
+    // Legacy name-path copies remain readable but cannot select a placement run.
+    client
+        .store_manifest(&fixture.host, "coordinated-selector", manifest_text)
+        .await
+        .unwrap();
+    let legacy = select_coordinated_run(&client, &authority, &hosts, "coordinated-selector", None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&legacy, ResumeError::LegacyPlacementRefused { .. }),
+        "expected refusal of a legacy manifest without coordinated run sidecars, got {legacy:?}"
+    );
+
+    let prepared = prepare_submission(manifest_text, None, None, &limits, &resolve).unwrap();
+    let options = SubmitOptions {
+        drain_to_completion: true,
+        ..SubmitOptions::default()
+    };
+    let first_run_id =
+        submit_successful_selector_run(&client, &prepared, &options, &authority, &hosts).await;
+    let second_run_id =
+        submit_successful_selector_run(&client, &prepared, &options, &authority, &hosts).await;
+    assert_ne!(
+        first_run_id, second_run_id,
+        "independent submissions shared a run ID"
+    );
+
+    let ambiguous =
+        select_coordinated_run(&client, &authority, &hosts, "coordinated-selector", None)
+            .await
+            .unwrap_err();
+    assert!(matches!(
+        &ambiguous,
+        ResumeError::AmbiguousRuns { run_ids, .. }
+            if run_ids.len() == 2 && run_ids.contains(&first_run_id) && run_ids.contains(&second_run_id)
+    ));
+
+    let selected = select_coordinated_run(
+        &client,
+        &authority,
+        &hosts,
+        "coordinated-selector",
+        Some(&first_run_id),
+    )
+    .await
+    .unwrap();
+    assert_eq!(selected.record.run_id, first_run_id);
+    assert_eq!(selected.snapshot, manifest_text.as_bytes());
+
+    let unknown = RunId::parse("f".repeat(64)).unwrap();
+    let error = select_coordinated_run(
+        &client,
+        &authority,
+        &hosts,
+        "coordinated-selector",
+        Some(&unknown),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, ResumeError::UnknownRun { run_id, .. } if run_id == unknown));
+
+    let root = fixture.root.clone();
+    fixture_owner.cleanup_proven();
+    drop(fixture_owner);
+    assert!(
+        !root.exists(),
+        "coordinated selector fixture remained after clean jobs"
+    );
+}
+
+async fn await_resume_cap_settled(
+    client: &JobClient<'_>,
+    host: &Host,
+    id: &spacedeck_core::job::JobId,
+) -> JobStatus {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut last = None;
+    while Instant::now() < deadline {
+        let report = client
+            .poll_scoped(
+                host,
+                std::slice::from_ref(id),
+                spacedeck_core::launch::PollScope::All,
+            )
+            .await
+            .unwrap();
+        if let Some(observation) = report.jobs.iter().find(|job| &job.id == id) {
+            last = Some(observation.clone());
+            if observation.status.is_terminal()
+                && !observation.group_alive
+                && !observation.supervisor_alive
+                && observation.liveness_error.is_none()
+            {
+                return observation.status.clone();
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("job did not reach proven terminal cleanup: {last:?}");
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "the regression keeps launch, held-cap observation, release, and cleanup assertions together"
+)]
+#[tokio::test]
+async fn resume_counts_existing_active_points_toward_max_parallel() {
+    use spacedeck_core::schedule::{
+        SubmitOptions, SubmittedSubmission, find_coordinated_resumption, prepare_submission,
+        resume_coordinated_manifest, submit_prepared_with_run_authority,
+    };
+
+    let mut fixture_owner = ResumeCapFixture::new("resume-cap", 4);
+    fixture_owner.fixture_mut().host.local = true;
+    let fixture = fixture_owner.fixture();
+    let transport = TerminalResumePollTrace::new();
+    let client = JobClient::new(&transport);
+    let release_path = fixture.root.join("resume.release");
+    let first_started = fixture.root.join("first.started");
+    let pending_started = fixture.root.join("pending.started");
+    let mut release = ResumeCapRelease::new(release_path.clone());
+    let barrier_ticks = (Duration::from_secs(30).as_millis() * 3).div_ceil(20);
+    let manifest_text = format!(
+        r#"
+[manifest]
+name = "resume-cap"
+on = "sandbox"
+max_parallel = 1
+
+[matrix]
+seed = ["first", "pending"]
+
+[job]
+command = ["sh", "-c", "touch \"$1\"; i=0; while [ ! -e \"$2\" ]; do [ \"$i\" -lt \"$3\" ] || exit 124; sleep 0.02; i=$((i + 1)); done", "sh", "{}/{{seed}}.started", "{}", "{}"]
+tag = "s{{seed}}"
+"#,
+        fixture.root.display(),
+        release_path.display(),
+        barrier_ticks
+    );
+    let hosts = vec![fixture.host.clone()];
+    let resolve = |_: &str| Ok(hosts.clone());
+    let limits = spacedeck_core::inventory::Limits::default();
+    let prepared = prepare_submission(&manifest_text, None, None, &limits, &resolve).unwrap();
+    let authority = explicit_run_authority(&client, &fixture.host, "resume-cap-test").await;
+    let submitted = submit_prepared_with_run_authority(
+        &client,
+        &prepared,
+        &SubmitOptions::default(),
+        &authority,
+        &hosts,
+        &spacedeck_core::schedule::SilentObserver,
+    )
+    .await
+    .unwrap();
+    let run_id = submitted.run_id;
+    let first_id = match submitted.outcome {
+        SubmittedSubmission::Matrix(report) => report
+            .report
+            .running
+            .first()
+            .expect("coordinated submit did not leave its first point running")
+            .id
+            .clone(),
+        other => panic!("expected a coordinated matrix submission, got {other:?}"),
+    };
+    transport.set_target(first_id.to_string());
+
+    let started_deadline = Instant::now() + Duration::from_secs(10);
+    while !first_started.exists() && Instant::now() < started_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        first_started.exists(),
+        "first point did not reach its barrier"
+    );
+    let first_status = client.status(&fixture.host, &first_id).await.unwrap();
+    assert!(
+        !first_status.is_terminal(),
+        "first point ended before resume: {first_status:?}"
+    );
+
+    let occupancy = client.occupancy(&fixture.host).await.unwrap();
+    assert_eq!(occupancy.free(), 3, "fixture must leave spare host slots");
+    let resumption = find_coordinated_resumption(
+        &client,
+        &authority,
+        &hosts,
+        "resume-cap",
+        Some(&run_id),
+        None,
+        &limits,
+        &resolve,
+        4,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        resumption.inner.existing.len(),
+        1,
+        "active point not discovered"
+    );
+    assert_eq!(
+        resumption.inner.remaining.len(),
+        1,
+        "pending point not discovered"
+    );
+    assert_eq!(resumption.inner.max_parallel, 1);
+
+    let first_resume = resume_coordinated_manifest(
+        &client,
+        &resumption,
+        &SubmitOptions {
+            run_id: Some(run_id.clone()),
+            ..SubmitOptions::default()
+        },
+        &authority,
+        &hosts,
+        &spacedeck_core::schedule::SilentObserver,
+    )
+    .await
+    .unwrap();
+    let first_resume = first_resume.report;
+    let placed_while_held: Vec<_> = first_resume
+        .running
+        .iter()
+        .map(|job| job.id.clone())
+        .collect();
+    let report_has_no_placements =
+        first_resume.finished.is_empty() && first_resume.running.is_empty();
+
+    let pending_started_while_held = pending_started.exists();
+    release.release().unwrap();
+    assert_eq!(
+        await_resume_cap_settled(&client, &fixture.host, &first_id).await,
+        JobStatus::Exited(0)
+    );
+    for id in &placed_while_held {
+        assert_eq!(
+            await_resume_cap_settled(&client, &fixture.host, id).await,
+            JobStatus::Exited(0),
+            "premature resumed point did not clean up"
+        );
+    }
+
+    let placed_nothing_while_held = report_has_no_placements && !pending_started_while_held;
+
+    if placed_nothing_while_held {
+        let after_terminal = find_coordinated_resumption(
+            &client,
+            &authority,
+            &hosts,
+            "resume-cap",
+            Some(&run_id),
+            None,
+            &limits,
+            &resolve,
+            4,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(after_terminal.inner.remaining.len(), 1);
+        let stored_before_resume = client
+            .read_run_with_authority(Some(&authority), &hosts, "resume-cap", &run_id)
+            .await
+            .unwrap();
+        let held_permit = stored_before_resume
+            .record
+            .permits
+            .iter()
+            .find(|permit| permit.job_id == first_id.to_string())
+            .expect("terminal existing point lost its run permit before fresh resume evidence");
+        assert_eq!(
+            held_permit.state,
+            spacedeck_core::run::RunPermitState::Submitted
+        );
+        transport.reset_quiescent_polls();
+        let progress = resume_coordinated_manifest(
+            &client,
+            &after_terminal,
+            &SubmitOptions {
+                drain_to_completion: true,
+                run_id: Some(run_id.clone()),
+                ..SubmitOptions::default()
+            },
+            &authority,
+            &hosts,
+            &spacedeck_core::schedule::SilentObserver,
+        )
+        .await
+        .unwrap();
+        assert!(
+            transport.quiescent_polls() > 0,
+            "resume did not freshly observe terminal, group-dead, supervisor-dead evidence"
+        );
+        let stored_after_resume = client
+            .read_run_with_authority(Some(&authority), &hosts, "resume-cap", &run_id)
+            .await
+            .unwrap();
+        let released_permit = stored_after_resume
+            .record
+            .permits
+            .iter()
+            .find(|permit| permit.job_id == first_id.to_string())
+            .expect("terminal existing point permit tombstone disappeared");
+        assert_eq!(
+            released_permit.state,
+            spacedeck_core::run::RunPermitState::Released
+        );
+        let progress = progress.report;
+        assert_eq!(progress.succeeded(), 1, "pending point failed to progress");
+        assert!(
+            pending_started.exists(),
+            "pending point never reached its barrier"
+        );
+        assert_eq!(
+            await_resume_cap_settled(&client, &fixture.host, &progress.finished[0].id).await,
+            JobStatus::Exited(0)
+        );
+    }
+
+    let fixture_root = fixture.root.clone();
+    fixture_owner.cleanup_proven();
+    drop(fixture_owner);
+    assert!(
+        !fixture_root.exists(),
+        "owned resume fixture directory remained after proven process cleanup"
+    );
+    assert!(
+        placed_nothing_while_held,
+        "resume placed a pending point while the existing point was active: {first_resume:?}"
+    );
+}
+
+/// Counts only fresh poll reports that prove a selected job terminal and fully
+/// quiescent. The test resets this immediately before resume, after discovery
+/// has already observed terminal state.
+struct TerminalResumePollTrace {
+    inner: spacedeck_core::HostTransport,
+    target: std::sync::Mutex<Option<String>>,
+    quiescent_polls: std::sync::atomic::AtomicUsize,
+}
+
+impl TerminalResumePollTrace {
+    fn new() -> Self {
+        Self {
+            inner: explicit_local_host_transport(),
+            target: std::sync::Mutex::new(None),
+            quiescent_polls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn set_target(&self, id: String) {
+        *self.target.lock().unwrap() = Some(id);
+    }
+
+    fn reset_quiescent_polls(&self) {
+        self.quiescent_polls
+            .store(0, std::sync::atomic::Ordering::Release);
+    }
+
+    fn quiescent_polls(&self) -> usize {
+        self.quiescent_polls
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+impl spacedeck_core::transport::Transport for TerminalResumePollTrace {
+    fn approval_identity(
+        &self,
+        host: &Host,
+    ) -> Result<serde_json::Value, spacedeck_core::transport::TransportError> {
+        spacedeck_core::transport::Transport::approval_identity(&self.inner, host)
+    }
+
+    fn wire_command_for<'a>(
+        &'a self,
+        host: &'a Host,
+        wire: &'a spacedeck_core::render::WireCommand,
+    ) -> spacedeck_core::transport::BoxFuture<
+        'a,
+        Result<spacedeck_core::render::WireCommand, spacedeck_core::transport::TransportError>,
+    > {
+        spacedeck_core::transport::Transport::wire_command_for(&self.inner, host, wire)
+    }
+
+    fn exec<'a>(
+        &'a self,
+        host: &'a Host,
+        command: &'a str,
+        stdin: Option<&'a [u8]>,
+    ) -> spacedeck_core::transport::BoxFuture<
+        'a,
+        Result<spacedeck_core::transport::ExecOutcome, spacedeck_core::transport::TransportError>,
+    > {
+        Box::pin(async move {
+            let is_poll = command
+                .split_whitespace()
+                .filter_map(|word| word.strip_prefix("SPACEDECK_SCRIPT_B64="))
+                .any(|encoded| {
+                    use base64::Engine as _;
+                    base64::engine::general_purpose::STANDARD
+                        .decode(encoded)
+                        .ok()
+                        .and_then(|bytes| String::from_utf8(bytes).ok())
+                        .is_some_and(|script| {
+                            script.contains("sd_report() {")
+                                && script.contains("SD_SUPERVISOR_RESULT")
+                        })
+                });
+            let outcome = self.inner.exec(host, command, stdin).await?;
+            if is_poll
+                && let Some(target) = self.target.lock().unwrap().as_deref()
+                && spacedeck_core::job::PollReport::parse_complete(&outcome.stdout)
+                    .ok()
+                    .is_some_and(|report| {
+                        report.jobs.iter().any(|observation| {
+                            observation.id.to_string() == target
+                                && observation.status.is_terminal()
+                                && !observation.group_alive
+                                && !observation.supervisor_alive
+                                && observation.liveness_error.is_none()
+                        })
+                    })
+            {
+                self.quiescent_polls
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            }
+            Ok(outcome)
+        })
+    }
+}
+
+struct ResumeCapPollTrace {
+    inner: spacedeck_core::HostTransport,
+    alpha_unavailable: std::sync::atomic::AtomicBool,
+    gated_alpha_polls: std::sync::atomic::AtomicUsize,
+    alpha_poll: tokio::sync::mpsc::UnboundedSender<spacedeck_core::transport::ExecOutcome>,
+    continue_poll: std::sync::Arc<tokio::sync::Semaphore>,
+}
+
+impl spacedeck_core::transport::Transport for ResumeCapPollTrace {
+    fn approval_identity(
+        &self,
+        host: &Host,
+    ) -> Result<serde_json::Value, spacedeck_core::transport::TransportError> {
+        spacedeck_core::transport::Transport::approval_identity(&self.inner, host)
+    }
+
+    fn wire_command_for<'a>(
+        &'a self,
+        host: &'a Host,
+        wire: &'a spacedeck_core::render::WireCommand,
+    ) -> spacedeck_core::transport::BoxFuture<
+        'a,
+        Result<spacedeck_core::render::WireCommand, spacedeck_core::transport::TransportError>,
+    > {
+        spacedeck_core::transport::Transport::wire_command_for(&self.inner, host, wire)
+    }
+
+    fn exec<'a>(
+        &'a self,
+        host: &'a Host,
+        command: &'a str,
+        stdin: Option<&'a [u8]>,
+    ) -> spacedeck_core::transport::BoxFuture<
+        'a,
+        Result<spacedeck_core::transport::ExecOutcome, spacedeck_core::transport::TransportError>,
+    > {
+        Box::pin(async move {
+            let is_alpha_poll = host.name == "alpha"
+                && command
+                    .split_whitespace()
+                    .filter_map(|word| word.strip_prefix("SPACEDECK_SCRIPT_B64="))
+                    .any(|encoded| {
+                        use base64::Engine as _;
+                        base64::engine::general_purpose::STANDARD
+                            .decode(encoded)
+                            .ok()
+                            .and_then(|bytes| String::from_utf8(bytes).ok())
+                            .is_some_and(|script| {
+                                script.contains("sd_report() {")
+                                    && script.contains("SD_SUPERVISOR_RESULT")
+                            })
+                    });
+            if is_alpha_poll
+                && self
+                    .alpha_unavailable
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Err(spacedeck_core::transport::TransportError::Unreachable {
+                    host: "alpha".to_owned(),
+                    message: "simulated excluded-host outage".to_owned(),
+                });
+            }
+            let result = self.inner.exec(host, command, stdin).await;
+            if is_alpha_poll
+                && self
+                    .gated_alpha_polls
+                    .fetch_update(
+                        std::sync::atomic::Ordering::AcqRel,
+                        std::sync::atomic::Ordering::Acquire,
+                        |remaining| remaining.checked_sub(1),
+                    )
+                    .is_ok()
+                && let Ok(outcome) = &result
+                && self.alpha_poll.send(outcome.clone()).is_ok()
+            {
+                self.continue_poll
+                    .acquire()
+                    .await
+                    .expect("resume poll continuation was closed")
+                    .forget();
+            }
+            result
+        })
+    }
+}
+
+#[derive(Default)]
+struct ResumeCapObserver {
+    placed: std::sync::Mutex<Vec<spacedeck_core::schedule::JobOutcome>>,
+}
+
+impl ResumeCapObserver {
+    fn placed(&self) -> Vec<spacedeck_core::schedule::JobOutcome> {
+        self.placed.lock().unwrap().clone()
+    }
+}
+
+impl spacedeck_core::schedule::DrainObserver for ResumeCapObserver {
+    fn placed(&self, outcome: &spacedeck_core::schedule::JobOutcome) {
+        self.placed.lock().unwrap().push(outcome.clone());
+    }
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "the narrowed-host regression synchronizes two poll boundaries and proves full cleanup"
+)]
+#[tokio::test]
+async fn narrowed_resume_counts_an_active_point_on_a_readable_excluded_host() {
+    use spacedeck_core::schedule::{
+        SubmitOptions, SubmittedSubmission, find_coordinated_resumption, prepare_submission,
+        resume_coordinated_manifest, submit_prepared_with_run_authority,
+    };
+
+    let mut alpha_owner = ResumeCapFixture::new("resume-cap-narrow-alpha", 4);
+    let mut beta_owner = ResumeCapFixture::new("resume-cap-narrow-beta", 4);
+    let alpha = alpha_owner.fixture_mut();
+    alpha.host.name = "alpha".to_owned();
+    alpha.host.addr = "alpha".to_owned();
+    alpha.host.local = true;
+    let beta = beta_owner.fixture_mut();
+    beta.host.name = "beta".to_owned();
+    beta.host.addr = "beta".to_owned();
+    beta.host.local = true;
+
+    let release_path = alpha.root.join("resume.release");
+    let first_started = alpha.root.join("first.started");
+    let pending_started = alpha.root.join("pending.started");
+    let mut release = ResumeCapRelease::new(release_path.clone());
+    let barrier_ticks = (Duration::from_secs(30).as_millis() * 3).div_ceil(20);
+    let manifest_text = format!(
+        r#"
+[manifest]
+name = "resume-cap-narrow"
+on = "alpha,beta"
+max_parallel = 1
+
+[matrix]
+seed = ["first", "pending"]
+
+[job]
+command = ["sh", "-c", "touch \"$1\"; i=0; while [ ! -e \"$2\" ]; do [ \"$i\" -lt \"$3\" ] || exit 124; sleep 0.02; i=$((i + 1)); done", "sh", "{}/{{seed}}.started", "{}", "{}"]
+tag = "s{{seed}}"
+"#,
+        alpha.root.display(),
+        release_path.display(),
+        barrier_ticks
+    );
+    let hosts = vec![alpha.host.clone(), beta.host.clone()];
+    let resolve = |expression: &str| match expression {
+        "alpha,beta" => Ok(hosts.clone()),
+        "beta" => Ok(vec![beta.host.clone()]),
+        other => Err(format!("unexpected host expression {other:?}")),
+    };
+    let limits = spacedeck_core::inventory::Limits::default();
+    let prepared = prepare_submission(&manifest_text, None, None, &limits, &resolve).unwrap();
+    let (alpha_poll_tx, mut alpha_poll_rx) = tokio::sync::mpsc::unbounded_channel();
+    let continue_poll = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let transport = ResumeCapPollTrace {
+        inner: explicit_local_host_transport(),
+        alpha_unavailable: std::sync::atomic::AtomicBool::new(false),
+        gated_alpha_polls: std::sync::atomic::AtomicUsize::new(0),
+        alpha_poll: alpha_poll_tx,
+        continue_poll: continue_poll.clone(),
+    };
+    let client = JobClient::new(&transport);
+    let authority = explicit_run_authority(&client, &alpha.host, "resume-cap-narrow-test").await;
+    let submitted = submit_prepared_with_run_authority(
+        &client,
+        &prepared,
+        &SubmitOptions::default(),
+        &authority,
+        &hosts,
+        &spacedeck_core::schedule::SilentObserver,
+    )
+    .await
+    .unwrap();
+    let run_id = submitted.run_id;
+    let first_id = match submitted.outcome {
+        SubmittedSubmission::Matrix(report) => report
+            .report
+            .running
+            .first()
+            .expect("coordinated submit did not leave its first point running")
+            .id
+            .clone(),
+        other => panic!("expected a coordinated matrix submission, got {other:?}"),
+    };
+
+    let started_deadline = Instant::now() + Duration::from_secs(10);
+    while !first_started.exists() && Instant::now() < started_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        first_started.exists(),
+        "alpha point did not reach its barrier"
+    );
+    let first_status = client.status(&alpha.host, &first_id).await.unwrap();
+    assert!(
+        !first_status.is_terminal(),
+        "alpha point ended before narrowed resume: {first_status:?}"
+    );
+    assert_eq!(client.occupancy(&alpha.host).await.unwrap().free(), 3);
+    assert_eq!(client.occupancy(&beta.host).await.unwrap().free(), 4);
+
+    let resumption = find_coordinated_resumption(
+        &client,
+        &authority,
+        &hosts,
+        "resume-cap-narrow",
+        Some(&run_id),
+        None,
+        &limits,
+        &resolve,
+        4,
+        Some("beta"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resumption.inner.existing.len(), 1);
+    assert_eq!(resumption.inner.existing[0].0, "alpha");
+    assert_eq!(resumption.inner.remaining.len(), 1);
+    assert_eq!(
+        resumption
+            .inner
+            .hosts
+            .iter()
+            .map(|host| host.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["beta"]
+    );
+    assert!(resumption.inner.unread_excluded.is_empty());
+
+    let observer = ResumeCapObserver::default();
+    let options = SubmitOptions {
+        drain_to_completion: true,
+        run_id: Some(run_id.clone()),
+        ..SubmitOptions::default()
+    };
+    transport
+        .gated_alpha_polls
+        .store(2, std::sync::atomic::Ordering::Release);
+    let resume = resume_coordinated_manifest(
+        &client,
+        &resumption,
+        &options,
+        &authority,
+        &hosts,
+        &observer,
+    );
+    tokio::pin!(resume);
+    let mut completed_early = None;
+    let first_alpha_poll = tokio::select! {
+        result = &mut resume => {
+            completed_early = Some(result.map(|report| report.report));
+            None
+        }
+        signal = tokio::time::timeout(Duration::from_secs(30), alpha_poll_rx.recv()) =>
+            signal.ok().flatten(),
+    };
+    let poll_observation_is_active = first_alpha_poll
+        .as_ref()
+        .and_then(|outcome| spacedeck_core::job::PollReport::parse_complete(&outcome.stdout).ok())
+        .and_then(|report| {
+            report
+                .jobs
+                .into_iter()
+                .find(|observation| observation.id == first_id)
+        })
+        .is_some_and(|observation| {
+            !observation.status.is_terminal()
+                && observation.group_alive
+                && observation.supervisor_alive
+                && observation.liveness_error.is_none()
+        });
+    let pending_started_after_first_poll = pending_started.exists();
+    let placed_after_first_poll = observer.placed();
+    let mut second_alpha_poll = None;
+    if first_alpha_poll.is_some() && completed_early.is_none() {
+        // Let the scheduler consume the active observation and pass through a
+        // placement round, while alpha's payload remains held. The next poll
+        // is the deterministic boundary for checking retained capacity.
+        continue_poll.add_permits(1);
+        second_alpha_poll = tokio::select! {
+            result = &mut resume => {
+            completed_early = Some(result.map(|report| report.report));
+                None
+            }
+            signal = tokio::time::timeout(Duration::from_secs(30), alpha_poll_rx.recv()) =>
+                signal.ok().flatten(),
+        };
+    }
+    let poll_observation_still_active = second_alpha_poll
+        .as_ref()
+        .and_then(|outcome| spacedeck_core::job::PollReport::parse_complete(&outcome.stdout).ok())
+        .and_then(|report| {
+            report
+                .jobs
+                .into_iter()
+                .find(|observation| observation.id == first_id)
+        })
+        .is_some_and(|observation| {
+            !observation.status.is_terminal()
+                && observation.group_alive
+                && observation.supervisor_alive
+                && observation.liveness_error.is_none()
+        });
+    let pending_started_after_second_poll = pending_started.exists();
+    let placed_after_second_poll = observer.placed();
+    release.release().unwrap();
+    // Release both gates even when the second poll timed out or resume
+    // completed early, so cleanup can settle any accidentally placed job.
+    continue_poll.add_permits(2);
+    let resumed_result = if let Some(result) = completed_early {
+        result
+    } else {
+        tokio::time::timeout(Duration::from_secs(30), &mut resume)
+            .await
+            .expect("resume did not finish after releasing the bounded payload")
+            .map(|report| report.report)
+    };
+    let settled_first = await_resume_cap_settled(&client, &alpha.host, &first_id).await;
+    let placed = observer.placed();
+    for outcome in &placed {
+        let host = if outcome.host == "alpha" {
+            &alpha.host
+        } else {
+            &beta.host
+        };
+        assert_eq!(
+            await_resume_cap_settled(&client, host, &outcome.id).await,
+            JobStatus::Exited(0),
+            "resumed point did not clean up"
+        );
+    }
+    let resumed = resumed_result.unwrap();
+    let pending_finished = resumed
+        .finished
+        .iter()
+        .any(|outcome| outcome.index == 1 && outcome.status == JobStatus::Exited(0));
+    let no_earlier_placement_replay = placed.iter().all(|outcome| outcome.index != 0);
+    assert!(
+        pending_started.exists(),
+        "pending point never reached its barrier"
+    );
+
+    let alpha_root = alpha.root.clone();
+    let beta_root = beta.root.clone();
+    alpha_owner.cleanup_proven();
+    beta_owner.cleanup_proven();
+    drop(alpha_owner);
+    drop(beta_owner);
+    assert!(!alpha_root.exists(), "alpha fixture remained after cleanup");
+    assert!(!beta_root.exists(), "beta fixture remained after cleanup");
+
+    assert_eq!(settled_first, JobStatus::Exited(0));
+    assert!(
+        poll_observation_is_active,
+        "resume did not poll the readable excluded host while its point was active"
+    );
+    assert!(
+        !pending_started_after_first_poll && !pending_started_after_second_poll,
+        "pending point started on beta while alpha's held point remained active"
+    );
+    assert!(
+        placed_after_first_poll.is_empty() && placed_after_second_poll.is_empty(),
+        "resume notified placement while the excluded active point remained active: first={placed_after_first_poll:?}, second={placed_after_second_poll:?}"
+    );
+    assert!(
+        poll_observation_still_active,
+        "resume did not retain alpha's active observation through the next poll boundary"
+    );
+    assert_eq!(
+        placed.len(),
+        1,
+        "resume should place the pending point once"
+    );
+    assert_eq!(placed[0].index, 1);
+    assert!(
+        no_earlier_placement_replay,
+        "resume replayed the existing point"
+    );
+    assert!(
+        pending_finished,
+        "pending point did not finish successfully: {resumed:?}"
+    );
+}
+
+/// Coordinated discovery refuses an unread excluded host when its submitted
+/// permit has no attributable target record; the permit stays held until the
+/// host can be read and terminal quiescence is proven.
+struct UnreadExcludedRun {
+    transport: ResumeCapPollTrace,
+    hosts: Vec<Host>,
+    authority: spacedeck_core::token::TokenAuthority,
+    run_id: spacedeck_core::run::RunId,
+    first_id: spacedeck_core::job::JobId,
+    alpha_poll_rx: tokio::sync::mpsc::UnboundedReceiver<spacedeck_core::transport::ExecOutcome>,
+}
+
+async fn start_unread_excluded_run(
+    alpha: &Fixture,
+    beta: &Fixture,
+    release_path: &std::path::Path,
+    first_started: &std::path::Path,
+) -> UnreadExcludedRun {
+    use spacedeck_core::schedule::{
+        SubmitOptions, SubmittedSubmission, prepare_submission, submit_prepared_with_run_authority,
+    };
+
+    let manifest_text = format!(
+        r#"
+[manifest]
+name = "resume-cap-unread"
+on = "alpha,beta"
+max_parallel = 1
+
+[matrix]
+seed = ["first", "pending"]
+
+[job]
+command = ["sh", "-c", "touch \"$1/{{seed}}.started\"; i=0; while [ ! -e \"$2\" ]; do [ \"$i\" -lt \"$3\" ] || exit 124; sleep 0.02; i=$((i + 1)); done", "sh", "{}", "{}", "{}"]
+tag = "s{{seed}}"
+"#,
+        alpha.root.display(),
+        release_path.display(),
+        (Duration::from_secs(30).as_millis() * 3).div_ceil(20)
+    );
+    let hosts = vec![alpha.host.clone(), beta.host.clone()];
+    let resolve = |expression: &str| match expression {
+        "alpha,beta" => Ok(hosts.clone()),
+        "beta" => Ok(vec![beta.host.clone()]),
+        other => Err(format!("unexpected host expression {other:?}")),
+    };
+    let limits = spacedeck_core::inventory::Limits::default();
+    let prepared = prepare_submission(&manifest_text, None, None, &limits, &resolve).unwrap();
+    let (alpha_poll_tx, alpha_poll_rx) = tokio::sync::mpsc::unbounded_channel();
+    let transport = ResumeCapPollTrace {
+        inner: explicit_local_host_transport(),
+        alpha_unavailable: std::sync::atomic::AtomicBool::new(false),
+        gated_alpha_polls: std::sync::atomic::AtomicUsize::new(0),
+        alpha_poll: alpha_poll_tx,
+        continue_poll: std::sync::Arc::new(tokio::sync::Semaphore::new(0)),
+    };
+    let client = JobClient::new(&transport);
+    let authority = explicit_run_authority(&client, &beta.host, "resume-cap-unread-test").await;
+    let submitted = submit_prepared_with_run_authority(
+        &client,
+        &prepared,
+        &SubmitOptions::default(),
+        &authority,
+        &hosts,
+        &spacedeck_core::schedule::SilentObserver,
+    )
+    .await
+    .unwrap();
+    let run_id = submitted.run_id;
+    let (first_id, first_host) = match submitted.outcome {
+        SubmittedSubmission::Matrix(report) => {
+            let first = report
+                .report
+                .running
+                .first()
+                .expect("coordinated submit did not leave its first point running");
+            (first.id.clone(), first.host.clone())
+        }
+        other => panic!("expected a coordinated matrix submission, got {other:?}"),
+    };
+    assert_eq!(
+        first_host, "alpha",
+        "fixture expects the first candidate to win"
+    );
+
+    let started_deadline = Instant::now() + Duration::from_secs(10);
+    while !first_started.exists() && Instant::now() < started_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        first_started.exists(),
+        "excluded alpha point did not reach its barrier"
+    );
+    UnreadExcludedRun {
+        transport,
+        hosts,
+        authority,
+        run_id,
+        first_id,
+        alpha_poll_rx,
+    }
+}
+
+async fn assert_unread_discovery_refuses(
+    transport: &ResumeCapPollTrace,
+    client: &JobClient<'_>,
+    authority: &spacedeck_core::token::TokenAuthority,
+    hosts: &[Host],
+    run_id: &spacedeck_core::run::RunId,
+    pending_started: &std::path::Path,
+    alpha_poll_rx: &mut tokio::sync::mpsc::UnboundedReceiver<
+        spacedeck_core::transport::ExecOutcome,
+    >,
+) {
+    use spacedeck_core::schedule::{ResumeError, find_coordinated_resumption};
+
+    let resolve = |expression: &str| match expression {
+        "alpha,beta" => Ok(hosts.to_vec()),
+        "beta" => Ok(hosts
+            .iter()
+            .filter(|host| host.name == "beta")
+            .cloned()
+            .collect()),
+        other => Err(format!("unexpected host expression {other:?}")),
+    };
+    let limits = spacedeck_core::inventory::Limits::default();
+    transport
+        .alpha_unavailable
+        .store(true, std::sync::atomic::Ordering::Release);
+    let discovery = find_coordinated_resumption(
+        client,
+        authority,
+        hosts,
+        "resume-cap-unread",
+        Some(run_id),
+        None,
+        &limits,
+        &resolve,
+        4,
+        Some("beta"),
+    )
+    .await;
+    let Err(refusal) = discovery else {
+        panic!("unattributable submitted permit must fail closed")
+    };
+    assert!(
+        matches!(
+            &refusal,
+            ResumeError::Stored { host, detail }
+                if host == "alpha"
+                    && detail.contains("submitted run member")
+                    && detail.contains("no attributable target record")
+        ),
+        "unexpected strict-discovery refusal: {refusal:?}"
+    );
+    assert!(
+        !pending_started.exists(),
+        "unread excluded permit was discarded"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), alpha_poll_rx.recv())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn a_narrowed_coordinated_resume_keeps_a_permit_for_an_unread_excluded_host() {
+    use spacedeck_core::run::RunPermitState;
+
+    let mut alpha_owner = ResumeCapFixture::new("resume-cap-unread-alpha", 4);
+    let mut beta_owner = ResumeCapFixture::new("resume-cap-unread-beta", 4);
+    let alpha = alpha_owner.fixture_mut();
+    alpha.host.name = "alpha".to_owned();
+    alpha.host.addr = "alpha".to_owned();
+    alpha.host.local = true;
+    let beta = beta_owner.fixture_mut();
+    beta.host.name = "beta".to_owned();
+    beta.host.addr = "beta".to_owned();
+    beta.host.local = true;
+
+    let release_path = alpha.root.join("resume.release");
+    let first_started = alpha.root.join("first.started");
+    let pending_started = alpha.root.join("pending.started");
+    let mut release = ResumeCapRelease::new(release_path.clone());
+    let started = start_unread_excluded_run(alpha, beta, &release_path, &first_started).await;
+    let UnreadExcludedRun {
+        transport,
+        hosts,
+        authority,
+        run_id,
+        first_id,
+        mut alpha_poll_rx,
+    } = started;
+    let client = JobClient::new(&transport);
+    assert_unread_discovery_refuses(
+        &transport,
+        &client,
+        &authority,
+        &hosts,
+        &run_id,
+        &pending_started,
+        &mut alpha_poll_rx,
+    )
+    .await;
+
+    let stored = client
+        .read_run_with_authority(Some(&authority), &hosts, "resume-cap-unread", &run_id)
+        .await
+        .unwrap();
+    let permit = stored
+        .record
+        .permits
+        .iter()
+        .find(|permit| permit.job_id == first_id.to_string())
+        .expect("the active member permit disappeared");
+    assert_eq!(permit.host, "alpha");
+    assert_eq!(permit.state, RunPermitState::Submitted);
+
+    transport
+        .alpha_unavailable
+        .store(false, std::sync::atomic::Ordering::Release);
+    let underlying = JobClient::new(&transport.inner);
+    let observed = underlying
+        .poll_scoped(
+            &alpha.host,
+            std::slice::from_ref(&first_id),
+            spacedeck_core::launch::PollScope::All,
+        )
+        .await
+        .unwrap();
+    assert!(
+        observed.jobs.iter().any(|observation| {
+            observation.id == first_id
+                && !observation.status.is_terminal()
+                && observation.group_alive
+                && observation.supervisor_alive
+                && observation.liveness_error.is_none()
+        }),
+        "the pinned alpha job was not still live after strict discovery refused"
+    );
+    release.release().unwrap();
+    assert_eq!(
+        await_resume_cap_settled(&underlying, &alpha.host, &first_id).await,
+        JobStatus::Exited(0)
+    );
+    let alpha_root = alpha.root.clone();
+    let beta_root = beta.root.clone();
+    alpha_owner.cleanup_proven();
+    beta_owner.cleanup_proven();
+    drop(alpha_owner);
+    drop(beta_owner);
+    assert!(!alpha_root.exists(), "alpha fixture remained after cleanup");
+    assert!(!beta_root.exists(), "beta fixture remained after cleanup");
+}
+
+struct ResumeCapPartialOutageTransport {
+    inner: spacedeck_core::HostTransport,
+    beta_unavailable: std::sync::atomic::AtomicBool,
+    alpha_poll_answers: std::sync::atomic::AtomicUsize,
+    beta_poll_failures: std::sync::atomic::AtomicUsize,
+}
+
+impl spacedeck_core::transport::Transport for ResumeCapPartialOutageTransport {
+    fn approval_identity(
+        &self,
+        host: &Host,
+    ) -> Result<serde_json::Value, spacedeck_core::transport::TransportError> {
+        spacedeck_core::transport::Transport::approval_identity(&self.inner, host)
+    }
+
+    fn wire_command_for<'a>(
+        &'a self,
+        host: &'a Host,
+        wire: &'a spacedeck_core::render::WireCommand,
+    ) -> spacedeck_core::transport::BoxFuture<
+        'a,
+        Result<spacedeck_core::render::WireCommand, spacedeck_core::transport::TransportError>,
+    > {
+        spacedeck_core::transport::Transport::wire_command_for(&self.inner, host, wire)
+    }
+
+    fn exec<'a>(
+        &'a self,
+        host: &'a Host,
+        command: &'a str,
+        stdin: Option<&'a [u8]>,
+    ) -> spacedeck_core::transport::BoxFuture<
+        'a,
+        Result<spacedeck_core::transport::ExecOutcome, spacedeck_core::transport::TransportError>,
+    > {
+        Box::pin(async move {
+            let is_poll = command
+                .split_whitespace()
+                .filter_map(|word| word.strip_prefix("SPACEDECK_SCRIPT_B64="))
+                .any(|encoded| {
+                    use base64::Engine as _;
+                    base64::engine::general_purpose::STANDARD
+                        .decode(encoded)
+                        .ok()
+                        .and_then(|bytes| String::from_utf8(bytes).ok())
+                        .is_some_and(|script| {
+                            script.contains("sd_report() {")
+                                && script.contains("SD_SUPERVISOR_RESULT")
+                        })
+                });
+            if is_poll
+                && host.name == "beta"
+                && self
+                    .beta_unavailable
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
+                self.beta_poll_failures
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                return Err(spacedeck_core::transport::TransportError::Unreachable {
+                    host: host.name.clone(),
+                    message: "simulated outage after resume discovery".to_owned(),
+                });
+            }
+            let result = self.inner.exec(host, command, stdin).await;
+            if is_poll && host.name == "alpha" && result.is_ok() {
+                self.alpha_poll_answers
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            }
+            result
+        })
+    }
+}
+
+/// A partial observation outage after coordinated discovery must refuse before
+/// placement while retaining both active points and their durable permits.
+#[allow(
+    clippy::too_many_lines,
+    reason = "the partial-outage regression checks discovery, bounded drain refusal, and safe cleanup"
+)]
+#[tokio::test]
+async fn resume_keeps_earlier_capacity_when_one_prior_host_goes_unreachable() {
+    use spacedeck_core::run::RunPermitState;
+    use spacedeck_core::schedule::{
+        SubmitOptions, SubmittedSubmission, find_coordinated_resumption, prepare_submission,
+        resume_coordinated_manifest, submit_prepared_with_run_authority,
+    };
+
+    let mut alpha_owner = ResumeCapFixture::new("resume-cap-outage-alpha", 4);
+    let mut beta_owner = ResumeCapFixture::new("resume-cap-outage-beta", 1);
+    let alpha = alpha_owner.fixture_mut();
+    alpha.host.name = "alpha".to_owned();
+    alpha.host.addr = "alpha".to_owned();
+    alpha.host.local = true;
+    let beta = beta_owner.fixture_mut();
+    beta.host.name = "beta".to_owned();
+    beta.host.addr = "beta".to_owned();
+    beta.host.local = true;
+
+    // HostTransport routes both explicitly local hosts on this machine, so both commands can
+    // use alpha's scratch root for marker coordination while keeping separate
+    // target state roots.
+    let marker_root = alpha.root.clone();
+    let barrier_ticks = (Duration::from_secs(30).as_millis() * 3).div_ceil(20);
+    let manifest_text = format!(
+        r#"
+[manifest]
+name = "resume-cap-outage"
+on = "alpha,beta"
+max_parallel = 2
+
+[matrix]
+seed = ["alpha", "beta", "pending"]
+
+[job]
+command = ["sh", "-c", "touch \"$1/{{seed}}.started\"; i=0; while [ ! -e \"$1/{{seed}}.release\" ]; do [ \"$i\" -lt \"$2\" ] || exit 124; sleep 0.02; i=$((i + 1)); done", "sh", "{}", "{}"]
+tag = "s{{seed}}"
+"#,
+        marker_root.display(),
+        barrier_ticks
+    );
+    let release_alpha_path = marker_root.join("alpha.release");
+    let release_beta_path = marker_root.join("beta.release");
+    let release_pending_path = marker_root.join("pending.release");
+    let mut release_alpha = ResumeCapRelease::new(release_alpha_path.clone());
+    let mut release_beta = ResumeCapRelease::new(release_beta_path.clone());
+    let mut release_pending = ResumeCapRelease::new(release_pending_path.clone());
+    let alpha_started = marker_root.join("alpha.started");
+    let beta_started = marker_root.join("beta.started");
+    let pending_started = marker_root.join("pending.started");
+
+    let hosts = vec![alpha.host.clone(), beta.host.clone()];
+    let resolve = |expression: &str| match expression {
+        "alpha,beta" => Ok(hosts.clone()),
+        other => Err(format!("unexpected host expression {other:?}")),
+    };
+    let limits = spacedeck_core::inventory::Limits::default();
+    let prepared = prepare_submission(&manifest_text, None, None, &limits, &resolve).unwrap();
+    let transport = ResumeCapPartialOutageTransport {
+        inner: explicit_local_host_transport(),
+        beta_unavailable: std::sync::atomic::AtomicBool::new(false),
+        alpha_poll_answers: std::sync::atomic::AtomicUsize::new(0),
+        beta_poll_failures: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let client = JobClient::new(&transport);
+    let authority = explicit_run_authority(&client, &alpha.host, "resume-cap-outage-test").await;
+    let submitted = submit_prepared_with_run_authority(
+        &client,
+        &prepared,
+        &SubmitOptions::default(),
+        &authority,
+        &hosts,
+        &spacedeck_core::schedule::SilentObserver,
+    )
+    .await
+    .unwrap();
+    let run_id = submitted.run_id;
+    let earlier = match submitted.outcome {
+        SubmittedSubmission::Matrix(report) => report
+            .report
+            .running
+            .iter()
+            .map(|outcome| {
+                let host = hosts
+                    .iter()
+                    .find(|host| host.name == outcome.host)
+                    .expect("submitted point host was outside the fixture inventory")
+                    .clone();
+                (host, outcome.id.clone())
+            })
+            .collect::<Vec<_>>(),
+        other => panic!("expected a coordinated matrix submission, got {other:?}"),
+    };
+
+    let started_deadline = Instant::now() + Duration::from_secs(10);
+    while (!alpha_started.exists() || !beta_started.exists()) && Instant::now() < started_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let both_reached_barriers = alpha_started.exists() && beta_started.exists();
+    let resumption = find_coordinated_resumption(
+        &client,
+        &authority,
+        &hosts,
+        "resume-cap-outage",
+        Some(&run_id),
+        None,
+        &limits,
+        &resolve,
+        1,
+        None,
+    )
+    .await
+    .unwrap();
+    let discovery_hosts: std::collections::BTreeSet<_> = resumption
+        .inner
+        .existing
+        .iter()
+        .map(|(host, _, _)| host.as_str())
+        .collect();
+    let discovery_counts_both = resumption.inner.existing.len() == 2
+        && resumption.inner.remaining.len() == 1
+        && resumption.inner.max_parallel == 2
+        && discovery_hosts == ["alpha", "beta"].into_iter().collect();
+    // Beta's one slot forces the scheduler to put the second active point on
+    // alpha, where three free slots remain: enough for the queued point.
+    let readable_host_has_spare_slots = client.occupancy(&alpha.host).await.unwrap().free() == 3
+        && client.occupancy(&beta.host).await.unwrap().free() == 0;
+
+    // Discovery has proved both old points. The outage begins only now, so
+    // resume's required fresh discovery must refuse without placing the queue.
+    transport
+        .alpha_poll_answers
+        .store(0, std::sync::atomic::Ordering::Release);
+    transport
+        .beta_poll_failures
+        .store(0, std::sync::atomic::Ordering::Release);
+    transport
+        .beta_unavailable
+        .store(true, std::sync::atomic::Ordering::Release);
+    let observer = ResumeCapObserver::default();
+    let options = SubmitOptions {
+        drain_to_completion: true,
+        run_id: Some(run_id.clone()),
+        ..SubmitOptions::default()
+    };
+    let resume = resume_coordinated_manifest(
+        &client,
+        &resumption,
+        &options,
+        &authority,
+        &hosts,
+        &observer,
+    );
+    tokio::pin!(resume);
+    // This is a fail-safe bound, not a sleep. Fresh strict discovery should
+    // return the typed unread-host refusal before the drain starts.
+    let first_result = tokio::time::timeout(Duration::from_secs(30), &mut resume).await;
+    let exceeded_return_bound = first_result.is_err();
+    let mut resumed_result = first_result.ok();
+    if exceeded_return_bound {
+        // Unwind any regression that failed to return, then give its in-flight
+        // future a bounded opportunity to observe the released workload.
+        transport
+            .beta_unavailable
+            .store(false, std::sync::atomic::Ordering::Release);
+        release_alpha.release().unwrap();
+        release_beta.release().unwrap();
+        release_pending.release().unwrap();
+        resumed_result = tokio::time::timeout(Duration::from_secs(30), &mut resume)
+            .await
+            .ok();
+    }
+
+    let underlying = JobClient::new(&transport.inner);
+    let mut active_observations = Vec::new();
+    for (host, id) in &earlier {
+        let report = underlying
+            .poll_scoped(
+                host,
+                std::slice::from_ref(id),
+                spacedeck_core::launch::PollScope::All,
+            )
+            .await
+            .unwrap();
+        active_observations.push(report.jobs.iter().any(|observation| {
+            observation.id == *id
+                && !observation.status.is_terminal()
+                && observation.group_alive
+                && observation.supervisor_alive
+                && observation.liveness_error.is_none()
+        }));
+    }
+    let both_active_before_release =
+        active_observations.len() == 2 && active_observations.iter().all(|active| *active);
+    let pending_never_started = !pending_started.exists();
+    let placements_before_release = observer.placed();
+    let alpha_answers = transport
+        .alpha_poll_answers
+        .load(std::sync::atomic::Ordering::Acquire);
+    let beta_failures = transport
+        .beta_poll_failures
+        .load(std::sync::atomic::Ordering::Acquire);
+    let stored_after_refusal = client
+        .read_run_with_authority(Some(&authority), &hosts, "resume-cap-outage", &run_id)
+        .await
+        .unwrap();
+    let permits_still_submitted = earlier.iter().all(|(host, id)| {
+        stored_after_refusal.record.permits.iter().any(|permit| {
+            permit.host == host.name
+                && permit.job_id == id.to_string()
+                && permit.state == RunPermitState::Submitted
+        })
+    });
+
+    transport
+        .beta_unavailable
+        .store(false, std::sync::atomic::Ordering::Release);
+    release_alpha.release().unwrap();
+    release_beta.release().unwrap();
+    release_pending.release().unwrap();
+    // This bound derives from the shell's fail-safe and job helper.
+    let settled_earlier = tokio::time::timeout(Duration::from_secs(30), async {
+        for (host, id) in &earlier {
+            if await_resume_cap_settled(&underlying, host, id).await != JobStatus::Exited(0) {
+                return false;
+            }
+        }
+        true
+    })
+    .await
+    .unwrap_or(false);
+
+    let placed = observer.placed();
+    let mut settled_placed = true;
+    for outcome in &placed {
+        let host = if outcome.host == "alpha" {
+            &alpha.host
+        } else {
+            &beta.host
+        };
+        settled_placed &=
+            await_resume_cap_settled(&underlying, host, &outcome.id).await == JobStatus::Exited(0);
+    }
+    let resume_refused_for_beta = matches!(
+        resumed_result.as_ref(),
+        Some(Err(spacedeck_core::schedule::CoordinatedResumeError::Identity { detail, .. }))
+            if detail.contains("beta") && detail.contains("could not be read")
+    );
+    let no_cancel_or_place = placements_before_release.is_empty() && placed.is_empty();
+
+    let alpha_root = alpha.root.clone();
+    let beta_root = beta.root.clone();
+    let cleanup_proven = settled_earlier && settled_placed;
+    if cleanup_proven {
+        alpha_owner.cleanup_proven();
+        beta_owner.cleanup_proven();
+    }
+    drop(alpha_owner);
+    drop(beta_owner);
+    if cleanup_proven {
+        assert!(!alpha_root.exists(), "alpha fixture remained after cleanup");
+        assert!(!beta_root.exists(), "beta fixture remained after cleanup");
+    } else {
+        assert!(
+            alpha_root.exists() && beta_root.exists(),
+            "unsettled fixture roots were removed before cleanup was proven"
+        );
+    }
+
+    assert!(
+        both_reached_barriers,
+        "earlier points missed their barriers"
+    );
+    assert!(
+        discovery_counts_both,
+        "discovery did not count both active points"
+    );
+    assert!(
+        readable_host_has_spare_slots,
+        "fixture did not leave alpha capacity for the queued point while beta held its permit"
+    );
+    assert!(
+        !exceeded_return_bound,
+        "partial outage did not return within 30s"
+    );
+    assert!(
+        alpha_answers > 0,
+        "the readable alpha host never answered a poll"
+    );
+    assert!(
+        beta_failures >= 1,
+        "fresh strict discovery did not observe the beta outage"
+    );
+    assert!(
+        pending_never_started,
+        "pending point started during partial outage"
+    );
+    assert!(
+        both_active_before_release,
+        "resume cancelled or lost either held job"
+    );
+    assert!(
+        no_cancel_or_place,
+        "resume reported placement while budget was full"
+    );
+    assert!(
+        permits_still_submitted,
+        "strict resume refusal released or lost a held run permit"
+    );
+    assert!(
+        resume_refused_for_beta,
+        "strict resume did not refuse the unread beta host: {resumed_result:?}"
+    );
+    assert!(
+        settled_earlier && settled_placed,
+        "owned jobs did not cleanly settle"
+    );
+}
+
 /// Two scratch hosts with distinct names and distinct state roots.
 ///
 /// `LocalTransport` marks a host unreachable by inventory name, so the pair is
@@ -968,6 +3424,307 @@ fn named_pair(prefix: &str) -> (Fixture, Fixture) {
     "beta".clone_into(&mut beta.host.name);
     "beta".clone_into(&mut beta.host.addr);
     (alpha, beta)
+}
+
+/// Fails the second rank's target-side launch after rank zero has acknowledged.
+struct FailSecondGangLaunch {
+    inner: LocalTransport,
+    beta_launch_failures: std::sync::atomic::AtomicUsize,
+    first_acknowledged_job: std::sync::Mutex<Option<String>>,
+}
+
+impl FailSecondGangLaunch {
+    fn new() -> Self {
+        Self {
+            inner: LocalTransport::new(),
+            beta_launch_failures: std::sync::atomic::AtomicUsize::new(0),
+            first_acknowledged_job: std::sync::Mutex::new(None),
+        }
+    }
+}
+
+impl spacedeck_core::transport::Transport for FailSecondGangLaunch {
+    fn exec<'a>(
+        &'a self,
+        host: &'a Host,
+        command: &'a str,
+        stdin: Option<&'a [u8]>,
+    ) -> spacedeck_core::transport::BoxFuture<
+        'a,
+        Result<spacedeck_core::transport::ExecOutcome, spacedeck_core::transport::TransportError>,
+    > {
+        Box::pin(async move {
+            let is_launch = command
+                .split_whitespace()
+                .filter_map(|word| word.strip_prefix("SPACEDECK_SCRIPT_B64="))
+                .any(|encoded| {
+                    use base64::Engine as _;
+                    base64::engine::general_purpose::STANDARD
+                        .decode(encoded)
+                        .ok()
+                        .and_then(|bytes| String::from_utf8(bytes).ok())
+                        .is_some_and(|script| {
+                            script.contains("SD_LAUNCH_RC=$?; sd_prelaunch_cleanup")
+                        })
+                });
+
+            if is_launch && host.name == "beta" {
+                self.beta_launch_failures
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                return Ok(spacedeck_core::transport::ExecOutcome {
+                    exit: Some(23),
+                    stderr: "simulated rank 1 launch failure".to_owned(),
+                    ..spacedeck_core::transport::ExecOutcome::default()
+                });
+            }
+
+            let outcome =
+                spacedeck_core::transport::Transport::exec(&self.inner, host, command, stdin)
+                    .await?;
+            if is_launch && host.name == "alpha" {
+                let acknowledged = outcome
+                    .stdout
+                    .lines()
+                    .find_map(|line| line.strip_prefix("job_id="))
+                    .map(str::to_owned);
+                *self.first_acknowledged_job.lock().unwrap() = acknowledged;
+            }
+            Ok(outcome)
+        })
+    }
+}
+
+type PartialGangLaunchResult =
+    Result<Vec<(u32, String, spacedeck_core::job::JobId)>, JobClientError>;
+
+fn partial_gang_fixture() -> (
+    ResumeCapFixture,
+    ResumeCapFixture,
+    Vec<Host>,
+    spacedeck_core::gang::GangPlan,
+    spacedeck_core::gang::Admission,
+) {
+    use spacedeck_core::gang::GangPlan;
+
+    let mut alpha_owner = ResumeCapFixture::new("partial-gang-ignore-alpha", 4);
+    let mut beta_owner = ResumeCapFixture::new("partial-gang-ignore-beta", 4);
+    for (owner, name) in [(&mut alpha_owner, "alpha"), (&mut beta_owner, "beta")] {
+        let host = &mut owner.fixture_mut().host;
+        name.clone_into(&mut host.name);
+        name.clone_into(&mut host.addr);
+        host.peer_addr = Some("127.0.0.1".to_owned());
+    }
+    let hosts = vec![
+        alpha_owner.fixture().host.clone(),
+        beta_owner.fixture().host.clone(),
+    ];
+    let manifest = Manifest::from_toml(
+        r#"
+[manifest]
+name = "partial-gang"
+kind = "gang"
+on = "alpha,beta"
+workers = 2
+on_worker_exit = "ignore"
+
+[job]
+command = ["sh", "-c", "sleep 30"]
+"#,
+    )
+    .unwrap();
+    let plan = GangPlan::from_manifest(&manifest).unwrap();
+    let admission = plan
+        .admit(&[(hosts[0].clone(), 4), (hosts[1].clone(), 4)], &|_, _| {
+            true
+        })
+        .unwrap();
+    assert_eq!(admission.assignments.len(), 2);
+    assert_eq!(admission.assignments[0].host, "alpha");
+    assert_eq!(admission.assignments[1].host, "beta");
+
+    (alpha_owner, beta_owner, hosts, plan, admission)
+}
+
+async fn cleanup_partial_gang_fixture(
+    client: &JobClient<'_>,
+    hosts: &[Host],
+    result: &PartialGangLaunchResult,
+    acknowledged: Option<&spacedeck_core::job::JobId>,
+    alpha_owner: ResumeCapFixture,
+    beta_owner: ResumeCapFixture,
+) {
+    // Collect every rank if launch unexpectedly succeeds, so the fixture guard
+    // can remove these roots only after each process is proven quiescent.
+    let mut started = Vec::new();
+    match result {
+        Ok(ranks) => {
+            for (_, host_name, id) in ranks {
+                let host = hosts
+                    .iter()
+                    .find(|host| host.name == *host_name)
+                    .expect("launched rank has a fixture host");
+                started.push((host.clone(), id.clone()));
+            }
+        }
+        Err(_) => {
+            if let Some(id) = acknowledged {
+                let alpha = hosts
+                    .iter()
+                    .find(|host| host.name == "alpha")
+                    .expect("alpha fixture host");
+                started.push((alpha.clone(), id.clone()));
+            }
+        }
+    }
+
+    let mut all_started_jobs_settled = !started.is_empty();
+    for (host, id) in &started {
+        let _ = client.cancel(host, id, 1).await;
+        all_started_jobs_settled &= await_resume_cap_settled(client, host, id)
+            .await
+            .is_terminal();
+    }
+    let cleanup_proven = all_started_jobs_settled && acknowledged.is_some();
+    let alpha_root = alpha_owner.fixture().root.clone();
+    let beta_root = beta_owner.fixture().root.clone();
+    if cleanup_proven {
+        let mut alpha_owner = alpha_owner;
+        let mut beta_owner = beta_owner;
+        alpha_owner.cleanup_proven();
+        beta_owner.cleanup_proven();
+        drop(alpha_owner);
+        drop(beta_owner);
+    } else {
+        drop(alpha_owner);
+        drop(beta_owner);
+    }
+
+    // Assertions follow cleanup. If acknowledgement or quiescence is uncertain,
+    // ResumeCapFixture retains both private roots for recovery.
+    if cleanup_proven {
+        assert!(!alpha_root.exists(), "alpha fixture remained after cleanup");
+        assert!(!beta_root.exists(), "beta fixture remained after cleanup");
+    } else {
+        assert!(
+            alpha_root.exists() && beta_root.exists(),
+            "uncertain gang fixture roots were removed"
+        );
+    }
+}
+
+fn assert_partial_gang_failure(
+    transport: &FailSecondGangLaunch,
+    result: PartialGangLaunchResult,
+    acknowledged: &spacedeck_core::job::JobId,
+    acknowledged_was_nonterminal: bool,
+) {
+    let acknowledged_text = acknowledged.to_string();
+    assert_eq!(
+        transport
+            .beta_launch_failures
+            .load(std::sync::atomic::Ordering::Acquire),
+        1,
+        "the fake transport did not fail exactly rank one"
+    );
+    let error = result.expect_err("the second gang rank should fail");
+    let displayed = error.to_string();
+    assert_eq!(error.host(), Some("beta"));
+    let JobClientError::PartialGangLaunch {
+        submission_id,
+        acknowledged: ranks,
+        source,
+    } = error
+    else {
+        panic!("expected typed partial gang failure")
+    };
+    assert_eq!(submission_id, "partial-gang-submission");
+    assert_eq!(ranks.len(), 1);
+    assert_eq!(ranks[0].rank, 0);
+    assert_eq!(ranks[0].host, "alpha");
+    assert_eq!(&ranks[0].job_id, acknowledged);
+    assert_eq!(ranks[0].origin, spacedeck_core::jobs::SubmitOrigin::Created);
+    assert!(matches!(
+        *source,
+        JobClientError::LaunchIndeterminate {
+            id,
+            host,
+            reason,
+            ..
+        } if !id.is_empty()
+            && host == "beta"
+            && reason == "launch on beta failed with exit 23: simulated rank 1 launch failure"
+    ));
+    assert!(
+        displayed.contains("1 rank(s)")
+            && displayed.contains("rank 0")
+            && displayed.contains("alpha")
+            && displayed.contains(&acknowledged_text),
+        "partial launch error omitted acknowledged rank context: {displayed}"
+    );
+    assert!(
+        displayed.contains("beta") && displayed.contains("simulated rank 1 launch failure"),
+        "partial launch error did not preserve the original failure: {displayed}"
+    );
+    assert!(
+        acknowledged_was_nonterminal,
+        "the acknowledged rank was not left running under ignore before cleanup"
+    );
+}
+
+/// A later rank's nonzero launch response preserves an earlier acknowledgement
+/// under `ignore`, which leaves that worker running until reconciled.
+#[tokio::test]
+async fn partial_gang_launch_error_preserves_earlier_acknowledgement_when_ignored() {
+    use spacedeck_core::jobs::GangLaunchOptions;
+
+    let (alpha_owner, beta_owner, hosts, plan, admission) = partial_gang_fixture();
+
+    let transport = FailSecondGangLaunch::new();
+    let client = JobClient::new(&transport);
+    let submission_id = "partial-gang-submission";
+    let result = client
+        .launch_gang_with_submission_id_at(
+            &hosts,
+            &plan,
+            &admission,
+            "partial-gang-ignore",
+            submission_id,
+            1,
+            &GangLaunchOptions::default(),
+        )
+        .await;
+    let acknowledged = transport
+        .first_acknowledged_job
+        .lock()
+        .unwrap()
+        .clone()
+        .and_then(|text| spacedeck_core::job::JobId::parse(&text).ok());
+    let alpha = hosts.iter().find(|host| host.name == "alpha").unwrap();
+    let acknowledged_was_nonterminal = if let Some(id) = acknowledged.as_ref() {
+        client
+            .status(alpha, id)
+            .await
+            .is_ok_and(|status| !status.is_terminal())
+    } else {
+        false
+    };
+
+    cleanup_partial_gang_fixture(
+        &client,
+        &hosts,
+        &result,
+        acknowledged.as_ref(),
+        alpha_owner,
+        beta_owner,
+    )
+    .await;
+    let acknowledged = acknowledged.expect("rank zero did not return its launch acknowledgement");
+    assert_partial_gang_failure(
+        &transport,
+        result,
+        &acknowledged,
+        acknowledged_was_nonterminal,
+    );
 }
 
 const RESUME_MANIFEST: &str = r#"
@@ -2112,6 +4869,7 @@ async fn a_gang_watch_over_an_unreachable_fleet_retries_instead_of_calling_the_g
     let client = JobClient::new(&transport);
     let snapshot = GangWatchSnapshot {
         manifest_id: "llm".to_owned(),
+        run_id: None,
         found_on: "alpha".to_owned(),
         members: vec![GangWatchMember {
             job_id: spacedeck_core::job::JobId::mint().to_string(),

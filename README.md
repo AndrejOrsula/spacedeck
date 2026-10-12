@@ -65,6 +65,19 @@ $ spacedeck sync pull-logs --plan
 $ spacedeck completions fish
 ```
 
+[Manifest examples] cover matrices, backup,
+architecture-specific tests and gangs. Matrix and gang submissions, plus
+placement-capable resume, require a configured `[token_authority]` and an
+explicit absolute effective `state_root` on its host. Coordinated submissions
+and resumes return a run ID; use `resume MANIFEST --run-id ID` to select one, or
+omit it only when that manifest name has exactly one coordinated run. Stable
+`--token` retries reuse a run; untokened submissions create independent runs.
+Legacy job records remain readable for inspection but cannot authorize
+placement. See [agent guidance](docs/automation.md) for configuration and
+remote-client rules.
+Jobs survive client loss; queue draining and gang supervision require a live
+client. Cancellation reports uncertainty rather than claiming an unconfirmed stop.
+
 ## Interfaces
 
 - CLI: `--json` envelopes/NDJSON and `schema`; payload exit codes remain data.
@@ -77,7 +90,7 @@ $ spacedeck completions fish
 - Sessions: tmux/zellij list, peek and attach. The optional
   [zellij layout](docs/zellij/cockpit.kdl) is user configuration.
 
-## Status and documentation
+## Documentation
 
 - [Automation guide](docs/automation.md): machine output, retries and safety.
 - Generated references: [CLI](docs/reference/cli.md),

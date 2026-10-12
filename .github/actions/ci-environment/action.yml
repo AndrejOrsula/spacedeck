@@ -1,0 +1,11 @@
+name: Private CI paths
+description: Isolate per-job user, state, temporary, and tool cache paths.
+runs:
+  using: node24
+  main: index.js
+  post: index.js
+  post-if: always()
+inputs:
+  suffix:
+    description: Additional unique job suffix, for example a matrix target.
+    required: false

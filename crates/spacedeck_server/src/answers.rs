@@ -66,6 +66,9 @@ pub struct CapabilitiesFeatures {
     pub typed_mutations: bool,
     /// Owned sync and gang watch lifecycles are available.
     pub interactive_watches: bool,
+    /// Manifest submit and resume use durable coordinated run identities.
+    #[serde(default)]
+    pub coordinated_runs: bool,
 }
 
 /// REST/MCP capability and version advertisement.
@@ -163,6 +166,10 @@ pub struct PingFleet {
 #[derive(Debug, Serialize, JsonSchema)]
 #[schemars(title = "Gated", extend("type" = "object"))]
 #[serde(untagged)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "PlanRequired keeps its public Rust and serialized shape; submit plans now carry an optional run identity"
+)]
 pub enum Gated<T> {
     /// The call was expanded, recorded and not performed. Call again with the
     /// token to perform it.
@@ -183,6 +190,9 @@ pub struct PlanRequired {
     pub expires_at: u64,
     /// The verb this plan is for.
     pub action: String,
+    /// Coordinated run identity to echo when confirming a submit plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     /// Safe human-readable operation preview; sync includes per-host transfer lines.
     pub summary: String,
     /// Every host the call would reach.
@@ -490,6 +500,9 @@ pub struct ManifestJobRow {
     pub host: String,
     /// Its job id.
     pub job_id: JobId,
+    /// Durable coordinated run identity, absent on legacy v1 job metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     /// Its tag.
     pub tag: Option<String>,
     /// The matrix point it came from.
@@ -619,6 +632,9 @@ pub struct ActiveJobRow {
     pub job_id: JobId,
     /// Its lifecycle state.
     pub status: String,
+    /// Coordinated run that owns this job, omitted for legacy jobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     /// Why the target could not establish liveness for this job, when known.
     ///
     /// The row remains visible with its recorded status and occupancy.
@@ -979,6 +995,8 @@ pub struct AlreadySubmitted {
     pub idempotent: bool,
     /// The manifest the token belongs to.
     pub manifest_id: String,
+    /// Durable identity shared by this submission and any resume.
+    pub run_id: String,
     /// What happened, in a sentence.
     pub note: String,
 }
@@ -993,6 +1011,8 @@ pub struct Submitted {
     pub ok: bool,
     /// The manifest's name, which is its id.
     pub manifest_id: String,
+    /// Durable identity shared by this submission and any resume.
+    pub run_id: String,
     /// How many jobs the matrix expanded to.
     pub total: usize,
     /// Jobs that have already finished.
@@ -1122,6 +1142,8 @@ pub struct ResumePreview {
     pub ok: bool,
     /// The manifest.
     pub manifest_id: String,
+    /// Coordinated run selected by this preview.
+    pub run_id: String,
     /// The host whose copy of the manifest was used.
     pub found_on: String,
     /// How many jobs the matrix expands to.
@@ -1133,8 +1155,11 @@ pub struct ResumePreview {
     /// Always zero, because this call placed nothing.
     pub placed_now: usize,
     /// Hosts that could hold a point, did not answer, and were left out by the
-    /// caller's `hosts` narrowing, so their points were not counted. Empty
-    /// without a narrowing: then an unanswered host refuses the resume.
+    /// caller's `hosts` narrowing. Their points are absent from this preview's
+    /// placement counts, but reporting them does not free uncertain run
+    /// permits or authorize replacements. Missing records for submitted
+    /// permits can still refuse resume. Empty without a narrowing: then an
+    /// unanswered host refuses the resume.
     pub unread_excluded: Vec<String>,
     /// Liveness diagnostics for already placed jobs. Absent when every
     /// retained job had a definite liveness observation.
@@ -1166,6 +1191,8 @@ pub struct Resume {
     pub ok: bool,
     /// The manifest.
     pub manifest_id: String,
+    /// Coordinated run selected by this placement attempt.
+    pub run_id: String,
     /// The host whose copy of the manifest was used.
     pub found_on: String,
     /// How many jobs the matrix expands to.
@@ -1181,7 +1208,10 @@ pub struct Resume {
     /// What to do next.
     pub note: String,
     /// Hosts that could hold a point, did not answer, and were left out by the
-    /// caller's `hosts` narrowing, so their points were not counted.
+    /// caller's `hosts` narrowing. Their points are absent from this call's
+    /// placement counts, but reporting them does not free uncertain run
+    /// permits or authorize replacements. Missing records for submitted
+    /// permits can still refuse resume.
     pub unread_excluded: Vec<String>,
     /// Liveness diagnostics for already placed jobs. Absent when every
     /// retained job had a definite liveness observation.

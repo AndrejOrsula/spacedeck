@@ -41,6 +41,7 @@ use base64::Engine as _;
 use crate::job::{JobId, JobMeta, StateRoot};
 use crate::manifest::RenderedCommand;
 use crate::render::{RenderError, Script, append_process_group_probe, sh_quote};
+use crate::run::RunId;
 
 /// The workflow guard is normally an argv wrapper. Launch payloads are
 /// persisted as shell scripts, though, so quoting this source inline would
@@ -72,6 +73,33 @@ const STDERR_TAIL_MAX_LINES: usize = 20;
 
 /// Base64 output for the bounded stderr source read cannot exceed this size.
 const STDERR_TAIL_MAX_ENCODED_BYTES: usize = STDERR_TAIL_SOURCE_BYTES.div_ceil(3) * 4;
+
+/// Maximum candidate records returned by one target-side retention scan.
+pub(crate) const MAX_PRUNE_CANDIDATES: usize = 16_384;
+
+/// Maximum selected jobs removed by one target-side retention transaction.
+#[cfg(any(feature = "system", test))]
+pub(crate) const MAX_PRUNE_BATCH: usize = 128;
+
+/// Retention identity proven by the target-side job record.
+#[cfg(any(feature = "system", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PruneIdentity {
+    /// Exact legacy metadata schema with no run identity.
+    Legacy,
+    /// Exact coordinated run identity.
+    Coordinated(RunId),
+    /// Missing, malformed, or contradictory identity evidence.
+    Unknown,
+}
+
+/// One old, inactive, ended target job considered for retention.
+#[cfg(any(feature = "system", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PruneCandidate {
+    pub(crate) job_id: JobId,
+    pub(crate) identity: PruneIdentity,
+}
 
 /// How often the supervisor checks log size, in seconds.
 const LOG_CHECK_INTERVAL_SECS: u32 = 30;
@@ -143,6 +171,13 @@ impl LaunchSpec {
             log_cap_bytes: DEFAULT_LOG_CAP_BYTES,
             path: None,
         }
+    }
+
+    /// Marks this launch as belonging to a coordinated manifest run.
+    #[must_use]
+    pub fn with_run_id(mut self, run_id: RunId) -> Self {
+        self.meta.set_run_id(run_id);
+        self
     }
 }
 
@@ -276,6 +311,23 @@ pub fn launch(spec: &LaunchSpec) -> Result<Launch, LaunchError> {
     let terminator = format!("SPACEDECK_EOF_{}", &spec.job_id.as_str()[3..]);
     let workflow_guard = workflow_guard_args(&spec.command).is_some();
     let env_len = env_payload(&spec.env)?.len();
+
+    if !spec.meta.is_supported_version() {
+        return Err(LaunchError::Metadata {
+            message: "unsupported metadata schema/run_id pairing".to_owned(),
+        });
+    }
+    let run_identity = match (spec.meta.schema.as_str(), spec.meta.run_id.as_ref()) {
+        (crate::contract::SCHEMA, None) => "legacy".to_owned(),
+        (crate::job::JOB_META_V2_SCHEMA, Some(run_id)) => {
+            format!("v2:{}", run_id.as_str())
+        }
+        _ => {
+            return Err(LaunchError::Metadata {
+                message: "unsupported metadata schema/run_id pairing".to_owned(),
+            });
+        }
+    };
 
     let payload = payload_script(spec)?;
     let supervisor = supervisor_script(spec);
@@ -443,6 +495,11 @@ pub fn launch(spec: &LaunchSpec) -> Result<Launch, LaunchError> {
         s,
         "printf '%s\\n' {} >\"$SD_DIR/meta.json.tmp\" && mv \"$SD_DIR/meta.json.tmp\" \"$SD_DIR/meta.json\"",
         sh_quote(&meta)
+    );
+    let _ = writeln!(
+        s,
+        "printf '%s\\n' {} >\"$SD_DIR/run_identity.tmp\" && mv \"$SD_DIR/run_identity.tmp\" \"$SD_DIR/run_identity\"",
+        sh_quote(&run_identity)
     );
     let _ = writeln!(s, "printf '%s\\n' {} >\"$SD_DIR/cmd\"", sh_quote(&cmd_json));
     let slots = spec.meta.slots.join("\n");
@@ -1303,6 +1360,66 @@ pub fn poll_script(state_root: &StateRoot, extra: &[JobId], scope: PollScope) ->
     let _ = writeln!(s, "  SD_JOB=\"$1\"");
     let _ = writeln!(s, "  SD_D=\"$SD_STATE/jobs/$SD_JOB\"");
     let _ = writeln!(s, "  [ -d \"$SD_D\" ] || return 0");
+    // The one-job identity mirror avoids reopening/parsing meta.json for every
+    // normal listing. Older directories have no mirror, so derive the same
+    // sentinel from their recorded schema and run_id; absent or damaged schema
+    // is `invalid`, never an implicit legacy record.
+    let _ = writeln!(
+        s,
+        "  if [ -e \"$SD_D/run_identity\" ] || [ -L \"$SD_D/run_identity\" ]; then"
+    );
+    let _ = writeln!(
+        s,
+        "    if [ -f \"$SD_D/run_identity\" ] && [ ! -L \"$SD_D/run_identity\" ]; then"
+    );
+    let _ = writeln!(
+        s,
+        "      SD_RUN_IDENTITY=$(cat \"$SD_D/run_identity\" 2>/dev/null || echo invalid)"
+    );
+    let _ = writeln!(s, "    else");
+    let _ = writeln!(s, "      SD_RUN_IDENTITY=invalid");
+    let _ = writeln!(s, "    fi");
+    let _ = writeln!(s, "  else");
+    let _ = writeln!(
+        s,
+        "    SD_META_SCHEMA=$(sed -n '1s/.*\"schema\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' \"$SD_D/meta.json\" 2>/dev/null || echo '')"
+    );
+    let _ = writeln!(
+        s,
+        "    SD_META_RUN_ID=$(sed -n '1s/.*\"run_id\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' \"$SD_D/meta.json\" 2>/dev/null || echo '')"
+    );
+    let _ = writeln!(
+        s,
+        "    SD_META_RUN_ID_FIELD=$(sed -n '1s/.*\"run_id\"[[:space:]]*:.*/present/p' \"$SD_D/meta.json\" 2>/dev/null || echo '')"
+    );
+    let _ = writeln!(s, "    SD_RUN_IDENTITY=invalid");
+    let _ = writeln!(s, "    case \"$SD_META_SCHEMA\" in");
+    let _ = writeln!(
+        s,
+        "      {}) [ -z \"$SD_META_RUN_ID_FIELD\" ] && SD_RUN_IDENTITY=legacy ;;",
+        sh_quote(crate::contract::SCHEMA)
+    );
+    let _ = writeln!(
+        s,
+        "      {}) if [ -z \"$SD_META_RUN_ID\" ]; then SD_RUN_IDENTITY=v2:; else SD_RUN_IDENTITY=v2:$SD_META_RUN_ID; fi ;;",
+        sh_quote(crate::job::JOB_META_V2_SCHEMA)
+    );
+    let _ = writeln!(s, "      *) : ;;");
+    let _ = writeln!(s, "    esac");
+    let _ = writeln!(s, "  fi");
+    let _ = writeln!(s, "  case \"$SD_RUN_IDENTITY\" in");
+    let _ = writeln!(s, "    legacy|v2:) : ;;");
+    let _ = writeln!(s, "    v2:*)");
+    let _ = writeln!(s, "      SD_RUN_ID_RAW=${{SD_RUN_IDENTITY#v2:}}");
+    let _ = writeln!(s, "      case \"$SD_RUN_ID_RAW\" in");
+    let _ = writeln!(s, "        ''|*[!0-9a-f]*) SD_RUN_IDENTITY=invalid ;;");
+    let _ = writeln!(
+        s,
+        "        *) [ \"${{#SD_RUN_ID_RAW}}\" -eq 64 ] || SD_RUN_IDENTITY=invalid ;;"
+    );
+    let _ = writeln!(s, "      esac ;;");
+    let _ = writeln!(s, "    *) SD_RUN_IDENTITY=invalid ;;");
+    let _ = writeln!(s, "  esac");
     // Marker contents are untrusted target data. Keep raw values for
     // classification, but only validated values reach the tab-delimited wire.
     let _ = writeln!(
@@ -1570,9 +1687,9 @@ pub fn poll_script(state_root: &StateRoot, extra: &[JobId], scope: PollScope) ->
     let _ = writeln!(s, "  SD_COUNT=$((SD_COUNT + 1))");
     let _ = writeln!(
         s,
-        "  printf 'job\\t%s\\t%s\\t%s\\t%s,%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \
+        "  printf 'job\\t%s\\t%s\\t%s\\t%s,%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \
          \"$SD_JOB\" \"$SD_ST\" \"$SD_PG\" \"$SD_A\" \"$SD_B\" \"$SD_KEY\" \
-         \"$SD_MF\" \"$SD_GG\" \"$SD_TN\" \"$SD_TAG\" \"$SD_LIVENESS\""
+         \"$SD_MF\" \"$SD_GG\" \"$SD_TN\" \"$SD_TAG\" \"$SD_LIVENESS\" \"$SD_RUN_IDENTITY\""
     );
     let _ = writeln!(s, "}}");
     // The index for the cheap case, the retained job directories for the
@@ -2289,30 +2406,105 @@ pub fn occupancy_script(state_root: &StateRoot) -> String {
 #[must_use]
 pub fn prune_script(state_root: &StateRoot, days: u32) -> String {
     let mut s = String::new();
+    let active_dir = crate::job::ACTIVE_DIR;
     let _ = writeln!(s, "SD_STATE={}", sh_quote(state_root.path()));
     let _ = writeln!(s, "SD_N=0");
+    let _ = writeln!(s, "SD_SEEN=0");
+    append_legacy_prune_identity_check(&mut s);
     let _ = writeln!(s, "if [ -d \"$SD_STATE/jobs\" ]; then");
     let _ = writeln!(s, "  for SD_D in \"$SD_STATE/jobs/\"*; do");
-    let _ = writeln!(s, "    [ -d \"$SD_D\" ] || continue");
+    let _ = writeln!(s, "    [ -d \"$SD_D\" ] && [ ! -L \"$SD_D\" ] || continue");
     let _ = writeln!(s, "    SD_J=${{SD_D##*/}}");
-    // Still indexed as active: leave it alone whatever its age.
+    let _ = writeln!(s, "    [ -e \"$SD_STATE/{active_dir}/$SD_J\" ] && continue");
     let _ = writeln!(
         s,
-        "    [ -e \"$SD_STATE/{}/$SD_J\" ] && continue",
-        crate::job::ACTIVE_DIR
+        "    [ -f \"$SD_D/ended\" ] && [ ! -L \"$SD_D/ended\" ] || continue"
     );
-    // No `ended` file: the supervisor never finished, so this is either a live
-    // job or one whose outcome is still worth reading.
-    let _ = writeln!(s, "    [ -f \"$SD_D/ended\" ] || continue");
     let _ = writeln!(
         s,
         "    [ -n \"$(find \"$SD_D/ended\" -mtime +{days} 2>/dev/null)\" ] || continue"
     );
-    let _ = writeln!(s, "    rm -rf \"$SD_D\" 2>/dev/null && SD_N=$((SD_N + 1))");
+    let _ = writeln!(
+        s,
+        "    SD_SEEN=$((SD_SEEN + 1)); [ \"$SD_SEEN\" -le {MAX_PRUNE_CANDIDATES} ] || exit 73"
+    );
+    let _ = writeln!(
+        s,
+        "    sd_legacy \"$SD_D\" || {{ printf '%s\\n' 'eligible job identity is not verified legacy' >&2; exit 74; }}"
+    );
+    let _ = writeln!(s, "  done");
+    let _ = writeln!(s, "  SD_SEEN=0");
+    let _ = writeln!(s, "  for SD_D in \"$SD_STATE/jobs/\"*; do");
+    let _ = writeln!(s, "    [ -d \"$SD_D\" ] && [ ! -L \"$SD_D\" ] || continue");
+    let _ = writeln!(s, "    SD_J=${{SD_D##*/}}");
+    // Still indexed as active: leave it alone whatever its age.
+    let _ = writeln!(s, "    [ -e \"$SD_STATE/{active_dir}/$SD_J\" ] && continue");
+    // No `ended` file: the supervisor never finished, so this is either a live
+    // job or one whose outcome is still worth reading.
+    let _ = writeln!(
+        s,
+        "    [ -f \"$SD_D/ended\" ] && [ ! -L \"$SD_D/ended\" ] || continue"
+    );
+    let _ = writeln!(
+        s,
+        "    [ -n \"$(find \"$SD_D/ended\" -mtime +{days} 2>/dev/null)\" ] || continue"
+    );
+    let _ = writeln!(
+        s,
+        "    SD_SEEN=$((SD_SEEN + 1)); [ \"$SD_SEEN\" -le {MAX_PRUNE_CANDIDATES} ] || exit 73"
+    );
+    let _ = writeln!(
+        s,
+        "    sd_legacy \"$SD_D\" || {{ printf '%s\\n' 'eligible job identity is not verified legacy' >&2; exit 74; }}"
+    );
+    let _ = writeln!(
+        s,
+        "    rm -rf \"$SD_D\" 2>/dev/null && [ ! -e \"$SD_D\" ] && SD_N=$((SD_N + 1)) || exit 78"
+    );
     let _ = writeln!(s, "  done");
     let _ = writeln!(s, "fi");
     let _ = writeln!(s, "printf 'pruned=%s\\n' \"$SD_N\"");
     s
+}
+
+fn append_legacy_prune_identity_check(s: &mut String) {
+    let _ = writeln!(s, "sd_legacy() {{");
+    let _ = writeln!(s, "  SD_D=$1");
+    let _ = writeln!(
+        s,
+        "  [ -d \"$SD_D\" ] && [ ! -L \"$SD_D\" ] && [ -f \"$SD_D/meta.json\" ] && [ ! -L \"$SD_D/meta.json\" ] || return 1"
+    );
+    let _ = writeln!(
+        s,
+        "  SD_SCHEMA=$(sed -n '1s/.*\\\"schema\\\"[[:space:]]*:[[:space:]]*\\\"\\([^\\\"]*\\)\\\".*/\\1/p' \"$SD_D/meta.json\" 2>/dev/null)"
+    );
+    let _ = writeln!(
+        s,
+        "  SD_META_JOB=$(sed -n '1s/.*\\\"job_id\\\"[[:space:]]*:[[:space:]]*\\\"\\([^\\\"]*\\)\\\".*/\\1/p' \"$SD_D/meta.json\" 2>/dev/null); [ \"$SD_META_JOB\" = \"${{SD_D##*/}}\" ] || return 1"
+    );
+    let _ = writeln!(
+        s,
+        "  SD_HAS_RUN=$(sed -n '1s/.*\\\"run_id\\\"[[:space:]]*:.*/yes/p' \"$SD_D/meta.json\" 2>/dev/null)"
+    );
+    let _ = writeln!(
+        s,
+        "  [ \"$SD_SCHEMA\" = {} ] && [ -z \"$SD_HAS_RUN\" ] || return 1",
+        sh_quote(crate::contract::SCHEMA)
+    );
+    let _ = writeln!(
+        s,
+        "  if [ -e \"$SD_D/run_identity\" ] || [ -L \"$SD_D/run_identity\" ]; then"
+    );
+    let _ = writeln!(
+        s,
+        "    [ -f \"$SD_D/run_identity\" ] && [ ! -L \"$SD_D/run_identity\" ] || return 1"
+    );
+    let _ = writeln!(
+        s,
+        "    [ \"$(cat \"$SD_D/run_identity\" 2>/dev/null)\" = legacy ] || return 1"
+    );
+    let _ = writeln!(s, "  fi");
+    let _ = writeln!(s, "  return 0; }}");
 }
 
 /// Parses [`prune_script`] output.
@@ -2323,6 +2515,303 @@ pub fn parse_prune(stdout: &str) -> usize {
         .find_map(|l| l.trim().strip_prefix("pruned="))
         .and_then(|n| n.trim().parse().ok())
         .unwrap_or(0)
+}
+
+/// Lists bounded target-side retention candidates with exact run identity.
+#[cfg(any(feature = "system", test))]
+#[must_use]
+pub(crate) fn prune_candidates_script(state_root: &StateRoot, days: u32) -> String {
+    let mut s = String::new();
+    let _ = writeln!(s, "SD_STATE={}", sh_quote(state_root.path()));
+    let _ = writeln!(s, "SD_N=0");
+    let _ = writeln!(s, "printf 'prune-candidates-v1\\n'");
+    let _ = writeln!(s, "sd_identity() {{");
+    let _ = writeln!(s, "  SD_D=$1; SD_ID=unknown");
+    let _ = writeln!(
+        s,
+        "  [ -d \"$SD_D\" ] && [ ! -L \"$SD_D\" ] || {{ printf '%s\\n' unknown; return; }}"
+    );
+    let _ = writeln!(
+        s,
+        "  [ -f \"$SD_D/meta.json\" ] && [ ! -L \"$SD_D/meta.json\" ] || {{ printf '%s\\n' unknown; return; }}"
+    );
+    let _ = writeln!(
+        s,
+        "  SD_SCHEMA=$(sed -n '1s/.*\\\"schema\\\"[[:space:]]*:[[:space:]]*\\\"\\([^\\\"]*\\)\\\".*/\\1/p' \"$SD_D/meta.json\" 2>/dev/null)"
+    );
+    let _ = writeln!(
+        s,
+        "  SD_META_JOB=$(sed -n '1s/.*\\\"job_id\\\"[[:space:]]*:[[:space:]]*\\\"\\([^\\\"]*\\)\\\".*/\\1/p' \"$SD_D/meta.json\" 2>/dev/null); [ \"$SD_META_JOB\" = \"${{SD_D##*/}}\" ] || {{ printf '%s\\n' unknown; return; }}"
+    );
+    let _ = writeln!(
+        s,
+        "  SD_RUN=$(sed -n '1s/.*\\\"run_id\\\"[[:space:]]*:[[:space:]]*\\\"\\([^\\\"]*\\)\\\".*/\\1/p' \"$SD_D/meta.json\" 2>/dev/null)"
+    );
+    let _ = writeln!(
+        s,
+        "  SD_HAS_RUN=$(sed -n '1s/.*\\\"run_id\\\"[[:space:]]*:.*/yes/p' \"$SD_D/meta.json\" 2>/dev/null)"
+    );
+    let _ = writeln!(
+        s,
+        "  if [ -e \"$SD_D/run_identity\" ] || [ -L \"$SD_D/run_identity\" ]; then"
+    );
+    let _ = writeln!(
+        s,
+        "    [ -f \"$SD_D/run_identity\" ] && [ ! -L \"$SD_D/run_identity\" ] || {{ printf '%s\\n' unknown; return; }}"
+    );
+    let _ = writeln!(s, "    SD_MARK=$(cat \"$SD_D/run_identity\" 2>/dev/null)");
+    let _ = writeln!(s, "    case \"$SD_MARK\" in");
+    let _ = writeln!(
+        s,
+        "      legacy) [ \"$SD_SCHEMA\" = {} ] && [ -z \"$SD_HAS_RUN\" ] && SD_ID=legacy ;;",
+        sh_quote(crate::contract::SCHEMA)
+    );
+    let _ = writeln!(
+        s,
+        "      v2:*) SD_RAW=${{SD_MARK#v2:}}; case \"$SD_RAW\" in ''|*[!0-9a-f]*) : ;; *) [ \"${{#SD_RAW}}\" -eq 64 ] && [ \"$SD_SCHEMA\" = {} ] && [ \"$SD_RUN\" = \"$SD_RAW\" ] && SD_ID=coordinated:$SD_RAW ;; esac ;;",
+        sh_quote(crate::job::JOB_META_V2_SCHEMA)
+    );
+    let _ = writeln!(s, "      *) : ;; esac");
+    let _ = writeln!(s, "  else");
+    let _ = writeln!(
+        s,
+        "    if [ \"$SD_SCHEMA\" = {} ] && [ -z \"$SD_HAS_RUN\" ]; then SD_ID=legacy; fi",
+        sh_quote(crate::contract::SCHEMA)
+    );
+    let _ = writeln!(
+        s,
+        "    if [ \"$SD_SCHEMA\" = {} ] && [ -n \"$SD_RUN\" ]; then SD_RAW=$SD_RUN; case \"$SD_RAW\" in ''|*[!0-9a-f]*) : ;; *) [ \"${{#SD_RAW}}\" -eq 64 ] && SD_ID=coordinated:$SD_RAW ;; esac; fi",
+        sh_quote(crate::job::JOB_META_V2_SCHEMA)
+    );
+    let _ = writeln!(s, "  fi");
+    let _ = writeln!(s, "  printf '%s\\n' \"$SD_ID\"");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(
+        s,
+        "if [ -d \"$SD_STATE/jobs\" ] && [ ! -L \"$SD_STATE/jobs\" ]; then"
+    );
+    let _ = writeln!(s, "  for SD_D in \"$SD_STATE/jobs/\"*; do");
+    let _ = writeln!(s, "    [ -d \"$SD_D\" ] && [ ! -L \"$SD_D\" ] || continue");
+    let _ = writeln!(s, "    SD_J=${{SD_D##*/}}");
+    let active_dir = crate::job::ACTIVE_DIR;
+    let _ = writeln!(s, "    [ -e \"$SD_STATE/{active_dir}/$SD_J\" ] && continue");
+    let _ = writeln!(
+        s,
+        "    [ -f \"$SD_D/ended\" ] && [ ! -L \"$SD_D/ended\" ] || continue"
+    );
+    let _ = writeln!(
+        s,
+        "    [ -n \"$(find \"$SD_D/ended\" -mtime +{days} 2>/dev/null)\" ] || continue"
+    );
+    let _ = writeln!(
+        s,
+        "    SD_N=$((SD_N + 1)); [ \"$SD_N\" -le {MAX_PRUNE_CANDIDATES} ] || exit 73"
+    );
+    let _ = writeln!(s, "    SD_ID=$(sd_identity \"$SD_D\")");
+    let _ = writeln!(
+        s,
+        "    printf 'candidate\\t%s\\t%s\\n' \"$SD_J\" \"$SD_ID\""
+    );
+    let _ = writeln!(s, "  done");
+    let _ = writeln!(s, "fi");
+    let _ = writeln!(s, "printf 'count\\t%s\\ncomplete\\n' \"$SD_N\"");
+    s
+}
+
+/// Removes at most one bounded batch after repeating every deletion guard.
+#[cfg(any(feature = "system", test))]
+#[must_use]
+pub(crate) fn prune_selected_script(
+    state_root: &StateRoot,
+    days: u32,
+    candidates: &[PruneCandidate],
+) -> Option<String> {
+    if candidates.is_empty() || candidates.len() > MAX_PRUNE_BATCH {
+        return None;
+    }
+    if candidates.iter().enumerate().any(|(index, candidate)| {
+        candidates[..index]
+            .iter()
+            .any(|previous| previous.job_id == candidate.job_id)
+    }) {
+        return None;
+    }
+    let mut s = String::new();
+    let _ = writeln!(s, "SD_STATE={}", sh_quote(state_root.path()));
+    let _ = writeln!(s, "SD_N=0");
+    let _ = writeln!(
+        s,
+        "[ -d \"$SD_STATE/jobs\" ] && [ ! -L \"$SD_STATE/jobs\" ] || exit 75"
+    );
+    let active_dir = crate::job::ACTIVE_DIR;
+    let _ = writeln!(s, "sd_identity() {{");
+    let _ = writeln!(s, "  SD_D=$1; SD_ID=unknown");
+    let _ = writeln!(
+        s,
+        "  [ -f \"$SD_D/meta.json\" ] && [ ! -L \"$SD_D/meta.json\" ] || {{ printf '%s\\n' unknown; return; }}"
+    );
+    let _ = writeln!(
+        s,
+        "  SD_SCHEMA=$(sed -n '1s/.*\\\"schema\\\"[[:space:]]*:[[:space:]]*\\\"\\([^\\\"]*\\)\\\".*/\\1/p' \"$SD_D/meta.json\" 2>/dev/null)"
+    );
+    let _ = writeln!(
+        s,
+        "  SD_META_JOB=$(sed -n '1s/.*\\\"job_id\\\"[[:space:]]*:[[:space:]]*\\\"\\([^\\\"]*\\)\\\".*/\\1/p' \"$SD_D/meta.json\" 2>/dev/null); [ \"$SD_META_JOB\" = \"${{SD_D##*/}}\" ] || {{ printf '%s\\n' unknown; return; }}"
+    );
+    let _ = writeln!(
+        s,
+        "  SD_RUN=$(sed -n '1s/.*\\\"run_id\\\"[[:space:]]*:[[:space:]]*\\\"\\([^\\\"]*\\)\\\".*/\\1/p' \"$SD_D/meta.json\" 2>/dev/null)"
+    );
+    let _ = writeln!(
+        s,
+        "  SD_HAS_RUN=$(sed -n '1s/.*\\\"run_id\\\"[[:space:]]*:.*/yes/p' \"$SD_D/meta.json\" 2>/dev/null)"
+    );
+    let _ = writeln!(
+        s,
+        "  if [ -e \"$SD_D/run_identity\" ] || [ -L \"$SD_D/run_identity\" ]; then"
+    );
+    let _ = writeln!(
+        s,
+        "    [ -f \"$SD_D/run_identity\" ] && [ ! -L \"$SD_D/run_identity\" ] || {{ printf '%s\\n' unknown; return; }}"
+    );
+    let _ = writeln!(
+        s,
+        "    SD_MARK=$(cat \"$SD_D/run_identity\" 2>/dev/null); case \"$SD_MARK\" in legacy) [ \"$SD_SCHEMA\" = {} ] && [ -z \"$SD_HAS_RUN\" ] && SD_ID=legacy ;; v2:*) SD_RAW=${{SD_MARK#v2:}}; case \"$SD_RAW\" in ''|*[!0-9a-f]*) : ;; *) [ \"${{#SD_RAW}}\" -eq 64 ] && [ \"$SD_SCHEMA\" = {} ] && [ \"$SD_RUN\" = \"$SD_RAW\" ] && SD_ID=coordinated:$SD_RAW ;; esac ;; esac",
+        sh_quote(crate::contract::SCHEMA),
+        sh_quote(crate::job::JOB_META_V2_SCHEMA)
+    );
+    let _ = writeln!(s, "  else");
+    let _ = writeln!(
+        s,
+        "    [ \"$SD_SCHEMA\" = {} ] && [ -z \"$SD_HAS_RUN\" ] && SD_ID=legacy; if [ \"$SD_SCHEMA\" = {} ] && [ -n \"$SD_RUN\" ]; then SD_RAW=$SD_RUN; case \"$SD_RAW\" in ''|*[!0-9a-f]*) : ;; *) [ \"${{#SD_RAW}}\" -eq 64 ] && SD_ID=coordinated:$SD_RAW ;; esac; fi",
+        sh_quote(crate::contract::SCHEMA),
+        sh_quote(crate::job::JOB_META_V2_SCHEMA)
+    );
+    let _ = writeln!(s, "  fi");
+    let _ = writeln!(s, "  printf '%s\\n' \"$SD_ID\"; }}");
+    for candidate in candidates {
+        let expected = match &candidate.identity {
+            PruneIdentity::Legacy => "legacy".to_owned(),
+            PruneIdentity::Coordinated(run_id) => {
+                let run_id = run_id.as_str();
+                format!("coordinated:{run_id}")
+            }
+            PruneIdentity::Unknown => return None,
+        };
+        let _ = writeln!(
+            s,
+            "SD_J={}; SD_EXPECTED={}; SD_D=\"$SD_STATE/jobs/$SD_J\"",
+            sh_quote(candidate.job_id.as_str()),
+            sh_quote(&expected)
+        );
+        let _ = writeln!(
+            s,
+            "[ -d \"$SD_D\" ] && [ ! -L \"$SD_D\" ] && [ ! -e \"$SD_STATE/{active_dir}/$SD_J\" ] && [ -f \"$SD_D/ended\" ] && [ ! -L \"$SD_D/ended\" ] || exit 75"
+        );
+        let _ = writeln!(
+            s,
+            "[ -n \"$(find \"$SD_D/ended\" -mtime +{days} 2>/dev/null)\" ] || exit 76"
+        );
+        let _ = writeln!(
+            s,
+            "[ \"$(sd_identity \"$SD_D\")\" = \"$SD_EXPECTED\" ] || exit 77"
+        );
+        let _ = writeln!(
+            s,
+            "rm -rf \"$SD_D\" 2>/dev/null || exit 78; [ ! -e \"$SD_D\" ] || exit 79; SD_N=$((SD_N + 1))"
+        );
+    }
+    let _ = writeln!(s, "printf 'pruned-v1\\t%s\\ncomplete\\n' \"$SD_N\"");
+    Some(s)
+}
+
+/// Parses the bounded, complete candidate frame.
+#[cfg(any(feature = "system", test))]
+pub(crate) fn parse_prune_candidates(stdout: &str) -> Result<Vec<PruneCandidate>, String> {
+    let mut lines = stdout.lines();
+    if lines.next() != Some("prune-candidates-v1") {
+        return Err("missing prune candidate protocol version".to_owned());
+    }
+    let mut candidates = Vec::new();
+    let mut expected_count = None;
+    let mut complete = false;
+    for line in lines {
+        if let Some(count) = line.strip_prefix("count\t") {
+            if expected_count.is_some() || complete {
+                return Err("duplicate prune candidate count".to_owned());
+            }
+            let count = count
+                .parse::<usize>()
+                .map_err(|_| "invalid prune candidate count".to_owned())?;
+            if count > MAX_PRUNE_CANDIDATES {
+                return Err("prune candidate count exceeds the protocol bound".to_owned());
+            }
+            expected_count = Some(count);
+        } else if line == "complete" {
+            if complete || expected_count.is_none() {
+                return Err("duplicate prune completion frame".to_owned());
+            }
+            complete = true;
+        } else {
+            if expected_count.is_some() || complete {
+                return Err("candidate appeared after the count frame".to_owned());
+            }
+            let mut fields = line.split('\t');
+            if fields.next() != Some("candidate") {
+                return Err("invalid prune candidate record".to_owned());
+            }
+            let id = fields
+                .next()
+                .ok_or_else(|| "candidate omitted job id".to_owned())?;
+            let identity = fields
+                .next()
+                .ok_or_else(|| "candidate omitted identity".to_owned())?;
+            if fields.next().is_some() {
+                return Err("candidate had extra fields".to_owned());
+            }
+            let job_id =
+                JobId::parse(id).map_err(|_| "candidate had an invalid job id".to_owned())?;
+            let identity = match identity {
+                "legacy" => PruneIdentity::Legacy,
+                "unknown" => PruneIdentity::Unknown,
+                value if value.starts_with("coordinated:") => {
+                    let run_id = RunId::parse(value[12..].to_owned())
+                        .map_err(|_| "candidate had an invalid coordinated run id".to_owned())?;
+                    PruneIdentity::Coordinated(run_id)
+                }
+                _ => return Err("candidate had an unsupported identity".to_owned()),
+            };
+            if candidates
+                .iter()
+                .any(|candidate: &PruneCandidate| candidate.job_id == job_id)
+            {
+                return Err("duplicate prune candidate job id".to_owned());
+            }
+            if candidates.len() == MAX_PRUNE_CANDIDATES {
+                return Err("prune candidate count exceeds the protocol bound".to_owned());
+            }
+            candidates.push(PruneCandidate { job_id, identity });
+        }
+    }
+    if !complete || expected_count != Some(candidates.len()) {
+        return Err("incomplete or inconsistent prune candidate frame".to_owned());
+    }
+    Ok(candidates)
+}
+
+/// Parses the bounded selected-deletion completion frame.
+#[cfg(any(feature = "system", test))]
+pub(crate) fn parse_prune_selected(stdout: &str, expected: usize) -> Result<usize, String> {
+    let mut lines = stdout.lines();
+    let count = lines
+        .next()
+        .and_then(|line| line.strip_prefix("pruned-v1\t"))
+        .and_then(|count| count.parse::<usize>().ok())
+        .ok_or_else(|| "missing prune deletion count".to_owned())?;
+    if count != expected || lines.next() != Some("complete") || lines.next().is_some() {
+        return Err("incomplete or inconsistent prune deletion frame".to_owned());
+    }
+    Ok(count)
 }
 
 /// Lists GPU compute processes and this user's job process groups, together.
@@ -2689,10 +3178,317 @@ pub fn parse_claim(stdout: &str) -> Option<Vec<String>> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use std::collections::BTreeMap;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt as _;
     use std::process::Command;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+
+    #[test]
+    fn prune_candidate_protocol_requires_complete_exact_bounded_frame() {
+        let id = JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap();
+        let run = "a".repeat(64);
+        let frame = format!(
+            "prune-candidates-v1\ncandidate\t{id}\tlegacy\ncandidate\t{id}-x\tcoordinated:{run}\ncount\t2\ncomplete\n"
+        );
+        // Invalid job identifiers must fail the whole frame rather than
+        // returning a partial success.
+        assert!(parse_prune_candidates(&frame).is_err());
+
+        let valid = format!(
+            "prune-candidates-v1\ncandidate\t{id}\tcoordinated:{run}\ncount\t1\ncomplete\n"
+        );
+        let parsed = parse_prune_candidates(&valid).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(
+            parsed[0].identity,
+            PruneIdentity::Coordinated(RunId::parse(run).unwrap())
+        );
+        assert!(parse_prune_candidates(&valid.replace("complete\n", "")).is_err());
+        assert!(parse_prune_candidates(&valid.replace("count\t1", "count\t16385")).is_err());
+    }
+
+    #[test]
+    fn prune_selected_protocol_requires_exact_deletion_count_and_end_frame() {
+        assert_eq!(parse_prune_selected("pruned-v1\t2\ncomplete\n", 2), Ok(2));
+        assert!(parse_prune_selected("pruned-v1\t1\ncomplete\n", 2).is_err());
+        assert!(parse_prune_selected("pruned-v1\t2\n", 2).is_err());
+        assert!(parse_prune_selected("pruned-v1\t2\ncomplete\nextra\n", 2).is_err());
+    }
+
+    #[test]
+    fn prune_scripts_keep_identity_and_liveness_guards() {
+        let root = StateRoot::under("/state", "machine-a");
+        let id = job_id();
+        let candidate = PruneCandidate {
+            job_id: id.clone(),
+            identity: PruneIdentity::Legacy,
+        };
+        let scan = prune_candidates_script(&root, 7);
+        assert!(scan.contains("prune-candidates-v1"));
+        assert!(scan.contains("run_identity"));
+        assert!(scan.contains("job_id"));
+        assert!(scan.contains("-mtime +7"));
+        assert!(scan.contains("active/"));
+
+        let selected = prune_selected_script(&root, 7, &[candidate]).unwrap();
+        assert!(selected.contains(&format!("SD_J='{}'", id.as_str())));
+        assert!(selected.contains("[ ! -L \"$SD_D\" ]"));
+        assert!(selected.contains("[ ! -e \"$SD_D\" ]"));
+        assert!(selected.contains("[ ! -L \"$SD_STATE/jobs\" ]"));
+        assert!(selected.contains("[ \"$(sd_identity \"$SD_D\")\" = \"$SD_EXPECTED\" ]"));
+        assert!(prune_selected_script(&root, 7, &[]).is_none());
+        assert!(
+            prune_selected_script(
+                &root,
+                7,
+                &vec![
+                    PruneCandidate {
+                        job_id: id,
+                        identity: PruneIdentity::Legacy,
+                    };
+                    MAX_PRUNE_BATCH + 1
+                ]
+            )
+            .is_none()
+        );
+    }
+
+    #[cfg(unix)]
+    #[derive(Clone, Copy)]
+    enum InvalidRunMarker {
+        DanglingSymlink,
+        Directory,
+    }
+
+    #[cfg(unix)]
+    impl InvalidRunMarker {
+        fn label(self) -> &'static str {
+            match self {
+                Self::DanglingSymlink => "dangling-symlink",
+                Self::Directory => "directory",
+            }
+        }
+
+        fn install(self, path: &std::path::Path) -> std::io::Result<()> {
+            match self {
+                Self::DanglingSymlink => std::os::unix::fs::symlink("missing-marker", path),
+                Self::Directory => std::fs::create_dir(path),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    struct PruneMarkerFixture {
+        base: std::path::PathBuf,
+        private_dirs: BTreeMap<&'static str, std::path::PathBuf>,
+        root: StateRoot,
+        job_id: JobId,
+        job_dir: std::path::PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl PruneMarkerFixture {
+        fn new(marker_kind: InvalidRunMarker) -> Self {
+            let base = private_prune_fixture_root(marker_kind);
+            let private_dirs = private_prune_environment(&base);
+            let root = StateRoot::under(
+                private_dirs["SPACEDECK_TARGET_STATE"].to_str().unwrap(),
+                "machine-a",
+            );
+            let job_id = job_id();
+            let job_dir = std::path::PathBuf::from(root.job_dir(&job_id));
+            std::fs::create_dir_all(&job_dir).unwrap();
+            std::fs::write(
+                job_dir.join("meta.json"),
+                serde_json::to_vec(&meta()).unwrap(),
+            )
+            .unwrap();
+            let ended = job_dir.join("ended");
+            std::fs::write(&ended, "ended\n").unwrap();
+            run_fixture_touch(&private_dirs, &ended);
+            marker_kind.install(&job_dir.join("run_identity")).unwrap();
+            Self {
+                base,
+                private_dirs,
+                root,
+                job_id,
+                job_dir,
+            }
+        }
+
+        fn configure_child(&self, command: &mut Command) {
+            command
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("LC_ALL", "C")
+                .env("TZ", "UTC");
+            for (name, path) in &self.private_dirs {
+                command.env(name, path);
+            }
+        }
+
+        fn cleanup(self) {
+            std::fs::remove_dir_all(&self.base).expect("remove exclusively owned prune fixture");
+            assert!(!self.base.exists(), "owned prune fixture root remains");
+        }
+    }
+
+    #[cfg(unix)]
+    fn private_prune_fixture_root(marker_kind: InvalidRunMarker) -> std::path::PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_root = std::env::temp_dir()
+            .canonicalize()
+            .expect("temporary directory must resolve without symlinks");
+        let base = temp_root.join(format!(
+            "spacedeck-prune-marker-{}-{nonce}-{}",
+            std::process::id(),
+            marker_kind.label(),
+        ));
+        std::fs::create_dir(&base).expect("exclusive private prune fixture root");
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700))
+            .expect("protect prune fixture root");
+        base
+    }
+
+    #[cfg(unix)]
+    fn private_prune_environment(
+        base: &std::path::Path,
+    ) -> BTreeMap<&'static str, std::path::PathBuf> {
+        let mut private_dirs = BTreeMap::new();
+        for (name, relative) in [
+            ("HOME", "home"),
+            ("XDG_CONFIG_HOME", "xdg-config"),
+            ("XDG_CACHE_HOME", "xdg-cache"),
+            ("XDG_DATA_HOME", "xdg-data"),
+            ("XDG_STATE_HOME", "xdg-state"),
+            ("XDG_RUNTIME_DIR", "xdg-runtime"),
+            ("XDG_CONFIG_DIRS", "xdg-config-dirs"),
+            ("XDG_DATA_DIRS", "xdg-data-dirs"),
+            ("TMPDIR", "tmp"),
+            ("SPACEDECK_TARGET_STATE", "target-state"),
+        ] {
+            let path = base.join(relative);
+            std::fs::create_dir(&path).expect("create private child environment root");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+                .expect("protect private child environment root");
+            private_dirs.insert(name, path);
+        }
+        private_dirs
+    }
+
+    #[cfg(unix)]
+    fn run_fixture_touch(
+        private_dirs: &BTreeMap<&'static str, std::path::PathBuf>,
+        ended: &std::path::Path,
+    ) {
+        let mut touch = Command::new("/usr/bin/touch");
+        touch
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("LC_ALL", "C")
+            .env("TZ", "UTC");
+        for (name, path) in private_dirs {
+            touch.env(name, path);
+        }
+        assert!(
+            touch
+                .args(["-t", "200001010000"])
+                .arg(ended)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_scripts_refuse_invalid_present_run_identity_markers() {
+        for marker_kind in [
+            InvalidRunMarker::DanglingSymlink,
+            InvalidRunMarker::Directory,
+        ] {
+            let fixture = PruneMarkerFixture::new(marker_kind);
+            assert_marker_scan_is_unknown(&fixture, marker_kind);
+            assert_marker_deletions_are_refused(&fixture, marker_kind);
+            fixture.cleanup();
+        }
+    }
+
+    #[cfg(unix)]
+    fn assert_marker_scan_is_unknown(fixture: &PruneMarkerFixture, marker_kind: InvalidRunMarker) {
+        let mut command = Command::new("/bin/sh");
+        fixture.configure_child(&mut command);
+        let output = command
+            .arg("-c")
+            .arg(prune_candidates_script(&fixture.root, 7))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}: {output:?}",
+            marker_kind.label()
+        );
+        let candidates =
+            parse_prune_candidates(std::str::from_utf8(&output.stdout).unwrap()).unwrap();
+        assert_eq!(candidates.len(), 1, "{}", marker_kind.label());
+        assert_eq!(
+            candidates[0].identity,
+            PruneIdentity::Unknown,
+            "{}",
+            marker_kind.label()
+        );
+    }
+
+    #[cfg(unix)]
+    fn assert_marker_deletions_are_refused(
+        fixture: &PruneMarkerFixture,
+        marker_kind: InvalidRunMarker,
+    ) {
+        let selected = prune_selected_script(
+            &fixture.root,
+            7,
+            &[PruneCandidate {
+                job_id: fixture.job_id.clone(),
+                identity: PruneIdentity::Legacy,
+            }],
+        )
+        .unwrap();
+        assert_marker_script_refuses(fixture, marker_kind, selected, "selected");
+        assert!(
+            fixture.job_dir.exists(),
+            "selected deletion removed {}",
+            marker_kind.label()
+        );
+        assert_marker_script_refuses(
+            fixture,
+            marker_kind,
+            prune_script(&fixture.root, 7),
+            "compatibility",
+        );
+        assert!(
+            fixture.job_dir.exists(),
+            "compatibility prune removed {}",
+            marker_kind.label()
+        );
+    }
+
+    #[cfg(unix)]
+    fn assert_marker_script_refuses(
+        fixture: &PruneMarkerFixture,
+        marker_kind: InvalidRunMarker,
+        script: String,
+        action: &str,
+    ) {
+        let mut command = Command::new("/bin/sh");
+        fixture.configure_child(&mut command);
+        let status = command.arg("-c").arg(script).status().unwrap();
+        assert!(!status.success(), "{} {action}", marker_kind.label());
+    }
     use crate::job::JobId;
 
     static DEAD_PGID_MARKER: AtomicUsize = AtomicUsize::new(0);
@@ -2719,6 +3515,7 @@ mod tests {
     fn meta() -> JobMeta {
         JobMeta {
             schema: crate::contract::SCHEMA.to_owned(),
+            run_id: None,
             job_id: job_id(),
             manifest_id: None,
             gang_id: None,
@@ -2743,6 +3540,20 @@ mod tests {
             RenderedCommand::Argv(vec!["sleep".to_owned(), "1".to_owned()]),
             meta(),
         )
+    }
+
+    #[test]
+    fn launch_spec_run_id_builder_sets_the_metadata_version_fence() {
+        let run_id =
+            RunId::parse("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+                .unwrap();
+        let spec = spec().with_run_id(run_id.clone());
+        assert_eq!(spec.meta.schema, crate::job::JOB_META_V2_SCHEMA);
+        assert_eq!(spec.meta.run_id.as_ref(), Some(&run_id));
+        assert!(spec.meta.is_supported_version());
+        let rendered = launch(&spec).unwrap();
+        assert!(rendered.script.contains("run_identity"));
+        assert!(rendered.script.contains(&format!("v2:{}", run_id.as_str())));
     }
 
     /// Creates and then drains a real process group, returning its now-absent
@@ -3654,6 +4465,13 @@ mod tests {
                 && script.contains("os.killpg(int(sys.argv[1]), 0)"),
             "{script}"
         );
+        assert!(script.contains("SD_D/run_identity"), "{script}");
+        assert!(script.contains("SD_META_SCHEMA"), "{script}");
+        assert!(script.contains("SD_RUN_IDENTITY=invalid"), "{script}");
+        assert!(
+            script.contains("$SD_LIVENESS\" \"$SD_RUN_IDENTITY\""),
+            "{script}"
+        );
     }
 
     #[test]
@@ -4023,13 +4841,19 @@ mod tests {
             .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        child
+        let write_result = child
             .stdin
             .take()
             .unwrap()
-            .write_all(&manifest_stdin_payload(text))
-            .unwrap();
+            .write_all(&manifest_stdin_payload(text));
         let out = child.wait_with_output().unwrap();
+        if let Err(error) = write_result {
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::BrokenPipe,
+                "writing the valid manifest frame failed unexpectedly"
+            );
+        }
         assert!(!out.status.success(), "owner mismatch was accepted");
         assert!(
             String::from_utf8_lossy(&out.stdout).contains("result=failed"),
@@ -4047,11 +4871,14 @@ mod tests {
             old_dir_mode,
             "owner refusal changed the existing directory mode"
         );
-        assert!(
-            std::fs::read_dir(manifest_dir)
-                .unwrap()
-                .all(|entry| entry.unwrap().file_name() != ".manifest.toml.tmp"),
-            "owner refusal left a temporary file"
+        let entries: Vec<_> = std::fs::read_dir(manifest_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            entries,
+            vec![std::ffi::OsString::from("manifest.toml")],
+            "owner refusal changed the manifest directory contents"
         );
         let _ = std::fs::remove_dir_all(&home);
     }

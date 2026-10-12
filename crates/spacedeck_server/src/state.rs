@@ -132,7 +132,6 @@ pub enum FaceErrorKind {
 impl FaceError {
     /// Preserve the structured details and classification from a shared
     /// operation without routing REST through a JSON-RPC error first.
-    #[cfg(any(feature = "http", feature = "mcp"))]
     fn with_data(mut self, data: Option<Value>) -> Self {
         if let Some(code) = data
             .as_ref()
@@ -146,12 +145,10 @@ impl FaceError {
         self
     }
 
-    #[cfg(any(feature = "http", feature = "mcp"))]
     pub(crate) fn refused_with_data(message: impl Into<String>, data: Option<Value>) -> Self {
         Self::refused(message).with_data(data)
     }
 
-    #[cfg(any(feature = "http", feature = "mcp"))]
     pub(crate) fn internal_with_data(message: impl Into<String>, data: Option<Value>) -> Self {
         Self::internal(message).with_data(data)
     }
@@ -186,6 +183,119 @@ impl FaceError {
             data: None,
         }
     }
+}
+
+/// The error a resume failure carries, classified from the core's own error.
+///
+/// This shared projection is also used by native gang watch, which is built
+/// without the protocol `operations` module in one supported feature set.
+pub(crate) fn resume_error(error: &spacedeck::schedule::ResumeError) -> FaceError {
+    if let Some(run_error) = coordinated_selection_error_details(error) {
+        return run_error;
+    }
+    let mut data = serde_json::json!({
+        "code": spacedeck::contract::ErrorCode::from(error),
+        "host": error.host(),
+    });
+    if let Some(retryable) = error.retryable() {
+        data["retryable"] = serde_json::json!(retryable);
+    }
+    match error {
+        spacedeck::schedule::ResumeError::Unreachable {
+            hosts, retryable, ..
+        } => {
+            data["hosts"] = serde_json::json!(hosts);
+            data["retryable"] = serde_json::json!(retryable.unwrap_or(false));
+        }
+        spacedeck::schedule::ResumeError::UnreadableRecord { records, .. } => {
+            data["records"] = records
+                .iter()
+                .map(|record| {
+                    serde_json::json!({
+                        "host": record.host,
+                        "job_id": record.job_id.to_string(),
+                        "path": record.path,
+                    })
+                })
+                .collect();
+        }
+        _ => {}
+    }
+    FaceError::internal_with_data(error.to_string(), Some(data))
+}
+
+/// Keeps run selection failures machine-readable while preserving the public
+/// envelope and existing general error codes.
+fn coordinated_selection_error_details(
+    error: &spacedeck::schedule::ResumeError,
+) -> Option<FaceError> {
+    use spacedeck::contract::ErrorCode;
+    match error {
+        spacedeck::schedule::ResumeError::AmbiguousRuns { name, run_ids } => {
+            Some(FaceError::refused_with_data(
+                error.to_string(),
+                Some(serde_json::json!({
+                    "code": ErrorCode::InvalidArguments,
+                    "run_error": {
+                        "schema": "spacedeck/run-error-v1",
+                        "kind": "ambiguous_run",
+                        "manifest_id": name,
+                        "candidate_run_ids": run_ids.iter().map(spacedeck::run::RunId::as_str).collect::<Vec<_>>(),
+                    },
+                })),
+            ))
+        }
+        spacedeck::schedule::ResumeError::UnknownRun { name, run_id } => {
+            Some(FaceError::refused_with_data(
+                error.to_string(),
+                Some(serde_json::json!({
+                    "code": ErrorCode::NotFound,
+                    "run_error": {
+                        "schema": "spacedeck/run-error-v1",
+                        "kind": "unknown_run",
+                        "manifest_id": name,
+                        "run_id": run_id.as_str(),
+                    },
+                })),
+            ))
+        }
+        spacedeck::schedule::ResumeError::LegacyPlacementRefused { name } => {
+            Some(FaceError::refused_with_data(
+                error.to_string(),
+                Some(serde_json::json!({
+                    "code": ErrorCode::InvalidArguments,
+                    "run_error": {
+                        "schema": "spacedeck/run-error-v1",
+                        "kind": "legacy_placement_refused",
+                        "manifest_id": name,
+                    },
+                })),
+            ))
+        }
+        spacedeck::schedule::ResumeError::RunCapIncrease {
+            run_id,
+            persisted,
+            requested,
+        } => Some(FaceError::refused_with_data(
+            error.to_string(),
+            Some(serde_json::json!({
+                "code": ErrorCode::InvalidArguments,
+                "run_error": {
+                    "schema": "spacedeck/run-error-v1",
+                    "kind": "cap_increase_refused",
+                    "run_id": run_id.as_str(),
+                    "persisted_max_parallel": persisted,
+                    "requested_max_parallel": requested,
+                },
+            })),
+        )),
+        _ => None,
+    }
+}
+
+/// Shared entry point for operation adapters and native watch selection.
+pub(crate) fn coordinated_selection_error(error: &spacedeck::schedule::ResumeError) -> FaceError {
+    coordinated_selection_error_details(error).unwrap_or_else(|| resume_error(error))
 }
 
 #[cfg(all(feature = "mcp", feature = "http"))]
@@ -959,6 +1069,48 @@ impl Spacedeck {
         Ok((authority, host.clone()))
     }
 
+    /// Resolves the fixed run authority and requires its explicitly configured
+    /// state root before a coordinated operation can be approved or placed.
+    ///
+    /// Kept in shared state because gang watch is available in native-only
+    /// builds where protocol operations are not compiled.
+    pub(crate) fn require_run_authority(
+        &self,
+    ) -> Result<(spacedeck::token::TokenAuthority, Host), FaceError> {
+        let (authority, host) = self.require_token_authority().map_err(|error| {
+            FaceError::refused_with_data(
+                error.message,
+                Some(serde_json::json!({
+                    "code": error.code,
+                    "run_error": {
+                        "schema": "spacedeck/run-error-v1",
+                        "kind": "authority_required",
+                    },
+                })),
+            )
+        })?;
+        if !host
+            .state_root
+            .as_deref()
+            .is_some_and(|root| std::path::Path::new(root).is_absolute())
+        {
+            return Err(FaceError::refused_with_data(
+                format!(
+                    "coordinated manifest operations require an explicit absolute state_root on token authority host {:?}; no approval, manifest or run state was written",
+                    host.name
+                ),
+                Some(serde_json::json!({
+                    "code": spacedeck::contract::ErrorCode::InvalidArguments,
+                    "run_error": {
+                        "schema": "spacedeck/run-error-v1",
+                        "kind": "absolute_authority_root_required",
+                    },
+                })),
+            ));
+        }
+        Ok((authority, host))
+    }
+
     /// The effective safety policy carried in a private approval binding.
     ///
     /// This is input to the HMAC-backed plan binding, never a public answer or
@@ -1314,6 +1466,7 @@ impl Spacedeck {
             concurrency: config.defaults.max_concurrent,
             env_passthrough: config.defaults.env_passthrough.clone(),
             max_tenants: Some(config.limits.max_tenants),
+            run_id: None,
             sampler: Some(self.sampler()),
         }
     }
@@ -1415,6 +1568,7 @@ impl Spacedeck {
                     plan_token: plan.token,
                     expires_at: plan.expires_at,
                     action: request.action.to_owned(),
+                    run_id: None,
                     summary: request.summary.to_owned(),
                     hosts: request.hosts.to_vec(),
                     next_step: format!(

@@ -33,6 +33,25 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: ./.github/actions/ci-environment
+
+      - name: verify private Node for release verification
+        run: |
+          set -euo pipefail
+          test "$SPACEDECK_CI_TOOLS" = "$SPACEDECK_CI_ROOT/tools"
+          node_path="$SPACEDECK_CI_TOOLS/bin/node"
+          test "$SPACEDECK_VERIFY_NODE" = "$node_path"
+          test -f "$node_path"
+          test -x "$node_path"
+          test ! -L "$node_path"
+          test "$(command -v node)" = "$node_path"
+          node_version="$("$node_path" --version)"
+          case "$node_version" in
+            v24.*) ;;
+            *) echo "Expected Node 24 at $node_path, found $node_version" >&2; exit 1 ;;
+          esac
+          printf 'Private Node: %s (%s)\n' "$node_path" "$node_version"
+
       - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master @ 2026-09-03
         with:
           toolchain: ${{ env.MSRV }}
@@ -58,6 +77,8 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
+
+      - uses: ./.github/actions/ci-environment
 
       - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master @ 2026-09-03
         with:
@@ -90,6 +111,8 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: ./.github/actions/ci-environment
+
       - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master @ 2026-09-03
         with:
           toolchain: ${{ env.MSRV }}
@@ -103,7 +126,7 @@ jobs:
         run: |
           set -euo pipefail
           expected=0.2.5
-          tool_root="${RUNNER_TEMP:-$PWD/target}/spacedeck-tools"
+          tool_root="$SPACEDECK_CI_TOOLS"
           mkdir -p "$tool_root/bin"
           if "$tool_root/bin/cross" --version 2>/dev/null | awk 'NR == 1 { print; exit }' | grep -Fqx "cross $expected"; then
             echo "cross $expected"
@@ -117,16 +140,12 @@ jobs:
         # Neither is present in cross's pinned image, so override host-only
         # build settings at the command boundary.  The target linker comes
         # from the image's target environment.
-        env:
-          # Keep cross output separate from the native/WASM workspace target
-          # and any host build-script cache left by another workflow step.
-          CROSS_TARGET_DIR: ${{ runner.temp }}/spacedeck-cross/aarch64-unknown-linux-musl
         run: >-
           cross build --config 'build.rustc-wrapper=""'
           --config 'target.x86_64-unknown-linux-gnu.linker="cc"'
           --config 'target.x86_64-unknown-linux-gnu.rustflags=[]'
           --release --locked -p spacedeck_cli --target aarch64-unknown-linux-musl
-          --target-dir "$CROSS_TARGET_DIR"
+          --target-dir "$SPACEDECK_CI_ROOT/cross/aarch64-unknown-linux-musl"
 
       - name: install wasm-bindgen at the lockfile version
         run: bash .github/scripts/ci-gates.sh wasm-bindgen

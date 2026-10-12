@@ -1,10 +1,9 @@
 //! Every `$ spacedeck …` console line, and every inline `` `spacedeck …` ``
 //! span, in the pages listed in [`PAGES`] is parsed by the real CLI.
 //!
-//! Inline spans count too because a page can have no console lines at all: its
-//! examples are prose spans, and a harness reading only `$` lines checked it
-//! vacuously while claiming to cover it. Every page must yield at least one
-//! example, so a page that stops matching fails rather than passing empty.
+//! Inline spans count too because prose examples can sit outside console
+//! blocks. Every page must yield at least one example, so a page that stops
+//! matching fails rather than passing empty.
 //!
 //! The examples are what a reader types first, and a flag that was renamed
 //! leaves them looking right and failing — the shape `docs/reference/cli.md` is
@@ -871,6 +870,14 @@ mod runtime_examples {
             .to_owned()
     }
 
+    fn run_id(values: &[serde_json::Value]) -> String {
+        values
+            .iter()
+            .find_map(|value| value["run_id"].as_str())
+            .unwrap_or_else(|| panic!("coordinated submission omitted run_id: {values:?}"))
+            .to_owned()
+    }
+
     fn plan_token(values: &[serde_json::Value]) -> String {
         values
             .iter()
@@ -1043,6 +1050,13 @@ mod runtime_examples {
         ];
         let submit_values = json_success(&fixture, &schema, "submit", submit_args);
         let finished_job = job_id(&submit_values);
+        let submitted_run = run_id(&submit_values);
+        assert!(
+            submit_values
+                .iter()
+                .all(|value| value["run_id"] == submitted_run),
+            "submit output did not retain one coordinated run identity: {submit_values:?}"
+        );
 
         mark(&mut seen, "jobs");
         json_success(
@@ -1148,7 +1162,7 @@ mod runtime_examples {
         );
 
         mark(&mut seen, "resume");
-        json_success(
+        let resumed = json_success(
             &fixture,
             &schema,
             "resume",
@@ -1156,10 +1170,17 @@ mod runtime_examples {
                 "--json".to_owned(),
                 "resume".to_owned(),
                 "runtime-example".to_owned(),
+                "--run-id".to_owned(),
+                submitted_run.clone(),
                 "--on".to_owned(),
                 "target".to_owned(),
                 "--plan".to_owned(),
             ],
+        );
+        assert_eq!(
+            resumed.first().and_then(|value| value["run_id"].as_str()),
+            Some(submitted_run.as_str()),
+            "resume plan must report the explicitly selected run"
         );
 
         mark(&mut seen, "sessions");

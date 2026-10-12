@@ -153,6 +153,11 @@ const ERROR_ENUMS: &[(&str, &str, &str)] = &[
         "spacedeck_core::job",
     ),
     (
+        "crates/spacedeck_core/src/run.rs",
+        "RunError",
+        "spacedeck_core::run",
+    ),
+    (
         "crates/spacedeck_core/src/exec.rs",
         "ExecError",
         "spacedeck_core::exec",
@@ -185,6 +190,11 @@ const ERROR_ENUMS: &[(&str, &str, &str)] = &[
     (
         "crates/spacedeck_core/src/schedule.rs",
         "ResumeError",
+        "spacedeck_core::schedule",
+    ),
+    (
+        "crates/spacedeck_core/src/schedule.rs",
+        "CoordinatedResumeError",
         "spacedeck_core::schedule",
     ),
     (
@@ -531,29 +541,20 @@ fn error_message(enum_name: &str, variant: &Variant) -> Result<String> {
         }
     }
 
-    let mut template = None;
-    attribute
-        .parse_nested_meta(|meta| {
-            if let Ok(value) = meta.value()
-                && let Ok(Lit::Str(literal)) = value.parse::<Lit>()
-            {
-                template = Some(literal.value());
+    // `thiserror` accepts formatting arguments after the literal, including
+    // shorthand such as `.field` that is not a standalone Rust expression.
+    // The macro validates those arguments; the catalog only needs the template.
+    let template = attribute
+        .parse_args_with(|input: syn::parse::ParseStream<'_>| {
+            let literal = input.parse::<syn::LitStr>()?;
+            if !input.is_empty() {
+                input.parse::<syn::Token![,]>()?;
+                let _ = input
+                    .step(|cursor| Ok((cursor.token_stream(), syn::buffer::Cursor::empty())))?;
             }
-            Ok(())
+            Ok(literal.value())
         })
         .ok();
-
-    if template.is_none() {
-        // The common form: `#[error("…")]`, a bare literal rather than a
-        // `key = value`, which `parse_nested_meta` does not see.
-        template = attribute
-            .parse_args::<ExprLit>()
-            .ok()
-            .and_then(|literal| match literal.lit {
-                Lit::Str(text) => Some(text.value()),
-                _ => None,
-            });
-    }
 
     template
         .map(|text| format!("`{}`", escape(&text)))
@@ -717,6 +718,34 @@ mod tests {
         let declaration: ItemEnum = syn::parse_str("enum E { /// doc\n Bare }").unwrap();
         let error = error_message("E", &declaration.variants[0]).unwrap_err();
         assert!(error.to_string().contains("has no `#[error(…)]` message"));
+    }
+
+    #[test]
+    fn a_formatted_error_attribute_keeps_its_literal_template() {
+        // Parse the production declaration so this covers thiserror's leading
+        // `.field` shorthand instead of reproducing the attribute in a fixture.
+        let declaration = find_enum("crates/spacedeck_core/src/jobs.rs", "JobClientError").unwrap();
+        let variant = declaration
+            .variants
+            .iter()
+            .find(|variant| variant.ident == "PartialGangLaunch")
+            .unwrap();
+        assert_eq!(
+            error_message("JobClientError", variant).unwrap(),
+            "`gang launch for submission {submission_id} partially failed after acknowledging {} rank(s) [{}]: {source}`"
+        );
+    }
+
+    #[test]
+    fn an_error_attribute_without_a_literal_template_stops_the_run() {
+        let declaration: ItemEnum =
+            syn::parse_str("enum E { #[error(fmt = display)] Variant }").unwrap();
+        let error = error_message("E", &declaration.variants[0]).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("message template cannot be recovered")
+        );
     }
 
     #[test]

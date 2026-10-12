@@ -14,11 +14,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use spacedeck_core::inventory::Host;
 use spacedeck_core::jobs::{JobClient, JobClientError};
+use spacedeck_core::local::HostTransport;
 use spacedeck_core::manifest::ManifestKind;
 use spacedeck_core::schedule::{
-    SilentObserver, SubmitError, SubmitOptions, Submitted, prepare_submit,
-    submit_manifest_with_authority_and_hook,
+    SilentObserver, SubmitError, SubmitOptions, submit_prepared_with_run_authority_and_hook,
 };
+use spacedeck_core::ssh::{SshConfigFile, SshTransport};
 use spacedeck_core::token::{
     AuthorityClaim, SubmissionMember, SubmissionOptions, SubmissionRecord, TokenAuthority,
 };
@@ -57,25 +58,112 @@ fn options() -> SubmissionOptions {
 
 #[derive(Clone)]
 struct AdmissionBarrierTransport {
-    inner: LocalTransport,
+    inner: Arc<HostTransport>,
     member_cas_barrier: Arc<tokio::sync::Barrier>,
     member_cas_released: Arc<AtomicBool>,
     member_cas_calls: Arc<AtomicUsize>,
+    member_cas_successes: Arc<AtomicUsize>,
     launch_calls: Arc<AtomicUsize>,
     early_launch_calls: Arc<AtomicUsize>,
 }
 
 impl AdmissionBarrierTransport {
-    fn new() -> Self {
+    fn new(inner: Arc<HostTransport>) -> Self {
         Self {
-            inner: LocalTransport::new(),
+            inner,
             member_cas_barrier: Arc::new(tokio::sync::Barrier::new(2)),
             member_cas_released: Arc::new(AtomicBool::new(false)),
             member_cas_calls: Arc::new(AtomicUsize::new(0)),
+            member_cas_successes: Arc::new(AtomicUsize::new(0)),
             launch_calls: Arc::new(AtomicUsize::new(0)),
             early_launch_calls: Arc::new(AtomicUsize::new(0)),
         }
     }
+}
+
+fn strict_transport() -> Arc<HostTransport> {
+    Arc::new(HostTransport::from_ssh(SshTransport::new(
+        SshConfigFile::default(),
+        "fixture-user".to_owned(),
+    )))
+}
+
+fn strict_local_host(name: &str, root: &Path) -> Host {
+    let mut host = host(name, root);
+    host.local = true;
+    host
+}
+
+fn private_fixture_root(label: &str) -> std::path::PathBuf {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock")
+        .as_nanos();
+    let root =
+        std::env::temp_dir().join(format!("spacedeck-{label}-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&root).expect("create exclusive fixture root");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+            .expect("restrict fixture root");
+    }
+    root
+}
+
+async fn establish_unlaunched_run(
+    client: &JobClient<'_>,
+    prepared: &spacedeck_core::schedule::PreparedSubmission,
+    options: &SubmitOptions,
+    authority: &TokenAuthority,
+    inventory: &[Host],
+) -> spacedeck_core::run::RunRecord {
+    let interrupted = submit_prepared_with_run_authority_and_hook(
+        client,
+        prepared,
+        options,
+        authority,
+        inventory,
+        &SilentObserver,
+        || async { Err::<(), _>(SubmitError::RunCoordinationRequired) },
+    )
+    .await
+    .expect_err("setup hook interruption must stop before permit reservation");
+    assert!(matches!(interrupted, SubmitError::RunCoordinationRequired));
+
+    let run_id = spacedeck_core::schedule::submission_run_id(prepared, options).unwrap();
+    let selected = client
+        .read_run_with_authority(
+            Some(authority),
+            inventory,
+            &prepared.manifest().manifest.name,
+            &run_id,
+        )
+        .await
+        .expect("read seeded run");
+    let owner = spacedeck_core::token::TokenOwner::new_at(
+        run_id.as_str(),
+        Some(&selected.record.fingerprint),
+        Some(selected.record.created_at_ms),
+    )
+    .unwrap();
+    let identity = authority
+        .token(options.token.as_deref().expect("fixture token"))
+        .unwrap();
+    let expected = client
+        .read_submission_record_with_identity(authority, inventory, &identity, &owner)
+        .await
+        .unwrap()
+        .expect("seeded submission progress");
+    let mut completed = expected.clone();
+    completed.mark_hook_completed().unwrap();
+    client
+        .store_submission_record_cas_with_identity(
+            authority, inventory, &identity, &owner, &expected, &completed,
+        )
+        .await
+        .expect("complete fixture hook before placement retry");
+    selected.record
 }
 
 fn decoded_wire_script(command: &str) -> Option<Vec<u8>> {
@@ -99,7 +187,7 @@ fn is_member_admission_cas(stdin: Option<&[u8]>) -> bool {
     let (header, body) = stdin.split_at(header_end);
     let body = &body[1..];
     let Some(length) = header
-        .strip_prefix(b"SPACDECK_SUBMISSION_V1 ")
+        .strip_prefix(b"SPACDECK_RUN_RECORD_V1 ")
         .and_then(|length| std::str::from_utf8(length).ok())
         .and_then(|length| length.parse::<usize>().ok())
     else {
@@ -111,18 +199,76 @@ fn is_member_admission_cas(stdin: Option<&[u8]>) -> bool {
     let Ok(record) = serde_json::from_slice::<serde_json::Value>(body) else {
         return false;
     };
-    record
-        .get("progress")
-        .and_then(|progress| progress.get("launch"))
-        .and_then(serde_json::Value::as_str)
-        == Some("ready")
+    record.get("schema").and_then(serde_json::Value::as_str) == Some("spacedeck/run-v1")
         && record
-            .get("admission")
-            .is_some_and(|admission| !admission.is_null())
-        && record
-            .get("progress")
-            .and_then(|progress| progress.get("launched_members"))
-            .is_some_and(|members| members.as_array().is_some_and(Vec::is_empty))
+            .get("permits")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|permits| {
+                permits.len() == 1
+                    && permits[0].get("state").and_then(serde_json::Value::as_str)
+                        == Some("reserved")
+            })
+}
+
+fn run_cas_succeeded(outcome: &ExecOutcome) -> bool {
+    !outcome.truncated
+        && outcome.exit == Some(0)
+        && serde_json::from_str::<serde_json::Value>(&outcome.stdout).is_ok_and(|response| {
+            response.get("result").and_then(serde_json::Value::as_str) == Some("ok")
+        })
+}
+
+async fn await_exact_owned_job_quiescence(
+    client: &JobClient<'_>,
+    hosts: &[Host],
+    run_id: &spacedeck_core::run::RunId,
+    manifest_id: &str,
+    job_id: &spacedeck_core::job::JobId,
+) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut last = "no poll attempted".to_owned();
+    while tokio::time::Instant::now() < deadline {
+        let mut rows = Vec::new();
+        let mut poll_error = None;
+        for host in hosts {
+            match client
+                .poll_scoped(host, &[], spacedeck_core::launch::PollScope::All)
+                .await
+            {
+                Ok(report) => {
+                    let boot_id = report.boot_id;
+                    rows.extend(
+                        report
+                            .jobs
+                            .into_iter()
+                            .filter(|observation| &observation.id == job_id)
+                            .map(|observation| (host.name.as_str(), boot_id.clone(), observation)),
+                    );
+                }
+                Err(error) => poll_error = Some(format!("{}: {error}", host.name)),
+            }
+        }
+        if let Some(error) = poll_error {
+            last = format!("poll incomplete: {error}");
+        } else if rows.len() != 1 {
+            last = format!("expected one exact job observation, found {}", rows.len());
+        } else {
+            let (host, boot_id, observation) = &rows[0];
+            let quiescent = observation.run_id.as_ref() == Some(run_id)
+                && observation.run_id_error.is_none()
+                && observation.manifest.as_deref() == Some(manifest_id)
+                && observation.liveness_error.is_none()
+                && !observation.group_alive
+                && !observation.supervisor_alive
+                && observation.reconcile(boot_id).is_terminal();
+            if quiescent {
+                return Ok(());
+            }
+            last = format!("job {job_id} on {host} is not proven quiescent: {observation:?}");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    Err(last)
 }
 
 impl Transport for AdmissionBarrierTransport {
@@ -134,17 +280,17 @@ impl Transport for AdmissionBarrierTransport {
     ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
         let member_admission = is_member_admission_cas(stdin);
         let launch = is_launch_script(command);
-        let inner = self.inner.clone();
+        let inner = Arc::clone(&self.inner);
         let member_cas_barrier = Arc::clone(&self.member_cas_barrier);
         let member_cas_released = Arc::clone(&self.member_cas_released);
         let member_cas_calls = Arc::clone(&self.member_cas_calls);
+        let member_cas_successes = Arc::clone(&self.member_cas_successes);
         let launch_calls = Arc::clone(&self.launch_calls);
         let early_launch_calls = Arc::clone(&self.early_launch_calls);
         Box::pin(async move {
             if member_admission {
                 member_cas_calls.fetch_add(1, Ordering::SeqCst);
                 member_cas_barrier.wait().await;
-                member_cas_released.store(true, Ordering::SeqCst);
             }
             if launch {
                 launch_calls.fetch_add(1, Ordering::SeqCst);
@@ -152,8 +298,17 @@ impl Transport for AdmissionBarrierTransport {
                     early_launch_calls.fetch_add(1, Ordering::SeqCst);
                 }
             }
-            inner.exec(host, command, stdin).await
+            let outcome = inner.exec(host, command, stdin).await;
+            if member_admission && outcome.as_ref().is_ok_and(run_cas_succeeded) {
+                member_cas_successes.fetch_add(1, Ordering::SeqCst);
+                member_cas_released.store(true, Ordering::SeqCst);
+            }
+            outcome
         })
+    }
+
+    fn approval_identity(&self, host: &Host) -> Result<serde_json::Value, TransportError> {
+        self.inner.approval_identity(host)
     }
 }
 
@@ -377,25 +532,18 @@ async fn concurrent_admissions_with_different_host_choices_have_one_cas_winner()
 
 #[tokio::test]
 async fn concurrent_narrowed_retries_admit_before_either_target_launches() {
-    let authority_root = std::env::temp_dir().join(format!(
-        "spacedeck-submission-scheduler-authority-{}",
-        std::process::id()
-    ));
-    let worker_root = std::env::temp_dir().join(format!(
-        "spacedeck-submission-scheduler-worker-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&authority_root);
-    let _ = std::fs::remove_dir_all(&worker_root);
-    let authority_host = host("authority", &authority_root);
-    let worker_host = host("worker", &worker_root);
+    let root = private_fixture_root("submission-scheduler");
+    let authority_root = root.join("authority");
+    let worker_root = root.join("worker");
+    let authority_host = strict_local_host("authority", &authority_root);
+    let worker_host = strict_local_host("worker", &worker_root);
     let inventory = vec![authority_host.clone(), worker_host.clone()];
     let machine_id = std::fs::read_to_string("/etc/machine-id")
         .expect("machine id")
         .trim()
         .to_owned();
     let authority = TokenAuthority::new("authority", machine_id, "scheduler-race").unwrap();
-    let transport = AdmissionBarrierTransport::new();
+    let transport = AdmissionBarrierTransport::new(strict_transport());
     let setup_client = JobClient::new(&transport);
     let manifest_text = r#"
 [manifest]
@@ -408,7 +556,7 @@ command = ["true"]
 [matrix]
 seed = ["one"]
 "#;
-    let full = prepare_submit(
+    let full = spacedeck_core::schedule::prepare_submission(
         manifest_text,
         None,
         None,
@@ -416,7 +564,7 @@ seed = ["one"]
         &|_| Ok(inventory.clone()),
     )
     .unwrap();
-    let authority_only = prepare_submit(
+    let authority_only = spacedeck_core::schedule::prepare_submission(
         manifest_text,
         None,
         None,
@@ -424,7 +572,7 @@ seed = ["one"]
         &|_| Ok(vec![authority_host.clone()]),
     )
     .unwrap();
-    let worker_only = prepare_submit(
+    let worker_only = spacedeck_core::schedule::prepare_submission(
         manifest_text,
         None,
         None,
@@ -438,48 +586,12 @@ seed = ["one"]
         concurrency: 1,
         ..SubmitOptions::default()
     };
-    let claimed = spacedeck_core::schedule::claim_store_and_prune_with_authority(
-        &setup_client,
-        &full,
-        &options,
-        &authority,
-        &inventory,
-    )
-    .await
-    .expect("initial claim");
-    let owner = claimed.submission_owner.expect("owner");
-    let expected = claimed.submission_record.expect("record");
-    let mut hook_running = expected.clone();
-    hook_running.mark_hook_running().unwrap();
-    setup_client
-        .store_submission_record_cas(
-            &authority,
-            &inventory,
-            "scheduler-race-token",
-            &owner,
-            &expected,
-            &hook_running,
-        )
-        .await
-        .expect("hook running");
-    let expected = hook_running;
-    let mut hook_completed = expected.clone();
-    hook_completed.mark_hook_completed().unwrap();
-    setup_client
-        .store_submission_record_cas(
-            &authority,
-            &inventory,
-            "scheduler-race-token",
-            &owner,
-            &expected,
-            &hook_completed,
-        )
-        .await
-        .expect("hook completed");
+    let run =
+        establish_unlaunched_run(&setup_client, &full, &options, &authority, &inventory).await;
 
     let first_client = JobClient::new(&transport);
     let second_client = JobClient::new(&transport);
-    let first = submit_manifest_with_authority_and_hook(
+    let first = submit_prepared_with_run_authority_and_hook(
         &first_client,
         &authority_only,
         &options,
@@ -488,7 +600,7 @@ seed = ["one"]
         &SilentObserver,
         || async { Ok::<(), SubmitError>(()) },
     );
-    let second = submit_manifest_with_authority_and_hook(
+    let second = submit_prepared_with_run_authority_and_hook(
         &second_client,
         &worker_only,
         &options,
@@ -503,18 +615,42 @@ seed = ["one"]
     ))
     .await
     .expect("both clients reached the admission barrier");
+    let first = first.expect("first retry returns its coordinated report");
+    let second = second.expect("CAS loser returns a deferred coordinated report");
+    assert_eq!(first.run_id, run.run_id, "first token retry reused its run");
     assert_eq!(
-        [first.is_ok(), second.is_ok()]
-            .into_iter()
-            .filter(|ok| *ok)
-            .count(),
+        second.run_id, run.run_id,
+        "second token retry reused its run"
+    );
+    let (first_report, second_report) = match (&first.outcome, &second.outcome) {
+        (
+            spacedeck_core::schedule::SubmittedSubmission::Matrix(first),
+            spacedeck_core::schedule::SubmittedSubmission::Matrix(second),
+        ) => (first, second),
+        other => panic!("both coordinated retries must return matrix reports: {other:?}"),
+    };
+    let launched_count = |report: &spacedeck_core::schedule::SubmitReport| {
+        report.report.finished.len() + report.report.running.len()
+    };
+    assert_eq!(
+        launched_count(first_report) + launched_count(second_report),
         1,
-        "exactly one scheduler client may pass the member admission CAS: {first:?} / {second:?}"
+        "the two valid reports must account for exactly one placement"
+    );
+    assert_eq!(
+        first_report.report.unplaced.len() + second_report.report.unplaced.len(),
+        0,
+        "the losing host choice is deferred, not recorded as permanent unplaced work"
     );
     assert_eq!(
         transport.member_cas_calls.load(Ordering::SeqCst),
         2,
         "both clients must reach the durable member admission before launch"
+    );
+    assert_eq!(
+        transport.member_cas_successes.load(Ordering::SeqCst),
+        1,
+        "exactly one run-permit CAS must report durable success"
     );
     assert_eq!(
         transport.launch_calls.load(Ordering::SeqCst),
@@ -525,6 +661,14 @@ seed = ["one"]
         transport.early_launch_calls.load(Ordering::SeqCst),
         0,
         "a target launch before member admission would violate the scheduler fence"
+    );
+    assert_eq!(
+        first_client
+            .list_runs_with_authority(Some(&authority), &inventory, "scheduler-race")
+            .await
+            .expect("inspect coordinated run catalog")
+            .len(),
+        1
     );
     let jobs = first_client
         .jobs_of_manifest_strict(&inventory, "scheduler-race")
@@ -539,31 +683,78 @@ seed = ["one"]
         ["authority", "worker"].contains(&jobs[0].0.as_str()),
         "{jobs:?}"
     );
-    let _ = std::fs::remove_dir_all(authority_root);
-    let _ = std::fs::remove_dir_all(worker_root);
+    let durable = first_client
+        .read_run_with_authority(
+            Some(&authority),
+            &inventory,
+            "scheduler-race",
+            &first.run_id,
+        )
+        .await
+        .expect("read successful run permit")
+        .record;
+    let permit = durable
+        .permits
+        .iter()
+        .find(|permit| permit.member_id == "matrix:0")
+        .expect("durable member permit");
+    assert_eq!(jobs[0].0, permit.host, "launch used the durable permit pin");
+    let (winning_report, losing_report) = match permit.host.as_str() {
+        "authority" => (first_report, second_report),
+        "worker" => (second_report, first_report),
+        other => panic!("permit selected an unknown host {other:?}"),
+    };
+    assert_eq!(
+        launched_count(winning_report),
+        1,
+        "pinned client reports its launch"
+    );
+    let launched = winning_report
+        .report
+        .finished
+        .iter()
+        .chain(&winning_report.report.running)
+        .next()
+        .expect("pinned client launch outcome");
+    assert_eq!(launched.host, permit.host);
+    assert_eq!(launched.id.as_str(), permit.job_id);
+    assert_eq!(
+        launched_count(losing_report),
+        0,
+        "CAS loser reports no launched point"
+    );
+    let expected_job = spacedeck_core::token::stable_job_id(
+        durable.run_id.as_str(),
+        "matrix:0",
+        durable.created_at_ms,
+    );
+    assert_eq!(permit.job_id, expected_job.to_string());
+    await_exact_owned_job_quiescence(
+        &first_client,
+        &inventory,
+        &durable.run_id,
+        "scheduler-race",
+        &expected_job,
+    )
+    .await
+    .expect("poll exact owned job to terminal, group-free quiescence before cleanup");
+    std::fs::remove_dir_all(root).expect("remove proven fixture root");
 }
 
 #[tokio::test]
 async fn an_excluded_unlaunched_pin_is_unplaced_without_target_mutation() {
-    let authority_root = std::env::temp_dir().join(format!(
-        "spacedeck-submission-excluded-authority-{}",
-        std::process::id()
-    ));
-    let worker_root = std::env::temp_dir().join(format!(
-        "spacedeck-submission-excluded-worker-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&authority_root);
-    let _ = std::fs::remove_dir_all(&worker_root);
-    let authority_host = host("authority", &authority_root);
-    let worker_host = host("worker", &worker_root);
+    let root = private_fixture_root("submission-excluded-pin");
+    let authority_root = root.join("authority");
+    let worker_root = root.join("worker");
+    let authority_host = strict_local_host("authority", &authority_root);
+    let worker_host = strict_local_host("worker", &worker_root);
     let inventory = vec![authority_host.clone(), worker_host.clone()];
     let machine_id = std::fs::read_to_string("/etc/machine-id")
         .expect("machine id")
         .trim()
         .to_owned();
     let authority = TokenAuthority::new("authority", machine_id, "excluded-pin").unwrap();
-    let setup_transport = LocalTransport::new();
+    let setup_transport = strict_transport();
     let manifest_text = r#"
 [manifest]
 name = "excluded-pin"
@@ -575,7 +766,7 @@ seed = ["one"]
 [job]
 command = ["true"]
 "#;
-    let full = prepare_submit(
+    let full = spacedeck_core::schedule::prepare_submission(
         manifest_text,
         None,
         None,
@@ -583,7 +774,7 @@ command = ["true"]
         &|_| Ok(inventory.clone()),
     )
     .unwrap();
-    let authority_only = prepare_submit(
+    let authority_only = spacedeck_core::schedule::prepare_submission(
         manifest_text,
         None,
         None,
@@ -598,44 +789,34 @@ command = ["true"]
         ..SubmitOptions::default()
     };
 
-    let setup_client = JobClient::new(&setup_transport);
-    let claimed = spacedeck_core::schedule::claim_store_and_prune_with_authority(
-        &setup_client,
-        &full,
-        &options,
-        &authority,
-        &inventory,
-    )
-    .await
-    .expect("initial claim");
-    let owner = claimed.submission_owner.expect("owner");
-    let expected = claimed.submission_record.expect("record");
-
-    // Keep the hook pending while its durable member is already pinned. The
-    // retry below has no work it can legally launch, so it must not run this
-    // caller-owned side effect merely to produce an unplaced answer.
-    let mut next = expected.clone();
-    next.mark_member_admitted(
-        "matrix:0",
-        "worker",
-        &["authority".to_owned(), "worker".to_owned()],
-    )
-    .unwrap();
+    let setup_client = JobClient::new(setup_transport.as_ref());
+    let mut run =
+        establish_unlaunched_run(&setup_client, &full, &options, &authority, &inventory).await;
+    // Persist a run permit before the retry. Its worker pin lies outside the
+    // narrowed candidate set and remains unlaunched.
+    let next = run.clone();
+    let job_id =
+        spacedeck_core::token::stable_job_id(run.run_id.as_str(), "matrix:0", run.created_at_ms);
+    assert!(matches!(
+        run.reserve_member("matrix:0", job_id.as_str(), "worker", 1)
+            .unwrap(),
+        spacedeck_core::run::RunReserveResult::Acquired { .. }
+    ));
     setup_client
-        .store_submission_record_cas(
-            &authority,
+        .compare_exchange_run_with_authority(
+            Some(&authority),
             &inventory,
-            "excluded-pin-token",
-            &owner,
-            &expected,
+            &run.manifest_id,
+            &run.run_id,
             &next,
+            &run,
         )
         .await
-        .expect("durable pin");
-    let pinned_record = next;
+        .expect("durable run permit");
+    let pinned_record = run.clone();
 
     // The setup CAS above is not part of the retry under test.
-    let transport = AdmissionBarrierTransport::new();
+    let transport = AdmissionBarrierTransport::new(strict_transport());
     transport.member_cas_calls.store(0, Ordering::SeqCst);
     transport.launch_calls.store(0, Ordering::SeqCst);
 
@@ -644,7 +825,7 @@ command = ["true"]
     let hook_called_by_retry = Arc::clone(&hook_called);
     let submitted = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        submit_manifest_with_authority_and_hook(
+        submit_prepared_with_run_authority_and_hook(
             &retry_client,
             &authority_only,
             &options,
@@ -660,9 +841,9 @@ command = ["true"]
     .await
     .expect("excluded pin retry did not return promptly")
     .expect("retry");
-    let report = match submitted {
-        Submitted::Placed(report) => report.report,
-        Submitted::AlreadyDone { owner } => panic!("unexpected completed owner {owner}"),
+    let report = match submitted.outcome {
+        spacedeck_core::schedule::SubmittedSubmission::Matrix(report) => report.report,
+        other => panic!("unexpected coordinated result {other:?}"),
     };
     assert_eq!(report.finished.len(), 0, "{report:?}");
     assert_eq!(report.running.len(), 0, "{report:?}");
@@ -682,22 +863,25 @@ command = ["true"]
     );
 
     let stored = retry_client
-        .read_submission_record(&authority, &inventory, "excluded-pin-token", &owner)
+        .read_run_with_authority(
+            Some(&authority),
+            &inventory,
+            "excluded-pin",
+            &pinned_record.run_id,
+        )
         .await
         .expect("read retry record")
-        .expect("retry record");
+        .record;
     assert_eq!(
         stored, pinned_record,
         "excluded retry changed durable record"
     );
-    let member = stored
-        .admission
-        .as_ref()
-        .and_then(|admission| admission.members.first())
-        .expect("durable member");
-    assert_eq!(member.host.as_deref(), Some("worker"));
-    assert!(stored.progress.launched_members.is_empty(), "{stored:?}");
+    assert_eq!(stored.permits[0].host, "worker");
+    assert_eq!(
+        stored.permits[0].state,
+        spacedeck_core::run::RunPermitState::Reserved
+    );
+    assert!(!worker_root.exists(), "excluded target state was created");
 
-    let _ = std::fs::remove_dir_all(authority_root);
-    let _ = std::fs::remove_dir_all(worker_root);
+    std::fs::remove_dir_all(root).expect("remove proven fixture root");
 }

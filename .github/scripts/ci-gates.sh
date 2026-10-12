@@ -21,7 +21,7 @@ readonly GECKODRIVER_VERSION="0.37.1"
 readonly GECKODRIVER_SHA256="e815130ea95983e162ae91843b48d3a3ce991735635fce83a647afde21e09f7e"
 
 tool_root() {
-    printf '%s/spacedeck-tools\n' "${RUNNER_TEMP:-$ROOT/target}"
+    printf '%s\n' "${SPACEDECK_CI_TOOLS:-${RUNNER_TEMP:-$ROOT/target}/spacedeck-tools}"
 }
 
 use_local_tools() {
@@ -95,27 +95,42 @@ ensure_cargo_deny() {
     printf 'cargo-deny: %s\n' "$CARGO_DENY_VERSION"
 }
 
+CI_ROOT=
+CI_TMPDIR=
+CI_MANAGED_ROOT=0
+CI_ROOT_CREATED=0
+CI_TMPDIR_CREATED=0
+
 cleanup_ci_roots() {
     local status=$?
     local cleanup_status=0
-    local removal_status
-    if [[ -n "${CI_STATE_DIR:-}" ]]; then
-        if rm -rf -- "$CI_STATE_DIR"; then
-            :
-        else
-            removal_status=$?
-            cleanup_status=$removal_status
-        fi
-    fi
-    if [[ -n "${CI_TMPDIR:-}" ]]; then
-        if rm -rf -- "$CI_TMPDIR"; then
-            :
-        else
-            removal_status=$?
-            if (( cleanup_status == 0 )); then
-                cleanup_status=$removal_status
+    local path marker removal_status owned
+    if (( CI_MANAGED_ROOT )); then
+        for path in "$CI_TMPDIR" "$CI_ROOT"; do
+            [[ -n "$path" ]] || continue
+            marker="$path/.spacedeck-ci-owned"
+            owned=0
+            if [[ -f "$marker" ]]; then
+                [[ "$(<"$marker")" == "$$" ]] && owned=1
+            elif [[ "$path" == "$CI_ROOT" && "$CI_ROOT_CREATED" == 1 &&
+                    ! -L "$path" && "${path##*/}" == spacedeck-ci.* ]]; then
+                owned=1
+            elif [[ "$path" == "$CI_TMPDIR" && "$CI_TMPDIR_CREATED" == 1 &&
+                    ! -L "$path" && "${path##*/}" == sdci.* ]]; then
+                owned=1
             fi
-        fi
+            if (( owned == 0 )); then
+                printf 'refusing to remove unowned CI path: %s\n' "$path" >&2
+                (( cleanup_status == 0 )) && cleanup_status=1
+                continue
+            fi
+            if rm -rf -- "$path" && [[ ! -e "$path" ]]; then
+                :
+            else
+                removal_status=$?
+                (( cleanup_status == 0 )) && cleanup_status=${removal_status:-1}
+            fi
+        done
     fi
     if (( status == 0 && cleanup_status != 0 )); then
         return "$cleanup_status"
@@ -123,25 +138,71 @@ cleanup_ci_roots() {
     return "$status"
 }
 
-plant_state_sentinels() {
-    local temp_root="${RUNNER_TEMP:-$ROOT/target}"
-    CI_STATE_DIR=
-    CI_TMPDIR=
+setup_ci_environment() {
+    if [[ -n "${SPACEDECK_CI_ROOT:-}" ]]; then
+        [[ -d "$SPACEDECK_CI_ROOT" && -d "${TMPDIR:-}" ]] || {
+            printf 'workflow CI path bootstrap is incomplete\n' >&2
+            return 1
+        }
+        CI_ROOT="$SPACEDECK_CI_ROOT"
+        CI_TMPDIR="${SPACEDECK_CI_TMPDIR:-$TMPDIR}"
+    else
+        local runner_root="${RUNNER_TEMP:-$ROOT/target}"
+        local cargo_bin name
+        mkdir -p "$runner_root"
+        # Resolve the selected installed toolchain before redirecting rustup's
+        # mutable homes. rustup honors rust-toolchain.toml and env overrides.
+        if command -v rustup >/dev/null 2>&1; then
+            cargo_bin="$(rustup which cargo)" || {
+                printf 'cannot resolve the declared Rust toolchain\n' >&2
+                return 1
+            }
+            export PATH="$(dirname -- "$cargo_bin"):$PATH"
+        fi
+        CI_ROOT="$(mktemp -d "$runner_root/spacedeck-ci.XXXXXX")"
+        CI_ROOT_CREATED=1
+        CI_MANAGED_ROOT=1
+        trap cleanup_ci_roots EXIT
+        chmod 700 "$CI_ROOT"
+        printf '%s\n' "$$" > "$CI_ROOT/.spacedeck-ci-owned"
+        CI_TMPDIR="$(mktemp -d /tmp/sdci.XXXXXX)"
+        CI_TMPDIR_CREATED=1
+        chmod 700 "$CI_TMPDIR"
+        printf '%s\n' "$$" > "$CI_TMPDIR/.spacedeck-ci-owned"
+        export SPACEDECK_CI_ROOT="$CI_ROOT" SPACEDECK_CI_TMPDIR="$CI_TMPDIR"
+        for name in home xdg-config xdg-cache xdg-state xdg-data xdg-runtime \
+            xdg-config-dirs xdg-data-dirs cargo rustup npm-cache corepack sccache cross tools; do
+            mkdir -m 700 -p "$CI_ROOT/$name"
+        done
+        export HOME="$CI_ROOT/home"
+        export XDG_CONFIG_HOME="$CI_ROOT/xdg-config"
+        export XDG_CACHE_HOME="$CI_ROOT/xdg-cache"
+        export XDG_STATE_HOME="$CI_ROOT/xdg-state"
+        export XDG_DATA_HOME="$CI_ROOT/xdg-data"
+        export XDG_RUNTIME_DIR="$CI_ROOT/xdg-runtime"
+        export XDG_CONFIG_DIRS="$CI_ROOT/xdg-config-dirs"
+        export XDG_DATA_DIRS="$CI_ROOT/xdg-data-dirs"
+        export CARGO_HOME="$CI_ROOT/cargo" RUSTUP_HOME="$CI_ROOT/rustup"
+        export NPM_CONFIG_CACHE="$CI_ROOT/npm-cache" COREPACK_HOME="$CI_ROOT/corepack"
+        export SCCACHE_DIR="$CI_ROOT/sccache" CROSS_HOME="$CI_ROOT/cross"
+        export SPACEDECK_CI_TOOLS="$CI_ROOT/tools"
+        # Ignore an inherited target cache; use the workspace target by default.
+        # A caller may opt into another target explicitly with SPACEDECK_CI_TARGET_DIR.
+        export CARGO_TARGET_DIR="${SPACEDECK_CI_TARGET_DIR:-$ROOT/target}"
+    fi
+    export RUSTC_WRAPPER="" RUSTC_WORKSPACE_WRAPPER=""
+    export TMPDIR="$CI_TMPDIR" TMP="$CI_TMPDIR" TEMP="$CI_TMPDIR"
+    export PATH="$(tool_root)/bin:$PATH"
+    mkdir -p "$(tool_root)/bin"
     trap cleanup_ci_roots EXIT
+}
 
-    mkdir -p "$temp_root"
-    CI_TMPDIR="$(mktemp -d /tmp/spacedeck-ci.XXXXXX)"
-    chmod 700 "$CI_TMPDIR"
-    export TMPDIR="$CI_TMPDIR"
-
-    CI_STATE_DIR="$(mktemp -d "$temp_root/spacedeck-state.XXXXXX")"
-    export CI_STATE_DIR
-
-    mkdir -p "$CI_STATE_DIR/spacedeck"
-    : > "$CI_STATE_DIR/spacedeck/audit.jsonl"
-    : > "$CI_STATE_DIR/spacedeck/usage.tsv"
-    : > "$CI_STATE_DIR/spacedeck/ledger.jsonl"
-    export XDG_STATE_HOME="$CI_STATE_DIR"
+plant_state_sentinels() {
+    local state_root="$XDG_STATE_HOME"
+    mkdir -p "$state_root/spacedeck"
+    : > "$state_root/spacedeck/audit.jsonl"
+    : > "$state_root/spacedeck/usage.tsv"
+    : > "$state_root/spacedeck/ledger.jsonl"
 }
 
 check_state_sentinels() {
@@ -211,8 +272,8 @@ download_verified() {
 }
 
 prepare_browser() {
-    local temp_root="${RUNNER_TEMP:-$ROOT/target}"
-    local browser_root="$temp_root/spacedeck-browser/$FIREFOX_VERSION-$GECKODRIVER_VERSION"
+    local temp_root="${SPACEDECK_CI_ROOT:-${RUNNER_TEMP:-$ROOT/target}}"
+    local browser_root="$temp_root/browser/$FIREFOX_VERSION-$GECKODRIVER_VERSION"
     local firefox_archive="$browser_root/firefox-$FIREFOX_VERSION.tar.xz"
     local geckodriver_archive="$browser_root/geckodriver-$GECKODRIVER_VERSION.tar.gz"
     local firefox_url="https://ftp.mozilla.org/pub/firefox/releases/$FIREFOX_VERSION/linux-x86_64/en-US/firefox-$FIREFOX_VERSION.tar.xz"
@@ -257,6 +318,8 @@ run_wasm_gate() {
     cargo clippy -p spacedeck_cockpit --target wasm32-unknown-unknown --all-targets --locked -- -D warnings
     cargo test -p spacedeck_cockpit --target wasm32-unknown-unknown --locked
 }
+
+setup_ci_environment
 
 case "${1:-all}" in
     all)

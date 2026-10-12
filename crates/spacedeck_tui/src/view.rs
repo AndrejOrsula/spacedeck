@@ -1009,6 +1009,7 @@ fn draw_jobs(frame: &mut Frame, area: Rect, app: &App) {
         draw_ledger(frame, split[1], app);
         split[0]
     };
+    let area = draw_jobs_retention_warning(frame, area, app);
     let palette = Palette::of(app);
     let visible = app.visible_jobs();
     let hint = "enter: logs  d: detail  c: cancel  n: submit  ?: keys";
@@ -1099,6 +1100,109 @@ fn draw_jobs(frame: &mut Frame, area: Rect, app: &App) {
             .title(title_for("Jobs", app, hint)),
     );
     frame.render_widget(table, area);
+}
+
+/// Gives best-effort retention failures their own bounded strip above the
+/// listing. A failed refresh leaves the last successful warning in `App`, so
+/// name that evidence explicitly instead of making it look current.
+fn draw_jobs_retention_warning(frame: &mut Frame, area: Rect, app: &App) -> Rect {
+    const HOST_LIMIT: usize = 2;
+    const HOST_CHARS: usize = 24;
+    const WARNING_ROWS: u16 = 4;
+
+    if app.jobs_retention_warnings.is_empty() || area.height == 0 {
+        return area;
+    }
+
+    // Keep both the rendered text and the reserved height bounded even when
+    // the backend reports an untrusted hostname or an enormous warning list.
+    let mut hosts = app
+        .jobs_retention_warnings
+        .iter()
+        .take(HOST_LIMIT)
+        .map(|host| bounded_warning_host(host, HOST_CHARS))
+        .collect::<Vec<_>>();
+    if app.jobs_retention_warnings.len() > HOST_LIMIT {
+        hosts.push(format!(
+            "+{} more",
+            app.jobs_retention_warnings.len() - HOST_LIMIT
+        ));
+    }
+
+    let stale = app.load_errors.contains_key(&View::Jobs);
+    let label = if stale {
+        "retention warning (stale; last successful listing)"
+    } else {
+        "retention warning"
+    };
+    let text = format!("{label}: prune failed on {}", hosts.join(", "));
+    let width = usize::from(area.width.max(1));
+    let needed = u16::try_from(wrapped_warning_lines(&text, width)).unwrap_or(WARNING_ROWS);
+    let rows = needed.clamp(1, WARNING_ROWS).min(area.height);
+    frame.render_widget(
+        Paragraph::new(text)
+            .style(Style::default().fg(Palette::of(app).warn))
+            .wrap(Wrap { trim: true }),
+        Rect {
+            height: rows,
+            ..area
+        },
+    );
+
+    let remaining = area.height.saturating_sub(rows);
+    Rect {
+        y: area.y.saturating_add(rows),
+        height: remaining,
+        ..area
+    }
+}
+
+fn wrapped_warning_lines(text: &str, width: usize) -> usize {
+    let mut lines = 1;
+    let mut column = 0;
+    for word in text.split_whitespace() {
+        let word_width = word.len();
+        if column > 0 && column + 1 + word_width > width {
+            lines += 1;
+            column = 0;
+        }
+        if word_width > width {
+            lines += word_width.div_ceil(width).saturating_sub(1);
+            column = word_width % width;
+        } else {
+            if column > 0 {
+                column += 1;
+            }
+            column += word_width;
+        }
+    }
+    lines
+}
+
+/// Host labels are backend input; keep them printable, ASCII and short before
+/// using them in the terminal layout.
+fn bounded_warning_host(host: &str, limit: usize) -> String {
+    let chars = host.chars();
+    let mut label = chars
+        .clone()
+        .take(limit)
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.' | ':' | '@')
+            {
+                character
+            } else {
+                '?'
+            }
+        })
+        .collect::<String>();
+    if chars.count() > limit {
+        label.push_str("...");
+    }
+    if label.is_empty() {
+        "?".to_owned()
+    } else {
+        label
+    }
 }
 
 /// The ledger's totals: slot-hours by manifest over the window.
@@ -2052,7 +2156,7 @@ mod tests {
 
     use super::*;
     use crate::app::App;
-    use crate::ops::{JobDetail, JobRow, RunRow, SyncRow};
+    use crate::ops::{JobDetail, JobListing, JobRow, Listing, RunRow, SyncRow};
 
     /// Renders the cockpit and returns what is on the screen, as text.
     fn screen(app: &App) -> String {
@@ -2141,6 +2245,7 @@ mod tests {
     fn job(id: &str, status: spacedeck::job::JobStatus) -> JobRow {
         JobRow {
             id: id.to_owned(),
+            run_id: None,
             host: "edge".to_owned(),
             tag: Some("ppo-s0".to_owned()),
             manifest: Some("sweep".to_owned()),
@@ -2156,6 +2261,7 @@ mod tests {
         app.view = View::Jobs;
         app.absorb_jobs(vec![JobRow {
             id: "sd-liveness".to_owned(),
+            run_id: None,
             host: "edge".to_owned(),
             tag: None,
             manifest: Some("uncertain".to_owned()),
@@ -2183,11 +2289,146 @@ mod tests {
     }
 
     #[test]
+    fn jobs_retention_warning_shows_with_rows_and_stays_distinct_from_other_diagnostics() {
+        let mut app = App::new(Vec::new());
+        app.view = View::Jobs;
+        app.absorb_jobs_with_diagnostics(JobListing {
+            listing: Listing {
+                rows: vec![JobRow {
+                    id: "sd-readable".to_owned(),
+                    run_id: None,
+                    host: "worker-1".to_owned(),
+                    tag: None,
+                    manifest: Some("sweep".to_owned()),
+                    gang: None,
+                    status: spacedeck::job::JobStatus::Running,
+                    liveness_error: Some("process_group_liveness_unknown".to_owned()),
+                }],
+                unreachable: 2,
+            },
+            retention_warnings: vec!["retention-host".to_owned()],
+        });
+        app.status = "1 job(s), 1 active — 2 host(s) unreachable, not counted".to_owned();
+
+        for width in [110, 40] {
+            let rendered = screen_sized(&app, width, 20);
+            if std::env::var_os("SPACEDECK_PRINT_FRAMES").is_some() {
+                println!("jobs retention warning {width}x20\n{rendered}\n");
+            }
+            let flat = rendered.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                flat.contains("retention warning: prune failed on retention-host"),
+                "{rendered}"
+            );
+            assert!(
+                rendered.contains("sd-readable"),
+                "readable row disappeared at {width}: {rendered}"
+            );
+            assert!(
+                flat.contains("2 host(s) unreachable"),
+                "unreachable count disappeared at {width}: {rendered}"
+            );
+            assert!(
+                rendered.contains("process_group_liveness_unknown"),
+                "job diagnostic disappeared at {width}: {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn jobs_retention_warning_survives_empty_and_filter_empty_states() {
+        let mut app = App::new(Vec::new());
+        app.view = View::Jobs;
+        app.absorb_jobs_with_diagnostics(JobListing {
+            listing: Listing {
+                rows: vec![job("sd-other", spacedeck::job::JobStatus::Running)],
+                unreachable: 1,
+            },
+            retention_warnings: vec!["retention-host".to_owned()],
+        });
+        app.filter = "no-match".to_owned();
+
+        let filtered = screen_sized(&app, 110, 20);
+        if std::env::var_os("SPACEDECK_PRINT_FRAMES").is_some() {
+            println!("jobs retention filter-empty 110x20\n{filtered}\n");
+        }
+        assert!(filtered.contains("retention warning"), "{filtered}");
+        assert!(filtered.contains("retention-host"), "{filtered}");
+        assert!(
+            filtered.contains("nothing matches this filter"),
+            "{filtered}"
+        );
+
+        app.filter.clear();
+        app.absorb_jobs_with_diagnostics(JobListing {
+            listing: Listing {
+                rows: Vec::new(),
+                unreachable: 1,
+            },
+            retention_warnings: vec!["retention-host".to_owned()],
+        });
+        let empty = screen_sized(&app, 110, 20);
+        if std::env::var_os("SPACEDECK_PRINT_FRAMES").is_some() {
+            println!("jobs retention empty 110x20\n{empty}\n");
+        }
+        assert!(empty.contains("retention warning"), "{empty}");
+        assert!(empty.contains("retention-host"), "{empty}");
+        assert!(empty.contains("1 host(s) did not answer"), "{empty}");
+    }
+
+    #[test]
+    fn stale_jobs_retention_warning_is_labeled_and_hostname_output_is_bounded() {
+        let mut app = App::new(Vec::new());
+        app.view = View::Jobs;
+        app.absorb_jobs_with_diagnostics(JobListing {
+            listing: Listing::complete(Vec::new()),
+            retention_warnings: vec![
+                format!("{}\nforged terminal line", "a".repeat(4096)),
+                "second-host".to_owned(),
+                "third-host".to_owned(),
+            ],
+        });
+        app.load_errors
+            .insert(View::Jobs, "connection refused".to_owned());
+
+        for (width, height) in [(110, 20), (40, 20)] {
+            let rendered = screen_sized(&app, width, height);
+            if std::env::var_os("SPACEDECK_PRINT_FRAMES").is_some() {
+                println!("jobs retention stale {width}x{height}\n{rendered}\n");
+            }
+            let flat = rendered.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                flat.contains("last successful listing"),
+                "stale label disappeared at {width}x{height}: {rendered}"
+            );
+            assert!(
+                rendered.contains(&format!("{}...", "a".repeat(24))),
+                "bounded host prefix disappeared at {width}x{height}: {rendered}"
+            );
+            assert!(
+                !rendered.contains("forged terminal line"),
+                "hostname injected a new line at {width}x{height}: {rendered}"
+            );
+            assert!(
+                !rendered.contains(&"a".repeat(25)),
+                "hostname was not truncated at {width}x{height}: {rendered}"
+            );
+            assert!(
+                flat.contains("+1 more"),
+                "omitted host count disappeared at {width}x{height}: {rendered}"
+            );
+        }
+        assert_eq!(screen_sized(&app, 8, 6).lines().count(), 6);
+    }
+
+    #[test]
     fn selected_job_detail_liveness_error_is_visible_at_wide_and_narrow_widths() {
         let mut app = App::new(Vec::new());
         app.view = View::Jobs;
+        let run_id = "9".repeat(64);
         app.show_job_detail(&JobDetail {
             id: "sd-liveness".to_owned(),
+            run_id: Some(run_id.clone()),
             host: "edge".to_owned(),
             status: "running".to_owned(),
             liveness_error: Some("missing_process_group_id".to_owned()),
@@ -2200,6 +2441,10 @@ mod tests {
                     && rendered.contains("missing_process_group_id"),
                 "detail diagnostic disappeared at {width} columns: {rendered}"
             );
+            assert!(
+                rendered.contains(&run_id[..24]),
+                "run identity disappeared at {width} columns: {rendered}"
+            );
             let Overlay::Detail { body, .. } = &app.overlay else {
                 panic!("detail overlay disappeared at {width}: {rendered}");
             };
@@ -2207,6 +2452,55 @@ mod tests {
                 body.iter().any(|line| line == "status      running"),
                 "status changed at {width}: {rendered}"
             );
+        }
+    }
+
+    #[test]
+    fn ambiguous_resume_refusal_keeps_action_and_candidate_ids_visible_when_wrapped() {
+        let run_ids =
+            ['a', 'b', 'c', 'd', 'e', 'f', '0', '1'].map(|digit| digit.to_string().repeat(64));
+        let refusal = format!(
+            "ambiguous run; use resume sweep --run-id ID\ncandidate IDs:\n{}",
+            run_ids.join("\n")
+        );
+        let mut app = App::new(Vec::new());
+        app.view = View::Jobs;
+        app.fail(refusal.clone());
+        app.show_detail(
+            "resume refused".to_owned(),
+            refusal.lines().map(ToOwned::to_owned).collect(),
+        );
+
+        for width in [110, 40] {
+            app.help_scroll = 0;
+            let mut visible = String::new();
+            for _ in 0..3 {
+                let rendered = screen_sized(&app, width, 20);
+                visible.push_str(&rendered);
+                app.on_key(crate::app::Key::Char('d'));
+            }
+            if width >= 110 {
+                assert!(visible.contains("resume sweep --run-id ID"), "{visible}");
+            } else {
+                // The instruction wraps at the word boundary on a 40-column
+                // terminal. Check both visible parts instead of requiring an
+                // unwrapped phrase in the captured rows.
+                assert!(visible.contains("resume sweep"), "{visible}");
+                assert!(visible.contains("--run-id ID"), "{visible}");
+            }
+            for id in &run_ids {
+                if width >= 110 {
+                    assert!(
+                        visible.contains(id),
+                        "candidate {id} disappeared: {visible}"
+                    );
+                } else {
+                    assert!(
+                        visible.contains(&id[..36]) && visible.contains(&id[36..]),
+                        "candidate {id} disappeared across scroll pages: {visible}"
+                    );
+                }
+            }
         }
     }
 
@@ -2809,6 +3103,7 @@ mod tests {
         let mut app = App::new(Vec::new());
         app.jobs = vec![JobRow {
             id: "sd-1".to_owned(),
+            run_id: None,
             host: "worker01".to_owned(),
             tag: None,
             manifest: None,
@@ -3100,6 +3395,7 @@ mod tests {
         app.view = View::Jobs;
         app.jobs = vec![crate::ops::JobRow {
             id: "01JQZ0000000000000000000".to_owned(),
+            run_id: None,
             host: "edge".to_owned(),
             status: spacedeck::job::JobStatus::Running,
             tag: None,

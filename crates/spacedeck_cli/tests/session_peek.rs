@@ -10,7 +10,8 @@
 
 use std::fs::OpenOptions;
 use std::io::Read as _;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -52,8 +53,10 @@ struct Fixture {
     root: PathBuf,
     home: PathBuf,
     config_home: PathBuf,
+    config_dirs: PathBuf,
     cache: PathBuf,
     data: PathBuf,
+    data_dirs: PathBuf,
     state: PathBuf,
     runtime: PathBuf,
     tmp: PathBuf,
@@ -80,8 +83,10 @@ impl Fixture {
 
         let home = private_dir(&root.join("home"));
         let config_home = private_dir(&root.join("xdg-config"));
+        let config_dirs = private_dir(&root.join("xdg-config-dirs"));
         let cache = private_dir(&root.join("xdg-cache"));
         let data = private_dir(&root.join("xdg-data"));
+        let data_dirs = private_dir(&root.join("xdg-data-dirs"));
         let state = private_dir(&root.join("xdg-state"));
         let runtime = private_dir(&root.join("xdg-runtime"));
         let tmp = private_dir(&root.join("tmp"));
@@ -138,8 +143,10 @@ namespace = "session-peek-test"
             root,
             home,
             config_home,
+            config_dirs,
             cache,
             data,
+            data_dirs,
             state,
             runtime,
             tmp,
@@ -161,13 +168,16 @@ namespace = "session-peek-test"
             .env("LANG", "C.UTF-8")
             .env("TMPDIR", &self.tmp)
             .env("XDG_CONFIG_HOME", &self.config_home)
+            .env("XDG_CONFIG_DIRS", &self.config_dirs)
             .env("XDG_CACHE_HOME", &self.cache)
             .env("XDG_DATA_HOME", &self.data)
+            .env("XDG_DATA_DIRS", &self.data_dirs)
             .env("XDG_STATE_HOME", &self.state)
             .env("XDG_RUNTIME_DIR", &self.runtime)
             .env("PATH", format!("{}:/usr/bin:/bin", self.bin.display()))
             .env("SPACEDECK_CONFIG", &self.config)
             .args(args);
+        command.process_group(0);
         command
     }
 
@@ -201,6 +211,7 @@ namespace = "session-peek-test"
                 }
             }
         };
+        wait_for_process_group_quiescence(spawned.child.id());
         finish_captured(status, &spawned)
     }
 
@@ -332,6 +343,7 @@ namespace = "session-peek-test"
         let status = Self::wait_for_status(spawned);
         let elapsed = started.elapsed();
         self.wait_for_helpers();
+        wait_for_process_group_quiescence(spawned.child.id());
         (finish_captured(status, spawned), elapsed)
     }
 
@@ -525,7 +537,8 @@ fn make_sentinels(home: &Path, state: &Path, target_state: &Path) -> Vec<Sentine
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        if std::thread::panicking() {
+        let panicking = std::thread::panicking();
+        if panicking {
             eprintln!(
                 "retained failed session-peek fixture: {}",
                 self.root.display()
@@ -533,11 +546,16 @@ impl Drop for Fixture {
             return;
         }
         if let Err(error) = std::fs::remove_dir_all(&self.root) {
-            eprintln!(
-                "retained session-peek fixture after cleanup failure {}: {error}",
+            panic!(
+                "session-peek fixture cleanup failed {}: {error}",
                 self.root.display()
             );
         }
+        assert!(
+            !self.root.exists(),
+            "session-peek fixture remained after cleanup: {}",
+            self.root.display()
+        );
     }
 }
 
@@ -872,6 +890,92 @@ fn terminate(spawned: &mut Spawned) {
         let _ = spawned.child.kill();
     }
     let _ = spawned.child.wait();
+}
+
+fn wait_for_process_group_quiescence(group: u32) {
+    let deadline = Instant::now() + HELPER_QUIESCENCE_TIMEOUT;
+    loop {
+        if !process_group_has_live_process(group) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "owned session-peek process group {group} did not quiesce"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn process_group_has_live_process(group: u32) -> bool {
+    let owner_uid = std::fs::metadata("/proc/self")
+        .expect("stat own proc entry")
+        .uid();
+    for entry in std::fs::read_dir("/proc").expect("read proc for owned process group") {
+        let entry = entry.expect("read proc entry");
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let process_dir = entry.path();
+        let process_uid = match std::fs::metadata(&process_dir) {
+            Ok(metadata) => metadata.uid(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => panic!("stat {}: {error}", process_dir.display()),
+        };
+        // Fixture children inherit and keep the test runner's UID, so other-UID
+        // processes are outside the process groups this test creates.
+        if process_uid != owner_uid {
+            continue;
+        }
+        let stat_path = entry.path().join("stat");
+        let stat = match std::fs::read(&stat_path) {
+            Ok(stat) => stat,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => panic!("read {}: {error}", stat_path.display()),
+        };
+        let (state, process_group) = parse_proc_stat(&stat)
+            .unwrap_or_else(|| panic!("parse {} for owned process {pid}", stat_path.display()));
+        // Recheck ownership in case the PID exited and was reused during the
+        // stat read. An indeterminate candidate remains a hard failure.
+        let current_uid = match std::fs::metadata(&process_dir) {
+            Ok(metadata) => metadata.uid(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => panic!("restat {}: {error}", process_dir.display()),
+        };
+        if current_uid != owner_uid {
+            continue;
+        }
+        if process_group == group && state != b'Z' && state != b'X' {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_proc_stat(stat: &[u8]) -> Option<(u8, u32)> {
+    // `comm` is parenthesized but may itself contain `)` or non-UTF-8 bytes.
+    // The final `)` precedes the ASCII state, parent PID and process-group ID.
+    let command_end = stat.iter().rposition(|byte| *byte == b')')?;
+    let fields = stat.get(command_end + 1..)?;
+    if fields.first() != Some(&b' ') {
+        return None;
+    }
+    let mut fields = fields
+        .split(u8::is_ascii_whitespace)
+        .filter(|field| !field.is_empty());
+    let state = fields.next()?;
+    if state.len() != 1 {
+        return None;
+    }
+    let _parent = fields.next()?;
+    let process_group = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
+    Some((state[0], process_group))
+}
+
+#[test]
+fn proc_stat_parser_handles_parentheses_and_non_utf8_command_names() {
+    let stat = b"41 (name ) with non-utf8 \xff ) S 17 41 17 0 0 0";
+    assert_eq!(parse_proc_stat(stat), Some((b'S', 41)));
+    assert_eq!(parse_proc_stat(b"41 (unfinished\xff)"), None);
 }
 
 fn discard_output(spawned: &Spawned) {

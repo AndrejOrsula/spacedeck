@@ -30,6 +30,10 @@ pub const JOB_ID_PREFIX: &str = "sd-";
 /// thousands of reads on every poll tick.
 pub const ACTIVE_DIR: &str = "active";
 
+/// Metadata schema for jobs whose durable identity is tied to a coordinated
+/// manifest run. Legacy jobs retain [`crate::contract::SCHEMA`].
+pub const JOB_META_V2_SCHEMA: &str = "spacedeck/job-v2";
+
 /// Version of the target-side lifecycle protocol introduced with the
 /// launch-owned controller.
 ///
@@ -489,6 +493,10 @@ impl StartKey {
 pub struct JobMeta {
     /// Contract version, so an older client can refuse a newer layout.
     pub schema: String,
+    /// Durable coordinated manifest identity. Present only with
+    /// [`JOB_META_V2_SCHEMA`]; legacy v1 metadata omits it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<crate::run::RunId>,
     /// This job's id.
     pub job_id: JobId,
     /// The manifest that produced it, if any.
@@ -537,6 +545,35 @@ pub struct JobMeta {
     /// workflow policy existed, keep their existing JSON shape.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_external_work: Option<bool>,
+}
+
+impl JobMeta {
+    /// Sets the coordinated run identity and upgrades the metadata schema.
+    pub fn set_run_id(&mut self, run_id: crate::run::RunId) {
+        JOB_META_V2_SCHEMA.clone_into(&mut self.schema);
+        self.run_id = Some(run_id);
+    }
+
+    /// Sets the coordinated run identity and upgrades the metadata schema.
+    #[must_use]
+    pub fn with_run_id(mut self, run_id: crate::run::RunId) -> Self {
+        self.set_run_id(run_id);
+        self
+    }
+
+    /// Whether this record has a supported schema and matching run identity.
+    ///
+    /// V1 is valid only without a run ID. V2 is valid only with a canonical
+    /// run ID. This pairing prevents either schema from silently conferring
+    /// coordination that the writer did not record.
+    #[must_use]
+    pub fn is_supported_version(&self) -> bool {
+        match (self.schema.as_str(), self.run_id.as_ref()) {
+            (crate::contract::SCHEMA, None) => true,
+            (JOB_META_V2_SCHEMA, Some(run_id)) => run_id.validate().is_ok(),
+            _ => false,
+        }
+    }
 }
 
 /// The target-side state root, host-scoped.
@@ -767,6 +804,11 @@ pub struct JobObservation {
     pub supervisor_alive: bool,
     /// The recorded identity guard.
     pub start_key: Option<StartKey>,
+    /// Coordinated manifest run identity from v2 metadata, when valid.
+    pub run_id: Option<crate::run::RunId>,
+    /// Why a v2 run identity could not be reported, if poll found a bad
+    /// schema/run-id pair. Legacy v1 metadata leaves both run fields empty.
+    pub run_id_error: Option<String>,
     /// The job's label, as the poll read it.
     ///
     /// Carried in the poll line rather than fetched, because fetching it is one
@@ -1095,6 +1137,7 @@ impl PollReport {
                     .filter(|reason| !reason.is_empty())
                     .map(ToOwned::to_owned)
             });
+            let (run_id, run_id_error) = parse_poll_run_identity(fields.get(10).copied());
             report.jobs.push(JobObservation {
                 id,
                 status,
@@ -1102,6 +1145,8 @@ impl PollReport {
                 group_alive,
                 supervisor_alive,
                 start_key,
+                run_id,
+                run_id_error,
                 tag,
                 manifest,
                 gang,
@@ -1115,7 +1160,7 @@ impl PollReport {
     /// Parses the complete, counted poll protocol.
     ///
     /// Unlike [`Self::parse`], this decoder accepts only the current framing:
-    /// one boot record first, ten fields on every job row, and one counted
+    /// one boot record first, ten legacy or eleven current fields on every job row, and one counted
     /// completion record last.  It is the only poll decoder that may be used
     /// with an exit-75 response; the generic command path must continue to
     /// reject that exit for ordinary commands.
@@ -1157,9 +1202,9 @@ impl PollReport {
         for (index, line) in lines.iter().enumerate().skip(1) {
             if let Some(rest) = line.strip_prefix("job\t") {
                 let fields: Vec<&str> = rest.split('\t').collect();
-                if fields.len() != 10 {
+                if !matches!(fields.len(), 10 | 11) {
                     return Err(malformed_poll(format!(
-                        "complete job line has {} fields, expected 10",
+                        "complete job line has {} fields, expected 10 or 11",
                         fields.len()
                     )));
                 }
@@ -1198,6 +1243,40 @@ const POLL_LIVENESS_REASONS: &[&str] = &[
     "supervisor_liveness_unknown",
     "malformed_start_key",
 ];
+
+/// Decodes the optional run-identity field appended to the complete poll row.
+/// Old poll scripts have no field and remain readable with an explicit
+/// identity diagnostic. Current scripts distinguish legacy metadata from
+/// malformed or incomplete v2 metadata explicitly.
+fn parse_poll_run_identity(field: Option<&str>) -> (Option<crate::run::RunId>, Option<String>) {
+    match field {
+        None => (None, Some("poll omitted run identity".to_owned())),
+        Some("legacy") => (None, None),
+        Some("v2:") => (
+            None,
+            Some("coordinated metadata is missing run_id".to_owned()),
+        ),
+        Some("invalid") => (
+            None,
+            Some("job metadata schema/run_id pair is invalid".to_owned()),
+        ),
+        Some(value) => {
+            let Some(raw) = value.strip_prefix("v2:") else {
+                return (
+                    None,
+                    Some("poll reported malformed run identity".to_owned()),
+                );
+            };
+            match crate::run::RunId::parse(raw) {
+                Ok(run_id) => (Some(run_id), None),
+                Err(_) => (
+                    None,
+                    Some("coordinated metadata has invalid run_id".to_owned()),
+                ),
+            }
+        }
+    }
+}
 
 fn malformed_poll(reason: impl Into<String>) -> JobError {
     JobError::MalformedPoll {
@@ -1292,6 +1371,7 @@ fn parse_complete_job(fields: &[&str]) -> Result<JobObservation, JobError> {
             Some((*reason).to_owned())
         }
     };
+    let (run_id, run_id_error) = parse_poll_run_identity(fields.get(10).copied());
 
     Ok(JobObservation {
         id,
@@ -1300,6 +1380,8 @@ fn parse_complete_job(fields: &[&str]) -> Result<JobObservation, JobError> {
         group_alive,
         supervisor_alive,
         start_key,
+        run_id,
+        run_id_error,
         tag: poll_label(fields[8]),
         manifest,
         gang,
@@ -1553,6 +1635,8 @@ mod tests {
                 boot_id: "old-boot".to_owned(),
                 start_time: 1,
             }),
+            run_id: None,
+            run_id_error: None,
             tag: None,
             manifest: None,
             gang: None,
@@ -1578,6 +1662,8 @@ mod tests {
             group_alive: false,
             supervisor_alive: false,
             start_key: None,
+            run_id: None,
+            run_id_error: None,
             tag: None,
             manifest: None,
             gang: None,
@@ -1599,6 +1685,8 @@ mod tests {
                 boot_id: "boot".to_owned(),
                 start_time: 1,
             }),
+            run_id: None,
+            run_id_error: None,
             tag: None,
             manifest: None,
             gang: None,
@@ -1622,6 +1710,8 @@ mod tests {
                 boot_id: "boot".to_owned(),
                 start_time: 1,
             }),
+            run_id: None,
+            run_id_error: None,
             tag: None,
             manifest: None,
             gang: None,
@@ -1643,6 +1733,8 @@ mod tests {
                 boot_id: "old".to_owned(),
                 start_time: 1,
             }),
+            run_id: None,
+            run_id_error: None,
             tag: None,
             manifest: None,
             gang: None,
@@ -1684,6 +1776,8 @@ mod tests {
                 boot_id: "boot".to_owned(),
                 start_time: 1,
             }),
+            run_id: None,
+            run_id_error: None,
             tag: None,
             manifest: None,
             gang: None,
@@ -1754,9 +1848,53 @@ mod tests {
     }
 
     #[test]
+    fn complete_poll_carries_valid_run_ids_and_diagnoses_bad_v2_identity() {
+        let id = "sd-01JTESTTESTTESTTESTTESTTES";
+        let run = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let parse = |identity: &str| {
+            PollReport::parse_complete(&format!(
+                "boot_id\tboot\njob\t{id}\trunning\t123\tyes,yes\tboot 1\t\t\tno\tlabel\tliveness=ok\t{identity}\npoll_complete\t1\n"
+            ))
+            .unwrap()
+            .jobs
+            .remove(0)
+        };
+
+        let legacy = parse("legacy");
+        assert!(legacy.run_id.is_none());
+        assert!(legacy.run_id_error.is_none());
+
+        let coordinated = parse(&format!("v2:{run}"));
+        assert_eq!(
+            coordinated.run_id.as_ref().map(crate::run::RunId::as_str),
+            Some(run)
+        );
+        assert!(coordinated.run_id_error.is_none());
+
+        for identity in ["v2:", "v2:invalid", "invalid", "unexpected"] {
+            let invalid = parse(identity);
+            assert!(invalid.run_id.is_none(), "{identity}");
+            assert!(invalid.run_id_error.is_some(), "{identity}");
+        }
+
+        // A ten-field response from an older poll script remains readable but
+        // cannot silently identify a coordinated run as legacy.
+        let old = PollReport::parse_complete(&format!(
+            "boot_id\tboot\njob\t{id}\trunning\t123\tyes,yes\tboot 1\t\t\tno\tlabel\tliveness=ok\npoll_complete\t1\n"
+        ))
+        .unwrap();
+        assert!(old.jobs[0].run_id.is_none());
+        assert_eq!(
+            old.jobs[0].run_id_error.as_deref(),
+            Some("poll omitted run identity")
+        );
+    }
+
+    #[test]
     fn meta_json_round_trips() {
         let meta = JobMeta {
             schema: crate::contract::SCHEMA.to_owned(),
+            run_id: None,
             job_id: JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap(),
             manifest_id: Some("ppo-sweep".to_owned()),
             gang_id: None,
@@ -1782,6 +1920,51 @@ mod tests {
             !text.contains("workflow"),
             "ordinary job metadata stays free of workflow attribution"
         );
+        assert!(!text.contains("run_id"), "legacy metadata shape stays v1");
+        assert!(meta.is_supported_version());
+    }
+
+    #[test]
+    fn coordinated_meta_uses_v2_and_requires_a_run_id() {
+        let run_id = crate::run::RunId::parse(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        .unwrap();
+        let meta = JobMeta {
+            schema: crate::contract::SCHEMA.to_owned(),
+            run_id: None,
+            job_id: JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap(),
+            manifest_id: Some("ppo-sweep".to_owned()),
+            gang_id: None,
+            rank: None,
+            tag: None,
+            host: "queue1".to_owned(),
+            owner: "alice".to_owned(),
+            submitted_at: "2026-08-19T10:00:00Z".to_owned(),
+            slots: Vec::new(),
+            log_cap_bytes: 268_435_456,
+            axes: BTreeMap::new(),
+            workflow: None,
+            workflow_stage: None,
+            workflow_external_work: None,
+        }
+        .with_run_id(run_id.clone());
+
+        assert_eq!(meta.schema, JOB_META_V2_SCHEMA);
+        assert_eq!(meta.run_id.as_ref(), Some(&run_id));
+        assert!(meta.is_supported_version());
+        let text = serde_json::to_string(&meta).unwrap();
+        assert!(text.contains("\"schema\":\"spacedeck/job-v2\""));
+        assert!(text.contains(&format!("\"run_id\":\"{}\"", run_id.as_str())));
+        assert_eq!(serde_json::from_str::<JobMeta>(&text).unwrap(), meta);
+
+        let mut missing_run = meta.clone();
+        missing_run.run_id = None;
+        assert!(!missing_run.is_supported_version());
+
+        let mut legacy_with_run = meta;
+        legacy_with_run.schema = crate::contract::SCHEMA.to_owned();
+        assert!(!legacy_with_run.is_supported_version());
     }
 
     fn journal_id() -> JobId {

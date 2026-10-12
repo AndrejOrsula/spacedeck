@@ -66,6 +66,10 @@ pub struct WatchStartRequest {
     pub profile: Option<String>,
     /// Existing gang identity for a gang watch.
     pub gang_id: Option<String>,
+    /// Optional coordinated run selector for a gang watch. Omitted resolves a
+    /// unique coordinated run, or uses legacy v1-only discovery when none exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     /// Optional host narrowing.
     pub hosts: Option<String>,
     /// Gang cancellation grace, captured before approval.
@@ -120,6 +124,7 @@ impl std::fmt::Debug for WatchStartRequest {
             .field("kind", &self.kind)
             .field("profile", &self.profile)
             .field("gang_id", &self.gang_id)
+            .field("run_id", &self.run_id)
             .field("hosts", &self.hosts)
             .field("grace_secs", &self.grace_secs)
             .field("interval_secs", &self.interval_secs)
@@ -1200,6 +1205,14 @@ fn event_total_bytes(event: &WatchEvent) -> usize {
     .saturating_add(event.text.len())
 }
 
+#[derive(Clone)]
+struct CoordinatedWatchBinding {
+    manifest_id: String,
+    run_id: Option<spacedeck::run::RunId>,
+    authority_pin: spacedeck::run::RunAuthorityPin,
+    catalog_run_ids: Vec<spacedeck::run::RunId>,
+}
+
 /// Prepared, approved-input work for one server watch.
 pub struct PreparedWatch {
     /// Kind of operation.
@@ -1214,6 +1227,8 @@ pub struct PreparedWatch {
     pub fingerprint: serde_json::Value,
     /// Gang facts captured before approval, when applicable.
     pub snapshot: Option<GangWatchSnapshot>,
+    /// Coordinated identity/pin/catalog captured for a gang approval.
+    run_binding: Option<CoordinatedWatchBinding>,
     /// Runner installed after approval.
     pub runner: WatchRunner,
 }
@@ -1238,6 +1253,7 @@ pub async fn start(
         ));
     }
     let prepared = prepare(deck, &request).await?;
+    revalidate_coordinated_binding(deck, prepared.run_binding.as_ref()).await?;
     if !request.plan
         && request.plan_token.is_none()
         && let Some(existing) = deck
@@ -1268,13 +1284,23 @@ pub async fn start(
                 "watch".to_owned(),
                 "gang".to_owned(),
                 request.gang_id.clone().unwrap_or_default(),
+                prepared
+                    .run_binding
+                    .as_ref()
+                    .and_then(|binding| binding.run_id.as_ref())
+                    .map_or_else(String::new, |run_id| run_id.as_str().to_owned()),
             ],
         },
         hosts: &names,
         payload: prepared.fingerprint.clone(),
         plan_only: false,
     };
-    if let Some(plan) = deck.gate_with_plan(&gate, request.plan)? {
+    if let Some(mut plan) = deck.gate_with_plan(&gate, request.plan)? {
+        plan.run_id = prepared
+            .run_binding
+            .as_ref()
+            .and_then(|binding| binding.run_id.as_ref())
+            .map(|run_id| run_id.as_str().to_owned());
         return Ok(WatchStartAnswer::Plan(plan));
     }
     let started = deck
@@ -1314,6 +1340,7 @@ struct PreparedWatchParts {
     on: String,
     hosts: Vec<spacedeck::Host>,
     snapshot: Option<GangWatchSnapshot>,
+    run_binding: Option<CoordinatedWatchBinding>,
     /// Concrete sync argv and canonical paths bound into the private approval.
     transfer_bindings: Vec<serde_json::Value>,
     /// Effective sync destination-creation mode, when applicable.
@@ -1328,6 +1355,18 @@ async fn prepare(
 ) -> Result<PreparedWatch, FaceError> {
     spacedeck::ops::WatchControlId::new(request.control_id.clone())
         .map_err(|_| FaceError::refused(WatchError::InvalidControl.to_string()))?;
+    if request.kind == WatchKind::Sync && request.run_id.is_some() {
+        return Err(FaceError::refused_with_data(
+            "run_id applies only to gang watches",
+            Some(serde_json::json!({
+                "code": spacedeck::contract::ErrorCode::InvalidArguments,
+                "run_error": {
+                    "schema": "spacedeck/run-error-v1",
+                    "kind": "selector_not_applicable",
+                },
+            })),
+        ));
+    }
     let parts = match request.kind {
         WatchKind::Sync => prepare_sync(deck, request)?,
         WatchKind::Gang => prepare_gang(deck, request).await?,
@@ -1336,8 +1375,32 @@ async fn prepare(
     canonical.plan = false;
     canonical.plan_token = None;
     canonical.snapshot.clone_from(&parts.snapshot);
+    if let Some(binding) = &parts.run_binding {
+        canonical.run_id = binding
+            .run_id
+            .as_ref()
+            .map(|run_id| run_id.as_str().to_owned());
+    }
     let mut fingerprint =
         serde_json::to_value(canonical).map_err(|error| FaceError::internal(error.to_string()))?;
+    if let Some(binding) = &parts.run_binding
+        && let Some(object) = fingerprint.as_object_mut()
+    {
+        object.insert(
+            "authority".to_owned(),
+            serde_json::json!(binding.authority_pin),
+        );
+        object.insert(
+            "catalog_run_ids".to_owned(),
+            serde_json::json!(
+                binding
+                    .catalog_run_ids
+                    .iter()
+                    .map(spacedeck::run::RunId::as_str)
+                    .collect::<Vec<_>>()
+            ),
+        );
+    }
     if let Some(mkpath) = parts.mkpath
         && let Some(object) = fingerprint.as_object_mut()
     {
@@ -1358,6 +1421,7 @@ async fn prepare(
         hosts: parts.hosts,
         fingerprint,
         snapshot: parts.snapshot,
+        run_binding: parts.run_binding,
         runner: parts.runner,
     })
 }
@@ -1409,6 +1473,7 @@ fn prepare_sync(
         on,
         hosts,
         snapshot: None,
+        run_binding: None,
         transfer_bindings,
         mkpath: Some(profile.mkpath),
         runner,
@@ -1498,6 +1563,10 @@ fn sync_watch_runner(
     })
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "coordinated and v1-only fallback selection must remain one ordered admission boundary"
+)]
 async fn prepare_gang(
     deck: &Spacedeck,
     request: &WatchStartRequest,
@@ -1508,8 +1577,26 @@ async fn prepare_gang(
         .ok_or_else(|| FaceError::refused("gang watch requires a gang_id"))?;
     let on = request.hosts.as_deref().unwrap_or("@all").to_owned();
     let hosts = deck.hosts(&on)?;
-    let spec = spacedeck::ops::GangWatchSpec {
+    let run_id = request
+        .run_id
+        .as_deref()
+        .map(|raw| spacedeck::run::RunId::parse(raw.to_owned()))
+        .transpose()
+        .map_err(|error| {
+            FaceError::refused_with_data(
+                format!("invalid coordinated run_id: {error}"),
+                Some(serde_json::json!({
+                    "code": spacedeck::contract::ErrorCode::InvalidArguments,
+                    "run_error": {
+                        "schema": "spacedeck/run-error-v1",
+                        "kind": "invalid_run_id",
+                    },
+                })),
+            )
+        })?;
+    let mut spec = spacedeck::ops::GangWatchSpec {
         gang_id: gang_id.to_owned(),
+        run_id: run_id.clone(),
         on: on.clone(),
         interval_secs: request.interval_secs.unwrap_or(2),
         grace_secs: request
@@ -1517,9 +1604,157 @@ async fn prepare_gang(
             .unwrap_or(spacedeck::launch::DEFAULT_KILL_GRACE_SECS),
     };
     let client = deck.job_client();
-    let snapshot = spacedeck::ops::snapshot_gang_watch(&client, &hosts, &spec)
+    let snapshot = if deck.token_authority().is_some() {
+        let (authority, _) = deck.require_run_authority()?;
+        match spacedeck::ops::snapshot_gang_watch_with_authority(
+            &client,
+            &authority,
+            deck.inventory().hosts(),
+            &hosts,
+            &spec,
+        )
         .await
-        .map_err(core_gang_error)?;
+        {
+            Ok(snapshot) => {
+                let selected_run_id = snapshot.run_id.as_ref().ok_or_else(|| {
+                    FaceError::internal_with_data(
+                        "coordinated gang watch returned no run identity",
+                        Some(serde_json::json!({
+                            "code": spacedeck::contract::ErrorCode::Internal,
+                            "run_error": {
+                                "schema": "spacedeck/run-error-v1",
+                                "kind": "run_identity_missing",
+                            },
+                        })),
+                    )
+                })?;
+                let selected = spacedeck::schedule::select_coordinated_run(
+                    &client,
+                    &authority,
+                    deck.inventory().hosts(),
+                    gang_id,
+                    Some(selected_run_id),
+                )
+                .await
+                .map_err(|error| crate::state::coordinated_selection_error(&error))?;
+                if !snapshot_matches_run_record(&snapshot, &selected.record) {
+                    return Err(FaceError::refused_with_data(
+                        "gang membership changed while preparing watch approval; request a fresh plan",
+                        Some(serde_json::json!({
+                            "code": spacedeck::contract::ErrorCode::InvalidArguments,
+                            "run_error": {
+                                "schema": "spacedeck/run-error-v1",
+                                "kind": "selection_changed",
+                                "run_id": selected_run_id.as_str(),
+                                "membership_changed": true,
+                            },
+                        })),
+                    ));
+                }
+                spec.run_id = Some(selected.record.run_id.clone());
+                let binding = CoordinatedWatchBinding {
+                    manifest_id: gang_id.to_owned(),
+                    run_id: Some(selected.record.run_id),
+                    authority_pin: selected.record.authority,
+                    catalog_run_ids: selected.run_ids,
+                };
+                if let Some(expected) = &request.snapshot
+                    && expected != &snapshot
+                {
+                    return Err(FaceError::refused(
+                        "gang snapshot changed since the request was prepared",
+                    ));
+                }
+                if let Some(policy) = request.on_worker_exit
+                    && policy != snapshot.policy
+                {
+                    return Err(FaceError::refused(
+                        "on_worker_exit does not match the stored gang policy",
+                    ));
+                }
+                let summary = format!(
+                    "watch gang {:?} run {} across {} member(s), policy {}",
+                    gang_id,
+                    selected_run_id.as_str(),
+                    snapshot.members.len(),
+                    snapshot.policy
+                );
+                let interval = Duration::from_secs(spec.interval_secs.max(1));
+                let runner =
+                    gang_watch_runner(deck.clone(), hosts.clone(), snapshot.clone(), interval);
+                return Ok(PreparedWatchParts {
+                    kind: WatchKind::Gang,
+                    on,
+                    hosts,
+                    snapshot: Some(snapshot),
+                    run_binding: Some(binding),
+                    transfer_bindings: Vec::new(),
+                    mkpath: None,
+                    runner,
+                    summary,
+                });
+            }
+            Err(spacedeck::ops::GangWatchError::NoCoordinatedRun { .. }) if run_id.is_none() => {
+                // A name-only legacy watch is permitted only after the
+                // authority catalog proves there is no coordinated run.
+                let pin = client
+                    .measure_run_authority_pin(Some(&authority), deck.inventory().hosts())
+                    .await
+                    .map_err(FaceError::from)?;
+                let binding = CoordinatedWatchBinding {
+                    manifest_id: gang_id.to_owned(),
+                    run_id: None,
+                    authority_pin: pin,
+                    catalog_run_ids: Vec::new(),
+                };
+                let snapshot = spacedeck::ops::snapshot_gang_watch(&client, &hosts, &spec)
+                    .await
+                    .map_err(core_gang_error)?;
+                if let Some(expected) = &request.snapshot
+                    && expected != &snapshot
+                {
+                    return Err(FaceError::refused(
+                        "gang snapshot changed since the request was prepared",
+                    ));
+                }
+                if let Some(policy) = request.on_worker_exit
+                    && policy != snapshot.policy
+                {
+                    return Err(FaceError::refused(
+                        "on_worker_exit does not match the stored gang policy",
+                    ));
+                }
+                let summary = format!(
+                    "watch legacy gang {:?} across {} member(s), policy {}",
+                    gang_id,
+                    snapshot.members.len(),
+                    snapshot.policy
+                );
+                let interval = Duration::from_secs(spec.interval_secs.max(1));
+                let runner =
+                    gang_watch_runner(deck.clone(), hosts.clone(), snapshot.clone(), interval);
+                return Ok(PreparedWatchParts {
+                    kind: WatchKind::Gang,
+                    on,
+                    hosts,
+                    snapshot: Some(snapshot),
+                    run_binding: Some(binding),
+                    transfer_bindings: Vec::new(),
+                    mkpath: None,
+                    runner,
+                    summary,
+                });
+            }
+            Err(error) => return Err(core_gang_error(error)),
+        }
+    } else {
+        if run_id.is_some() {
+            let _ = deck.require_run_authority()?;
+        }
+        spacedeck::ops::snapshot_gang_watch(&client, &hosts, &spec)
+            .await
+            .map_err(core_gang_error)?
+    };
     if let Some(expected) = &request.snapshot
         && expected != &snapshot
     {
@@ -1535,7 +1770,7 @@ async fn prepare_gang(
         ));
     }
     let summary = format!(
-        "watch gang {:?} across {} member(s), policy {}",
+        "watch legacy gang {:?} across {} member(s), policy {}",
         gang_id,
         snapshot.members.len(),
         snapshot.policy
@@ -1547,11 +1782,115 @@ async fn prepare_gang(
         on,
         hosts,
         snapshot: Some(snapshot),
+        run_binding: None,
         transfer_bindings: Vec::new(),
         mkpath: None,
         runner,
         summary,
     })
+}
+
+fn snapshot_matches_run_record(
+    snapshot: &GangWatchSnapshot,
+    record: &spacedeck::run::RunRecord,
+) -> bool {
+    if snapshot.run_id.as_ref() != Some(&record.run_id)
+        || snapshot.manifest_id != record.manifest_id
+        || snapshot.members.len() != record.permits.len()
+    {
+        return false;
+    }
+    // The immutable member set includes every gang rank, including ranks that
+    // elasticity has not placed yet. The approval snapshot contains exactly
+    // the admitted permits; requiring one snapshot member for every run member
+    // incorrectly rejects valid partially placed gangs.
+    record.members.iter().all(|member| {
+        member.id == format!("gang-rank:{}", member.ordinal)
+            && match record
+                .permits
+                .iter()
+                .find(|permit| permit.member_id == member.id)
+            {
+                Some(permit) => member.host.as_deref() == Some(permit.host.as_str()),
+                None => member.host.is_none(),
+            }
+    }) && record.permits.iter().all(|permit| {
+        let Some(member) = record
+            .members
+            .iter()
+            .find(|member| member.id == permit.member_id)
+        else {
+            return false;
+        };
+        permit.state != spacedeck::run::RunPermitState::Reserved
+            && snapshot.members.iter().any(|observed| {
+                observed.rank == Some(member.ordinal)
+                    && observed.host == permit.host
+                    && observed.job_id == permit.job_id
+            })
+    })
+}
+
+async fn revalidate_coordinated_binding(
+    deck: &Spacedeck,
+    binding: Option<&CoordinatedWatchBinding>,
+) -> Result<(), FaceError> {
+    let Some(binding) = binding else {
+        return Ok(());
+    };
+    let (authority, _) = deck.require_run_authority()?;
+    let client = deck.job_client();
+    let selected = spacedeck::schedule::select_coordinated_run(
+        &client,
+        &authority,
+        deck.inventory().hosts(),
+        &binding.manifest_id,
+        binding.run_id.as_ref(),
+    )
+    .await;
+    let (authority_changed, catalog_changed, identity_changed) = match selected {
+        Ok(selected) => {
+            let identity_changed = binding
+                .run_id
+                .as_ref()
+                .is_none_or(|run_id| selected.record.run_id.as_str() != run_id.as_str());
+            (
+                selected.record.authority != binding.authority_pin,
+                selected.run_ids != binding.catalog_run_ids,
+                identity_changed,
+            )
+        }
+        Err(spacedeck::schedule::ResumeError::LegacyPlacementRefused { .. })
+            if binding.run_id.is_none() =>
+        {
+            let latest_pin = client
+                .measure_run_authority_pin(Some(&authority), deck.inventory().hosts())
+                .await
+                .map_err(FaceError::from)?;
+            (
+                latest_pin != binding.authority_pin,
+                !binding.catalog_run_ids.is_empty(),
+                false,
+            )
+        }
+        Err(error) => return Err(crate::state::coordinated_selection_error(&error)),
+    };
+    if authority_changed || catalog_changed || identity_changed {
+        return Err(FaceError::refused_with_data(
+            "the coordinated gang run authority or catalog changed while preparing watch approval",
+            Some(serde_json::json!({
+                "code": spacedeck::contract::ErrorCode::InvalidArguments,
+                "run_error": {
+                    "schema": "spacedeck/run-error-v1",
+                    "kind": "selection_changed",
+                    "run_id": binding.run_id.as_ref().map(spacedeck::run::RunId::as_str),
+                    "authority_changed": authority_changed,
+                    "catalog_changed": catalog_changed,
+                },
+            })),
+        ));
+    }
+    Ok(())
 }
 
 fn gang_watch_runner(
@@ -1644,6 +1983,35 @@ fn core_gang_error(error: spacedeck::ops::GangWatchError) -> FaceError {
             spacedeck::contract::ErrorCode::NotFound,
             format!("no stored gang manifest {gang_id:?} on the requested hosts"),
         ),
+        spacedeck::ops::GangWatchError::AmbiguousRuns { gang_id, run_ids } => {
+            FaceError::refused_with_data(
+                format!("gang {gang_id:?} has multiple coordinated runs; select one"),
+                Some(serde_json::json!({
+                    "code": spacedeck::contract::ErrorCode::InvalidArguments,
+                    "run_error": {
+                        "schema": "spacedeck/run-error-v1",
+                        "kind": "ambiguous_run",
+                        "manifest_id": gang_id,
+                        "candidate_run_ids": run_ids.iter().map(spacedeck::run::RunId::as_str).collect::<Vec<_>>(),
+                    },
+                })),
+            )
+        }
+        spacedeck::ops::GangWatchError::Polling(spacedeck::jobs::JobClientError::RunNotFound {
+            manifest_id,
+            run_id,
+        }) => FaceError::refused_with_data(
+            format!("coordinated run {run_id} for manifest {manifest_id:?} was not found"),
+            Some(serde_json::json!({
+                "code": spacedeck::contract::ErrorCode::NotFound,
+                "run_error": {
+                    "schema": "spacedeck/run-error-v1",
+                    "kind": "unknown_run",
+                    "manifest_id": manifest_id,
+                    "run_id": run_id,
+                },
+            })),
+        ),
         spacedeck::ops::GangWatchError::Polling(error) => FaceError::from(error),
         other => FaceError::refused(other.to_string()),
     }
@@ -1656,6 +2024,109 @@ mod tests {
 
     fn fingerprint(name: &str) -> serde_json::Value {
         serde_json::json!({"name": name})
+    }
+
+    #[test]
+    fn ambiguous_gang_watch_error_preserves_every_candidate_run_id() {
+        let run_ids = [
+            "0000000000000000000000000000000000000000000000000000000000000001",
+            "0000000000000000000000000000000000000000000000000000000000000002",
+            "0000000000000000000000000000000000000000000000000000000000000003",
+        ]
+        .into_iter()
+        .map(|id| spacedeck::run::RunId::parse(id.to_owned()).unwrap())
+        .collect::<Vec<_>>();
+        let error = core_gang_error(spacedeck::ops::GangWatchError::AmbiguousRuns {
+            gang_id: "sweep".to_owned(),
+            run_ids: run_ids.clone(),
+        });
+        let data = error.data.expect("typed ambiguity data");
+        assert_eq!(
+            data["run_error"]["candidate_run_ids"],
+            serde_json::json!(
+                run_ids
+                    .iter()
+                    .map(spacedeck::run::RunId::as_str)
+                    .collect::<Vec<_>>()
+            )
+        );
+        assert_eq!(data["run_error"]["kind"], "ambiguous_run");
+    }
+
+    #[test]
+    fn coordinated_snapshot_matches_admitted_permits_with_unplaced_ranks() {
+        let run_id = spacedeck::run::RunId::parse("a".repeat(64)).unwrap();
+        let record = spacedeck::run::RunRecord {
+            schema: spacedeck::run::RUN_RECORD_VERSION.to_owned(),
+            run_id: run_id.clone(),
+            revision: 1,
+            manifest_id: "elastic-gang".to_owned(),
+            kind: spacedeck::manifest::ManifestKind::Gang,
+            fingerprint: "fingerprint".to_owned(),
+            created_at_ms: 1,
+            options: spacedeck::token::SubmissionOptions {
+                allow_degraded: false,
+                drain_to_completion: true,
+                max_parallel: 2,
+                max_tenants: None,
+                retention_days: 1,
+                log_cap_bytes: 1024,
+                env_passthrough: Vec::new(),
+            },
+            snapshot_digest: "digest".to_owned(),
+            authority: spacedeck::run::RunAuthorityPin {
+                namespace: "test".to_owned(),
+                locator: "authority".to_owned(),
+                endpoint: "authority".to_owned(),
+                backend: spacedeck::run::RunBackend::Local,
+                machine_id: "machine".to_owned(),
+                physical_state_root: "/state".to_owned(),
+                execution_uid: 1,
+                transport_identity_digest: "0".repeat(64),
+            },
+            candidates: Vec::new(),
+            members: vec![
+                spacedeck::token::SubmissionMember {
+                    id: "gang-rank:0".to_owned(),
+                    ordinal: 0,
+                    host: Some("h1".to_owned()),
+                    local_rank: 0,
+                    slots: 1,
+                },
+                spacedeck::token::SubmissionMember {
+                    id: "gang-rank:1".to_owned(),
+                    ordinal: 1,
+                    host: None,
+                    local_rank: 0,
+                    slots: 1,
+                },
+            ],
+            token_identity: None,
+            permits: vec![spacedeck::run::RunPermit {
+                member_id: "gang-rank:0".to_owned(),
+                job_id: "job-0".to_owned(),
+                host: "h1".to_owned(),
+                state: spacedeck::run::RunPermitState::Submitted,
+            }],
+        };
+        let snapshot = GangWatchSnapshot {
+            manifest_id: "elastic-gang".to_owned(),
+            run_id: Some(run_id),
+            found_on: "authority".to_owned(),
+            members: vec![GangWatchMember {
+                job_id: "job-0".to_owned(),
+                host: "h1".to_owned(),
+                rank: Some(0),
+            }],
+            policy: spacedeck::ops::WatchPolicy::Kill,
+            grace_secs: 30,
+        };
+
+        assert!(snapshot_matches_run_record(&snapshot, &record));
+
+        let mut omitted_permit = snapshot.clone();
+        omitted_permit.members.clear();
+        assert!(!snapshot_matches_run_record(&omitted_permit, &record));
     }
 
     #[tokio::test(start_paused = true)]

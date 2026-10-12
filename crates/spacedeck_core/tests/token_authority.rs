@@ -206,6 +206,8 @@ fn durable_submission_record_keeps_phase_and_member_progress_across_retries() {
         members,
     )
     .unwrap();
+    assert!(record.is_coordinated());
+    record.validate_coordinated().unwrap();
     assert!(record.hook_may_start());
     assert_eq!(record.progress.hook, SubmissionHookPhase::Pending);
     assert_eq!(record.progress.launch, SubmissionLaunchPhase::Pending);
@@ -245,6 +247,48 @@ fn durable_submission_record_keeps_phase_and_member_progress_across_retries() {
             .progress,
         recovered.progress
     );
+}
+
+#[test]
+fn legacy_submission_v3_remains_readable_without_authorizing_new_coordination() {
+    use spacedeck_core::token::{
+        LEGACY_SUBMISSION_RECORD_VERSION, SubmissionRecordVersion, stable_submission_id,
+    };
+
+    let fingerprint = "a".repeat(64);
+    let submission_id =
+        stable_submission_id("legacy-manifest", "matrix", "legacy-token", &fingerprint);
+    let mut value = serde_json::to_value(
+        SubmissionRecord::new(
+            submission_id,
+            "legacy-manifest",
+            spacedeck_core::manifest::ManifestKind::Matrix,
+            fingerprint,
+            1_725_000_000_123,
+            submission_options(),
+            vec![SubmissionMember::new("matrix:0", 0)],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    value["schema"] = serde_json::Value::String(LEGACY_SUBMISSION_RECORD_VERSION.to_owned());
+    let legacy_bytes = serde_json::to_vec(&value).unwrap();
+
+    let decoded = SubmissionRecord::decode(&legacy_bytes).unwrap();
+    assert_eq!(
+        decoded.version_classification(),
+        Some(SubmissionRecordVersion::LegacyV3)
+    );
+    assert_eq!(decoded.schema, LEGACY_SUBMISSION_RECORD_VERSION);
+    assert!(
+        decoded.validate().is_ok(),
+        "legacy inspection must remain readable"
+    );
+    assert!(decoded.validate_coordinated().is_err());
+
+    let round_trip = SubmissionRecord::decode(&decoded.encode().unwrap()).unwrap();
+    assert_eq!(round_trip, decoded);
+    assert_eq!(round_trip.schema, LEGACY_SUBMISSION_RECORD_VERSION);
 }
 
 #[test]
@@ -501,7 +545,7 @@ mod authority_required {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use spacedeck_core::inventory::{Host, Limits};
-    use spacedeck_core::jobs::{JobClient, JobClientError};
+    use spacedeck_core::jobs::JobClient;
     use spacedeck_core::schedule::{
         SubmitError, SubmitOptions, claim_store_and_prune, prepare_submit,
     };
@@ -557,10 +601,7 @@ seed = ["one"]
             .expect_err("a tokened claim needs the authority");
 
         assert!(
-            matches!(
-                error,
-                SubmitError::Client(JobClientError::TokenAuthorityRequired)
-            ),
+            matches!(error, SubmitError::RunCoordinationRequired),
             "{error}"
         );
         assert_eq!(

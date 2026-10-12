@@ -8,14 +8,16 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use spacedeck_core::gang::GangPlan;
 use spacedeck_core::inventory::Host;
 use spacedeck_core::job::{JobStatus, StateRoot};
 use spacedeck_core::jobs::{JobClient, JobClientError, SubmitRequest};
 use spacedeck_core::launch::MANIFEST_FRAME_CEILING;
+use spacedeck_core::local::HostTransport;
 use spacedeck_core::manifest::RenderedCommand;
+use spacedeck_core::ssh::{SshConfigFile, SshTransport};
 use spacedeck_core::token::{AuthorityClaim, TokenAuthority};
 use spacedeck_core::transport::{
     BoxFuture, ExecOutcome, LocalTransport, Transport, TransportError,
@@ -38,6 +40,13 @@ fn host(name: &str, root: &Path) -> Host {
         state_root: Some(root.to_string_lossy().into_owned()),
         mac: None,
     }
+}
+
+fn explicit_local_transport() -> Arc<HostTransport> {
+    Arc::new(HostTransport::from_ssh(SshTransport::new(
+        SshConfigFile::default(),
+        "fixture-user".to_owned(),
+    )))
 }
 
 fn capability_answer(machine_id: &str) -> String {
@@ -214,6 +223,31 @@ fn child_names(path: &Path) -> Vec<String> {
 struct Recording {
     calls: RecordedCalls,
     result: ExecOutcome,
+}
+
+struct LaunchCountingLocal {
+    inner: Arc<HostTransport>,
+    launches: Arc<AtomicBool>,
+}
+
+impl Transport for LaunchCountingLocal {
+    fn approval_identity(&self, host: &Host) -> Result<serde_json::Value, TransportError> {
+        self.inner.approval_identity(host)
+    }
+
+    fn exec<'a>(
+        &'a self,
+        host: &'a Host,
+        command: &'a str,
+        stdin: Option<&'a [u8]>,
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        if decoded_wire_script(command)
+            .is_some_and(|script| script.contains("if ! mkdir \"$SD_DIR\""))
+        {
+            self.launches.store(true, Ordering::SeqCst);
+        }
+        self.inner.exec(host, command, stdin)
+    }
 }
 
 impl Transport for Recording {
@@ -413,6 +447,54 @@ impl Transport for FailFirstRankLaunch {
             }
             inner.exec(host, command, stdin).await
         })
+    }
+}
+
+async fn wait_for_terminal_quiescence(
+    client: &spacedeck_core::jobs::JobClient<'_>,
+    target: &Host,
+    id: &spacedeck_core::job::JobId,
+) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let tokio_deadline = tokio::time::Instant::from_std(deadline);
+    loop {
+        let report = tokio::time::timeout_at(
+            tokio_deadline,
+            client.poll_scoped(
+                target,
+                std::slice::from_ref(id),
+                spacedeck_core::launch::PollScope::All,
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("poll reconciled worker rank {id} timed out before quiescence"))
+        .expect("poll reconciled worker rank");
+        assert!(
+            Instant::now() < deadline,
+            "poll reconciled worker rank {id} completed after quiescence deadline"
+        );
+        let observation = report
+            .jobs
+            .iter()
+            .find(|observation| observation.id == *id)
+            .expect("worker rank remains observable");
+        assert_eq!(
+            observation.liveness_error, None,
+            "worker rank liveness must be established before record removal"
+        );
+        if matches!(
+            observation.status,
+            JobStatus::Exited(_) | JobStatus::Killed | JobStatus::Lost
+        ) && !observation.group_alive
+            && !observation.supervisor_alive
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "worker rank did not reach terminal quiescence: {observation:?}"
+        );
+        tokio::task::yield_now().await;
     }
 }
 
@@ -697,8 +779,329 @@ async fn authority_claim_refuses_an_old_probe_without_python3_before_mutation() 
     assert!(!root.exists(), "capability refusal created target state");
 }
 
+/// Releases a target-side matrix barrier when an assertion unwinds. It does
+/// not remove target state: failure evidence stays available for inspection.
+struct MatrixRetryRelease {
+    path: PathBuf,
+}
+
+impl MatrixRetryRelease {
+    fn release(&self) {
+        std::fs::write(&self.path, b"release\n").expect("release matrix retry barrier");
+    }
+}
+
+impl Drop for MatrixRetryRelease {
+    fn drop(&mut self) {
+        let _ = std::fs::write(&self.path, b"release\n");
+    }
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "the authority retry fixture keeps admission, held retry, release, and settlement ordered"
+)]
 #[tokio::test]
-async fn missing_authority_refuses_only_the_new_claim_protocol() {
+async fn authority_matrix_retry_counts_a_held_member_before_placing_pending_work() {
+    use spacedeck_core::schedule::{
+        DrainObserver, JobOutcome, Prepared, PreparedSubmission, SubmitOptions,
+        SubmittedCoordinated, SubmittedSubmission, prepare_submit,
+        submit_prepared_with_run_authority,
+    };
+
+    #[derive(Default)]
+    struct Observer {
+        placed: Mutex<Vec<String>>,
+        finished: Mutex<Vec<String>>,
+    }
+
+    impl DrainObserver for Observer {
+        fn placed(&self, outcome: &JobOutcome) {
+            self.placed
+                .lock()
+                .expect("placed observer lock")
+                .push(outcome.id.to_string());
+        }
+
+        fn finished(&self, outcome: &JobOutcome) {
+            self.finished
+                .lock()
+                .expect("finished observer lock")
+                .push(outcome.id.to_string());
+        }
+    }
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "spacedeck-jobs-protocol-authority-cap-{}-{nonce}",
+        std::process::id()
+    ));
+    let mut root_builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut root_builder, 0o700);
+    root_builder
+        .create(&root)
+        .expect("private authority retry root");
+
+    let state = root.join("target");
+    let release = MatrixRetryRelease {
+        path: root.join("release"),
+    };
+    let held_started = root.join("held.started");
+    let pending_started = root.join("pending.started");
+    let mut target = host("authority", &state);
+    target.local = true;
+    target.slots = 4;
+    target.slots_explicit = true;
+    let inventory = vec![target.clone()];
+    let manifest_text = format!(
+        r#"
+[manifest]
+name = "authority-cap-retry"
+on = "authority"
+max_parallel = 1
+
+[matrix]
+seed = ["held", "pending"]
+
+[job]
+command = ["sh", "-c", "touch \"$1\"; i=0; while [ ! -e \"$2\" ] && [ \"$i\" -lt 3000 ]; do i=$((i + 1)); sleep 0.02; done; [ -e \"$2\" ]", "sh", "{}/{{seed}}.started", "{}"]
+tag = "s{{seed}}"
+"#,
+        root.display(),
+        release.path.display()
+    );
+    let prepared: Prepared = prepare_submit(
+        &manifest_text,
+        None,
+        None,
+        &spacedeck_core::inventory::Limits::default(),
+        &|_| Ok(inventory.clone()),
+    )
+    .expect("authority matrix preparation");
+    let prepared = PreparedSubmission::Matrix(prepared);
+    let machine_id = std::fs::read_to_string("/etc/machine-id")
+        .expect("machine id")
+        .trim()
+        .to_owned();
+    let authority =
+        TokenAuthority::new("authority", machine_id, "matrix-retry-cap").expect("token authority");
+    let transport = explicit_local_transport();
+    let client = JobClient::new(transport.as_ref());
+    let options = SubmitOptions {
+        token: Some("matrix-retry-cap-token".to_owned()),
+        concurrency: 1,
+        ..SubmitOptions::default()
+    };
+
+    let first_observer = Observer::default();
+    let first = submit_prepared_with_run_authority(
+        &client,
+        &prepared,
+        &options,
+        &authority,
+        &inventory,
+        &first_observer,
+    )
+    .await
+    .expect("first partial authority submission");
+    let SubmittedCoordinated {
+        run_id: first_run_id,
+        outcome: SubmittedSubmission::Matrix(first),
+    } = first
+    else {
+        panic!("first submission unexpectedly returned AlreadyDone");
+    };
+    assert_eq!(
+        first.report.running.len(),
+        1,
+        "first member not held: {first:?}"
+    );
+    assert_eq!(
+        first.report.running.len() + first.report.finished.len(),
+        1,
+        "first invocation must report only one of two planned members"
+    );
+    let held_id = first.report.running[0].id.clone();
+    assert_eq!(
+        first_observer.placed.lock().unwrap().as_slice(),
+        &[held_id.to_string()]
+    );
+    assert!(first_observer.finished.lock().unwrap().is_empty());
+
+    let start_deadline = Instant::now() + Duration::from_secs(10);
+    while !held_started.exists() && Instant::now() < start_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        held_started.exists(),
+        "held generated command did not reach its barrier"
+    );
+    assert!(
+        !client
+            .status(&target, &held_id)
+            .await
+            .expect("held status")
+            .is_terminal(),
+        "held matrix member ended before retry"
+    );
+    assert_eq!(
+        client
+            .occupancy(&target)
+            .await
+            .expect("target occupancy")
+            .free(),
+        3,
+        "fixture must leave spare target slots"
+    );
+
+    let retry_observer = Observer::default();
+    let retry = submit_prepared_with_run_authority(
+        &client,
+        &prepared,
+        &options,
+        &authority,
+        &inventory,
+        &retry_observer,
+    )
+    .await
+    .expect("authority retry while first member is held");
+    let SubmittedCoordinated {
+        run_id: retry_run_id,
+        outcome: SubmittedSubmission::Matrix(retry),
+    } = retry
+    else {
+        panic!("retry unexpectedly returned AlreadyDone");
+    };
+    assert_eq!(
+        retry_run_id, first_run_id,
+        "token retry changed run identity"
+    );
+    assert_eq!(
+        retry.report.running.len(),
+        1,
+        "held member missing or duplicated: {retry:?}"
+    );
+    assert_eq!(retry.report.running[0].id, held_id);
+    assert!(
+        retry.report.finished.is_empty(),
+        "held member reported finished: {retry:?}"
+    );
+    assert!(
+        !pending_started.exists(),
+        "retry launched pending member beside the held member"
+    );
+    assert!(
+        retry_observer.placed.lock().unwrap().is_empty(),
+        "retry replayed placed hook"
+    );
+    assert!(
+        retry_observer.finished.lock().unwrap().is_empty(),
+        "retry replayed finished hook"
+    );
+
+    release.release();
+    wait_for_terminal_quiescence(&client, &target, &held_id).await;
+    let progress_observer = Observer::default();
+    let progress = submit_prepared_with_run_authority(
+        &client,
+        &prepared,
+        &options,
+        &authority,
+        &inventory,
+        &progress_observer,
+    )
+    .await
+    .expect("authority retry after held member completes");
+    let SubmittedCoordinated {
+        run_id: progress_run_id,
+        outcome: SubmittedSubmission::Matrix(progress),
+    } = progress
+    else {
+        panic!("pending member retry unexpectedly returned AlreadyDone");
+    };
+    assert_eq!(
+        progress_run_id, first_run_id,
+        "later retry changed run identity"
+    );
+    let reported_ids = progress
+        .report
+        .finished
+        .iter()
+        .chain(&progress.report.running)
+        .map(|outcome| outcome.id.to_string())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        progress.report.finished.len() + progress.report.running.len(),
+        reported_ids.len(),
+        "retry report contains duplicate member outcomes: {progress:?}"
+    );
+    assert_eq!(
+        reported_ids.len(),
+        2,
+        "retry report duplicated or omitted a member: {progress:?}"
+    );
+    assert!(reported_ids.contains(&held_id.to_string()));
+    assert!(
+        pending_started.exists(),
+        "pending member did not progress after release"
+    );
+    let pending_id = progress
+        .report
+        .finished
+        .iter()
+        .chain(&progress.report.running)
+        .find(|outcome| outcome.id != held_id)
+        .expect("pending member outcome")
+        .id
+        .clone();
+    assert_eq!(
+        progress_observer.placed.lock().unwrap().as_slice(),
+        &[pending_id.to_string()]
+    );
+    assert!(
+        !progress_observer
+            .finished
+            .lock()
+            .unwrap()
+            .contains(&held_id.to_string()),
+        "recovered member replayed finished hook"
+    );
+
+    let runs = client
+        .list_runs_with_authority(Some(&authority), &inventory, "authority-cap-retry")
+        .await
+        .expect("authority run catalog");
+    assert_eq!(
+        runs.len(),
+        1,
+        "token retries must share one run catalog entry"
+    );
+    assert_eq!(runs[0].run_id, first_run_id);
+    let retained = client
+        .jobs_of_manifest_strict(&inventory, "authority-cap-retry")
+        .await
+        .expect("coordinated job metadata");
+    assert_eq!(retained.len(), 2);
+    assert!(retained.iter().all(|(_, meta, _)| {
+        meta.schema == spacedeck_core::job::JOB_META_V2_SCHEMA
+            && meta.run_id.as_ref() == Some(&first_run_id)
+    }));
+
+    wait_for_terminal_quiescence(&client, &target, &held_id).await;
+    wait_for_terminal_quiescence(&client, &target, &pending_id).await;
+    assert!(
+        wait_for_no_active_jobs(&state, Duration::from_secs(5)),
+        "authority retry target retained active jobs before fixture cleanup"
+    );
+    std::fs::remove_dir_all(root).expect("remove authority retry private state");
+}
+
+#[tokio::test]
+async fn missing_authority_refuses_token_claims_and_run_pin_resolution() {
     let transport = LocalTransport::new();
     let client = JobClient::new(&transport);
     let result = client
@@ -708,6 +1111,263 @@ async fn missing_authority_refuses_only_the_new_claim_protocol() {
         result,
         Err(JobClientError::TokenAuthorityRequired)
     ));
+    let run_pin = client.measure_run_authority_pin(None, &[]).await;
+    assert!(matches!(run_pin, Err(JobClientError::RunAuthorityRequired)));
+}
+
+#[tokio::test]
+async fn coordinated_submit_refuses_missing_or_mismatched_authority_before_hooks_and_launches() {
+    for mismatch in [false, true] {
+        assert_authority_refusal_before_side_effects(mismatch).await;
+    }
+}
+
+fn poll_identity_jobs(root: &Path, run_a: &str, run_b: &str) -> (StateRoot, PathBuf, PathBuf) {
+    let state_base = root.to_string_lossy();
+    let state_root = StateRoot::under(&state_base, "machine-a");
+    let jobs = Path::new(state_root.path()).join("jobs");
+    std::fs::create_dir_all(&jobs).expect("jobs directory");
+
+    let linked_job = jobs.join("sd-01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    std::fs::create_dir(&linked_job).expect("linked job directory");
+    std::fs::write(
+        linked_job.join("meta.json"),
+        serde_json::json!({
+            "schema": spacedeck_core::job::JOB_META_V2_SCHEMA,
+            "run_id": run_a,
+        })
+        .to_string(),
+    )
+    .expect("linked job metadata");
+    std::fs::write(linked_job.join("status"), "exited:0\n").expect("linked job status");
+    let other_identity = root.join("other-run-identity");
+    std::fs::write(&other_identity, format!("v2:{run_b}\n")).expect("other run identity");
+    std::os::unix::fs::symlink(&other_identity, linked_job.join("run_identity"))
+        .expect("run identity symlink");
+
+    let valid_job = jobs.join("sd-01ARZ3NDEKTSV4RRFFQ69G5FAW");
+    std::fs::create_dir(&valid_job).expect("valid job directory");
+    std::fs::write(
+        valid_job.join("meta.json"),
+        serde_json::json!({
+            "schema": spacedeck_core::job::JOB_META_V2_SCHEMA,
+            "run_id": run_b,
+        })
+        .to_string(),
+    )
+    .expect("valid job metadata");
+    std::fs::write(valid_job.join("status"), "exited:0\n").expect("valid job status");
+    std::fs::write(valid_job.join("run_identity"), format!("v2:{run_b}\n"))
+        .expect("valid run identity");
+
+    (state_root, linked_job, valid_job)
+}
+
+#[test]
+fn poll_rejects_run_identity_symlink_without_corrupting_other_run_row() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "spacedeck-jobs-protocol-poll-identity-{}-{nonce}",
+        std::process::id()
+    ));
+    let mut root_builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut root_builder, 0o700);
+    root_builder
+        .create(&root)
+        .expect("private poll fixture root");
+
+    let run_a = "a".repeat(64);
+    let run_b = "b".repeat(64);
+    let (state_root, linked_job, valid_job) = poll_identity_jobs(&root, &run_a, &run_b);
+
+    let script = spacedeck_core::launch::poll_script(
+        &state_root,
+        &[],
+        spacedeck_core::launch::PollScope::All,
+    );
+    let output = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(script)
+        .output()
+        .expect("run generated poll script");
+    assert!(
+        output.status.success(),
+        "poll script failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("poll protocol is UTF-8");
+    let linked_name = linked_job
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let valid_name = valid_job
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let rows = stdout
+        .lines()
+        .filter_map(|line| {
+            let fields = line.split('\t').collect::<Vec<_>>();
+            (fields.first() == Some(&"job")).then_some(fields)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows.len(),
+        2,
+        "both retained jobs must remain visible: {stdout}"
+    );
+    let linked_row = rows
+        .iter()
+        .find(|fields| fields.get(1).copied() == Some(linked_name.as_str()))
+        .expect("symlinked identity job row");
+    let valid_row = rows
+        .iter()
+        .find(|fields| fields.get(1).copied() == Some(valid_name.as_str()))
+        .expect("valid identity job row");
+    assert_eq!(
+        linked_row.get(11).copied(),
+        Some("invalid"),
+        "a symlinked marker must not associate this job with another coordinated run: {linked_row:?}"
+    );
+    let expected_valid_identity = format!("v2:{run_b}");
+    assert_eq!(
+        valid_row.get(11).copied(),
+        Some(expected_valid_identity.as_str()),
+        "a valid regular marker on another job must remain usable: {valid_row:?}"
+    );
+
+    std::fs::remove_dir_all(root).expect("remove private poll fixture");
+}
+
+fn authority_refusal_fixture(
+    mismatch: bool,
+) -> (
+    PathBuf,
+    PathBuf,
+    Vec<Host>,
+    spacedeck_core::schedule::PreparedSubmission,
+    TokenAuthority,
+) {
+    use spacedeck_core::schedule::{PreparedSubmission, prepare_submission};
+
+    let root = std::env::temp_dir().join(format!(
+        "spacedeck-run-authority-refusal-{}-{mismatch}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos()
+    ));
+    let mut root_builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut root_builder, 0o700);
+    root_builder
+        .create(&root)
+        .expect("exclusive private authority refusal root");
+    let state_root = root.join("target");
+    let mut target = host("authority", &state_root);
+    target.local = true;
+    if !mismatch {
+        target.state_root = None;
+    }
+    let inventory = vec![target];
+    let manifest_text = r#"
+[manifest]
+name = "authority-refusal"
+on = "authority"
+
+[matrix]
+seed = ["one"]
+
+[job]
+command = ["true"]
+"#;
+    let prepared = prepare_submission(
+        manifest_text,
+        None,
+        None,
+        &spacedeck_core::inventory::Limits::default(),
+        &|_| Ok(inventory.clone()),
+    )
+    .expect("prepared coordinated manifest");
+    let PreparedSubmission::Matrix(_) = &prepared else {
+        panic!("matrix fixture prepared with the wrong manifest kind");
+    };
+    let machine_id = std::fs::read_to_string("/etc/machine-id")
+        .expect("machine id")
+        .trim()
+        .to_owned();
+    let authority = TokenAuthority::new(
+        "authority",
+        if mismatch {
+            "wrong-machine"
+        } else {
+            machine_id.as_str()
+        },
+        "authority-refusal",
+    )
+    .expect("token authority");
+    (root, state_root, inventory, prepared, authority)
+}
+
+async fn assert_authority_refusal_before_side_effects(mismatch: bool) {
+    use spacedeck_core::schedule::{
+        SilentObserver, SubmitError, SubmitOptions, submit_prepared_with_run_authority_and_hook,
+    };
+
+    let (root, state_root, inventory, prepared, authority) = authority_refusal_fixture(mismatch);
+    let launches = Arc::new(AtomicBool::new(false));
+    let transport = LaunchCountingLocal {
+        inner: explicit_local_transport(),
+        launches: Arc::clone(&launches),
+    };
+    let client = JobClient::new(&transport);
+    let hook_called = Arc::new(AtomicBool::new(false));
+    let hook_flag = Arc::clone(&hook_called);
+    let result = submit_prepared_with_run_authority_and_hook(
+        &client,
+        &prepared,
+        &SubmitOptions {
+            token: Some(format!("authority-refusal-{mismatch}")),
+            ..SubmitOptions::default()
+        },
+        &authority,
+        &inventory,
+        &SilentObserver,
+        || async move {
+            hook_flag.store(true, Ordering::SeqCst);
+            Ok::<(), SubmitError>(())
+        },
+    )
+    .await;
+
+    let message = match result {
+        Err(SubmitError::Client(JobClientError::RunSidecarUnavailable { message, .. })) => message,
+        other => panic!("invalid authority did not produce a typed refusal: {other:?}"),
+    };
+    assert!(
+        message.contains(if mismatch { "machine id" } else { "state_root" }),
+        "refusal did not identify the authority defect: {message}"
+    );
+    assert!(
+        !hook_called.load(Ordering::SeqCst),
+        "authority refusal ran the pre-launch hook"
+    );
+    assert!(
+        !launches.load(Ordering::SeqCst),
+        "authority refusal reached the target launch script"
+    );
+    assert!(
+        !state_root.exists(),
+        "authority refusal mutated the target state root"
+    );
+    std::fs::remove_dir_all(root).expect("remove authority refusal private root");
 }
 
 #[tokio::test]
@@ -864,11 +1524,8 @@ slots_per_job = 0
     }
     let first = first.unwrap_or_else(|| panic!("initial gang launch: {last_error:?}"));
     let rank_one = first.get(1).expect("worker rank").2.clone();
-    for _ in 0..8 {
-        match first_client.status(&target, &rank_one).await {
-            Ok(JobStatus::Exited(_) | JobStatus::Killed | JobStatus::Lost) => break,
-            Ok(_) | Err(_) => tokio::task::yield_now().await,
-        }
+    for (_, _, rank_id) in &first {
+        wait_for_terminal_quiescence(&first_client, &target, rank_id).await;
     }
     let machine_id = std::fs::read_to_string("/etc/machine-id")
         .expect("machine id")
@@ -898,10 +1555,38 @@ slots_per_job = 0
         )
         .await
         .expect_err("synthetic worker failure");
-    assert!(matches!(error, JobClientError::LaunchIndeterminate { .. }));
+    assert_reconciled_gang_failure(&error, &first[0].2);
     assert!(failed.load(Ordering::SeqCst));
     assert!(!cancellation_after_failure.load(Ordering::SeqCst));
-    let _ = std::fs::remove_dir_all(root);
+    assert!(
+        wait_for_no_active_jobs(&root, Duration::from_secs(5)),
+        "gang target retained active jobs before fixture cleanup"
+    );
+    std::fs::remove_dir_all(root).expect("remove gang retry target state");
+}
+
+fn assert_reconciled_gang_failure(error: &JobClientError, job_id: &spacedeck_core::job::JobId) {
+    let JobClientError::PartialGangLaunch {
+        submission_id,
+        acknowledged,
+        source,
+    } = error
+    else {
+        panic!("reconciled gang failure lost its acknowledged rank: {error}");
+    };
+    assert_eq!(submission_id, "submission-retry");
+    assert_eq!(acknowledged.len(), 1);
+    assert_eq!(acknowledged[0].rank, 0);
+    assert_eq!(acknowledged[0].host, "authority");
+    assert_eq!(&acknowledged[0].job_id, job_id);
+    assert_eq!(
+        acknowledged[0].origin,
+        spacedeck_core::jobs::SubmitOrigin::Existing
+    );
+    assert!(matches!(
+        source.as_ref(),
+        JobClientError::LaunchIndeterminate { .. }
+    ));
 }
 
 #[tokio::test]
@@ -1009,22 +1694,42 @@ slots_per_job = 0
         "the surviving rank must be identifiable: {message}"
     );
     match error {
-        JobClientError::GangCleanupUnresolved {
+        JobClientError::PartialGangLaunch {
+            submission_id,
+            acknowledged,
             source,
-            unresolved,
-            first_job_id,
-            reason,
-            ..
         } => {
-            assert_eq!(unresolved, 1);
-            assert_eq!(first_job_id, first_id);
-            assert!(reason.contains("Indeterminate"), "{reason}");
-            assert!(matches!(
-                *source,
-                JobClientError::LaunchIndeterminate { .. }
-            ));
+            assert_eq!(submission_id, "unwind-submission");
+            assert_eq!(acknowledged.len(), 1);
+            assert_eq!(acknowledged[0].rank, 0);
+            assert_eq!(acknowledged[0].host, "authority");
+            assert_eq!(acknowledged[0].job_id.to_string(), first_id);
+            assert_eq!(
+                acknowledged[0].origin,
+                spacedeck_core::jobs::SubmitOrigin::Created
+            );
+            match *source {
+                JobClientError::GangCleanupUnresolved {
+                    submission_id,
+                    source,
+                    unresolved,
+                    first_job_id,
+                    reason,
+                    ..
+                } => {
+                    assert_eq!(submission_id, "unwind-submission");
+                    assert_eq!(unresolved, 1);
+                    assert_eq!(first_job_id, first_id);
+                    assert!(reason.contains("Indeterminate"), "{reason}");
+                    assert!(matches!(
+                        *source,
+                        JobClientError::LaunchIndeterminate { .. }
+                    ));
+                }
+                other => panic!("cleanup uncertainty lost its typed result: {other}"),
+            }
         }
-        other => panic!("cleanup uncertainty lost its typed result: {other}"),
+        other => panic!("partial gang failure lost its acknowledged rank: {other}"),
     }
 }
 

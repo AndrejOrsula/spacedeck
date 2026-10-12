@@ -251,6 +251,9 @@ pub struct SubmitArgs {
     pub drain: Option<bool>,
     /// Required. Submitting twice with the same token submits once.
     pub idempotency_token: String,
+    /// Run ID returned by a pending submit plan, required when confirming it.
+    /// A caller cannot choose the identity on an initial submit.
+    pub run_id: Option<String>,
     /// Host-set expression, overriding the manifest's own.
     pub hosts: Option<String>,
     /// Preview and mint a confirmation token without storing or launching the
@@ -290,6 +293,8 @@ pub struct ReplayArgs {
     /// Required when the record is a `submit`: submitting twice with the same
     /// token submits once, and the token is the caller's to choose.
     pub idempotency_token: Option<String>,
+    /// Run ID returned by a pending replayed-submit plan.
+    pub run_id: Option<String>,
     /// Preview and mint a confirmation token without replaying the record.
     #[serde(alias = "plan_only")]
     pub plan: Option<bool>,
@@ -446,15 +451,60 @@ pub struct PlansRevokeArgs {
 pub struct ResumeArgs {
     /// The manifest's name, as its `[manifest] name` gives it.
     pub manifest_id: String,
+    /// Select one coordinated run when the manifest name has multiple runs.
+    /// Omit only when the authority catalog contains exactly one run.
+    pub run_id: Option<String>,
     /// Host-set expression narrowing a matrix resume: the rest is placed only
     /// on hosts in both this set and each job's own `on`, never outside it.
-    /// Also where the manifest is searched for without a token authority;
-    /// defaults to `@all`. Hosts it leaves out are still read, and one that
-    /// does not answer is named in `unread_excluded` rather than refused.
+    /// Unanswered excluded hosts are reported in `unread_excluded`, but that
+    /// does not free uncertain permits or authorize replacements. Missing
+    /// records for submitted permits can still refuse resume.
     pub hosts: Option<String>,
     /// Report what is left and place nothing.
     #[serde(alias = "plan_only")]
     pub plan: Option<bool>,
     /// A token from a previous `resume` answer, to confirm it.
     pub plan_token: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ResumeArgs, SubmitArgs};
+
+    #[test]
+    fn submit_plan_run_id_is_optional_and_round_trips() {
+        let args = serde_json::from_value::<SubmitArgs>(serde_json::json!({
+            "manifest": "[manifest]\\nname = 'sweep'\\n",
+            "idempotency_token": "retry-token"
+        }))
+        .expect("initial submit leaves run_id server-minted");
+        assert_eq!(args.run_id, None);
+
+        let run_id = "a".repeat(64);
+        let confirming = serde_json::from_value::<SubmitArgs>(serde_json::json!({
+            "manifest": "[manifest]\\nname = 'sweep'\\n",
+            "idempotency_token": "retry-token",
+            "run_id": run_id,
+            "plan_token": "approval"
+        }))
+        .expect("submit confirmation can echo its run identity");
+        assert_eq!(confirming.run_id.as_deref(), Some(run_id.as_str()));
+    }
+
+    #[test]
+    fn resume_run_selector_is_optional_and_round_trips() {
+        let legacy_shape = serde_json::from_value::<ResumeArgs>(serde_json::json!({
+            "manifest_id": "sweep"
+        }))
+        .expect("run selector remains optional");
+        assert_eq!(legacy_shape.run_id, None);
+
+        let run_id = "a".repeat(64);
+        let selected = serde_json::from_value::<ResumeArgs>(serde_json::json!({
+            "manifest_id": "sweep",
+            "run_id": run_id
+        }))
+        .expect("run selector is accepted");
+        assert_eq!(selected.run_id.as_deref(), Some(run_id.as_str()));
+    }
 }

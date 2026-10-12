@@ -25,7 +25,10 @@ use std::pin::Pin;
 
 use crate::inventory::Host;
 use crate::job::{JobId, JobStatus};
-use crate::jobs::{JobClient, JobClientError, SubmitRequest};
+use crate::jobs::{
+    GangAcknowledgementSink, GangRankAcknowledgement, JobClient, JobClientError, SubmitOrigin,
+    SubmitRequest,
+};
 use crate::manifest::{Manifest, PlannedJob, Prefer};
 
 /// How often the poller runs while a manifest is draining.
@@ -46,6 +49,10 @@ pub const EXTERNAL_CAPACITY_REFRESH_INTERVAL: std::time::Duration =
 
 /// Consecutive rounds with no answer from any host before a drain gives up.
 const SILENT_ROUNDS_BEFORE_GIVING_UP: u32 = 10;
+
+/// Consecutive rounds without attributable observations of earlier capacity
+/// before a drain gives up waiting to place its remaining queue.
+const PRIOR_OBSERVATION_ROUNDS_BEFORE_GIVING_UP: u32 = 10;
 
 /// Consecutive rounds on a reachable but immovable fleet before giving up.
 const BARREN_ROUNDS_BEFORE_GIVING_UP: u32 = 60;
@@ -257,6 +264,8 @@ pub struct DrainOptions {
     /// Tests may set a shorter interval and inject their own clock through
     /// [`drain_with_clock`].
     pub capacity_refresh_interval: std::time::Duration,
+    /// Coordinated run identity stamped into every target job record.
+    pub run_id: Option<crate::run::RunId>,
 }
 
 impl Default for DrainOptions {
@@ -273,6 +282,7 @@ impl Default for DrainOptions {
             max_tenants: None,
             sampler: None,
             capacity_refresh_interval: EXTERNAL_CAPACITY_REFRESH_INTERVAL,
+            run_id: None,
         }
     }
 }
@@ -708,6 +718,11 @@ pub struct SubmitOptions {
     pub max_tenants: Option<usize>,
     /// The face's sampler, so a `prefer` reads the ring the face appends to.
     pub sampler: Option<std::sync::Arc<crate::telemetry::Sampler>>,
+    /// Explicit coordinated run selection for resume and retry adapters.
+    ///
+    /// New submissions choose their run identity from the token or mint an
+    /// independent identity; callers cannot select or reuse an arbitrary ID.
+    pub run_id: Option<crate::run::RunId>,
 }
 
 /// What a submit did.
@@ -756,6 +771,139 @@ pub enum SubmittedSubmission {
     Gang(Box<GangSubmitReport>),
 }
 
+/// Result of a manifest submission under the strict run coordinator.
+#[derive(Debug, Clone)]
+pub struct SubmittedCoordinated {
+    /// Durable identity shared by retries and resume.
+    pub run_id: crate::run::RunId,
+    /// Existing matrix or gang submission result.
+    pub outcome: SubmittedSubmission,
+}
+
+/// A coordinated resume selection and its recovery snapshot.
+#[derive(Debug, Clone)]
+pub struct CoordinatedResumption {
+    /// Selected durable run identity.
+    pub run_id: crate::run::RunId,
+    /// Original selector, preserving the distinction between explicit and omitted.
+    pub requested_run_id: Option<crate::run::RunId>,
+    /// Complete bounded catalog observed during selection, for approval binding.
+    pub run_ids: Vec<crate::run::RunId>,
+    /// Latest sidecar used to select and admit this run.
+    pub record: crate::run::RunRecord,
+    /// Existing discovery projection used by faces for prior-job summaries.
+    pub inner: Resumption,
+}
+
+/// A selected coordinated run and its immutable manifest snapshot.
+#[derive(Debug, Clone)]
+pub struct SelectedCoordinatedRun {
+    /// Validated run authority sidecar.
+    pub record: crate::run::RunRecord,
+    /// Exact immutable UTF-8 TOML bytes registered with the sidecar.
+    pub snapshot: Vec<u8>,
+    /// Complete bounded catalog observed during selection, for approval binding.
+    pub run_ids: Vec<crate::run::RunId>,
+}
+
+/// Result of draining one coordinated run.
+#[derive(Debug, Clone)]
+pub struct CoordinatedDrainReport {
+    /// Durable run identity.
+    pub run_id: crate::run::RunId,
+    /// Existing per-invocation drain report.
+    pub report: DrainReport,
+}
+
+/// Resolves the run identity that a submit plan and approval must bind.
+///
+/// Token-backed submits have a deterministic identity derived from the
+/// effective request. Untokened submits use the caller's previewed identity
+/// when present, otherwise mint a fresh independent identity.
+///
+/// # Errors
+///
+/// Returns [`SubmitError`] when the request fingerprint is invalid or a
+/// caller-selected run ID conflicts with the token-derived identity.
+pub fn submission_run_id(
+    prepared: &PreparedSubmission,
+    options: &SubmitOptions,
+) -> Result<crate::run::RunId, SubmitError> {
+    let manifest = prepared.manifest();
+    let effective_environment = crate::env::CapturedEnvironment::capture(&options.env_passthrough);
+    let fingerprint = effective_submission_fingerprint(
+        manifest,
+        options,
+        prepared.kind(),
+        &effective_environment,
+    )?;
+    let token = options.token.as_deref().filter(|token| !token.is_empty());
+    if let Some(token) = token {
+        let id = crate::run::RunId::parse(submission_identity(
+            &manifest.manifest.name,
+            prepared.kind(),
+            token,
+            &fingerprint,
+        ))
+        .map_err(|error| SubmitError::Fingerprint(error.to_string()))?;
+        if options
+            .run_id
+            .as_ref()
+            .is_some_and(|selected| selected != &id)
+        {
+            return Err(SubmitError::RunIdNotSelectable);
+        }
+        return Ok(id);
+    }
+    options
+        .run_id
+        .clone()
+        .map_or_else(mint_run_id, Ok)
+        .map_err(|error| SubmitError::Fingerprint(error.to_string()))
+}
+
+fn mint_run_id() -> Result<crate::run::RunId, crate::run::RunError> {
+    // Keep the shared `RunId` model free of a randomness dependency. The
+    // scheduler is the authority-facing adapter and mints independent
+    // untokened submissions from fresh ULID entropy.
+    let entropy = ulid::Ulid::generate().to_bytes();
+    crate::run::RunId::parse(crate::token::fingerprint_fields(&[(
+        "independent-manifest-run",
+        &entropy,
+    )]))
+}
+
+/// Errors after a coordinated run has been selected for placement.
+#[derive(Debug, thiserror::Error)]
+pub enum CoordinatedResumeError {
+    /// The authority sidecar operation or target drain failed.
+    #[error(transparent)]
+    Client(#[from] JobClientError),
+    /// The selected run's immutable snapshot or target identity no longer
+    /// matches the current request.
+    #[error("coordinated run {run_id:?} for manifest {manifest_id:?} cannot resume: {detail}")]
+    Identity {
+        /// Manifest identity.
+        manifest_id: String,
+        /// Run identity.
+        run_id: crate::run::RunId,
+        /// Refusal detail.
+        detail: String,
+    },
+    /// The caller requested a higher cap than the immutable run cap.
+    #[error(
+        "coordinated run {run_id:?} has immutable max_parallel {persisted}; requested {requested}"
+    )]
+    CapIncrease {
+        /// Run identity.
+        run_id: crate::run::RunId,
+        /// Persisted cap.
+        persisted: usize,
+        /// Requested cap.
+        requested: usize,
+    },
+}
+
 /// What a shared gang submission did after admission.
 #[derive(Debug, Clone)]
 pub struct GangSubmitReport {
@@ -778,12 +926,73 @@ pub struct PruneFailure {
     pub error: String,
 }
 
+async fn prune_finished_jobs_with_run_authority(
+    client: &JobClient<'_>,
+    hosts: &[Host],
+    retention_days: u32,
+    concurrency: usize,
+    authority: &crate::token::TokenAuthority,
+    inventory: &[Host],
+) -> Vec<PruneFailure> {
+    if retention_days == 0 {
+        return Vec::new();
+    }
+
+    let prunes = hosts.iter().cloned().map(|host| async move {
+        client
+            .prune_with_run_authority(&host, retention_days, Some(authority), inventory)
+            .await
+    });
+    let results = crate::fanout::buffered(prunes, concurrency.max(1)).await;
+    hosts
+        .iter()
+        .zip(results)
+        .filter_map(|(host, result)| {
+            result.err().map(|error| PruneFailure {
+                host: host.name.clone(),
+                error: error.to_string(),
+            })
+        })
+        .collect()
+}
+
 /// Errors from a submit that has passed preparation.
 #[derive(Debug, thiserror::Error)]
 pub enum SubmitError {
     /// The transport or the job engine failed.
     #[error(transparent)]
     Client(#[from] JobClientError),
+    /// A manifest placement entrypoint without a run coordinator was used.
+    #[error("manifest submissions require the configured coordinated-run authority")]
+    RunCoordinationRequired,
+    /// Run-sidecar selection failed before manifest placement.
+    #[error(transparent)]
+    RunSelection(Box<ResumeError>),
+    /// A caller attempted to choose a run ID for a new submission.
+    #[error(
+        "run IDs are selected only by token retry or resume; a new submission cannot choose one"
+    )]
+    RunIdNotSelectable,
+    /// The caller asked for a higher cap than the immutable run cap.
+    #[error(
+        "coordinated run {run_id:?} has immutable max_parallel {persisted}; requested {requested}"
+    )]
+    RunCapIncrease {
+        /// Stable run identity.
+        run_id: crate::run::RunId,
+        /// Persisted run cap.
+        persisted: usize,
+        /// New requested ceiling.
+        requested: usize,
+    },
+    /// Durable execution progress is uncertain and must not be replayed.
+    #[error("coordinated run {run_id:?} has uncertain execution progress: {detail}")]
+    RunProgressUnknown {
+        /// Stable run identity.
+        run_id: crate::run::RunId,
+        /// Reconciliation detail.
+        detail: String,
+    },
     /// Another client is between the two `mkdir`s of a token claim.
     ///
     /// Retrying is right and guessing is not, because the answer arrives
@@ -878,6 +1087,12 @@ pub enum SubmitError {
     },
 }
 
+impl From<ResumeError> for SubmitError {
+    fn from(error: ResumeError) -> Self {
+        Self::RunSelection(Box::new(error))
+    }
+}
+
 /// What claiming, storing and pruning found, before anything is placed.
 #[derive(Debug, Clone, Default)]
 pub struct Claimed {
@@ -905,111 +1120,35 @@ pub struct Claimed {
     pub submission_owner: Option<crate::token::TokenOwner>,
 }
 
-/// Everything a submit does before the first job is placed.
-///
-/// Claim, store, prune, in that order, and none of them optional to skip by
-/// accident: every face performed these steps in its own order and with its
-/// own omissions — one never pruned, one stored the manifest on `hosts[0]`
-/// when the token home could not be computed, and only one treated a failed
-/// prune as something to report.
-///
-/// Separate from [`drain_prepared`] because the CLI runs the manifest's
-/// `sync_before` hooks between the two, and it has to: the point of
-/// `sync_before = ["push-code"]` is that the jobs run against what was just
-/// pushed, so the push belongs after the token is won and before the first
-/// placement.
+/// Legacy claim/store entrypoint retained as a fail-closed compatibility API.
 ///
 /// # Errors
 ///
-/// [`SubmitError::TokenPending`] for a contended idempotency token,
-/// [`SubmitError::ManifestStore`] or
-/// [`SubmitError::ManifestStoreIndeterminate`] when the recoverable manifest
-/// cannot be confirmed, and [`SubmitError::Client`] for other client errors.
+/// Always returns [`SubmitError::RunCoordinationRequired`].
+#[expect(
+    clippy::unused_async,
+    reason = "preserve the public async signature while fencing legacy manifest placement"
+)]
 pub async fn claim_store_and_prune(
     client: &JobClient<'_>,
     prepared: &Prepared,
     options: &SubmitOptions,
 ) -> Result<Claimed, SubmitError> {
-    let name = prepared.manifest.manifest.name.clone();
-    // Capture before claiming or storing anything. A later environment change
-    // must not alter this submission's jobs or retry fingerprint.
-    let effective_environment = crate::env::CapturedEnvironment::capture(&options.env_passthrough);
-    let submission_id = effective_submission_fingerprint(
-        &prepared.manifest,
-        options,
-        crate::manifest::ManifestKind::Matrix,
-        &effective_environment,
-    )
-    .ok()
-    .map(|fingerprint| {
-        submission_identity(
-            &name,
-            crate::manifest::ManifestKind::Matrix,
-            options.token.as_deref().unwrap_or_default(),
-            &fingerprint,
-        )
-    });
-    // An empty token is no token, as a `submit` without `--token` is — not a
-    // token every submission shares. Claiming `""` would make the second
-    // submit of the evening answer "already used" whatever manifest it named.
-    if options.token.as_ref().is_some_and(|t| !t.is_empty()) {
-        // A tokened submission needs the pinned authority and goes
-        // through [`claim_store_and_prune_with_authority`]. The fleet-wide
-        // sweep this function used to run rehomes the token with the
-        // inventory, which is exactly the at-most-once failure the authority
-        // exists to close, so no library caller can reach it with a token.
-        return Err(SubmitError::Client(JobClientError::TokenAuthorityRequired));
-    }
-
-    // The manifest is part of the submit's recoverable state. Do not place a
-    // job when this write fails: a target that has no complete copy cannot
-    // support `resume`. If a token was won above, deliberately leave it
-    // claimed; an ambiguous response must never be retried as a fresh submit.
-    let stored_on = match crate::token::home(&name, &prepared.hosts) {
-        Some(home) => {
-            client
-                .store_manifest(home, &name, &prepared.text)
-                .await
-                .map_err(|source| manifest_store_error(home, &name, source))?;
-            Some(home.name.clone())
-        }
-        None => None,
-    };
-
-    let prune_failed = prune_finished_jobs(
-        client,
-        &prepared.hosts,
-        options.retention_days,
-        options.concurrency,
-    )
-    .await;
-
-    Ok(Claimed {
-        already_done: None,
-        prune_failed,
-        stored_on,
-        submission_created_at_ms: None,
-        submission_id,
-        effective_environment,
-        submission_record: None,
-        submission_owner: None,
-    })
+    let _ = (client, prepared, options);
+    Err(SubmitError::RunCoordinationRequired)
 }
 
-/// The authority-backed claim/store/prune half of a submission.
+/// Legacy claim/store entrypoint retained as a fail-closed compatibility API.
 ///
-/// `inventory` is the complete declared inventory, even when `prepared.hosts`
-/// is narrowed by `--on`. The authority is resolved from that complete set and
-/// the manifest is stored there, so placement changes cannot move either the
-/// claim or its resume record. This is the production path for tokenized
-/// submissions; [`claim_store_and_prune`] remains for untokened and legacy
-/// callers.
+/// Manifest placement must use the coordinated run authority path.
 ///
 /// # Errors
 ///
-/// Refuses a missing or replaced authority, a changed token fingerprint, and a
-/// claim whose durable publication is not acknowledged. Returns
-/// [`SubmitError`] for authority, token, storage, pruning, or drain failures.
+/// Always returns [`SubmitError::RunCoordinationRequired`].
+#[expect(
+    clippy::unused_async,
+    reason = "preserve the public async signature while fencing legacy manifest placement"
+)]
 pub async fn claim_store_and_prune_with_authority(
     client: &JobClient<'_>,
     prepared: &Prepared,
@@ -1017,109 +1156,8 @@ pub async fn claim_store_and_prune_with_authority(
     authority: &crate::token::TokenAuthority,
     inventory: &[Host],
 ) -> Result<Claimed, SubmitError> {
-    let name = prepared.manifest.manifest.name.clone();
-    // Capture before the authority claim and before any admission work. The
-    // same snapshot is carried through hooks, placement, and recovery.
-    let effective_environment = crate::env::CapturedEnvironment::capture(&options.env_passthrough);
-    let fingerprint = effective_submission_fingerprint(
-        &prepared.manifest,
-        options,
-        crate::manifest::ManifestKind::Matrix,
-        &effective_environment,
-    )?;
-    let submission_id = submission_identity(
-        &name,
-        crate::manifest::ManifestKind::Matrix,
-        options.token.as_deref().unwrap_or_default(),
-        &fingerprint,
-    );
-    let token = options.token.as_ref().filter(|token| !token.is_empty());
-    let mut durable = None;
-    if let Some(token) = token {
-        let submission_options =
-            submission_record_options(prepared.max_parallel, &prepared.manifest, options);
-        let members = matrix_submission_members(&prepared.planned)?;
-        let candidate_host_identities =
-            capture_submission_host_identities(client, &prepared.hosts).await?;
-        durable = Some(
-            claim_submission_record(
-                client,
-                SubmissionClaimRequest {
-                    authority,
-                    inventory,
-                    token,
-                    manifest_id: &name,
-                    kind: crate::manifest::ManifestKind::Matrix,
-                    fingerprint: &fingerprint,
-                    options: submission_options,
-                    candidate_hosts: prepared
-                        .hosts
-                        .iter()
-                        .map(|host| host.name.clone())
-                        .collect(),
-                    candidate_host_identities,
-                    members,
-                    submission_id: &submission_id,
-                },
-            )
-            .await?,
-        );
-        if durable
-            .as_ref()
-            .is_some_and(|submission| submission.record.is_completed())
-        {
-            let owner = durable
-                .as_ref()
-                .and_then(|submission| owner_display(&submission.owner).ok())
-                .unwrap_or_default();
-            return Ok(Claimed {
-                already_done: Some(owner),
-                submission_created_at_ms: durable
-                    .as_ref()
-                    .map(|submission| submission.record.created_at_ms),
-                submission_id: Some(submission_id),
-                submission_record: durable.map(|submission| submission.record),
-                submission_owner: None,
-                effective_environment,
-                ..Claimed::default()
-            });
-        }
-    }
-
-    let submission_created_at_ms = durable
-        .as_ref()
-        .map(|submission| submission.record.created_at_ms);
-    let submission_owner = durable.as_ref().map(|submission| submission.owner.clone());
-    let submission_record = durable.as_ref().map(|submission| submission.record.clone());
-
-    let authority_host = authority
-        .host(inventory)
-        .map_err(|error| SubmitError::Client(JobClientError::Authority(error)))?;
-    // The authority copy is the resume source for every placement choice. A
-    // failed or unacknowledged publication must stop before any job launch;
-    // the claim, if won above, remains owned for reconciliation.
-    client
-        .store_manifest(authority_host, &name, &prepared.text)
-        .await
-        .map_err(|source| manifest_store_error(authority_host, &name, source))?;
-    let stored_on = Some(authority_host.name.clone());
-    let prune_failed = prune_finished_jobs(
-        client,
-        &prepared.hosts,
-        options.retention_days,
-        options.concurrency,
-    )
-    .await;
-    Ok(Claimed {
-        already_done: None,
-        prune_failed,
-        stored_on,
-        submission_created_at_ms,
-        submission_id: Some(submission_id),
-        effective_environment,
-        submission_record,
-        submission_owner,
-    })
+    let _ = (client, prepared, options, authority, inventory);
+    Err(SubmitError::RunCoordinationRequired)
 }
 
 /// Submits a prepared matrix through the stable authority protocol.
@@ -1135,32 +1173,28 @@ pub async fn submit_manifest_with_authority(
     inventory: &[Host],
     observer: &dyn DrainObserver,
 ) -> Result<Submitted, SubmitError> {
-    submit_manifest_with_authority_and_hook(
+    let coordinated = submit_prepared_with_run_authority(
         client,
-        prepared,
+        &PreparedSubmission::Matrix(prepared.clone()),
         options,
         authority,
         inventory,
         observer,
-        || async { Ok(()) },
     )
-    .await
+    .await?;
+    match coordinated.outcome {
+        SubmittedSubmission::AlreadyDone { owner } => Ok(Submitted::AlreadyDone { owner }),
+        SubmittedSubmission::Matrix(report) => Ok(Submitted::Placed(report)),
+        SubmittedSubmission::Gang(_) => Err(SubmitError::RunCoordinationRequired),
+    }
 }
 
-/// Authority-backed matrix submit with an explicit pre-launch hook.
-///
-/// The record marks a hook running before the callback starts. A lost callback
-/// result remains Running, so a retry reports indeterminate ownership rather
-/// than applying the side effect twice.
+/// Strict matrix submit with the caller's durable pre-launch hook.
 ///
 /// # Errors
 ///
-/// Returns [`SubmitError`] when authority state, the hook, durable progress, or
-/// matrix draining cannot be completed.
-#[allow(
-    clippy::too_many_lines,
-    reason = "authority progress and matrix drain are one crash-recovery protocol"
-)]
+/// Returns [`SubmitError`] when authority validation, claim, storage, hook,
+/// admission, or launch fails.
 pub async fn submit_manifest_with_authority_and_hook<F, Fut>(
     client: &JobClient<'_>,
     prepared: &Prepared,
@@ -1172,274 +1206,45 @@ pub async fn submit_manifest_with_authority_and_hook<F, Fut>(
 ) -> Result<Submitted, SubmitError>
 where
     F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Result<(), SubmitError>>,
+    Fut: Future<Output = Result<(), SubmitError>>,
 {
-    let claimed =
-        claim_store_and_prune_with_authority(client, prepared, options, authority, inventory)
-            .await?;
-    if let Some(owner) = claimed.already_done {
-        return Ok(Submitted::AlreadyDone { owner });
+    let coordinated = submit_prepared_with_run_authority_and_hook(
+        client,
+        &PreparedSubmission::Matrix(prepared.clone()),
+        options,
+        authority,
+        inventory,
+        observer,
+        before_launch,
+    )
+    .await?;
+    match coordinated.outcome {
+        SubmittedSubmission::AlreadyDone { owner } => Ok(Submitted::AlreadyDone { owner }),
+        SubmittedSubmission::Matrix(report) => Ok(Submitted::Placed(report)),
+        SubmittedSubmission::Gang(_) => Err(SubmitError::RunCoordinationRequired),
     }
-    let token = options.token.as_deref().filter(|token| !token.is_empty());
-    let mut record = claimed.submission_record.clone();
-
-    let submission_id = claimed.submission_id.as_deref().ok_or_else(|| {
-        SubmitError::Fingerprint("submission identity was not captured".to_owned())
-    })?;
-    let mut recovered_matrix_members = Vec::new();
-    let mut excluded_unplaced = Vec::new();
-    let (planned, submission_hosts) = if let Some(current) = &record {
-        // Recovery must establish the immutable candidate boundary and target
-        // evidence before the current selection is applied. A retry may use a
-        // different live resolution of the same expression, but it must never
-        // discard a launched member or authorize a replacement host merely
-        // because that host is outside today's selection.
-        let recovery = recoverable_matrix_planned(client, prepared, inventory, current).await?;
-        recovered_matrix_members = recovery.observed_members;
-        let original_hosts = recovery.original_hosts;
-        let submission_hosts = retry_submission_hosts(
-            current,
-            original_hosts,
-            &prepared.hosts,
-            !recovery.planned.is_empty(),
-        )?;
-        let (planned, unplaced) = narrow_matrix_retry(current, prepared, recovery.planned)?;
-        excluded_unplaced = unplaced;
-        (planned, submission_hosts)
-    } else {
-        (prepared.planned.clone(), prepared.hosts.clone())
-    };
-
-    // Read immutable target evidence before invoking a pending hook. If a
-    // retry's every remaining durable pin is outside today's selection, no
-    // launch can follow and the hook must stay pending for a later, compatible
-    // retry. A pending hook with included work still follows the normal CAS
-    // lifecycle; a running hook remains indeterminate and refuses as before.
-    if let (Some(token), Some(owner), Some(current)) =
-        (token, claimed.submission_owner.as_ref(), record.as_mut())
-    {
-        match current.progress.hook {
-            crate::token::SubmissionHookPhase::Pending
-                if planned.is_empty() && recovered_matrix_members.is_empty() => {}
-            crate::token::SubmissionHookPhase::Pending => {
-                let expected = current.clone();
-                current.mark_hook_running().map_err(|error| {
-                    SubmitError::Client(JobClientError::SubmissionRecordProtocol {
-                        host: authority.locator.clone(),
-                        message: error.to_string(),
-                    })
-                })?;
-                store_submission_progress(
-                    client, authority, inventory, token, owner, &expected, current,
-                )
-                .await?;
-                before_launch().await?;
-                let expected = current.clone();
-                current.mark_hook_completed().map_err(|error| {
-                    SubmitError::Client(JobClientError::SubmissionRecordProtocol {
-                        host: authority.locator.clone(),
-                        message: error.to_string(),
-                    })
-                })?;
-                store_submission_progress(
-                    client, authority, inventory, token, owner, &expected, current,
-                )
-                .await?;
-            }
-            crate::token::SubmissionHookPhase::Running => {
-                return Err(SubmitError::TokenExecutionUnknown {
-                    token: token.to_owned(),
-                    owner: owner_display(owner)?,
-                    detail: "the durable record says the pre-launch hook started but its completion is unknown"
-                        .to_owned(),
-                });
-            }
-            crate::token::SubmissionHookPhase::Completed => {}
-        }
-    } else {
-        before_launch().await?;
-    }
-
-    if !recovered_matrix_members.is_empty()
-        && let (Some(token), Some(owner), Some(current)) =
-            (token, claimed.submission_owner.as_ref(), record.as_mut())
-    {
-        let expected = current.clone();
-        let admission_hosts = current.admission.as_ref().map_or_else(
-            || current.candidate_hosts.clone(),
-            |admission| admission.hosts.clone(),
-        );
-        for observed in &recovered_matrix_members {
-            let member_id = format!("matrix:{}", observed.index);
-            let host = observed.host.as_str();
-            current
-                .mark_member_admitted(&member_id, host, &admission_hosts)
-                .map_err(|error| {
-                    SubmitError::Client(JobClientError::SubmissionRecordProtocol {
-                        host: authority.locator.clone(),
-                        message: error.to_string(),
-                    })
-                })?;
-            current.mark_member_launched(&member_id).map_err(|error| {
-                SubmitError::Client(JobClientError::SubmissionRecordProtocol {
-                    host: authority.locator.clone(),
-                    message: error.to_string(),
-                })
-            })?;
-        }
-        if *current != expected {
-            store_submission_progress(
-                client, authority, inventory, token, owner, &expected, current,
-            )
-            .await?;
-        }
-        if current.is_completed() {
-            return Ok(Submitted::AlreadyDone {
-                owner: owner_display(owner)?,
-            });
-        }
-    }
-    // A token retry uses the intersection of the immutable candidate snapshot
-    // and the current selection. The durable member admission driver then
-    // pins each newly selected member before the target submit call.
-    let prepared_for_drain = Prepared {
-        planned,
-        hosts: submission_hosts,
-        ..prepared.clone()
-    };
-    let admission_driver = match (token, claimed.submission_owner.as_ref(), record.as_mut()) {
-        (Some(token), Some(owner), Some(record)) => Some(DurableMatrixAdmission {
-            client,
-            authority,
-            inventory,
-            token,
-            owner,
-            record,
-        }),
-        _ => None,
-    };
-    let mut report = if let Some(mut admission_driver) = admission_driver {
-        drain_prepared_with_submission_id_and_environment_and_admission(
-            client,
-            &prepared_for_drain,
-            options,
-            observer,
-            submission_id,
-            claimed.submission_created_at_ms,
-            &claimed.effective_environment,
-            &mut admission_driver,
-        )
-        .await?
-    } else {
-        drain_prepared_with_submission_id_and_environment(
-            client,
-            &prepared_for_drain,
-            options,
-            observer,
-            submission_id,
-            claimed.submission_created_at_ms,
-            &claimed.effective_environment,
-        )
-        .await?
-    };
-    // A durable pin outside the current explicit selection is a proved
-    // unlaunched point, not a reason to widen placement. It was removed from
-    // the drain queue above, so this report is immediate even when another
-    // point is already in flight. No target submit, admission CAS, repin, or
-    // lease release is performed for it.
-    if !excluded_unplaced.is_empty() {
-        excluded_unplaced.append(&mut report.unplaced);
-        report.unplaced = excluded_unplaced;
-    }
-    // Jobs found during recovery were already launched by an earlier client.
-    // Include their target-side observations in this caller's final report,
-    // but do not replay `DrainObserver` hooks: this client did not place or
-    // finish them. The fresh drain excludes the same stable ids, so appending
-    // these observations cannot duplicate a newly observed job.
-    for observed in recovered_matrix_members {
-        if observed.status.is_terminal() {
-            report.finished.push(observed);
-        } else {
-            report.running.push(observed);
-        }
-    }
-    if let (Some(token), Some(owner), Some(mut current)) =
-        (token, claimed.submission_owner.as_ref(), record)
-    {
-        let expected = current.clone();
-        let admission_hosts = current.candidate_hosts.clone();
-        for outcome in report.finished.iter().chain(&report.running) {
-            let member_id = format!("matrix:{}", outcome.index);
-            current
-                .mark_member_admitted(&member_id, &outcome.host, &admission_hosts)
-                .map_err(|error| {
-                    SubmitError::Client(JobClientError::SubmissionRecordProtocol {
-                        host: authority.locator.clone(),
-                        message: error.to_string(),
-                    })
-                })?;
-            current.mark_member_launched(&member_id).map_err(|error| {
-                SubmitError::Client(JobClientError::SubmissionRecordProtocol {
-                    host: authority.locator.clone(),
-                    message: error.to_string(),
-                })
-            })?;
-        }
-        if current != expected {
-            store_submission_progress(
-                client, authority, inventory, token, owner, &expected, &current,
-            )
-            .await?;
-        }
-    }
-    Ok(Submitted::Placed(Box::new(SubmitReport {
-        report,
-        prune_failed: claimed.prune_failed,
-        stored_on: claimed.stored_on,
-    })))
 }
 
-/// Submits either a matrix or a gang through one core execution seam.
+/// Legacy manifest-submit entrypoint retained as a fail-closed compatibility API.
 ///
-/// Callers that may carry a token should use
-/// [`submit_prepared_with_authority`], passing the configured authority and
-/// complete inventory. This convenience form retains the legacy matrix path
-/// for existing untokened callers and refuses a tokenized gang rather than
-/// silently falling back to placement-derived token state.
+/// Use [`submit_prepared_with_run_authority`] with a configured authority and
+/// complete inventory to submit a matrix or gang.
 ///
 /// # Errors
 ///
-/// Returns [`SubmitError`] when claiming, storing, pruning, admission, or
-/// launching fails.
+/// Always returns [`SubmitError::RunCoordinationRequired`].
+#[expect(
+    clippy::unused_async,
+    reason = "preserve the public async signature while fencing legacy manifest placement"
+)]
 pub async fn submit_prepared(
     client: &JobClient<'_>,
     prepared: &PreparedSubmission,
     options: &SubmitOptions,
     observer: &dyn DrainObserver,
 ) -> Result<SubmittedSubmission, SubmitError> {
-    match prepared {
-        PreparedSubmission::Matrix(prepared) => {
-            submit_manifest(client, prepared, options, observer)
-                .await
-                .map(|submitted| match submitted {
-                    Submitted::AlreadyDone { owner } => SubmittedSubmission::AlreadyDone { owner },
-                    Submitted::Placed(report) => SubmittedSubmission::Matrix(report),
-                })
-        }
-        PreparedSubmission::Gang(prepared) => {
-            if options
-                .token
-                .as_ref()
-                .is_some_and(|token| !token.is_empty())
-            {
-                return Err(SubmitError::Client(JobClientError::TokenAuthorityRequired));
-            }
-            submit_gang_with_hook(client, prepared, options, None, &[], observer, || async {
-                Ok(())
-            })
-            .await
-        }
-    }
+    let _ = (client, prepared, options, observer);
+    Err(SubmitError::RunCoordinationRequired)
 }
 
 /// The authority-backed variant of [`submit_prepared`].
@@ -1456,55 +1261,666 @@ pub async fn submit_prepared_with_authority(
     inventory: &[Host],
     observer: &dyn DrainObserver,
 ) -> Result<SubmittedSubmission, SubmitError> {
-    match prepared {
-        PreparedSubmission::Matrix(prepared) => submit_manifest_with_authority(
-            client, prepared, options, authority, inventory, observer,
-        )
-        .await
-        .map(|submitted| match submitted {
-            Submitted::AlreadyDone { owner } => SubmittedSubmission::AlreadyDone { owner },
-            Submitted::Placed(report) => SubmittedSubmission::Matrix(report),
-        }),
-        PreparedSubmission::Gang(prepared) => {
-            submit_gang_with_hook(
-                client,
-                prepared,
-                options,
-                Some(authority),
-                inventory,
-                observer,
-                || async { Ok(()) },
-            )
-            .await
-        }
-    }
+    Ok(submit_prepared_with_run_authority(
+        client, prepared, options, authority, inventory, observer,
+    )
+    .await?
+    .outcome)
 }
 
-/// Drains a prepared manifest under a deployment's policy.
+/// Submits a prepared manifest through the strict authority sidecar.
+///
+/// The immutable run snapshot and sidecar are committed before durable hook
+/// progress, target slot admission, or launch. The supplied authority must
+/// have an explicit absolute state root; no name-path manifest is written.
 ///
 /// # Errors
 ///
-/// [`JobClientError`] for a drain that could not start.
+/// Returns [`SubmitError`] when authority validation, claim, storage,
+/// admission, or launch fails.
+pub async fn submit_prepared_with_run_authority(
+    client: &JobClient<'_>,
+    prepared: &PreparedSubmission,
+    options: &SubmitOptions,
+    authority: &crate::token::TokenAuthority,
+    inventory: &[Host],
+    observer: &dyn DrainObserver,
+) -> Result<SubmittedCoordinated, SubmitError> {
+    submit_prepared_with_run_authority_and_hook(
+        client,
+        prepared,
+        options,
+        authority,
+        inventory,
+        observer,
+        || async { Ok(()) },
+    )
+    .await
+}
+
+/// Strict coordinated submit with a durable once-only pre-launch hook seam.
+///
+/// Matrix permits are reserved with sidecar CAS before target slot claims.
+/// Target job IDs are deterministic from the selected run and member, so a
+/// lost acknowledgement is reconciled as existing work.
+///
+/// # Errors
+///
+/// Returns [`SubmitError`] when authority validation, claim, storage, hook,
+/// admission, or launch fails.
+#[allow(clippy::too_many_lines)]
+pub async fn submit_prepared_with_run_authority_and_hook<F, Fut>(
+    client: &JobClient<'_>,
+    prepared: &PreparedSubmission,
+    options: &SubmitOptions,
+    authority: &crate::token::TokenAuthority,
+    inventory: &[Host],
+    observer: &dyn DrainObserver,
+    before_launch: F,
+) -> Result<SubmittedCoordinated, SubmitError>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<(), SubmitError>>,
+{
+    let run_id = submission_run_id(prepared, options)?;
+    let mut run_options = options.clone();
+    run_options.run_id = Some(run_id.clone());
+    let effective_environment = crate::env::CapturedEnvironment::capture(&options.env_passthrough);
+    let fingerprint = effective_submission_fingerprint(
+        prepared.manifest(),
+        options,
+        prepared.kind(),
+        &effective_environment,
+    )?;
+    // Validate the configured physical authority root before taking the
+    // idempotency claim. The token claim is the first durable mutation.
+    client
+        .measure_run_authority_pin(Some(authority), inventory)
+        .await?;
+    let raw_token = options
+        .token
+        .as_deref()
+        .filter(|token| !token.is_empty())
+        .map_or_else(
+            || format!("spacedeck-internal-run-{}", run_id.as_str()),
+            str::to_owned,
+        );
+    let preflight_identity = authority
+        .token(&raw_token)
+        .map_err(|error| SubmitError::Client(JobClientError::Authority(error)))?;
+    let preflight_owner = crate::token::TokenOwner::new(run_id.as_str(), Some(&fingerprint))
+        .map_err(|error| SubmitError::Client(JobClientError::Authority(error)))?;
+    if let Some(record) = client
+        .read_submission_record_with_identity(
+            authority,
+            inventory,
+            &preflight_identity,
+            &preflight_owner,
+        )
+        .await?
+    {
+        record.validate_coordinated().map_err(|error| {
+            SubmitError::Client(JobClientError::SubmissionRecordProtocol {
+                host: authority.locator.clone(),
+                message: error.to_string(),
+            })
+        })?;
+    }
+    let authority_owner = match client
+        .claim_token_with_authority(
+            authority,
+            inventory,
+            &raw_token,
+            run_id.as_str(),
+            &fingerprint,
+        )
+        .await?
+    {
+        crate::token::AuthorityClaim::Won(owner)
+        | crate::token::AuthorityClaim::Existing(owner) => owner,
+        crate::token::AuthorityClaim::Pending | crate::token::AuthorityClaim::Absent => {
+            return Err(SubmitError::TokenPending { token: raw_token });
+        }
+        crate::token::AuthorityClaim::Conflict { existing, .. } => {
+            return Err(SubmitError::TokenConflict {
+                token: raw_token,
+                owner: owner_display(&existing)?,
+            });
+        }
+    };
+    let created_at_ms =
+        authority_owner
+            .created_at_ms
+            .ok_or_else(|| SubmitError::TokenExecutionUnknown {
+                token: raw_token.clone(),
+                owner: run_id.as_str().to_owned(),
+                detail: "the authority token claim has no creation timestamp".to_owned(),
+            })?;
+    let (proposed, identity) = initial_run_record(
+        client,
+        prepared,
+        options,
+        authority,
+        inventory,
+        InitialRunIdentity {
+            run_id: run_id.clone(),
+            fingerprint: &fingerprint,
+            created_at_ms,
+        },
+    )
+    .await?;
+
+    // Inspect the durable submission record before creating the new run
+    // sidecar. A recognized v3 record is valid for inspection only and must
+    // stop this retry before it writes coordinated authority state.
+    validate_existing_coordinated_submission_record(
+        client, &proposed, &identity, authority, inventory,
+    )
+    .await?;
+
+    let mut run = match client
+        .read_run_with_authority(Some(authority), inventory, &proposed.manifest_id, &run_id)
+        .await
+    {
+        Ok(existing) => {
+            validate_coordinated_retry(
+                &existing.record,
+                &proposed,
+                &existing.snapshot,
+                prepared.text().as_bytes(),
+                options,
+            )?;
+            existing.record
+        }
+        Err(JobClientError::RunNotFound { .. }) => {
+            match client
+                .create_run_with_authority(
+                    Some(authority),
+                    inventory,
+                    &proposed,
+                    prepared.text().as_bytes(),
+                )
+                .await
+            {
+                Ok(()) => proposed,
+                Err(create_error) => {
+                    let raced = client
+                        .read_run_with_authority(
+                            Some(authority),
+                            inventory,
+                            &proposed.manifest_id,
+                            &run_id,
+                        )
+                        .await
+                        .map_err(|_| SubmitError::Client(create_error))?;
+                    validate_coordinated_retry(
+                        &raced.record,
+                        &proposed,
+                        &raced.snapshot,
+                        prepared.text().as_bytes(),
+                        options,
+                    )?;
+                    raced.record
+                }
+            }
+        }
+        Err(error) => return Err(SubmitError::Client(error)),
+    };
+
+    let (mut submission, owner) =
+        load_or_create_run_submission_record(client, &run, &identity, authority, inventory).await?;
+
+    match submission.progress.hook {
+        crate::token::SubmissionHookPhase::Pending => {
+            let expected = submission.clone();
+            submission.mark_hook_running().map_err(|error| {
+                SubmitError::Client(JobClientError::SubmissionRecordProtocol {
+                    host: authority.locator.clone(),
+                    message: error.to_string(),
+                })
+            })?;
+            store_run_submission_progress(
+                client,
+                authority,
+                inventory,
+                &identity,
+                &owner,
+                &expected,
+                &submission,
+            )
+            .await?;
+            before_launch().await?;
+            let expected = submission.clone();
+            submission.mark_hook_completed().map_err(|error| {
+                SubmitError::Client(JobClientError::SubmissionRecordProtocol {
+                    host: authority.locator.clone(),
+                    message: error.to_string(),
+                })
+            })?;
+            store_run_submission_progress(
+                client,
+                authority,
+                inventory,
+                &identity,
+                &owner,
+                &expected,
+                &submission,
+            )
+            .await?;
+        }
+        crate::token::SubmissionHookPhase::Running => {
+            return Err(SubmitError::RunProgressUnknown {
+                run_id,
+                detail: "the durable pre-launch hook started but completion is unknown".to_owned(),
+            });
+        }
+        crate::token::SubmissionHookPhase::Completed => {}
+    }
+
+    reconcile_submission_progress_from_run(
+        client,
+        authority,
+        inventory,
+        &mut run,
+        &mut submission,
+        &identity,
+        &owner,
+    )
+    .await?;
+
+    let prune_hosts = prepared.hosts().to_vec();
+    let mut outcome = if submission.is_completed() {
+        SubmittedSubmission::AlreadyDone {
+            owner: owner_display(&owner)?,
+        }
+    } else {
+        match prepared {
+            PreparedSubmission::Matrix(matrix) => {
+                if matrix.max_parallel > run.options.max_parallel {
+                    return Err(SubmitError::RunCapIncrease {
+                        run_id,
+                        persisted: run.options.max_parallel,
+                        requested: matrix.max_parallel,
+                    });
+                }
+                let resolve = |expression: &str| -> Result<Vec<Host>, String> {
+                    if expression == matrix.expression {
+                        return Ok(matrix.hosts.clone());
+                    }
+                    let names = matrix.host_sets.get(expression).ok_or_else(|| {
+                        format!("host expression {expression:?} was not in the prepared selection")
+                    })?;
+                    Ok(inventory
+                        .iter()
+                        .filter(|host| names.contains(&host.name))
+                        .cloned()
+                        .collect())
+                };
+                let selected = find_coordinated_resumption(
+                    client,
+                    authority,
+                    inventory,
+                    &run.manifest_id,
+                    Some(&run_id),
+                    Some(matrix.max_parallel),
+                    &crate::inventory::Limits::default(),
+                    &resolve,
+                    options.concurrency,
+                    Some(&matrix.expression),
+                )
+                .await
+                .map_err(|error| {
+                    SubmitError::Client(JobClientError::RunSidecarProtocol {
+                        host: authority.locator.clone(),
+                        message: error.to_string(),
+                    })
+                })?;
+                run = selected.record;
+                let resumption = selected.inner;
+                let earlier = resumption_prior_jobs(&resumption, Some(&run));
+                let (remaining, excluded_reserved_pins) = exclude_reserved_pins_outside_selection(
+                    &resumption.remaining,
+                    &resumption.host_sets,
+                    &resumption.existing,
+                    &run,
+                );
+                let prepared_matrix = Prepared {
+                    manifest: resumption.manifest.clone(),
+                    planned: remaining,
+                    hosts: resumption.hosts.clone(),
+                    host_sets: resumption.host_sets.clone(),
+                    expression: resumption.manifest.manifest.on.clone(),
+                    max_parallel: resumption.max_parallel,
+                    text: String::from_utf8_lossy(prepared.text().as_bytes()).into_owned(),
+                };
+                let created_at_ms = run.created_at_ms;
+                let mut admission = RunMatrixAdmission {
+                    client,
+                    authority,
+                    inventory,
+                    record: &mut run,
+                    submission: Some(&mut submission),
+                    submission_identity: Some(&identity),
+                    submission_owner: Some(&owner),
+                    caller_cap: matrix.max_parallel,
+                };
+                reconcile_reserved_submission_progress(&mut admission, &resumption.existing)
+                    .await
+                    .map_err(SubmitError::Client)?;
+                let mut report = drain_prepared_with_earlier(
+                    client,
+                    &prepared_matrix,
+                    &run_options,
+                    observer,
+                    run_id.as_str(),
+                    Some(created_at_ms),
+                    &effective_environment,
+                    Some(&mut admission),
+                    earlier,
+                    &resumption.observation_hosts,
+                    true,
+                )
+                .await?;
+                report.unplaced.extend(excluded_reserved_pins);
+                SubmittedSubmission::Matrix(Box::new(SubmitReport {
+                    report,
+                    prune_failed: Vec::new(),
+                    stored_on: Some(authority.locator.clone()),
+                }))
+            }
+            PreparedSubmission::Gang(gang) => {
+                if gang.max_parallel > run.options.max_parallel {
+                    return Err(SubmitError::RunCapIncrease {
+                        run_id,
+                        persisted: run.options.max_parallel,
+                        requested: gang.max_parallel,
+                    });
+                }
+                let original_hosts = selected_run_candidates(client, inventory, &run, None).await?;
+                let selected_names: std::collections::BTreeSet<&str> =
+                    gang.hosts.iter().map(|host| host.name.as_str()).collect();
+                let submission_hosts: Vec<Host> = original_hosts
+                    .into_iter()
+                    .filter(|host| selected_names.contains(host.name.as_str()))
+                    .collect();
+                let admission = if let Some(token_admission) = submission.admission.as_ref() {
+                    validate_gang_admission_selection(&submission, gang)?;
+                    gang_from_token_admission(token_admission).map_err(|detail| {
+                        SubmitError::RunProgressUnknown {
+                            run_id: run_id.clone(),
+                            detail,
+                        }
+                    })?
+                } else {
+                    let candidates: Vec<(Host, u32)> = read_capacity(client, &submission_hosts)
+                        .await
+                        .into_iter()
+                        .map(|candidate| (candidate.host.clone(), candidate.free))
+                        .collect();
+                    let constrained = |expression: &str, host: &Host| {
+                        gang.host_sets
+                            .get(expression)
+                            .is_some_and(|names| names.contains(&host.name))
+                    };
+                    let mut limits = gang.limits.clone();
+                    if let Some(max_tenants) = options.max_tenants {
+                        limits.max_tenants = limits.max_tenants.min(max_tenants);
+                    }
+                    let admission = gang
+                        .plan
+                        .admit_with_limits(
+                            &candidates,
+                            &constrained,
+                            &limits,
+                            Some(gang.max_parallel.min(run.options.max_parallel)),
+                        )
+                        .map_err(|error| SubmitError::GangAdmission(error.to_string()))?;
+                    let token_admission = token_admission_from_gang(&admission)?;
+                    let expected = submission.clone();
+                    submission
+                        .mark_launch_ready(token_admission)
+                        .map_err(|error| {
+                            SubmitError::Client(JobClientError::SubmissionRecordProtocol {
+                                host: authority.locator.clone(),
+                                message: error.to_string(),
+                            })
+                        })?;
+                    store_run_submission_progress(
+                        client,
+                        authority,
+                        inventory,
+                        &identity,
+                        &owner,
+                        &expected,
+                        &submission,
+                    )
+                    .await?;
+                    admission
+                };
+                if admission.assignments.is_empty()
+                    || admission.assignments.len() > gang.max_parallel.min(run.options.max_parallel)
+                {
+                    return Err(SubmitError::GangAdmission(format!(
+                        "gang has {} ranks but the coordinated run cap is {}",
+                        admission.assignments.len(),
+                        gang.max_parallel.min(run.options.max_parallel)
+                    )));
+                }
+                preflight_partial_gang_retry(
+                    client,
+                    &submission_hosts,
+                    &run,
+                    &submission,
+                    &admission,
+                    &gang.manifest.manifest.name,
+                    &run_id,
+                )
+                .await?;
+                if run.permits.iter().any(|permit| {
+                    permit.state == crate::run::RunPermitState::Released
+                        && admission.assignments.iter().any(|assignment| {
+                            permit.member_id == format!("gang-rank:{}", assignment.rank)
+                        })
+                }) {
+                    return Err(SubmitError::RunProgressUnknown {
+                    run_id,
+                    detail: "a gang rank has a released run permit; refusing to relaunch a retained tombstone".to_owned(),
+                });
+                }
+                let caller_cap = gang.max_parallel.min(run.options.max_parallel);
+                let created_at_ms = run.created_at_ms;
+                let mut run_admission = RunMatrixAdmission {
+                    client,
+                    authority,
+                    inventory,
+                    record: &mut run,
+                    submission: None,
+                    submission_identity: None,
+                    submission_owner: None,
+                    caller_cap,
+                };
+                let mut reservations = Vec::with_capacity(admission.assignments.len());
+                for assignment in &admission.assignments {
+                    let member_id = format!("gang-rank:{}", assignment.rank);
+                    let job_id =
+                        crate::token::stable_job_id(run_id.as_str(), &member_id, created_at_ms);
+                    reservations.push((member_id, job_id.to_string(), assignment.host.clone()));
+                }
+                if !run_admission.reserve_gang(&reservations).await? {
+                    return Err(SubmitError::GangAdmission(
+                    "coordinated run capacity is full or a rank's winning host changed; retry after reconciliation".to_owned(),
+                ));
+                }
+                let launch_options = crate::jobs::GangLaunchOptions {
+                    log_cap_bytes: gang
+                        .manifest
+                        .manifest
+                        .log_cap_bytes
+                        .unwrap_or(crate::launch::DEFAULT_LOG_CAP_BYTES),
+                    allow_degraded: options.allow_degraded,
+                    env_passthrough: options.env_passthrough.clone(),
+                    max_tenants: options.max_tenants,
+                    run_id: Some(run_id.clone()),
+                };
+                let expected_submission = submission.clone();
+                let mut acknowledgement_sink = RunGangAcknowledgementSink {
+                    run_admission: &mut run_admission,
+                    client,
+                    authority,
+                    inventory,
+                    identity: &identity,
+                    owner: &owner,
+                    submission: &mut submission,
+                    expected_submission,
+                    observer,
+                    admission: &admission,
+                    run_id: &run_id,
+                };
+                let launch_request = crate::jobs::GangLaunchRequest {
+                    hosts: &submission_hosts,
+                    plan: &gang.plan,
+                    admission: &admission,
+                    gang_id: &gang.manifest.manifest.name,
+                    submission_id: run_id.as_str(),
+                    created_at_ms,
+                    options: &launch_options,
+                    effective_environment: &effective_environment,
+                };
+                let launched = client
+                    .launch_gang_request(&launch_request, &mut acknowledgement_sink)
+                    .await?;
+                SubmittedSubmission::Gang(Box::new(GangSubmitReport {
+                    admission,
+                    launched: launched
+                        .into_iter()
+                        .map(|(rank, host, id, _origin)| (rank, host, id))
+                        .collect(),
+                    prune_failed: Vec::new(),
+                    stored_on: Some(authority.locator.clone()),
+                }))
+            }
+        }
+    };
+    let prune_failed = prune_finished_jobs_with_run_authority(
+        client,
+        &prune_hosts,
+        options.retention_days,
+        options.concurrency,
+        authority,
+        inventory,
+    )
+    .await;
+    match &mut outcome {
+        SubmittedSubmission::Matrix(report) => report.prune_failed = prune_failed,
+        SubmittedSubmission::Gang(report) => report.prune_failed = prune_failed,
+        SubmittedSubmission::AlreadyDone { .. } => {}
+    }
+    Ok(SubmittedCoordinated { run_id, outcome })
+}
+
+fn validate_coordinated_retry(
+    actual: &crate::run::RunRecord,
+    proposed: &crate::run::RunRecord,
+    actual_snapshot: &[u8],
+    proposed_snapshot: &[u8],
+    options: &SubmitOptions,
+) -> Result<(), SubmitError> {
+    let requested_cap = proposed.options.max_parallel;
+    if requested_cap > actual.options.max_parallel {
+        return Err(SubmitError::RunCapIncrease {
+            run_id: actual.run_id.clone(),
+            persisted: actual.options.max_parallel,
+            requested: requested_cap,
+        });
+    }
+    let mut actual_options = actual.options.clone();
+    let proposed_options = proposed.options.clone();
+    actual_options.max_parallel = proposed_options.max_parallel;
+    if actual.run_id != proposed.run_id
+        || actual.manifest_id != proposed.manifest_id
+        || actual.kind != proposed.kind
+        || actual.fingerprint != proposed.fingerprint
+        || actual_options != proposed_options
+        || actual.snapshot_digest != crate::jobs::run::run_snapshot_digest(actual_snapshot)
+        || actual.snapshot_digest != crate::jobs::run::run_snapshot_digest(proposed_snapshot)
+        || actual.authority != proposed.authority
+        || proposed.candidates.iter().any(|candidate| {
+            !actual
+                .candidates
+                .iter()
+                .any(|original| original == candidate)
+        })
+        || !coordinated_members_match(&actual.members, &proposed.members)
+        || actual.token_identity != proposed.token_identity
+    {
+        return Err(SubmitError::Client(JobClientError::RunSidecarProtocol {
+            host: actual.authority.locator.clone(),
+            message: "retry differs from the immutable coordinated run identity".to_owned(),
+        }));
+    }
+    if options
+        .run_id
+        .as_ref()
+        .is_some_and(|selected| selected != &actual.run_id)
+    {
+        return Err(SubmitError::RunIdNotSelectable);
+    }
+    Ok(())
+}
+
+/// Compares immutable member facts while allowing a target to be pinned after
+/// the initial coordinated record was created. `RunRecord` validates that any
+/// resolved host is an original candidate and agrees with its permit.
+fn coordinated_members_match(
+    actual: &[crate::token::SubmissionMember],
+    proposed: &[crate::token::SubmissionMember],
+) -> bool {
+    actual.len() == proposed.len()
+        && actual.iter().zip(proposed).all(|(actual, proposed)| {
+            actual.id == proposed.id
+                && actual.ordinal == proposed.ordinal
+                && actual.local_rank == proposed.local_rank
+                && actual.slots == proposed.slots
+                && proposed
+                    .host
+                    .as_ref()
+                    .is_none_or(|host| actual.host.as_ref() == Some(host))
+        })
+}
+
+/// Legacy prepared-manifest drain retained as a fail-closed compatibility API.
+///
+/// Use the coordinated submit or resume entrypoints to place manifest work.
+///
+/// # Errors
+///
+/// Always returns [`JobClientError::RunAuthorityRequired`].
+#[expect(
+    clippy::unused_async,
+    reason = "preserve the public async signature while fencing legacy manifest placement"
+)]
 pub async fn drain_prepared(
     client: &JobClient<'_>,
     prepared: &Prepared,
     options: &SubmitOptions,
     observer: &dyn DrainObserver,
 ) -> Result<DrainReport, JobClientError> {
-    let effective_environment = crate::env::CapturedEnvironment::capture(&options.env_passthrough);
-    drain_prepared_with_environment(client, prepared, options, observer, &effective_environment)
-        .await
+    let _ = (client, prepared, options, observer);
+    Err(JobClientError::RunAuthorityRequired)
 }
 
-/// Drains a prepared manifest using a passthrough snapshot captured by the
-/// surrounding claim and hook phase.
+/// Legacy prepared-manifest drain retained as a fail-closed compatibility API.
 ///
-/// Callers that separate claim from launch must use this seam so a changed
-/// client environment cannot alter a retry after the claim was won.
+/// Coordinated submission captures and carries the environment snapshot
+/// through its authority-backed placement path.
 ///
 /// # Errors
 ///
-/// Returns [`JobClientError`] when the drain cannot place or observe work.
+/// Always returns [`JobClientError::RunAuthorityRequired`].
+#[expect(
+    clippy::unused_async,
+    reason = "preserve the public async signature while fencing legacy manifest placement"
+)]
 pub async fn drain_prepared_with_environment(
     client: &JobClient<'_>,
     prepared: &Prepared,
@@ -1512,50 +1928,22 @@ pub async fn drain_prepared_with_environment(
     observer: &dyn DrainObserver,
     effective_environment: &crate::env::CapturedEnvironment,
 ) -> Result<DrainReport, JobClientError> {
-    let fingerprint = effective_submission_fingerprint(
-        &prepared.manifest,
-        options,
-        crate::manifest::ManifestKind::Matrix,
-        effective_environment,
-    )
-    .unwrap_or_else(|_| {
-        prepared
-            .manifest
-            .effective_fingerprint()
-            .unwrap_or_else(|_| prepared.manifest.manifest.name.clone())
-    });
-    let submission_id = submission_identity(
-        &prepared.manifest.manifest.name,
-        crate::manifest::ManifestKind::Matrix,
-        options.token.as_deref().unwrap_or_default(),
-        &fingerprint,
-    );
-    drain_with_submission_id_and_environment(
-        client,
-        &prepared.hosts,
-        &prepared.manifest,
-        &prepared.planned,
-        &drain_options(prepared, options),
-        observer,
-        DrainSubmission {
-            id: &submission_id,
-            created_at_ms: None,
-        },
-        effective_environment,
-    )
-    .await
+    let _ = (client, prepared, options, observer, effective_environment);
+    Err(JobClientError::RunAuthorityRequired)
 }
 
-/// Drains a prepared matrix with the identity and passthrough snapshot chosen
-/// by the claim/store layer.
+/// Legacy prepared-manifest drain retained as a fail-closed compatibility API.
 ///
-/// The identity and creation timestamp must come from the durable claim. They
-/// determine deterministic point job ids, while the captured environment keeps
-/// retries byte-for-byte aligned with the original launch.
+/// Coordinated placement binds stable job identity to the durable run and
+/// carries the captured environment through its placement path.
 ///
 /// # Errors
 ///
-/// [`JobClientError`] for a drain that could not start.
+/// Always returns [`JobClientError::RunAuthorityRequired`].
+#[expect(
+    clippy::unused_async,
+    reason = "preserve the public async signature while fencing legacy manifest placement"
+)]
 pub async fn drain_prepared_with_submission_id_and_environment(
     client: &JobClient<'_>,
     prepared: &Prepared,
@@ -1565,97 +1953,23 @@ pub async fn drain_prepared_with_submission_id_and_environment(
     created_at_ms: Option<u64>,
     effective_environment: &crate::env::CapturedEnvironment,
 ) -> Result<DrainReport, JobClientError> {
-    drain_with_submission_id_and_environment(
+    let _ = (
         client,
-        &prepared.hosts,
-        &prepared.manifest,
-        &prepared.planned,
-        &drain_options(prepared, options),
-        observer,
-        DrainSubmission {
-            id: submission_id,
-            created_at_ms,
-        },
-        effective_environment,
-    )
-    .await
-}
-
-/// Runs a drain with a stable submission identity and the production clock.
-#[derive(Debug, Clone, Copy)]
-struct DrainSubmission<'a> {
-    id: &'a str,
-    created_at_ms: Option<u64>,
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the internal seam keeps the stable identity and captured environment explicit"
-)]
-async fn drain_with_submission_id_and_environment(
-    client: &JobClient<'_>,
-    hosts: &[Host],
-    manifest: &Manifest,
-    planned: &[PlannedJob],
-    options: &DrainOptions,
-    observer: &dyn DrainObserver,
-    submission: DrainSubmission<'_>,
-    effective_environment: &crate::env::CapturedEnvironment,
-) -> Result<DrainReport, JobClientError> {
-    drain_with_clock_and_submission_id(
-        client,
-        hosts,
-        manifest,
-        planned,
+        prepared,
         options,
         observer,
-        Some(submission.id),
-        submission.created_at_ms,
+        submission_id,
+        created_at_ms,
         effective_environment,
-        None,
-        &std::time::Instant::now,
-    )
-    .await
+    );
+    Err(JobClientError::RunAuthorityRequired)
 }
 
-/// Runs a matrix drain with a durable member admission fence.
 #[allow(
     clippy::too_many_arguments,
-    reason = "the internal seam keeps the stable identity, captured environment, and admission fence explicit"
+    reason = "the recovery drain keeps its earlier observations and admission fence explicit"
 )]
-async fn drain_with_submission_id_and_environment_and_admission(
-    client: &JobClient<'_>,
-    hosts: &[Host],
-    manifest: &Manifest,
-    planned: &[PlannedJob],
-    options: &DrainOptions,
-    observer: &dyn DrainObserver,
-    submission: DrainSubmission<'_>,
-    effective_environment: &crate::env::CapturedEnvironment,
-    admission: &mut dyn MatrixAdmission,
-) -> Result<DrainReport, JobClientError> {
-    drain_with_clock_and_submission_id(
-        client,
-        hosts,
-        manifest,
-        planned,
-        options,
-        observer,
-        Some(submission.id),
-        submission.created_at_ms,
-        effective_environment,
-        Some(admission),
-        &std::time::Instant::now,
-    )
-    .await
-}
-
-/// Prepared-matrix wrapper for a drain that fences each member admission.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the prepared wrapper forwards the explicit stable identity and admission fence"
-)]
-async fn drain_prepared_with_submission_id_and_environment_and_admission(
+async fn drain_prepared_with_earlier(
     client: &JobClient<'_>,
     prepared: &Prepared,
     options: &SubmitOptions,
@@ -1663,35 +1977,38 @@ async fn drain_prepared_with_submission_id_and_environment_and_admission(
     submission_id: &str,
     created_at_ms: Option<u64>,
     effective_environment: &crate::env::CapturedEnvironment,
-    admission: &mut dyn MatrixAdmission,
+    admission: Option<&mut dyn MatrixAdmission>,
+    earlier: Vec<EarlierJob>,
+    observation_hosts: &[Host],
+    report_earlier: bool,
 ) -> Result<DrainReport, JobClientError> {
-    drain_with_submission_id_and_environment_and_admission(
+    drain_with_clock_and_submission_id(
         client,
         &prepared.hosts,
         &prepared.manifest,
         &prepared.planned,
         &drain_options(prepared, options),
         observer,
-        DrainSubmission {
-            id: submission_id,
-            created_at_ms,
-        },
+        Some(submission_id),
+        created_at_ms,
         effective_environment,
         admission,
+        earlier,
+        observation_hosts,
+        report_earlier,
+        &std::time::Instant::now,
     )
     .await
 }
 
-/// Claims, stores, prunes and drains — the whole of a submit past the plan.
+/// Legacy manifest-submit entrypoint retained as a fail-closed compatibility API.
 ///
-/// [`claim_store_and_prune`] then [`drain_prepared`], for the faces with
-/// nothing to do in between. I/O stays with the caller: the printing and the
-/// audit entry are the face's, because those are the parts that differ for a
-/// reason.
+/// Use [`submit_manifest_with_authority`] or
+/// [`submit_prepared_with_run_authority`] to place coordinated manifest work.
 ///
 /// # Errors
 ///
-/// As [`claim_store_and_prune`], plus a drain that could not start.
+/// Always returns [`SubmitError::RunCoordinationRequired`].
 pub async fn submit_manifest(
     client: &JobClient<'_>,
     prepared: &Prepared,
@@ -1744,43 +2061,8 @@ fn drain_options(prepared: &Prepared, options: &SubmitOptions) -> DrainOptions {
         sampler: options.sampler.clone(),
         host_sets: prepared.host_sets.clone(),
         capacity_refresh_interval: EXTERNAL_CAPACITY_REFRESH_INTERVAL,
+        run_id: options.run_id.clone(),
     }
-}
-
-/// Drops finished job directories older than the retention window.
-///
-/// The architecture says they are "garbage-collected on next contact", and a submit is the
-/// most natural contact there is: it is the moment this client is about to add
-/// to what the host is holding. Doing it here also means the cost is paid by
-/// the operation that creates the growth rather than by a poll that only
-/// wanted to read.
-///
-/// Returns the hosts whose prune failed. Never fails: a host that cannot be
-/// reached keeps its directories until it can be.
-async fn prune_finished_jobs(
-    client: &JobClient<'_>,
-    hosts: &[Host],
-    days: u32,
-    concurrency: usize,
-) -> Vec<PruneFailure> {
-    if days == 0 {
-        return Vec::new();
-    }
-    let mut probes = Vec::with_capacity(hosts.len());
-    for host in hosts {
-        probes.push(async move { client.prune(host, days).await });
-    }
-    let outcomes = crate::fanout::buffered(probes, concurrency.max(1)).await;
-    hosts
-        .iter()
-        .zip(outcomes)
-        .filter_map(|(host, outcome)| {
-            outcome.err().map(|error| PruneFailure {
-                host: host.name.clone(),
-                error: error.to_string(),
-            })
-        })
-        .collect()
 }
 
 /// Computes the immutable identity bound to an idempotency token.
@@ -1881,6 +2163,225 @@ fn gang_submission_members(plan: &crate::gang::GangPlan) -> Vec<crate::token::Su
             crate::token::SubmissionMember::new(format!("gang-rank:{}", rank.rank), rank.rank)
         })
         .collect()
+}
+
+/// Builds the immutable sidecar before any manifest store, hook, or launch.
+///
+/// The generated identity token for an untokened run exists only long enough
+/// to derive the namespace-scoped `TokenIdentity`; neither the raw value nor
+/// the environment values enter the run record.
+struct InitialRunIdentity<'a> {
+    run_id: crate::run::RunId,
+    fingerprint: &'a str,
+    created_at_ms: u64,
+}
+
+async fn initial_run_record(
+    client: &JobClient<'_>,
+    prepared: &PreparedSubmission,
+    options: &SubmitOptions,
+    authority: &crate::token::TokenAuthority,
+    inventory: &[Host],
+    identity: InitialRunIdentity<'_>,
+) -> Result<(crate::run::RunRecord, crate::token::TokenIdentity), SubmitError> {
+    let manifest = prepared.manifest();
+    let candidate_identities = capture_submission_host_identities(client, prepared.hosts()).await?;
+    let pin = client
+        .measure_run_authority_pin(Some(authority), inventory)
+        .await?;
+    let token = options.token.as_deref().filter(|token| !token.is_empty());
+    let private_token = token.map_or_else(
+        || format!("spacedeck-internal-run-{}", identity.run_id.as_str()),
+        str::to_owned,
+    );
+    let token_identity = authority
+        .token(&private_token)
+        .map_err(|error| SubmitError::Client(JobClientError::Authority(error)))?;
+    let members = match prepared {
+        PreparedSubmission::Matrix(matrix) => matrix_submission_members(&matrix.planned)?,
+        PreparedSubmission::Gang(gang) => gang_submission_members(&gang.plan),
+    };
+    let record = crate::run::RunRecord::new(
+        identity.run_id,
+        manifest.manifest.name.clone(),
+        prepared.kind(),
+        identity.fingerprint,
+        identity.created_at_ms,
+        submission_record_options(prepared.max_parallel(), manifest, options),
+        crate::jobs::run::run_snapshot_digest(prepared.text().as_bytes()),
+        pin,
+        candidate_identities,
+        members,
+        Some(token_identity.clone()),
+    )
+    .map_err(|error| {
+        SubmitError::Client(JobClientError::RunSidecarProtocol {
+            host: authority.locator.clone(),
+            message: error.to_string(),
+        })
+    })?;
+    Ok((record, token_identity))
+}
+
+async fn load_or_create_run_submission_record(
+    client: &JobClient<'_>,
+    run: &crate::run::RunRecord,
+    identity: &crate::token::TokenIdentity,
+    authority: &crate::token::TokenAuthority,
+    inventory: &[Host],
+) -> Result<(crate::token::SubmissionRecord, crate::token::TokenOwner), SubmitError> {
+    let owner = crate::token::TokenOwner::new_at(
+        run.run_id.as_str(),
+        Some(&run.fingerprint),
+        Some(run.created_at_ms),
+    )
+    .map_err(|error| SubmitError::Client(JobClientError::Authority(error)))?;
+    if let Some(record) = client
+        .read_submission_record_with_identity(authority, inventory, identity, &owner)
+        .await?
+    {
+        record.validate_coordinated().map_err(|error| {
+            JobClientError::SubmissionRecordProtocol {
+                host: authority.locator.clone(),
+                message: error.to_string(),
+            }
+        })?;
+        validate_submission_record(&SubmissionRecordValidation {
+            record: &record,
+            submission_id: run.run_id.as_str(),
+            manifest_id: &run.manifest_id,
+            kind: run.kind,
+            fingerprint: &run.fingerprint,
+            options: &run.options,
+            members: &run.members,
+            owner: &owner,
+        })?;
+        return Ok((record, owner));
+    }
+    let record = crate::token::SubmissionRecord::new_with_candidates_and_identities(
+        run.run_id.as_str(),
+        run.manifest_id.clone(),
+        run.kind,
+        run.fingerprint.clone(),
+        run.created_at_ms,
+        run.options.clone(),
+        run.candidates
+            .iter()
+            .map(|candidate| candidate.name.clone())
+            .collect(),
+        run.candidates.clone(),
+        run.members.clone(),
+    )
+    .map_err(|error| {
+        SubmitError::Client(JobClientError::SubmissionRecordProtocol {
+            host: authority.locator.clone(),
+            message: error.to_string(),
+        })
+    })?;
+    match client
+        .store_submission_record_with_identity(authority, inventory, identity, &owner, &record)
+        .await
+    {
+        Ok(()) => Ok((record, owner)),
+        Err(JobClientError::SubmissionRecordConflict { .. }) => {
+            let Some(existing) = client
+                .read_submission_record_with_identity(authority, inventory, identity, &owner)
+                .await?
+            else {
+                return Err(SubmitError::Client(
+                    JobClientError::SubmissionRecordProtocol {
+                        host: authority.locator.clone(),
+                        message: "submission record raced creation but could not be reread"
+                            .to_owned(),
+                    },
+                ));
+            };
+            existing.validate_coordinated().map_err(|error| {
+                JobClientError::SubmissionRecordProtocol {
+                    host: authority.locator.clone(),
+                    message: error.to_string(),
+                }
+            })?;
+            validate_submission_record(&SubmissionRecordValidation {
+                record: &existing,
+                submission_id: run.run_id.as_str(),
+                manifest_id: &run.manifest_id,
+                kind: run.kind,
+                fingerprint: &run.fingerprint,
+                options: &run.options,
+                members: &run.members,
+                owner: &owner,
+            })?;
+            Ok((existing, owner))
+        }
+        Err(error) => Err(SubmitError::Client(error)),
+    }
+}
+
+async fn validate_existing_coordinated_submission_record(
+    client: &JobClient<'_>,
+    run: &crate::run::RunRecord,
+    identity: &crate::token::TokenIdentity,
+    authority: &crate::token::TokenAuthority,
+    inventory: &[Host],
+) -> Result<(), SubmitError> {
+    let owner = crate::token::TokenOwner::new_at(
+        run.run_id.as_str(),
+        Some(&run.fingerprint),
+        Some(run.created_at_ms),
+    )
+    .map_err(|error| SubmitError::Client(JobClientError::Authority(error)))?;
+    let Some(record) = client
+        .read_submission_record_with_identity(authority, inventory, identity, &owner)
+        .await?
+    else {
+        return Ok(());
+    };
+    record.validate_coordinated().map_err(|error| {
+        SubmitError::Client(JobClientError::SubmissionRecordProtocol {
+            host: authority.locator.clone(),
+            message: error.to_string(),
+        })
+    })?;
+    if run.options.max_parallel > record.options.max_parallel {
+        return Err(SubmitError::RunCapIncrease {
+            run_id: run.run_id.clone(),
+            persisted: record.options.max_parallel,
+            requested: run.options.max_parallel,
+        });
+    }
+    let mut expected_options = run.options.clone();
+    // A lower retry cap is a per-call admission ceiling. The immutable
+    // SubmissionRecord retains the original cap and is checked against the
+    // actual run sidecar again after selection.
+    expected_options.max_parallel = record.options.max_parallel;
+    validate_submission_record(&SubmissionRecordValidation {
+        record: &record,
+        submission_id: run.run_id.as_str(),
+        manifest_id: &run.manifest_id,
+        kind: run.kind,
+        fingerprint: &run.fingerprint,
+        options: &expected_options,
+        members: &run.members,
+        owner: &owner,
+    })
+}
+
+async fn store_run_submission_progress(
+    client: &JobClient<'_>,
+    authority: &crate::token::TokenAuthority,
+    inventory: &[Host],
+    identity: &crate::token::TokenIdentity,
+    owner: &crate::token::TokenOwner,
+    expected: &crate::token::SubmissionRecord,
+    next: &crate::token::SubmissionRecord,
+) -> Result<(), SubmitError> {
+    client
+        .store_submission_record_cas_with_identity(
+            authority, inventory, identity, owner, expected, next,
+        )
+        .await?;
+    Ok(())
 }
 
 /// Captures the target identity behind every candidate before an authority
@@ -1996,127 +2497,6 @@ fn submission_local_identity(
     }))
 }
 
-/// A claimed token together with its complete durable submission record.
-struct DurableSubmission {
-    owner: crate::token::TokenOwner,
-    record: crate::token::SubmissionRecord,
-}
-
-/// Inputs for one authority-backed submission claim. Keeping these fields in
-/// one value prevents the claim helper's call order from becoming another
-/// recovery invariant.
-struct SubmissionClaimRequest<'a> {
-    authority: &'a crate::token::TokenAuthority,
-    inventory: &'a [Host],
-    token: &'a str,
-    manifest_id: &'a str,
-    kind: crate::manifest::ManifestKind,
-    fingerprint: &'a str,
-    options: crate::token::SubmissionOptions,
-    candidate_hosts: Vec<String>,
-    candidate_host_identities: Vec<crate::token::SubmissionCandidateHost>,
-    members: Vec<crate::token::SubmissionMember>,
-    submission_id: &'a str,
-}
-
-/// Claims a token and ensures that its complete submission record is durable
-/// before the caller is allowed to run a hook or launch a member.
-async fn claim_submission_record(
-    client: &JobClient<'_>,
-    request: SubmissionClaimRequest<'_>,
-) -> Result<DurableSubmission, SubmitError> {
-    let claim = client
-        .claim_token_with_authority(
-            request.authority,
-            request.inventory,
-            request.token,
-            request.submission_id,
-            request.fingerprint,
-        )
-        .await?;
-    match claim {
-        crate::token::AuthorityClaim::Won(owner) => {
-            let created_at_ms =
-                owner
-                    .created_at_ms
-                    .ok_or_else(|| SubmitError::TokenExecutionUnknown {
-                        token: request.token.to_owned(),
-                        owner: request.submission_id.to_owned(),
-                        detail: "the winning authority record has no creation time".to_owned(),
-                    })?;
-            let record = crate::token::SubmissionRecord::new_with_candidates_and_identities(
-                request.submission_id,
-                request.manifest_id,
-                request.kind,
-                request.fingerprint,
-                created_at_ms,
-                request.options,
-                request.candidate_hosts,
-                request.candidate_host_identities,
-                request.members,
-            )
-            .map_err(|error| {
-                SubmitError::Client(JobClientError::SubmissionRecordProtocol {
-                    host: request.authority.locator.clone(),
-                    message: error.to_string(),
-                })
-            })?;
-            client
-                .store_submission_record(
-                    request.authority,
-                    request.inventory,
-                    request.token,
-                    &owner,
-                    &record,
-                )
-                .await?;
-            Ok(DurableSubmission { owner, record })
-        }
-        crate::token::AuthorityClaim::Existing(owner) => {
-            let owner_display = owner_display(&owner)?;
-            let Some(record) = client
-                .read_submission_record(request.authority, request.inventory, request.token, &owner)
-                .await?
-            else {
-                return Err(SubmitError::TokenExecutionUnknown {
-                    token: request.token.to_owned(),
-                    owner: owner_display,
-                    detail: "the token owner exists but its durable submission record is absent"
-                        .to_owned(),
-                });
-            };
-            validate_submission_record(&SubmissionRecordValidation {
-                record: &record,
-                submission_id: request.submission_id,
-                manifest_id: request.manifest_id,
-                kind: request.kind,
-                fingerprint: request.fingerprint,
-                options: &request.options,
-                members: &request.members,
-                owner: &owner,
-            })?;
-            // Resolve and freshly compare the immutable original candidates
-            // before the caller can store a manifest, run a hook, or launch.
-            // This keeps retries safe when the current selection was narrowed
-            // or reordered, while still refusing a backend, endpoint,
-            // machine, root, or local identity change.
-            submission_candidate_hosts(client, &record, request.inventory).await?;
-            Ok(DurableSubmission { owner, record })
-        }
-        crate::token::AuthorityClaim::Pending | crate::token::AuthorityClaim::Absent => {
-            Err(SubmitError::TokenPending {
-                token: request.token.to_owned(),
-            })
-        }
-        crate::token::AuthorityClaim::Conflict { existing, .. } => {
-            Err(SubmitError::TokenConflict {
-                token: request.token.to_owned(),
-                owner: owner_display(&existing)?,
-            })
-        }
-    }
-}
-
 struct SubmissionRecordValidation<'a> {
     record: &'a crate::token::SubmissionRecord,
     submission_id: &'a str,
@@ -2131,14 +2511,13 @@ struct SubmissionRecordValidation<'a> {
 fn validate_submission_record(
     validation: &SubmissionRecordValidation<'_>,
 ) -> Result<(), SubmitError> {
-    validation
-        .record
-        .validate()
-        .map_err(|error| SubmitError::TokenExecutionUnknown {
+    validation.record.validate_coordinated().map_err(|error| {
+        SubmitError::TokenExecutionUnknown {
             token: validation.submission_id.to_owned(),
             owner: owner_display(validation.owner).unwrap_or_else(|_| "<invalid owner>".to_owned()),
             detail: error.to_string(),
-        })?;
+        }
+    })?;
     let owner_text = owner_display(validation.owner)?;
     if owner_text != validation.submission_id
         || validation.record.submission_id != validation.submission_id
@@ -2146,7 +2525,7 @@ fn validate_submission_record(
         || validation.record.kind != validation.kind
         || validation.record.fingerprint != validation.fingerprint
         || validation.record.options != *validation.options
-        || validation.record.member_ids != validation.members
+        || !coordinated_members_match(validation.members, &validation.record.member_ids)
         || validation.record.created_at_ms != validation.owner.created_at_ms.unwrap_or_default()
     {
         return Err(SubmitError::TokenExecutionUnknown {
@@ -2161,6 +2540,7 @@ fn validate_submission_record(
 /// Compares the complete candidate snapshot before any durable manifest or
 /// hook side effect. The optional local field preserves older SSH entries
 /// because both sides carry `None`; a local candidate must carry a value.
+#[cfg(test)]
 fn submission_candidate_identities_match(
     stored: &[crate::token::SubmissionCandidateHost],
     current: &[crate::token::SubmissionCandidateHost],
@@ -2263,23 +2643,9 @@ fn gang_from_token_admission(
     })
 }
 
-async fn store_submission_progress(
-    client: &JobClient<'_>,
-    authority: &crate::token::TokenAuthority,
-    inventory: &[Host],
-    token: &str,
-    owner: &crate::token::TokenOwner,
-    expected: &crate::token::SubmissionRecord,
-    record: &crate::token::SubmissionRecord,
-) -> Result<(), SubmitError> {
-    client
-        .store_submission_record_cas(authority, inventory, token, owner, expected, record)
-        .await
-        .map_err(SubmitError::Client)
-}
-
 /// Resolves the immutable candidate-host snapshot carried by a durable
 /// submission record.
+#[cfg(test)]
 async fn submission_candidate_hosts(
     client: &JobClient<'_>,
     record: &crate::token::SubmissionRecord,
@@ -2325,31 +2691,6 @@ async fn submission_candidate_hosts(
     Ok(hosts)
 }
 
-/// Restricts a retry to the current selection while retaining the immutable
-/// submission boundary as its upper bound.
-fn retry_submission_hosts(
-    record: &crate::token::SubmissionRecord,
-    original_hosts: Vec<Host>,
-    current_hosts: &[Host],
-    has_remaining: bool,
-) -> Result<Vec<Host>, SubmitError> {
-    let current_names: std::collections::BTreeSet<&str> = current_hosts
-        .iter()
-        .map(|host| host.name.as_str())
-        .collect();
-    let submission_hosts: Vec<Host> = original_hosts
-        .into_iter()
-        .filter(|host| current_names.contains(host.name.as_str()))
-        .collect();
-    if has_remaining && submission_hosts.is_empty() {
-        return Err(token_execution_unknown(
-            record,
-            "the current candidate set has no host in common with the immutable submission candidates",
-        ));
-    }
-    Ok(submission_hosts)
-}
-
 fn token_execution_unknown(
     record: &crate::token::SubmissionRecord,
     detail: impl Into<String>,
@@ -2361,97 +2702,238 @@ fn token_execution_unknown(
     }
 }
 
-type MatrixRetryPlan = (Vec<PlannedJob>, Vec<(usize, String)>);
-
-/// Applies the current selection to recovered matrix work.
-///
-/// A member that was already launched is absent from `planned` after target
-/// recovery and remains accounted for in `observed_members`. A member that has
-/// a durable pin but has not launched yet cannot be moved to satisfy a changed
-/// selection: if that pin is excluded, report it as unplaced and leave the
-/// durable record untouched. Unpinned members, and pins still inside the
-/// selection, remain in the drain queue.
-fn narrow_matrix_retry(
-    record: &crate::token::SubmissionRecord,
-    prepared: &Prepared,
-    planned: Vec<PlannedJob>,
-) -> Result<MatrixRetryPlan, SubmitError> {
-    let Some(admission) = &record.admission else {
-        return Ok((planned, Vec::new()));
+/// Confirms that every acknowledged rank in a partial coordinated retry is
+/// still attributable and live before another rank can be launched.
+async fn preflight_partial_gang_retry(
+    client: &JobClient<'_>,
+    hosts: &[Host],
+    run: &crate::run::RunRecord,
+    submission: &crate::token::SubmissionRecord,
+    admission: &crate::gang::Admission,
+    gang_id: &str,
+    run_id: &crate::run::RunId,
+) -> Result<(), SubmitError> {
+    let unknown = |detail: String| SubmitError::RunProgressUnknown {
+        run_id: run_id.clone(),
+        detail,
     };
+    let Some(ranks) = partial_gang_acknowledgements(run, submission, admission).map_err(unknown)?
+    else {
+        return Ok(());
+    };
+    let peers = pinned_gang_retry_peers(hosts, run, submission, admission, run_id, &ranks)
+        .map_err(unknown)?;
+    validate_gang_retry_metadata(client, run, run_id, gang_id, &peers)
+        .await
+        .map_err(unknown)?;
+    validate_gang_retry_liveness(client, run_id, &peers)
+        .await
+        .map_err(unknown)
+}
 
-    // An unlaunched durable member must still be present in the effective
-    // expansion. A missing member here is an identity mismatch, not proof
-    // that its work disappeared; preserve the existing unknown-execution
-    // refusal instead of making the retry look complete.
-    for member in &admission.members {
-        let launched = record
-            .progress
-            .launched_members
-            .iter()
-            .any(|id| id == &member.id);
-        if !launched
-            && !prepared
-                .planned
-                .iter()
-                .any(|job| format!("matrix:{}", job.index) == member.id)
-        {
-            return Err(token_execution_unknown(
-                record,
-                format!(
-                    "durable admission names unknown matrix member {:?}",
-                    member.id
-                ),
-            ));
+#[derive(Debug)]
+struct AcknowledgedGangPeer<'a> {
+    rank: u32,
+    job_id: JobId,
+    host: &'a Host,
+}
+
+fn partial_gang_acknowledgements(
+    run: &crate::run::RunRecord,
+    submission: &crate::token::SubmissionRecord,
+    admission: &crate::gang::Admission,
+) -> Result<Option<std::collections::BTreeSet<u32>>, String> {
+    let expected_world = u32::try_from(admission.assignments.len()).unwrap_or(u32::MAX);
+    if admission.world_size != expected_world {
+        return Err(format!(
+            "gang admission world size {} does not match {} ranks",
+            admission.world_size,
+            admission.assignments.len()
+        ));
+    }
+    if submission
+        .admission
+        .as_ref()
+        .is_none_or(|saved| saved.world_size != admission.world_size)
+    {
+        return Err("saved gang world size does not match its immutable admission".to_owned());
+    }
+    let mut acknowledged = std::collections::BTreeSet::new();
+    for permit in &run.permits {
+        if permit.state == crate::run::RunPermitState::Submitted {
+            let Some(rank) = permit
+                .member_id
+                .strip_prefix("gang-rank:")
+                .and_then(|rank| rank.parse::<u32>().ok())
+            else {
+                return Err(format!(
+                    "submitted permit has unknown gang member {:?}",
+                    permit.member_id
+                ));
+            };
+            acknowledged.insert(rank);
         }
     }
-
-    let mut remaining = Vec::with_capacity(planned.len());
-    let mut unplaced = Vec::new();
-    for job in planned {
-        let member_id = format!("matrix:{}", job.index);
-        if record
-            .progress
-            .launched_members
-            .iter()
-            .any(|member| member == &member_id)
-        {
-            continue;
-        }
-        let Some(member) = admission
-            .members
-            .iter()
-            .find(|member| member.id == member_id)
+    for id in &submission.progress.launched_members {
+        let Some(rank) = id
+            .strip_prefix("gang-rank:")
+            .and_then(|rank| rank.parse::<u32>().ok())
         else {
-            remaining.push(job);
-            continue;
+            return Err(format!("submission records unknown launched member {id:?}"));
         };
-        let Some(host) = member.host.as_deref() else {
-            return Err(token_execution_unknown(
-                record,
-                format!("matrix member {member_id:?} has no pinned host"),
+        acknowledged.insert(rank);
+    }
+    if let Some(rank) = acknowledged
+        .iter()
+        .find(|rank| !admission.assignments.iter().any(|item| item.rank == **rank))
+    {
+        return Err(format!("acknowledgement names unknown gang rank {rank}"));
+    }
+    if acknowledged.is_empty() || acknowledged.len() == admission.assignments.len() {
+        return Ok(None);
+    }
+    Ok(Some(acknowledged))
+}
+
+fn pinned_gang_retry_peers<'a>(
+    hosts: &'a [Host],
+    run: &crate::run::RunRecord,
+    submission: &crate::token::SubmissionRecord,
+    admission: &crate::gang::Admission,
+    run_id: &crate::run::RunId,
+    ranks: &std::collections::BTreeSet<u32>,
+) -> Result<Vec<AcknowledgedGangPeer<'a>>, String> {
+    let mut peers = Vec::new();
+    for rank in ranks {
+        let Some(assignment) = admission.assignments.iter().find(|item| item.rank == *rank) else {
+            return Err(format!("acknowledgement names unknown gang rank {rank}"));
+        };
+        let id = format!("gang-rank:{rank}");
+        let expected_job = crate::token::stable_job_id(run_id.as_str(), &id, run.created_at_ms);
+        let Some(permit) = run.permits.iter().find(|permit| permit.member_id == id) else {
+            return Err(format!(
+                "acknowledged rank {rank} has no retained run permit"
             ));
         };
-        let selected = prepared.host_sets.get(&job.on).is_some_and(|names| {
-            names.contains(host)
-                && prepared
-                    .hosts
-                    .iter()
-                    .any(|candidate| candidate.name == host)
+        if permit.state != crate::run::RunPermitState::Submitted
+            || permit.job_id != expected_job.to_string()
+            || permit.host != assignment.host
+        {
+            return Err(format!(
+                "acknowledged rank {rank} does not match its durable job and host pin"
+            ));
+        }
+        let Some(member) = submission
+            .admission
+            .as_ref()
+            .and_then(|saved| saved.members.iter().find(|item| item.id == id))
+        else {
+            return Err(format!(
+                "acknowledged rank {rank} is absent from saved admission"
+            ));
+        };
+        if member.host.as_deref() != Some(assignment.host.as_str()) {
+            return Err(format!(
+                "saved host pin for acknowledged rank {rank} changed"
+            ));
+        }
+        let Some(host) = hosts.iter().find(|host| host.name == assignment.host) else {
+            return Err(format!("pinned host {:?} is unavailable", assignment.host));
+        };
+        peers.push(AcknowledgedGangPeer {
+            rank: *rank,
+            job_id: expected_job,
+            host,
         });
-        if selected {
-            remaining.push(job);
-        } else {
-            unplaced.push((
-                job.index,
+    }
+    Ok(peers)
+}
+
+async fn validate_gang_retry_metadata(
+    client: &JobClient<'_>,
+    run: &crate::run::RunRecord,
+    run_id: &crate::run::RunId,
+    gang_id: &str,
+    peers: &[AcknowledgedGangPeer<'_>],
+) -> Result<(), String> {
+    for peer in peers {
+        let meta = client
+            .meta(peer.host, &peer.job_id)
+            .await
+            .map_err(|error| {
                 format!(
-                    "matrix member {:?} is durably pinned to {host:?}, outside the current host selection",
-                    member.id
-                ),
+                    "cannot read acknowledged rank {} metadata on {:?}: {error}",
+                    peer.rank, peer.host.name
+                )
+            })?;
+        if !meta.is_supported_version()
+            || meta.job_id.as_str() != peer.job_id.as_str()
+            || meta.run_id.as_ref() != Some(run_id)
+            || meta.manifest_id.as_deref() != Some(run.manifest_id.as_str())
+            || meta.gang_id.as_deref() != Some(gang_id)
+            || meta.rank != Some(peer.rank)
+            || meta.host != peer.host.name
+        {
+            return Err(format!(
+                "acknowledged rank {} metadata does not match its saved run, member, rank, or host",
+                peer.rank
             ));
         }
     }
-    Ok((remaining, unplaced))
+    Ok(())
+}
+
+async fn validate_gang_retry_liveness(
+    client: &JobClient<'_>,
+    run_id: &crate::run::RunId,
+    peers: &[AcknowledgedGangPeer<'_>],
+) -> Result<(), String> {
+    let mut by_host: BTreeMap<&str, (&Host, Vec<&AcknowledgedGangPeer<'_>>)> = BTreeMap::new();
+    for peer in peers {
+        by_host
+            .entry(&peer.host.name)
+            .or_insert_with(|| (peer.host, Vec::new()))
+            .1
+            .push(peer);
+    }
+    for (host_name, (host, expected)) in by_host {
+        let extra: Vec<JobId> = expected.iter().map(|peer| peer.job_id.clone()).collect();
+        let poll = client
+            .poll_scoped(host, &extra, crate::launch::PollScope::Active)
+            .await
+            .map_err(|error| format!("cannot poll acknowledged peers on {host_name:?}: {error}"))?;
+        for peer in expected {
+            let matches: Vec<_> = poll
+                .jobs
+                .iter()
+                .filter(|observation| observation.id.as_str() == peer.job_id.as_str())
+                .collect();
+            if matches.is_empty() {
+                return Err(format!(
+                    "acknowledged rank {} is missing from poll on {host_name:?}",
+                    peer.rank
+                ));
+            }
+            if matches.len() > 2
+                || matches.iter().any(|observation| {
+                    observation.run_id_error.is_some()
+                        || observation.run_id.as_ref() != Some(run_id)
+                        || observation.liveness_error.is_some()
+                        || match &observation.status {
+                            JobStatus::Running => !observation.group_alive,
+                            JobStatus::Launching => !observation.supervisor_alive,
+                            _ => true,
+                        }
+                })
+            {
+                return Err(format!(
+                    "acknowledged rank {} on {host_name:?} is terminal, diagnostic, mismatched, or not affirmatively live",
+                    peer.rank
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Refuses a pending or partially admitted gang retry whose durable rank pin
@@ -2514,131 +2996,109 @@ fn validate_gang_admission_selection(
     Ok(())
 }
 
-/// Removes matrix points whose stable target identity is already present.
-///
-/// The authority record is the durable source of member identity, while the
-/// target job directories are the execution evidence. Querying every selected
-/// host before a retry prevents a partial launch on one host from being
-/// repeated on another after placement or inventory order changes. A missing
-/// host answer is an error here: best-effort listing would turn a partition
-/// into permission to launch a second copy elsewhere.
-struct MatrixRecovery {
-    planned: Vec<PlannedJob>,
+#[cfg(test)]
+fn retry_submission_hosts(
+    record: &crate::token::SubmissionRecord,
     original_hosts: Vec<Host>,
-    observed_members: Vec<JobOutcome>,
+    current_hosts: &[Host],
+    has_remaining: bool,
+) -> Result<Vec<Host>, SubmitError> {
+    let current_names: std::collections::BTreeSet<&str> = current_hosts
+        .iter()
+        .map(|host| host.name.as_str())
+        .collect();
+    let submission_hosts: Vec<Host> = original_hosts
+        .into_iter()
+        .filter(|host| current_names.contains(host.name.as_str()))
+        .collect();
+    if has_remaining && submission_hosts.is_empty() {
+        return Err(token_execution_unknown(
+            record,
+            "the current candidate set has no host in common with the immutable submission candidates",
+        ));
+    }
+    Ok(submission_hosts)
 }
 
-#[allow(
-    clippy::too_many_lines,
-    reason = "durable matrix recovery validates target evidence before planning retries"
-)]
-async fn recoverable_matrix_planned(
-    client: &JobClient<'_>,
-    prepared: &Prepared,
-    inventory: &[Host],
+#[cfg(test)]
+type MatrixRetryPlan = (Vec<PlannedJob>, Vec<(usize, String)>);
+
+#[cfg(test)]
+fn narrow_matrix_retry(
     record: &crate::token::SubmissionRecord,
-) -> Result<MatrixRecovery, SubmitError> {
-    if record.candidate_hosts.is_empty() || record.candidate_host_identities.is_empty() {
-        return Err(SubmitError::TokenExecutionUnknown {
-            token: record.submission_id.clone(),
-            owner: record.submission_id.clone(),
-            detail: "durable submission record has no immutable candidate-host identity snapshot"
-                .to_owned(),
-        });
-    }
-    let recovery_hosts = submission_candidate_hosts(client, record, inventory).await?;
-    let jobs = client
-        .jobs_of_manifest_strict(&recovery_hosts, &prepared.manifest.manifest.name)
-        .await
-        .map_err(SubmitError::Client)?;
-    let observed: std::collections::BTreeSet<String> = jobs
-        .iter()
-        .map(|(_, meta, _)| meta.job_id.to_string())
-        .collect();
-    let stable_ids: std::collections::BTreeMap<&str, String> = record
-        .member_ids
-        .iter()
-        .map(|member| {
-            (
-                member.id.as_str(),
-                crate::token::stable_job_id(
-                    &record.submission_id,
-                    &member.id,
-                    record.created_at_ms,
-                )
-                .to_string(),
-            )
-        })
-        .collect();
-    for member in &record.progress.launched_members {
-        let Some(expected) = stable_ids.get(member.as_str()) else {
-            return Err(SubmitError::TokenExecutionUnknown {
-                token: record.submission_id.clone(),
-                owner: record.submission_id.clone(),
-                detail: format!("durable progress names unknown member {member:?}"),
-            });
-        };
-        if !observed.contains(expected) {
-            return Err(SubmitError::TokenExecutionUnknown {
-                token: record.submission_id.clone(),
-                owner: record.submission_id.clone(),
-                detail: format!(
-                    "durable progress says member {member:?} launched, but its target record was not found"
+    prepared: &Prepared,
+    planned: Vec<PlannedJob>,
+) -> Result<MatrixRetryPlan, SubmitError> {
+    let Some(admission) = &record.admission else {
+        return Ok((planned, Vec::new()));
+    };
+    for member in &admission.members {
+        let launched = record
+            .progress
+            .launched_members
+            .iter()
+            .any(|id| id == &member.id);
+        if !launched
+            && !prepared
+                .planned
+                .iter()
+                .any(|job| format!("matrix:{}", job.index) == member.id)
+        {
+            return Err(token_execution_unknown(
+                record,
+                format!(
+                    "durable admission names unknown matrix member {:?}",
+                    member.id
                 ),
-            });
+            ));
         }
     }
-    let observed_members = jobs
-        .iter()
-        .filter_map(|(host, meta, status)| {
-            stable_ids.iter().find_map(|(member, stable_id)| {
-                if stable_id != &meta.job_id.to_string() {
-                    return None;
-                }
-                let index = member
-                    .strip_prefix("matrix:")
-                    .and_then(|index| index.parse::<usize>().ok())?;
-                let slots = prepared
-                    .planned
+    let mut remaining = Vec::with_capacity(planned.len());
+    let mut unplaced = Vec::new();
+    for job in planned {
+        let member_id = format!("matrix:{}", job.index);
+        if record
+            .progress
+            .launched_members
+            .iter()
+            .any(|member| member == &member_id)
+        {
+            continue;
+        }
+        let Some(member) = admission
+            .members
+            .iter()
+            .find(|member| member.id == member_id)
+        else {
+            remaining.push(job);
+            continue;
+        };
+        let Some(host) = member.host.as_deref() else {
+            return Err(token_execution_unknown(
+                record,
+                format!("matrix member {member_id:?} has no pinned host"),
+            ));
+        };
+        let selected = prepared.host_sets.get(&job.on).is_some_and(|names| {
+            names.contains(host)
+                && prepared
+                    .hosts
                     .iter()
-                    .find(|job| job.index == index)
-                    .map_or_else(
-                        || u32::try_from(meta.slots.len()).unwrap_or(u32::MAX),
-                        |job| job.slots,
-                    );
-                Some(JobOutcome {
-                    index,
-                    id: meta.job_id.clone(),
-                    host: host.clone(),
-                    tag: meta.tag.clone(),
-                    status: status.clone(),
-                    slots,
-                    placed_at_unix_ms: meta
-                        .job_id
-                        .submitted_at_ms()
-                        .unwrap_or(record.created_at_ms),
-                })
-            })
-        })
-        .collect::<Vec<_>>();
-    let mut observed_members = observed_members;
-    observed_members.sort_by_key(|outcome| outcome.index);
-    let planned = prepared
-        .planned
-        .iter()
-        .filter(|job| {
-            let member = format!("matrix:{}", job.index);
-            stable_ids
-                .get(member.as_str())
-                .is_none_or(|id| !observed.contains(id))
-        })
-        .cloned()
-        .collect();
-    Ok(MatrixRecovery {
-        planned,
-        original_hosts: recovery_hosts,
-        observed_members,
-    })
+                    .any(|candidate| candidate.name == host)
+        });
+        if selected {
+            remaining.push(job);
+        } else {
+            unplaced.push((
+                job.index,
+                format!(
+                    "matrix member {:?} is durably pinned to {host:?}, outside the current host selection",
+                    member.id
+                ),
+            ));
+        }
+    }
+    Ok((remaining, unplaced))
 }
 
 /// Classifies a failed manifest publication without changing the claim that
@@ -2651,6 +3111,7 @@ async fn recoverable_matrix_planned(
 /// lost. Those outcomes are deliberately surfaced as indeterminate so a
 /// caller cannot retry by claiming a new home or launch around the missing
 /// response.
+#[cfg(test)]
 fn manifest_store_error(host: &Host, manifest_id: &str, source: JobClientError) -> SubmitError {
     if manifest_store_is_indeterminate(&source) {
         SubmitError::ManifestStoreIndeterminate {
@@ -2669,6 +3130,7 @@ fn manifest_store_error(host: &Host, manifest_id: &str, source: JobClientError) 
 
 /// Whether the target may have published the manifest before its answer was
 /// lost.
+#[cfg(test)]
 fn manifest_store_is_indeterminate(error: &JobClientError) -> bool {
     match error {
         JobClientError::Transport(crate::transport::TransportError::TimedOut { .. }) => true,
@@ -2685,25 +3147,17 @@ fn manifest_store_is_indeterminate(error: &JobClientError) -> bool {
     }
 }
 
-/// Claims and stores a gang, then runs `before_launch` before admission and
-/// rank launch.
-///
-/// The callback is deliberately inside this seam. A caller that runs a
-/// `sync_before` hook before calling the scheduler can perform the side effect
-/// before the durable token/manifest phase, and a caller that runs it after the
-/// scheduler can race the first rank. This ordering also means a replay that
-/// has an execution proof returns before the callback, while a claim with no
-/// proof remains an explicit reconciliation error rather than repeating the
-/// side effect.
-///
-/// The callback's error is retained as a [`SubmitError::PreLaunchHook`]
-/// boundary by the caller, so the claim is not released or silently retried.
+/// Legacy gang placement is intentionally closed until the strict run
+/// coordinator owns rank permits and the immutable snapshot.
 ///
 /// # Errors
 ///
-/// Returns [`SubmitError`] when claiming, storing, the hook, admission, or
-/// launching fails.
-#[allow(clippy::too_many_lines)]
+/// Returns [`SubmitError::RunCoordinationRequired`] until coordinated gang
+/// placement is available through the run authority.
+#[expect(
+    clippy::unused_async,
+    reason = "preserve the public async signature while fencing legacy gang placement"
+)]
 pub async fn submit_gang_with_hook<F, Fut>(
     client: &JobClient<'_>,
     prepared: &PreparedGang,
@@ -2715,335 +3169,18 @@ pub async fn submit_gang_with_hook<F, Fut>(
 ) -> Result<SubmittedSubmission, SubmitError>
 where
     F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Result<(), SubmitError>>,
+    Fut: Future<Output = Result<(), SubmitError>>,
 {
-    let name = prepared.manifest.manifest.name.clone();
-    let token = options.token.as_ref().filter(|token| !token.is_empty());
-    // Capture before claim, hook, and admission. Every rank gets this exact
-    // snapshot, including the distinction between unset and empty values.
-    let effective_environment = crate::env::CapturedEnvironment::capture(&options.env_passthrough);
-    let fingerprint = effective_submission_fingerprint(
-        &prepared.manifest,
-        options,
-        crate::manifest::ManifestKind::Gang,
-        &effective_environment,
-    )?;
-    let submission_id = submission_identity(
-        &name,
-        crate::manifest::ManifestKind::Gang,
-        token.map(String::as_str).unwrap_or_default(),
-        &fingerprint,
-    );
-    if token.is_some() && authority.is_none() {
-        return Err(SubmitError::Client(JobClientError::TokenAuthorityRequired));
-    }
-    let mut submission_created_at_ms = None;
-    let mut submission_owner = None;
-    let mut submission_record = None;
-    if let (Some(token), Some(authority)) = (token, authority) {
-        let candidate_host_identities =
-            capture_submission_host_identities(client, &prepared.hosts).await?;
-        let durable = claim_submission_record(
-            client,
-            SubmissionClaimRequest {
-                authority,
-                inventory,
-                token,
-                manifest_id: &name,
-                kind: crate::manifest::ManifestKind::Gang,
-                fingerprint: &fingerprint,
-                options: submission_record_options(
-                    prepared.max_parallel,
-                    &prepared.manifest,
-                    options,
-                ),
-                candidate_hosts: prepared
-                    .hosts
-                    .iter()
-                    .map(|host| host.name.clone())
-                    .collect(),
-                candidate_host_identities,
-                members: gang_submission_members(&prepared.plan),
-                submission_id: &submission_id,
-            },
-        )
-        .await?;
-        if durable.record.is_completed() {
-            return Ok(SubmittedSubmission::AlreadyDone {
-                owner: owner_display(&durable.owner)?,
-            });
-        }
-        submission_created_at_ms = Some(durable.record.created_at_ms);
-        submission_owner = Some(durable.owner);
-        submission_record = Some(durable.record);
-    }
-
-    // A retry may arrive with a reordered, narrowed, or expanded candidate
-    // set. Once a token record exists, its original candidates are the only
-    // safe recovery boundary; using the current placement set could admit a
-    // second gang on a host that was never queried by the first attempt.
-    let submission_hosts = if let Some(record) = submission_record.as_ref() {
-        submission_candidate_hosts(client, record, inventory).await?
-    } else {
-        prepared.hosts.clone()
-    };
-    if let Some(record) = submission_record.as_ref() {
-        validate_gang_admission_selection(record, prepared)?;
-    }
-    let selected_names: std::collections::BTreeSet<&str> = prepared
-        .hosts
-        .iter()
-        .map(|host| host.name.as_str())
-        .collect();
-    let submission_hosts: Vec<Host> = submission_hosts
-        .into_iter()
-        .filter(|host| selected_names.contains(host.name.as_str()))
-        .collect();
-
-    // The token authority, when configured, is also the only stable manifest
-    // home. An untokened legacy call retains the old hash-derived home solely
-    // for compatibility with existing resume records. Both are mandatory
-    // before a gang rank is launched.
-    let stored_on = if let Some(authority) = authority {
-        let authority_host = authority
-            .host(inventory)
-            .map_err(|error| SubmitError::Client(JobClientError::Authority(error)))?;
-        client
-            .store_manifest(authority_host, &name, &prepared.text)
-            .await
-            .map_err(|source| manifest_store_error(authority_host, &name, source))?;
-        Some(authority_host.name.clone())
-    } else if let Some(home) = crate::token::home(&name, &prepared.hosts) {
-        client
-            .store_manifest(home, &name, &prepared.text)
-            .await
-            .map_err(|source| manifest_store_error(home, &name, source))?;
-        Some(home.name.clone())
-    } else {
-        None
-    };
-    let prune_failed = prune_finished_jobs(
+    let _ = (
         client,
-        &prepared.hosts,
-        options.retention_days,
-        options.concurrency,
-    )
-    .await;
-
-    // Claim and manifest publication are durable before any caller-owned
-    // side-effect runs. A failed hook leaves the claim in place and returns an
-    // explicit reconciliation error; a retry therefore cannot repeat the hook
-    // merely because no rank reached the target.
-    if let (Some(token), Some(authority), Some(owner), Some(record)) = (
-        token,
+        prepared,
+        options,
         authority,
-        submission_owner.as_ref(),
-        submission_record.as_mut(),
-    ) {
-        match record.progress.hook {
-            crate::token::SubmissionHookPhase::Pending => {
-                let expected = record.clone();
-                record.mark_hook_running().map_err(|error| {
-                    SubmitError::Client(JobClientError::SubmissionRecordProtocol {
-                        host: authority.locator.clone(),
-                        message: error.to_string(),
-                    })
-                })?;
-                store_submission_progress(
-                    client, authority, inventory, token, owner, &expected, record,
-                )
-                .await?;
-                before_launch().await?;
-                let expected = record.clone();
-                record.mark_hook_completed().map_err(|error| {
-                    SubmitError::Client(JobClientError::SubmissionRecordProtocol {
-                        host: authority.locator.clone(),
-                        message: error.to_string(),
-                    })
-                })?;
-                store_submission_progress(
-                    client, authority, inventory, token, owner, &expected, record,
-                )
-                .await?;
-            }
-            crate::token::SubmissionHookPhase::Running => {
-                return Err(SubmitError::TokenExecutionUnknown {
-                    token: token.to_owned(),
-                    owner: owner_display(owner)?,
-                    detail: "the durable record says the pre-launch hook started but its completion is unknown"
-                        .to_owned(),
-                });
-            }
-            crate::token::SubmissionHookPhase::Completed => {}
-        }
-    } else {
-        before_launch().await?;
-    }
-
-    let admission = if let Some(record) = submission_record.as_ref() {
-        if let Some(token_admission) = record.admission.as_ref() {
-            gang_from_token_admission(token_admission).map_err(|detail| {
-                SubmitError::TokenExecutionUnknown {
-                    token: token.map_or("", String::as_str).to_owned(),
-                    owner: submission_owner
-                        .as_ref()
-                        .map(|owner| owner_display(owner).unwrap_or_default())
-                        .unwrap_or_default(),
-                    detail,
-                }
-            })?
-        } else {
-            let candidates: Vec<(Host, u32)> = read_capacity(client, &submission_hosts)
-                .await
-                .into_iter()
-                .map(|candidate| (candidate.host.clone(), candidate.free))
-                .collect();
-            let constrained = |expression: &str, host: &Host| {
-                prepared
-                    .host_sets
-                    .get(expression)
-                    .is_some_and(|names| names.contains(&host.name))
-            };
-            let mut limits = prepared.limits.clone();
-            if let Some(max_tenants) = options.max_tenants {
-                limits.max_tenants = limits.max_tenants.min(max_tenants);
-            }
-            prepared
-                .plan
-                .admit_with_limits(
-                    &candidates,
-                    &constrained,
-                    &limits,
-                    Some(prepared.max_parallel),
-                )
-                .map_err(|error| SubmitError::GangAdmission(error.to_string()))?
-        }
-    } else {
-        let candidates: Vec<(Host, u32)> = read_capacity(client, &submission_hosts)
-            .await
-            .into_iter()
-            .map(|candidate| (candidate.host.clone(), candidate.free))
-            .collect();
-        let constrained = |expression: &str, host: &Host| {
-            prepared
-                .host_sets
-                .get(expression)
-                .is_some_and(|names| names.contains(&host.name))
-        };
-        let mut limits = prepared.limits.clone();
-        if let Some(max_tenants) = options.max_tenants {
-            limits.max_tenants = limits.max_tenants.min(max_tenants);
-        }
-        prepared
-            .plan
-            .admit_with_limits(
-                &candidates,
-                &constrained,
-                &limits,
-                Some(prepared.max_parallel),
-            )
-            .map_err(|error| SubmitError::GangAdmission(error.to_string()))?
-    };
-    if let (Some(token), Some(authority), Some(owner), Some(record)) = (
-        token,
-        authority,
-        submission_owner.as_ref(),
-        submission_record.as_mut(),
-    ) && record.admission.is_none()
-    {
-        let token_admission = token_admission_from_gang(&admission)?;
-        let expected = record.clone();
-        record.mark_launch_ready(token_admission).map_err(|error| {
-            SubmitError::Client(JobClientError::SubmissionRecordProtocol {
-                host: authority.locator.clone(),
-                message: error.to_string(),
-            })
-        })?;
-        store_submission_progress(
-            client, authority, inventory, token, owner, &expected, record,
-        )
-        .await?;
-    }
-    let launch_options = crate::jobs::GangLaunchOptions {
-        log_cap_bytes: prepared
-            .manifest
-            .manifest
-            .log_cap_bytes
-            .unwrap_or(crate::launch::DEFAULT_LOG_CAP_BYTES),
-        allow_degraded: options.allow_degraded,
-        env_passthrough: options.env_passthrough.clone(),
-        max_tenants: options.max_tenants,
-    };
-    let launched = if let Some(created_at_ms) = submission_created_at_ms {
-        client
-            .launch_gang_with_submission_id_at_and_environment(
-                &submission_hosts,
-                &prepared.plan,
-                &admission,
-                &name,
-                &submission_id,
-                created_at_ms,
-                &launch_options,
-                &effective_environment,
-            )
-            .await?
-    } else {
-        client
-            .launch_gang_with_submission_id_and_environment(
-                &submission_hosts,
-                &prepared.plan,
-                &admission,
-                &name,
-                &submission_id,
-                &launch_options,
-                &effective_environment,
-            )
-            .await?
-    };
-    for (rank, host, id) in &launched {
-        let slots = admission
-            .assignments
-            .iter()
-            .find(|assignment| assignment.rank == *rank)
-            .map_or(0, |assignment| assignment.slots);
-        observer.placed(&JobOutcome {
-            index: *rank as usize,
-            id: id.clone(),
-            host: host.clone(),
-            tag: None,
-            status: JobStatus::Launching,
-            slots,
-            placed_at_unix_ms: crate::ring::now_unix_ms(),
-        });
-    }
-    if let (Some(token), Some(authority), Some(owner), Some(record)) = (
-        token,
-        authority,
-        submission_owner.as_ref(),
-        submission_record.as_mut(),
-    ) {
-        let expected = record.clone();
-        for (rank, _, _) in &launched {
-            record
-                .mark_member_launched(&format!("gang-rank:{rank}"))
-                .map_err(|error| {
-                    SubmitError::Client(JobClientError::SubmissionRecordProtocol {
-                        host: authority.locator.clone(),
-                        message: error.to_string(),
-                    })
-                })?;
-        }
-        store_submission_progress(
-            client, authority, inventory, token, owner, &expected, record,
-        )
-        .await?;
-    }
-    Ok(SubmittedSubmission::Gang(Box::new(GangSubmitReport {
-        admission,
-        launched,
-        prune_failed,
-        stored_on,
-    })))
+        inventory,
+        observer,
+        before_launch,
+    );
+    Err(SubmitError::RunCoordinationRequired)
 }
 
 /// A stored manifest, the jobs already on the fleet, and what is left to place.
@@ -3065,6 +3202,9 @@ pub struct Resumption {
     pub remaining: Vec<PlannedJob>,
     /// The candidate pool for what remains.
     pub hosts: Vec<Host>,
+    /// The complete host set used to read earlier jobs, before placement
+    /// narrowing. These hosts are observation-only during resume.
+    pub observation_hosts: Vec<Host>,
     /// Per-job confinement, as at submit.
     pub host_sets: BTreeMap<String, std::collections::BTreeSet<String>>,
     /// Jobs in flight at once, capped as at submit.
@@ -3083,6 +3223,43 @@ pub struct Resumption {
 /// Errors from finding a manifest to resume.
 #[derive(Debug, thiserror::Error)]
 pub enum ResumeError {
+    /// Name lookup found more than one coordinated run.
+    #[error(
+        "manifest {name:?} has multiple coordinated runs; select one with --run-id: {run_ids:?}"
+    )]
+    AmbiguousRuns {
+        /// Manifest name.
+        name: String,
+        /// Selectable durable run identities.
+        run_ids: Vec<crate::run::RunId>,
+    },
+    /// An explicit run selector did not match the authority catalog.
+    #[error("coordinated run {run_id:?} for manifest {name:?} does not exist")]
+    UnknownRun {
+        /// Manifest name.
+        name: String,
+        /// Requested durable run identity.
+        run_id: crate::run::RunId,
+    },
+    /// A legacy name-path manifest has no coordinated authority record and
+    /// cannot authorize new placement.
+    #[error("manifest {name:?} has no coordinated run record; legacy state is inspection-only")]
+    LegacyPlacementRefused {
+        /// Manifest name.
+        name: String,
+    },
+    /// The caller tried to increase an immutable run cap.
+    #[error(
+        "coordinated run {run_id:?} has immutable max_parallel {persisted}; requested {requested}"
+    )]
+    RunCapIncrease {
+        /// Selected run identity.
+        run_id: crate::run::RunId,
+        /// Persisted run cap.
+        persisted: usize,
+        /// Requested cap.
+        requested: usize,
+    },
     /// No host matching the expression holds this manifest.
     #[error("no stored manifest {name:?} on any host")]
     NotStored {
@@ -3124,12 +3301,14 @@ pub enum ResumeError {
     Client(#[from] JobClientError),
     /// Some host could not be read, so what is left to place is not known.
     ///
-    /// A resume reads the retained jobs completely or refuses: a matrix
-    /// point still running on a host that did not answer would otherwise be
-    /// placed again beside itself, and a stored manifest not found while a
-    /// host did not answer may well be on that host. Narrowing the host set to
-    /// leave out a machine known to be gone is the operator's explicit choice,
-    /// and the hosts it leaves out are named in
+    /// A legacy resume reads the retained jobs completely or refuses:
+    /// a matrix point still running on a host that did not answer would
+    /// otherwise be placed again beside itself, and a stored manifest not
+    /// found while a host did not answer may well be on that host. Coordinated
+    /// resumes load the immutable snapshot from authority, but an unreachable
+    /// job host still leaves target state uncertain and its run permits held.
+    /// Narrowing the host set to leave out a machine known to be gone is the
+    /// operator's explicit choice, and the hosts it leaves out are named in
     /// [`Resumption::unread_excluded`]; there is no flag that makes the
     /// omission silent.
     ///
@@ -3274,6 +3453,597 @@ impl ResumeError {
     }
 }
 
+/// Selects exactly one coordinated run from the configured authority.
+///
+/// Explicit IDs are matched only against that manifest's bounded authority
+/// catalog. Name-only lookup succeeds only when exactly one coordinated run
+/// exists; legacy manifests never authorize placement here.
+///
+/// # Errors
+///
+/// Returns [`ResumeError::UnknownRun`] for an absent explicit selector,
+/// [`ResumeError::AmbiguousRuns`] for multiple name matches, and a typed
+/// authority/client error when the sidecar, snapshot or pin cannot be trusted.
+pub async fn select_coordinated_run(
+    client: &JobClient<'_>,
+    authority: &crate::token::TokenAuthority,
+    inventory: &[Host],
+    manifest_id: &str,
+    run_id: Option<&crate::run::RunId>,
+) -> Result<SelectedCoordinatedRun, ResumeError> {
+    let pin = client
+        .measure_run_authority_pin(Some(authority), inventory)
+        .await?;
+    let records = client
+        .list_runs_with_authority(Some(authority), inventory, manifest_id)
+        .await?;
+    let run_ids = records.iter().map(|record| record.run_id.clone()).collect();
+    let selected = if let Some(run_id) = run_id {
+        records
+            .iter()
+            .find(|record| &record.run_id == run_id)
+            .ok_or_else(|| ResumeError::UnknownRun {
+                name: manifest_id.to_owned(),
+                run_id: run_id.clone(),
+            })?
+            .run_id
+            .clone()
+    } else {
+        match records.as_slice() {
+            [] => {
+                return Err(ResumeError::LegacyPlacementRefused {
+                    name: manifest_id.to_owned(),
+                });
+            }
+            [record] => record.run_id.clone(),
+            many => {
+                return Err(ResumeError::AmbiguousRuns {
+                    name: manifest_id.to_owned(),
+                    run_ids: many.iter().map(|record| record.run_id.clone()).collect(),
+                });
+            }
+        }
+    };
+    let selected_run_id = selected;
+    let selected = client
+        .read_run_with_authority(Some(authority), inventory, manifest_id, &selected_run_id)
+        .await?;
+    selected
+        .record
+        .validate()
+        .map_err(|error| ResumeError::Stored {
+            host: authority.locator.clone(),
+            detail: error.to_string(),
+        })?;
+    if selected.record.authority != pin {
+        return Err(ResumeError::Stored {
+            host: authority.locator.clone(),
+            detail: "the run authority pin changed since the run was created".to_owned(),
+        });
+    }
+    if selected.record.manifest_id != manifest_id
+        || selected.record.run_id != selected_run_id
+        || crate::jobs::run::run_snapshot_digest(&selected.snapshot)
+            != selected.record.snapshot_digest
+    {
+        return Err(ResumeError::Stored {
+            host: authority.locator.clone(),
+            detail: "the selected run identity or immutable snapshot does not match its sidecar"
+                .to_owned(),
+        });
+    }
+    Ok(SelectedCoordinatedRun {
+        record: selected.record,
+        snapshot: selected.snapshot,
+        run_ids,
+    })
+}
+
+/// Discovers remaining matrix work from one selected run's immutable snapshot.
+///
+/// The run catalog selects lineage before target jobs are read. Target records
+/// are then restricted to `run_id`, so an identical manifest name and axes in
+/// a separate run cannot satisfy or suppress this run's members.
+///
+/// # Errors
+///
+/// Returns [`ResumeError`] when authority selection, snapshot validation,
+/// candidate identity checks, or target observation fails.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "coordinated discovery validates authority, immutable candidates, and exact run jobs"
+)]
+pub async fn find_coordinated_resumption(
+    client: &JobClient<'_>,
+    authority: &crate::token::TokenAuthority,
+    inventory: &[Host],
+    manifest_id: &str,
+    run_id: Option<&crate::run::RunId>,
+    max_parallel: Option<usize>,
+    limits: &crate::inventory::Limits,
+    hosts_for: &(dyn Fn(&str) -> Result<Vec<Host>, String> + Sync),
+    concurrency: usize,
+    narrowing: Option<&str>,
+) -> Result<CoordinatedResumption, ResumeError> {
+    let requested_run_id = run_id.cloned();
+    let narrowed = narrowing
+        .map(|expression| {
+            hosts_for(expression).map(|hosts| hosts.into_iter().map(|host| host.name).collect())
+        })
+        .transpose()
+        .map_err(ResumeError::Hosts)?;
+    let selected =
+        select_coordinated_run(client, authority, inventory, manifest_id, run_id).await?;
+    let run_id = selected.record.run_id.clone();
+    let catalog_run_ids = selected.run_ids.clone();
+    if selected.record.kind != crate::manifest::ManifestKind::Matrix {
+        return Err(ResumeError::Stored {
+            host: authority.locator.clone(),
+            detail: "selected run is a gang; matrix resume cannot place it".to_owned(),
+        });
+    }
+    let caller_cap = max_parallel.unwrap_or(selected.record.options.max_parallel);
+    if caller_cap > selected.record.options.max_parallel {
+        return Err(ResumeError::RunCapIncrease {
+            run_id,
+            persisted: selected.record.options.max_parallel,
+            requested: caller_cap,
+        });
+    }
+
+    let original_hosts =
+        selected_run_candidates(client, inventory, &selected.record, narrowed.as_ref()).await?;
+    let authority_host = authority
+        .host(inventory)
+        .map_err(JobClientError::Authority)?;
+    let mut search_hosts = original_hosts.clone();
+    if !search_hosts
+        .iter()
+        .any(|host| host.name == authority_host.name)
+    {
+        search_hosts.push(authority_host.clone());
+    }
+    let text = std::str::from_utf8(&selected.snapshot).map_err(|error| ResumeError::Stored {
+        host: authority.locator.clone(),
+        detail: format!("the immutable run snapshot is not UTF-8 TOML: {error}"),
+    })?;
+    let mut inner = find_resumption_from_snapshot(
+        client,
+        &search_hosts,
+        manifest_id,
+        authority.locator.clone(),
+        text.to_owned(),
+        Some(caller_cap),
+        limits,
+        hosts_for,
+        concurrency,
+        narrowed,
+        narrowing,
+        Some(&run_id),
+    )
+    .await?;
+    inner.observation_hosts = search_hosts;
+    inner.max_parallel = caller_cap.min(inner.max_parallel).max(1);
+
+    validate_run_target_evidence(&selected.record, &inner.existing)?;
+    let completed_or_present: std::collections::BTreeSet<String> = selected
+        .record
+        .permits
+        .iter()
+        .filter(|permit| permit.state != crate::run::RunPermitState::Reserved)
+        .map(|permit| permit.member_id.clone())
+        .collect();
+    inner
+        .remaining
+        .retain(|job| !completed_or_present.contains(&format!("matrix:{}", job.index)));
+    Ok(CoordinatedResumption {
+        run_id,
+        requested_run_id,
+        run_ids: catalog_run_ids,
+        record: selected.record,
+        inner,
+    })
+}
+
+async fn selected_run_candidates(
+    client: &JobClient<'_>,
+    inventory: &[Host],
+    record: &crate::run::RunRecord,
+    narrowed: Option<&std::collections::BTreeSet<String>>,
+) -> Result<Vec<Host>, ResumeError> {
+    let hosts = record
+        .candidates
+        .iter()
+        .map(|candidate| {
+            inventory
+                .iter()
+                .find(|host| host.name == candidate.name)
+                .cloned()
+                .ok_or_else(|| ResumeError::Stored {
+                    host: record.authority.locator.clone(),
+                    detail: format!(
+                        "original candidate host {:?} is absent from the complete inventory",
+                        candidate.name
+                    ),
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    for (host, expected) in hosts.iter().zip(&record.candidates) {
+        let current = capture_submission_host_identities(client, std::slice::from_ref(host)).await;
+        match current {
+            Ok(current) if current.first() == Some(expected) => {}
+            Ok(_) => {
+                return Err(ResumeError::Stored {
+                    host: record.authority.locator.clone(),
+                    detail: format!(
+                        "original candidate alias {:?} now resolves to a different target identity",
+                        host.name
+                    ),
+                });
+            }
+            Err(error) if narrowed.is_some_and(|names| !names.contains(&host.name)) => {
+                // The design permits an explicitly excluded, unreachable host to
+                // remain in the observation set. Keep its immutable identity
+                // and pin; it cannot be selected or authorize a replacement.
+                let _ = error;
+            }
+            Err(error) => {
+                return Err(match error {
+                    SubmitError::Client(error) => ResumeError::Client(error),
+                    other => ResumeError::Stored {
+                        host: record.authority.locator.clone(),
+                        detail: other.to_string(),
+                    },
+                });
+            }
+        }
+    }
+    Ok(hosts)
+}
+
+#[expect(
+    clippy::result_large_err,
+    reason = "preserve the public ResumeError layout while retaining typed coordinated evidence failures"
+)]
+fn validate_run_target_evidence(
+    record: &crate::run::RunRecord,
+    existing: &[(String, crate::job::JobMeta, JobStatus)],
+) -> Result<(), ResumeError> {
+    for (host, meta, _) in existing {
+        let Some(run_id) = meta.run_id.as_ref() else {
+            continue;
+        };
+        if run_id != &record.run_id {
+            continue;
+        }
+        let member = record.members.iter().find(|member| {
+            crate::token::stable_job_id(record.run_id.as_str(), &member.id, record.created_at_ms)
+                == meta.job_id
+        });
+        let Some(member) = member else {
+            return Err(ResumeError::Stored {
+                host: host.clone(),
+                detail: format!(
+                    "target job {} carries run {} but does not match a stable run member ID",
+                    meta.job_id,
+                    record.run_id.as_str()
+                ),
+            });
+        };
+        let Some(permit) = record
+            .permits
+            .iter()
+            .find(|permit| permit.member_id == member.id)
+        else {
+            return Err(ResumeError::Stored {
+                host: host.clone(),
+                detail: format!(
+                    "target job {} exists without its durable run permit",
+                    meta.job_id
+                ),
+            });
+        };
+        if permit.host != *host || permit.job_id != meta.job_id.to_string() {
+            return Err(ResumeError::Stored {
+                host: host.clone(),
+                detail: format!(
+                    "target job {} does not match its run permit pin",
+                    meta.job_id
+                ),
+            });
+        }
+    }
+    for permit in record
+        .permits
+        .iter()
+        .filter(|permit| permit.state == crate::run::RunPermitState::Submitted)
+    {
+        if !existing
+            .iter()
+            .any(|(host, meta, _)| host == &permit.host && meta.job_id.to_string() == permit.job_id)
+        {
+            return Err(ResumeError::Stored {
+                host: permit.host.clone(),
+                detail: format!(
+                    "submitted run member {:?} has no attributable target record",
+                    permit.member_id
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn exclude_reserved_pins_outside_selection(
+    remaining: &[PlannedJob],
+    host_sets: &BTreeMap<String, std::collections::BTreeSet<String>>,
+    existing: &[(String, crate::job::JobMeta, JobStatus)],
+    run: &crate::run::RunRecord,
+) -> (Vec<PlannedJob>, Vec<(usize, String)>) {
+    let mut excluded = Vec::new();
+    let remaining = remaining
+        .iter()
+        .filter_map(|job| {
+            let member_id = format!("matrix:{}", job.index);
+            let Some(permit) = run.permits.iter().find(|permit| {
+                permit.member_id == member_id
+                    && permit.state == crate::run::RunPermitState::Reserved
+            }) else {
+                return Some(job.clone());
+            };
+            if host_sets
+                .get(&job.on)
+                .is_none_or(|hosts| hosts.contains(&permit.host))
+            {
+                return Some(job.clone());
+            }
+            let target_record_exists = existing.iter().any(|(observed_host, meta, _)| {
+                observed_host == &permit.host
+                    && meta.host == permit.host
+                    && meta.job_id.as_str() == permit.job_id
+                    && meta.manifest_id.as_deref() == Some(run.manifest_id.as_str())
+                    && meta.run_id.as_ref() == Some(&run.run_id)
+                    && meta.is_supported_version()
+            });
+            if target_record_exists {
+                return Some(job.clone());
+            }
+            excluded.push((
+                job.index,
+                format!(
+                    "matrix member {:?} is durably pinned to {:?}, outside the current host selection",
+                    permit.member_id, permit.host
+                ),
+            ));
+            None
+        })
+        .collect();
+    (remaining, excluded)
+}
+
+/// Revalidates and drains one selected matrix run.
+///
+/// The selector, authority pin, immutable snapshot, target run IDs and member
+/// permits are reread before placement. The selected caller cap may be lower
+/// than the persisted run cap but cannot be raised here.
+///
+/// # Errors
+///
+/// Returns [`CoordinatedResumeError`] when approval identity changed, authority
+/// reconciliation fails, or the coordinated drain cannot continue.
+pub async fn resume_coordinated_manifest(
+    client: &JobClient<'_>,
+    coordinated: &CoordinatedResumption,
+    options: &SubmitOptions,
+    authority: &crate::token::TokenAuthority,
+    inventory: &[Host],
+    observer: &dyn DrainObserver,
+) -> Result<CoordinatedDrainReport, CoordinatedResumeError> {
+    let fresh =
+        revalidate_coordinated_selection(client, coordinated, options, authority, inventory)
+            .await?;
+    let (mut run, submission_identity, submission_owner, mut submission) =
+        coordinated_resume_submission_progress(client, authority, inventory, fresh.record).await?;
+    reconcile_submission_progress_from_run(
+        client,
+        authority,
+        inventory,
+        &mut run,
+        &mut submission,
+        &submission_identity,
+        &submission_owner,
+    )
+    .await?;
+    let resumption = fresh.inner;
+    let (remaining, excluded_reserved_pins) = exclude_reserved_pins_outside_selection(
+        &resumption.remaining,
+        &resumption.host_sets,
+        &resumption.existing,
+        &run,
+    );
+    let prepared = Prepared {
+        manifest: resumption.manifest.clone(),
+        planned: remaining,
+        hosts: resumption.hosts.clone(),
+        host_sets: resumption.host_sets.clone(),
+        expression: resumption.manifest.manifest.on.clone(),
+        max_parallel: resumption.max_parallel,
+        text: String::new(),
+    };
+    let mut run_options = options.clone();
+    run_options.run_id = Some(coordinated.run_id.clone());
+    let effective_environment = crate::env::CapturedEnvironment::capture(&options.env_passthrough);
+    let created_at_ms = run.created_at_ms;
+    let earlier = resumption_prior_jobs(&resumption, Some(&run));
+    let mut admission = RunMatrixAdmission {
+        client,
+        authority,
+        inventory,
+        record: &mut run,
+        submission: Some(&mut submission),
+        submission_identity: Some(&submission_identity),
+        submission_owner: Some(&submission_owner),
+        caller_cap: resumption.max_parallel,
+    };
+    reconcile_reserved_submission_progress(&mut admission, &resumption.existing).await?;
+    let mut report = drain_prepared_with_earlier(
+        client,
+        &prepared,
+        &run_options,
+        observer,
+        coordinated.run_id.as_str(),
+        Some(created_at_ms),
+        &effective_environment,
+        Some(&mut admission),
+        earlier,
+        &resumption.observation_hosts,
+        false,
+    )
+    .await?;
+    report.unplaced.extend(excluded_reserved_pins);
+    Ok(CoordinatedDrainReport {
+        run_id: coordinated.run_id.clone(),
+        report,
+    })
+}
+
+async fn coordinated_resume_submission_progress(
+    client: &JobClient<'_>,
+    authority: &crate::token::TokenAuthority,
+    inventory: &[Host],
+    run: crate::run::RunRecord,
+) -> Result<
+    (
+        crate::run::RunRecord,
+        crate::token::TokenIdentity,
+        crate::token::TokenOwner,
+        crate::token::SubmissionRecord,
+    ),
+    CoordinatedResumeError,
+> {
+    let submission_identity =
+        run.token_identity
+            .clone()
+            .ok_or_else(|| CoordinatedResumeError::Identity {
+                manifest_id: run.manifest_id.clone(),
+                run_id: run.run_id.clone(),
+                detail: "the coordinated run has no durable submission identity".to_owned(),
+            })?;
+    let submission_owner = crate::token::TokenOwner::new_at(
+        run.run_id.as_str(),
+        Some(&run.fingerprint),
+        Some(run.created_at_ms),
+    )
+    .map_err(|error| CoordinatedResumeError::Client(JobClientError::Authority(error)))?;
+    let submission = client
+        .read_submission_record_with_identity(
+            authority,
+            inventory,
+            &submission_identity,
+            &submission_owner,
+        )
+        .await?
+        .ok_or_else(|| CoordinatedResumeError::Identity {
+            manifest_id: run.manifest_id.clone(),
+            run_id: run.run_id.clone(),
+            detail: "the coordinated run has no durable submission progress record".to_owned(),
+        })?;
+    validate_submission_record(&SubmissionRecordValidation {
+        record: &submission,
+        submission_id: run.run_id.as_str(),
+        manifest_id: &run.manifest_id,
+        kind: run.kind,
+        fingerprint: &run.fingerprint,
+        options: &run.options,
+        members: &run.members,
+        owner: &submission_owner,
+    })
+    .map_err(|error| CoordinatedResumeError::Identity {
+        manifest_id: run.manifest_id.clone(),
+        run_id: run.run_id.clone(),
+        detail: error.to_string(),
+    })?;
+    if submission.progress.hook != crate::token::SubmissionHookPhase::Completed {
+        return Err(CoordinatedResumeError::Identity {
+            manifest_id: run.manifest_id.clone(),
+            run_id: run.run_id.clone(),
+            detail: "the durable pre-launch hook is not complete; resume cannot launch this run"
+                .to_owned(),
+        });
+    }
+    Ok((run, submission_identity, submission_owner, submission))
+}
+
+async fn revalidate_coordinated_selection(
+    client: &JobClient<'_>,
+    coordinated: &CoordinatedResumption,
+    options: &SubmitOptions,
+    authority: &crate::token::TokenAuthority,
+    inventory: &[Host],
+) -> Result<CoordinatedResumption, CoordinatedResumeError> {
+    if options.run_id != coordinated.requested_run_id {
+        return Err(CoordinatedResumeError::Identity {
+            manifest_id: coordinated.record.manifest_id.clone(),
+            run_id: coordinated.run_id.clone(),
+            detail: "the requested run selector changed after approval".to_owned(),
+        });
+    }
+    let resolve = |expression: &str| -> Result<Vec<Host>, String> {
+        if expression == coordinated.inner.manifest.manifest.on {
+            return Ok(coordinated.inner.hosts.clone());
+        }
+        let names =
+            coordinated.inner.host_sets.get(expression).ok_or_else(|| {
+                format!("host expression {expression:?} was not in the selected run")
+            })?;
+        Ok(inventory
+            .iter()
+            .filter(|host| names.contains(&host.name))
+            .cloned()
+            .collect())
+    };
+    let caller_cap = coordinated.inner.max_parallel;
+    let fresh = find_coordinated_resumption(
+        client,
+        authority,
+        inventory,
+        &coordinated.record.manifest_id,
+        coordinated.requested_run_id.as_ref(),
+        Some(caller_cap),
+        &crate::inventory::Limits::default(),
+        &resolve,
+        options.concurrency,
+        Some(&coordinated.inner.manifest.manifest.on),
+    )
+    .await
+    .map_err(|error| match error {
+        ResumeError::Client(error) => CoordinatedResumeError::Client(error),
+        ResumeError::RunCapIncrease {
+            run_id,
+            persisted,
+            requested,
+        } => CoordinatedResumeError::CapIncrease {
+            run_id,
+            persisted,
+            requested,
+        },
+        other => CoordinatedResumeError::Identity {
+            manifest_id: coordinated.record.manifest_id.clone(),
+            run_id: coordinated.run_id.clone(),
+            detail: other.to_string(),
+        },
+    })?;
+    if fresh.run_ids != coordinated.run_ids {
+        return Err(CoordinatedResumeError::Identity {
+            manifest_id: coordinated.record.manifest_id.clone(),
+            run_id: coordinated.run_id.clone(),
+            detail: "the coordinated run catalog changed after approval".to_owned(),
+        });
+    }
+    Ok(fresh)
+}
+
 /// Finds a stored manifest and works out what a resume would still place.
 ///
 /// The counterpart of [`prepare_submit`]: everything up to the point where a
@@ -3364,6 +4134,42 @@ pub async fn find_resumption(
             );
         }
     };
+    find_resumption_from_snapshot(
+        client,
+        search_hosts,
+        manifest_id,
+        found_on,
+        text,
+        max_parallel,
+        limits,
+        hosts_for,
+        concurrency,
+        narrowed,
+        narrowing,
+        None,
+    )
+    .await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "resume discovery reads, validates, and narrows one durable recovery snapshot"
+)]
+async fn find_resumption_from_snapshot(
+    client: &JobClient<'_>,
+    search_hosts: &[Host],
+    manifest_id: &str,
+    found_on: String,
+    text: String,
+    max_parallel: Option<usize>,
+    limits: &crate::inventory::Limits,
+    hosts_for: &(dyn Fn(&str) -> Result<Vec<Host>, String> + Sync),
+    concurrency: usize,
+    narrowed: Option<std::collections::BTreeSet<String>>,
+    narrowing: Option<&str>,
+    coordinated_run_id: Option<&crate::run::RunId>,
+) -> Result<Resumption, ResumeError> {
     let stored = |detail: String| ResumeError::Stored {
         host: found_on.clone(),
         detail,
@@ -3413,6 +4219,10 @@ pub async fn find_resumption(
     let mut read = client
         .jobs_of_manifest_counted(&read_hosts, manifest_id, concurrency.max(1))
         .await;
+    if let Some(run_id) = coordinated_run_id {
+        read.jobs
+            .retain(|(_, meta, _)| meta.run_id.as_ref() == Some(run_id));
+    }
     let mut unread_excluded = Vec::new();
     if let Some(narrowed) = &narrowed {
         read.unreachable.retain(|(host, _)| {
@@ -3451,6 +4261,7 @@ pub async fn find_resumption(
         liveness_errors,
         remaining,
         hosts: candidates,
+        observation_hosts: read_hosts,
         host_sets,
         unread_excluded,
     })
@@ -3478,60 +4289,68 @@ fn narrow_placement(
     None
 }
 
-/// Places what a resume found left to do.
+/// Legacy manifest-resume entrypoint retained as a fail-closed compatibility API.
 ///
-/// No prune and no token: a resume is picking up a queue somebody else's submit
-/// already tidied and already claimed.
+/// Use [`resume_coordinated_manifest`] to resume work from a selected run.
 ///
 /// # Errors
 ///
-/// [`JobClientError`] for a drain that could not start.
+/// Always returns [`JobClientError::RunAuthorityRequired`].
 pub async fn resume_manifest(
     client: &JobClient<'_>,
     resumption: &Resumption,
     options: &SubmitOptions,
     observer: &dyn DrainObserver,
 ) -> Result<DrainReport, JobClientError> {
-    let prepared = Prepared {
-        manifest: resumption.manifest.clone(),
-        planned: resumption.remaining.clone(),
-        hosts: resumption.hosts.clone(),
-        host_sets: resumption.host_sets.clone(),
-        expression: resumption.manifest.manifest.on.clone(),
-        max_parallel: resumption.max_parallel,
-        text: String::new(),
-    };
-    // Capture passthrough values once for the whole recovery operation. The
-    // same snapshot determines the retry identity and every job request; a
-    // client environment change between those steps must not fork recovery.
-    let effective_environment = crate::env::CapturedEnvironment::capture(&options.env_passthrough);
-    let fingerprint = effective_submission_fingerprint(
-        &resumption.manifest,
-        options,
-        crate::manifest::ManifestKind::Matrix,
-        &effective_environment,
-    )
-    .unwrap_or_else(|_| resumption.manifest.manifest.name.clone());
-    let submission_id = submission_identity(
-        &resumption.manifest.manifest.name,
-        crate::manifest::ManifestKind::Matrix,
-        options.token.as_deref().unwrap_or_default(),
-        &fingerprint,
-    );
-    drain_with_submission_id_and_environment(
-        client,
-        &resumption.hosts,
-        &resumption.manifest,
-        &resumption.remaining,
-        &drain_options(&prepared, options),
-        observer,
-        DrainSubmission {
-            id: &submission_id,
-            created_at_ms: None,
-        },
-        &effective_environment,
-    )
-    .await
+    let _ = (client, resumption, options, observer);
+    return Err(JobClientError::RunAuthorityRequired);
+    #[allow(unreachable_code)]
+    {
+        let prepared = Prepared {
+            manifest: resumption.manifest.clone(),
+            planned: resumption.remaining.clone(),
+            hosts: resumption.hosts.clone(),
+            host_sets: resumption.host_sets.clone(),
+            expression: resumption.manifest.manifest.on.clone(),
+            max_parallel: resumption.max_parallel,
+            text: String::new(),
+        };
+        // Capture passthrough values once for the whole recovery operation. The
+        // same snapshot determines the retry identity and every job request; a
+        // client environment change between those steps must not fork recovery.
+        let effective_environment =
+            crate::env::CapturedEnvironment::capture(&options.env_passthrough);
+        let fingerprint = effective_submission_fingerprint(
+            &resumption.manifest,
+            options,
+            crate::manifest::ManifestKind::Matrix,
+            &effective_environment,
+        )
+        .unwrap_or_else(|_| resumption.manifest.manifest.name.clone());
+        let submission_id = submission_identity(
+            &resumption.manifest.manifest.name,
+            crate::manifest::ManifestKind::Matrix,
+            options.token.as_deref().unwrap_or_default(),
+            &fingerprint,
+        );
+        drain_with_clock_and_submission_id(
+            client,
+            &resumption.hosts,
+            &resumption.manifest,
+            &resumption.remaining,
+            &drain_options(&prepared, options),
+            observer,
+            Some(&submission_id),
+            None,
+            &effective_environment,
+            None,
+            resumption_prior_jobs(resumption, None),
+            &resumption.observation_hosts,
+            false,
+            &std::time::Instant::now,
+        )
+        .await
+    }
 }
 
 /// The planned jobs a resume still has to place.
@@ -3743,9 +4562,134 @@ impl DrainObserver for SilentObserver {}
 struct DrainState<'a> {
     queue: Vec<&'a PlannedJob>,
     in_flight: BTreeMap<JobId, JobOutcome>,
+    earlier: BTreeMap<(String, JobId), EarlierJob>,
+    terminal_holds: BTreeMap<JobId, JobOutcome>,
+    observation_hosts: Vec<Host>,
+    coordinated_admission: bool,
+    report_earlier: bool,
+    unavailable_observation_rounds: u32,
     cursor: usize,
     placements: usize,
     report: DrainReport,
+}
+
+#[derive(Debug, Clone)]
+struct EarlierJob {
+    outcome: JobOutcome,
+    liveness_uncertain: bool,
+}
+
+impl EarlierJob {
+    fn holds_capacity(&self) -> bool {
+        self.outcome.status.holds_slots() || self.liveness_uncertain
+    }
+
+    fn needs_observation(&self) -> bool {
+        self.holds_capacity() && (self.liveness_uncertain || !self.outcome.status.is_terminal())
+    }
+
+    fn update_observation(&mut self, observation: Option<(JobStatus, bool)>) -> EarlierUpdate {
+        let Some((status, liveness_uncertain)) = observation else {
+            return EarlierUpdate {
+                released: false,
+                unavailable: true,
+            };
+        };
+        let had_capacity = self.holds_capacity();
+        if !liveness_uncertain {
+            self.outcome.status = status;
+        }
+        self.liveness_uncertain = liveness_uncertain;
+        EarlierUpdate {
+            released: had_capacity && !self.holds_capacity(),
+            unavailable: liveness_uncertain,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EarlierUpdate {
+    released: bool,
+    unavailable: bool,
+}
+
+fn resumption_prior_jobs(
+    resumption: &Resumption,
+    coordinated_run: Option<&crate::run::RunRecord>,
+) -> Vec<EarlierJob> {
+    resumption
+        .existing
+        .iter()
+        .map(|(host, meta, status)| {
+            let planned = resumption
+                .planned
+                .iter()
+                .find(|job| axes_key(&job.axes) == axes_key(&meta.axes));
+            EarlierJob {
+                outcome: JobOutcome {
+                    index: planned.map_or(usize::MAX, |job| job.index),
+                    id: meta.job_id.clone(),
+                    host: host.clone(),
+                    tag: meta.tag.clone(),
+                    status: status.clone(),
+                    slots: planned.map_or_else(
+                        || u32::try_from(meta.slots.len()).unwrap_or(u32::MAX),
+                        |job| job.slots,
+                    ),
+                    placed_at_unix_ms: meta.job_id.submitted_at_ms().unwrap_or_default(),
+                },
+                liveness_uncertain: resumption
+                    .liveness_errors
+                    .contains_key(&(host.clone(), meta.job_id.clone()))
+                    || coordinated_run.is_some_and(|run| {
+                        run.permits.iter().any(|permit| {
+                            permit.job_id == meta.job_id.as_str()
+                                && permit.state != crate::run::RunPermitState::Released
+                        })
+                    }),
+            }
+        })
+        .collect()
+}
+
+fn append_earlier_report(report: &mut DrainReport, earlier: impl IntoIterator<Item = EarlierJob>) {
+    let mut earlier = earlier
+        .into_iter()
+        .map(|job| job.outcome)
+        .collect::<Vec<_>>();
+    earlier.sort_by_key(|outcome| outcome.index);
+    for outcome in earlier {
+        if outcome.status.is_terminal() {
+            report.finished.push(outcome);
+        } else {
+            report.running.push(outcome);
+        }
+    }
+}
+
+impl DrainState<'_> {
+    fn capacity_used(&self) -> usize {
+        self.in_flight.len()
+            + self.terminal_holds.len()
+            + self
+                .earlier
+                .values()
+                .filter(|job| job.holds_capacity())
+                .count()
+    }
+
+    fn has_earlier_observation_work(&self) -> bool {
+        (self.coordinated_admission || !self.queue.is_empty())
+            && self.earlier.values().any(EarlierJob::needs_observation)
+    }
+
+    fn has_static_capacity_hold(&self) -> bool {
+        !self.terminal_holds.is_empty()
+            || self
+                .earlier
+                .values()
+                .any(|job| job.holds_capacity() && !job.needs_observation())
+    }
 }
 
 /// A durable matrix admission fence used by authority-backed drains.
@@ -3760,60 +4704,722 @@ trait MatrixAdmission: Send {
     fn admit<'a>(
         &'a mut self,
         member_id: &str,
+        job_id: &str,
         host: &str,
-    ) -> Pin<Box<dyn Future<Output = Result<(), JobClientError>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<bool, JobClientError>> + Send + 'a>>;
+
+    fn submitted<'a>(
+        &'a mut self,
+        _member_id: &str,
+        _job_id: &str,
+        _host: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), JobClientError>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn observed<'a>(
+        &'a mut self,
+        _host: &'a str,
+        _boot_id: &'a str,
+        _observation: &'a crate::job::JobObservation,
+    ) -> Pin<Box<dyn Future<Output = Result<(), JobClientError>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
-struct DurableMatrixAdmission<'client, 'transport, 'record> {
+struct RunMatrixAdmission<'client, 'transport, 'record> {
     client: &'client JobClient<'transport>,
     authority: &'client crate::token::TokenAuthority,
     inventory: &'client [Host],
-    token: &'client str,
-    owner: &'client crate::token::TokenOwner,
-    record: &'record mut crate::token::SubmissionRecord,
+    record: &'record mut crate::run::RunRecord,
+    submission: Option<&'record mut crate::token::SubmissionRecord>,
+    submission_identity: Option<&'record crate::token::TokenIdentity>,
+    submission_owner: Option<&'record crate::token::TokenOwner>,
+    caller_cap: usize,
 }
 
-impl MatrixAdmission for DurableMatrixAdmission<'_, '_, '_> {
-    fn pinned_host(&self, member_id: &str) -> Option<String> {
-        self.record.admission.as_ref().and_then(|admission| {
-            admission
-                .members
-                .iter()
-                .find(|member| member.id == member_id)
-                .and_then(|member| member.host.clone())
+struct RunGangAcknowledgementSink<'sink, 'client, 'transport, 'record> {
+    run_admission: &'sink mut RunMatrixAdmission<'client, 'transport, 'record>,
+    client: &'sink JobClient<'transport>,
+    authority: &'sink crate::token::TokenAuthority,
+    inventory: &'sink [Host],
+    identity: &'sink crate::token::TokenIdentity,
+    owner: &'sink crate::token::TokenOwner,
+    submission: &'sink mut crate::token::SubmissionRecord,
+    expected_submission: crate::token::SubmissionRecord,
+    observer: &'sink dyn DrainObserver,
+    admission: &'sink crate::gang::Admission,
+    run_id: &'sink crate::run::RunId,
+}
+
+impl GangAcknowledgementSink for RunGangAcknowledgementSink<'_, '_, '_, '_> {
+    fn acknowledged(
+        &mut self,
+        acknowledgement: GangRankAcknowledgement,
+    ) -> crate::transport::BoxFuture<'_, Result<(), JobClientError>> {
+        Box::pin(async move {
+            let member_id = format!("gang-rank:{}", acknowledgement.rank);
+            if let Err(source) = self
+                .run_admission
+                .submitted(
+                    &member_id,
+                    acknowledgement.job_id.as_str(),
+                    &acknowledgement.host,
+                )
+                .await
+            {
+                return Err(JobClientError::AcknowledgedRunProgress {
+                    run_id: self.run_id.clone(),
+                    member_id,
+                    job_id: acknowledgement.job_id.to_string(),
+                    host: acknowledgement.host,
+                    source: Box::new(source),
+                });
+            }
+
+            if acknowledgement.origin == SubmitOrigin::Created {
+                let slots = self
+                    .admission
+                    .assignments
+                    .iter()
+                    .find(|assignment| assignment.rank == acknowledgement.rank)
+                    .map_or(0, |assignment| assignment.slots);
+                self.observer.placed(&JobOutcome {
+                    index: acknowledgement.rank as usize,
+                    id: acknowledgement.job_id.clone(),
+                    host: acknowledgement.host.clone(),
+                    tag: None,
+                    status: JobStatus::Launching,
+                    slots,
+                    placed_at_unix_ms: crate::ring::now_unix_ms(),
+                });
+            }
+
+            if let Err(error) = self.submission.mark_member_launched(&member_id) {
+                return Err(JobClientError::AcknowledgedRunProgress {
+                    run_id: self.run_id.clone(),
+                    member_id,
+                    job_id: acknowledgement.job_id.to_string(),
+                    host: acknowledgement.host,
+                    source: Box::new(JobClientError::SubmissionRecordProtocol {
+                        host: self.authority.locator.clone(),
+                        message: error.to_string(),
+                    }),
+                });
+            }
+            if let Err(error) = store_run_submission_progress(
+                self.client,
+                self.authority,
+                self.inventory,
+                self.identity,
+                self.owner,
+                &self.expected_submission,
+                self.submission,
+            )
+            .await
+            {
+                let source = match error {
+                    SubmitError::Client(source) => source,
+                    other => JobClientError::SubmissionRecordProtocol {
+                        host: self.authority.locator.clone(),
+                        message: other.to_string(),
+                    },
+                };
+                return Err(JobClientError::AcknowledgedRunProgress {
+                    run_id: self.run_id.clone(),
+                    member_id,
+                    job_id: acknowledgement.job_id.to_string(),
+                    host: acknowledgement.host,
+                    source: Box::new(source),
+                });
+            }
+            self.expected_submission.clone_from(self.submission);
+            Ok(())
         })
+    }
+}
+
+fn run_reservation_matches_candidate(
+    result: &crate::run::RunReserveResult,
+    candidate: &str,
+) -> bool {
+    match result {
+        crate::run::RunReserveResult::Acquired { permit }
+        | crate::run::RunReserveResult::ExistingIdentical { permit } => {
+            permit.host == candidate && permit.state != crate::run::RunPermitState::Released
+        }
+        crate::run::RunReserveResult::Full { .. } | crate::run::RunReserveResult::Conflict => false,
+    }
+}
+
+impl RunMatrixAdmission<'_, '_, '_> {
+    async fn persist_submission_admission(
+        &mut self,
+        member_id: &str,
+        host: &str,
+    ) -> Result<(), JobClientError> {
+        let (Some(submission), Some(identity), Some(owner)) = (
+            self.submission.as_deref_mut(),
+            self.submission_identity,
+            self.submission_owner,
+        ) else {
+            return Ok(());
+        };
+        let candidate_hosts = self
+            .record
+            .candidates
+            .iter()
+            .map(|candidate| candidate.name.clone())
+            .collect::<Vec<_>>();
+        for _ in 0..5 {
+            let expected = submission.clone();
+            let mut next = expected.clone();
+            next.mark_member_admitted(member_id, host, &candidate_hosts)
+                .map_err(|error| JobClientError::SubmissionRecordProtocol {
+                    host: self.authority.locator.clone(),
+                    message: error.to_string(),
+                })?;
+            if next == expected {
+                return Ok(());
+            }
+            match self
+                .client
+                .store_submission_record_cas_with_identity(
+                    self.authority,
+                    self.inventory,
+                    identity,
+                    owner,
+                    &expected,
+                    &next,
+                )
+                .await
+            {
+                Ok(()) => {
+                    *submission = next;
+                    return Ok(());
+                }
+                Err(JobClientError::SubmissionRecordConflict { .. }) => {
+                    let fresh = self
+                        .client
+                        .read_submission_record_with_identity(
+                            self.authority,
+                            self.inventory,
+                            identity,
+                            owner,
+                        )
+                        .await?
+                        .ok_or_else(|| JobClientError::SubmissionRecordProtocol {
+                            host: self.authority.locator.clone(),
+                            message: "submission record disappeared during admission CAS"
+                                .to_owned(),
+                        })?;
+                    validate_submission_record(&SubmissionRecordValidation {
+                        record: &fresh,
+                        submission_id: &self.record.run_id.to_string(),
+                        manifest_id: &self.record.manifest_id,
+                        kind: self.record.kind,
+                        fingerprint: &self.record.fingerprint,
+                        options: &self.record.options,
+                        members: &self.record.members,
+                        owner,
+                    })
+                    .map_err(|error| {
+                        JobClientError::SubmissionRecordProtocol {
+                            host: self.authority.locator.clone(),
+                            message: error.to_string(),
+                        }
+                    })?;
+                    *submission = fresh;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(JobClientError::SubmissionRecordUnavailable {
+            host: self.authority.locator.clone(),
+            message: "submission admission CAS kept conflicting after five rereads".to_owned(),
+        })
+    }
+
+    async fn persist_submission_launch(&mut self, member_id: &str) -> Result<(), JobClientError> {
+        let (Some(submission), Some(identity), Some(owner)) = (
+            self.submission.as_deref_mut(),
+            self.submission_identity,
+            self.submission_owner,
+        ) else {
+            return Ok(());
+        };
+        for _ in 0..5 {
+            let expected = submission.clone();
+            let mut next = expected.clone();
+            next.mark_member_launched(member_id).map_err(|error| {
+                JobClientError::SubmissionRecordProtocol {
+                    host: self.authority.locator.clone(),
+                    message: error.to_string(),
+                }
+            })?;
+            if next == expected {
+                return Ok(());
+            }
+            match self
+                .client
+                .store_submission_record_cas_with_identity(
+                    self.authority,
+                    self.inventory,
+                    identity,
+                    owner,
+                    &expected,
+                    &next,
+                )
+                .await
+            {
+                Ok(()) => {
+                    *submission = next;
+                    return Ok(());
+                }
+                Err(JobClientError::SubmissionRecordConflict { .. }) => {
+                    let fresh = self
+                        .client
+                        .read_submission_record_with_identity(
+                            self.authority,
+                            self.inventory,
+                            identity,
+                            owner,
+                        )
+                        .await?
+                        .ok_or_else(|| JobClientError::SubmissionRecordProtocol {
+                            host: self.authority.locator.clone(),
+                            message: "submission record disappeared during launch CAS".to_owned(),
+                        })?;
+                    validate_submission_record(&SubmissionRecordValidation {
+                        record: &fresh,
+                        submission_id: &self.record.run_id.to_string(),
+                        manifest_id: &self.record.manifest_id,
+                        kind: self.record.kind,
+                        fingerprint: &self.record.fingerprint,
+                        options: &self.record.options,
+                        members: &self.record.members,
+                        owner,
+                    })
+                    .map_err(|error| {
+                        JobClientError::SubmissionRecordProtocol {
+                            host: self.authority.locator.clone(),
+                            message: error.to_string(),
+                        }
+                    })?;
+                    *submission = fresh;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(JobClientError::SubmissionRecordUnavailable {
+            host: self.authority.locator.clone(),
+            message: "submission launch CAS kept conflicting after five rereads".to_owned(),
+        })
+    }
+
+    async fn reserve_gang(
+        &mut self,
+        reservations: &[(String, String, String)],
+    ) -> Result<bool, JobClientError> {
+        for _ in 0..5 {
+            let expected = self.record.clone();
+            let mut next = expected.clone();
+            for (member_id, job_id, host) in reservations {
+                let result = next
+                    .reserve_member(member_id, job_id, host, self.caller_cap)
+                    .map_err(|error| JobClientError::RunSidecarProtocol {
+                        host: self.authority.locator.clone(),
+                        message: error.to_string(),
+                    })?;
+                if !run_reservation_matches_candidate(&result, host) {
+                    return Ok(false);
+                }
+            }
+            if next == expected {
+                return Ok(true);
+            }
+            // The complete gang reservation is one sidecar transaction, so
+            // its revision advances once even though the local model applies
+            // each checked member transition in sequence.
+            next.revision = expected.revision.checked_add(1).ok_or_else(|| {
+                JobClientError::RunSidecarProtocol {
+                    host: self.authority.locator.clone(),
+                    message: "run revision exhausted while reserving gang members".to_owned(),
+                }
+            })?;
+            match self
+                .client
+                .compare_exchange_run_with_authority(
+                    Some(self.authority),
+                    self.inventory,
+                    &expected.manifest_id,
+                    &expected.run_id,
+                    &expected,
+                    &next,
+                )
+                .await
+            {
+                Ok(()) => {
+                    *self.record = next;
+                    return Ok(true);
+                }
+                Err(JobClientError::RunRecordConflict { .. }) => {
+                    let fresh = self
+                        .client
+                        .read_run_with_authority(
+                            Some(self.authority),
+                            self.inventory,
+                            &expected.manifest_id,
+                            &expected.run_id,
+                        )
+                        .await?;
+                    *self.record = fresh.record;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(JobClientError::RunSidecarUnavailable {
+            host: self.authority.locator.clone(),
+            message: "gang run permit CAS kept conflicting after five rereads".to_owned(),
+        })
+    }
+}
+
+impl MatrixAdmission for RunMatrixAdmission<'_, '_, '_> {
+    fn pinned_host(&self, member_id: &str) -> Option<String> {
+        self.record
+            .permits
+            .iter()
+            .find(|permit| permit.member_id == member_id)
+            .map(|permit| permit.host.clone())
     }
 
     fn admit<'a>(
         &'a mut self,
         member_id: &str,
+        job_id: &str,
+        host: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, JobClientError>> + Send + 'a>> {
+        let member_id = member_id.to_owned();
+        let job_id = job_id.to_owned();
+        let host = host.to_owned();
+        Box::pin(async move {
+            for _ in 0..5 {
+                let expected = self.record.clone();
+                let mut next = expected.clone();
+                let reservation = next
+                    .reserve_member(&member_id, &job_id, &host, self.caller_cap)
+                    .map_err(|error| JobClientError::RunSidecarProtocol {
+                        host: self.authority.locator.clone(),
+                        message: error.to_string(),
+                    })?;
+                match reservation {
+                    crate::run::RunReserveResult::Full { .. } => return Ok(false),
+                    crate::run::RunReserveResult::Conflict => {
+                        return Err(JobClientError::RunSidecarProtocol {
+                            host: self.authority.locator.clone(),
+                            message: format!("member {member_id:?} has a conflicting run permit"),
+                        });
+                    }
+                    crate::run::RunReserveResult::ExistingIdentical { permit } => {
+                        // Another writer may have won a different host while
+                        // this round was probing. Defer so the next round
+                        // observes the winning pin and rebuilds the request
+                        // there; never submit the stale proposal.
+                        if !run_reservation_matches_candidate(
+                            &crate::run::RunReserveResult::ExistingIdentical { permit },
+                            &host,
+                        ) {
+                            return Ok(false);
+                        }
+                        self.persist_submission_admission(&member_id, &host).await?;
+                        return Ok(true);
+                    }
+                    crate::run::RunReserveResult::Acquired { .. } => {}
+                }
+                match self
+                    .client
+                    .compare_exchange_run_with_authority(
+                        Some(self.authority),
+                        self.inventory,
+                        &expected.manifest_id,
+                        &expected.run_id,
+                        &expected,
+                        &next,
+                    )
+                    .await
+                {
+                    Ok(()) => {
+                        *self.record = next;
+                        self.persist_submission_admission(&member_id, &host).await?;
+                        return Ok(true);
+                    }
+                    Err(JobClientError::RunRecordConflict { .. }) => {
+                        let fresh = self
+                            .client
+                            .read_run_with_authority(
+                                Some(self.authority),
+                                self.inventory,
+                                &expected.manifest_id,
+                                &expected.run_id,
+                            )
+                            .await?;
+                        *self.record = fresh.record;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(JobClientError::RunSidecarUnavailable {
+                host: self.authority.locator.clone(),
+                message: "run permit CAS kept conflicting after five rereads".to_owned(),
+            })
+        })
+    }
+
+    fn submitted<'a>(
+        &'a mut self,
+        member_id: &str,
+        job_id: &str,
         host: &str,
     ) -> Pin<Box<dyn Future<Output = Result<(), JobClientError>> + Send + 'a>> {
         let member_id = member_id.to_owned();
+        let job_id = job_id.to_owned();
         let host = host.to_owned();
         Box::pin(async move {
-            let expected = self.record.clone();
-            let mut next = expected.clone();
-            let candidate_hosts = next.candidate_hosts.clone();
-            next.mark_member_admitted(&member_id, &host, &candidate_hosts)
-                .map_err(|error| JobClientError::SubmissionRecordProtocol {
-                    host: self.authority.locator.clone(),
-                    message: error.to_string(),
+            for _ in 0..5 {
+                let expected = self.record.clone();
+                if let Some(permit) = expected
+                    .permits
+                    .iter()
+                    .find(|permit| permit.member_id == member_id && permit.job_id == job_id)
+                {
+                    if permit.host != host {
+                        return Err(JobClientError::RunSidecarProtocol {
+                            host: self.authority.locator.clone(),
+                            message: "run permit host differs from the acknowledged target"
+                                .to_owned(),
+                        });
+                    }
+                    if permit.state == crate::run::RunPermitState::Released {
+                        self.persist_submission_admission(&member_id, &host).await?;
+                        self.persist_submission_launch(&member_id).await?;
+                        return Ok(());
+                    }
+                }
+                let mut next = expected.clone();
+                next.mark_submitted(&member_id, &job_id).map_err(|error| {
+                    JobClientError::RunSidecarProtocol {
+                        host: self.authority.locator.clone(),
+                        message: error.to_string(),
+                    }
                 })?;
-            self.client
-                .store_submission_record_cas(
-                    self.authority,
-                    self.inventory,
-                    self.token,
-                    self.owner,
-                    &expected,
-                    &next,
-                )
-                .await?;
-            *self.record = next;
-            Ok(())
+                if next == expected {
+                    self.persist_submission_admission(&member_id, &host).await?;
+                    self.persist_submission_launch(&member_id).await?;
+                    return Ok(());
+                }
+                match self
+                    .client
+                    .compare_exchange_run_with_authority(
+                        Some(self.authority),
+                        self.inventory,
+                        &expected.manifest_id,
+                        &expected.run_id,
+                        &expected,
+                        &next,
+                    )
+                    .await
+                {
+                    Ok(()) => {
+                        *self.record = next;
+                        self.persist_submission_admission(&member_id, &host).await?;
+                        self.persist_submission_launch(&member_id).await?;
+                        return Ok(());
+                    }
+                    Err(JobClientError::RunRecordConflict { .. }) => {
+                        let fresh = self
+                            .client
+                            .read_run_with_authority(
+                                Some(self.authority),
+                                self.inventory,
+                                &expected.manifest_id,
+                                &expected.run_id,
+                            )
+                            .await?;
+                        *self.record = fresh.record;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(JobClientError::RunSidecarUnavailable {
+                host: self.authority.locator.clone(),
+                message: "run submission CAS kept conflicting after five rereads".to_owned(),
+            })
         })
     }
+
+    fn observed<'a>(
+        &'a mut self,
+        host: &'a str,
+        boot_id: &'a str,
+        observation: &'a crate::job::JobObservation,
+    ) -> Pin<Box<dyn Future<Output = Result<(), JobClientError>> + Send + 'a>> {
+        let host = host.to_owned();
+        let boot_id = boot_id.to_owned();
+        let observation = observation.clone();
+        Box::pin(async move {
+            let Some(permit) = self
+                .record
+                .permits
+                .iter()
+                .find(|permit| permit.job_id == observation.id.as_str())
+            else {
+                return Ok(());
+            };
+            if permit.state == crate::run::RunPermitState::Released {
+                return Ok(());
+            }
+            let member_id = permit.member_id.clone();
+            for _ in 0..5 {
+                let expected = self.record.clone();
+                let mut next = expected.clone();
+                // A CAS conflict may have advanced the permit from Reserved
+                // to Submitted. Bind the same target observation against the
+                // newly read record before releasing it.
+                let Ok(evidence) = crate::run::RunReleaseEvidence::from_observation(
+                    &expected,
+                    &member_id,
+                    &host,
+                    &boot_id,
+                    &observation,
+                ) else {
+                    return Ok(());
+                };
+                next.release_member(evidence.clone()).map_err(|error| {
+                    JobClientError::RunSidecarProtocol {
+                        host: self.authority.locator.clone(),
+                        message: error.to_string(),
+                    }
+                })?;
+                if next == expected {
+                    return Ok(());
+                }
+                match self
+                    .client
+                    .compare_exchange_run_with_authority(
+                        Some(self.authority),
+                        self.inventory,
+                        &expected.manifest_id,
+                        &expected.run_id,
+                        &expected,
+                        &next,
+                    )
+                    .await
+                {
+                    Ok(()) => {
+                        *self.record = next;
+                        return Ok(());
+                    }
+                    Err(JobClientError::RunRecordConflict { .. }) => {
+                        let fresh = self
+                            .client
+                            .read_run_with_authority(
+                                Some(self.authority),
+                                self.inventory,
+                                &expected.manifest_id,
+                                &expected.run_id,
+                            )
+                            .await?;
+                        *self.record = fresh.record;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(JobClientError::RunSidecarUnavailable {
+                host: self.authority.locator.clone(),
+                message: "run release CAS kept conflicting after five rereads".to_owned(),
+            })
+        })
+    }
+}
+
+async fn reconcile_submission_progress_from_run(
+    client: &JobClient<'_>,
+    authority: &crate::token::TokenAuthority,
+    inventory: &[Host],
+    run: &mut crate::run::RunRecord,
+    submission: &mut crate::token::SubmissionRecord,
+    identity: &crate::token::TokenIdentity,
+    owner: &crate::token::TokenOwner,
+) -> Result<(), JobClientError> {
+    if run.kind != crate::manifest::ManifestKind::Matrix {
+        return Ok(());
+    }
+    let launched = run
+        .permits
+        .iter()
+        .filter(|permit| {
+            matches!(
+                permit.state,
+                crate::run::RunPermitState::Submitted | crate::run::RunPermitState::Released
+            )
+        })
+        .map(|permit| (permit.member_id.clone(), permit.host.clone()))
+        .collect::<Vec<_>>();
+    if launched.is_empty() {
+        return Ok(());
+    }
+    let caller_cap = run.options.max_parallel;
+    let mut admission = RunMatrixAdmission {
+        client,
+        authority,
+        inventory,
+        record: run,
+        submission: Some(submission),
+        submission_identity: Some(identity),
+        submission_owner: Some(owner),
+        caller_cap,
+    };
+    for (member_id, host) in launched {
+        admission
+            .persist_submission_admission(&member_id, &host)
+            .await?;
+        admission.persist_submission_launch(&member_id).await?;
+    }
+    Ok(())
+}
+
+async fn reconcile_reserved_submission_progress(
+    admission: &mut RunMatrixAdmission<'_, '_, '_>,
+    existing: &[(String, crate::job::JobMeta, JobStatus)],
+) -> Result<(), JobClientError> {
+    let reserved = admission
+        .record
+        .permits
+        .iter()
+        .filter(|permit| permit.state == crate::run::RunPermitState::Reserved)
+        .map(|permit| {
+            (
+                permit.member_id.clone(),
+                permit.job_id.clone(),
+                permit.host.clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    for (member_id, job_id, host) in reserved {
+        let target_record_exists = existing.iter().any(|(observed_host, meta, _)| {
+            observed_host == &host
+                && meta.host == host
+                && meta.job_id.as_str() == job_id
+                && meta.manifest_id.as_deref() == Some(admission.record.manifest_id.as_str())
+                && meta.run_id.as_ref() == Some(&admission.record.run_id)
+                && meta.is_supported_version()
+        });
+        if target_record_exists {
+            admission.submitted(&member_id, &job_id, &host).await?;
+        }
+    }
+    Ok(())
 }
 
 /// Runs a manifest's queue until it is empty.
@@ -3880,6 +5486,9 @@ pub async fn drain_with_clock(
         None,
         &effective_environment,
         None,
+        Vec::new(),
+        hosts,
+        false,
         clock,
     )
     .await
@@ -3892,6 +5501,10 @@ pub async fn drain_with_clock(
     clippy::too_many_arguments,
     reason = "the internal seam keeps injected clock and retry identity explicit"
 )]
+#[allow(
+    clippy::too_many_lines,
+    reason = "the drain loop keeps admission, observation bounds, reporting, and termination decisions in one auditable sequence"
+)]
 async fn drain_with_clock_and_submission_id(
     client: &JobClient<'_>,
     hosts: &[Host],
@@ -3903,15 +5516,35 @@ async fn drain_with_clock_and_submission_id(
     created_at_ms: Option<u64>,
     effective_environment: &crate::env::CapturedEnvironment,
     mut admission: Option<&mut dyn MatrixAdmission>,
+    earlier: Vec<EarlierJob>,
+    observation_hosts: &[Host],
+    report_earlier: bool,
     clock: &(dyn Fn() -> std::time::Instant + Send + Sync),
 ) -> Result<DrainReport, JobClientError> {
+    let earlier = earlier
+        .into_iter()
+        .map(|job| ((job.outcome.host.clone(), job.outcome.id.clone()), job))
+        .collect();
     let mut state = DrainState {
         queue: planned.iter().collect(),
         in_flight: BTreeMap::new(),
+        earlier,
+        terminal_holds: BTreeMap::new(),
+        observation_hosts: observation_hosts.to_vec(),
+        coordinated_admission: admission.is_some(),
+        report_earlier,
+        unavailable_observation_rounds: 0,
         cursor: 0,
         placements: 0,
         report: DrainReport::default(),
     };
+    // A non-waiting coordinated drain still needs one attributable poll of
+    // earlier held permits, including when the queue is empty. Otherwise the
+    // non-waiting exit skips the normal poll that would release a terminal
+    // member's permit and preserve its tombstone across target pruning.
+    if !options.wait_for_completion && admission.is_some() && state.has_earlier_observation_work() {
+        let _ = observe_round(client, options, observer, &mut state, &mut admission).await;
+    }
     // Two different kinds of stuck, counted separately because they need
     // different answers.
     //
@@ -3932,7 +5565,10 @@ async fn drain_with_clock_and_submission_id(
     // have changed.
     let mut worth_asking = true;
     let mut next_capacity_refresh = clock();
-    while !state.queue.is_empty() || !state.in_flight.is_empty() {
+    while !state.queue.is_empty()
+        || !state.in_flight.is_empty()
+        || state.has_earlier_observation_work()
+    {
         let refresh_due = clock() >= next_capacity_refresh;
         let (placed, placement_contacts, capacity_read, admission_error) = place_round(
             client,
@@ -3957,20 +5593,63 @@ async fn drain_with_clock_and_submission_id(
                 .unwrap_or_else(clock);
         }
 
-        if state.in_flight.is_empty() && state.queue.is_empty() {
+        if state.in_flight.is_empty()
+            && state.queue.is_empty()
+            && !state.has_earlier_observation_work()
+        {
             break;
         }
         if !options.wait_for_completion {
             break;
         }
 
-        let (finished, poll_contacts) =
-            observe_round(client, hosts, options, observer, &mut state).await;
+        let (finished, poll_contacts, observation_unavailable) =
+            observe_round(client, options, observer, &mut state, &mut admission).await;
 
         // Ask again next round if something changed: a placement means the
         // fleet had room and may have more, and a finish is the event that
         // frees a slot. The deadline above adds the external-client case.
-        worth_asking = capacity_worth_reading(placed, finished, state.in_flight.is_empty());
+        worth_asking = capacity_worth_reading(
+            placed,
+            finished,
+            state.in_flight.is_empty() && !state.has_earlier_observation_work(),
+        );
+
+        if !state.in_flight.is_empty() || state.has_earlier_observation_work() {
+            if observation_unavailable {
+                state.unavailable_observation_rounds += 1;
+            } else {
+                state.unavailable_observation_rounds = 0;
+            }
+            if state.unavailable_observation_rounds >= PRIOR_OBSERVATION_ROUNDS_BEFORE_GIVING_UP {
+                for job in &state.queue {
+                    state.report.unplaced.push((
+                        job.index,
+                        "capacity-holding jobs could not be observed; their manifest parallelism budget remains reserved"
+                            .to_owned(),
+                    ));
+                }
+                break;
+            }
+        } else {
+            state.unavailable_observation_rounds = 0;
+        }
+
+        if placed == 0
+            && !state.queue.is_empty()
+            && state.in_flight.is_empty()
+            && state.capacity_used() >= options.max_parallel
+            && !state.has_earlier_observation_work()
+            && state.has_static_capacity_hold()
+        {
+            for job in &state.queue {
+                state.report.unplaced.push((
+                    job.index,
+                    "a terminal job still holds the manifest max_parallel budget".to_owned(),
+                ));
+            }
+            break;
+        }
 
         // Only a round that actually reached out can testify to reachability.
         // An earlier draft had the skipped branches report `hosts.len()`, which
@@ -4000,11 +5679,16 @@ async fn drain_with_clock_and_submission_id(
             silent_rounds = 0;
         }
 
-        if placed == 0 && finished == 0 && answered > 0 {
+        if placed == 0
+            && finished == 0
+            && answered > 0
+            && state.in_flight.is_empty()
+            && !state.has_earlier_observation_work()
+        {
             barren_rounds += 1;
             // A reachable fleet with nothing running and nothing placeable will
             // not improve on its own: no job is going to finish and free a slot.
-            if barren_rounds >= BARREN_ROUNDS_BEFORE_GIVING_UP && state.in_flight.is_empty() {
+            if barren_rounds >= BARREN_ROUNDS_BEFORE_GIVING_UP {
                 for job in &state.queue {
                     state
                         .report
@@ -4028,6 +5712,9 @@ async fn drain_with_clock_and_submission_id(
 
     let mut report = state.report;
     report.running = state.in_flight.into_values().collect();
+    if state.report_earlier {
+        append_earlier_report(&mut report, state.earlier.into_values());
+    }
     Ok(report)
 }
 
@@ -4056,7 +5743,7 @@ async fn place_round(
     effective_environment: &crate::env::CapturedEnvironment,
     admission: &mut Option<&mut dyn MatrixAdmission>,
 ) -> (usize, Option<usize>, bool, Option<JobClientError>) {
-    if state.queue.is_empty() || state.in_flight.len() >= options.max_parallel {
+    if state.queue.is_empty() || state.capacity_used() >= options.max_parallel {
         // No attempt was made, so this round has nothing to say about whether
         // the fleet is there. `None` is that answer; a number would be a claim.
         return (0, None, false, None);
@@ -4086,7 +5773,7 @@ async fn place_round(
     // `in_flight` already grows on each placement, so adding `placed` counts
     // every new job twice and halves the effective cap: `max_parallel = 8`
     // placed four. Found by a five-job manifest on a two-slot host placing one.
-    while !state.queue.is_empty() && state.in_flight.len() < options.max_parallel {
+    while !state.queue.is_empty() && state.capacity_used() < options.max_parallel {
         if options
             .max_placements
             .is_some_and(|cap| state.placements >= cap)
@@ -4179,20 +5866,43 @@ async fn place_round(
             workflow: None,
             workflow_stage: None,
             workflow_external_work: false,
+            run_id: options.run_id.clone(),
             slots: job.slots,
             log_cap_bytes: options.log_cap_bytes,
             allow_degraded: options.allow_degraded,
             max_tenants: options.max_tenants,
-            id: Some(id),
+            id: Some(id.clone()),
         };
-        if pinned_host.is_none()
-            && let Some(driver) = admission.as_deref_mut()
-            && let Err(error) = driver.admit(&member_id, &host_name).await
-        {
-            return (placed, seen, true, Some(error));
+        if let Some(driver) = admission.as_deref_mut() {
+            match driver.admit(&member_id, id.as_str(), &host_name).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    observer.waiting(job.index, "the coordinated run concurrency cap is full");
+                    break;
+                }
+                Err(error) => return (placed, seen, true, Some(error)),
+            }
         }
-        match client.submit(host, &request).await {
-            Ok(id) => {
+        match client.submit_with_origin(host, &request).await {
+            Ok((id, origin)) => {
+                if let Some(driver) = admission.as_deref_mut()
+                    && let Err(error) = driver.submitted(&member_id, id.as_str(), &host_name).await
+                {
+                    // A target acknowledgement already exists. Keep its
+                    // reservation held and stop; the next coordinated retry
+                    // will reconcile the stable target identity.
+                    let error = match options.run_id.as_ref() {
+                        Some(run_id) => JobClientError::AcknowledgedRunProgress {
+                            run_id: run_id.clone(),
+                            member_id: member_id.clone(),
+                            job_id: id.to_string(),
+                            host: host_name.clone(),
+                            source: Box::new(error),
+                        },
+                        None => error,
+                    };
+                    return (placed, seen, true, Some(error));
+                }
                 state.queue.remove(0);
                 state.placements += 1;
                 placed += 1;
@@ -4202,14 +5912,24 @@ async fn place_round(
                 let outcome = JobOutcome {
                     index: job.index,
                     id: id.clone(),
-                    host: host_name,
+                    host: host_name.clone(),
                     tag: rendered.tag,
                     status: JobStatus::Launching,
                     slots: job.slots,
                     placed_at_unix_ms: crate::ring::now_unix_ms(),
                 };
-                observer.placed(&outcome);
-                state.in_flight.insert(id, outcome);
+                if origin == crate::jobs::SubmitOrigin::Created {
+                    observer.placed(&outcome);
+                    state.in_flight.insert(id, outcome);
+                } else {
+                    state.earlier.insert(
+                        (host_name, id),
+                        EarlierJob {
+                            outcome,
+                            liveness_uncertain: false,
+                        },
+                    );
+                }
             }
             Err(JobClientError::NoCapacity { .. }) => {
                 // Another client won the slot between the read and the claim.
@@ -4247,66 +5967,143 @@ fn capacity_worth_reading(placed: usize, finished: usize, in_flight_empty: bool)
 }
 
 /// Polls every host once and harvests whatever reached a terminal state.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one observation round batches hosts before applying owned and earlier-job evidence together"
+)]
 async fn observe_round(
     client: &JobClient<'_>,
-    hosts: &[Host],
     options: &DrainOptions,
     observer: &dyn DrainObserver,
     state: &mut DrainState<'_>,
-) -> (usize, Option<usize>) {
-    if state.in_flight.is_empty() {
+    admission: &mut Option<&mut dyn MatrixAdmission>,
+) -> (usize, Option<usize>, bool) {
+    let watch_earlier = state.has_earlier_observation_work();
+    if state.in_flight.is_empty() && !watch_earlier {
         // Nothing to watch, so this round says nothing about reachability.
-        return (0, None);
+        return (0, None, false);
     }
     tokio::time::sleep(options.poll_interval).await;
-    let ids: Vec<JobId> = state.in_flight.keys().cloned().collect();
-    let mut finished = 0usize;
-    let mut polled = 0usize;
-    // One exec per host, carrying every job on it — O(hosts), not O(jobs) —
-    // and the hosts in parallel with a bound. Serially, a round cost the sum of
-    // every host's latency and a fleet with one machine down paid a full
-    // `connect_timeout` per round, per host after it; the HTTP `jobs` handler
-    // had already fixed this for itself, which is the definition of a fix in
-    // the wrong place.
-    // `buffered` rather than `for_each_host`, because this closure borrows the
-    // id list and the client from the enclosing frame and cannot satisfy the
-    // higher-ranked bound the by-host helper needs. Same bound, same order.
-    // The futures are built in a loop rather than by `map`, because a closure
-    // that borrows the id list would have to satisfy a higher-ranked bound it
-    // cannot; each future here borrows one `host` for one concrete lifetime.
-    let mut polls = Vec::with_capacity(hosts.len());
-    for host in hosts {
-        polls.push(async { client.poll(host, &ids).await });
+    let mut ids_by_host = BTreeMap::<String, std::collections::BTreeSet<JobId>>::new();
+    for outcome in state.in_flight.values() {
+        ids_by_host
+            .entry(outcome.host.clone())
+            .or_default()
+            .insert(outcome.id.clone());
     }
-    let polls = crate::fanout::buffered(polls, crate::fanout::DEFAULT_PROBE_CONCURRENCY).await;
-    for (host, poll) in hosts.iter().zip(polls) {
-        let Ok(poll) = poll else {
-            continue;
-        };
-        polled += 1;
-        for observation in &poll.jobs {
-            let Some(outcome) = state.in_flight.get_mut(&observation.id) else {
-                continue;
-            };
-            let status = observation.reconcile(&poll.boot_id);
-            outcome.status = status.clone();
-            if status.is_terminal() {
-                let done = outcome.clone();
-                state.in_flight.remove(&observation.id);
-                // A lost job's supervisor never ran its release, so its leases
-                // are still held by nobody. Reclaiming here keeps a long drain
-                // from watching the fleet's capacity shrink every time a host
-                // reboots under it.
-                if status == JobStatus::Lost {
-                    let _ = client.reclaim_lost(host, &observation.id).await;
-                }
-                observer.finished(&done);
-                state.report.finished.push(done);
-                finished += 1;
+    if watch_earlier {
+        for ((host, id), earlier) in &state.earlier {
+            if earlier.needs_observation() {
+                ids_by_host
+                    .entry(host.clone())
+                    .or_default()
+                    .insert(id.clone());
             }
         }
     }
-    (finished, Some(polled))
+
+    let mut unavailable = false;
+    let mut host_ids = Vec::new();
+    for (name, ids) in ids_by_host {
+        if let Some(host) = state
+            .observation_hosts
+            .iter()
+            .find(|host| host.name == name)
+        {
+            host_ids.push((host, ids.into_iter().collect::<Vec<_>>()));
+        } else {
+            unavailable = true;
+        }
+    }
+    let mut polls = Vec::with_capacity(host_ids.len());
+    for (host, ids) in &host_ids {
+        polls.push(async { client.poll(host, ids).await });
+    }
+    let results = crate::fanout::buffered(polls, crate::fanout::DEFAULT_PROBE_CONCURRENCY).await;
+    let mut finished = 0usize;
+    let mut polled = 0usize;
+    for ((host, ids), result) in host_ids.iter().zip(results) {
+        let Ok(poll) = result else {
+            unavailable = true;
+            continue;
+        };
+        polled += 1;
+        let mut seen = std::collections::BTreeSet::new();
+        for observation in &poll.jobs {
+            if !ids.contains(&observation.id) {
+                continue;
+            }
+            let key = (host.name.clone(), observation.id.clone());
+            let own = state.in_flight.contains_key(&observation.id)
+                && state
+                    .in_flight
+                    .get(&observation.id)
+                    .is_some_and(|outcome| outcome.host == host.name);
+            let prior = state.earlier.contains_key(&key);
+            if !own && !prior {
+                continue;
+            }
+            seen.insert(observation.id.clone());
+            if let Some(driver) = admission.as_deref_mut()
+                && let Err(error) = driver
+                    .observed(&host.name, &poll.boot_id, observation)
+                    .await
+            {
+                unavailable = true;
+                let _ = error;
+            }
+            if observation.liveness_error.is_some() {
+                unavailable = true;
+                if prior && let Some(earlier) = state.earlier.get_mut(&key) {
+                    let status = observation.reconcile(&poll.boot_id);
+                    let update = earlier.update_observation(Some((status, true)));
+                    unavailable |= update.unavailable;
+                }
+                // A diagnostic cannot replace the last attributable status or
+                // authorize a finish hook, capacity release, cancellation, or
+                // lost-job reclaim, even if reconcile returns terminal raw data.
+                continue;
+            }
+            let status = observation.reconcile(&poll.boot_id);
+            if prior && let Some(earlier) = state.earlier.get_mut(&key) {
+                let update = earlier.update_observation(Some((status.clone(), false)));
+                if status == JobStatus::Lost {
+                    let _ = client.reclaim_lost(host, &observation.id).await;
+                }
+                if update.released {
+                    finished += 1;
+                }
+            }
+            if own {
+                let done = state.in_flight.get_mut(&observation.id).map(|outcome| {
+                    outcome.status = status.clone();
+                    outcome.clone()
+                });
+                if status.is_terminal()
+                    && let Some(done) = done
+                {
+                    state.in_flight.remove(&observation.id);
+                    if status == JobStatus::Lost {
+                        let _ = client.reclaim_lost(host, &observation.id).await;
+                    }
+                    if status.holds_slots() {
+                        state
+                            .terminal_holds
+                            .insert(observation.id.clone(), done.clone());
+                    }
+                    observer.finished(&done);
+                    state.report.finished.push(done);
+                    finished += 1;
+                }
+            }
+        }
+        for id in ids {
+            if !seen.contains(id) {
+                unavailable = true;
+            }
+        }
+    }
+    (finished, Some(polled), unavailable)
 }
 
 /// Attaches one fresh telemetry sample to every candidate.
@@ -4446,6 +6243,243 @@ pub fn resolve_job_host_sets(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coordinated_retry_accepts_only_a_resolved_member_host() {
+        let proposed = crate::token::SubmissionMember::new("matrix:0", 0);
+        let pinned = crate::token::SubmissionMember::on_host("matrix:0", 0, "alpha");
+        assert!(coordinated_members_match(
+            std::slice::from_ref(&pinned),
+            std::slice::from_ref(&proposed)
+        ));
+
+        let another_host = crate::token::SubmissionMember::on_host("matrix:0", 0, "beta");
+        assert!(!coordinated_members_match(
+            std::slice::from_ref(&another_host),
+            std::slice::from_ref(&pinned)
+        ));
+        let changed_ordinal = crate::token::SubmissionMember::new("matrix:0", 1);
+        assert!(!coordinated_members_match(
+            std::slice::from_ref(&pinned),
+            std::slice::from_ref(&changed_ordinal)
+        ));
+    }
+
+    #[test]
+    fn run_admission_never_replays_a_stale_host_after_another_writer_wins() {
+        let permit = crate::run::RunPermit {
+            member_id: "member-1".to_owned(),
+            job_id: "0123456789abcdef0123456789abcdef".to_owned(),
+            host: "alpha".to_owned(),
+            state: crate::run::RunPermitState::Reserved,
+        };
+        let winning = crate::run::RunReserveResult::ExistingIdentical {
+            permit: permit.clone(),
+        };
+
+        assert!(run_reservation_matches_candidate(&winning, "alpha"));
+        assert!(!run_reservation_matches_candidate(&winning, "beta"));
+        assert!(!run_reservation_matches_candidate(
+            &crate::run::RunReserveResult::ExistingIdentical {
+                permit: crate::run::RunPermit {
+                    state: crate::run::RunPermitState::Released,
+                    ..permit
+                },
+            },
+            "alpha"
+        ));
+    }
+
+    fn earlier_job(status: JobStatus, liveness_uncertain: bool) -> EarlierJob {
+        EarlierJob {
+            outcome: JobOutcome {
+                index: 0,
+                id: JobId::mint(),
+                host: "prior".to_owned(),
+                tag: None,
+                status,
+                slots: 1,
+                placed_at_unix_ms: 1,
+            },
+            liveness_uncertain,
+        }
+    }
+
+    #[test]
+    fn earlier_capacity_counts_slot_holders_and_terminal_liveness_uncertainty() {
+        let running = earlier_job(JobStatus::Running, false);
+        assert!(running.holds_capacity());
+        assert!(running.needs_observation());
+
+        let uncertain_terminal = earlier_job(JobStatus::Exited(0), true);
+        assert!(uncertain_terminal.holds_capacity());
+        assert!(uncertain_terminal.needs_observation());
+
+        let unkillable = earlier_job(JobStatus::Unkillable, false);
+        assert!(unkillable.outcome.status.is_terminal());
+        assert!(unkillable.holds_capacity());
+        assert!(!unkillable.needs_observation());
+
+        let safely_finished = earlier_job(JobStatus::Exited(0), false);
+        assert!(!safely_finished.holds_capacity());
+        assert!(!safely_finished.needs_observation());
+    }
+
+    #[test]
+    fn unavailable_prior_observation_retains_capacity_and_diagnostic_terminal_does_not_release() {
+        let mut running = earlier_job(JobStatus::Running, false);
+        let missing = running.update_observation(None);
+        assert!(missing.unavailable);
+        assert!(!missing.released);
+        assert!(running.holds_capacity());
+        assert!(running.needs_observation());
+
+        let mut terminal = earlier_job(JobStatus::Running, false);
+        let diagnostic_terminal = terminal.update_observation(Some((JobStatus::Exited(0), true)));
+        assert!(diagnostic_terminal.unavailable);
+        assert!(!diagnostic_terminal.released);
+        assert!(terminal.holds_capacity());
+        assert!(terminal.needs_observation());
+        assert_eq!(terminal.outcome.status, JobStatus::Running);
+        let mut diagnostic_report = DrainReport::default();
+        append_earlier_report(&mut diagnostic_report, [terminal.clone()]);
+        assert!(diagnostic_report.finished.is_empty());
+        assert_eq!(diagnostic_report.running[0].status, JobStatus::Running);
+
+        let safe_terminal = terminal.update_observation(Some((JobStatus::Exited(0), false)));
+        assert!(!safe_terminal.unavailable);
+        assert!(safe_terminal.released);
+        assert!(!terminal.holds_capacity());
+        assert!(!terminal.needs_observation());
+
+        let mut unkillable = earlier_job(JobStatus::Running, false);
+        let unkillable_terminal =
+            unkillable.update_observation(Some((JobStatus::Unkillable, false)));
+        assert!(!unkillable_terminal.unavailable);
+        assert!(!unkillable_terminal.released);
+        assert!(unkillable.holds_capacity());
+        assert!(!unkillable.needs_observation());
+    }
+
+    #[tokio::test]
+    async fn zero_queue_reports_initial_terminal_uncertainty_without_replaying_work() {
+        struct CountCalls(std::sync::atomic::AtomicUsize);
+
+        impl crate::transport::Transport for CountCalls {
+            fn exec<'a>(
+                &'a self,
+                host: &'a Host,
+                _command: &'a str,
+                _stdin: Option<&'a [u8]>,
+            ) -> crate::transport::BoxFuture<
+                'a,
+                Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
+            > {
+                Box::pin(async move {
+                    self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Err(crate::transport::TransportError::Unreachable {
+                        host: host.name.clone(),
+                        message: "zero-queue drain must not call transport".to_owned(),
+                    })
+                })
+            }
+        }
+
+        struct Hooks(std::sync::atomic::AtomicUsize);
+        impl DrainObserver for Hooks {
+            fn placed(&self, _outcome: &JobOutcome) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+
+            fn finished(&self, _outcome: &JobOutcome) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+
+        let transport = CountCalls(std::sync::atomic::AtomicUsize::new(0));
+        let client = JobClient::new(&transport);
+        let target = host("initial-terminal", &[], 1);
+        let earlier = EarlierJob {
+            outcome: JobOutcome {
+                index: 0,
+                id: JobId::mint(),
+                host: target.name.clone(),
+                tag: None,
+                status: JobStatus::Exited(0),
+                slots: 1,
+                placed_at_unix_ms: 0,
+            },
+            liveness_uncertain: true,
+        };
+        let manifest = Manifest::from_toml(
+            "[manifest]\nname = \"initial-terminal\"\non = \"@all\"\n\
+             [job]\ncommand = [\"true\"]\n",
+        )
+        .unwrap();
+        let hooks = Hooks(std::sync::atomic::AtomicUsize::new(0));
+        let report = drain_with_clock_and_submission_id(
+            &client,
+            std::slice::from_ref(&target),
+            &manifest,
+            &[],
+            &DrainOptions::default(),
+            &hooks,
+            None,
+            None,
+            &crate::env::CapturedEnvironment::default(),
+            None,
+            vec![earlier],
+            std::slice::from_ref(&target),
+            true,
+            &std::time::Instant::now,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.finished.len(), 1, "{report:?}");
+        assert_eq!(report.finished[0].status, JobStatus::Exited(0));
+        assert!(report.running.is_empty(), "{report:?}");
+        assert_eq!(transport.0.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(hooks.0.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn drain_capacity_includes_earlier_and_terminal_owned_holds() {
+        let earlier = earlier_job(JobStatus::Running, false);
+        let earlier_key = (earlier.outcome.host.clone(), earlier.outcome.id.clone());
+        let own_terminal = earlier_job(JobStatus::Unkillable, false).outcome;
+        let mut in_flight = BTreeMap::new();
+        in_flight.insert(
+            JobId::mint(),
+            earlier_job(JobStatus::Running, false).outcome,
+        );
+        let state = DrainState {
+            queue: Vec::new(),
+            in_flight,
+            earlier: BTreeMap::from([(earlier_key, earlier)]),
+            terminal_holds: BTreeMap::from([(own_terminal.id.clone(), own_terminal)]),
+            observation_hosts: Vec::new(),
+            coordinated_admission: false,
+            report_earlier: false,
+            unavailable_observation_rounds: 0,
+            cursor: 0,
+            placements: 0,
+            report: DrainReport::default(),
+        };
+        assert_eq!(state.capacity_used(), 3);
+        assert!(
+            !state.has_earlier_observation_work(),
+            "a standalone drain does not poll earlier jobs after its queue empties"
+        );
+        let coordinated = DrainState {
+            coordinated_admission: true,
+            ..state
+        };
+        assert!(
+            coordinated.has_earlier_observation_work(),
+            "a coordinated empty-queue drain observes held earlier permits"
+        );
+    }
 
     fn submission_options() -> crate::token::SubmissionOptions {
         crate::token::SubmissionOptions {
@@ -4745,6 +6779,423 @@ mod tests {
         }
     }
 
+    /// A local job client whose later polls report an explicit per-job
+    /// liveness diagnostic. The first poll remains genuine, giving the
+    /// scheduler an attributable status to preserve.
+    struct TerminalDiagnosticPolls {
+        inner: crate::transport::LocalTransport,
+        diagnostic_polls: std::sync::atomic::AtomicUsize,
+        diagnostic_frames: std::sync::atomic::AtomicUsize,
+        cancellations: std::sync::atomic::AtomicUsize,
+        reclaims: std::sync::atomic::AtomicUsize,
+        first_attributable_id: std::sync::Mutex<Option<JobId>>,
+        last_attributable_status: std::sync::Mutex<Option<JobStatus>>,
+    }
+
+    impl crate::transport::Transport for TerminalDiagnosticPolls {
+        fn exec<'a>(
+            &'a self,
+            host: &'a Host,
+            command: &'a str,
+            stdin: Option<&'a [u8]>,
+        ) -> crate::transport::BoxFuture<
+            'a,
+            Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
+        > {
+            Box::pin(async move {
+                use base64::Engine as _;
+
+                let script = command
+                    .split_whitespace()
+                    .find_map(|word| word.strip_prefix("SPACEDECK_SCRIPT_B64="))
+                    .and_then(|encoded| {
+                        base64::engine::general_purpose::STANDARD
+                            .decode(encoded)
+                            .ok()
+                    })
+                    .and_then(|bytes| String::from_utf8(bytes).ok());
+                if let Some(script) = &script {
+                    if script.contains("op=cancel") {
+                        self.cancellations
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if script.contains("SD_TOMB=") {
+                        self.reclaims
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                let mut outcome = self.inner.exec(host, command, stdin).await?;
+                if script.is_some_and(|script| script.contains("SD_ANY_UNKNOWN=no")) {
+                    let mut captured_baseline = false;
+                    if self.first_attributable_id.lock().unwrap().is_none()
+                        && let Ok(report) = crate::job::PollReport::parse_complete(&outcome.stdout)
+                        && let Some(job) = report.jobs.first()
+                        && job.status == JobStatus::Running
+                        && job.liveness_error.is_none()
+                    {
+                        *self.first_attributable_id.lock().unwrap() = Some(job.id.clone());
+                        *self.last_attributable_status.lock().unwrap() = Some(job.status.clone());
+                        captured_baseline = true;
+                    }
+                    let diagnostic_round = self
+                        .diagnostic_polls
+                        .fetch_update(
+                            std::sync::atomic::Ordering::Relaxed,
+                            std::sync::atomic::Ordering::Relaxed,
+                            |round| {
+                                (self.first_attributable_id.lock().unwrap().is_some()
+                                    && !captured_baseline
+                                    && round < 10)
+                                    .then_some(round + 1)
+                            },
+                        )
+                        .is_ok();
+                    if diagnostic_round {
+                        let mut changed = false;
+                        let mut stdout = String::new();
+                        for line in outcome.stdout.lines() {
+                            if let Some(row) = line.strip_prefix("job\t") {
+                                let mut fields: Vec<&str> = row.split('\t').collect();
+                                if matches!(fields.len(), 10 | 11) {
+                                    // A complete poll cannot encode terminal
+                                    // status alongside unknown liveness. Keep
+                                    // the target's running status and inject a
+                                    // valid diagnostic so the scheduler must
+                                    // preserve its last attributable status
+                                    // while bounding observation attempts.
+                                    fields[1] = "running";
+                                    fields[9] = "liveness=unknown:missing_process_group_id";
+                                    stdout.push_str("job\t");
+                                    stdout.push_str(&fields.join("\t"));
+                                    stdout.push('\n');
+                                    changed = true;
+                                    continue;
+                                }
+                            }
+                            stdout.push_str(line);
+                            stdout.push('\n');
+                        }
+                        if changed {
+                            outcome.stdout = stdout;
+                            outcome.exit = Some(75);
+                            self.diagnostic_frames
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                }
+                Ok(outcome)
+            })
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the diagnostic regression keeps launch, injected observations, safe cleanup, and assertions in order"
+    )]
+    #[tokio::test]
+    async fn repeated_diagnostic_on_owned_job_is_bounded_and_keeps_last_status() {
+        use std::sync::atomic::Ordering;
+
+        struct Events {
+            placed: std::sync::atomic::AtomicUsize,
+            finished: std::sync::atomic::AtomicUsize,
+            placed_id: std::sync::Mutex<Option<JobId>>,
+        }
+        impl DrainObserver for Events {
+            fn placed(&self, outcome: &JobOutcome) {
+                self.placed.fetch_add(1, Ordering::Relaxed);
+                *self.placed_id.lock().unwrap() = Some(outcome.id.clone());
+            }
+            fn finished(&self, _outcome: &JobOutcome) {
+                self.finished.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "spacedeck-own-terminal-diagnostic-{}-{}",
+            std::process::id(),
+            JobId::mint().as_str()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let mut target = host("terminal-diagnostic", &[], 1);
+        target.state_root = Some(root.to_string_lossy().into_owned());
+        let transport = TerminalDiagnosticPolls {
+            inner: crate::transport::LocalTransport::new(),
+            diagnostic_polls: std::sync::atomic::AtomicUsize::new(0),
+            diagnostic_frames: std::sync::atomic::AtomicUsize::new(0),
+            cancellations: std::sync::atomic::AtomicUsize::new(0),
+            reclaims: std::sync::atomic::AtomicUsize::new(0),
+            first_attributable_id: std::sync::Mutex::new(None),
+            last_attributable_status: std::sync::Mutex::new(None),
+        };
+        let client = JobClient::new(&transport);
+        let release_file = root.join("release-payload");
+        let command = format!(
+            "while [ ! -e {} ]; do sleep 0.01; done",
+            crate::render::sh_quote(&release_file.to_string_lossy())
+        );
+        let manifest_text = format!(
+            r#"
+[manifest]
+name = "terminal-diagnostic"
+on = "terminal-diagnostic"
+
+[job]
+command = ["sh", "-c", "{command}"]
+
+[matrix]
+seed = ["running", "queued"]
+"#
+        );
+        let manifest = Manifest::from_toml(&manifest_text).unwrap();
+        let planned = manifest.expand(256).unwrap();
+        let options = DrainOptions {
+            max_parallel: 1,
+            poll_interval: std::time::Duration::from_millis(5),
+            capacity_refresh_interval: std::time::Duration::from_millis(5),
+            log_cap_bytes: 0,
+            ..DrainOptions::default()
+        };
+        let observer = Events {
+            placed: std::sync::atomic::AtomicUsize::new(0),
+            finished: std::sync::atomic::AtomicUsize::new(0),
+            placed_id: std::sync::Mutex::new(None),
+        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            drain_with_clock(
+                &client,
+                std::slice::from_ref(&target),
+                &manifest,
+                &planned,
+                &options,
+                &observer,
+                &std::time::Instant::now,
+            ),
+        )
+        .await;
+        std::fs::write(&release_file, "release\n").unwrap();
+        let report = result.ok().and_then(Result::ok);
+        let running_id = transport
+            .first_attributable_id
+            .lock()
+            .unwrap()
+            .clone()
+            .or_else(|| observer.placed_id.lock().unwrap().clone());
+        let Some(running_id) = running_id else {
+            panic!("the drain did not place an owned job");
+        };
+        let real_client = JobClient::with_contexts(&transport.inner, client.contexts());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut last_observation = None;
+        loop {
+            let poll = real_client
+                .poll_scoped(
+                    &target,
+                    std::slice::from_ref(&running_id),
+                    crate::launch::PollScope::All,
+                )
+                .await;
+            if let Ok(poll) = poll {
+                if let Some(observation) = poll.jobs.iter().find(|job| job.id == running_id) {
+                    last_observation = Some((
+                        observation.status.to_string(),
+                        observation.group_alive,
+                        observation.supervisor_alive,
+                        observation.liveness_error.clone(),
+                    ));
+                    if observation.status.is_terminal()
+                        && observation.liveness_error.is_none()
+                        && !observation.group_alive
+                        && !observation.supervisor_alive
+                    {
+                        break;
+                    }
+                } else {
+                    last_observation = Some(("missing row".to_owned(), false, false, None));
+                }
+            } else if let Err(error) = poll {
+                last_observation = Some((error.to_string(), false, false, None));
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "owned payload did not settle cleanly after release: {last_observation:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(transport.diagnostic_polls.load(Ordering::Relaxed), 10);
+        assert_eq!(transport.diagnostic_frames.load(Ordering::Relaxed), 10);
+        let Some(report) = report else {
+            panic!("diagnostic drain did not return within its observation bound");
+        };
+        assert_eq!(report.finished.len(), 0, "{report:?}");
+        assert_eq!(report.running.len(), 1, "{report:?}");
+        assert_eq!(report.running[0].status, JobStatus::Running);
+        assert_eq!(
+            Some(report.running[0].status.clone()),
+            transport.last_attributable_status.lock().unwrap().clone()
+        );
+        assert_eq!(report.unplaced.len(), 1, "{report:?}");
+        assert_eq!(observer.placed.load(Ordering::Relaxed), 1);
+        assert_eq!(observer.finished.load(Ordering::Relaxed), 0);
+        assert_eq!(transport.cancellations.load(Ordering::Relaxed), 0);
+        assert_eq!(transport.reclaims.load(Ordering::Relaxed), 0);
+    }
+
+    #[cfg(all(feature = "system", target_os = "linux"))]
+    #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "this regression exercises the complete recovered-origin report and cleanup path"
+    )]
+    async fn existing_origin_respects_plain_drain_report_policy() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Events {
+            placed: AtomicUsize,
+            finished: AtomicUsize,
+        }
+        impl DrainObserver for Events {
+            fn placed(&self, _outcome: &JobOutcome) {
+                self.placed.fetch_add(1, Ordering::Relaxed);
+            }
+            fn finished(&self, _outcome: &JobOutcome) {
+                self.finished.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "spacedeck-existing-origin-report-{}-{}",
+            std::process::id(),
+            JobId::mint().as_str()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut target = host("existing-origin", &[], 1);
+        target.state_root = Some(root.to_string_lossy().into_owned());
+        let prepared = prepare_submit(
+            r#"
+[manifest]
+name = "existing-origin-report"
+on = "existing-origin"
+
+[job]
+command = ["true"]
+
+[matrix]
+seed = ["only"]
+"#,
+            None,
+            Some(1),
+            &crate::inventory::Limits::default(),
+            &|_| Ok(vec![target.clone()]),
+        )
+        .unwrap();
+        let submission_id = "raced-existing-origin";
+        let created_at_ms = crate::ring::now_unix_ms();
+        let planned = &prepared.planned[0];
+        let id = crate::token::stable_job_id(submission_id, "matrix:0", created_at_ms);
+        let rendered = planned
+            .render(&prepared.manifest, id.as_str(), &target.name)
+            .unwrap();
+        let transport = crate::transport::LocalTransport::new();
+        let client = JobClient::new(&transport);
+        client
+            .submit(
+                &target,
+                &SubmitRequest {
+                    command: rendered.command,
+                    cwd: rendered.cwd,
+                    env: rendered.env,
+                    tag: rendered.tag,
+                    manifest_id: Some(prepared.manifest.manifest.name.clone()),
+                    axes: planned.axes.clone(),
+                    slots: planned.slots,
+                    log_cap_bytes: 0,
+                    id: Some(id.clone()),
+                    ..SubmitRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !client.status(&target, &id).await.unwrap().is_terminal() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "concurrent existing job did not reach a terminal state"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let observer = Events {
+            placed: AtomicUsize::new(0),
+            finished: AtomicUsize::new(0),
+        };
+        let options = DrainOptions {
+            max_parallel: 1,
+            poll_interval: std::time::Duration::from_millis(5),
+            capacity_refresh_interval: std::time::Duration::from_millis(5),
+            log_cap_bytes: 0,
+            ..DrainOptions::default()
+        };
+        let environment = crate::env::CapturedEnvironment::capture(&[]);
+        let report = drain_with_clock_and_submission_id(
+            &client,
+            &prepared.hosts,
+            &prepared.manifest,
+            &prepared.planned,
+            &options,
+            &observer,
+            Some(submission_id),
+            Some(created_at_ms),
+            &environment,
+            None,
+            Vec::new(),
+            &prepared.hosts,
+            false,
+            &std::time::Instant::now,
+        )
+        .await
+        .unwrap();
+        assert!(report.running.is_empty(), "{report:?}");
+        assert!(report.finished.is_empty(), "{report:?}");
+        assert!(report.unplaced.is_empty(), "{report:?}");
+        assert_eq!(observer.placed.load(Ordering::Relaxed), 0);
+        assert_eq!(observer.finished.load(Ordering::Relaxed), 0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let poll = client
+                .poll_scoped(
+                    &target,
+                    std::slice::from_ref(&id),
+                    crate::launch::PollScope::All,
+                )
+                .await
+                .unwrap();
+            if poll.jobs.iter().any(|observation| {
+                observation.id == id
+                    && observation.status.is_terminal()
+                    && !observation.group_alive
+                    && !observation.supervisor_alive
+                    && observation.liveness_error.is_none()
+            }) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "existing-origin job did not become attributable and quiescent"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(!root.exists(), "owned target root remained after cleanup");
+    }
+
     #[tokio::test]
     async fn a_capacity_read_costs_one_slow_host_and_not_all_of_them() {
         // The drain's own reads used to be serial, so a round cost the sum of
@@ -4771,28 +7222,88 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the refresh regression coordinates foreign lease release and the held payload through ordered barriers"
+    )]
     #[tokio::test]
     async fn an_external_lease_release_is_seen_while_our_long_job_runs() {
-        use std::sync::Mutex;
+        use std::sync::{Arc, Mutex};
 
-        struct Placed(Mutex<Vec<usize>>);
+        struct Placed {
+            indices: Mutex<Vec<usize>>,
+            ids: Mutex<BTreeMap<usize, JobId>>,
+            changed: tokio::sync::Notify,
+        }
 
         impl DrainObserver for Placed {
             fn placed(&self, outcome: &JobOutcome) {
-                self.0.lock().unwrap().push(outcome.index);
+                self.indices.lock().unwrap().push(outcome.index);
+                self.ids
+                    .lock()
+                    .unwrap()
+                    .insert(outcome.index, outcome.id.clone());
+                self.changed.notify_waiters();
             }
         }
 
-        // One lease belongs to another client. The first job below uses the
-        // other slot for three seconds, leaving the second matrix point queued.
-        // The external client releases its lease before that job finishes. A
-        // drain that only asks after its own job finishes would place the queued
-        // point second only after five seconds; the deadline must notice the
-        // external change while the first job remains in flight.
-        let root =
-            std::env::temp_dir().join(format!("spacedeck-capacity-refresh-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
+        impl Placed {
+            fn id(&self, index: usize) -> Option<JobId> {
+                self.ids.lock().unwrap().get(&index).cloned()
+            }
+
+            async fn wait_for(&self, index: usize, timeout: std::time::Duration) -> bool {
+                tokio::time::timeout(timeout, async {
+                    loop {
+                        let notified = self.changed.notified();
+                        if self.indices.lock().unwrap().contains(&index) {
+                            return;
+                        }
+                        notified.await;
+                    }
+                })
+                .await
+                .is_ok()
+            }
+        }
+
+        async fn wait_for_settled(
+            client: &JobClient<'_>,
+            host: &Host,
+            id: &JobId,
+            timeout: std::time::Duration,
+        ) -> Result<(), String> {
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                let poll = client
+                    .poll_scoped(
+                        host,
+                        std::slice::from_ref(id),
+                        crate::launch::PollScope::All,
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if let Some(observation) = poll.jobs.iter().find(|job| &job.id == id)
+                    && observation.status.is_terminal()
+                    && observation.liveness_error.is_none()
+                    && !observation.group_alive
+                    && !observation.supervisor_alive
+                {
+                    return Ok(());
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!("job {id} did not settle cleanly"));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "spacedeck-capacity-refresh-{}-{}",
+            std::process::id(),
+            JobId::mint().as_str()
+        ));
+        std::fs::create_dir(&root).unwrap();
         let host = Host {
             name: "refresh".to_owned(),
             addr: "refresh".to_owned(),
@@ -4829,20 +7340,117 @@ mod tests {
         let release_host = host.clone();
         let release_id = held.clone();
         let release_contexts = external.contexts();
+        let own_started = root.join("own-started");
+        let own_release = root.join("own-release");
+        let observer = Arc::new(Placed {
+            indices: Mutex::new(Vec::new()),
+            ids: Mutex::new(BTreeMap::new()),
+            changed: tokio::sync::Notify::new(),
+        });
+        let release_observer = Arc::clone(&observer);
+        let own_started_by_release = own_started.clone();
+        let own_release_by_task = own_release.clone();
         let release = tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
             let transport = crate::transport::LocalTransport::new();
-            // This is a separate client, but it shares the already-probed
-            // target facts. A fresh capability probe includes host-side
-            // service discovery and can consume most of the short fixture
-            // window before cancellation is even published.
             let client = JobClient::with_contexts(&transport, release_contexts);
-            let result = client.cancel(&release_host, &release_id, 1).await;
-            result.unwrap();
+            let result: Result<(), String> = async {
+                let start_deadline =
+                    std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while !own_started_by_release.exists() {
+                    if std::time::Instant::now() >= start_deadline {
+                        return Err("owned payload did not publish its start marker".to_owned());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+
+                client
+                    .cancel(&release_host, &release_id, 1)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                wait_for_settled(
+                    &client,
+                    &release_host,
+                    &release_id,
+                    std::time::Duration::from_secs(10),
+                )
+                .await?;
+
+                let capacity_deadline =
+                    std::time::Instant::now() + std::time::Duration::from_secs(10);
+                loop {
+                    let capacity =
+                        read_capacity(&client, std::slice::from_ref(&release_host)).await;
+                    if capacity.iter().any(|candidate| candidate.free >= 1) {
+                        break;
+                    }
+                    if std::time::Instant::now() >= capacity_deadline {
+                        return Err("external lease release did not free one slot".to_owned());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+
+                let own_id = release_observer
+                    .id(0)
+                    .ok_or_else(|| "owned placement was not observed".to_owned())?;
+                let own_poll = client
+                    .poll_scoped(
+                        &release_host,
+                        std::slice::from_ref(&own_id),
+                        crate::launch::PollScope::All,
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let own_observation = own_poll
+                    .jobs
+                    .iter()
+                    .find(|job| job.id == own_id)
+                    .ok_or_else(|| "owned job disappeared before its release marker".to_owned())?;
+                if own_observation.status != JobStatus::Running
+                    || own_observation.liveness_error.is_some()
+                    || !own_observation.group_alive
+                    || !own_observation.supervisor_alive
+                {
+                    return Err(format!(
+                        "owned job was not still running after external release: {own_observation:?}"
+                    ));
+                }
+
+                if !release_observer
+                    .wait_for(1, std::time::Duration::from_secs(10))
+                    .await
+                {
+                    return Err("queued point was not placed while owned job was held".to_owned());
+                }
+                if own_release_by_task.exists() {
+                    return Err("owned payload was released before queued placement".to_owned());
+                }
+                Ok(())
+            }
+            .await;
+
+            if result.is_err() {
+                let cleanup = client.cancel(&release_host, &release_id, 1).await;
+                if let Err(error) = cleanup {
+                    let _ = std::fs::write(&own_release_by_task, "release\n");
+                    return Err(format!("could not clean up external job: {error}"));
+                }
+                if let Err(error) = wait_for_settled(
+                    &client,
+                    &release_host,
+                    &release_id,
+                    std::time::Duration::from_secs(10),
+                )
+                .await
+                {
+                    let _ = std::fs::write(&own_release_by_task, "release\n");
+                    return Err(format!("external job cleanup uncertain: {error}"));
+                }
+            }
+            std::fs::write(&own_release_by_task, "release\n").map_err(|error| error.to_string())?;
+            result
         });
 
-        let manifest = Manifest::from_toml(
-            r#"
+        let manifest_text = r#"
 [manifest]
 name = "external-refresh"
 on = "refresh"
@@ -4851,10 +7459,17 @@ on = "refresh"
 seed = ["own", "queued"]
 
 [job]
-command = ["sh", "-c", "if [ \"{seed}\" = own ]; then sleep 3; else true; fi"]
-"#,
+command = ["sh", "-c", "if [ \"{seed}\" = own ]; then : > __OWN_STARTED__; while [ ! -e __OWN_RELEASE__ ]; do sleep 0.01; done; else true; fi"]
+"#
+        .replace(
+            "__OWN_STARTED__",
+            &crate::render::sh_quote(&own_started.to_string_lossy()),
         )
-        .unwrap();
+        .replace(
+            "__OWN_RELEASE__",
+            &crate::render::sh_quote(&own_release.to_string_lossy()),
+        );
+        let manifest = Manifest::from_toml(&manifest_text).unwrap();
         let planned = manifest.expand(256).unwrap();
         let options = DrainOptions {
             max_parallel: 2,
@@ -4863,31 +7478,115 @@ command = ["sh", "-c", "if [ \"{seed}\" = own ]; then sleep 3; else true; fi"]
             log_cap_bytes: 0,
             ..DrainOptions::default()
         };
-        let observer = Placed(Mutex::new(Vec::new()));
         let client = JobClient::new(&transport);
         let report = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(30),
             drain_with_clock(
                 &client,
                 std::slice::from_ref(&host),
                 &manifest,
                 &planned,
                 &options,
-                &observer,
+                observer.as_ref(),
                 &std::time::Instant::now,
             ),
         )
         .await
         .expect("capacity refresh drain timed out")
         .unwrap();
-        release.await.unwrap();
+        release
+            .await
+            .expect("external release task panicked")
+            .unwrap();
 
         assert!(report.unplaced.is_empty(), "{:?}", report.unplaced);
         assert_eq!(report.finished.len(), 2, "{report:?}");
-        assert_eq!(*observer.0.lock().unwrap(), vec![0, 1]);
-        assert_eq!(report.finished[0].index, 1);
-        assert_eq!(report.finished[1].index, 0);
+        assert_eq!(*observer.indices.lock().unwrap(), vec![0, 1]);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn observation_batches_owned_and_earlier_jobs_once_per_host() {
+        struct CountPolls(std::sync::atomic::AtomicUsize);
+
+        impl crate::transport::Transport for CountPolls {
+            fn exec<'a>(
+                &'a self,
+                host: &'a Host,
+                _command: &'a str,
+                _stdin: Option<&'a [u8]>,
+            ) -> crate::transport::BoxFuture<
+                'a,
+                Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
+            > {
+                Box::pin(async move {
+                    self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Err(crate::transport::TransportError::Unreachable {
+                        host: host.name.clone(),
+                        message: "counting poll transport".to_owned(),
+                    })
+                })
+            }
+        }
+
+        let transport = CountPolls(std::sync::atomic::AtomicUsize::new(0));
+        let client = JobClient::new(&transport);
+        let target = host("batch", &[], 2);
+        let owned_id = JobId::mint();
+        let earlier_id = JobId::mint();
+        let owned = JobOutcome {
+            index: 0,
+            id: owned_id.clone(),
+            host: target.name.clone(),
+            tag: Some("owned".to_owned()),
+            status: JobStatus::Running,
+            slots: 1,
+            placed_at_unix_ms: 0,
+        };
+        let earlier = EarlierJob {
+            outcome: JobOutcome {
+                index: usize::MAX,
+                id: earlier_id.clone(),
+                host: target.name.clone(),
+                tag: Some("earlier".to_owned()),
+                status: JobStatus::Running,
+                slots: 1,
+                placed_at_unix_ms: 0,
+            },
+            liveness_uncertain: false,
+        };
+        let queued = job(1, &[]);
+        let mut state = DrainState {
+            queue: vec![&queued],
+            in_flight: BTreeMap::from([(owned_id, owned)]),
+            earlier: BTreeMap::from([((target.name.clone(), earlier_id), earlier)]),
+            terminal_holds: BTreeMap::new(),
+            observation_hosts: vec![target],
+            coordinated_admission: false,
+            report_earlier: false,
+            unavailable_observation_rounds: 0,
+            cursor: 0,
+            placements: 1,
+            report: DrainReport::default(),
+        };
+        let options = DrainOptions {
+            poll_interval: std::time::Duration::ZERO,
+            ..DrainOptions::default()
+        };
+
+        let mut admission = None;
+        let (_, polled, unavailable) = observe_round(
+            &client,
+            &options,
+            &SilentObserver,
+            &mut state,
+            &mut admission,
+        )
+        .await;
+
+        assert_eq!(transport.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(polled, Some(0));
+        assert!(unavailable);
     }
 
     fn host(name: &str, tags: &[&str], slots: u32) -> Host {
@@ -5364,6 +8063,599 @@ command = ["true"]
     }
 
     #[cfg(all(feature = "system", target_os = "linux"))]
+    async fn await_quiescent_job(
+        client: &JobClient<'_>,
+        target: &Host,
+        id: &JobId,
+    ) -> crate::job::JobObservation {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let poll = client
+                .poll_scoped(
+                    target,
+                    std::slice::from_ref(id),
+                    crate::launch::PollScope::All,
+                )
+                .await
+                .unwrap();
+            if let Some(observation) = poll.jobs.iter().find(|observation| {
+                observation.id == *id
+                    && observation.status.is_terminal()
+                    && !observation.group_alive
+                    && !observation.supervisor_alive
+                    && observation.liveness_error.is_none()
+                    && observation.run_id_error.is_none()
+            }) {
+                return observation.clone();
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "job {id} did not reach attributable terminal quiescence"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    #[cfg(all(feature = "system", target_os = "linux"))]
+    fn backdate_ended(state_root: &std::path::Path, id: &JobId) {
+        let ended = state_root.join("jobs").join(id.as_str()).join("ended");
+        let file = std::fs::OpenOptions::new().write(true).open(ended).unwrap();
+        let old = std::time::SystemTime::now()
+            .checked_sub(std::time::Duration::from_secs(2 * 24 * 60 * 60))
+            .unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
+    }
+
+    #[cfg(all(feature = "system", target_os = "linux"))]
+    #[derive(Clone, Copy)]
+    enum AckProgressFault {
+        RunSidecarCas,
+        SubmissionRecordCas,
+    }
+
+    #[cfg(all(feature = "system", target_os = "linux"))]
+    struct FailProgressAfterTargetAck {
+        inner: crate::local::HostTransport,
+        target_name: String,
+        fault: AckProgressFault,
+        acknowledged: std::sync::atomic::AtomicBool,
+        acknowledgements: std::sync::atomic::AtomicUsize,
+        injected_failures: std::sync::atomic::AtomicUsize,
+    }
+
+    #[cfg(all(feature = "system", target_os = "linux"))]
+    impl FailProgressAfterTargetAck {
+        fn decoded_script(command: &str) -> Option<String> {
+            use base64::Engine as _;
+
+            let encoded = command
+                .split_whitespace()
+                .find_map(|word| word.strip_prefix("SPACEDECK_SCRIPT_B64="))?;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .ok()?;
+            String::from_utf8(bytes).ok()
+        }
+
+        fn is_run_cas(command: &str) -> bool {
+            Self::decoded_script(command).is_some_and(|script| {
+                script.contains("SPACDECK_RUN_RECORD_V1") && script.contains("'cas'")
+            })
+        }
+
+        fn should_fail(&self, command: &str, stdin: Option<&[u8]>) -> bool {
+            if !self.acknowledged.load(std::sync::atomic::Ordering::Acquire) {
+                return false;
+            }
+            match self.fault {
+                AckProgressFault::RunSidecarCas => Self::is_run_cas(command),
+                AckProgressFault::SubmissionRecordCas => {
+                    stdin.is_some_and(|bytes| bytes.starts_with(b"SPACDECK_SUBMISSION_V1 "))
+                }
+            }
+        }
+    }
+
+    #[cfg(all(feature = "system", target_os = "linux"))]
+    impl crate::transport::Transport for FailProgressAfterTargetAck {
+        fn approval_identity(
+            &self,
+            host: &Host,
+        ) -> Result<serde_json::Value, crate::transport::TransportError> {
+            self.inner.approval_identity(host)
+        }
+
+        fn wire_command_for<'a>(
+            &'a self,
+            host: &'a Host,
+            wire: &'a crate::render::WireCommand,
+        ) -> crate::transport::BoxFuture<
+            'a,
+            Result<crate::render::WireCommand, crate::transport::TransportError>,
+        > {
+            self.inner.wire_command_for(host, wire)
+        }
+
+        fn exec<'a>(
+            &'a self,
+            host: &'a Host,
+            command: &'a str,
+            stdin: Option<&'a [u8]>,
+        ) -> crate::transport::BoxFuture<
+            'a,
+            Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
+        > {
+            Box::pin(async move {
+                if host.name == self.target_name && self.should_fail(command, stdin) {
+                    self.acknowledged
+                        .store(false, std::sync::atomic::Ordering::Release);
+                    self.injected_failures
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return Err(crate::transport::TransportError::ExecFailed {
+                        host: host.name.clone(),
+                        message: "injected authority progress failure after target ack".to_owned(),
+                    });
+                }
+                let outcome = self.inner.exec(host, command, stdin).await?;
+                if host.name == self.target_name
+                    && outcome
+                        .stdout
+                        .lines()
+                        .any(|line| line.starts_with("job_id="))
+                {
+                    self.acknowledgements
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.acknowledged
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
+                Ok(outcome)
+            })
+        }
+    }
+
+    #[cfg(all(feature = "system", target_os = "linux"))]
+    #[derive(Clone, Copy)]
+    enum ExpectedAckProgressSource {
+        RunSidecar,
+        SubmissionRecord,
+    }
+
+    #[cfg(all(feature = "system", target_os = "linux"))]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "exercise target acknowledgement, authority failure, exact evidence, and safe cleanup together"
+    )]
+    async fn assert_post_ack_progress_failure(
+        kind: crate::manifest::ManifestKind,
+        fault: AckProgressFault,
+        expected_source: ExpectedAckProgressSource,
+        expected_member: &str,
+        expected_observer_placements: usize,
+        expected_permit_state: crate::run::RunPermitState,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Events(AtomicUsize);
+        impl DrainObserver for Events {
+            fn placed(&self, _outcome: &JobOutcome) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let suffix = format!(
+            "{}-{}-{}",
+            std::process::id(),
+            crate::ring::now_unix_ms(),
+            JobId::mint().as_str()
+        );
+        let manifest_id = match kind {
+            crate::manifest::ManifestKind::Matrix => format!("ack-matrix-{suffix}"),
+            crate::manifest::ManifestKind::Gang => format!("ack-gang-{suffix}"),
+        };
+        let root = std::env::temp_dir().join(format!("spacedeck-{manifest_id}"));
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(0o700);
+            builder.create(&root).unwrap();
+        }
+        let mut target = host(&manifest_id, &[], 1);
+        target.local = true;
+        target.peer_addr = Some("127.0.0.1".to_owned());
+        target.state_root = Some(root.to_string_lossy().into_owned());
+        let inventory = vec![target.clone()];
+        let machine_id = std::fs::read_to_string("/etc/machine-id")
+            .unwrap()
+            .trim()
+            .to_owned();
+        let authority = crate::token::TokenAuthority::new(
+            &target.name,
+            machine_id,
+            format!("ack-progress-{suffix}"),
+        )
+        .unwrap();
+        let transport = FailProgressAfterTargetAck {
+            inner: crate::local::HostTransport::from_ssh(crate::ssh::SshTransport::new(
+                crate::ssh::SshConfigFile::default(),
+                "fixture-user".to_owned(),
+            )),
+            target_name: target.name.clone(),
+            fault,
+            acknowledged: std::sync::atomic::AtomicBool::new(false),
+            acknowledgements: AtomicUsize::new(0),
+            injected_failures: AtomicUsize::new(0),
+        };
+        let client = JobClient::new(&transport);
+        let command = match kind {
+            crate::manifest::ManifestKind::Matrix => format!(
+                "[manifest]\nname = {manifest_id:?}\non = {:?}\n\n[job]\ncommand = [\"true\"]\n\n[matrix]\npoint = [\"only\"]\n",
+                target.name
+            ),
+            crate::manifest::ManifestKind::Gang => format!(
+                "[manifest]\nname = {manifest_id:?}\nkind = \"gang\"\non = {:?}\nworkers = 1\nmin_workers = 1\n\n[job]\ncommand = [\"true\"]\nslots_per_job = 1\n",
+                target.name
+            ),
+        };
+        let prepared = prepare_submission(
+            &command,
+            None,
+            Some(1),
+            &crate::inventory::Limits::default(),
+            &|_| Ok(inventory.clone()),
+        )
+        .unwrap();
+        let options = SubmitOptions {
+            token: Some(format!("token-{suffix}")),
+            drain_to_completion: false,
+            concurrency: 1,
+            ..SubmitOptions::default()
+        };
+        let expected_run_id = submission_run_id(&prepared, &options).unwrap();
+        let observer = Events(AtomicUsize::new(0));
+        let error = submit_prepared_with_run_authority(
+            &client, &prepared, &options, &authority, &inventory, &observer,
+        )
+        .await
+        .expect_err("injected post-ack progress write must fail the submit");
+        assert_eq!(
+            transport.acknowledgements.load(Ordering::Relaxed),
+            1,
+            "exactly one target launch acknowledgement was observed"
+        );
+        assert_eq!(
+            transport.injected_failures.load(Ordering::Relaxed),
+            1,
+            "the authority failure was injected after that acknowledgement"
+        );
+        assert_eq!(
+            observer.0.load(Ordering::Relaxed),
+            expected_observer_placements,
+            "observer count records only callbacks already emitted before failure"
+        );
+        let selected = select_coordinated_run(
+            &client,
+            &authority,
+            &inventory,
+            &manifest_id,
+            Some(&expected_run_id),
+        )
+        .await
+        .unwrap();
+        let permit = selected
+            .record
+            .permits
+            .iter()
+            .find(|permit| permit.member_id == expected_member)
+            .expect("the exact run permit must remain retained");
+        let job_id = JobId::parse(&permit.job_id).unwrap();
+        assert_eq!(permit.host, target.name);
+        assert_eq!(permit.state, expected_permit_state);
+        let meta = client.meta(&target, &job_id).await.unwrap();
+        assert_eq!(meta.manifest_id.as_deref(), Some(manifest_id.as_str()));
+        assert_eq!(meta.run_id.as_ref(), Some(&expected_run_id));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let poll = client
+                .poll_scoped(&target, &[], crate::launch::PollScope::All)
+                .await
+                .unwrap();
+            assert_eq!(poll.jobs.len(), 1, "fixture target must contain one job");
+            let observation = &poll.jobs[0];
+            assert_eq!(observation.id, job_id);
+            assert_eq!(observation.run_id.as_ref(), Some(&expected_run_id));
+            assert!(observation.run_id_error.is_none());
+            if observation.status.is_terminal()
+                && !observation.group_alive
+                && !observation.supervisor_alive
+                && observation.liveness_error.is_none()
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "acknowledged target job did not become quiescent before cleanup"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let SubmitError::Client(crate::jobs::JobClientError::AcknowledgedRunProgress {
+            run_id,
+            member_id,
+            job_id: acknowledged_job_id,
+            host: acknowledged_host,
+            source,
+        }) = error
+        else {
+            panic!("post-ack failure lost its target-work evidence: {error}");
+        };
+        assert_eq!(run_id, expected_run_id);
+        assert_eq!(member_id, expected_member);
+        assert_eq!(acknowledged_job_id, job_id.as_str());
+        assert_eq!(acknowledged_host, target.name);
+        match (expected_source, *source) {
+            (
+                ExpectedAckProgressSource::RunSidecar,
+                crate::jobs::JobClientError::RunSidecarUnavailable { .. },
+            )
+            | (
+                ExpectedAckProgressSource::SubmissionRecord,
+                crate::jobs::JobClientError::SubmissionRecordUnavailable { .. },
+            ) => {}
+            (_, other) => panic!("unexpected durable progress source: {other}"),
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(
+            !root.exists(),
+            "owned post-ack fixture root remained after cleanup"
+        );
+    }
+
+    #[cfg(all(feature = "system", target_os = "linux"))]
+    #[tokio::test]
+    async fn matrix_acknowledged_progress_failure_keeps_exact_target_evidence() {
+        assert_post_ack_progress_failure(
+            crate::manifest::ManifestKind::Matrix,
+            AckProgressFault::RunSidecarCas,
+            ExpectedAckProgressSource::RunSidecar,
+            "matrix:0",
+            0,
+            crate::run::RunPermitState::Reserved,
+        )
+        .await;
+    }
+
+    #[cfg(all(feature = "system", target_os = "linux"))]
+    #[tokio::test]
+    async fn gang_acknowledged_rank_progress_failure_keeps_exact_target_evidence() {
+        assert_post_ack_progress_failure(
+            crate::manifest::ManifestKind::Gang,
+            AckProgressFault::RunSidecarCas,
+            ExpectedAckProgressSource::RunSidecar,
+            "gang-rank:0",
+            0,
+            crate::run::RunPermitState::Reserved,
+        )
+        .await;
+    }
+
+    #[cfg(all(feature = "system", target_os = "linux"))]
+    #[tokio::test]
+    async fn gang_acknowledged_tail_progress_failure_keeps_exact_target_evidence() {
+        assert_post_ack_progress_failure(
+            crate::manifest::ManifestKind::Gang,
+            AckProgressFault::SubmissionRecordCas,
+            ExpectedAckProgressSource::SubmissionRecord,
+            "gang-rank:0",
+            1,
+            crate::run::RunPermitState::Submitted,
+        )
+        .await;
+    }
+
+    #[cfg(all(feature = "system", target_os = "linux"))]
+    #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "exercise retention, durable permit release, and pruning through strict submit"
+    )]
+    async fn strict_submit_prunes_only_after_recording_run_tombstone() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Events {
+            placed: AtomicUsize,
+            finished: AtomicUsize,
+        }
+        impl DrainObserver for Events {
+            fn placed(&self, _outcome: &JobOutcome) {
+                self.placed.fetch_add(1, Ordering::Relaxed);
+            }
+            fn finished(&self, _outcome: &JobOutcome) {
+                self.finished.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "spacedeck-strict-retention-{}-{}",
+            std::process::id(),
+            crate::ring::now_unix_ms()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut target = host("authority", &[], 1);
+        target.local = true;
+        target.state_root = Some(root.to_string_lossy().into_owned());
+        let inventory = vec![target.clone()];
+        let machine_id = std::fs::read_to_string("/etc/machine-id")
+            .unwrap()
+            .trim()
+            .to_owned();
+        let authority =
+            crate::token::TokenAuthority::new("authority", machine_id, "strict-retention").unwrap();
+        let transport = crate::local::HostTransport::from_ssh(crate::ssh::SshTransport::new(
+            crate::ssh::SshConfigFile::default(),
+            "fixture-user".to_owned(),
+        ));
+        let client = JobClient::new(&transport);
+        let state_root =
+            std::path::PathBuf::from(client.context(&target).await.unwrap().state_root.path());
+
+        let legacy_id = client
+            .submit(
+                &target,
+                &SubmitRequest {
+                    command: crate::manifest::RenderedCommand::Argv(vec!["true".to_owned()]),
+                    ..SubmitRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        let legacy_observation = await_quiescent_job(&client, &target, &legacy_id).await;
+        assert!(legacy_observation.run_id.is_none());
+        backdate_ended(&state_root, &legacy_id);
+        let legacy_dir = state_root.join("jobs").join(legacy_id.as_str());
+
+        let prepared = prepare_submit(
+            r#"
+[manifest]
+name = "strict-retention"
+on = "authority"
+
+[job]
+command = ["true"]
+
+[matrix]
+seed = ["only"]
+"#,
+            None,
+            Some(1),
+            &crate::inventory::Limits::default(),
+            &|_| Ok(inventory.clone()),
+        )
+        .unwrap();
+        let options = SubmitOptions {
+            token: Some("strict-retention-token".to_owned()),
+            drain_to_completion: false,
+            retention_days: 1,
+            concurrency: 1,
+            ..SubmitOptions::default()
+        };
+        let events = Events {
+            placed: AtomicUsize::new(0),
+            finished: AtomicUsize::new(0),
+        };
+        let hook_calls = AtomicUsize::new(0);
+        let initial = submit_prepared_with_run_authority_and_hook(
+            &client,
+            &PreparedSubmission::Matrix(prepared.clone()),
+            &options,
+            &authority,
+            &inventory,
+            &events,
+            || async {
+                hook_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        let run_id = initial.run_id;
+        let SubmittedSubmission::Matrix(initial_report) = initial.outcome else {
+            panic!("initial strict submit did not return a matrix report");
+        };
+        assert!(initial_report.prune_failed.is_empty());
+        assert!(
+            !legacy_dir.exists(),
+            "strict submit did not prune old legacy work"
+        );
+        let selected = select_coordinated_run(
+            &client,
+            &authority,
+            &inventory,
+            "strict-retention",
+            Some(&run_id),
+        )
+        .await
+        .unwrap();
+        let job_id =
+            crate::token::stable_job_id(run_id.as_str(), "matrix:0", selected.record.created_at_ms);
+        let coordinated_observation = await_quiescent_job(&client, &target, &job_id).await;
+        assert_eq!(coordinated_observation.run_id.as_ref(), Some(&run_id));
+        let held = select_coordinated_run(
+            &client,
+            &authority,
+            &inventory,
+            "strict-retention",
+            Some(&run_id),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            held.record
+                .permits
+                .iter()
+                .find(|permit| permit.member_id == "matrix:0")
+                .map(|permit| permit.state),
+            Some(crate::run::RunPermitState::Submitted)
+        );
+        backdate_ended(&state_root, &job_id);
+        let coordinated_dir = state_root.join("jobs").join(job_id.as_str());
+        assert!(
+            coordinated_dir.is_dir(),
+            "the held permit must still have attributable target evidence before retry"
+        );
+
+        let retry = submit_prepared_with_run_authority_and_hook(
+            &client,
+            &PreparedSubmission::Matrix(prepared.clone()),
+            &options,
+            &authority,
+            &inventory,
+            &events,
+            || async {
+                hook_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(retry.run_id, run_id);
+        let SubmittedSubmission::AlreadyDone { .. } = retry.outcome else {
+            panic!("same-token retry did not return the durable completed state");
+        };
+        let tombstone = select_coordinated_run(
+            &client,
+            &authority,
+            &inventory,
+            "strict-retention",
+            Some(&run_id),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            tombstone
+                .record
+                .permits
+                .iter()
+                .find(|permit| permit.member_id == "matrix:0")
+                .map(|permit| permit.state),
+            Some(crate::run::RunPermitState::Released)
+        );
+        assert!(!coordinated_dir.exists());
+        assert_eq!(events.placed.load(Ordering::Relaxed), 1);
+        assert_eq!(events.finished.load(Ordering::Relaxed), 0);
+        assert_eq!(hook_calls.load(Ordering::Relaxed), 1);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(
+            !root.exists(),
+            "owned strict-retention root remained after cleanup"
+        );
+    }
+
+    #[cfg(all(feature = "system", target_os = "linux"))]
     #[tokio::test]
     #[allow(
         clippy::too_many_lines,
@@ -5392,9 +8684,13 @@ command = ["true"]
             std::process::id(),
             crate::ring::now_unix_ms()
         ));
-        let _ = std::fs::remove_dir_all(&root);
-        let target = host("authority", &[], 2);
-        let mut target = target;
+        std::fs::create_dir(&root).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut target = host("authority", &[], 2);
+        target.local = true;
         target.state_root = Some(root.to_string_lossy().into_owned());
         let inventory = vec![target.clone()];
         let machine_id = std::fs::read_to_string("/etc/machine-id")
@@ -5403,7 +8699,10 @@ command = ["true"]
             .to_owned();
         let authority =
             crate::token::TokenAuthority::new("authority", machine_id, "partial-recovery").unwrap();
-        let transport = crate::transport::LocalTransport::new();
+        let transport = crate::local::HostTransport::from_ssh(crate::ssh::SshTransport::new(
+            crate::ssh::SshConfigFile::default(),
+            "fixture-user".to_owned(),
+        ));
         let client = crate::jobs::JobClient::new(&transport);
         let manifest_text = r#"
 [manifest]
@@ -5419,77 +8718,109 @@ seed = ["zero", "one"]
         let prepared = prepare_submit(
             manifest_text,
             None,
-            None,
+            Some(1),
             &crate::inventory::Limits::default(),
             &|_| Ok(inventory.clone()),
         )
         .unwrap();
         let options = SubmitOptions {
             token: Some("partial-recovery-token".to_owned()),
-            drain_to_completion: true,
+            drain_to_completion: false,
             concurrency: 1,
             ..SubmitOptions::default()
         };
-
-        let claimed = claim_store_and_prune_with_authority(
-            &client, &prepared, &options, &authority, &inventory,
+        let hook_calls = AtomicUsize::new(0);
+        let submitted = submit_prepared_with_run_authority_and_hook(
+            &client,
+            &PreparedSubmission::Matrix(prepared.clone()),
+            &options,
+            &authority,
+            &inventory,
+            &SilentObserver,
+            || async {
+                hook_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
         )
         .await
         .unwrap();
-        let record = claimed.submission_record.unwrap();
-        let first = prepared.planned.iter().find(|job| job.index == 0).unwrap();
+        let run_id = submitted.run_id;
+        let selected = select_coordinated_run(
+            &client,
+            &authority,
+            &inventory,
+            "partial-recovery",
+            Some(&run_id),
+        )
+        .await
+        .unwrap();
         let first_id =
-            crate::token::stable_job_id(&record.submission_id, "matrix:0", record.created_at_ms);
-        client
-            .submit(
-                &target,
-                &crate::jobs::SubmitRequest {
-                    command: crate::manifest::RenderedCommand::Argv(vec!["true".to_owned()]),
-                    tag: Some("zero".to_owned()),
-                    manifest_id: Some("partial-recovery".to_owned()),
-                    axes: first.axes.clone(),
-                    slots: first.slots,
-                    log_cap_bytes: 4096,
-                    id: Some(first_id.clone()),
-                    ..crate::jobs::SubmitRequest::default()
-                },
-            )
-            .await
-            .unwrap();
+            crate::token::stable_job_id(run_id.as_str(), "matrix:0", selected.record.created_at_ms);
+        let created_at_ms = selected.record.created_at_ms;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !client
-            .status(&target, &first_id)
-            .await
-            .unwrap()
-            .is_terminal()
-        {
+        loop {
+            let poll = client
+                .poll_scoped(
+                    &target,
+                    std::slice::from_ref(&first_id),
+                    crate::launch::PollScope::All,
+                )
+                .await
+                .unwrap();
+            if poll.jobs.iter().any(|observation| {
+                observation.id == first_id
+                    && observation.status.is_terminal()
+                    && !observation.group_alive
+                    && !observation.supervisor_alive
+                    && observation.liveness_error.is_none()
+            }) {
+                break;
+            }
             assert!(
                 std::time::Instant::now() < deadline,
-                "existing recovery job did not reach a terminal state"
+                "existing recovery job did not become attributable and quiescent"
             );
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
 
+        assert_eq!(
+            selected
+                .record
+                .permits
+                .iter()
+                .find(|permit| permit.member_id == "matrix:0")
+                .map(|permit| permit.state),
+            Some(crate::run::RunPermitState::Submitted),
+            "the terminal member still holds its run-wide permit before retry"
+        );
         let observer = CountingObserver {
             placed: AtomicUsize::new(0),
             finished: AtomicUsize::new(0),
         };
-        let submitted = submit_manifest_with_authority_and_hook(
+        let submitted = submit_prepared_with_run_authority_and_hook(
             &client,
-            &prepared,
+            &PreparedSubmission::Matrix(prepared.clone()),
             &options,
             &authority,
             &inventory,
             &observer,
-            || async { Ok(()) },
+            || async {
+                hook_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
         )
         .await
         .unwrap();
-        let Submitted::Placed(report) = submitted else {
-            panic!("partial recovery unexpectedly reported an already-complete submission");
+        assert_eq!(
+            submitted.run_id, run_id,
+            "same-token retry changed run identity"
+        );
+        let SubmittedSubmission::Matrix(report) = submitted.outcome else {
+            panic!("partial recovery did not return a matrix report");
         };
-        assert_eq!(report.report.running.len(), 0, "{report:?}");
-        assert_eq!(report.report.finished.len(), 2, "{report:?}");
+        assert_eq!(report.report.running.len(), 1, "{report:?}");
+        assert_eq!(report.report.running[0].index, 1, "{report:?}");
+        assert_eq!(report.report.finished.len(), 1, "{report:?}");
         assert_eq!(
             report
                 .report
@@ -5497,7 +8828,7 @@ seed = ["zero", "one"]
                 .iter()
                 .map(|outcome| outcome.index)
                 .collect::<std::collections::BTreeSet<_>>(),
-            [0, 1].into_iter().collect()
+            [0].into_iter().collect()
         );
         assert_eq!(
             observer.placed.load(Ordering::Relaxed),
@@ -5506,10 +8837,340 @@ seed = ["zero", "one"]
         );
         assert_eq!(
             observer.finished.load(Ordering::Relaxed),
-            1,
+            0,
             "the recovered member must not replay completion hooks"
         );
-        let _ = std::fs::remove_dir_all(root);
+        assert_eq!(
+            hook_calls.load(Ordering::Relaxed),
+            1,
+            "the completed hook must not replay"
+        );
+        let after_retry = select_coordinated_run(
+            &client,
+            &authority,
+            &inventory,
+            "partial-recovery",
+            Some(&run_id),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            after_retry
+                .record
+                .permits
+                .iter()
+                .find(|permit| permit.member_id == "matrix:0")
+                .map(|permit| permit.state),
+            Some(crate::run::RunPermitState::Released),
+            "the observed terminal member's held permit must be released"
+        );
+        let second_id = crate::token::stable_job_id(run_id.as_str(), "matrix:1", created_at_ms);
+        assert_eq!(report.report.running[0].id, second_id);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let second_quiescent = loop {
+            let poll = client
+                .poll_scoped(
+                    &target,
+                    std::slice::from_ref(&second_id),
+                    crate::launch::PollScope::All,
+                )
+                .await
+                .unwrap();
+            if let Some(observation) = poll.jobs.iter().find(|observation| {
+                observation.id == second_id
+                    && observation.status.is_terminal()
+                    && !observation.group_alive
+                    && !observation.supervisor_alive
+                    && observation.liveness_error.is_none()
+            }) {
+                break (poll.boot_id, observation.clone());
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "second recovery job did not become attributable and quiescent"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        let ids = [first_id, second_id];
+
+        let before_resume = select_coordinated_run(
+            &client,
+            &authority,
+            &inventory,
+            "partial-recovery",
+            Some(&run_id),
+        )
+        .await
+        .unwrap();
+        assert!(
+            validate_run_target_evidence(&before_resume.record, &[]).is_err(),
+            "a missing target record must not release a submitted permit"
+        );
+        let mut diagnostic = second_quiescent.1.clone();
+        diagnostic.liveness_error = Some("injected uncertainty".to_owned());
+        assert!(
+            crate::run::RunReleaseEvidence::from_observation(
+                &before_resume.record,
+                "matrix:1",
+                &target.name,
+                &second_quiescent.0,
+                &diagnostic,
+            )
+            .is_err(),
+            "a diagnostic observation must not release a submitted permit"
+        );
+
+        let hosts_for = |expression: &str| {
+            if expression == "authority" {
+                Ok(inventory.clone())
+            } else {
+                Err(format!("unexpected expression {expression:?}"))
+            }
+        };
+        let mut coordinated = find_coordinated_resumption(
+            &client,
+            &authority,
+            &inventory,
+            "partial-recovery",
+            None,
+            Some(1),
+            &crate::inventory::Limits::default(),
+            &hosts_for,
+            1,
+            Some("authority"),
+        )
+        .await
+        .unwrap();
+        assert!(coordinated.inner.remaining.is_empty());
+        let second_permit_state = coordinated
+            .record
+            .permits
+            .iter()
+            .find(|permit| permit.member_id == "matrix:1")
+            .expect("the second member keeps its acknowledged permit")
+            .state;
+        if second_permit_state != crate::run::RunPermitState::Released {
+            let expected = coordinated.record.clone();
+            let mut next = expected.clone();
+            let evidence = crate::run::RunReleaseEvidence::from_observation(
+                &expected,
+                "matrix:1",
+                &target.name,
+                &second_quiescent.0,
+                &second_quiescent.1,
+            )
+            .unwrap();
+            next.release_member(evidence).unwrap();
+            client
+                .compare_exchange_run_with_authority(
+                    Some(&authority),
+                    &inventory,
+                    &expected.manifest_id,
+                    &expected.run_id,
+                    &expected,
+                    &next,
+                )
+                .await
+                .unwrap();
+            coordinated.record = next;
+        }
+        let submission_identity = coordinated.record.token_identity.clone().unwrap();
+        let submission_owner = crate::token::TokenOwner::new_at(
+            run_id.as_str(),
+            Some(&coordinated.record.fingerprint),
+            Some(coordinated.record.created_at_ms),
+        )
+        .unwrap();
+        let durable_submission = client
+            .read_submission_record_with_identity(
+                &authority,
+                &inventory,
+                &submission_identity,
+                &submission_owner,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        // Reproduce a crash-era v4 record whose run sidecar has durable
+        // Submitted/Released evidence but whose token progress lost launches.
+        let mut incomplete_submission = durable_submission.clone();
+        incomplete_submission.admission = None;
+        incomplete_submission.progress.launch = crate::token::SubmissionLaunchPhase::Pending;
+        incomplete_submission.progress.launched_members.clear();
+        client
+            .store_submission_record_cas_with_identity(
+                &authority,
+                &inventory,
+                &submission_identity,
+                &submission_owner,
+                &durable_submission,
+                &incomplete_submission,
+            )
+            .await
+            .unwrap();
+        let mut stale_released_run = coordinated.record.clone();
+        stale_released_run
+            .permits
+            .iter_mut()
+            .find(|permit| permit.member_id == "matrix:0")
+            .unwrap()
+            .state = crate::run::RunPermitState::Reserved;
+        let caller_cap = stale_released_run.options.max_parallel;
+        let mut stale_released_admission = RunMatrixAdmission {
+            client: &client,
+            authority: &authority,
+            inventory: &inventory,
+            record: &mut stale_released_run,
+            submission: Some(&mut incomplete_submission),
+            submission_identity: Some(&submission_identity),
+            submission_owner: Some(&submission_owner),
+            caller_cap,
+        };
+        reconcile_reserved_submission_progress(
+            &mut stale_released_admission,
+            &coordinated.inner.existing,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !incomplete_submission.is_completed(),
+            "Released recovery should repair only its exact member"
+        );
+
+        let mut stale_submitted_run = coordinated.record.clone();
+        stale_submitted_run
+            .permits
+            .iter_mut()
+            .find(|permit| permit.member_id == "matrix:1")
+            .unwrap()
+            .state = crate::run::RunPermitState::Reserved;
+        let caller_cap = stale_submitted_run.options.max_parallel;
+        let mut stale_submitted_admission = RunMatrixAdmission {
+            client: &client,
+            authority: &authority,
+            inventory: &inventory,
+            record: &mut stale_submitted_run,
+            submission: Some(&mut incomplete_submission),
+            submission_identity: Some(&submission_identity),
+            submission_owner: Some(&submission_owner),
+            caller_cap,
+        };
+        reconcile_reserved_submission_progress(
+            &mut stale_submitted_admission,
+            &coordinated.inner.existing,
+        )
+        .await
+        .unwrap();
+        assert!(
+            incomplete_submission.is_completed(),
+            "conflict rereads of Released and Submitted permits must repair token progress"
+        );
+
+        let resumed = resume_coordinated_manifest(
+            &client,
+            &coordinated,
+            &options,
+            &authority,
+            &inventory,
+            &observer,
+        )
+        .await
+        .unwrap();
+        assert!(resumed.report.running.is_empty());
+        assert!(resumed.report.finished.is_empty());
+        let after_empty_resume = select_coordinated_run(
+            &client,
+            &authority,
+            &inventory,
+            "partial-recovery",
+            Some(&run_id),
+        )
+        .await
+        .unwrap();
+        assert!(
+            after_empty_resume
+                .record
+                .permits
+                .iter()
+                .all(|permit| permit.state == crate::run::RunPermitState::Released),
+            "an empty-queue resume must release all quiescent submitted permits"
+        );
+
+        let submitted = submit_prepared_with_run_authority_and_hook(
+            &client,
+            &PreparedSubmission::Matrix(prepared.clone()),
+            &options,
+            &authority,
+            &inventory,
+            &observer,
+            || async {
+                hook_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(submitted.run_id, run_id);
+        let SubmittedSubmission::AlreadyDone { .. } = submitted.outcome else {
+            panic!("final same-token retry did not return the durable completed state");
+        };
+        assert_eq!(observer.placed.load(Ordering::Relaxed), 1);
+        assert_eq!(observer.finished.load(Ordering::Relaxed), 0);
+        assert_eq!(hook_calls.load(Ordering::Relaxed), 1);
+
+        let old_ended_time = std::time::SystemTime::now()
+            .checked_sub(std::time::Duration::from_secs(2 * 24 * 60 * 60))
+            .unwrap();
+        let target_state_root =
+            std::path::PathBuf::from(client.context(&target).await.unwrap().state_root.path());
+        for id in &ids {
+            let ended = target_state_root
+                .join("jobs")
+                .join(id.as_str())
+                .join("ended");
+            let file = std::fs::OpenOptions::new().write(true).open(ended).unwrap();
+            file.set_times(std::fs::FileTimes::new().set_modified(old_ended_time))
+                .unwrap();
+        }
+        assert_eq!(
+            client
+                .prune_with_run_authority(&target, 1, Some(&authority), &inventory)
+                .await
+                .unwrap(),
+            ids.len()
+        );
+        let after_prune = find_coordinated_resumption(
+            &client,
+            &authority,
+            &inventory,
+            "partial-recovery",
+            None,
+            Some(1),
+            &crate::inventory::Limits::default(),
+            &hosts_for,
+            1,
+            Some("authority"),
+        )
+        .await
+        .unwrap();
+        assert!(after_prune.inner.existing.is_empty());
+        assert!(after_prune.inner.remaining.is_empty());
+        let pruned_resume = resume_coordinated_manifest(
+            &client,
+            &after_prune,
+            &options,
+            &authority,
+            &inventory,
+            &observer,
+        )
+        .await
+        .unwrap();
+        assert!(pruned_resume.report.running.is_empty());
+        assert!(pruned_resume.report.finished.is_empty());
+        assert_eq!(observer.placed.load(Ordering::Relaxed), 1);
+        assert_eq!(hook_calls.load(Ordering::Relaxed), 1);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(!root.exists(), "owned recovery root remained after cleanup");
     }
 
     /// Each stage is its own variant, because the CLI names the file for two

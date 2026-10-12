@@ -7,12 +7,42 @@
 
 use std::io::Write as _;
 use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
 struct Fixture {
     root: PathBuf,
     listener: TcpListener,
+}
+
+/// Match the capability probe's machine identity source order for local authority.
+fn local_machine_id() -> String {
+    for path in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
+        if let Ok(value) = std::fs::read_to_string(path) {
+            let value = value.trim();
+            if !value.is_empty() {
+                return value.to_owned();
+            }
+        }
+    }
+    let output = std::process::Command::new("uname")
+        .arg("-n")
+        .output()
+        .expect("run uname for local fixture machine identity");
+    assert!(
+        output.status.success(),
+        "uname failed for local fixture identity"
+    );
+    let machine_id = String::from_utf8(output.stdout)
+        .expect("uname returned non-UTF-8 local fixture identity")
+        .trim()
+        .to_owned();
+    assert!(
+        !machine_id.is_empty(),
+        "local fixture machine identity is empty"
+    );
+    machine_id
 }
 
 impl Fixture {
@@ -33,6 +63,21 @@ impl Fixture {
             std::process::id()
         ));
         std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for directory in [
+            "tmp",
+            "config",
+            "cache",
+            "data",
+            "runtime",
+            "state",
+            "config-dirs",
+            "data-dirs",
+        ] {
+            let path = root.join(directory);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         std::fs::create_dir(root.join(".ssh")).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         std::fs::write(
@@ -81,7 +126,10 @@ command_timeout = "50ms"
             .env("XDG_CONFIG_HOME", self.root.join("config"))
             .env("XDG_CACHE_HOME", self.root.join("cache"))
             .env("XDG_DATA_HOME", self.root.join("data"))
+            .env("XDG_RUNTIME_DIR", self.root.join("runtime"))
             .env("XDG_STATE_HOME", self.root.join("state"))
+            .env("XDG_CONFIG_DIRS", self.root.join("config-dirs"))
+            .env("XDG_DATA_DIRS", self.root.join("data-dirs"))
             .env("SPACEDECK_CONFIG", self.root.join("config.toml"));
         command
     }
@@ -152,10 +200,31 @@ command_timeout = "50ms"
         response
     }
 
-    fn plan_token(response: &serde_json::Value) -> String {
-        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+    fn plan(response: &serde_json::Value) -> serde_json::Value {
+        let text = response["result"]["content"][0]["text"].as_str().unwrap_or_else(|| {
+            let response_keys = response
+                .as_object()
+                .map(|object| object.keys().collect::<Vec<_>>());
+            let result_keys = response["result"]
+                .as_object()
+                .map(|object| object.keys().collect::<Vec<_>>());
+            let error = &response["error"];
+            let error_code = error["code"].as_i64();
+            let public_data_code = error["data"]["code"].as_str();
+            let error_keys = error
+                .as_object()
+                .map(|object| object.keys().collect::<Vec<_>>());
+            panic!(
+                "MCP plan response lacked text content (response keys: {response_keys:?}, result keys: {result_keys:?}, JSON-RPC error code: {error_code:?}, public data.code: {public_data_code:?}, error keys: {error_keys:?})"
+            );
+        });
         let plan: serde_json::Value = serde_json::from_str(text).unwrap();
         assert_eq!(plan["confirmation_required"], true, "{plan}");
+        plan
+    }
+
+    fn plan_token(response: &serde_json::Value) -> String {
+        let plan = Self::plan(response);
         plan["plan_token"].as_str().unwrap().to_owned()
     }
 
@@ -225,7 +294,19 @@ command_timeout = "50ms"
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
+        if std::thread::panicking() {
+            eprintln!(
+                "retaining failed approval fixture root: {}",
+                self.root.display()
+            );
+            return;
+        }
+        std::fs::remove_dir_all(&self.root).unwrap();
+        assert!(
+            !self.root.exists(),
+            "fixture root remains: {}",
+            self.root.display()
+        );
     }
 }
 
@@ -391,16 +472,28 @@ fn changed_native_environment_cannot_reuse_an_explicit_mcp_context_approval() {
 #[test]
 fn changed_server_passthrough_values_invalidate_a_submit_approval_after_restart() {
     let fixture = Fixture::new("passthrough-restart");
+    let state_root = fixture.root.join("target-state");
+    std::fs::create_dir(&state_root).unwrap();
+    std::fs::set_permissions(&state_root, std::fs::Permissions::from_mode(0o700)).unwrap();
     let config_path = fixture.root.join("config.toml");
     let config = std::fs::read_to_string(&config_path).unwrap();
+    let machine_id = local_machine_id();
     std::fs::write(
         config_path,
         format!(
-            "{}\n[token_authority]\nlocator = \"node\"\nmachine_id = \"fixture-machine\"\nnamespace = \"fixture\"\n",
-            config.replace(
-                "[defaults]\n",
-                "[defaults]\nenv_passthrough = [\"SPACEDECK_APPROVAL_PASSTHROUGH\"]\n",
-            ),
+            "{}\n[token_authority]\nlocator = \"node\"\nmachine_id = {machine_id:?}\nnamespace = \"fixture\"\n",
+            config
+                .replace(
+                    "[defaults]\n",
+                    "[defaults]\nenv_passthrough = [\"SPACEDECK_APPROVAL_PASSTHROUGH\"]\n",
+                )
+                .replace(
+                    "[hosts.node]\naddr = \"approval-fixture\"\n",
+                    &format!(
+                        "[hosts.node]\nlocal = true\nstate_root = {:?}\n",
+                        state_root.to_string_lossy()
+                    ),
+                ),
         ),
     )
     .unwrap();
@@ -416,7 +509,9 @@ fn changed_server_passthrough_values_invalidate_a_submit_approval_after_restart(
             "synthetic-passthrough-original",
         )],
     );
-    let token = Fixture::plan_token(&planned);
+    let plan = Fixture::plan(&planned);
+    let token = plan["plan_token"].as_str().unwrap().to_owned();
+    arguments["run_id"] = plan["run_id"].as_str().unwrap().into();
     assert!(
         !planned
             .to_string()
@@ -432,6 +527,7 @@ fn changed_server_passthrough_values_invalidate_a_submit_approval_after_restart(
             "synthetic-passthrough-changed",
         )],
     );
+    assert_eq!(fixture.pending_connections(), 0);
     let wire = refused.to_string();
     assert!(wire.contains("minted for a different submit"), "{wire}");
     assert!(!wire.contains("synthetic-passthrough-changed"));

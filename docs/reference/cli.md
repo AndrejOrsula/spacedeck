@@ -212,9 +212,9 @@ $ spacedeck submit [OPTIONS] <MANIFEST>
 | `--drain` | Run the queue to completion instead of placing what fits and returning.<br><br>The drain runs in *this* process: jobs already launched survive its death, but the queue pauses. Run it inside a session on an always-on host, and use `resume` to pick it back up.<br><br>Default: `false` |
 | `--plan` | Print the placement plan and exit without launching anything.<br><br>A matrix manifest contacts no host: placement is recomputed at drain time anyway, so the plan is what the inventory says. A **gang** does contact them, because admission is all-or-nothing up front and the answer depends on how many slots are actually free — a plan drawn from declared capacity would promise an admission that then fails.<br><br>Default: `false` |
 | `--allow-degraded` | Place onto hosts probed `degraded`, accepting a weaker cancel guarantee<br><br>Default: `false` |
-| `--max-parallel <N>` | Most jobs from this manifest running at once |
+| `--max-parallel <N>` | Maximum jobs this coordinated run may hold at once; callers share this cap |
 | `--on <SET>` | Host-set expression, overriding the manifest's `on` |
-| `--token <TOKEN>` | Idempotency token: submitting twice with the same one submits once.<br><br>The token's record lives on a target, not here, because the case it exists for is a client that died between launching and recording. A repeat reports what the first submit produced and changes nothing. |
+| `--token <TOKEN>` | Idempotency token: submitting twice with the same one submits once.<br><br>The token's record lives on a target, not here, because the case it exists for is a client that died between launching and recording. A repeat recovers the same run and its results, and may place remaining work within its shared cap. It does not replay completed members or completed hooks. |
 | `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
@@ -462,10 +462,11 @@ $ spacedeck resume [OPTIONS] <MANIFEST-ID>
 | Option | Description |
 |--------|-------------|
 | `<MANIFEST-ID>` | The manifest's name, as its `[manifest] name` gives it<br><br>Required. |
-| `--on <SET>` | Narrow where the rest may be placed: only hosts in both SET and the manifest's own `on` (or a job's `on`). Never widens. Also where the stored manifest is searched for; without it, `@all`.<br><br>Hosts that could hold a point are still read. One that does not answer refuses the resume unless SET leaves it out, and then it is named. |
+| `--run-id <RUN-ID>` | Select this exact coordinated run, even when it is the only match; unknown explicit IDs never fall back to name lookup. Omit for a unique coordinated match. Legacy state remains `--plan` only |
+| `--on <SET>` | Narrow matrix placement to SET intersected with each original host constraint; never widen. Gang supervision keeps the selected run's full membership. Uncertain held permits remain counted when SET omits their pinned host.<br><br>Coordinated runs load their immutable snapshot from the configured authority. Legacy name-path state remains available to `resume --plan` within the selected host set, but cannot authorize placement. |
 | `--plan` | Show what would be re-queued, and exit<br><br>Default: `false` |
 | `--allow-degraded` | Place onto hosts probed `degraded`<br><br>Default: `false` |
-| `--max-parallel <N>` | Most jobs from this manifest running at once |
+| `--max-parallel <N>` | Per-caller ceiling for new placements. May lower, never raise, the run's persisted shared cap; a lower value does not change other callers' cap |
 | `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |
@@ -567,6 +568,7 @@ $ spacedeck watch [OPTIONS] <GANG-ID>
 | Option | Description |
 |--------|-------------|
 | `<GANG-ID>` | The stored gang identity returned by submission<br><br>Required. |
+| `--run-id <RUN_ID>` | Select one coordinated run when a manifest name has several lineages |
 | `--on <SET>` | Host-set expression to search. Defaults to `@all`<br><br>Default: `@all` |
 | `--interval <DURATION>` | Time between polls: a duration such as `2s`, or bare seconds<br><br>Default: `2` |
 | `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |

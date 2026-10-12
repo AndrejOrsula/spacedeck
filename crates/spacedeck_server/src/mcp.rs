@@ -60,6 +60,7 @@ fn safety_capability() -> rmcp::model::JsonObject {
     features.insert("safe_plan_summaries".to_owned(), Value::Bool(true));
     features.insert("typed_mutations".to_owned(), Value::Bool(true));
     features.insert("interactive_watches".to_owned(), Value::Bool(true));
+    features.insert("coordinated_runs".to_owned(), Value::Bool(true));
 
     let mut capability = serde_json::Map::new();
     capability.insert("schema".to_owned(), json!(answers::schema()));
@@ -769,6 +770,7 @@ impl Spacedeck {
                         manifest: text,
                         drain: Some(false),
                         idempotency_token: token,
+                        run_id: args.run_id.clone(),
                         hosts: args.hosts.clone().or(on),
                         plan: args.plan,
                         plan_token: args.plan_token.clone(),
@@ -1021,25 +1023,17 @@ impl Spacedeck {
             .map_err(ErrorData::from)
     }
 
-    /// Re-adopt a stored manifest and place matrix work that is left.
-    ///
-    /// The whole point, reachable from an agent: the manifest's text and
-    /// every job it produced live on the targets, so this works from a process
-    /// that has never seen the file. An agent whose session ended mid-drain had
-    /// no way back before this — the jobs kept running, and nothing would ever
-    /// place the rest of the queue.
-    ///
-    /// It places what fits and returns, rather than draining to completion. A
-    /// tool call that blocked for the length of a sweep is not a tool an agent
-    /// can use; poll `job_status`, and call this again for the rest. A partial
-    /// gang restart is refused because its original admission and peer world
-    /// must remain fixed.
+    /// Re-adopt a coordinated run and place what is left. Optional `run_id`
+    /// selects one exact submission when the manifest name has multiple runs;
+    /// omission succeeds only for one catalog match. Legacy state is readable
+    /// but cannot authorize placement. A partial gang restart remains refused
+    /// because its original admission and peer world must remain fixed.
     #[rmcp::tool(annotations(read_only_hint = false, destructive_hint = true))]
     pub(crate) async fn resume(
         &self,
         Parameters(args): Parameters<ResumeArgs>,
     ) -> Result<Json<answers::Gated<answers::ResumeAnswer>>, ErrorData> {
-        self.resume_operation(args)
+        Box::pin(self.resume_operation(args))
             .await
             .map(Json)
             .map_err(ErrorData::from)
@@ -1700,7 +1694,8 @@ impl ServerHandler for Spacedeck {
                  capabilities.experimental[spacedeck/safety] object. REST clients get the \
                  same object from GET /api/v1/capabilities. Before sending a mutation, a \
                  client must check that its features include plan_only, narrowed_sync and \
-                 typed_mutations; that check is the negotiation, and no request field or \
+                 typed_mutations before mutations; before submit, resume, or gang watch, it \
+                 must also check coordinated_runs. That check is the negotiation; no request field or \
                  method replaces it.\n\n\
                  An argument that does not parse is a tool result with isError whose text \
                  begins \"invalid_arguments: \" and names the problem: correct the call. Every \
@@ -1898,9 +1893,9 @@ fn client_record(info: &rmcp::model::InitializeRequestParams) -> spacedeck::audi
 /// What a client said it can be asked to do, as a sorted list of names.
 ///
 /// Only the capabilities a server can act on are listed, and each is named as
-/// the wire names it, dotted where the capability has a shape beneath it:
-/// `elicitation.form` is the one the plan gate needs to have seen before it
-/// can become a dialog rather than a convention. `experimental` is not
+/// the wire names it, dotted where the capability has a shape beneath it,
+/// such as `elicitation.form`. Recording a capability does not enable it.
+/// `experimental` is not
 /// listed — it carries whatever a client wants and has no agreed meaning — and
 /// neither are the extensions, which have a field of their own.
 fn declared_capabilities(capabilities: &rmcp::model::ClientCapabilities) -> Vec<String> {
@@ -1946,7 +1941,7 @@ mod schema_check;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
     use std::fmt::Write as _;
     use std::sync::{
         Arc, Mutex,
@@ -1954,12 +1949,21 @@ mod tests {
     };
 
     use rmcp::handler::server::wrapper::Parameters;
-    use spacedeck::job::{JobId, JobMeta};
+    use serde_json::Value;
+    use spacedeck::job::{JOB_META_V2_SCHEMA, JobId, JobMeta};
+    use spacedeck::manifest::ManifestKind;
     use spacedeck::plan::PlanStore;
+    use spacedeck::run::{RunId, RunRecord};
+    use spacedeck::ssh::{SshConfigFile, SshTransport};
+    use spacedeck::token::{
+        SubmissionCandidateHost, SubmissionMember, SubmissionOptions, TokenAuthority, stable_job_id,
+    };
     use spacedeck::transport::{BoxFuture, ExecOutcome, LocalTransport, Transport, TransportError};
-    use spacedeck::{Host, Inventory};
+    use spacedeck::{Host, HostTransport, Inventory};
 
-    use super::{client_record, declared_capabilities, tool_is_read_only, tool_manifest};
+    use super::{
+        client_record, declared_capabilities, safety_capability, tool_is_read_only, tool_manifest,
+    };
 
     #[test]
     fn replay_lookup_variants_preserve_served_error_codes() {
@@ -2041,17 +2045,17 @@ on = "gone"
     /// A local transport with deterministic capability answers and a call log.
     ///
     /// `LocalTransport` is still used for the operation itself, so these tests
-    /// exercise the same rendered scripts as a target. The first call for each
-    /// host is the capability probe; pinning its identity keeps the state root
-    /// under the test directory and avoids depending on the machine running
-    /// the test.
+    /// exercise the same rendered scripts as a target. Capability probes use
+    /// one stable synthetic identity on every fresh probe, while operation
+    /// results still come from the target transport.
     #[derive(Clone)]
     struct ResumeTransport {
         local: LocalTransport,
-        probed: Arc<Mutex<BTreeSet<String>>>,
+        local_host: Arc<HostTransport>,
         calls: Arc<Mutex<Vec<String>>>,
         uncertain_poll: Arc<AtomicBool>,
         synthetic_poll: Arc<AtomicBool>,
+        synthetic_job_id: Arc<Mutex<String>>,
     }
 
     impl ResumeTransport {
@@ -2062,15 +2066,23 @@ on = "gone"
                     .fold(LocalTransport::new(), |transport, host| {
                         transport.with_unreachable(*host)
                     }),
-                probed: Arc::new(Mutex::new(BTreeSet::new())),
+                local_host: Arc::new(HostTransport::from_ssh(SshTransport::new(
+                    SshConfigFile::default(),
+                    "spacedeck-fixture".to_owned(),
+                ))),
                 calls: Arc::new(Mutex::new(Vec::new())),
                 uncertain_poll: Arc::new(AtomicBool::new(false)),
                 synthetic_poll: Arc::new(AtomicBool::new(false)),
+                synthetic_job_id: Arc::new(Mutex::new("sd-01JTESTTESTTESTTESTTESTTAB".to_owned())),
             }
         }
 
         fn calls(&self) -> Vec<String> {
             self.calls.lock().unwrap().clone()
+        }
+
+        fn clear_calls(&self) {
+            self.calls.lock().unwrap().clear();
         }
 
         fn set_uncertain_poll(&self, uncertain: bool) {
@@ -2079,6 +2091,10 @@ on = "gone"
 
         fn set_synthetic_poll(&self, synthetic: bool) {
             self.synthetic_poll.store(synthetic, Ordering::Release);
+        }
+
+        fn set_synthetic_job_id(&self, job_id: &JobId) {
+            *self.synthetic_job_id.lock().unwrap() = job_id.as_str().to_owned();
         }
     }
 
@@ -2093,10 +2109,11 @@ on = "gone"
             let command = command.to_owned();
             let stdin = stdin.map(<[u8]>::to_vec);
             let local = self.local.clone();
-            let probed = Arc::clone(&self.probed);
+            let local_host = Arc::clone(&self.local_host);
             let calls = Arc::clone(&self.calls);
             let uncertain_poll = Arc::clone(&self.uncertain_poll);
             let synthetic_poll = Arc::clone(&self.synthetic_poll);
+            let synthetic_job_id = Arc::clone(&self.synthetic_job_id);
             Box::pin(async move {
                 calls.lock().unwrap().push(host.name.clone());
                 if local.unreachable.iter().any(|name| name == &host.name) {
@@ -2105,19 +2122,26 @@ on = "gone"
                         message: "synthetic unreachable host".to_owned(),
                     });
                 }
-                let first = probed.lock().unwrap().insert(host.name.clone());
-                if first {
+                let is_capability_probe = command
+                    == spacedeck::capability::bootstrap_wire_command(
+                        spacedeck::capability::PROBE_SCRIPT,
+                    );
+                if !host.local && is_capability_probe {
                     return Ok(ExecOutcome {
                         exit: Some(0),
                         stdout: "uname=Linux x86_64\nhost=resume-test\nsh=yes\nsetsid=yes\n\
-                                  setsid_wait=yes\nbase64=-d\nsha256=sha256sum\nproc=yes\n\
+                                  setsid_wait=yes\nbase64=-d\nsha256=sha256sum\nproc=yes\nhas_python3=yes\n\
                                   machine_id=resume-test-machine\nboot_id=\nhome=/tmp\n"
                             .to_owned(),
                         stderr: String::new(),
                         truncated: false,
                     });
                 }
-                let mut outcome = local.exec(&host, &command, stdin.as_deref()).await?;
+                let mut outcome = if host.local {
+                    local_host.exec(&host, &command, stdin.as_deref()).await?
+                } else {
+                    local.exec(&host, &command, stdin.as_deref()).await?
+                };
                 if synthetic_poll.load(Ordering::Acquire)
                     && (outcome.stdout.contains("poll_complete") || outcome.exit == Some(2))
                 {
@@ -2126,8 +2150,14 @@ on = "gone"
                     } else {
                         "liveness=ok"
                     };
+                    let job_id = synthetic_job_id.lock().unwrap().clone();
+                    let boot_id = outcome
+                        .stdout
+                        .lines()
+                        .find_map(|line| line.strip_prefix("boot_id\t"))
+                        .unwrap_or("resume-test-machine");
                     outcome.stdout = format!(
-                        "boot_id\tresume-test-machine\njob\tsd-01JTESTTESTTESTTESTTESTTAB\trunning\t\tyes,yes\t\tresume-matrix\t\tno\t\t{liveness}\npoll_complete\t1\n"
+                        "boot_id\t{boot_id}\njob\t{job_id}\trunning\t\tyes,yes\t\tresume-matrix\t\tno\t\t{liveness}\tv2:{RESUME_RUN_ID}\npoll_complete\t1\n"
                     );
                     outcome.stderr.clear();
                     outcome.exit = Some(if uncertain_poll.load(Ordering::Acquire) {
@@ -2147,6 +2177,14 @@ on = "gone"
                 }
                 Ok(outcome)
             })
+        }
+
+        fn approval_identity(&self, host: &Host) -> Result<serde_json::Value, TransportError> {
+            if host.local {
+                self.local_host.approval_identity(host)
+            } else {
+                self.local.approval_identity(host)
+            }
         }
     }
 
@@ -2176,8 +2214,495 @@ on = "gone"
         )
     }
 
+    fn coordinated_resume_deck(
+        base: &std::path::Path,
+        transport: ResumeTransport,
+        hosts: &[&str],
+    ) -> super::Spacedeck {
+        assert!(base.is_absolute(), "fixture state root must be absolute");
+        create_private_test_dir(base);
+        let authority_root = base.join("h1");
+        create_private_test_dir(&authority_root);
+        create_private_test_dir(&authority_root.join(local_machine_id()));
+        let mut text = format!("[defaults]\nstate_root = {:?}\n\n", base.to_string_lossy());
+        for host in hosts {
+            if *host == "h1" {
+                write!(
+                    text,
+                    "[hosts.h1]\nlocal = true\npeer_addr = \"127.0.0.1\"\nstate_root = {:?}\nslots = 2\n\n",
+                    authority_root.to_string_lossy()
+                )
+                .unwrap();
+            } else {
+                write!(
+                    text,
+                    "[hosts.{host}]\naddr = \"{host}\"\npeer_addr = \"192.0.2.{}\"\nstate_root = {:?}\nslots = 2\n\n",
+                    hosts.iter().position(|candidate| *candidate == *host).unwrap() + 1,
+                    base.join(host).to_string_lossy()
+                )
+                .unwrap();
+            }
+        }
+        let (mut config, inventory) = Inventory::from_toml(&text).unwrap();
+        config.token_authority =
+            Some(TokenAuthority::new("h1", local_machine_id(), "mcp-resume-tests").unwrap());
+        super::Spacedeck::new_with_transport(
+            config,
+            inventory,
+            Arc::new(transport),
+            PlanStore::at(base.join("plans")),
+            None,
+            None,
+            None,
+        )
+    }
+
+    const RESUME_RUN_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    async fn resume_candidate_identities(
+        client: &spacedeck::jobs::JobClient<'_>,
+        inventory: &[Host],
+    ) -> Vec<SubmissionCandidateHost> {
+        let mut candidates = Vec::with_capacity(inventory.len());
+        for host in inventory {
+            let (machine_id, state_root) = match client.context(host).await {
+                Ok(context) => (
+                    context
+                        .capabilities
+                        .machine_id
+                        .as_deref()
+                        .unwrap_or("resume-test-machine")
+                        .to_owned(),
+                    context.state_root.path().to_owned(),
+                ),
+                Err(_) => (
+                    "resume-test-machine".to_owned(),
+                    host.state_root
+                        .as_deref()
+                        .unwrap_or("/tmp/spacedeck-mcp-resume")
+                        .to_owned()
+                        + "/resume-test-machine",
+                ),
+            };
+            let candidate = SubmissionCandidateHost::new(
+                host.name.clone(),
+                host.addr.clone(),
+                machine_id,
+                state_root,
+            )
+            .unwrap();
+            let candidate = if host.local {
+                let approval = client.transport().approval_identity(host).unwrap();
+                assert_eq!(approval["backend"], "local");
+                let uid = u32::try_from(approval["uid"].as_u64().unwrap()).unwrap();
+                let hostname = approval["hostname"].as_str().unwrap().to_owned();
+                candidate
+                    .with_local_identity(spacedeck::inventory::LocalIdentity { uid, hostname })
+                    .unwrap()
+            } else {
+                candidate
+            };
+            candidates.push(candidate);
+        }
+        candidates
+    }
+
+    async fn register_resume_run(
+        deck: &super::Spacedeck,
+        manifest_id: &str,
+        kind: ManifestKind,
+        snapshot: &str,
+        members: Vec<SubmissionMember>,
+        submitted: &[(&str, &str)],
+    ) -> RunRecord {
+        let authority = TokenAuthority::new("h1", local_machine_id(), "mcp-resume-tests").unwrap();
+        let client = deck.job_client();
+        let inventory = deck.inventory().hosts().to_vec();
+        let pin = client
+            .measure_run_authority_pin(Some(&authority), &inventory)
+            .await
+            .unwrap();
+        let candidates = resume_candidate_identities(&client, &inventory).await;
+        let (run_id, fingerprint, submission_identity, created_at_ms) =
+            claim_resume_run_identity(&client, &authority, &inventory).await;
+        let (run_members, admitted_members) =
+            resume_run_members(kind, snapshot, members, submitted);
+        let mut record = RunRecord::new(
+            run_id.clone(),
+            manifest_id,
+            kind,
+            fingerprint,
+            created_at_ms,
+            SubmissionOptions {
+                allow_degraded: false,
+                drain_to_completion: true,
+                max_parallel: run_members.len().max(1),
+                max_tenants: None,
+                retention_days: 7,
+                log_cap_bytes: 1024,
+                env_passthrough: Vec::new(),
+            },
+            spacedeck::jobs::run::run_snapshot_digest(snapshot.as_bytes()),
+            pin,
+            candidates,
+            run_members,
+            Some(submission_identity),
+        )
+        .unwrap();
+        client
+            .create_run_with_authority(Some(&authority), &inventory, &record, snapshot.as_bytes())
+            .await
+            .unwrap();
+        register_resume_run_permits(
+            &client,
+            &authority,
+            &inventory,
+            &mut record,
+            &admitted_members,
+            submitted,
+        )
+        .await;
+        register_resume_submission_progress(
+            &client,
+            &authority,
+            &inventory,
+            &record,
+            snapshot,
+            &admitted_members,
+        )
+        .await;
+        record
+    }
+
+    async fn claim_resume_run_identity(
+        client: &spacedeck::jobs::JobClient<'_>,
+        authority: &TokenAuthority,
+        inventory: &[Host],
+    ) -> (RunId, String, spacedeck::token::TokenIdentity, u64) {
+        let run_id = RunId::parse(RESUME_RUN_ID).unwrap();
+        let fingerprint = "b".repeat(64);
+        let raw_token = format!("spacedeck-internal-run-{}", run_id.as_str());
+        let identity = authority.token(&raw_token).unwrap();
+        let owner = match client
+            .claim_token_with_authority(
+                authority,
+                inventory,
+                &raw_token,
+                run_id.as_str(),
+                &fingerprint,
+            )
+            .await
+            .unwrap()
+        {
+            spacedeck::token::AuthorityClaim::Won(owner) => owner,
+            claim => panic!("fresh isolated fixture must win its token claim: {claim:?}"),
+        };
+        let created_at_ms = owner
+            .created_at_ms
+            .expect("a new authority claim carries its creation timestamp");
+        (run_id, fingerprint, identity, created_at_ms)
+    }
+
+    fn resume_run_members(
+        kind: ManifestKind,
+        snapshot: &str,
+        members: Vec<SubmissionMember>,
+        submitted: &[(&str, &str)],
+    ) -> (Vec<SubmissionMember>, Vec<SubmissionMember>) {
+        match kind {
+            ManifestKind::Matrix => {
+                let immutable = members
+                    .iter()
+                    .map(|member| SubmissionMember::new(member.id.clone(), member.ordinal))
+                    .collect();
+                let admitted = submitted
+                    .iter()
+                    .map(|(member_id, host)| {
+                        let mut member = members
+                            .iter()
+                            .find(|member| member.id == *member_id)
+                            .expect("submitted matrix member is in the immutable plan")
+                            .clone();
+                        member.host = Some((*host).to_owned());
+                        member
+                    })
+                    .collect();
+                (immutable, admitted)
+            }
+            ManifestKind::Gang => {
+                let manifest = spacedeck::manifest::Manifest::from_toml(snapshot).unwrap();
+                let plan = spacedeck::gang::GangPlan::from_manifest(&manifest).unwrap();
+                let immutable = plan
+                    .ranks
+                    .iter()
+                    .map(|rank| {
+                        SubmissionMember::new(format!("gang-rank:{}", rank.rank), rank.rank)
+                    })
+                    .collect();
+                (immutable, members)
+            }
+        }
+    }
+
+    async fn register_resume_run_permits(
+        client: &spacedeck::jobs::JobClient<'_>,
+        authority: &TokenAuthority,
+        inventory: &[Host],
+        record: &mut RunRecord,
+        admitted_members: &[SubmissionMember],
+        submitted: &[(&str, &str)],
+    ) {
+        for member in admitted_members {
+            let host = member
+                .host
+                .as_deref()
+                .expect("admitted fixture member has a host");
+            let job_id = stable_job_id(record.run_id.as_str(), &member.id, record.created_at_ms);
+            let expected = record.clone();
+            let mut reserved = expected.clone();
+            reserved
+                .reserve_member(
+                    &member.id,
+                    job_id.as_str(),
+                    host,
+                    record.options.max_parallel,
+                )
+                .unwrap();
+            persist_resume_run_transition(client, authority, inventory, &expected, &reserved).await;
+            *record = reserved;
+            if submitted
+                .iter()
+                .any(|(id, submitted_host)| *id == member.id && *submitted_host == host)
+            {
+                let expected = record.clone();
+                let mut next = expected.clone();
+                next.mark_submitted(&member.id, job_id.as_str()).unwrap();
+                persist_resume_run_transition(client, authority, inventory, &expected, &next).await;
+                *record = next;
+            }
+        }
+    }
+
+    async fn persist_resume_run_transition(
+        client: &spacedeck::jobs::JobClient<'_>,
+        authority: &TokenAuthority,
+        inventory: &[Host],
+        expected: &RunRecord,
+        next: &RunRecord,
+    ) {
+        client
+            .compare_exchange_run_with_authority(
+                Some(authority),
+                inventory,
+                &expected.manifest_id,
+                &expected.run_id,
+                expected,
+                next,
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn register_resume_submission_progress(
+        client: &spacedeck::jobs::JobClient<'_>,
+        authority: &TokenAuthority,
+        inventory: &[Host],
+        run: &RunRecord,
+        snapshot: &str,
+        admitted_members: &[SubmissionMember],
+    ) {
+        let identity = run.token_identity.as_ref().unwrap();
+        let owner = spacedeck::token::TokenOwner::new_at(
+            run.run_id.as_str(),
+            Some(&run.fingerprint),
+            Some(run.created_at_ms),
+        )
+        .unwrap();
+        let candidate_hosts = run
+            .candidates
+            .iter()
+            .map(|candidate| candidate.name.clone())
+            .collect::<Vec<_>>();
+        let mut progress = spacedeck::token::SubmissionRecord::new_with_candidates_and_identities(
+            run.run_id.as_str(),
+            run.manifest_id.clone(),
+            run.kind,
+            run.fingerprint.clone(),
+            run.created_at_ms,
+            run.options.clone(),
+            candidate_hosts.clone(),
+            run.candidates.clone(),
+            run.members.clone(),
+        )
+        .unwrap();
+        progress.mark_hook_running().unwrap();
+        progress.mark_hook_completed().unwrap();
+        match run.kind {
+            ManifestKind::Matrix => {
+                for permit in &run.permits {
+                    progress
+                        .mark_member_admitted(&permit.member_id, &permit.host, &candidate_hosts)
+                        .unwrap();
+                    if permit.state == spacedeck::run::RunPermitState::Submitted {
+                        progress.mark_member_launched(&permit.member_id).unwrap();
+                    }
+                }
+            }
+            ManifestKind::Gang => {
+                let admission =
+                    resume_gang_submission_admission(snapshot, admitted_members, inventory);
+                progress.mark_launch_ready(admission).unwrap();
+                for permit in &run.permits {
+                    if permit.state == spacedeck::run::RunPermitState::Submitted {
+                        progress.mark_member_launched(&permit.member_id).unwrap();
+                    }
+                }
+            }
+        }
+        client
+            .store_submission_record_with_identity(
+                authority, inventory, identity, &owner, &progress,
+            )
+            .await
+            .unwrap();
+    }
+
+    fn matrix_members(hosts: &[Option<&str>]) -> Vec<SubmissionMember> {
+        hosts
+            .iter()
+            .enumerate()
+            .map(|(ordinal, host)| SubmissionMember {
+                id: format!("matrix:{ordinal}"),
+                ordinal: u32::try_from(ordinal).unwrap(),
+                host: host.map(str::to_owned),
+                local_rank: 0,
+                slots: 1,
+            })
+            .collect()
+    }
+
+    fn local_machine_id() -> String {
+        for path in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
+            if let Ok(value) = std::fs::read_to_string(path) {
+                let value = value.trim();
+                if !value.is_empty() {
+                    return value.to_owned();
+                }
+            }
+        }
+        HostTransport::from_ssh(SshTransport::new(
+            SshConfigFile::default(),
+            "spacedeck-fixture".to_owned(),
+        ))
+        .local_identity()
+        .expect("local target identity")
+        .hostname
+    }
+
+    fn create_private_test_dir(path: &std::path::Path) {
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        builder.create(path).unwrap_or_else(|error| {
+            panic!(
+                "exclusively create private fixture directory {}: {error}",
+                path.display()
+            )
+        });
+    }
+
     fn resume_root(base: &std::path::Path, host: &str) -> std::path::PathBuf {
-        base.join(host).join("resume-test-machine")
+        let local_root = base.join(host).join(local_machine_id());
+        if host == "h1" && local_root.is_dir() {
+            local_root
+        } else {
+            base.join(host).join("resume-test-machine")
+        }
+    }
+
+    fn resume_gang_submission_admission(
+        snapshot: &str,
+        members: &[SubmissionMember],
+        inventory: &[Host],
+    ) -> spacedeck::token::SubmissionAdmission {
+        let manifest = spacedeck::manifest::Manifest::from_toml(snapshot).unwrap();
+        let plan = spacedeck::gang::GangPlan::from_manifest(&manifest).unwrap();
+        let mut assignments = members
+            .iter()
+            .map(|member| {
+                let host = member.host.clone().unwrap();
+                spacedeck::gang::Assignment {
+                    rank: member.ordinal,
+                    host,
+                    local_rank: member.local_rank,
+                    slots: member.slots,
+                }
+            })
+            .collect::<Vec<_>>();
+        assignments.sort_by_key(|assignment| assignment.rank);
+        let addresses = assignments
+            .iter()
+            .map(|assignment| {
+                let host = inventory
+                    .iter()
+                    .find(|host| host.name == assignment.host)
+                    .expect("admitted member host is in fixture inventory");
+                (
+                    assignment.rank,
+                    spacedeck::gang::peer_address(host).expect("fixture peer address"),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let coord_addr = addresses.get(&0).unwrap().clone();
+        let peers = assignments
+            .iter()
+            .map(|assignment| format!("{}:{}", addresses[&assignment.rank], plan.coord_port))
+            .collect::<Vec<_>>();
+        let mut material = format!(
+            "{}\0{}\0{}\0",
+            assignments.len(),
+            coord_addr,
+            plan.coord_port
+        );
+        for assignment in &assignments {
+            let _ = write!(
+                material,
+                "{}\0{}\0{}\0{}\0",
+                assignment.rank, assignment.host, assignment.local_rank, assignment.slots
+            );
+        }
+        for peer in &peers {
+            material.push_str(peer);
+            material.push('\0');
+        }
+        let fingerprint = spacedeck::token::fingerprint(material.as_bytes());
+        let hosts = assignments
+            .iter()
+            .map(|assignment| assignment.host.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let token_members = assignments
+            .iter()
+            .map(|assignment| {
+                SubmissionMember::on_host(
+                    format!("gang-rank:{}", assignment.rank),
+                    assignment.rank,
+                    assignment.host.clone(),
+                )
+                .with_admission_facts(assignment.local_rank, assignment.slots)
+            })
+            .collect();
+        let mut admission =
+            spacedeck::token::SubmissionAdmission::new(hosts, token_members, fingerprint).unwrap();
+        admission.world_size = u32::try_from(assignments.len()).unwrap();
+        admission.coord_addr = coord_addr;
+        admission.coord_port = plan.coord_port;
+        admission.peers = peers;
+        admission
     }
 
     fn write_manifest(base: &std::path::Path, host: &str) {
@@ -2186,39 +2711,37 @@ on = "gone"
         std::fs::write(path, GANG_MANIFEST).unwrap();
     }
 
-    fn write_rank(base: &std::path::Path, state_host: &str, rank: u32, host: &str) {
-        write_rank_for(
-            base,
-            state_host,
-            rank,
-            host,
-            "resume-gang",
-            "resume-gang",
-            2,
-        );
+    #[derive(Clone, Copy)]
+    struct CoordinatedRankFixture<'a> {
+        rank: u32,
+        host: &'a str,
+        manifest_id: &'a str,
+        gang_id: &'a str,
+        world_size: u32,
     }
 
-    fn write_rank_for(
+    fn write_coordinated_rank_for(
         base: &std::path::Path,
         state_host: &str,
-        rank: u32,
-        host: &str,
-        manifest_id: &str,
-        gang_id: &str,
-        world_size: u32,
-    ) {
-        let id = JobId::parse(if rank == 0 {
-            "sd-01JTESTTESTTESTTESTTESTTES"
-        } else {
-            "sd-01JTESTTESTTESTTESTTESTTEF"
-        })
-        .unwrap();
+        fixture: CoordinatedRankFixture<'_>,
+        run: &RunRecord,
+    ) -> JobId {
+        let CoordinatedRankFixture {
+            rank,
+            host,
+            manifest_id,
+            gang_id,
+            world_size,
+        } = fixture;
+        let member_id = format!("gang-rank:{rank}");
+        let id = stable_job_id(run.run_id.as_str(), &member_id, run.created_at_ms);
         let path = resume_root(base, state_host).join(format!("jobs/{id}"));
         std::fs::create_dir_all(&path).unwrap();
         std::fs::write(path.join("status"), "exited:0\n").unwrap();
         let meta = JobMeta {
-            schema: spacedeck::contract::SCHEMA.to_owned(),
-            job_id: id,
+            run_id: Some(run.run_id.clone()),
+            schema: JOB_META_V2_SCHEMA.to_owned(),
+            job_id: id.clone(),
             manifest_id: Some(manifest_id.to_owned()),
             gang_id: Some(gang_id.to_owned()),
             rank: Some(rank),
@@ -2234,16 +2757,25 @@ on = "gone"
             workflow_external_work: None,
         };
         std::fs::write(path.join("meta.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+        id
     }
 
-    fn write_matrix_job(base: &std::path::Path, state_host: &str, seed: &str) {
-        let id = JobId::parse("sd-01JTESTTESTTESTTESTTESTTAB").unwrap();
+    fn write_coordinated_matrix_job(
+        base: &std::path::Path,
+        state_host: &str,
+        seed: &str,
+        member_ordinal: u32,
+        run: &RunRecord,
+    ) -> JobId {
+        let member_id = format!("matrix:{member_ordinal}");
+        let id = stable_job_id(run.run_id.as_str(), &member_id, run.created_at_ms);
         let path = resume_root(base, state_host).join(format!("jobs/{id}"));
         std::fs::create_dir_all(&path).unwrap();
         std::fs::write(path.join("status"), "running\n").unwrap();
         let meta = JobMeta {
-            schema: spacedeck::contract::SCHEMA.to_owned(),
-            job_id: id,
+            run_id: Some(run.run_id.clone()),
+            schema: JOB_META_V2_SCHEMA.to_owned(),
+            job_id: id.clone(),
             manifest_id: Some("resume-matrix".to_owned()),
             gang_id: None,
             rank: None,
@@ -2259,6 +2791,7 @@ on = "gone"
             workflow_external_work: None,
         };
         std::fs::write(path.join("meta.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+        id
     }
 
     /// Every tool the read-only token may call.
@@ -2342,6 +2875,14 @@ on = "gone"
     }
 
     #[test]
+    fn safety_handshake_advertises_coordinated_run_support() {
+        assert_eq!(
+            safety_capability()["features"]["coordinated_runs"],
+            Value::Bool(true)
+        );
+    }
+
+    #[test]
     fn the_capabilities_a_client_declares_are_named_the_way_the_wire_names_them() {
         // Built from the wire's own JSON rather than from a struct literal:
         // these types are `non_exhaustive`, and a test that goes through the
@@ -2351,8 +2892,8 @@ on = "gone"
         )
         .expect("the wire shape of a client's capabilities");
         // Sorted, dotted where the capability has a shape beneath it, and
-        // `sampling` absent because it was not offered. the plan-gate dialog
-        // turns on `elicitation.form` being visible here.
+        // `sampling` absent because it was not offered. Capability recording
+        // does not enable elicitation in the plan gate.
         assert_eq!(
             declared_capabilities(&capabilities),
             ["elicitation", "elicitation.form", "roots"]
@@ -2429,6 +2970,13 @@ on = "gone"
         assert_unknown_field_is_rejected::<super::ResumeArgs>(serde_json::json!({
             "manifest_id": "manifest"
         }));
+        let run_id = "a".repeat(64);
+        let selected = serde_json::from_value::<super::ResumeArgs>(serde_json::json!({
+            "manifest_id": "manifest",
+            "run_id": run_id
+        }))
+        .expect("resume publishes its optional run selector");
+        assert_eq!(selected.run_id.as_deref(), Some(run_id.as_str()));
     }
 
     /// A read that ignored a misspelled argument answered a different
@@ -2652,12 +3200,43 @@ on = "gone"
         let _ = std::fs::remove_dir_all(&base);
         let transport = ResumeTransport::new(&[]);
         let observed = transport.clone();
-        let deck = resume_deck(&base, transport, &["h1"]);
+        let deck = coordinated_resume_deck(&base, transport, &["h1"]);
         write_manifest(&base, "h1");
-        write_rank(&base, "h1", 0, "h1");
+        let members = (0..2)
+            .map(|rank| SubmissionMember {
+                id: format!("gang-rank:{rank}"),
+                ordinal: rank,
+                host: Some("h1".to_owned()),
+                local_rank: rank,
+                slots: 1,
+            })
+            .collect();
+        let run_id = register_resume_run(
+            &deck,
+            "resume-gang",
+            ManifestKind::Gang,
+            GANG_MANIFEST,
+            members,
+            &[("gang-rank:0", "h1")],
+        )
+        .await;
+        let rank_id = write_coordinated_rank_for(
+            &base,
+            "h1",
+            CoordinatedRankFixture {
+                rank: 0,
+                host: "h1",
+                manifest_id: "resume-gang",
+                gang_id: "resume-gang",
+                world_size: 2,
+            },
+            &run_id,
+        );
+        observed.clear_calls();
 
         let Err(error) = deck
             .resume(Parameters(super::ResumeArgs {
+                run_id: Some(run_id.run_id.to_string()),
                 manifest_id: "resume-gang".to_owned(),
                 hosts: Some("@all".to_owned()),
                 plan: None,
@@ -2675,10 +3254,18 @@ on = "gone"
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(observed.calls().len(), 4, "{error}");
+        assert!(observed.calls().iter().all(|host| host == "h1"), "{error}");
         assert!(
             !resume_root(&base, "h1")
-                .join("jobs/sd-01JTESTTESTTESTTESTTESTTEF")
+                .join(format!(
+                    "jobs/{}",
+                    stable_job_id(run_id.run_id.as_str(), "gang-rank:1", run_id.created_at_ms)
+                ))
+                .exists()
+        );
+        assert!(
+            resume_root(&base, "h1")
+                .join(format!("jobs/{rank_id}"))
                 .exists()
         );
         let _ = std::fs::remove_dir_all(base);
@@ -2693,11 +3280,55 @@ on = "gone"
         let _ = std::fs::remove_dir_all(&base);
         let transport = ResumeTransport::new(&["down"]);
         let observed = transport.clone();
-        let deck = resume_deck(&base, transport, &["h1", "down"]);
+        let deck = coordinated_resume_deck(&base, transport, &["h1", "down"]);
         write_manifest(&base, "h1");
+        let members = (0..2)
+            .map(|rank| SubmissionMember {
+                id: format!("gang-rank:{rank}"),
+                ordinal: rank,
+                host: Some("h1".to_owned()),
+                local_rank: rank,
+                slots: 1,
+            })
+            .collect();
+        let run_id = register_resume_run(
+            &deck,
+            "resume-gang",
+            ManifestKind::Gang,
+            GANG_MANIFEST,
+            members,
+            &[("gang-rank:0", "h1"), ("gang-rank:1", "h1")],
+        )
+        .await;
+        write_coordinated_rank_for(
+            &base,
+            "h1",
+            CoordinatedRankFixture {
+                rank: 0,
+                host: "h1",
+                manifest_id: "resume-gang",
+                gang_id: "resume-gang",
+                world_size: 2,
+            },
+            &run_id,
+        );
+        write_coordinated_rank_for(
+            &base,
+            "h1",
+            CoordinatedRankFixture {
+                rank: 1,
+                host: "h1",
+                manifest_id: "resume-gang",
+                gang_id: "resume-gang",
+                world_size: 2,
+            },
+            &run_id,
+        );
+        observed.clear_calls();
 
         let Err(error) = deck
             .resume(Parameters(super::ResumeArgs {
+                run_id: Some(run_id.run_id.to_string()),
                 manifest_id: "resume-gang".to_owned(),
                 hosts: Some("@all".to_owned()),
                 plan: None,
@@ -2728,14 +3359,56 @@ on = "gone"
         let _ = std::fs::remove_dir_all(&base);
         let transport = ResumeTransport::new(&[]);
         let observed = transport.clone();
-        let deck = resume_deck(&base, transport, &["h1", "h2"]);
+        let deck = coordinated_resume_deck(&base, transport, &["h1", "h2"]);
         write_manifest(&base, "h1");
         write_manifest(&base, "h2");
-        write_rank(&base, "h1", 0, "h1");
-        write_rank(&base, "h1", 1, "h1");
+        let members = (0..2)
+            .map(|rank| SubmissionMember {
+                id: format!("gang-rank:{rank}"),
+                ordinal: rank,
+                host: Some("h1".to_owned()),
+                local_rank: rank,
+                slots: 1,
+            })
+            .collect();
+        let run_id = register_resume_run(
+            &deck,
+            "resume-gang",
+            ManifestKind::Gang,
+            GANG_MANIFEST,
+            members,
+            &[("gang-rank:0", "h1"), ("gang-rank:1", "h1")],
+        )
+        .await;
+        write_coordinated_rank_for(
+            &base,
+            "h1",
+            CoordinatedRankFixture {
+                rank: 0,
+                host: "h1",
+                manifest_id: "resume-gang",
+                gang_id: "resume-gang",
+                world_size: 2,
+            },
+            &run_id,
+        );
+        write_coordinated_rank_for(
+            &base,
+            "h1",
+            CoordinatedRankFixture {
+                rank: 1,
+                host: "h1",
+                manifest_id: "resume-gang",
+                gang_id: "resume-gang",
+                world_size: 2,
+            },
+            &run_id,
+        );
+        observed.clear_calls();
 
         let answer = deck
             .resume(Parameters(super::ResumeArgs {
+                run_id: Some(run_id.run_id.to_string()),
                 manifest_id: "resume-gang".to_owned(),
                 hosts: Some("@all".to_owned()),
                 plan: None,
@@ -2749,6 +3422,7 @@ on = "gone"
             panic!("complete gang resume was not a preview: {answer:?}");
         };
         assert_eq!(preview.manifest_id, "resume-gang");
+        assert_eq!(preview.run_id, run_id.run_id.as_str());
         assert_eq!(preview.total, 2);
         assert_eq!(preview.already_placed, 2);
         assert_eq!(preview.remaining, 0);
@@ -2759,20 +3433,69 @@ on = "gone"
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(observed.calls().len(), 7, "{:?}", observed.calls());
+        assert!(
+            observed
+                .calls()
+                .iter()
+                .all(|host| host == "h1" || host == "h2")
+        );
         let _ = std::fs::remove_dir_all(base);
     }
 
     #[tokio::test]
     async fn elastic_admitted_gang_is_complete_below_requested_workers() {
         let base = scratch("resume-gang-elastic");
-        let deck = resume_deck(&base, ResumeTransport::new(&[]), &["h1"]);
+        let transport = ResumeTransport::new(&[]);
+        let observed = transport.clone();
+        let deck = coordinated_resume_deck(&base, transport, &["h1"]);
         write_named_manifest(&base, "h1", "resume-elastic", ELASTIC_GANG_MANIFEST);
-        write_rank_for(&base, "h1", 0, "h1", "resume-elastic", "resume-elastic", 2);
-        write_rank_for(&base, "h1", 1, "h1", "resume-elastic", "resume-elastic", 2);
+        let members = (0..2)
+            .map(|rank| SubmissionMember {
+                id: format!("gang-rank:{rank}"),
+                ordinal: rank,
+                host: Some("h1".to_owned()),
+                local_rank: rank,
+                slots: 1,
+            })
+            .collect();
+        let run_id = register_resume_run(
+            &deck,
+            "resume-elastic",
+            ManifestKind::Gang,
+            ELASTIC_GANG_MANIFEST,
+            members,
+            &[("gang-rank:0", "h1"), ("gang-rank:1", "h1")],
+        )
+        .await;
+        write_coordinated_rank_for(
+            &base,
+            "h1",
+            CoordinatedRankFixture {
+                rank: 0,
+                host: "h1",
+                manifest_id: "resume-elastic",
+                gang_id: "resume-elastic",
+                world_size: 2,
+            },
+            &run_id,
+        );
+        write_coordinated_rank_for(
+            &base,
+            "h1",
+            CoordinatedRankFixture {
+                rank: 1,
+                host: "h1",
+                manifest_id: "resume-elastic",
+                gang_id: "resume-elastic",
+                world_size: 2,
+            },
+            &run_id,
+        );
+        observed.clear_calls();
 
         let answer = deck
             .resume(Parameters(super::ResumeArgs {
+                run_id: Some(run_id.run_id.to_string()),
                 manifest_id: "resume-elastic".to_owned(),
                 hosts: Some("h1".to_owned()),
                 plan: None,
@@ -2785,20 +3508,52 @@ on = "gone"
             panic!("elastic gang resume was not a preview");
         };
         assert_eq!(preview.total, 2);
+        assert_eq!(preview.run_id, run_id.run_id.as_str());
         assert_eq!(preview.already_placed, 2);
         assert_eq!(preview.remaining, 0);
+        assert!(observed.calls().iter().all(|host| host == "h1"));
         let _ = std::fs::remove_dir_all(base);
     }
 
     #[tokio::test]
     async fn partial_elastic_gang_counts_only_admitted_missing_ranks() {
         let base = scratch("resume-gang-elastic-partial");
-        let deck = resume_deck(&base, ResumeTransport::new(&[]), &["h1"]);
+        let deck = coordinated_resume_deck(&base, ResumeTransport::new(&[]), &["h1"]);
         write_named_manifest(&base, "h1", "resume-elastic", ELASTIC_GANG_MANIFEST);
-        write_rank_for(&base, "h1", 0, "h1", "resume-elastic", "resume-elastic", 2);
+        let members = (0..2)
+            .map(|rank| SubmissionMember {
+                id: format!("gang-rank:{rank}"),
+                ordinal: rank,
+                host: Some("h1".to_owned()),
+                local_rank: rank,
+                slots: 1,
+            })
+            .collect();
+        let run_id = register_resume_run(
+            &deck,
+            "resume-elastic",
+            ManifestKind::Gang,
+            ELASTIC_GANG_MANIFEST,
+            members,
+            &[("gang-rank:0", "h1")],
+        )
+        .await;
+        write_coordinated_rank_for(
+            &base,
+            "h1",
+            CoordinatedRankFixture {
+                rank: 0,
+                host: "h1",
+                manifest_id: "resume-elastic",
+                gang_id: "resume-elastic",
+                world_size: 2,
+            },
+            &run_id,
+        );
 
         let result = deck
             .resume(Parameters(super::ResumeArgs {
+                run_id: Some(run_id.run_id.to_string()),
                 manifest_id: "resume-elastic".to_owned(),
                 hosts: Some("h1".to_owned()),
                 plan: None,
@@ -2821,13 +3576,55 @@ on = "gone"
         let base = scratch("resume-gang-unrelated-unreachable");
         let transport = ResumeTransport::new(&["down"]);
         let observed = transport.clone();
-        let deck = resume_deck(&base, transport, &["h1", "down"]);
+        let deck = coordinated_resume_deck(&base, transport, &["h1", "down"]);
         write_named_manifest(&base, "h1", "resume-elastic", ELASTIC_GANG_MANIFEST);
-        write_rank_for(&base, "h1", 0, "h1", "resume-elastic", "resume-elastic", 2);
-        write_rank_for(&base, "h1", 1, "h1", "resume-elastic", "resume-elastic", 2);
+        let members = (0..2)
+            .map(|rank| SubmissionMember {
+                id: format!("gang-rank:{rank}"),
+                ordinal: rank,
+                host: Some("h1".to_owned()),
+                local_rank: rank,
+                slots: 1,
+            })
+            .collect();
+        let run_id = register_resume_run(
+            &deck,
+            "resume-elastic",
+            ManifestKind::Gang,
+            ELASTIC_GANG_MANIFEST,
+            members,
+            &[("gang-rank:0", "h1"), ("gang-rank:1", "h1")],
+        )
+        .await;
+        write_coordinated_rank_for(
+            &base,
+            "h1",
+            CoordinatedRankFixture {
+                rank: 0,
+                host: "h1",
+                manifest_id: "resume-elastic",
+                gang_id: "resume-elastic",
+                world_size: 2,
+            },
+            &run_id,
+        );
+        write_coordinated_rank_for(
+            &base,
+            "h1",
+            CoordinatedRankFixture {
+                rank: 1,
+                host: "h1",
+                manifest_id: "resume-elastic",
+                gang_id: "resume-elastic",
+                world_size: 2,
+            },
+            &run_id,
+        );
+        observed.clear_calls();
 
         let answer = deck
             .resume(Parameters(super::ResumeArgs {
+                run_id: Some(run_id.run_id.to_string()),
                 manifest_id: "resume-elastic".to_owned(),
                 hosts: Some("h1".to_owned()),
                 plan: None,
@@ -2846,34 +3643,59 @@ on = "gone"
     #[tokio::test]
     async fn missing_historical_rank_host_set_does_not_block_gang_resume() {
         let base = scratch("resume-gang-historical-rank-on");
-        let deck = resume_deck(&base, ResumeTransport::new(&[]), &["h1"]);
+        let deck = coordinated_resume_deck(&base, ResumeTransport::new(&[]), &["h1"]);
         write_named_manifest(
             &base,
             "h1",
             "resume-historical",
             HISTORICAL_RANK_ON_MANIFEST,
         );
-        write_rank_for(
+        let members = (0..2)
+            .map(|rank| SubmissionMember {
+                id: format!("gang-rank:{rank}"),
+                ordinal: rank,
+                host: Some("h1".to_owned()),
+                local_rank: rank,
+                slots: 1,
+            })
+            .collect();
+        let run_id = register_resume_run(
+            &deck,
+            "resume-historical",
+            ManifestKind::Gang,
+            HISTORICAL_RANK_ON_MANIFEST,
+            members,
+            &[("gang-rank:0", "h1"), ("gang-rank:1", "h1")],
+        )
+        .await;
+        write_coordinated_rank_for(
             &base,
             "h1",
-            0,
-            "h1",
-            "resume-historical",
-            "resume-historical",
-            2,
+            CoordinatedRankFixture {
+                rank: 0,
+                host: "h1",
+                manifest_id: "resume-historical",
+                gang_id: "resume-historical",
+                world_size: 2,
+            },
+            &run_id,
         );
-        write_rank_for(
+        write_coordinated_rank_for(
             &base,
             "h1",
-            1,
-            "h1",
-            "resume-historical",
-            "resume-historical",
-            2,
+            CoordinatedRankFixture {
+                rank: 1,
+                host: "h1",
+                manifest_id: "resume-historical",
+                gang_id: "resume-historical",
+                world_size: 2,
+            },
+            &run_id,
         );
 
         let answer = deck
             .resume(Parameters(super::ResumeArgs {
+                run_id: Some(run_id.run_id.to_string()),
                 manifest_id: "resume-historical".to_owned(),
                 hosts: Some("h1".to_owned()),
                 plan: None,
@@ -2889,20 +3711,61 @@ on = "gone"
     }
 
     #[tokio::test]
-    async fn conflicting_legacy_rank_metadata_refuses_gang_resume() {
+    async fn conflicting_rank_metadata_refuses_coordinated_gang_resume() {
         let base = scratch("resume-gang-corrupt-rank");
-        let deck = resume_deck(&base, ResumeTransport::new(&[]), &["h1"]);
+        let deck = coordinated_resume_deck(&base, ResumeTransport::new(&[]), &["h1"]);
         write_manifest(&base, "h1");
-        write_rank(&base, "h1", 0, "h1");
-        write_rank(&base, "h1", 1, "h1");
+        let members = (0..2)
+            .map(|rank| SubmissionMember {
+                id: format!("gang-rank:{rank}"),
+                ordinal: rank,
+                host: Some("h1".to_owned()),
+                local_rank: rank,
+                slots: 1,
+            })
+            .collect();
+        let run_id = register_resume_run(
+            &deck,
+            "resume-gang",
+            ManifestKind::Gang,
+            GANG_MANIFEST,
+            members,
+            &[("gang-rank:0", "h1"), ("gang-rank:1", "h1")],
+        )
+        .await;
+        let rank0 = write_coordinated_rank_for(
+            &base,
+            "h1",
+            CoordinatedRankFixture {
+                rank: 0,
+                host: "h1",
+                manifest_id: "resume-gang",
+                gang_id: "resume-gang",
+                world_size: 2,
+            },
+            &run_id,
+        );
+        write_coordinated_rank_for(
+            &base,
+            "h1",
+            CoordinatedRankFixture {
+                rank: 1,
+                host: "h1",
+                manifest_id: "resume-gang",
+                gang_id: "resume-gang",
+                world_size: 2,
+            },
+            &run_id,
+        );
 
-        let path = resume_root(&base, "h1").join("jobs/sd-01JTESTTESTTESTTESTTESTTES/meta.json");
+        let path = resume_root(&base, "h1").join(format!("jobs/{rank0}/meta.json"));
         let mut meta: JobMeta = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         meta.axes.insert("rank".to_owned(), "1".to_owned());
         std::fs::write(&path, serde_json::to_vec(&meta).unwrap()).unwrap();
 
         let Err(error) = deck
             .resume(Parameters(super::ResumeArgs {
+                run_id: Some(run_id.run_id.to_string()),
                 manifest_id: "resume-gang".to_owned(),
                 hosts: Some("h1".to_owned()),
                 plan: None,
@@ -3203,10 +4066,20 @@ slots_per_job = 1
     #[tokio::test]
     async fn matrix_resume_with_an_unanswered_host_is_unreachable() {
         let base = scratch("resume-matrix-unreachable");
-        let deck = resume_deck(&base, ResumeTransport::new(&["down"]), &["h1", "down"]);
+        let deck = coordinated_resume_deck(&base, ResumeTransport::new(&["down"]), &["h1", "down"]);
         write_named_manifest(&base, "h1", "resume-matrix", MATRIX_MANIFEST);
+        let run_id = register_resume_run(
+            &deck,
+            "resume-matrix",
+            ManifestKind::Matrix,
+            MATRIX_MANIFEST,
+            matrix_members(&[None, None]),
+            &[],
+        )
+        .await;
         let Err(error) = deck
             .resume(Parameters(super::ResumeArgs {
+                run_id: Some(run_id.run_id.to_string()),
                 manifest_id: "resume-matrix".to_owned(),
                 hosts: Some("@all".to_owned()),
                 plan: None,
@@ -3216,7 +4089,12 @@ slots_per_job = 1
         else {
             panic!("a resume that could not read every host must refuse");
         };
-        assert_unreachable(&error, &["down"]);
+        assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+        let data = error.data.as_ref().expect("structured error data");
+        assert_eq!(data["code"], "unreachable", "{data}");
+        assert_eq!(data["host"], "down", "{data}");
+        assert!(data.get("hosts").is_none(), "{data}");
+        assert_eq!(data["retryable"], true, "{data}");
         assert!(
             deck.plans()
                 .pending(spacedeck::plan::now_secs())
@@ -3226,19 +4104,28 @@ slots_per_job = 1
         let _ = std::fs::remove_dir_all(base);
     }
 
-    /// An operator who knows a host is gone for good narrows `hosts`,
-    /// and the narrowing reaches the stored manifest's own expression as the
-    /// CLI's `--on` does. It used to change only the manifest search, so the
-    /// retained-job read still covered the dead host and the resume refused
-    /// however the caller narrowed — while the refusal advised narrowing.
+    /// Explicit narrowing may exclude an unreachable immutable run
+    /// candidate, but identity preflight refuses when that candidate remains
+    /// selected or when no narrowing was supplied. The excluded host is named
+    /// in the plan because its retained jobs were not read.
     #[tokio::test]
     async fn matrix_resume_narrowed_past_a_dead_host_proceeds() {
         let base = scratch("resume-matrix-narrowed");
-        let deck = resume_deck(&base, ResumeTransport::new(&["down"]), &["h1", "down"]);
+        let deck = coordinated_resume_deck(&base, ResumeTransport::new(&["down"]), &["h1", "down"]);
         write_named_manifest(&base, "h1", "resume-matrix", MATRIX_MANIFEST);
+        let run_id = register_resume_run(
+            &deck,
+            "resume-matrix",
+            ManifestKind::Matrix,
+            MATRIX_MANIFEST,
+            matrix_members(&[None, None]),
+            &[],
+        )
+        .await;
 
         let answer = deck
             .resume(Parameters(super::ResumeArgs {
+                run_id: Some(run_id.run_id.to_string()),
                 manifest_id: "resume-matrix".to_owned(),
                 hosts: Some("h1".to_owned()),
                 plan: Some(true),
@@ -3250,6 +4137,7 @@ slots_per_job = 1
             panic!("a plan-only resume answers with a plan");
         };
         assert_eq!(plan.hosts, vec!["h1".to_owned()], "{}", plan.summary);
+        assert_eq!(plan.run_id.as_deref(), Some(run_id.run_id.as_str()));
         // Left out by choice, and named rather than silently skipped.
         assert!(
             plan.summary
@@ -3258,9 +4146,10 @@ slots_per_job = 1
             plan.summary
         );
 
-        // Narrowed to a set that still holds the dead host, it refuses.
+        // Keeping the dead candidate in the narrowing refuses at identity preflight.
         let Err(error) = deck
             .resume(Parameters(super::ResumeArgs {
+                run_id: Some(run_id.run_id.to_string()),
                 manifest_id: "resume-matrix".to_owned(),
                 hosts: Some("h1,down".to_owned()),
                 plan: Some(true),
@@ -3273,10 +4162,11 @@ slots_per_job = 1
         let data = error.data.as_ref().expect("structured error data");
         assert_eq!(data["code"], "unreachable", "{data}");
 
-        // Unnarrowed, the dead host is still refused, and the refusal says
-        // how to leave it out on this face.
+        // Without narrowing, identity preflight returns the direct transport
+        // failure rather than the aggregate retained-job read error.
         let Err(error) = deck
             .resume(Parameters(super::ResumeArgs {
+                run_id: Some(run_id.run_id.to_string()),
                 manifest_id: "resume-matrix".to_owned(),
                 hosts: None,
                 plan: Some(true),
@@ -3286,8 +4176,16 @@ slots_per_job = 1
         else {
             panic!("an unnarrowed resume with a dead host must refuse");
         };
-        assert_unreachable(&error, &["down"]);
-        assert!(error.message.contains("narrow `hosts`"), "{error}");
+        assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+        let data = error.data.as_ref().expect("structured error data");
+        assert_eq!(data["code"], "unreachable", "{data}");
+        assert_eq!(data["host"], "down", "{data}");
+        assert!(data.get("hosts").is_none(), "{data}");
+        assert_eq!(data["retryable"], true, "{data}");
+        assert!(
+            error.message.contains("synthetic unreachable host"),
+            "{error}"
+        );
         let _ = std::fs::remove_dir_all(base);
     }
 
@@ -3312,12 +4210,21 @@ slots_per_job = 1
     #[tokio::test]
     async fn matrix_resume_hosts_intersect_the_stored_on_and_never_widen_it() {
         let base = scratch("resume-matrix-intersect");
-        let deck = resume_deck(&base, ResumeTransport::new(&[]), &["h1", "h2", "h3"]);
+        let deck = coordinated_resume_deck(&base, ResumeTransport::new(&[]), &["h1", "h2", "h3"]);
         // Stored everywhere, so each narrowed search finds it: without a token
         // authority the search follows `hosts`.
         for host in ["h1", "h2", "h3"] {
             write_named_manifest(&base, host, "resume-matrix", CONFINED_MANIFEST);
         }
+        let run_id = register_resume_run(
+            &deck,
+            "resume-matrix",
+            ManifestKind::Matrix,
+            CONFINED_MANIFEST,
+            matrix_members(&[None, None]),
+            &[],
+        )
+        .await;
         let plan_hosts = |answer: crate::answers::Gated<crate::answers::ResumeAnswer>| {
             let crate::answers::Gated::Plan(plan) = answer else {
                 panic!("a plan-only resume answers with a plan");
@@ -3327,6 +4234,7 @@ slots_per_job = 1
 
         let unnarrowed = deck
             .resume(Parameters(super::ResumeArgs {
+                run_id: Some(run_id.run_id.to_string()),
                 manifest_id: "resume-matrix".to_owned(),
                 hosts: None,
                 plan: Some(true),
@@ -3338,6 +4246,7 @@ slots_per_job = 1
 
         let narrowed = deck
             .resume(Parameters(super::ResumeArgs {
+                run_id: Some(run_id.run_id.to_string()),
                 manifest_id: "resume-matrix".to_owned(),
                 hosts: Some("h2,h3".to_owned()),
                 plan: Some(true),
@@ -3349,6 +4258,7 @@ slots_per_job = 1
 
         let Err(error) = deck
             .resume(Parameters(super::ResumeArgs {
+                run_id: Some(run_id.run_id.to_string()),
                 manifest_id: "resume-matrix".to_owned(),
                 hosts: Some("h3".to_owned()),
                 plan: Some(true),
@@ -3372,11 +4282,21 @@ slots_per_job = 1
     #[tokio::test]
     async fn matrix_resume_narrowed_by_hosts_confirms_with_the_same_arguments() {
         let base = scratch("resume-matrix-confirm-hosts");
-        let deck = resume_deck(&base, ResumeTransport::new(&[]), &["h1", "h2", "h3"]);
+        let deck = coordinated_resume_deck(&base, ResumeTransport::new(&[]), &["h1", "h2", "h3"]);
         for host in ["h1", "h2", "h3"] {
             write_named_manifest(&base, host, "resume-matrix", CONFINED_MANIFEST);
         }
+        let run_id = register_resume_run(
+            &deck,
+            "resume-matrix",
+            ManifestKind::Matrix,
+            CONFINED_MANIFEST,
+            matrix_members(&[None, None]),
+            &[],
+        )
+        .await;
         let args = |plan: Option<bool>, plan_token: Option<String>| super::ResumeArgs {
+            run_id: Some(run_id.run_id.to_string()),
             manifest_id: "resume-matrix".to_owned(),
             hosts: Some("h2,h3".to_owned()),
             plan,
@@ -3391,6 +4311,7 @@ slots_per_job = 1
             panic!("a plan-only resume answers with a plan");
         };
         assert_eq!(plan.hosts, vec!["h2".to_owned()], "{}", plan.summary);
+        assert_eq!(plan.run_id.as_deref(), Some(run_id.run_id.as_str()));
 
         let answer = deck
             .resume(Parameters(args(None, Some(plan.plan_token))))
@@ -3401,6 +4322,7 @@ slots_per_job = 1
             panic!("a confirmed resume places");
         };
         assert_eq!(placed.remaining, 2);
+        assert_eq!(placed.run_id, run_id.run_id.as_str());
         let _ = std::fs::remove_dir_all(base);
     }
 
@@ -3409,14 +4331,25 @@ slots_per_job = 1
         let base = ScratchRoot::new("resume-matrix-liveness-plan");
         let transport = ResumeTransport::new(&[]);
         let observed = transport.clone();
-        let deck = resume_deck(&base, transport, &["h1"]);
+        let deck = coordinated_resume_deck(&base, transport, &["h1"]);
         write_named_manifest(&base, "h1", "resume-matrix", MATRIX_MANIFEST);
-        write_matrix_job(&base, "h1", "1");
+        let run_id = register_resume_run(
+            &deck,
+            "resume-matrix",
+            ManifestKind::Matrix,
+            MATRIX_MANIFEST,
+            matrix_members(&[Some("h1"), None]),
+            &[("matrix:0", "h1")],
+        )
+        .await;
+        let job_id = write_coordinated_matrix_job(&base, "h1", "1", 0, &run_id);
+        observed.set_synthetic_job_id(&job_id);
         observed.set_synthetic_poll(true);
         observed.set_uncertain_poll(true);
 
         let answer = deck
             .resume(Parameters(super::ResumeArgs {
+                run_id: Some(run_id.run_id.to_string()),
                 manifest_id: "resume-matrix".to_owned(),
                 hosts: None,
                 plan: Some(true),
@@ -3428,11 +4361,9 @@ slots_per_job = 1
             panic!("a plan-only resume answers with a plan");
         };
         assert_eq!(plan.liveness_errors.len(), 1, "{}", plan.summary);
+        assert_eq!(plan.run_id.as_deref(), Some(run_id.run_id.as_str()));
         assert_eq!(plan.liveness_errors[0].host, "h1");
-        assert_eq!(
-            plan.liveness_errors[0].job_id,
-            JobId::parse("sd-01JTESTTESTTESTTESTTESTTAB").unwrap()
-        );
+        assert_eq!(plan.liveness_errors[0].job_id, job_id);
         assert_eq!(
             plan.liveness_errors[0].liveness_error,
             "process_group_liveness_unknown"
@@ -3445,7 +4376,7 @@ slots_per_job = 1
         );
         assert!(
             plan.summary
-                .contains("sd-01JTESTTESTTESTTESTTESTTAB on h1: process_group_liveness_unknown"),
+                .contains(&format!("{job_id} on h1: process_group_liveness_unknown")),
             "{}",
             plan.summary
         );
@@ -3467,6 +4398,7 @@ slots_per_job = 1
         observed.set_uncertain_poll(false);
         let confirmed = deck
             .resume(Parameters(super::ResumeArgs {
+                run_id: Some(run_id.run_id.to_string()),
                 manifest_id: "resume-matrix".to_owned(),
                 hosts: None,
                 plan: None,
@@ -3479,6 +4411,7 @@ slots_per_job = 1
             panic!("confirmed resume should place the remaining point");
         };
         assert_eq!(placed.already_placed, 1);
+        assert_eq!(placed.run_id, run_id.run_id.as_str());
     }
 
     /// A finished job whose own `on` names a host no longer in the
@@ -3488,21 +4421,27 @@ slots_per_job = 1
     #[tokio::test]
     async fn matrix_resume_plan_survives_a_finished_job_whose_on_names_a_removed_host() {
         let base = scratch("resume-matrix-removed-on");
-        let deck = resume_deck(&base, ResumeTransport::new(&[]), &["h1"]);
-        write_named_manifest(
-            &base,
-            "h1",
+        let deck = coordinated_resume_deck(&base, ResumeTransport::new(&[]), &["h1"]);
+        let snapshot = "[manifest]\nname = \"resume-matrix\"\non = \"h1\"\n\n[matrix]\nseed = [\"1\"]\n\n\
+             [job]\ncommand = [\"true\"]\non = \"gone\"\nslots_per_job = 1\n";
+        write_named_manifest(&base, "h1", "resume-matrix", snapshot);
+        let run_id = register_resume_run(
+            &deck,
             "resume-matrix",
-            "[manifest]\nname = \"resume-matrix\"\non = \"h1\"\n\n[matrix]\nseed = [\"1\"]\n\n\
-             [job]\ncommand = [\"true\"]\non = \"gone\"\nslots_per_job = 1\n",
-        );
-        let id = JobId::parse("sd-01JTESTTESTTESTTESTTESTTAB").unwrap();
+            ManifestKind::Matrix,
+            snapshot,
+            matrix_members(&[Some("h1")]),
+            &[("matrix:0", "h1")],
+        )
+        .await;
+        let id = stable_job_id(run_id.run_id.as_str(), "matrix:0", run_id.created_at_ms);
         let path = resume_root(&base, "h1").join(format!("jobs/{id}"));
         std::fs::create_dir_all(&path).unwrap();
         std::fs::write(path.join("status"), "exited:0\n").unwrap();
         std::fs::write(path.join("manifest"), "resume-matrix\n").unwrap();
         let meta = JobMeta {
-            schema: spacedeck::contract::SCHEMA.to_owned(),
+            run_id: Some(run_id.run_id.clone()),
+            schema: JOB_META_V2_SCHEMA.to_owned(),
             job_id: id,
             manifest_id: Some("resume-matrix".to_owned()),
             gang_id: None,
@@ -3522,6 +4461,7 @@ slots_per_job = 1
 
         let answer = deck
             .resume(Parameters(super::ResumeArgs {
+                run_id: Some(run_id.run_id.to_string()),
                 manifest_id: "resume-matrix".to_owned(),
                 hosts: None,
                 plan: Some(true),
@@ -3546,9 +4486,28 @@ slots_per_job = 1
     #[tokio::test]
     async fn resume_of_a_manifest_not_found_while_a_host_was_down_is_unreachable() {
         let base = scratch("resume-missing-unreachable");
-        let deck = resume_deck(&base, ResumeTransport::new(&["down"]), &["h1", "down"]);
+        let deck = coordinated_resume_deck(&base, ResumeTransport::new(&["down"]), &["h1", "down"]);
+        let members = (0..2)
+            .map(|rank| SubmissionMember {
+                id: format!("gang-rank:{rank}"),
+                ordinal: rank,
+                host: Some("down".to_owned()),
+                local_rank: rank,
+                slots: 1,
+            })
+            .collect();
+        let run_id = register_resume_run(
+            &deck,
+            "resume-gang",
+            ManifestKind::Gang,
+            GANG_MANIFEST,
+            members,
+            &[("gang-rank:0", "down"), ("gang-rank:1", "down")],
+        )
+        .await;
         let Err(error) = deck
             .resume(Parameters(super::ResumeArgs {
+                run_id: Some(run_id.run_id.to_string()),
                 manifest_id: "resume-gang".to_owned(),
                 hosts: Some("@all".to_owned()),
                 plan: None,
@@ -3568,16 +4527,53 @@ slots_per_job = 1
     #[tokio::test]
     async fn gang_resume_with_unanswered_rank_hosts_names_every_one() {
         let base = scratch("resume-gang-unreachable");
-        let deck = resume_deck(
+        let deck = coordinated_resume_deck(
             &base,
             ResumeTransport::new(&["down1", "down2"]),
             &["h1", "down1", "down2"],
         );
         write_manifest(&base, "h1");
-        write_rank(&base, "h1", 0, "h1");
+        let members = vec![
+            SubmissionMember {
+                id: "gang-rank:0".to_owned(),
+                ordinal: 0,
+                host: Some("h1".to_owned()),
+                local_rank: 0,
+                slots: 1,
+            },
+            SubmissionMember {
+                id: "gang-rank:1".to_owned(),
+                ordinal: 1,
+                host: Some("down1".to_owned()),
+                local_rank: 0,
+                slots: 1,
+            },
+        ];
+        let run_id = register_resume_run(
+            &deck,
+            "resume-gang",
+            ManifestKind::Gang,
+            GANG_MANIFEST,
+            members,
+            &[("gang-rank:0", "h1"), ("gang-rank:1", "down1")],
+        )
+        .await;
+        write_coordinated_rank_for(
+            &base,
+            "h1",
+            CoordinatedRankFixture {
+                rank: 0,
+                host: "h1",
+                manifest_id: "resume-gang",
+                gang_id: "resume-gang",
+                world_size: 2,
+            },
+            &run_id,
+        );
         for hosts in [None, Some("@all".to_owned())] {
             let Err(error) = deck
                 .resume(Parameters(super::ResumeArgs {
+                    run_id: Some(run_id.run_id.to_string()),
                     manifest_id: "resume-gang".to_owned(),
                     hosts,
                     plan: None,
@@ -3595,15 +4591,52 @@ slots_per_job = 1
     #[tokio::test]
     async fn excluded_unanswered_hosts_do_not_make_a_partial_gang_complete() {
         let base = scratch("resume-gang-excluded-partial");
-        let deck = resume_deck(
+        let deck = coordinated_resume_deck(
             &base,
             ResumeTransport::new(&["down2", "down1"]),
             &["h1", "down2", "down1"],
         );
         write_manifest(&base, "h1");
-        write_rank(&base, "h1", 0, "h1");
+        let members = vec![
+            SubmissionMember {
+                id: "gang-rank:0".to_owned(),
+                ordinal: 0,
+                host: Some("h1".to_owned()),
+                local_rank: 0,
+                slots: 1,
+            },
+            SubmissionMember {
+                id: "gang-rank:1".to_owned(),
+                ordinal: 1,
+                host: Some("down1".to_owned()),
+                local_rank: 0,
+                slots: 1,
+            },
+        ];
+        let run_id = register_resume_run(
+            &deck,
+            "resume-gang",
+            ManifestKind::Gang,
+            GANG_MANIFEST,
+            members,
+            &[("gang-rank:0", "h1"), ("gang-rank:1", "down1")],
+        )
+        .await;
+        write_coordinated_rank_for(
+            &base,
+            "h1",
+            CoordinatedRankFixture {
+                rank: 0,
+                host: "h1",
+                manifest_id: "resume-gang",
+                gang_id: "resume-gang",
+                world_size: 2,
+            },
+            &run_id,
+        );
         let Err(error) = deck
             .resume(Parameters(super::ResumeArgs {
+                run_id: Some(run_id.run_id.to_string()),
                 manifest_id: "resume-gang".to_owned(),
                 hosts: Some("h1".to_owned()),
                 plan: None,
@@ -3627,16 +4660,64 @@ slots_per_job = 1
     #[tokio::test]
     async fn gang_resume_narrowing_counts_answered_excluded_ranks() {
         let base = scratch("resume-gang-excluded-unanswered");
-        let deck = resume_deck(
+        let deck = coordinated_resume_deck(
             &base,
             ResumeTransport::new(&["down"]),
             &["h1", "h2", "down"],
         );
         write_manifest(&base, "h1");
-        write_rank(&base, "h1", 0, "h1");
-        write_rank(&base, "h2", 1, "h2");
+        let members = vec![
+            SubmissionMember {
+                id: "gang-rank:0".to_owned(),
+                ordinal: 0,
+                host: Some("h1".to_owned()),
+                local_rank: 0,
+                slots: 1,
+            },
+            SubmissionMember {
+                id: "gang-rank:1".to_owned(),
+                ordinal: 1,
+                host: Some("h2".to_owned()),
+                local_rank: 0,
+                slots: 1,
+            },
+        ];
+        let run_id = register_resume_run(
+            &deck,
+            "resume-gang",
+            ManifestKind::Gang,
+            GANG_MANIFEST,
+            members,
+            &[("gang-rank:0", "h1"), ("gang-rank:1", "h2")],
+        )
+        .await;
+        write_coordinated_rank_for(
+            &base,
+            "h1",
+            CoordinatedRankFixture {
+                rank: 0,
+                host: "h1",
+                manifest_id: "resume-gang",
+                gang_id: "resume-gang",
+                world_size: 2,
+            },
+            &run_id,
+        );
+        write_coordinated_rank_for(
+            &base,
+            "h2",
+            CoordinatedRankFixture {
+                rank: 1,
+                host: "h2",
+                manifest_id: "resume-gang",
+                gang_id: "resume-gang",
+                world_size: 2,
+            },
+            &run_id,
+        );
         let answer = deck
             .resume(Parameters(super::ResumeArgs {
+                run_id: Some(run_id.run_id.to_string()),
                 manifest_id: "resume-gang".to_owned(),
                 hosts: Some("h1".to_owned()),
                 plan: Some(true),
@@ -3660,14 +4741,55 @@ slots_per_job = 1
     #[tokio::test]
     async fn gang_resume_over_an_unreadable_record_names_the_directory() {
         let base = scratch("resume-gang-unreadable");
-        let deck = resume_deck(&base, ResumeTransport::new(&[]), &["h1"]);
+        let deck = coordinated_resume_deck(&base, ResumeTransport::new(&[]), &["h1"]);
         write_manifest(&base, "h1");
-        write_rank(&base, "h1", 0, "h1");
-        let id = "sd-01JTESTTESTTESTTESTTESTTES";
+        let members = (0..2)
+            .map(|rank| SubmissionMember {
+                id: format!("gang-rank:{rank}"),
+                ordinal: rank,
+                host: Some("h1".to_owned()),
+                local_rank: rank,
+                slots: 1,
+            })
+            .collect();
+        let run_id = register_resume_run(
+            &deck,
+            "resume-gang",
+            ManifestKind::Gang,
+            GANG_MANIFEST,
+            members,
+            &[("gang-rank:0", "h1"), ("gang-rank:1", "h1")],
+        )
+        .await;
+        let id = write_coordinated_rank_for(
+            &base,
+            "h1",
+            CoordinatedRankFixture {
+                rank: 0,
+                host: "h1",
+                manifest_id: "resume-gang",
+                gang_id: "resume-gang",
+                world_size: 2,
+            },
+            &run_id,
+        );
+        write_coordinated_rank_for(
+            &base,
+            "h1",
+            CoordinatedRankFixture {
+                rank: 1,
+                host: "h1",
+                manifest_id: "resume-gang",
+                gang_id: "resume-gang",
+                world_size: 2,
+            },
+            &run_id,
+        );
         let dir = resume_root(&base, "h1").join(format!("jobs/{id}"));
         std::fs::write(dir.join("meta.json"), "{ not json").unwrap();
         let Err(error) = deck
             .resume(Parameters(super::ResumeArgs {
+                run_id: Some(run_id.run_id.to_string()),
                 manifest_id: "resume-gang".to_owned(),
                 hosts: Some("h1".to_owned()),
                 plan: None,
@@ -3681,7 +4803,7 @@ slots_per_job = 1
         assert_eq!(data["code"], "internal", "{data}");
         assert_eq!(data["retryable"], false, "{data}");
         assert_eq!(data["host"], "h1", "{data}");
-        assert_eq!(data["records"][0]["job_id"], id, "{data}");
+        assert_eq!(data["records"][0]["job_id"], id.as_str(), "{data}");
         assert_eq!(
             data["records"][0]["path"],
             dir.to_string_lossy().as_ref(),
@@ -3705,6 +4827,7 @@ slots_per_job = 1
         std::fs::create_dir_all(&active).unwrap();
         std::fs::write(active.join(id.as_str()), "").unwrap();
         let meta = JobMeta {
+            run_id: None,
             schema: spacedeck::contract::SCHEMA.to_owned(),
             job_id: id,
             manifest_id: Some(manifest.to_owned()),

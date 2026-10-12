@@ -315,6 +315,7 @@ pub fn apps() -> RecordingApps {
         .expect("recorded x4 jobs row");
     let job = JobRow {
         id: id.clone(),
+        run_id: None,
         host: row.host.clone(),
         tag: row.tag.clone(),
         manifest: row.manifest.clone(),
@@ -334,6 +335,7 @@ pub fn apps() -> RecordingApps {
 
     let detail = JobDetail {
         id: id.clone(),
+        run_id: None,
         host: projected.detail.host.clone(),
         status: projected.detail.status.clone(),
         tag: projected.detail.tag.clone(),

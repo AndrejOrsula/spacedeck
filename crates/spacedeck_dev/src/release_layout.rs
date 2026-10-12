@@ -140,10 +140,19 @@ mod tests {
             RELEASE_WORKFLOW.contains("sha256sum \"$archive\" > \"${archive}.sha256\""),
             "each build must emit a checksum beside its archive"
         );
-        assert!(
-            RELEASE_WORKFLOW.contains("sha256sum --check --strict \"${archive}.sha256\""),
-            "each build must verify its checksum before upload"
-        );
+        let verification = RELEASE_WORKFLOW
+            .find("python3 -B .github/scripts/verify-release.py")
+            .expect("each build must inspect its exact archive before upload");
+        let upload = RELEASE_WORKFLOW
+            .find("uses: actions/upload-artifact@")
+            .expect("verified archives are retained as workflow artifacts");
+        assert!(verification < upload);
+        assert!(RELEASE_WORKFLOW.contains("--checksum \"${archive}.sha256\""));
+        assert!(RELEASE_WORKFLOW.contains("--target \"$TARGET\""));
+        assert!(RELEASE_WORKFLOW.contains("--revision \"$revision\""));
+        assert!(RELEASE_WORKFLOW.contains("test \"$revision\" = \"$GITHUB_SHA\""));
+        assert!(RELEASE_WORKFLOW.contains("native=(--run-native)"));
+        assert!(RELEASE_WORKFLOW.contains("spacedeck-*.verification.json"));
         assert!(
             RELEASE_WORKFLOW.contains("verify downloaded archives before release creation"),
             "the publish job must verify downloaded artifacts too"
@@ -178,10 +187,19 @@ mod tests {
             ("rust.yml", RUST_WORKFLOW),
         ] {
             let mut action_count = 0;
+            let mut local_isolation_action_count = 0;
             for line in workflow.lines() {
                 let Some(action) = line.trim().strip_prefix("- uses: ") else {
                     continue;
                 };
+                if action.starts_with("./") {
+                    assert_eq!(
+                        action, "./.github/actions/ci-environment",
+                        "{workflow_name}: only the repository-owned isolation action may be local"
+                    );
+                    local_isolation_action_count += 1;
+                    continue;
+                }
                 let (name, reference) = action
                     .split_once('@')
                     .unwrap_or_else(|| panic!("{workflow_name}: each action must have a ref"));
@@ -205,7 +223,11 @@ mod tests {
             }
             assert!(
                 action_count >= 1,
-                "{workflow_name}: workflow must use at least one action"
+                "{workflow_name}: workflow must use at least one remotely pinned action"
+            );
+            assert!(
+                local_isolation_action_count >= 1,
+                "{workflow_name}: workflow must use the private path bootstrap"
             );
         }
     }
@@ -254,39 +276,40 @@ mod tests {
             RELEASE_WORKFLOW.contains("--config 'target.x86_64-unknown-linux-gnu.rustflags=[]'"),
             "cross host build scripts must not inherit host-only flags"
         );
-        let release_target_dir =
-            "CROSS_TARGET_DIR: ${{ runner.temp }}/spacedeck-cross/${{ matrix.target }}";
+        let release_build_target_dir =
+            "--target-dir \"$SPACEDECK_CI_ROOT/cross/${{ matrix.target }}\"";
         assert_eq!(
-            RELEASE_WORKFLOW.matches(release_target_dir).count(),
-            2,
-            "release cross build and package steps must share one isolated target directory"
+            RELEASE_WORKFLOW.matches(release_build_target_dir).count(),
+            1,
+            "release cross output must live under its private job root"
+        );
+        assert_eq!(
+            RELEASE_WORKFLOW
+                .matches("CROSS_TARGET_DIR=\"$SPACEDECK_CI_ROOT/cross/$TARGET\"")
+                .count(),
+            1,
+            "release packaging must resolve the matching private cross output"
         );
         assert!(
             !job_header(RELEASE_WORKFLOW, "build").contains("CROSS_TARGET_DIR:"),
             "release target directory must be step-scoped"
         );
         assert!(
-            RELEASE_WORKFLOW.contains("--target-dir \"$CROSS_TARGET_DIR\"")
-                && RELEASE_WORKFLOW
-                    .contains("test -x \"$CROSS_TARGET_DIR/${TARGET}/release/spacedeck\"")
+            RELEASE_WORKFLOW.contains("test -x \"$CROSS_TARGET_DIR/${TARGET}/release/spacedeck\"")
                 && RELEASE_WORKFLOW
                     .contains("cp \"$CROSS_TARGET_DIR/${TARGET}/release/spacedeck\""),
             "release cross build and packaging must use the isolated target directory"
         );
         let termux_target_dir =
-            "CROSS_TARGET_DIR: ${{ runner.temp }}/spacedeck-cross/aarch64-unknown-linux-musl";
+            "--target-dir \"$SPACEDECK_CI_ROOT/cross/aarch64-unknown-linux-musl\"";
         assert_eq!(
             RUST_WORKFLOW.matches(termux_target_dir).count(),
             1,
-            "Termux cross step must set one isolated target directory"
+            "Termux cross output must live under its private job root"
         );
         assert!(
             !job_header(RUST_WORKFLOW, "termux").contains("CROSS_TARGET_DIR:"),
             "Termux target directory must be step-scoped"
-        );
-        assert!(
-            RUST_WORKFLOW.contains("--target-dir \"$CROSS_TARGET_DIR\""),
-            "Termux cross build must use its isolated target directory"
         );
     }
 

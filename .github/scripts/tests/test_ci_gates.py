@@ -39,13 +39,16 @@ if (( workspace_test )); then
     if [[ -d "${TMPDIR:-}" ]]; then
         tmp_mode="$(stat -c '%a' -- "$TMPDIR")"
     fi
-    printf 'args=%s|TMPDIR=%s|TMPDIR_MODE=%s|HOME=%s|CARGO_HOME=%s|RUSTUP_HOME=%s|CARGO_TARGET_DIR=%s|RUSTUP_TOOLCHAIN=%s|XDG_CONFIG_HOME=%s|XDG_CACHE_HOME=%s|XDG_STATE_HOME=%s|XDG_DATA_HOME=%s|XDG_RUNTIME_DIR=%s\n' \
+    printf 'args=%s|TMPDIR=%s|TMPDIR_MODE=%s|HOME=%s|CARGO_HOME=%s|RUSTUP_HOME=%s|CARGO_TARGET_DIR=%s|RUSTUP_TOOLCHAIN=%s|XDG_CONFIG_HOME=%s|XDG_CACHE_HOME=%s|XDG_STATE_HOME=%s|XDG_DATA_HOME=%s|XDG_RUNTIME_DIR=%s|XDG_CONFIG_DIRS=%s|XDG_DATA_DIRS=%s|SPACEDECK_CI_ROOT=%s|NPM_CONFIG_CACHE=%s|SCCACHE_DIR=%s|RUSTC_WRAPPER=%s|RUSTC_WORKSPACE_WRAPPER=%s\n' \
         "$*" "${TMPDIR-<absent>}" "$tmp_mode" "${HOME-<absent>}" \
         "${CARGO_HOME-<absent>}" "${RUSTUP_HOME-<absent>}" \
         "${CARGO_TARGET_DIR-<absent>}" "${RUSTUP_TOOLCHAIN-<absent>}" \
         "${XDG_CONFIG_HOME-<absent>}" "${XDG_CACHE_HOME-<absent>}" \
         "${XDG_STATE_HOME-<absent>}" "${XDG_DATA_HOME-<absent>}" \
-        "${XDG_RUNTIME_DIR-<absent>}" >> "$FAKE_CARGO_LOG"
+        "${XDG_RUNTIME_DIR-<absent>}" "${XDG_CONFIG_DIRS-<absent>}" \
+        "${XDG_DATA_DIRS-<absent>}" "${SPACEDECK_CI_ROOT-<absent>}" \
+        "${NPM_CONFIG_CACHE-<absent>}" "${SCCACHE_DIR-<absent>}" \
+        "${RUSTC_WRAPPER-<absent>}" "${RUSTC_WORKSPACE_WRAPPER-<absent>}" >> "$FAKE_CARGO_LOG"
     if [[ -z "${TMPDIR:-}" || ! -d "$TMPDIR" ]]; then
         printf 'workspace test did not receive an existing TMPDIR\n' >&2
         exit 91
@@ -67,6 +70,17 @@ fi
 '''
 
 
+FAKE_RUSTUP = r'''#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$*" == "which cargo" ]]; then
+    printf '%s\n' "$FAKE_TOOLCHAIN_CARGO"
+else
+    printf 'unexpected rustup invocation: %s\n' "$*" >&2
+    exit 92
+fi
+'''
+
+
 FAKE_RM = r'''#!/usr/bin/env bash
 if [[ "${FAKE_RM_FAIL:-0}" == 1 ]]; then
     printf '%s\n' "$*" >> "$FAKE_RM_LOG"
@@ -77,6 +91,9 @@ exec /bin/rm "$@"
 
 
 FAKE_MKTEMP = r'''#!/usr/bin/env bash
+if [[ "${FAKE_MKTEMP_FAIL_SHORT:-0}" == 1 && "$*" == "-d /tmp/sdci.XXXXXX" ]]; then
+    exit 74
+fi
 created="$(/usr/bin/mktemp "$@")" || exit "$?"
 printf '%s\n' "$created" >> "$FAKE_MKTEMP_LOG"
 printf '%s\n' "$created"
@@ -126,6 +143,9 @@ class CiGatesTests(unittest.TestCase):
         cargo_deny = fake_bin / "cargo-deny"
         cargo_deny.write_text(FAKE_CARGO_DENY, encoding="utf-8")
         cargo_deny.chmod(0o755)
+        rustup = fake_bin / "rustup"
+        rustup.write_text(FAKE_RUSTUP, encoding="utf-8")
+        rustup.chmod(0o755)
         fake_rm = fake_bin / "rm"
         fake_rm.write_text(FAKE_RM, encoding="utf-8")
         fake_rm.chmod(0o755)
@@ -168,13 +188,22 @@ class CiGatesTests(unittest.TestCase):
         github_path.write_text("caller-entry\n", encoding="utf-8")
 
         environment = os.environ.copy()
+        # The gate may itself run inside the workflow's path bootstrap. This
+        # fixture exercises the standalone path, so discard only its control
+        # variables before installing caller sentinels below.
+        for name in tuple(environment):
+            if name.startswith("SPACEDECK_CI_"):
+                environment.pop(name)
         environment.update(
             {
                 "PATH": f"{fake_bin}:{environment['PATH']}",
                 "FAKE_CARGO_LOG": str(log),
+                "FAKE_TOOLCHAIN_CARGO": str(cargo),
                 "FAKE_CARGO_FAIL": "0",
                 "FAKE_RM_LOG": str(rm_log),
                 "FAKE_RM_FAIL": "0",
+                "RUSTC_WRAPPER": "inherited-sccache",
+                "RUSTC_WORKSPACE_WRAPPER": "inherited-workspace-wrapper",
                 "FAKE_MKTEMP_LOG": str(root / "created-roots.log"),
                 "RUNNER_TEMP": str(root / "runner-temp"),
                 "RUSTUP_TOOLCHAIN": "1.90",
@@ -195,7 +224,7 @@ class CiGatesTests(unittest.TestCase):
                     path = Path(line)
                     self.assertTrue(
                         path.is_relative_to(root)
-                        or (path.parent == Path("/tmp") and path.name.startswith("spacedeck-ci.")),
+                        or (path.parent == Path("/tmp") and path.name.startswith("sdci.")),
                         f"unexpected fixture root: {path}",
                     )
                     self.assertFalse(path.is_symlink(), f"fixture root became a symlink: {path}")
@@ -243,9 +272,9 @@ class CiGatesTests(unittest.TestCase):
         )
         expected_github_path = "caller-entry\n"
         if tools_path_appended:
-            expected_github_path += (
-                str(Path(environment["RUNNER_TEMP"]) / "spacedeck-tools" / "bin") + "\n"
-            )
+            roots = Path(environment["FAKE_MKTEMP_LOG"]).read_text().splitlines()
+            ci_root = next(path for path in roots if "/spacedeck-ci." in path)
+            expected_github_path += str(Path(ci_root) / "tools" / "bin") + "\n"
         self.assertEqual(
             Path(environment["GITHUB_PATH"]).read_text(encoding="utf-8"), expected_github_path
         )
@@ -259,26 +288,26 @@ class CiGatesTests(unittest.TestCase):
             result = self.run_gate(root, environment)
             self.assertEqual(result.returncode, 0, result.stderr)
             record = self.workspace_record(environment)
+            self.assertEqual(record["RUSTC_WRAPPER"], "")
+            self.assertEqual(record["RUSTC_WORKSPACE_WRAPPER"], "")
             private_tmp = Path(record["TMPDIR"])
             state_root = Path(record["XDG_STATE_HOME"])
             self.assertEqual(private_tmp.parent, Path("/tmp"))
             self.assertLessEqual(len(private_tmp.name), 32)
             self.assertEqual(record["TMPDIR_MODE"], "700")
             self.assertFalse(private_tmp.exists())
+            self.assertFalse(Path(record["SPACEDECK_CI_ROOT"]).exists())
             self.assertFalse(state_root.exists())
             self.assertNotEqual(record["TMPDIR"], environment.get("TMPDIR"))
             self.assertEqual(record["RUSTUP_TOOLCHAIN"], environment["RUSTUP_TOOLCHAIN"])
             for name in (
-                "HOME",
-                "CARGO_HOME",
-                "RUSTUP_HOME",
-                "CARGO_TARGET_DIR",
-                "XDG_CONFIG_HOME",
-                "XDG_CACHE_HOME",
-                "XDG_DATA_HOME",
-                "XDG_RUNTIME_DIR",
+                "HOME", "CARGO_HOME", "RUSTUP_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME",
+                "XDG_DATA_HOME", "XDG_RUNTIME_DIR", "XDG_CONFIG_DIRS", "XDG_DATA_DIRS",
+                "NPM_CONFIG_CACHE", "SCCACHE_DIR",
             ):
-                self.assertEqual(record[name], environment[name])
+                self.assertTrue(record[name].startswith(record["SPACEDECK_CI_ROOT"]), record)
+            self.assertEqual(record["CARGO_TARGET_DIR"], str(root / "target"))
+            self.assertTrue(private_tmp.name.startswith("sdci."))
             self.assert_selected_roots_unchanged(environment)
         finally:
             self.cleanup_fixture(temporary, root)
@@ -337,7 +366,7 @@ class CiGatesTests(unittest.TestCase):
             environment["FAKE_RM_FAIL"] = "1"
             result = self.run_gate(root, environment)
             record = self.workspace_record(environment)
-            owned_roots = [Path(record["TMPDIR"]), Path(record["XDG_STATE_HOME"])]
+            owned_roots = [Path(record["TMPDIR"]), Path(record["SPACEDECK_CI_ROOT"])]
             self.assertEqual(result.returncode, 73, result.stderr)
             self.assertTrue(all(path.exists() for path in owned_roots))
             rm_calls = Path(environment["FAKE_RM_LOG"]).read_text(encoding="utf-8").splitlines()
@@ -348,6 +377,22 @@ class CiGatesTests(unittest.TestCase):
                 sorted(path.name for path in caller_tmp.iterdir()), ["caller-sentinel"]
             )
             self.assert_selected_roots_unchanged(environment)
+        finally:
+            self.cleanup_fixture(temporary, root)
+
+    def test_short_tmp_setup_failure_cleans_already_owned_cache_root(self) -> None:
+        temporary, root, environment = self.fixture()
+        try:
+            environment["FAKE_MKTEMP_FAIL_SHORT"] = "1"
+            result = self.run_gate(root, environment)
+            self.assertEqual(result.returncode, 74, result.stderr)
+            created = Path(environment["FAKE_MKTEMP_LOG"]).read_text().splitlines()
+            self.assertEqual(len(created), 1, created)
+            cache_root = Path(created[0])
+            self.assertTrue(cache_root.is_relative_to(Path(environment["RUNNER_TEMP"])))
+            self.assertFalse(cache_root.exists())
+            self.assertFalse(Path(environment["FAKE_CARGO_LOG"]).exists())
+            self.assert_selected_roots_unchanged(environment, tools_path_appended=False)
         finally:
             self.cleanup_fixture(temporary, root)
 

@@ -88,6 +88,8 @@ Declared in `spacedeck_core::ops` (`crates/spacedeck_core/src/ops.rs`).
 | Variant | Message | When it fires |
 |---------|---------|---------------|
 | `NotFound { gang_id }` | `no stored gang manifest {gang_id:?} on the requested hosts` | No manifest matched the requested identity and host set. |
+| `NoCoordinatedRun { gang_id }` | `no coordinated run exists for gang {gang_id:?}` | No coordinated run exists, so a caller may consider legacy discovery. |
+| `AmbiguousRuns { gang_id, run_ids }` | `gang {gang_id:?} has multiple coordinated runs; select one: {run_ids:?}` | More than one coordinated run exists and no selector was supplied. |
 | `Manifest(…)` | `cannot read gang manifest: {0}` | The stored manifest could not be decoded. |
 | `Gang(…)` | `cannot build gang watch plan: {0}` | The stored manifest is not a valid gang plan. |
 | `Polling(…)` | `gang watch polling failed: {0}` | A target query failed before it returned a member list. |
@@ -433,6 +435,23 @@ Declared in `spacedeck_core::job` (`crates/spacedeck_core/src/job.rs`).
 | `UnknownStatus { text }` | `unrecognised job status {text:?}` | A status file held something no version of spacedeck writes. |
 | `MalformedPoll { reason }` | `cannot parse poll output: {reason}` | A poll response line did not have the expected shape. |
 
+## `RunError`
+
+Typed failures from run identity, sidecar validation and permit transitions.
+
+Declared in `spacedeck_core::run` (`crates/spacedeck_core/src/run.rs`).
+
+| Variant | Message | When it fires |
+|---------|---------|---------------|
+| `Invalid { reason }` | `invalid coordinated run: {reason}` | Sidecar data or a method argument is malformed. |
+| `CapIncrease { requested, persisted }` | `requested cap {requested} exceeds persisted run cap {persisted}` | A caller attempted to raise the persisted run concurrency ceiling. |
+| `UnknownMember { member_id }` | `unknown coordinated run member {member_id:?}` | The stable member is absent from the run. |
+| `IdentityConflict { member_id }` | `coordinated run member {member_id:?} has a conflicting job identity` | A member is already associated with another stable job identity. |
+| `IllegalTransition { reason }` | `illegal coordinated run permit transition: {reason}` | A permit transition violates its monotonic lifecycle. |
+| `RevisionExhausted` | `coordinated run revision counter is exhausted` | The revision counter cannot advance without wrapping. |
+| `InvalidUpdate { reason }` | `invalid coordinated run update: {reason}` | A persisted update differs from its prior immutable identity or state. |
+| `InvalidReleaseEvidence { reason }` | `invalid coordinated run release evidence: {reason}` | Release evidence is missing, uncertain, or does not match the permit. |
+
 ## `ExecError`
 
 Errors that stop a fan-out before it starts.
@@ -476,16 +495,24 @@ Declared in `spacedeck_core::jobs` (`crates/spacedeck_core/src/jobs.rs`).
 | `Launch(…)` | *(the wrapped error's own message)* | The scripts could not be rendered. |
 | `Job(…)` | *(the wrapped error's own message)* | A response could not be parsed. |
 | `Session(…)` | *(the wrapped error's own message)* | The session layer refused, or could not read what came back. |
+| `AcknowledgedRunProgress { run_id, member_id, job_id, host, source }` | `target {host} acknowledged job {job_id} for run {run_id}, member {member_id}, but durable run progress failed: {source}; reconcile before retrying` | A target acknowledged a coordinated job, but durable run progress could not be recorded. Reconcile the run before retrying. |
+| `PartialGangLaunch { submission_id, acknowledged, source }` | `gang launch for submission {submission_id} partially failed after acknowledging {} rank(s) [{}]: {source}` | A later gang rank failed after earlier ranks acknowledged their jobs. Reconcile every listed target before retrying the submission. |
 | `WorkflowInvalid { host, reason }` | `workflow job on {host} is invalid: {reason}` | A workflow-attributed submission was invalid before any target transport or mutation was attempted. |
 | `WorkflowFenceFailed { host, reason }` | `workflow fence on {host} did not prove quiescence: {reason}` | Target workflow fencing failed or returned uncertain evidence. The ordinary job controller must never be used after this error. |
 | `Authority(…)` | *(the wrapped error's own message)* | A configured token authority or its pinned target identity is invalid. |
 | `TokenAuthorityRequired` | `idempotency token claims need an explicit [token_authority] (locator, machine_id and namespace); no claim was attempted` | A token claim needs an explicit stable authority. |
+| `RunAuthorityRequired` | `coordinated manifest operations need an explicit [token_authority] (locator, machine_id and namespace); no run sidecar was accessed` | Coordinated manifest operations need an explicit stable token authority. |
 | `AuthorityIdentityMismatch { host, found, expected }` | `token authority host {host} reports machine id {found:?}, but configuration pins {expected:?}; refusing to claim` | The configured authority resolved to a host with a different identity. |
 | `TokenProtocol { host, message }` | `token authority on {host} returned an invalid protocol answer: {message}` | The target did not provide a complete, versioned token answer. |
 | `TokenAuthorityUnavailable { host, message }` | `token authority on {host} cannot durably publish a claim: {message}` | The target cannot currently provide a durable authority record. |
 | `SubmissionRecordUnavailable { host, message }` | `submission record on {host} is unavailable: {message}` | The target could not publish or read the durable submission record. |
 | `SubmissionRecordConflict { host, expected, actual }` | `submission record on {host} changed concurrently (expected {expected}, found {actual}); reread before retrying` | A concurrent writer advanced the durable submission record after this caller read its expected version. |
 | `SubmissionRecordProtocol { host, message }` | `submission record helper on {host} returned an invalid answer: {message}` | A submission-record helper returned a malformed answer. |
+| `RunSidecarUnavailable { host, message }` | `coordinated run sidecar on {host} is unavailable: {message}` | A coordinated run sidecar could not be read or durably published. |
+| `RunSidecarProtocol { host, message }` | `coordinated run sidecar on {host} returned an invalid answer: {message}` | A coordinated run sidecar returned malformed or inconsistent data. |
+| `RunNotFound { manifest_id, run_id }` | `coordinated run {run_id} for manifest {manifest_id:?} was not found` | An explicit run ID has no committed sidecar under that manifest name. |
+| `RunRecordConflict { host, expected_revision, expected_digest, actual_revision, actual_digest }` | `coordinated run sidecar on {host} changed concurrently (expected revision {expected_revision}/{expected_digest}, found {actual_revision}/{actual_digest}); reread before retrying` | A concurrent writer advanced the run record after this caller read it. |
+| `RunCapacityFull { run_id, cap }` | `coordinated run {run_id} is at its max_parallel cap of {cap}; member remains queued` | The run-wide permit cap is currently full; the member remains queued. |
 | `JobsDegraded { host, reason }` | `host {host} runs detached jobs with a weaker guarantee ({reason}); pass --allow-degraded to accept it` | The host carries jobs with a weaker guarantee, and the caller did not opt in.<br><br>`setsid` without `--wait`: the supervisor cannot be told when the payload has started, so it waits on the payload's own readiness signal instead. A host without `python3` cannot answer the process-group liveness probe while a job is running. `--allow-degraded` accepts either trade knowingly. |
 | `NoMachineId { host }` | `host {host} reports no stable machine id (/etc/machine-id, the D-Bus copy and `uname -n` all came back empty), so its job state root cannot be scoped to it. Two hosts sharing a $HOME would then share one slot tree. Run, ping, status and sync still work here` | The host has no stable machine id, so its state root cannot be scoped to it.<br><br>Keys the job state root on the machine id precisely because the reference inventory contains hosts with a shared `$HOME`: without it, five machines collapse into one slot tree and every remote job is declared `lost`. Falling back to a constant — which is what `unwrap_or("unknown")` did — recreates that collision for exactly the hosts that cannot supply an id, silently, under a name that reads like a placeholder rather than like a shared root.<br><br>The probe tries `/etc/machine-id`, then D-Bus's copy, then `uname -n`, so reaching this means all three failed. Read-only verbs are unaffected: this refusal is only for the ones that keep state. |
 | `JobsUnsupported { host, reason }` | `host {host} cannot run detached jobs ({reason}). --allow-degraded does not cover this: without a second session a cancel would destroy the job's own status writer. ping, status and sync still work here` | The host cannot carry detached jobs at all.<br><br>Not something to try harder at, and not something a flag opens: without a second session the supervisor shares the payload's process group, so an escalated cancel destroys the status writer and the job is pinned `running` forever. Opting in would be opting into a confirmed defect, which is why `--allow-degraded` does not reach this case — it said it did for a while, and following that advice produced the identical refusal a second time.<br><br>The message does not promise `run`: when the missing piece is `setsid`, a supervised run is refused too, and the same text covers that host. |
@@ -499,6 +526,7 @@ Declared in `spacedeck_core::jobs` (`crates/spacedeck_core/src/jobs.rs`).
 | `GangLaunchInvalid { submission_id, reason }` | `gang launch for submission {submission_id} is invalid: {reason}` | An admitted gang was inconsistent before any target-side mutation. |
 | `GangCleanupUnresolved { submission_id, source, unresolved, first_job_id, reason }` | `gang launch for submission {submission_id} failed: {source}; cleanup unresolved for {unresolved} rank(s), first job {first_job_id}: {reason}` | A gang launch failed and rollback could not prove that every newly created survivor stopped. Reconcile the named submission on its targets before retrying; existing ranks were not cancelled. |
 | `LogReadTooLarge { requested, ceiling }` | `log read requested {requested} bytes, above the bounded per-frame ceiling of {ceiling} bytes` | A log request exceeded the bounded slice protocol. |
+| `LogFollowZeroBytes` | `log follow requires a positive per-frame byte limit` | A streaming log follow cannot make progress with an empty frame limit. |
 | `RemoteFailed { operation, host, exit, stderr }` | `{operation} on {host} failed with exit {exit}: {stderr}` | A remote command exited non-zero. |
 | `NoSuchJob { id, host, message }` | `cannot read job {id} on {host}: {message}` | A job's metadata could not be read back. |
 | `SchemaMismatch { id, host, found, expected }` | `job {id} on {host} was written under contract {found}, and this client speaks          {expected}; upgrade the client that reads it, or leave the job to the one that          launched it` | A job was written by a client speaking a different contract version.<br><br>Refused rather than interpreted: `JobMeta` carries a `schema` field for exactly this, and reading a newer layout with an older reader is how a field that changed meaning becomes a wrong answer instead of an error. |
@@ -538,6 +566,11 @@ Declared in `spacedeck_core::schedule` (`crates/spacedeck_core/src/schedule.rs`)
 | Variant | Message | When it fires |
 |---------|---------|---------------|
 | `Client(…)` | *(the wrapped error's own message)* | The transport or the job engine failed. |
+| `RunCoordinationRequired` | `manifest submissions require the configured coordinated-run authority` | A manifest placement entrypoint without a run coordinator was used. |
+| `RunSelection(…)` | *(the wrapped error's own message)* | Run-sidecar selection failed before manifest placement. |
+| `RunIdNotSelectable` | `run IDs are selected only by token retry or resume; a new submission cannot choose one` | A caller attempted to choose a run ID for a new submission. |
+| `RunCapIncrease { run_id, persisted, requested }` | `coordinated run {run_id:?} has immutable max_parallel {persisted}; requested {requested}` | The caller asked for a higher cap than the immutable run cap. |
+| `RunProgressUnknown { run_id, detail }` | `coordinated run {run_id:?} has uncertain execution progress: {detail}` | Durable execution progress is uncertain and must not be replayed. |
 | `TokenPending { token }` | `token {token} is being claimed by another client right now; retry in a moment` | Another client is between the two `mkdir`s of a token claim.<br><br>Retrying is right and guessing is not, because the answer arrives within a round trip. |
 | `TokenConflict { token, owner }` | `token {token} already belongs to a different submission (owner {owner}); refusing to launch the changed content` | The token names a different effective submission. |
 | `TokenExecutionUnknown { token, owner, detail }` | `token {token} has owner {owner}, but no execution proof was found; reconcile the authority before retrying ({detail})` | An existing authority claim has no durable stored manifest and no target job carrying the stable submission identity.<br><br>The claim is deliberately retained. It may belong to a client whose response was lost between claim, storage or launch; treating absence of evidence as `AlreadyDone` would hide work, while taking it over could launch a duplicate. |
@@ -555,13 +588,29 @@ Declared in `spacedeck_core::schedule` (`crates/spacedeck_core/src/schedule.rs`)
 
 | Variant | Message | When it fires |
 |---------|---------|---------------|
+| `AmbiguousRuns { name, run_ids }` | `manifest {name:?} has multiple coordinated runs; select one with --run-id: {run_ids:?}` | Name lookup found more than one coordinated run. |
+| `UnknownRun { name, run_id }` | `coordinated run {run_id:?} for manifest {name:?} does not exist` | An explicit run selector did not match the authority catalog. |
+| `LegacyPlacementRefused { name }` | `manifest {name:?} has no coordinated run record; legacy state is inspection-only` | A legacy name-path manifest has no coordinated authority record and cannot authorize new placement. |
+| `RunCapIncrease { run_id, persisted, requested }` | `coordinated run {run_id:?} has immutable max_parallel {persisted}; requested {requested}` | The caller tried to increase an immutable run cap. |
 | `NotStored { name }` | `no stored manifest {name:?} on any host` | No host matching the expression holds this manifest. |
 | `Stored { host, detail }` | `the manifest stored on {host} no longer works: {detail}` | The stored text no longer parses, or no longer expands. |
 | `Hosts(…)` | `{0}` | A host-set expression did not resolve. |
 | `NarrowedAway { name, on, narrowing }` | `cannot resume manifest {name:?}: narrowing {narrowing:?} leaves no host for the jobs on {on:?}; a resume narrowing only selects among the hosts the manifest already names` | The caller's narrowing leaves a job still to place with no host at all.<br><br>A narrowing intersects each remaining job's own host set (the stored manifest's `on`, or the job's `on`) and never replaces it: a narrowing that replaced it sent a plain `resume` of an `on = "@queues"` sweep to every exec host, and `hosts = "queue9"` placed entirely outside the stored set. An empty intersection is refused rather than widened. |
 | `Client(…)` | *(the wrapped error's own message)* | The transport or the job engine failed. |
-| `Unreachable { name, hosts, source, retryable }` | `cannot resume manifest {name:?}: hosts {hosts:?} could not be read: {source}` | Some host could not be read, so what is left to place is not known.<br><br>A resume reads the retained jobs completely or refuses: a matrix point still running on a host that did not answer would otherwise be placed again beside itself, and a stored manifest not found while a host did not answer may well be on that host. Narrowing the host set to leave out a machine known to be gone is the operator's explicit choice, and the hosts it leaves out are named in `Resumption::unread_excluded`; there is no flag that makes the omission silent.<br><br>Build it with `ResumeError::unreachable`, which works out `retryable` from every host's error rather than the first one's. |
+| `Unreachable { name, hosts, source, retryable }` | `cannot resume manifest {name:?}: hosts {hosts:?} could not be read: {source}` | Some host could not be read, so what is left to place is not known.<br><br>A legacy resume reads the retained jobs completely or refuses: a matrix point still running on a host that did not answer would otherwise be placed again beside itself, and a stored manifest not found while a host did not answer may well be on that host. Coordinated resumes load the immutable snapshot from authority, but an unreachable job host still leaves target state uncertain and its run permits held. Narrowing the host set to leave out a machine known to be gone is the operator's explicit choice, and the hosts it leaves out are named in `Resumption::unread_excluded`; there is no flag that makes the omission silent.<br><br>Build it with `ResumeError::unreachable`, which works out `retryable` from every host's error rather than the first one's. |
 | `UnreadableRecord { name, host, job_id, path, detail, records }` | `cannot resume manifest {name:?}: job {job_id} on {host} has no readable meta.json in {path} ({detail}), so whether it is a point of this manifest is not known; if a launch was in progress there, resume again once it has settled, and if nothing is running under that directory, remove it on {host} and resume again` | A host answered, but a retained job on it has no readable `meta.json`, so whether it is a point of this manifest is not known.<br><br>Not `ResumeError::Unreachable`: the host is up, and waiting will not repair a broken record, so calling it unreachable sent operators to look at a network that was fine. Still a refusal, for the same reason — the record may be a point that already ran. Only records whose poll line does not name another manifest can cause this. `spacedeck cancel` is not the advice: it refuses a directory whose metadata is unreadable, because it cannot tell an ordinary job from a workflow one. |
+
+## `CoordinatedResumeError`
+
+Errors after a coordinated run has been selected for placement.
+
+Declared in `spacedeck_core::schedule` (`crates/spacedeck_core/src/schedule.rs`).
+
+| Variant | Message | When it fires |
+|---------|---------|---------------|
+| `Client(…)` | *(the wrapped error's own message)* | The authority sidecar operation or target drain failed. |
+| `Identity { manifest_id, run_id, detail }` | `coordinated run {run_id:?} for manifest {manifest_id:?} cannot resume: {detail}` | The selected run's immutable snapshot or target identity no longer matches the current request. |
+| `CapIncrease { run_id, persisted, requested }` | `coordinated run {run_id:?} has immutable max_parallel {persisted}; requested {requested}` | The caller requested a higher cap than the immutable run cap. |
 
 ## `SessionError`
 

@@ -29,6 +29,7 @@ pub fn detail() -> App {
     app.face = spacedeck_tui::app::Face::Browser;
     app.absorb_jobs(vec![JobRow {
         id: JOB_ID.to_owned(),
+        run_id: None,
         host: HOST.to_owned(),
         tag: Some("diagnostic".to_owned()),
         manifest: Some("d081-diagnostic".to_owned()),

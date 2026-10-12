@@ -1206,7 +1206,7 @@ fn run_flag_words(words: &[String]) -> Vec<FlagWords> {
 /// `retryable` — each omitted when the failing operation did not name one.
 /// The sentence is unchanged either way.
 async fn dispatch(cli: Cli) -> ExitCode {
-    match run_command(&cli).await {
+    match Box::pin(run_command(&cli)).await {
         Ok(code) => code,
         Err(error) => {
             if cli.json {
@@ -1274,9 +1274,9 @@ async fn run_command(cli: &Cli) -> Result<ExitCode, CliError> {
         Command::Ping(args) => cmd_ping(cli, args).await,
         Command::Submit(args) => Box::pin(cmd_submit(cli, args)).await,
         Command::Jobs(args) => {
-            let (config, _) = load(cli)?;
-            let hosts = hosts_matching(cli, args.on())?;
-            cmd_jobs(cli, args, &hosts, &config).await
+            let (config, inventory) = load(cli)?;
+            let hosts = resolved_hosts(cli, args.on(), &inventory, &config, Usage::ReadOnly)?;
+            cmd_jobs(cli, args, &hosts, &config, inventory.hosts()).await
         }
         Command::Job(args) => cmd_job(cli, args).await,
         Command::Logs(args) => {
@@ -1298,27 +1298,14 @@ async fn run_command(cli: &Cli) -> Result<ExitCode, CliError> {
             );
             Ok(code)
         }
-        Command::Resume(args) => {
-            let (config, inventory) = load(cli)?;
-            let hosts = exec_hosts_matching(cli, args.search_expression())?;
-            let resolve = exec_resolver(cli);
-            let code =
-                job_cmds::resume(cli, args, &hosts, &config, inventory.hosts(), &resolve).await?;
-            record_action(
-                "resume",
-                args.search_expression(),
-                &hosts,
-                vec![args.manifest_id.clone()],
-                args.plan,
-            );
-            Ok(code)
-        }
+        Command::Resume(args) => run_resume_command(cli, args).await,
         Command::Mcp(args) => cmd_mcp(cli, args).await,
         Command::Tui(args) => cmd_tui(cli, args).await,
         Command::Serve(args) => cmd_serve(cli, args).await,
         Command::Watch(args) => {
-            let hosts = hosts_matching(cli, &args.on)?;
-            let code = job_cmds::watch(cli, args, &hosts).await?;
+            let (config, inventory) = load(cli)?;
+            let hosts = resolved_hosts(cli, &args.on, &inventory, &config, Usage::ReadOnly)?;
+            let code = job_cmds::watch(cli, args, &hosts, &config, inventory.hosts()).await?;
             record_action("watch", &args.on, &hosts, vec![args.gang_id.clone()], false);
             Ok(code)
         }
@@ -1362,6 +1349,30 @@ async fn run_command(cli: &Cli) -> Result<ExitCode, CliError> {
             Ok(ExitCode::Success)
         }
     }
+}
+
+/// Dispatches resume with its resolved scope and records the completed action.
+async fn run_resume_command(cli: &Cli, args: &job_cmds::ResumeArgs) -> Result<ExitCode, CliError> {
+    let (config, inventory) = load(cli)?;
+    let hosts = exec_hosts_matching(cli, args.search_expression())?;
+    let resolve = exec_resolver(cli);
+    let code = Box::pin(job_cmds::resume(
+        cli,
+        args,
+        &hosts,
+        &config,
+        inventory.hosts(),
+        &resolve,
+    ))
+    .await?;
+    record_action(
+        "resume",
+        args.search_expression(),
+        &hosts,
+        vec![args.manifest_id.clone()],
+        args.plan,
+    );
+    Ok(code)
 }
 
 async fn cmd_job(cli: &Cli, args: &job_cmds::JobArgs) -> Result<ExitCode, CliError> {
@@ -1723,6 +1734,7 @@ async fn cmd_jobs(
     args: &job_cmds::JobsArgs,
     hosts: &[spacedeck::Host],
     config: &spacedeck::Config,
+    inventory: &[spacedeck::Host],
 ) -> Result<ExitCode, CliError> {
     job_cmds::list(
         cli,
@@ -1730,6 +1742,8 @@ async fn cmd_jobs(
         hosts,
         config.defaults.job_retention_days,
         config.defaults.max_concurrent,
+        config.token_authority.as_ref(),
+        inventory,
     )
     .await
 }

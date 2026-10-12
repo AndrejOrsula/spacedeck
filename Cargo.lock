@@ -2425,6 +2425,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "process-wrap"
+version = "9.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f95f6259ebd0640685b7cd26d635861f39208df0f89b2b61ff5cf76310fa54f6"
+dependencies = [
+ "futures",
+ "indexmap",
+ "nix",
+ "tokio",
+ "tracing",
+ "windows",
+]
+
+[[package]]
 name = "qrcode"
 version = "0.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2762,6 +2776,7 @@ dependencies = [
  "indexmap",
  "pastey",
  "pin-project-lite",
+ "process-wrap",
  "rand 0.10.2",
  "reqwest",
  "rmcp-macros",
@@ -3414,9 +3429,11 @@ dependencies = [
  "clap",
  "clap_complete",
  "qrcode",
+ "rmcp",
  "schemars",
  "serde",
  "serde_json",
+ "sha2",
  "sigpipe",
  "spacedeck",
  "spacedeck_server",

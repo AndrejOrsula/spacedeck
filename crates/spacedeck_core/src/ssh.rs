@@ -4179,9 +4179,14 @@ Host *
         );
     }
 
-    fn live_host() -> Option<Host> {
-        let addr = std::env::var("SPACEDECK_LIVE_HOST").ok()?;
-        Some(Host {
+    fn live_host() -> Host {
+        let addr = std::env::var("SPACEDECK_LIVE_HOST")
+            .expect("SPACEDECK_LIVE_HOST is required when this ignored test is selected");
+        assert!(
+            !addr.trim().is_empty(),
+            "SPACEDECK_LIVE_HOST must name the explicitly authorized test host"
+        );
+        Host {
             name: "live".to_owned(),
             addr,
             local: false,
@@ -4194,7 +4199,7 @@ Host *
             path: None,
             state_root: None,
             mac: None,
-        })
+        }
     }
 
     async fn live_wire(transport: &SshTransport, host: &Host) -> crate::render::WireCommand {
@@ -4215,10 +4220,7 @@ Host *
     #[tokio::test]
     #[ignore = "needs a real sshd; set SPACEDECK_LIVE_HOST"]
     async fn several_commands_to_one_host_share_a_single_connection() {
-        let Some(host) = live_host() else {
-            eprintln!("skipping: SPACEDECK_LIVE_HOST is not set");
-            return;
-        };
+        let host = live_host();
         let user = std::env::var("USER").unwrap_or_else(|_| "root".to_owned());
         let transport = SshTransport::from_user_config(user);
         let wire = live_wire(&transport, &host).await;
@@ -4242,10 +4244,7 @@ Host *
     #[tokio::test]
     #[ignore = "needs a real sshd; set SPACEDECK_LIVE_HOST"]
     async fn concurrent_commands_to_one_host_still_share_one_connection() {
-        let Some(host) = live_host() else {
-            eprintln!("skipping: SPACEDECK_LIVE_HOST is not set");
-            return;
-        };
+        let host = live_host();
         let user = std::env::var("USER").unwrap_or_else(|_| "root".to_owned());
         let transport = SshTransport::from_user_config(user);
         let wire = live_wire(&transport, &host).await;
@@ -4263,6 +4262,61 @@ Host *
         transport.close().await;
     }
 
+    fn timeout_marker_acquire_command(directory: &str) -> String {
+        format!(
+            "set -eu; umask 077; mkdir -- {}",
+            crate::render::sh_quote(directory)
+        )
+    }
+
+    fn timeout_marker_cleanup_command(directory: &str, marker: &str) -> String {
+        format!(
+            "set -eu; rm -f -- {}; rmdir -- {}",
+            crate::render::sh_quote(marker),
+            crate::render::sh_quote(directory)
+        )
+    }
+
+    #[test]
+    fn timeout_marker_shell_ownership_is_exclusive_and_cleanup_is_narrow() {
+        use std::process::Command;
+
+        let directory = std::env::temp_dir().join(format!(
+            "spacedeck-timeout-marker-{}",
+            crate::job::JobId::mint()
+        ));
+        let directory = directory.to_string_lossy().into_owned();
+        let marker = format!("{directory}/marker");
+        let run_shell = |command: &str| {
+            Command::new("sh")
+                .args(["-c", command])
+                .status()
+                .expect("run private local shell fixture")
+        };
+
+        assert!(run_shell(&timeout_marker_acquire_command(&directory)).success());
+        std::fs::write(format!("{directory}/other"), b"keep")
+            .expect("create unrelated fixture entry");
+        assert!(!run_shell(&timeout_marker_cleanup_command(&directory, &marker)).success());
+        assert_eq!(
+            std::fs::read(format!("{directory}/other")).expect("read preserved fixture entry"),
+            b"keep"
+        );
+        std::fs::remove_file(format!("{directory}/other")).expect("remove owned fixture entry");
+        assert!(run_shell(&timeout_marker_cleanup_command(&directory, &marker)).success());
+        assert!(!std::path::Path::new(&directory).exists());
+
+        std::fs::create_dir(&directory).expect("create colliding fixture directory");
+        std::fs::write(format!("{directory}/keep"), b"unowned")
+            .expect("create pre-existing fixture entry");
+        assert!(!run_shell(&timeout_marker_acquire_command(&directory)).success());
+        assert_eq!(
+            std::fs::read(format!("{directory}/keep")).expect("read preserved collision entry"),
+            b"unowned"
+        );
+        std::fs::remove_dir_all(directory).expect("remove private collision fixture");
+    }
+
     #[tokio::test]
     #[ignore = "needs a real sshd; set SPACEDECK_LIVE_HOST"]
     async fn a_timed_out_command_leaves_no_process_behind_on_a_real_sshd() {
@@ -4271,39 +4325,52 @@ Host *
         // fit when the shell in between is whatever the host logs in with, and
         // it is the only test that can — a channel closing is exactly what does
         // *not* stop a remote process, and no fake transport reproduces that.
-        let Some(host) = live_host() else {
-            eprintln!("skipping: SPACEDECK_LIVE_HOST is not set");
-            return;
-        };
+        let host = live_host();
         let user = std::env::var("USER").unwrap_or_else(|_| "root".to_owned());
         let transport = SshTransport::from_user_config(user);
-        let marker = format!("spacedeck-live-timeout-{}", std::process::id());
+        let marker_dir = format!("/tmp/spacedeck-live-timeout-{}", crate::job::JobId::mint());
+        let marker = format!("{marker_dir}/marker");
+        eprintln!("live timeout fixture target directory: {marker_dir}");
+
+        let wire = live_wire(&transport, &host).await;
+        let acquire =
+            crate::render::Script::new(["sh", "-c", &timeout_marker_acquire_command(&marker_dir)]);
+        let acquired = transport
+            .exec(&host, &wire.render_script(&acquire).unwrap(), None)
+            .await;
+        match acquired {
+            Ok(out) if out.exit == Some(0) => {}
+            result => {
+                transport.close().await;
+                panic!("exclusive timeout marker directory acquisition failed: {result:?}");
+            }
+        }
 
         let options = crate::exec::RunOptions {
             timeout: std::time::Duration::from_millis(500),
             ..crate::exec::RunOptions::default()
         };
-        let wire = live_wire(&transport, &host).await;
-        let results = crate::exec::run(
+        let timeout_reported_killed = crate::exec::run(
             &transport,
             std::slice::from_ref(&host),
             &crate::render::Script::new([
                 "sh",
                 "-c",
-                &format!("sleep 20; : > \"${{TMPDIR:-/tmp}}/{marker}\""),
+                &format!("sleep 20; : > {}", crate::render::sh_quote(&marker)),
             ]),
             &wire,
             &options,
         )
         .await
-        .unwrap();
-        assert!(
-            results[0]
+        .ok()
+        .and_then(|results| results.into_iter().next())
+        .is_some_and(|result| {
+            result
                 .error
                 .as_deref()
                 .unwrap_or_default()
                 .contains("killed")
-        );
+        });
 
         // Past the payload's own sleep: the marker exists only if the process
         // outlived the timeout that claimed to have stopped it.
@@ -4311,15 +4378,45 @@ Host *
         let check = crate::render::Script::new([
             "sh",
             "-c",
-            &format!(
-                "if [ -e \"${{TMPDIR:-/tmp}}/{marker}\" ]; then echo present; rm -f \"${{TMPDIR:-/tmp}}/{marker}\"; else echo absent; fi"
-            ),
+            &format!("test ! -e {}", crate::render::sh_quote(&marker)),
         ]);
-        let out = transport
+        let marker_absent = transport
             .exec(&host, &wire.render_script(&check).unwrap(), None)
             .await
-            .unwrap();
-        assert_eq!(out.stdout.trim(), "absent", "{out:?}");
+            .is_ok_and(|out| out.exit == Some(0));
+        let cleanup = crate::render::Script::new([
+            "sh",
+            "-c",
+            &timeout_marker_cleanup_command(&marker_dir, &marker),
+        ]);
+        let removed = transport
+            .exec(&host, &wire.render_script(&cleanup).unwrap(), None)
+            .await
+            .expect("remove only this test's acquired timeout marker");
+        assert_eq!(
+            removed.exit,
+            Some(0),
+            "timeout marker cleanup failed: {removed:?}"
+        );
+        let absence = crate::render::Script::new([
+            "sh",
+            "-c",
+            &format!(
+                "test ! -e {} && test ! -e {}",
+                crate::render::sh_quote(&marker),
+                crate::render::sh_quote(&marker_dir)
+            ),
+        ]);
+        let absent = transport
+            .exec(&host, &wire.render_script(&absence).unwrap(), None)
+            .await
+            .expect("verify this test's timeout marker is absent");
+        assert_eq!(absent.exit, Some(0), "timeout marker remains: {absent:?}");
+        assert!(
+            timeout_reported_killed,
+            "the timeout did not report a killed process"
+        );
+        assert!(marker_absent, "timed-out remote process created its marker");
         transport.close().await;
     }
 
@@ -4537,10 +4634,12 @@ Host *
         // Uses the live host as both bastion and target: the session to it
         // carries a direct-tcpip channel back to its own sshd, and the real
         // session is negotiated inside that. Two hops, one machine.
-        let Some(addr) = std::env::var("SPACEDECK_LIVE_HOST").ok() else {
-            eprintln!("skipping: SPACEDECK_LIVE_HOST is not set");
-            return;
-        };
+        let addr = std::env::var("SPACEDECK_LIVE_HOST")
+            .expect("SPACEDECK_LIVE_HOST is required when this ignored test is selected");
+        assert!(
+            !addr.trim().is_empty(),
+            "SPACEDECK_LIVE_HOST must name the explicitly authorized test host"
+        );
         let user = std::env::var("USER").unwrap_or_else(|_| "root".to_owned());
         // The operator's own `~/.ssh/config` first, because the live host is
         // ordinarily an alias from it and a jump host is resolved through the
@@ -4590,6 +4689,7 @@ Host *
     fn live_meta(id: &crate::job::JobId, host: &str) -> crate::job::JobMeta {
         crate::job::JobMeta {
             schema: crate::contract::SCHEMA.to_owned(),
+            run_id: None,
             job_id: id.clone(),
             manifest_id: None,
             gang_id: None,
@@ -4607,25 +4707,356 @@ Host *
         }
     }
 
+    async fn live_job_capabilities(
+        transport: &SshTransport,
+        host: &Host,
+    ) -> (crate::capability::Capabilities, crate::render::WireCommand) {
+        let probe = transport
+            .exec(
+                host,
+                &crate::capability::bootstrap_wire_command(crate::capability::PROBE_SCRIPT),
+                None,
+            )
+            .await
+            .expect("probe live job host capabilities");
+        let capabilities = crate::capability::Capabilities::parse(&probe.stdout);
+        assert_eq!(
+            capabilities.job_support(),
+            crate::capability::JobSupport::Supported,
+            "the live host cannot carry the full recipe: {:?}",
+            capabilities.warnings()
+        );
+        let wire = capabilities
+            .wire_command_if_supported()
+            .expect("the probe found a usable base64 decoder");
+        (capabilities, wire)
+    }
+
+    fn live_job_spec(
+        root: crate::job::StateRoot,
+        id: &crate::job::JobId,
+        host: &str,
+        capabilities: &crate::capability::Capabilities,
+    ) -> crate::launch::LaunchSpec {
+        use crate::launch::LaunchSpec;
+        use crate::manifest::RenderedCommand;
+
+        let mut spec = LaunchSpec::new(
+            root,
+            id.clone(),
+            RenderedCommand::Argv(vec![
+                "sh".to_owned(),
+                "-c".to_owned(),
+                "sleep 2; echo \"greeting: $GREETING\"; exit 5".to_owned(),
+            ]),
+            live_meta(id, host),
+        );
+        spec.log_cap_bytes = 0;
+        spec.setsid_wait = capabilities.setsid_wait;
+        if let Some(flag) = &capabilities.base64_decode_flag {
+            spec.base64_decode_flag = flag.clone();
+        }
+        spec.env
+            .insert("GREETING".to_owned(), "hello from stdin".to_owned());
+        spec
+    }
+
+    async fn verify_live_job_exit_and_result(
+        transport: &SshTransport,
+        host: &Host,
+        wire: &crate::render::WireCommand,
+        root: &crate::job::StateRoot,
+        id: &crate::job::JobId,
+    ) -> Result<(), String> {
+        use crate::job::{JobStatus, PollReport};
+        use crate::launch::{PollScope, poll_script};
+        use std::time::{Duration, Instant};
+
+        let poll = wire.render(&poll_script(
+            root,
+            std::slice::from_ref(id),
+            PollScope::Active,
+        ));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut status = JobStatus::Launching;
+        while Instant::now() < deadline {
+            let out = transport
+                .exec(host, &poll, None)
+                .await
+                .map_err(|error| format!("poll live job: {error}"))?;
+            let report = PollReport::parse(&out.stdout)
+                .map_err(|error| format!("decode live job status: {error}"))?;
+            if let Some(observation) = report.jobs.iter().find(|job| job.id == *id) {
+                status = observation.reconcile(&report.boot_id);
+                if status.is_terminal() {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        if status != JobStatus::Exited(5) {
+            return Err(format!("expected exit code 5, observed {status:?}"));
+        }
+
+        let read = crate::render::Script::new([
+            "sh",
+            "-c",
+            &format!("cat {}/result_line", root.job_dir(id)),
+        ]);
+        let out = transport
+            .exec(host, &wire.render_script(&read).unwrap(), None)
+            .await
+            .map_err(|error| format!("read live job result: {error}"))?;
+        if out.stdout.trim() != "greeting: hello from stdin" {
+            return Err(format!("unexpected live job result: {:?}", out.stdout));
+        }
+        Ok(())
+    }
+
+    async fn create_live_fixture_root(
+        transport: &SshTransport,
+        host: &Host,
+        wire: &crate::render::WireCommand,
+        id: &crate::job::JobId,
+    ) -> Result<String, String> {
+        let base = format!("/tmp/spacedeck-live-ssh-{id}");
+        let command = format!(
+            "set -eu; umask 077; mkdir -- {}; chmod 700 -- {}",
+            crate::render::sh_quote(&base),
+            crate::render::sh_quote(&base)
+        );
+        let script = crate::render::Script::new(["sh", "-c", &command]);
+        let out = transport
+            .exec(
+                host,
+                &wire.render_script(&script).map_err(|e| e.to_string())?,
+                None,
+            )
+            .await
+            .map_err(|error| format!("create target fixture directory {base}: {error}"))?;
+        if out.exit != Some(0) {
+            return Err(format!(
+                "create target fixture directory {base} failed: {out:?}"
+            ));
+        }
+        Ok(base)
+    }
+
+    fn group_cleanup_confirmed(
+        status: &crate::job::JobStatus,
+        group_alive: bool,
+        supervisor_alive: bool,
+        liveness_unknown: bool,
+    ) -> bool {
+        !group_alive
+            && !supervisor_alive
+            && !liveness_unknown
+            && matches!(
+                status,
+                crate::job::JobStatus::Exited(_)
+                    | crate::job::JobStatus::Killed
+                    | crate::job::JobStatus::Lost
+            )
+    }
+
+    #[test]
+    fn live_fixture_root_is_private_and_indeterminate_cleanup_is_refused() {
+        let root =
+            crate::job::StateRoot::under("/tmp/spacedeck-live-ssh-job_fixture", "target-machine");
+        assert_eq!(
+            root.path(),
+            "/tmp/spacedeck-live-ssh-job_fixture/target-machine"
+        );
+        assert!(group_cleanup_confirmed(
+            &crate::job::JobStatus::Exited(5),
+            false,
+            false,
+            false
+        ));
+        assert!(!group_cleanup_confirmed(
+            &crate::job::JobStatus::Exited(5),
+            false,
+            false,
+            true
+        ));
+        assert!(!group_cleanup_confirmed(
+            &crate::job::JobStatus::Killed,
+            true,
+            false,
+            false
+        ));
+        assert!(!group_cleanup_confirmed(
+            &crate::job::JobStatus::Unkillable,
+            false,
+            false,
+            false
+        ));
+    }
+
+    async fn remove_private_fixture_root(
+        transport: &SshTransport,
+        host: &Host,
+        wire: &crate::render::WireCommand,
+        base: &str,
+    ) -> Result<(), String> {
+        let cleanup = crate::render::Script::new(["rm", "-rf", "--", base]);
+        let removed = transport
+            .exec(
+                host,
+                &wire.render_script(&cleanup).map_err(|e| e.to_string())?,
+                None,
+            )
+            .await
+            .map_err(|error| format!("remove target fixture directory {base}: {error}"))?;
+        if removed.exit != Some(0) {
+            return Err(format!(
+                "target fixture cleanup failed at {base}: {removed:?}"
+            ));
+        }
+        let absence = crate::render::Script::new(["test", "!", "-e", base]);
+        let absent = transport
+            .exec(
+                host,
+                &wire.render_script(&absence).map_err(|e| e.to_string())?,
+                None,
+            )
+            .await
+            .map_err(|error| format!("verify target fixture absence at {base}: {error}"))?;
+        if absent.exit != Some(0) {
+            return Err(format!(
+                "target fixture directory remains at {base}: {absent:?}"
+            ));
+        }
+        Ok(())
+    }
+
+    async fn remove_unlaunched_fixture_root(
+        transport: &SshTransport,
+        host: &Host,
+        wire: &crate::render::WireCommand,
+        root: &crate::job::StateRoot,
+        id: &crate::job::JobId,
+        base: &str,
+    ) -> Result<(), String> {
+        let job_dir = root.job_dir(id);
+        let absence = crate::render::Script::new(["test", "!", "-e", &job_dir]);
+        let absent = transport
+            .exec(
+                host,
+                &wire.render_script(&absence).map_err(|e| e.to_string())?,
+                None,
+            )
+            .await
+            .map_err(|error| format!("verify unlaunched job absence at {job_dir}: {error}"))?;
+        if absent.exit != Some(0) {
+            return Err(format!(
+                "unlaunched job unexpectedly exists at {job_dir}: {absent:?}"
+            ));
+        }
+        remove_private_fixture_root(transport, host, wire, base).await
+    }
+
+    async fn cancel_and_remove_live_job(
+        transport: &SshTransport,
+        host: &Host,
+        wire: &crate::render::WireCommand,
+        id: &crate::job::JobId,
+        base: &str,
+    ) -> Result<(), String> {
+        use crate::jobs::{CancelOutcome, JobClient};
+        use crate::launch::{DEFAULT_KILL_GRACE_SECS, PollScope};
+        use std::time::{Duration, Instant};
+
+        let client = JobClient::new(transport);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut retry_cancel = true;
+        loop {
+            if retry_cancel {
+                match client
+                    .cancel(host, id, DEFAULT_KILL_GRACE_SECS)
+                    .await
+                    .map_err(|error| {
+                        format!("controller cancel failed; fixture retained at {base}: {error}")
+                    })? {
+                    CancelOutcome::Terminated
+                    | CancelOutcome::Killed
+                    | CancelOutcome::AlreadyGone
+                    | CancelOutcome::StaleBoot
+                    | CancelOutcome::NoProcessGroup => {}
+                    CancelOutcome::Unkillable => {
+                        return Err(format!(
+                            "job process group is unkillable; fixture retained at {base}"
+                        ));
+                    }
+                    CancelOutcome::NoSuchJob => {
+                        return Err(format!(
+                            "job record is absent after an uncertain launch; fixture retained at {base}"
+                        ));
+                    }
+                    outcome @ CancelOutcome::Indeterminate => {
+                        return Err(format!(
+                            "controller cancel returned {outcome:?}; fixture retained at {base}"
+                        ));
+                    }
+                }
+            }
+
+            let report = client
+                .poll_scoped(host, std::slice::from_ref(id), PollScope::All)
+                .await
+                .map_err(|error| {
+                    format!("terminal proof failed; fixture retained at {base}: {error}")
+                })?;
+            let observation = report
+                .jobs
+                .iter()
+                .find(|job| job.id == *id)
+                .ok_or_else(|| {
+                    format!(
+                        "job record is absent after an uncertain launch; fixture retained at {base}"
+                    )
+                })?;
+            let status = observation.reconcile(&report.boot_id);
+            if group_cleanup_confirmed(
+                &status,
+                observation.group_alive,
+                observation.supervisor_alive,
+                observation.liveness_error.is_some(),
+            ) {
+                return remove_private_fixture_root(transport, host, wire, base).await;
+            }
+            if status == crate::job::JobStatus::Unkillable {
+                return Err(format!(
+                    "job process group is unkillable; fixture retained at {base}"
+                ));
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "job did not reach confirmed terminal group absence ({status:?}); fixture retained at {base}"
+                ));
+            }
+            retry_cancel = status == crate::job::JobStatus::Launching
+                || status == crate::job::JobStatus::Running;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
     #[tokio::test]
     #[ignore = "needs a real sshd; set SPACEDECK_LIVE_HOST"]
     async fn sessions_are_listed_and_peeked_over_ssh() {
         // the session layer against a real machine. The reference host runs zellij *and*
         // several tmux sessions, which is the case that makes the adapter
         // worth having rather than a place to put one implementation.
-        let Some(host) = live_host() else {
-            eprintln!("skipping: SPACEDECK_LIVE_HOST is not set");
-            return;
-        };
+        let host = live_host();
         let user = std::env::var("USER").unwrap_or_else(|_| "root".to_owned());
         let transport = SshTransport::from_user_config(user);
         let client = crate::jobs::JobClient::new(&transport);
 
         let sessions = client.sessions(&host).await.unwrap();
-        if sessions.is_empty() {
-            eprintln!("skipping the peek: the live host has no sessions");
-            return;
-        }
+        assert!(
+            !sessions.is_empty(),
+            "the live host has no sessions to validate and peek"
+        );
 
         // Whatever the host has, it must be self-consistent: a name, a backend
         // that round-trips through its own spelling, and a creation time that
@@ -4653,7 +5084,10 @@ Host *
         // And a peek reads a pane without joining anything. A live session may
         // legitimately be showing nothing, so this asserts on the round trip
         // rather than on the content.
-        let live = sessions.iter().find(|s| !s.exited).unwrap();
+        let live = sessions
+            .iter()
+            .find(|s| !s.exited)
+            .expect("the live host has no active session to peek");
         client
             .peek(&host, live.backend, &live.name, 20)
             .await
@@ -4682,115 +5116,87 @@ Host *
         // rather than holding the channel open for its lifetime.
         use std::time::{Duration, Instant};
 
-        use crate::job::{JobId, JobStatus, PollReport, StateRoot};
-        use crate::launch::{LaunchSpec, PollScope, launch, poll_script};
-        use crate::manifest::RenderedCommand;
+        use crate::job::{JobId, StateRoot};
+        use crate::launch::launch;
 
-        let Some(host) = live_host() else {
-            eprintln!("skipping: SPACEDECK_LIVE_HOST is not set");
-            return;
-        };
+        let host = live_host();
         let user = std::env::var("USER").unwrap_or_else(|_| "root".to_owned());
         let transport = SshTransport::from_user_config(user);
 
         // Probe first, exactly as the real submit path does: the state root is
         // keyed on the *host's* machine id and home, neither of which the client
         // may assume.
-        let probe = transport
-            .exec(
-                &host,
-                &crate::capability::bootstrap_wire_command(crate::capability::PROBE_SCRIPT),
-                None,
-            )
-            .await
-            .unwrap();
-        let capabilities = crate::capability::Capabilities::parse(&probe.stdout);
-        let wire = capabilities
-            .wire_command_if_supported()
-            .expect("the probe found a usable base64 decoder");
-        assert_eq!(
-            capabilities.job_support(),
-            crate::capability::JobSupport::Supported,
-            "the live host cannot carry the full recipe: {:?}",
-            capabilities.warnings()
-        );
-        let root = StateRoot::new(
-            &capabilities.home,
-            capabilities.machine_id.as_deref().unwrap_or("unknown"),
-        );
-
+        let (capabilities, wire) = live_job_capabilities(&transport, &host).await;
         let id = JobId::mint();
-        let mut spec = LaunchSpec::new(
-            root.clone(),
-            id.clone(),
-            RenderedCommand::Argv(vec![
-                "sh".to_owned(),
-                "-c".to_owned(),
-                "sleep 2; echo \"greeting: $GREETING\"; exit 5".to_owned(),
-            ]),
-            live_meta(&id, &host.name),
-        );
-        spec.log_cap_bytes = 0;
-        spec.setsid_wait = capabilities.setsid_wait;
-        if let Some(flag) = &capabilities.base64_decode_flag {
-            spec.base64_decode_flag = flag.clone();
-        }
-        spec.env
-            .insert("GREETING".to_owned(), "hello from stdin".to_owned());
-
-        let rendered = launch(&spec).unwrap();
-        let started = Instant::now();
-        let out = transport
-            .exec(&host, &wire.render(&rendered.script), Some(&rendered.stdin))
-            .await
-            .unwrap();
-        let submit_time = started.elapsed();
-        assert_eq!(out.exit, Some(0), "launch failed: {}", out.stderr);
-        assert_eq!(out.stdout.trim(), format!("job_id={id}"));
-        assert!(
-            submit_time < Duration::from_millis(1500),
-            "submit blocked for {submit_time:?}: sshd is holding the channel open \
-             for the job's lifetime, which means the supervisor is not detached"
-        );
-
-        let poll = wire.render(&poll_script(
-            &root,
-            std::slice::from_ref(&id),
-            PollScope::Active,
-        ));
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let mut status = JobStatus::Launching;
-        while Instant::now() < deadline {
-            let out = transport.exec(&host, &poll, None).await.unwrap();
-            let report = PollReport::parse(&out.stdout).unwrap();
-            if let Some(observation) = report.jobs.iter().find(|j| j.id == id) {
-                status = observation.reconcile(&report.boot_id);
-                if status.is_terminal() {
-                    break;
-                }
+        let machine_id = capabilities
+            .machine_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .expect("the supported job host has a machine id");
+        let fixture_base = match create_live_fixture_root(&transport, &host, &wire, &id).await {
+            Ok(base) => base,
+            Err(error) => {
+                transport.close().await;
+                panic!("create private target fixture root failed: {error}");
             }
-            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        let mut fixture_host = host.clone();
+        fixture_host.state_root = Some(fixture_base.clone());
+        let root = StateRoot::under(&fixture_base, machine_id);
+
+        let spec = live_job_spec(root.clone(), &id, &host.name, &capabilities);
+
+        let rendered = match launch(&spec) {
+            Ok(rendered) => rendered,
+            Err(error) => {
+                let cleanup = remove_unlaunched_fixture_root(
+                    &transport,
+                    &fixture_host,
+                    &wire,
+                    &root,
+                    &id,
+                    &fixture_base,
+                )
+                .await;
+                transport.close().await;
+                cleanup.unwrap_or_else(|failure| {
+                    panic!("local launch never occurred; {failure}; fixture root: {fixture_base}")
+                });
+                panic!("render the uniquely identified live job: {error}");
+            }
+        };
+        let exercise: Result<(), String> = async {
+            let started = Instant::now();
+            let out = transport
+                .exec(&host, &wire.render(&rendered.script), Some(&rendered.stdin))
+                .await
+                .map_err(|error| format!("launch live job: {error}"))?;
+            let submit_time = started.elapsed();
+            if out.exit != Some(0) {
+                return Err(format!("launch failed: {}", out.stderr));
+            }
+            if out.stdout.trim() != format!("job_id={id}") {
+                return Err(format!("unexpected launch output: {:?}", out.stdout));
+            }
+            if submit_time >= Duration::from_millis(1500) {
+                return Err(format!(
+                    "submit blocked for {submit_time:?}: sshd held the channel open"
+                ));
+            }
+
+            verify_live_job_exit_and_result(&transport, &host, &wire, &root, &id).await
         }
-        assert_eq!(status, JobStatus::Exited(5));
+        .await;
 
-        // Read the paper trail back the way `job <id>` will.
-        let read = crate::render::Script::new([
-            "sh",
-            "-c",
-            &format!("cat {}/result_line", root.job_dir(&id)),
-        ]);
-        let out = transport
-            .exec(&host, &wire.render_script(&read).unwrap(), None)
-            .await
-            .unwrap();
-        assert_eq!(out.stdout.trim(), "greeting: hello from stdin");
-
-        // Leave nothing behind on a real machine.
-        let cleanup = crate::render::Script::new(["rm", "-rf", "--", &root.job_dir(&id)]);
-        let _ = transport
-            .exec(&host, &wire.render_script(&cleanup).unwrap(), None)
-            .await;
+        // Remove only this test's minted job directory, and prove the remote
+        // removal completed before accepting the live result.
+        let cleanup =
+            cancel_and_remove_live_job(&transport, &fixture_host, &wire, &id, &fixture_base).await;
         transport.close().await;
+        cleanup.unwrap_or_else(|error| {
+            panic!("live SSH cleanup failed at fixture path {fixture_base}: {error}")
+        });
+        exercise.unwrap_or_else(|error| panic!("live SSH job round trip failed: {error}"));
     }
 
     #[test]

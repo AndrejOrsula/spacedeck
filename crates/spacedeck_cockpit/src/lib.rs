@@ -1399,12 +1399,7 @@ enum BrowserAnswer {
         Result<Vec<spacedeck::telemetry::HostSample>, spacedeck_tui::ops::OpsError>,
         spacedeck_tui::ops::Trends,
     ),
-    Jobs(
-        Result<
-            spacedeck_tui::ops::Listing<spacedeck_tui::ops::JobRow>,
-            spacedeck_tui::ops::OpsError,
-        >,
-    ),
+    Jobs(Result<spacedeck_tui::ops::JobListing, spacedeck_tui::ops::OpsError>),
     Logs {
         job: String,
         result: Result<spacedeck_tui::ops::LogChunk, spacedeck_tui::ops::OpsError>,
@@ -1583,6 +1578,11 @@ struct EffectExecutor {
     saved_token: Rc<RefCell<String>>,
     /// The API base, to rebuild the data source on that fallback.
     base: Rc<RefCell<String>>,
+    /// A fixed warning for an accepted page token that storage could not save.
+    /// Kept with the credential state so later status updates cannot hide it.
+    storage_warning: Rc<RefCell<Option<String>>>,
+    #[cfg(all(test, target_arch = "wasm32"))]
+    test_completion: Rc<RefCell<Option<futures::channel::oneshot::Sender<()>>>>,
 }
 
 impl EffectExecutor {
@@ -1597,6 +1597,9 @@ impl EffectExecutor {
             unsaved_token: Rc::new(RefCell::new(None)),
             saved_token: Rc::new(RefCell::new(String::new())),
             base: Rc::new(RefCell::new(String::new())),
+            storage_warning: Rc::new(RefCell::new(None)),
+            #[cfg(all(test, target_arch = "wasm32"))]
+            test_completion: Rc::new(RefCell::new(None)),
         }
     }
 
@@ -1604,7 +1607,7 @@ impl EffectExecutor {
     ///
     /// A successful read is that proof; a refusal or a failure proves
     /// nothing, and leaves whatever was stored before untouched.
-    fn settle_unsaved_token(&self, answer: &BrowserAnswer) {
+    fn settle_unsaved_token(&self, answer: &BrowserAnswer) -> Option<&'static str> {
         let accepted = matches!(
             answer,
             BrowserAnswer::Fleet(Ok(_), _)
@@ -1612,17 +1615,60 @@ impl EffectExecutor {
                 | BrowserAnswer::Profiles(Ok(_))
         );
         if !accepted {
-            return;
+            return None;
         }
-        let Some(token) = self.unsaved_token.borrow_mut().take() else {
+        let token = self.unsaved_token.borrow_mut().take()?;
+        let storage_problem =
+            match web_sys::window().and_then(|window| window.local_storage().ok().flatten()) {
+                None => Some("browser storage is unavailable"),
+                Some(storage) => match storage.get_item(TOKEN_KEY) {
+                    Err(_) => Some("browser storage refused the read"),
+                    Ok(_) if storage.set_item(TOKEN_KEY, &token).is_err() => {
+                        Some("browser storage refused the write")
+                    }
+                    Ok(_) => None,
+                },
+            };
+        *self.saved_token.borrow_mut() = token;
+        if let Some(problem) = storage_problem {
+            *self.storage_warning.borrow_mut() = Some(format!(
+                "browser storage could not save the accepted token ({problem}); it remains usable on this page but will be lost on reload"
+            ));
+        } else {
+            self.clear_storage_warning();
+        }
+        storage_problem
+    }
+
+    /// Removes the warning from state and from any status text that contains it.
+    fn clear_storage_warning(&self) {
+        let warning = self.storage_warning.borrow_mut().take();
+        let Some(warning) = warning else {
             return;
         };
-        if let Some(storage) =
-            web_sys::window().and_then(|window| window.local_storage().ok().flatten())
-        {
-            let _ = storage.set_item(TOKEN_KEY, &token);
+        let mut app = self.app.borrow_mut();
+        let status = app.status.replace(&warning, "");
+        let status = status.replace("; ;", ";").replace(";;", ";");
+        status
+            .trim_matches(|character: char| character == ';' || character.is_whitespace())
+            .clone_into(&mut app.status);
+    }
+
+    /// Keeps the storage warning visible after another browser status update.
+    fn apply_storage_warning(&self) {
+        let warning = self.storage_warning.borrow().clone();
+        let Some(warning) = warning else {
+            return;
+        };
+        let mut app = self.app.borrow_mut();
+        if app.status.contains(&warning) {
+            return;
         }
-        *self.saved_token.borrow_mut() = token;
+        if app.status.is_empty() {
+            app.status = warning;
+        } else {
+            app.status = format!("{}; {warning}", app.status);
+        }
     }
 
     /// A client for the token in use, if the page has one.
@@ -1669,6 +1715,7 @@ impl EffectExecutor {
             app.alarm = false;
         }
         self.load_profiles(http);
+        self.apply_storage_warning();
         true
     }
 
@@ -1697,12 +1744,12 @@ impl EffectExecutor {
             _ => false,
         };
         // `App::on_key` clears a dismissed confirmation before the browser can
-        // dispatch its effect. Keep the server token here so a cancelled wake
-        // is revoked after the local pending plan is cleared. Compare the
-        // shared confirmation and browser request so a stale confirmation
-        // cannot revoke a different plan.
-        let cancelled_wake_token = if discard_plan {
-            self.cancelled_wake_token(&overlay)
+        // dispatch its effect. Keep the server token here so a cancelled
+        // confirmation can revoke it after local pending state is cleared.
+        // Compare the shared confirmation and browser request so a stale
+        // confirmation cannot revoke a different plan.
+        let cancelled_plan_token = if discard_plan {
+            self.cancelled_plan_token(&overlay)
         } else {
             None
         };
@@ -1733,7 +1780,7 @@ impl EffectExecutor {
             self.clear_private_inputs();
         }
         if matches!(&effect, Effect::None)
-            && let Some(token) = cancelled_wake_token
+            && let Some(token) = cancelled_plan_token
         {
             self.dispatch(Effect::RevokePlan { token });
             return;
@@ -1741,25 +1788,43 @@ impl EffectExecutor {
         self.dispatch(effect);
     }
 
-    fn cancelled_wake_token(&self, overlay: &spacedeck_tui::app::Overlay) -> Option<String> {
-        let token = {
+    fn cancelled_plan_token(&self, overlay: &spacedeck_tui::app::Overlay) -> Option<String> {
+        let (token, then) = {
             let app = self.app.borrow();
             let spacedeck_tui::app::Overlay::Confirm { then, .. } = overlay else {
                 return None;
             };
-            if !matches!(then.as_ref(), Effect::Wake { .. }) {
+            if !matches!(then.as_ref(), Effect::Wake { .. } | Effect::Resume { .. }) {
                 return None;
             }
-            app.confirmation.as_ref()?.plan_token.clone()?
+            (app.confirmation.as_ref()?.plan_token.clone()?, then.clone())
         };
         let pending = self.pending.borrow();
-        let matches = pending.wake.as_ref().is_some_and(|plan| {
-            matches!(
-                plan,
-                PendingPlan::Wake { request, .. }
-                    if request.plan_token.as_deref() == Some(token.as_str())
-            )
-        });
+        let matches = match then.as_ref() {
+            Effect::Wake { host } => pending.wake.as_ref().is_some_and(|plan| {
+                matches!(
+                    plan,
+                    PendingPlan::Wake { request, .. }
+                        if request.host.as_str() == host.as_str()
+                            && request.plan_token.as_deref() == Some(token.as_str())
+                )
+            }),
+            Effect::Resume {
+                manifest,
+                run_id,
+                on,
+            } => pending.resume.as_ref().is_some_and(|plan| {
+                matches!(
+                    plan,
+                    PendingPlan::Resume { request, .. }
+                        if request.manifest_id.as_str() == manifest.as_str()
+                            && request.run_id.as_deref() == run_id.as_deref()
+                            && request.on.as_deref() == on.as_deref()
+                            && request.plan_token.as_deref() == Some(token.as_str())
+                )
+            }),
+            _ => false,
+        };
         matches.then_some(token)
     }
 
@@ -1865,6 +1930,7 @@ impl EffectExecutor {
             }
             effect => self.dispatch_request(effect),
         }
+        self.apply_storage_warning();
     }
 
     fn dispatch_request(&self, effect: Effect) {
@@ -2071,6 +2137,7 @@ impl EffectExecutor {
     /// again on every refresh. A refused unsaved token now gives way to the
     /// saved one; otherwise the page stops asking until a new token is given.
     fn token_refused(&self) {
+        self.clear_storage_warning();
         let unsaved = self.unsaved_token.borrow_mut().take();
         let saved = self.saved_token.borrow().clone();
         let fallback = unsaved
@@ -2153,6 +2220,7 @@ impl EffectExecutor {
                 }
                 Some(_) => None,
             };
+        self.clear_storage_warning();
         self.epoch.set(self.epoch.get().saturating_add(1));
         let (cancelled, abort_handles) = self.book.borrow_mut().forget();
         for handle in abort_handles {
@@ -2254,6 +2322,8 @@ impl EffectExecutor {
                 app.status.replace(WATCH_CLEANUP_PENDING, "")
             );
             app.fail(status);
+            drop(app);
+            runtime.apply_storage_warning();
         });
     }
 
@@ -2285,15 +2355,7 @@ impl EffectExecutor {
             let hidden = web_sys::window()
                 .and_then(|window| window.document())
                 .is_some_and(|document| document.hidden());
-            let became_visible = {
-                let mut book = runtime.book.borrow_mut();
-                let was_visible = book.visible;
-                book.visible = !hidden;
-                !was_visible && book.visible
-            };
-            if became_visible {
-                runtime.refresh_now();
-            }
+            runtime.visibility_changed(hidden);
         }) as Box<dyn FnMut(_)>);
         let _ = document.add_event_listener_with_callback(
             "visibilitychange",
@@ -2311,7 +2373,11 @@ impl EffectExecutor {
     }
 
     fn schedule_refresh_clock(&self) {
-        if let Some(now) = wall_clock_ms() {
+        self.schedule_refresh_clock_at(wall_clock_ms());
+    }
+
+    fn schedule_refresh_clock_at(&self, now: Option<u64>) {
+        if let Some(now) = now {
             self.app.borrow_mut().schedule_refresh(
                 now,
                 std::time::Duration::from_millis(u64::try_from(REFRESH_INTERVAL_MS).unwrap_or(0)),
@@ -2319,15 +2385,35 @@ impl EffectExecutor {
         }
     }
 
+    fn visibility_changed(&self, hidden: bool) {
+        self.visibility_changed_at(hidden, wall_clock_ms());
+    }
+
+    fn visibility_changed_at(&self, hidden: bool, now: Option<u64>) {
+        let became_visible = {
+            let mut book = self.book.borrow_mut();
+            let was_visible = book.visible;
+            book.visible = !hidden;
+            !was_visible && book.visible
+        };
+        if became_visible {
+            self.refresh_due_at(true, now);
+        }
+    }
+
     fn refresh_due(&self, force: bool) {
+        self.refresh_due_at(force, wall_clock_ms());
+    }
+
+    fn refresh_due_at(&self, force: bool, now: Option<u64>) {
         // Nothing to refresh from, and nothing to say beyond the no-token
         // sentence already on the status line: a tick used to replace it.
         if self.ops.borrow().is_none() {
             return;
         }
         if force {
-            self.schedule_refresh_clock();
-        } else if let Some(now) = wall_clock_ms() {
+            self.schedule_refresh_clock_at(now);
+        } else if let Some(now) = now {
             let due = self.app.borrow().refresh_deadline_ms;
             if due.is_some_and(|deadline| now < deadline) {
                 return;
@@ -2459,6 +2545,8 @@ impl EffectExecutor {
         let (accepted_private, busy) = {
             let mut book = self.book.borrow_mut();
             if !book.finish(ticket) {
+                drop(book);
+                self.apply_storage_warning();
                 return;
             }
             if mutation_completed {
@@ -2500,6 +2588,7 @@ impl EffectExecutor {
             self.token_refused();
             return;
         }
+        self.apply_storage_warning();
         // Absorb first. A plan response can install a confirmation overlay;
         // draining a queued refresh before that step would start it underneath
         // the modal and let it replace the plan's state.
@@ -2516,17 +2605,30 @@ impl EffectExecutor {
         } else if let Some(effect) = retry {
             self.dispatch(effect);
         }
+        #[cfg(all(test, target_arch = "wasm32"))]
+        if let Some(sender) = self.test_completion.borrow_mut().take() {
+            let _ = sender.send(());
+        }
     }
 
     fn deferred_allowed(&self) -> bool {
+        let visible = self.book.borrow().visible;
         let app = self.app.borrow();
-        app.input.is_none()
+        visible
+            && app.input.is_none()
             && !matches!(
                 app.overlay,
                 spacedeck_tui::app::Overlay::Confirm { .. }
                     | spacedeck_tui::app::Overlay::Submit
                     | spacedeck_tui::app::Overlay::Help
             )
+    }
+
+    #[cfg(all(test, target_arch = "wasm32"))]
+    fn watch_test_completion(&self) -> futures::channel::oneshot::Receiver<()> {
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        *self.test_completion.borrow_mut() = Some(sender);
+        receiver
     }
 
     fn remember_plan(&self, answer: &BrowserAnswer, selection: &SelectionSnapshot) {
@@ -2605,6 +2707,7 @@ fn remember_submit_plan(
     answer: &BrowserAnswer,
     selection: &SelectionSnapshot,
 ) {
+    pending.submit = None;
     let BrowserAnswer::Submit {
         result: Ok(spacedeck_tui::ops::Gated::Plan(plan)),
         ..
@@ -2612,6 +2715,9 @@ fn remember_submit_plan(
     else {
         return;
     };
+    if plan.request.run_id.is_none() || plan.run_id.as_deref() != plan.request.run_id.as_deref() {
+        return;
+    }
     let mut request = plan.request.clone();
     request.plan_only = false;
     request.plan_token = Some(plan.token.clone());
@@ -2627,6 +2733,7 @@ fn remember_resume_plan(
     answer: &BrowserAnswer,
     selection: &SelectionSnapshot,
 ) {
+    pending.resume = None;
     let BrowserAnswer::Resume {
         result: Ok(spacedeck_tui::ops::Gated::Plan(plan)),
         ..
@@ -2635,6 +2742,12 @@ fn remember_resume_plan(
         return;
     };
     let mut request = plan.request.clone();
+    // A successful coordinated preview must pin the run discovered by the
+    // server. Keeping an unresolved name-only request here would let a later
+    // confirmation bind to a different run after the catalog changes.
+    if request.run_id.is_none() || plan.run_id.as_deref() != request.run_id.as_deref() {
+        return;
+    }
     request.plan_only = false;
     request.plan_token = Some(plan.token.clone());
     pending.resume = Some(PendingPlan::Resume {
@@ -2649,7 +2762,9 @@ fn remember_watch_plan(
     answer: &BrowserAnswer,
     selection: &SelectionSnapshot,
 ) {
+    pending.watch = None;
     let BrowserAnswer::WatchStart {
+        request: requested,
         result:
             Ok(spacedeck_tui::ops::WatchStartAnswer::Planned {
                 plan_token,
@@ -2662,7 +2777,24 @@ fn remember_watch_plan(
     else {
         return;
     };
+    if requested.spec.kind() != request.spec.kind() {
+        return;
+    }
     let mut request = request.clone();
+    if let spacedeck_tui::ops::WatchSpec::Gang(spec) = &request.spec {
+        let Some(snapshot) = request.snapshot.as_ref() else {
+            return;
+        };
+        if validate_gang_watch_snapshot(spec, snapshot, None).is_err() {
+            return;
+        }
+        if let spacedeck_tui::ops::WatchSpec::Gang(requested) = &requested.spec
+            && requested.run_id.is_some()
+            && requested.run_id != spec.run_id
+        {
+            return;
+        }
+    }
     request.plan_only = false;
     request.plan_token = Some(plan_token.clone());
     pending.watch = Some(PendingPlan::Watch {
@@ -2838,7 +2970,7 @@ async fn execute_effect(
             let trends = ops.trends().await.unwrap_or_default();
             BrowserAnswer::Fleet(result, trends)
         }
-        Effect::RefreshJobs => BrowserAnswer::Jobs(ops.jobs(context.all).await),
+        Effect::RefreshJobs => BrowserAnswer::Jobs(ops.jobs_with_diagnostics(context.all).await),
         Effect::FetchLogs => execute_logs(ops, &context).await,
         Effect::RefreshSessions => BrowserAnswer::Sessions(ops.sessions().await),
         Effect::Peek { host, session } => {
@@ -2879,20 +3011,12 @@ async fn execute_effect(
         Effect::WatchStart { profile, on, plan } => {
             execute_watch_start(ops, &context, profile, on, plan).await
         }
-        Effect::WatchGangStart { gang_id, on, plan } => {
-            execute_watch_start_spec(
-                ops,
-                &context,
-                spacedeck_tui::ops::WatchSpec::Gang(spacedeck_tui::ops::GangWatchSpec {
-                    gang_id,
-                    on,
-                    interval_secs: 2,
-                    grace_secs: spacedeck::launch::DEFAULT_KILL_GRACE_SECS,
-                }),
-                plan,
-            )
-            .await
-        }
+        Effect::WatchGangStart {
+            gang_id,
+            run_id,
+            on,
+            plan,
+        } => execute_watch_gang_start(ops, &context, gang_id, run_id, on, plan).await,
         Effect::WatchHeartbeat => {
             execute_watch_control(ops, &context, WatchControlAction::Heartbeat).await
         }
@@ -2906,7 +3030,11 @@ async fn execute_effect(
             on,
             plan,
         } => execute_submit(ops, &context, manifest, token, on, plan).await,
-        Effect::Resume { manifest, on } => execute_resume(ops, &context, manifest, on).await,
+        Effect::Resume {
+            manifest,
+            run_id,
+            on,
+        } => execute_resume(ops, &context, manifest, run_id, on).await,
         Effect::Plans => BrowserAnswer::Plans(ops.plans().await),
         Effect::RevokePlan { token } => {
             let result = ops.revoke_plan(&token).await;
@@ -2923,6 +3051,37 @@ async fn execute_effect(
             spacedeck_tui::ops::OpsError::unsupported("browser effect"),
         )),
     }
+}
+
+async fn execute_watch_gang_start(
+    ops: Rc<dyn FleetOps>,
+    context: &EffectContext,
+    gang_id: String,
+    run_id: Option<String>,
+    on: String,
+    plan: bool,
+) -> BrowserAnswer {
+    let run_id = match run_id.map(spacedeck::run::RunId::parse).transpose() {
+        Ok(run_id) => run_id,
+        Err(error) => {
+            return BrowserAnswer::WatchStartUnavailable(spacedeck_tui::ops::OpsError::refused(
+                format!("invalid coordinated run selector: {error}"),
+            ));
+        }
+    };
+    execute_watch_start_spec(
+        ops,
+        context,
+        spacedeck_tui::ops::WatchSpec::Gang(spacedeck_tui::ops::GangWatchSpec {
+            gang_id,
+            run_id,
+            on,
+            interval_secs: 2,
+            grace_secs: spacedeck::launch::DEFAULT_KILL_GRACE_SECS,
+        }),
+        plan,
+    )
+    .await
 }
 
 async fn execute_logs(ops: Rc<dyn FleetOps>, context: &EffectContext) -> BrowserAnswer {
@@ -3169,14 +3328,66 @@ async fn execute_watch_start_spec(
             }
         }
     }
-    let result = browser_timeout(ops.watch_start(&request), WATCH_START_TIMEOUT_MS)
+    let mut result = browser_timeout(ops.watch_start(&request), WATCH_START_TIMEOUT_MS)
         .await
         .unwrap_or_else(|| {
             Err(spacedeck_tui::ops::OpsError::refused(
                 "watch start unconfirmed; any admitted watch will expire without heartbeats",
             ))
         });
+    let invalid_started_watch = match (&result, &request.spec) {
+        (Ok(spacedeck_tui::ops::WatchStartAnswer::Started(started)), spec)
+            if started.kind != spec.kind() =>
+        {
+            true
+        }
+        (
+            Ok(spacedeck_tui::ops::WatchStartAnswer::Started(started)),
+            spacedeck_tui::ops::WatchSpec::Gang(spec),
+        ) => started.snapshot.as_ref().is_none_or(|snapshot| {
+            validate_gang_watch_snapshot(spec, snapshot, request.snapshot.as_ref()).is_err()
+        }),
+        _ => false,
+    };
+    if invalid_started_watch {
+        if let Ok(spacedeck_tui::ops::WatchStartAnswer::Started(started)) = &result {
+            // A mismatched admission may already own a server watch. Stop it
+            // with the request's private control identity before refusing.
+            if let Ok(control) = spacedeck_tui::ops::WatchControlRequest::new(
+                started.operation_id.clone(),
+                request.control_id.clone(),
+            ) {
+                let _ = browser_timeout(ops.watch_stop(&control), WATCH_CLEANUP_TIMEOUT_MS).await;
+            }
+        }
+        result = Err(spacedeck_tui::ops::OpsError::refused(
+            "watch start returned an unexpected operation or run snapshot; request a fresh plan",
+        ));
+    }
     BrowserAnswer::WatchStart { request, result }
+}
+
+fn validate_gang_watch_snapshot(
+    spec: &spacedeck_tui::ops::GangWatchSpec,
+    snapshot: &spacedeck_tui::ops::GangWatchSnapshot,
+    expected: Option<&spacedeck_tui::ops::GangWatchSnapshot>,
+) -> Result<(), spacedeck_tui::ops::OpsError> {
+    if snapshot.manifest_id != spec.gang_id {
+        return Err(spacedeck_tui::ops::OpsError::refused(
+            "gang watch snapshot manifest changed; request a fresh plan",
+        ));
+    }
+    if snapshot.run_id != spec.run_id {
+        return Err(spacedeck_tui::ops::OpsError::refused(
+            "gang watch snapshot did not match the selected coordinated run; request a fresh plan",
+        ));
+    }
+    if expected.is_some_and(|expected| expected != snapshot) {
+        return Err(spacedeck_tui::ops::OpsError::refused(
+            "gang watch snapshot changed after approval; request a fresh plan",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -3262,6 +3473,7 @@ async fn execute_submit(
                 drain: context.submit_drain,
                 plan_only: plan,
                 plan_token: None,
+                run_id: None,
                 content_identity: None,
             };
             return BrowserAnswer::Submit {
@@ -3277,10 +3489,11 @@ async fn execute_submit(
         drain: context.submit_drain,
         plan_only: plan,
         plan_token: None,
+        run_id: None,
         content_identity: None,
     };
     if !plan {
-        match take_submit_plan(&context.pending, &request, &context.selection) {
+        match take_submit_plan(&context.pending, &mut request, &context.selection) {
             Ok(Some(token)) => request.plan_token = Some(token),
             Ok(None) => request.plan_only = true,
             Err(error) => {
@@ -3299,9 +3512,11 @@ async fn execute_resume(
     ops: Rc<dyn FleetOps>,
     context: &EffectContext,
     manifest: String,
+    run_id: Option<String>,
     on: Option<String>,
 ) -> BrowserAnswer {
     let mut request = spacedeck_tui::ops::ResumeRequest::new(manifest);
+    request.run_id = run_id;
     request.on = on;
     match take_resume_plan(&context.pending, &request, &context.selection) {
         Ok(Some(token)) => request.plan_token = Some(token),
@@ -3381,7 +3596,7 @@ fn take_sync_plan(
 
 fn take_submit_plan(
     pending: &Rc<RefCell<PendingPlans>>,
-    request: &spacedeck_tui::ops::SubmitRequest,
+    request: &mut spacedeck_tui::ops::SubmitRequest,
     selection: &SelectionSnapshot,
 ) -> Result<Option<String>, spacedeck_tui::ops::OpsError> {
     let mut plans = pending.borrow_mut();
@@ -3402,11 +3617,16 @@ fn take_submit_plan(
     };
     if plan_selection_matches(&planned_selection, selection)
         && same_manifest
+        && planned.run_id.is_some()
         && planned.idempotency_token == request.idempotency_token
         && planned.on == request.on
         && planned.drain == request.drain
         && plan_is_live(expires_at)
     {
+        // The plan response resolves the durable run ID. Carry that canonical
+        // identity with its token on approval; the idempotency token alone is
+        // not enough for the browser's private approval state.
+        request.run_id = planned.run_id;
         Ok(planned.plan_token)
     } else {
         Err(stale_plan_error("submit"))
@@ -3429,6 +3649,7 @@ fn take_resume_plan(
     };
     if plan_selection_matches(&planned_selection, selection)
         && planned.manifest_id == request.manifest_id
+        && planned.run_id == request.run_id
         && planned.on == request.on
         && plan_is_live(expires_at)
     {
@@ -3654,26 +3875,39 @@ fn plan_text<R>(plan: &spacedeck_tui::ops::Plan<R>) -> String {
 fn submit_message(answer: &spacedeck_tui::ops::SubmitAnswer) -> String {
     match answer {
         spacedeck_tui::ops::SubmitAnswer::Already(answer) => {
-            format!("{}: {}", answer.manifest_id, answer.note)
+            format!(
+                "{}: {}",
+                manifest_run_label(&answer.manifest_id, answer.run_id.as_deref()),
+                answer.note
+            )
         }
         spacedeck_tui::ops::SubmitAnswer::Placed(answer) => format!(
             "{}: {} placed, {} unplaced — watch them on the Jobs tab",
-            answer.manifest_id,
+            manifest_run_label(&answer.manifest_id, answer.run_id.as_deref()),
             answer.finished.len() + answer.running.len(),
             answer.unplaced.len()
         ),
     }
 }
 
+fn manifest_run_label(manifest_id: &str, run_id: Option<&str>) -> String {
+    run_id.map_or_else(
+        || manifest_id.to_owned(),
+        |run_id| format!("{manifest_id} run {run_id}"),
+    )
+}
+
 fn resume_message(answer: &spacedeck_tui::ops::ResumeAnswer) -> String {
     let status = match answer {
         spacedeck_tui::ops::ResumeAnswer::Preview(answer) => format!(
             "{}: {} left, {} already placed",
-            answer.manifest_id, answer.remaining, answer.already_placed
+            manifest_run_label(&answer.manifest_id, answer.run_id.as_deref()),
+            answer.remaining,
+            answer.already_placed
         ),
         spacedeck_tui::ops::ResumeAnswer::Placed(answer) => format!(
             "{}: {} left, {} placed now — watch them on the Jobs tab",
-            answer.manifest_id,
+            manifest_run_label(&answer.manifest_id, answer.run_id.as_deref()),
             answer.remaining,
             answer.running.len()
         ),
@@ -3730,6 +3964,28 @@ fn watch_profile_name(
 }
 
 fn absorb_watch_status(app: &mut App, status: spacedeck_tui::ops::WatchStatus) {
+    if app.watch_operation.as_deref() != Some(status.operation_id.as_str()) {
+        return;
+    }
+    if app.watch_kind.is_some_and(|kind| kind != status.kind) {
+        app.fail(spacedeck_tui::ops::OpsError::refused(
+            "watch status changed operation kind",
+        ));
+        return;
+    }
+    if status.kind == spacedeck_tui::ops::WatchKind::Gang {
+        let valid = status.snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot.manifest_id == app.watch_gang_id.as_deref().unwrap_or_default()
+                && snapshot.run_id.as_ref().map(spacedeck::run::RunId::as_str)
+                    == app.watch_run_id.as_deref()
+        });
+        if !valid {
+            app.fail(spacedeck_tui::ops::OpsError::refused(
+                "gang watch status belongs to a different coordinated run",
+            ));
+            return;
+        }
+    }
     app.watch_operation = Some(status.operation_id);
     app.watch_kind = Some(status.kind);
     app.watch_lifecycle = Some(status.lifecycle);
@@ -3739,13 +3995,18 @@ fn absorb_watch_status(app: &mut App, status: spacedeck_tui::ops::WatchStatus) {
     app.sync_state
         .insert(profile, watch_lifecycle_text(status.lifecycle));
     let event = app.watch_events.last().map(|event| event.text.as_str());
+    let run = app
+        .watch_run_id
+        .as_deref()
+        .map_or_else(String::new, |run_id| format!(" · run {run_id}"));
     app.status = match event {
         Some(event) if !event.is_empty() => format!(
-            "watch {}: {}",
+            "watch {}{}: {}",
             watch_lifecycle_text(status.lifecycle),
+            run,
             event
         ),
-        _ => format!("watch {}", watch_lifecycle_text(status.lifecycle)),
+        _ => format!("watch {}{run}", watch_lifecycle_text(status.lifecycle)),
     };
 }
 
@@ -3768,8 +4029,8 @@ fn absorb_browser_answer(app: &mut App, answer: BrowserAnswer) {
         },
         BrowserAnswer::Jobs(result) => match result {
             Ok(listing) => {
-                app.status = spacedeck_tui::app::jobs_summary(&listing);
-                app.absorb_jobs_listing(listing);
+                app.status = spacedeck_tui::app::jobs_summary(&listing.listing);
+                app.absorb_jobs_with_diagnostics(listing);
             }
             Err(error) => app.load_failed(View::Jobs, error.message),
         },
@@ -3864,10 +4125,18 @@ fn absorb_browser_answer(app: &mut App, answer: BrowserAnswer) {
         BrowserAnswer::Resume { result, .. } => match result {
             Ok(spacedeck_tui::ops::Gated::Plan(plan)) => {
                 let mut request = plan.request.clone();
+                if request.run_id.is_none() || plan.run_id.as_deref() != request.run_id.as_deref() {
+                    app.pending_plan = None;
+                    app.fail(spacedeck_tui::ops::OpsError::refused(
+                        "resume preview did not resolve a coordinated run id; request a fresh preview",
+                    ));
+                    return;
+                }
                 request.plan_only = false;
                 request.plan_token = Some(plan.token.clone());
                 let then = Effect::Resume {
                     manifest: request.manifest_id.clone(),
+                    run_id: request.run_id.clone(),
                     on: request.on.clone(),
                 };
                 app.set_pending_plan(spacedeck_tui::PendingPlan::Resume(request));
@@ -3890,6 +4159,15 @@ fn absorb_browser_answer(app: &mut App, answer: BrowserAnswer) {
         },
         BrowserAnswer::Submit { request, result } => match result {
             Ok(spacedeck_tui::ops::Gated::Plan(plan)) => {
+                if plan.request.run_id.is_none()
+                    || plan.run_id.as_deref() != plan.request.run_id.as_deref()
+                {
+                    app.pending_plan = None;
+                    app.fail(spacedeck_tui::ops::OpsError::refused(
+                        "submit preview did not resolve a coordinated run id; request a fresh preview",
+                    ));
+                    return;
+                }
                 // The confirming effect carries what was planned: the inline
                 // TOML when that is what was sent, the page-field label
                 // otherwise.
@@ -4032,6 +4310,11 @@ fn absorb_browser_answer(app: &mut App, answer: BrowserAnswer) {
                 summary,
                 request: planned,
             }) => {
+                if request.spec.kind() != planned.spec.kind() {
+                    app.pending_plan = None;
+                    app.fail(stale_plan_error("watch"));
+                    return;
+                }
                 let then = match &planned.spec {
                     spacedeck_tui::ops::WatchSpec::Sync(spec) => Effect::WatchStart {
                         profile: spec.profile.clone(),
@@ -4040,17 +4323,50 @@ fn absorb_browser_answer(app: &mut App, answer: BrowserAnswer) {
                     },
                     spacedeck_tui::ops::WatchSpec::Gang(spec) => Effect::WatchGangStart {
                         gang_id: spec.gang_id.clone(),
+                        run_id: spec
+                            .run_id
+                            .as_ref()
+                            .map(|run_id| run_id.as_str().to_owned()),
                         on: spec.on.clone(),
                         plan: false,
                     },
                 };
+                if let spacedeck_tui::ops::WatchSpec::Gang(spec) = &planned.spec {
+                    let Some(snapshot) = planned.snapshot.as_ref() else {
+                        app.pending_plan = None;
+                        app.fail(spacedeck_tui::ops::OpsError::refused(
+                            "gang watch plan omitted its run snapshot",
+                        ));
+                        return;
+                    };
+                    if let Err(error) = validate_gang_watch_snapshot(spec, snapshot, None) {
+                        app.pending_plan = None;
+                        app.fail(error);
+                        return;
+                    }
+                    if let spacedeck_tui::ops::WatchSpec::Gang(requested) = &request.spec
+                        && requested.run_id.is_some()
+                        && requested.run_id != spec.run_id
+                    {
+                        app.pending_plan = None;
+                        app.fail(stale_plan_error("watch"));
+                        return;
+                    }
+                }
                 let mut canonical = planned;
                 canonical.plan_only = false;
                 canonical.plan_token = Some(plan_token.clone());
                 app.watch_control_id = Some(canonical.control_id.clone());
+                let run = match &canonical.spec {
+                    spacedeck_tui::ops::WatchSpec::Gang(spec) => spec
+                        .run_id
+                        .as_ref()
+                        .map_or_else(String::new, |run_id| format!("\nrun {}", run_id.as_str())),
+                    spacedeck_tui::ops::WatchSpec::Sync(_) => String::new(),
+                };
                 app.set_pending_plan(spacedeck_tui::PendingPlan::Watch(canonical));
                 app.show_confirmation(
-                    format!("{summary}\n\nplan token {plan_token}"),
+                    format!("{summary}{run}\n\nplan token {plan_token}"),
                     then,
                     Some(plan_token),
                     Some(expires_at),
@@ -4058,6 +4374,25 @@ fn absorb_browser_answer(app: &mut App, answer: BrowserAnswer) {
                 );
             }
             Ok(spacedeck_tui::ops::WatchStartAnswer::Started(started)) => {
+                let valid = started.kind == request.spec.kind()
+                    && match &request.spec {
+                        spacedeck_tui::ops::WatchSpec::Gang(spec) => {
+                            started.snapshot.as_ref().is_some_and(|snapshot| {
+                                validate_gang_watch_snapshot(
+                                    spec,
+                                    snapshot,
+                                    request.snapshot.as_ref(),
+                                )
+                                .is_ok()
+                            })
+                        }
+                        spacedeck_tui::ops::WatchSpec::Sync(_) => started.snapshot.is_none(),
+                    };
+                if !valid {
+                    app.pending_plan = None;
+                    app.fail(stale_plan_error("watch"));
+                    return;
+                }
                 app.watch_operation = Some(started.operation_id);
                 app.watch_control_id = Some(request.control_id);
                 app.watch_kind = Some(started.kind);
@@ -4065,6 +4400,12 @@ fn absorb_browser_answer(app: &mut App, answer: BrowserAnswer) {
                     .snapshot
                     .as_ref()
                     .map(|snapshot| snapshot.manifest_id.clone());
+                app.watch_run_id = started.snapshot.as_ref().and_then(|snapshot| {
+                    snapshot
+                        .run_id
+                        .as_ref()
+                        .map(|run_id| run_id.as_str().to_owned())
+                });
                 app.watch_lifecycle = Some(started.lifecycle);
                 app.watch_summary = Some(started.summary.clone());
                 app.watch_events.clear();
@@ -4073,6 +4414,12 @@ fn absorb_browser_answer(app: &mut App, answer: BrowserAnswer) {
                 app.sync_state
                     .insert(profile, watch_lifecycle_text(started.lifecycle));
                 app.status = started.summary;
+                if let Some(run_id) = &app.watch_run_id {
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut app.status,
+                        format_args!(" · run {run_id}"),
+                    );
+                }
             }
             Err(error) => {
                 app.pending_plan = None;
@@ -4085,10 +4432,16 @@ fn absorb_browser_answer(app: &mut App, answer: BrowserAnswer) {
         }
         BrowserAnswer::WatchHeartbeat(result) => match result {
             Ok(answer) => {
+                if app.watch_operation.as_deref() != Some(answer.operation_id.as_str()) {
+                    return;
+                }
                 app.watch_lifecycle = Some(answer.lifecycle);
                 app.status = format!(
-                    "watch heartbeat: {} ({}s lease)",
+                    "watch heartbeat: {}{} ({}s lease)",
                     watch_lifecycle_text(answer.lifecycle),
+                    app.watch_run_id
+                        .as_deref()
+                        .map_or_else(String::new, |run_id| format!(" · run {run_id}")),
                     answer.lease_secs
                 );
             }
@@ -4109,6 +4462,7 @@ fn absorb_browser_answer(app: &mut App, answer: BrowserAnswer) {
                 app.watch_control_id = None;
                 app.watch_kind = None;
                 app.watch_gang_id = None;
+                app.watch_run_id = None;
                 app.watch_summary = Some(stopped.summary.clone());
                 app.sync_state
                     .insert(profile, watch_lifecycle_text(stopped.lifecycle));
@@ -4220,8 +4574,8 @@ mod tests {
     use ratzilla::event::{KeyCode, KeyEvent};
     use spacedeck::telemetry::{GpuSample, HostSample};
     use spacedeck_tui::ops::{
-        CannedOps, Gated, Plan, ResumeAnswer, ResumeRequest, WatchControlRequest, WatchLifecycle,
-        WatchStopped,
+        CannedOps, Gated, JobListing, JobRow, Listing, Plan, ResumeAnswer, ResumeRequest,
+        WatchControlRequest, WatchLifecycle, WatchStopped,
     };
     use spacedeck_tui::{App, Effect, FleetOps, Key, View};
     use std::cell::{Cell, RefCell};
@@ -4230,6 +4584,139 @@ mod tests {
     use wasm_bindgen_test::{wasm_bindgen_test, wasm_bindgen_test_configure};
 
     wasm_bindgen_test_configure!(run_in_browser);
+
+    #[wasm_bindgen::prelude::wasm_bindgen(inline_js = r#"
+        export function captureStorageSetItemDescriptor(storage) {
+            const prototype = Object.getPrototypeOf(storage);
+            return {
+                prototype,
+                descriptor: Object.getOwnPropertyDescriptor(prototype, "setItem") ?? null,
+            };
+        }
+
+        export function failTokenStorageSetItem(storage) {
+            const prototype = Object.getPrototypeOf(storage);
+            const original = Object.getOwnPropertyDescriptor(prototype, "setItem").value;
+            const state = { tokenWriteAttempts: 0 };
+            const descriptor = Object.getOwnPropertyDescriptor(prototype, "setItem");
+            Object.defineProperty(prototype, "setItem", {
+                ...descriptor,
+                value: function (key, value) {
+                    if (this === storage && key === "spacedeck.token") {
+                        state.tokenWriteAttempts += 1;
+                        throw new DOMException("storage write refused", "QuotaExceededError");
+                    }
+                    return original.call(this, key, value);
+                },
+            });
+            return state;
+        }
+
+        export function tokenStorageWriteAttempts(state) {
+            return state.tokenWriteAttempts;
+        }
+
+        export function restoreStorageSetItemDescriptor(storage, descriptor) {
+            if (Object.getPrototypeOf(storage) !== descriptor.prototype) {
+                return false;
+            }
+            if (descriptor.descriptor === null) {
+                return Reflect.deleteProperty(descriptor.prototype, "setItem");
+            }
+            Object.defineProperty(descriptor.prototype, "setItem", descriptor.descriptor);
+            return true;
+        }
+    "#)]
+    extern "C" {
+        #[wasm_bindgen::prelude::wasm_bindgen(js_name = captureStorageSetItemDescriptor)]
+        fn capture_storage_set_item_descriptor(
+            storage: &wasm_bindgen::JsValue,
+        ) -> wasm_bindgen::JsValue;
+        #[wasm_bindgen::prelude::wasm_bindgen(js_name = failTokenStorageSetItem)]
+        fn fail_token_storage_set_item(storage: &wasm_bindgen::JsValue) -> wasm_bindgen::JsValue;
+        #[wasm_bindgen::prelude::wasm_bindgen(js_name = tokenStorageWriteAttempts)]
+        fn token_storage_write_attempts(state: &wasm_bindgen::JsValue) -> u32;
+        #[wasm_bindgen::prelude::wasm_bindgen(js_name = restoreStorageSetItemDescriptor)]
+        fn restore_storage_set_item_descriptor(
+            storage: &wasm_bindgen::JsValue,
+            descriptor: &wasm_bindgen::JsValue,
+        ) -> bool;
+    }
+
+    struct LocalStorageSnapshot {
+        storage: web_sys::Storage,
+        entries: Vec<(String, String)>,
+    }
+
+    impl LocalStorageSnapshot {
+        fn capture(storage: &web_sys::Storage) -> Self {
+            let mut entries = Vec::new();
+            for index in 0..storage.length().expect("storage length is readable") {
+                let Some(key) = storage.key(index).expect("storage key is readable") else {
+                    continue;
+                };
+                if let Some(value) = storage.get_item(&key).expect("storage value is readable") {
+                    entries.push((key, value));
+                }
+            }
+            Self {
+                storage: storage.clone(),
+                entries,
+            }
+        }
+    }
+
+    impl Drop for LocalStorageSnapshot {
+        fn drop(&mut self) {
+            let _ = self.storage.clear();
+            for (key, value) in &self.entries {
+                let _ = self.storage.set_item(key, value);
+            }
+        }
+    }
+
+    struct TokenStorageWriteOverride {
+        storage: wasm_bindgen::JsValue,
+        descriptor: wasm_bindgen::JsValue,
+        state: wasm_bindgen::JsValue,
+        active: bool,
+    }
+
+    impl TokenStorageWriteOverride {
+        fn install(storage: &web_sys::Storage) -> Self {
+            let storage: wasm_bindgen::JsValue = storage.clone().into();
+            let descriptor = capture_storage_set_item_descriptor(&storage);
+            let state = fail_token_storage_set_item(&storage);
+            Self {
+                storage,
+                descriptor,
+                state,
+                active: true,
+            }
+        }
+
+        fn token_write_attempts(&self) -> u32 {
+            token_storage_write_attempts(&self.state)
+        }
+
+        fn restore(&mut self) {
+            if self.active {
+                assert!(restore_storage_set_item_descriptor(
+                    &self.storage,
+                    &self.descriptor
+                ));
+                self.active = false;
+            }
+        }
+    }
+
+    impl Drop for TokenStorageWriteOverride {
+        fn drop(&mut self) {
+            if self.active {
+                let _ = restore_storage_set_item_descriptor(&self.storage, &self.descriptor);
+            }
+        }
+    }
 
     /// The page's storage, cleared: every test below starts from a page that
     /// has never been visited.
@@ -4281,6 +4768,103 @@ mod tests {
         (app, runtime)
     }
 
+    fn browser_job(id: &str) -> JobRow {
+        JobRow {
+            id: id.to_owned(),
+            run_id: None,
+            host: "worker-1".to_owned(),
+            tag: None,
+            manifest: Some("sweep".to_owned()),
+            gang: None,
+            status: spacedeck::job::JobStatus::Running,
+            liveness_error: Some("process_group_liveness_unknown".to_owned()),
+        }
+    }
+
+    fn jobs_runtime(source: &Rc<RecordingOps>) -> (Rc<RefCell<App>>, EffectExecutor) {
+        let mut initial = App::new(Vec::new());
+        initial.face = spacedeck_tui::app::Face::Browser;
+        initial.view = View::Jobs;
+        let app = Rc::new(RefCell::new(initial));
+        let ops: Rc<dyn FleetOps> = source.clone();
+        let runtime = EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(Some(ops))));
+        (app, runtime)
+    }
+
+    async fn refresh_jobs(runtime: &EffectExecutor) {
+        let completed = runtime.watch_test_completion();
+        runtime.dispatch(Effect::RefreshJobs);
+        completed.await.expect("jobs request completes");
+    }
+
+    async fn refresh_fleet(runtime: &EffectExecutor) {
+        let completed = runtime.watch_test_completion();
+        runtime.dispatch(Effect::RefreshFleet);
+        completed.await.expect("fleet request completes");
+    }
+
+    fn assert_token_storage_warning(app: &App) {
+        let status = app.status.to_lowercase();
+        assert!(
+            status.contains("storage") && status.contains("reload"),
+            "accepted token persistence failure must explain that reload will lose it: {}",
+            app.status
+        );
+        for width in [110, 40] {
+            let frame = browser_frame_at(app, width, 20);
+            let normalized = frame
+                .to_lowercase()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                normalized.contains("browser storage")
+                    && normalized.contains("usable on this page")
+                    && normalized.contains("lost on reload"),
+                "{width}x20 rendered status must explain storage failure and reload loss:\n{frame}"
+            );
+            for token in [
+                "accepted-token",
+                "old-stored-token-bytes",
+                "replacement-token",
+                "second-accepted-token",
+            ] {
+                assert!(
+                    !frame.contains(token),
+                    "{width}x20 frame must not expose token bytes ({token}):\n{frame}"
+                );
+            }
+            wasm_bindgen_test::console_log!("token storage warning {width}x20 frame:\n{frame}");
+        }
+    }
+
+    fn stored_browser_token(storage: &web_sys::Storage) -> Option<String> {
+        storage.get_item(TOKEN_KEY).expect("storage reads work")
+    }
+
+    fn browser_frame_at(app: &App, width: u16, height: u16) -> String {
+        let mut terminal = ratzilla::ratatui::Terminal::new(
+            ratzilla::ratatui::backend::TestBackend::new(width, height),
+        )
+        .expect("test terminal");
+        terminal
+            .draw(|frame| spacedeck_tui::view::draw(frame, app))
+            .expect("test frame");
+        let buffer = terminal.backend().buffer().clone();
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn browser_frame(app: &App) -> String {
+        browser_frame_at(app, 110, 20)
+    }
+
     #[derive(Clone)]
     struct RecordingOps {
         canned: CannedOps,
@@ -4293,6 +4877,13 @@ mod tests {
         starts: Rc<RefCell<Vec<spacedeck_tui::ops::WatchStartRequest>>>,
         start_release: Rc<RefCell<Option<futures::channel::oneshot::Receiver<()>>>>,
         resumes: Rc<RefCell<Vec<ResumeRequest>>>,
+        fleet_calls: Rc<Cell<usize>>,
+        fleet_release: Rc<RefCell<Option<futures::channel::oneshot::Receiver<()>>>>,
+        fleet_started: Rc<RefCell<Option<futures::channel::oneshot::Sender<()>>>>,
+        jobs_result: Rc<RefCell<Option<Result<JobListing, spacedeck_tui::ops::OpsError>>>>,
+        jobs_calls: Rc<Cell<usize>>,
+        jobs_release: Rc<RefCell<Option<futures::channel::oneshot::Receiver<()>>>>,
+        jobs_started: Rc<RefCell<Option<futures::channel::oneshot::Sender<()>>>>,
     }
 
     impl RecordingOps {
@@ -4316,9 +4907,22 @@ mod tests {
                     starts: Rc::new(RefCell::new(Vec::new())),
                     start_release: Rc::new(RefCell::new(None)),
                     resumes,
+                    fleet_calls: Rc::new(Cell::new(0)),
+                    fleet_release: Rc::new(RefCell::new(None)),
+                    fleet_started: Rc::new(RefCell::new(None)),
+                    jobs_result: Rc::new(RefCell::new(None)),
+                    jobs_calls: Rc::new(Cell::new(0)),
+                    jobs_release: Rc::new(RefCell::new(None)),
+                    jobs_started: Rc::new(RefCell::new(None)),
                 }),
                 revoked,
             )
+        }
+
+        fn watch_next_fleet_call(&self) -> futures::channel::oneshot::Receiver<()> {
+            let (sender, receiver) = futures::channel::oneshot::channel();
+            *self.fleet_started.borrow_mut() = Some(sender);
+            receiver
         }
     }
 
@@ -4329,7 +4933,20 @@ mod tests {
             '_,
             Result<Vec<spacedeck::telemetry::HostSample>, spacedeck_tui::ops::OpsError>,
         > {
-            self.canned.fleet()
+            let calls = Rc::clone(&self.fleet_calls);
+            let started = self.fleet_started.borrow_mut().take();
+            let release = self.fleet_release.borrow_mut().take();
+            let canned = &self.canned;
+            Box::pin(async move {
+                calls.set(calls.get().saturating_add(1));
+                if let Some(started) = started {
+                    let _ = started.send(());
+                }
+                if let Some(release) = release {
+                    let _ = release.await;
+                }
+                canned.fleet().await
+            })
         }
 
         fn jobs(
@@ -4343,6 +4960,31 @@ mod tests {
             >,
         > {
             self.canned.jobs(all)
+        }
+
+        fn jobs_with_diagnostics(
+            &self,
+            all: bool,
+        ) -> spacedeck_tui::ops::OpsFuture<'_, Result<JobListing, spacedeck_tui::ops::OpsError>>
+        {
+            let result = self.jobs_result.borrow_mut().take();
+            let calls = Rc::clone(&self.jobs_calls);
+            let started = self.jobs_started.borrow_mut().take();
+            let release = self.jobs_release.borrow_mut().take();
+            let canned = &self.canned;
+            Box::pin(async move {
+                calls.set(calls.get().saturating_add(1));
+                if let Some(started) = started {
+                    let _ = started.send(());
+                }
+                if let Some(release) = release {
+                    let _ = release.await;
+                }
+                match result {
+                    Some(result) => result,
+                    None => canned.jobs_with_diagnostics(all).await,
+                }
+            })
         }
 
         fn logs<'a>(
@@ -4400,6 +5042,8 @@ mod tests {
             Box::pin(async move {
                 resumes.borrow_mut().push(request.clone());
                 if request.plan_only {
+                    let mut request = request;
+                    request.run_id.get_or_insert_with(|| "a".repeat(64));
                     Ok(Gated::Plan(Plan {
                         token: "resume-plan".to_owned(),
                         expires_at: u64::MAX,
@@ -4411,6 +5055,7 @@ mod tests {
                         hosts: vec!["work-1".to_owned()],
                         next_step: "press y".to_owned(),
                         jobs: None,
+                        run_id: request.run_id.clone(),
                         request,
                     }))
                 } else {
@@ -4419,6 +5064,7 @@ mod tests {
                             schema: "spacedeck/v1".to_owned(),
                             ok: true,
                             manifest_id: request.manifest_id,
+                            run_id: request.run_id.clone(),
                             found_on: "work-1".to_owned(),
                             total: 1,
                             already_placed: 1,
@@ -4574,6 +5220,7 @@ mod tests {
         let (app, runtime) = planned_resume_runtime(&source);
         runtime.dispatch(Effect::Resume {
             manifest: "sweep".to_owned(),
+            run_id: None,
             on: Some("@work".to_owned()),
         });
         settle().await;
@@ -4582,6 +5229,7 @@ mod tests {
             let requests = source.resumes.borrow();
             assert_eq!(requests.len(), 1);
             assert_eq!(requests[0].on, Some("@work".to_owned()));
+            assert_eq!(requests[0].run_id, None);
             assert!(requests[0].plan_only);
             assert!(requests[0].plan_token.is_none());
         }
@@ -4596,6 +5244,7 @@ mod tests {
             *then,
             Effect::Resume {
                 manifest: "sweep".to_owned(),
+                run_id: Some("a".repeat(64)),
                 on: Some("@work".to_owned()),
             }
         );
@@ -4605,9 +5254,68 @@ mod tests {
         let requests = source.resumes.borrow();
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[1].on, Some("@work".to_owned()));
+        assert_eq!(requests[1].run_id.as_deref(), Some("a".repeat(64).as_str()));
         assert!(!requests[1].plan_only);
         assert_eq!(requests[1].plan_token.as_deref(), Some("resume-plan"));
         assert!(app.borrow().pending_plan.is_none());
+    }
+
+    #[wasm_bindgen_test]
+    async fn browser_resume_cannot_spend_a_plan_after_run_selection_changes() {
+        let (source, _) = RecordingOps::new(None);
+        let (app, runtime) = planned_resume_runtime(&source);
+        runtime.dispatch(Effect::Resume {
+            manifest: "sweep".to_owned(),
+            run_id: None,
+            on: None,
+        });
+        settle().await;
+
+        runtime.dispatch(Effect::Resume {
+            manifest: "sweep".to_owned(),
+            run_id: Some("b".repeat(64)),
+            on: None,
+        });
+        settle().await;
+
+        assert_eq!(source.resumes.borrow().len(), 1, "stale plan was not sent");
+        assert!(runtime.pending.borrow().resume.is_none());
+        assert!(app.borrow().pending_plan.is_none());
+        assert!(
+            app.borrow().status.contains("fresh plan"),
+            "{}",
+            app.borrow().status
+        );
+    }
+
+    #[wasm_bindgen_test]
+    fn browser_refuses_resume_plan_without_a_resolved_run_id() {
+        let mut app = App::new(Vec::new());
+        app.face = spacedeck_tui::app::Face::Browser;
+        let request = ResumeRequest::new("sweep");
+        super::absorb_browser_answer(
+            &mut app,
+            BrowserAnswer::Resume {
+                result: Ok(Gated::Plan(Plan {
+                    token: "unresolved-plan".to_owned(),
+                    expires_at: u64::MAX,
+                    action: "resume".to_owned(),
+                    summary: "resume sweep".to_owned(),
+                    hosts: vec!["work-1".to_owned()],
+                    next_step: "press y".to_owned(),
+                    jobs: None,
+                    run_id: None,
+                    request,
+                })),
+            },
+        );
+
+        assert_eq!(app.overlay, spacedeck_tui::app::Overlay::None);
+        assert!(
+            app.status.contains("did not resolve a coordinated run id"),
+            "{}",
+            app.status
+        );
     }
 
     #[wasm_bindgen_test]
@@ -4622,6 +5330,7 @@ mod tests {
                         schema: "spacedeck/v1".to_owned(),
                         ok: true,
                         manifest_id: "sweep".to_owned(),
+                        run_id: Some("a".repeat(64)),
                         found_on: "work-1".to_owned(),
                         total: 1,
                         already_placed: 1,
@@ -4638,6 +5347,7 @@ mod tests {
             },
         );
         assert!(app.status.contains("work-1"), "{}", app.status);
+        assert!(app.status.contains(&"a".repeat(64)), "{}", app.status);
         assert!(
             app.status.contains("process_group_liveness_unknown"),
             "{}",
@@ -4647,10 +5357,11 @@ mod tests {
 
     #[wasm_bindgen_test]
     async fn cancelling_a_resume_confirmation_does_not_execute_again() {
-        let (source, _) = RecordingOps::new(None);
+        let (source, revoked) = RecordingOps::new(None);
         let (app, runtime) = planned_resume_runtime(&source);
         runtime.dispatch(Effect::Resume {
             manifest: "sweep".to_owned(),
+            run_id: None,
             on: Some("@work".to_owned()),
         });
         settle().await;
@@ -4658,6 +5369,7 @@ mod tests {
         settle().await;
 
         assert_eq!(source.resumes.borrow().len(), 1);
+        assert_eq!(revoked.borrow().as_slice(), ["resume-plan"]);
         assert!(runtime.pending.borrow().resume.is_none());
         assert_eq!(app.borrow().overlay, spacedeck_tui::app::Overlay::None);
     }
@@ -4975,17 +5687,25 @@ mod tests {
         *runtime.unsaved_token.borrow_mut() = Some(credentials.token.clone());
         // A refusal proves nothing: a wrong token stored here was replayed on
         // every reload until somebody found "Forget token".
-        runtime.settle_unsaved_token(&BrowserAnswer::Fleet(
-            Err(spacedeck_tui::ops::OpsError::refused(
-                "the server refused this token",
-            )),
-            spacedeck_tui::ops::Trends::default(),
-        ));
+        assert!(
+            runtime
+                .settle_unsaved_token(&BrowserAnswer::Fleet(
+                    Err(spacedeck_tui::ops::OpsError::refused(
+                        "the server refused this token",
+                    )),
+                    spacedeck_tui::ops::Trends::default(),
+                ))
+                .is_none()
+        );
         assert_eq!(storage.get_item(TOKEN_KEY).unwrap(), None);
-        runtime.settle_unsaved_token(&BrowserAnswer::Fleet(
-            Ok(Vec::new()),
-            spacedeck_tui::ops::Trends::default(),
-        ));
+        assert!(
+            runtime
+                .settle_unsaved_token(&BrowserAnswer::Fleet(
+                    Ok(Vec::new()),
+                    spacedeck_tui::ops::Trends::default(),
+                ))
+                .is_none()
+        );
         assert_eq!(
             storage.get_item(TOKEN_KEY).unwrap().as_deref(),
             Some("correct-horse"),
@@ -4996,6 +5716,99 @@ mod tests {
         let again = page_credentials();
         assert_eq!(again.token, "correct-horse");
         assert!(!again.unsaved);
+    }
+
+    #[wasm_bindgen_test]
+    async fn accepted_token_survives_storage_write_failure_for_this_page_and_reports_reload_loss() {
+        let window = web_sys::window().expect("a browser window");
+        let storage = window
+            .local_storage()
+            .expect("localStorage access succeeds")
+            .expect("localStorage exists");
+        let _storage_snapshot = LocalStorageSnapshot::capture(&storage);
+        storage
+            .set_item(TOKEN_KEY, "old-stored-token-bytes")
+            .expect("the old token can be stored before failure injection");
+        let mut storage_override = TokenStorageWriteOverride::install(&storage);
+        let (source, _) = RecordingOps::new(None);
+        let mut initial = App::new(Vec::new());
+        initial.face = spacedeck_tui::app::Face::Browser;
+        let app = Rc::new(RefCell::new(initial));
+        let ops: Rc<dyn FleetOps> = source;
+        let runtime = EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(Some(ops))));
+        *runtime.unsaved_token.borrow_mut() = Some("accepted-token".to_owned());
+        *runtime.base.borrow_mut() = page_credentials().base;
+
+        assert_eq!(
+            stored_browser_token(&storage).as_deref(),
+            Some("old-stored-token-bytes")
+        );
+        assert!(super::browser_storage_problem().is_none());
+
+        refresh_fleet(&runtime).await;
+
+        let token_write_attempts = storage_override.token_write_attempts();
+        storage_override.restore();
+        assert_eq!(token_write_attempts, 1, "token write interceptor hit count");
+        assert_eq!(
+            stored_browser_token(&storage).as_deref(),
+            Some("old-stored-token-bytes")
+        );
+        assert!(runtime.unsaved_token.borrow().is_none());
+        assert!(runtime.saved_token.borrow().as_str() == "accepted-token");
+        assert!(runtime.current_http().is_some());
+        assert_token_storage_warning(&app.borrow());
+
+        refresh_fleet(&runtime).await;
+        assert_token_storage_warning(&app.borrow());
+
+        let completed = runtime.watch_test_completion();
+        runtime.dispatch(Effect::RefreshJobs);
+        completed.await.expect("successful jobs response completes");
+        assert_token_storage_warning(&app.borrow());
+
+        *runtime.unsaved_token.borrow_mut() = Some("replacement-token".to_owned());
+        refresh_fleet(&runtime).await;
+        assert_eq!(
+            stored_browser_token(&storage).as_deref(),
+            Some("replacement-token"),
+            "a later accepted token is persisted after storage recovers"
+        );
+        assert!(
+            !app.borrow()
+                .status
+                .contains("browser storage could not save the accepted token"),
+            "successful persistence clears the obsolete warning"
+        );
+
+        storage_override = TokenStorageWriteOverride::install(&storage);
+        *runtime.unsaved_token.borrow_mut() = Some("second-accepted-token".to_owned());
+        refresh_fleet(&runtime).await;
+        let token_write_attempts = storage_override.token_write_attempts();
+        storage_override.restore();
+        assert_eq!(
+            token_write_attempts, 1,
+            "second token write interceptor hit count"
+        );
+        assert_eq!(
+            stored_browser_token(&storage).as_deref(),
+            Some("replacement-token"),
+            "a refused replacement write leaves the prior stored bytes intact"
+        );
+        assert_token_storage_warning(&app.borrow());
+
+        runtime.forget_token();
+        assert_eq!(
+            stored_browser_token(&storage),
+            None,
+            "forget-token clears the previously stored token bytes"
+        );
+        assert!(
+            !app.borrow()
+                .status
+                .contains("browser storage could not save the accepted token"),
+            "forget-token clears the stale persistence warning"
+        );
     }
 
     #[wasm_bindgen_test]
@@ -5052,6 +5865,14 @@ mod tests {
             .expect("the timer fires");
     }
 
+    async fn drain_microtasks() {
+        wasm_bindgen_futures::JsFuture::from(wasm_bindgen_futures::js_sys::Promise::resolve(
+            &wasm_bindgen::JsValue::UNDEFINED,
+        ))
+        .await
+        .expect("the resolved promise completes");
+    }
+
     #[wasm_bindgen_test]
     async fn the_config_view_is_not_busy_after_its_reads_answer() {
         let app = Rc::new(RefCell::new(App::new(Vec::new())));
@@ -5065,6 +5886,62 @@ mod tests {
         let app = app.borrow();
         assert_eq!(app.view, spacedeck_tui::View::Config);
         assert!(!app.requests_busy(), "status: {:?}", app.status);
+    }
+
+    #[wasm_bindgen_test]
+    async fn hidden_refresh_completion_waits_for_one_visible_recovery() {
+        let mut initial = App::new(Vec::new());
+        initial.face = spacedeck_tui::app::Face::Browser;
+        let app = Rc::new(RefCell::new(initial));
+        let (ops, _) = RecordingOps::new(None);
+        let (release, held) = futures::channel::oneshot::channel();
+        *ops.fleet_release.borrow_mut() = Some(held);
+        let runtime = super::EffectExecutor::new(
+            Rc::clone(&app),
+            Rc::new(RefCell::new(Some(Rc::clone(&ops) as Rc<dyn FleetOps>))),
+        );
+
+        let started = ops.watch_next_fleet_call();
+        runtime.dispatch(Effect::RefreshFleet);
+        started.await.expect("the initial read starts");
+        assert_eq!(ops.fleet_calls.get(), 1, "the initial read is held");
+
+        runtime.visibility_changed_at(true, Some(10_000));
+        for now in [10_000, 15_000, 20_000] {
+            runtime.refresh_due_at(false, Some(now));
+        }
+        assert_eq!(ops.fleet_calls.get(), 1, "hidden ticks start no reads");
+
+        let completed = runtime.watch_test_completion();
+        release.send(()).expect("release the held read");
+        completed.await.expect("the held read completes");
+        drain_microtasks().await;
+        assert_eq!(
+            ops.fleet_calls.get(),
+            1,
+            "completion while hidden must not launch deferred work"
+        );
+
+        for now in [25_000, 30_000] {
+            runtime.refresh_due_at(false, Some(now));
+        }
+        assert_eq!(
+            ops.fleet_calls.get(),
+            1,
+            "hidden ticks without an active request still start no reads"
+        );
+
+        let started = ops.watch_next_fleet_call();
+        let completed = runtime.watch_test_completion();
+        runtime.visibility_changed_at(false, Some(35_000));
+        started.await.expect("visible recovery starts");
+        completed.await.expect("visible recovery completes");
+        drain_microtasks().await;
+        assert_eq!(
+            ops.fleet_calls.get(),
+            2,
+            "returning visible starts one current refresh"
+        );
     }
 
     #[wasm_bindgen_test]
@@ -5111,9 +5988,12 @@ mod tests {
         );
         absorb_browser_answer(
             &mut app,
-            BrowserAnswer::Jobs(Ok(spacedeck_tui::ops::Listing {
-                rows: Vec::new(),
-                unreachable: 2,
+            BrowserAnswer::Jobs(Ok(JobListing {
+                listing: Listing {
+                    rows: Vec::new(),
+                    unreachable: 2,
+                },
+                retention_warnings: Vec::new(),
             })),
         );
         assert_eq!(app.jobs_unreachable, 2);
@@ -5129,6 +6009,123 @@ mod tests {
             ),
         );
         assert!(app.load_errors.contains_key(&spacedeck_tui::View::Fleet));
+    }
+
+    #[wasm_bindgen_test]
+    async fn browser_jobs_refresh_preserves_retention_and_liveness_diagnostics() {
+        let (source, _) = RecordingOps::new(None);
+        let (app, runtime) = jobs_runtime(&source);
+        *source.jobs_result.borrow_mut() = Some(Ok(JobListing {
+            listing: Listing {
+                rows: vec![browser_job("sd-readable")],
+                unreachable: 2,
+            },
+            retention_warnings: vec!["retention-host".to_owned()],
+        }));
+
+        refresh_jobs(&runtime).await;
+
+        {
+            let app = app.borrow();
+            assert_eq!(source.jobs_calls.get(), 1, "executor uses diagnostic API");
+            assert_eq!(app.jobs.len(), 1);
+            assert_eq!(app.jobs[0].id, "sd-readable");
+            assert_eq!(
+                app.jobs[0].liveness_error.as_deref(),
+                Some("process_group_liveness_unknown")
+            );
+            assert_eq!(app.jobs_unreachable, 2);
+            assert_eq!(app.jobs_retention_warnings, ["retention-host"]);
+            assert!(
+                app.status.contains("2 host(s) unreachable"),
+                "{}",
+                app.status
+            );
+            assert!(!app.load_errors.contains_key(&View::Jobs));
+
+            let frame = browser_frame(&app);
+            assert!(
+                frame.contains("retention warning: prune failed on retention-host"),
+                "{frame}"
+            );
+            assert!(frame.contains("sd-readable"), "{frame}");
+            assert!(frame.contains("2 host(s) unreachable"), "{frame}");
+            assert!(frame.contains("process_group_liveness_unknown"), "{frame}");
+        }
+
+        *source.jobs_result.borrow_mut() = Some(Err(spacedeck_tui::ops::OpsError::transport(
+            "jobs backend unavailable",
+            true,
+        )));
+        refresh_jobs(&runtime).await;
+        {
+            let app = app.borrow();
+            assert_eq!(app.jobs[0].id, "sd-readable", "failed refresh keeps rows");
+            assert_eq!(app.jobs_unreachable, 2, "failed refresh keeps last count");
+            assert_eq!(app.jobs_retention_warnings, ["retention-host"]);
+            assert_eq!(
+                app.load_errors.get(&View::Jobs).map(String::as_str),
+                Some("jobs backend unavailable")
+            );
+            let frame = browser_frame(&app);
+            assert!(
+                frame.contains("retention warning (stale; last successful listing)"),
+                "{frame}"
+            );
+            assert!(frame.contains("sd-readable"), "{frame}");
+        }
+
+        *source.jobs_result.borrow_mut() = Some(Ok(JobListing {
+            listing: Listing::complete(Vec::new()),
+            retention_warnings: Vec::new(),
+        }));
+        refresh_jobs(&runtime).await;
+        let app = app.borrow();
+        assert!(app.jobs.is_empty());
+        assert_eq!(app.jobs_unreachable, 0);
+        assert!(
+            app.jobs_retention_warnings.is_empty(),
+            "success clears warnings"
+        );
+        assert!(!app.load_errors.contains_key(&View::Jobs));
+        assert_eq!(source.jobs_calls.get(), 3);
+    }
+
+    #[wasm_bindgen_test]
+    async fn a_late_browser_jobs_reply_keeps_its_selection_fence() {
+        let (source, _) = RecordingOps::new(None);
+        let (app, runtime) = jobs_runtime(&source);
+        *source.jobs_result.borrow_mut() = Some(Ok(JobListing {
+            listing: Listing {
+                rows: vec![browser_job("sd-too-late")],
+                unreachable: 1,
+            },
+            retention_warnings: vec!["late-host".to_owned()],
+        }));
+        let (started, started_rx) = futures::channel::oneshot::channel();
+        *source.jobs_started.borrow_mut() = Some(started);
+        let (release, release_rx) = futures::channel::oneshot::channel();
+        *source.jobs_release.borrow_mut() = Some(release_rx);
+
+        let completed = runtime.watch_test_completion();
+        runtime.dispatch(Effect::RefreshJobs);
+        started_rx.await.expect("jobs request reached backend");
+        "changed while loading".clone_into(&mut app.borrow_mut().filter);
+        release.send(()).expect("release late jobs answer");
+        completed.await.expect("fenced jobs request completes");
+
+        let app = app.borrow();
+        assert!(app.jobs.is_empty(), "late rows were refused");
+        assert!(
+            app.jobs_retention_warnings.is_empty(),
+            "late warnings were refused"
+        );
+        assert_eq!(app.jobs_unreachable, 0);
+        assert!(!app.jobs_loaded);
+        assert!(
+            !app.busy,
+            "the stale request still releases its busy marker"
+        );
     }
 
     #[wasm_bindgen_test]
@@ -5945,6 +6942,7 @@ mod parsing_tests {
             next_step: "read the summary, then call wake again with plan_token to execute"
                 .to_owned(),
             jobs: None,
+            run_id: None,
             request: (),
         };
         let text = super::plan_text(&plan);
@@ -6050,13 +7048,14 @@ mod parsing_tests {
 mod executor_tests {
     use super::{
         BrowserAnswer, EinkThrottle, PendingPlan, PendingPlans, RequestBook, RequestSlot,
-        SelectionSnapshot, browser_manifest, request_kind, take_cancel_plan, take_resume_plan,
-        take_run_plan, take_submit_plan, take_wake_plan, take_watch_plan,
+        SelectionSnapshot, absorb_browser_answer, browser_manifest, request_kind, take_cancel_plan,
+        take_resume_plan, take_run_plan, take_submit_plan, take_wake_plan, take_watch_plan,
     };
     use spacedeck_tui::app::Overlay;
     use spacedeck_tui::ops::{
-        CancelRequest, CannedOps, ResumeRequest, RunAnswer, SubmitRequest, SyncRow, WakeRequest,
-        WatchControlId, WatchKind, WatchLifecycle, WatchSpec, WatchStartRequest, WatchStopped,
+        CancelRequest, CannedOps, GangWatchMember, GangWatchSnapshot, GangWatchSpec, ResumeRequest,
+        RunAnswer, SubmitRequest, SyncRow, WakeRequest, WatchControlId, WatchKind, WatchLifecycle,
+        WatchPolicy, WatchSpec, WatchStartRequest, WatchStatus, WatchStopped,
     };
     use spacedeck_tui::{App, Effect, ExecTarget, FleetOps, Key, Placement, View};
     use std::cell::RefCell;
@@ -6759,6 +7758,7 @@ mod executor_tests {
             },
             Effect::WatchGangStart {
                 gang_id: "study-42".to_owned(),
+                run_id: None,
                 on: "@all".to_owned(),
                 plan: true,
             },
@@ -6810,12 +7810,14 @@ mod executor_tests {
             },
             Effect::WatchGangStart {
                 gang_id: "study-42".to_owned(),
+                run_id: None,
                 on: "@all".to_owned(),
                 plan: false,
             },
             Effect::WatchStop,
             Effect::Resume {
                 manifest: "manifest-id".to_owned(),
+                run_id: None,
                 on: None,
             },
             Effect::RevokePlan {
@@ -6866,6 +7868,7 @@ mod executor_tests {
         let app = App::new(Vec::new());
         let selection = SelectionSnapshot::from_app(&app);
         let mut planned = SubmitRequest::text("[job]\ncommand = [\"true\"]\n", "once");
+        planned.run_id = Some("a".repeat(64));
         planned.plan_only = false;
         planned.plan_token = Some("plan-token".to_owned());
         let pending = Rc::new(RefCell::new(PendingPlans {
@@ -6876,11 +7879,12 @@ mod executor_tests {
             }),
             ..PendingPlans::default()
         }));
-        let same = SubmitRequest::text("[job]\ncommand = [\"true\"]\n", "once");
+        let mut same = SubmitRequest::text("[job]\ncommand = [\"true\"]\n", "once");
         assert_eq!(
-            take_submit_plan(&pending, &same, &selection),
+            take_submit_plan(&pending, &mut same, &selection),
             Ok(Some("plan-token".to_owned()))
         );
+        assert_eq!(same.run_id.as_deref(), Some("a".repeat(64).as_str()));
 
         let mut planned = SubmitRequest::text("old", "once");
         planned.plan_only = false;
@@ -6894,8 +7898,8 @@ mod executor_tests {
             ..PendingPlans::default()
         };
         let pending = Rc::new(RefCell::new(changed));
-        let changed_request = SubmitRequest::text("new", "once");
-        let error = take_submit_plan(&pending, &changed_request, &selection)
+        let mut changed_request = SubmitRequest::text("new", "once");
+        let error = take_submit_plan(&pending, &mut changed_request, &selection)
             .expect_err("changed text must refuse the old plan");
         assert!(error.message.contains("fresh plan"), "{}", error.message);
     }
@@ -7011,6 +8015,7 @@ mod executor_tests {
         let app = App::new(Vec::new());
         let selection = SelectionSnapshot::from_app(&app);
         let mut planned = ResumeRequest::new("manifest-id");
+        planned.run_id = Some("a".repeat(64));
         planned.on = Some("@work".to_owned());
         planned.plan_only = false;
         planned.plan_token = Some("resume-token".to_owned());
@@ -7024,6 +8029,7 @@ mod executor_tests {
         }));
 
         let mut request = ResumeRequest::new("manifest-id");
+        request.run_id = Some("a".repeat(64));
         request.on = Some("@work".to_owned());
         assert_eq!(
             super::take_resume_plan(&pending, &request, &selection),
@@ -7031,6 +8037,7 @@ mod executor_tests {
         );
 
         let mut changed = ResumeRequest::new("manifest-id");
+        changed.run_id = Some("a".repeat(64));
         changed.on = Some("@other".to_owned());
         let pending = Rc::new(RefCell::new(PendingPlans {
             resume: Some(PendingPlan::Resume {
@@ -7048,6 +8055,28 @@ mod executor_tests {
         }));
         let error = take_resume_plan(&pending, &changed, &SelectionSnapshot::from_app(&app))
             .expect_err("changed narrowing must refuse the old plan");
+        assert!(error.message.contains("fresh plan"), "{}", error.message);
+
+        let mut changed_run = ResumeRequest::new("manifest-id");
+        changed_run.run_id = Some("b".repeat(64));
+        changed_run.on = Some("@work".to_owned());
+        let pending = Rc::new(RefCell::new(PendingPlans {
+            resume: Some(PendingPlan::Resume {
+                request: {
+                    let mut request = ResumeRequest::new("manifest-id");
+                    request.run_id = Some("a".repeat(64));
+                    request.on = Some("@work".to_owned());
+                    request.plan_only = false;
+                    request.plan_token = Some("must-not-spend".to_owned());
+                    request
+                },
+                selection: SelectionSnapshot::from_app(&app),
+                expires_at: u64::MAX,
+            }),
+            ..PendingPlans::default()
+        }));
+        let error = take_resume_plan(&pending, &changed_run, &SelectionSnapshot::from_app(&app))
+            .expect_err("changed run must refuse the old plan");
         assert!(error.message.contains("fresh plan"), "{}", error.message);
     }
 
@@ -7108,5 +8137,168 @@ mod executor_tests {
         let error = take_watch_plan(&pending, &changed_request, &selection)
             .expect_err("changed control identity must refuse the old plan");
         assert!(error.message.contains("fresh plan"), "{}", error.message);
+    }
+
+    #[test]
+    fn coordinated_gang_watch_plan_pins_run_through_browser_approval() {
+        let app = App::new(Vec::new());
+        let selection = SelectionSnapshot::from_app(&app);
+        let control_id = WatchControlId::new("browser-watch-control").expect("valid control id");
+        let run_id = spacedeck::run::RunId::parse("a".repeat(64)).expect("valid run id");
+        let snapshot = GangWatchSnapshot {
+            manifest_id: "study-42".to_owned(),
+            run_id: Some(run_id.clone()),
+            found_on: "work-1".to_owned(),
+            members: vec![GangWatchMember {
+                job_id: "sd-job".to_owned(),
+                host: "work-1".to_owned(),
+                rank: Some(0),
+            }],
+            policy: WatchPolicy::Kill,
+            grace_secs: 30,
+        };
+        let requested_spec = GangWatchSpec {
+            gang_id: "study-42".to_owned(),
+            run_id: None,
+            on: "@all".to_owned(),
+            interval_secs: 2,
+            grace_secs: 30,
+        };
+        let requested = WatchStartRequest {
+            control_id: control_id.clone(),
+            spec: WatchSpec::Gang(requested_spec.clone()),
+            plan_only: true,
+            plan_token: None,
+            snapshot: None,
+        };
+        let canonical = WatchStartRequest {
+            spec: WatchSpec::Gang(GangWatchSpec {
+                run_id: Some(run_id.clone()),
+                ..requested_spec
+            }),
+            snapshot: Some(snapshot),
+            ..requested.clone()
+        };
+        let answer = BrowserAnswer::WatchStart {
+            request: requested,
+            result: Ok(spacedeck_tui::ops::WatchStartAnswer::Planned {
+                plan_token: "watch-plan".to_owned(),
+                expires_at: u64::MAX,
+                summary: "start coordinated run".to_owned(),
+                request: canonical,
+            }),
+        };
+        let mut pending = PendingPlans::default();
+        super::remember_watch_plan(&mut pending, &answer, &selection);
+        let stored = pending.watch.expect("canonical approval was retained");
+        let PendingPlan::Watch {
+            request: stored, ..
+        } = stored
+        else {
+            panic!("watch plan expected");
+        };
+        assert_eq!(
+            stored.spec,
+            WatchSpec::Gang(GangWatchSpec {
+                gang_id: "study-42".to_owned(),
+                run_id: Some(run_id.clone()),
+                on: "@all".to_owned(),
+                interval_secs: 2,
+                grace_secs: 30,
+            })
+        );
+        assert_eq!(
+            stored
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.run_id.clone()),
+            Some(run_id.clone())
+        );
+
+        let mut browser = App::new(Vec::new());
+        absorb_browser_answer(&mut browser, answer);
+        let spacedeck_tui::app::Overlay::Confirm { then, .. } = browser.overlay else {
+            panic!("watch plan should request approval");
+        };
+        assert!(matches!(
+            *then,
+            Effect::WatchGangStart { run_id: Some(id), plan: false, .. }
+                if id == "a".repeat(64)
+        ));
+    }
+
+    #[test]
+    fn watch_confirmation_cannot_reuse_a_plan_for_another_run() {
+        let app = App::new(Vec::new());
+        let selection = SelectionSnapshot::from_app(&app);
+        let control_id = WatchControlId::new("browser-watch-control").expect("valid control id");
+        let selected = spacedeck::run::RunId::parse("a".repeat(64)).expect("valid run id");
+        let changed = spacedeck::run::RunId::parse("b".repeat(64)).expect("valid run id");
+        let request = |run_id| WatchStartRequest {
+            control_id: control_id.clone(),
+            spec: WatchSpec::Gang(GangWatchSpec {
+                gang_id: "study-42".to_owned(),
+                run_id: Some(run_id),
+                on: "@all".to_owned(),
+                interval_secs: 2,
+                grace_secs: 30,
+            }),
+            plan_only: false,
+            plan_token: Some("must-not-spend".to_owned()),
+            snapshot: None,
+        };
+        let pending = Rc::new(RefCell::new(PendingPlans {
+            watch: Some(PendingPlan::Watch {
+                request: request(selected),
+                selection: selection.clone(),
+                expires_at: u64::MAX,
+            }),
+            ..PendingPlans::default()
+        }));
+        let error = super::take_watch_plan(&pending, &request(changed), &selection)
+            .expect_err("changed run must refuse prior approval");
+        assert!(error.message.contains("fresh plan"), "{}", error.message);
+        assert!(pending.borrow().watch.is_none(), "stale plan was consumed");
+    }
+
+    #[test]
+    fn watch_status_rejects_other_run_and_stop_clears_run_identity() {
+        let mut app = App::new(Vec::new());
+        app.watch_operation = Some("watch-1".to_owned());
+        app.watch_kind = Some(WatchKind::Gang);
+        app.watch_gang_id = Some("study-42".to_owned());
+        app.watch_run_id = Some("a".repeat(64));
+        let other_run = spacedeck::run::RunId::parse("b".repeat(64)).expect("valid run id");
+        let status = WatchStatus {
+            operation_id: "watch-1".to_owned(),
+            kind: WatchKind::Gang,
+            lifecycle: WatchLifecycle::Running,
+            lease_secs: Some(30),
+            error: None,
+            snapshot: Some(GangWatchSnapshot {
+                manifest_id: "study-42".to_owned(),
+                run_id: Some(other_run),
+                found_on: "work-1".to_owned(),
+                members: Vec::new(),
+                policy: WatchPolicy::Kill,
+                grace_secs: 30,
+            }),
+            events: Vec::new(),
+            dropped_events: 0,
+        };
+        super::absorb_watch_status(&mut app, status);
+        assert_eq!(app.watch_run_id.as_deref(), Some("a".repeat(64).as_str()));
+        assert!(app.failure.is_some(), "cross-run status must be refused");
+
+        absorb_browser_answer(
+            &mut app,
+            BrowserAnswer::WatchStop(Ok(WatchStopped {
+                operation_id: "watch-1".to_owned(),
+                lifecycle: WatchLifecycle::Cancelled,
+                detached: false,
+                summary: "watch stopped".to_owned(),
+            })),
+        );
+        assert!(app.watch_run_id.is_none(), "stop clears the run selector");
     }
 }

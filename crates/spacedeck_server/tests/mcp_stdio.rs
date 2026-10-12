@@ -15,6 +15,8 @@
 mod job_diagnostics_fixture;
 #[path = "support/log_bounds.rs"]
 mod log_bounds_fixture;
+#[path = "support/schema.rs"]
+mod schema_validation;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -24,10 +26,11 @@ use rmcp::model::{
     CallToolRequestParams, ClientCapabilities, ClientInfo, Implementation, ProtocolVersion,
     TASKS_EXTENSION_ID,
 };
+use spacedeck::HostTransport;
 use spacedeck::Inventory;
 use spacedeck::audit::AuditLog;
 use spacedeck::plan::PlanStore;
-use spacedeck::ssh::SshTransport;
+use spacedeck::ssh::{SshConfigFile, SshTransport};
 use spacedeck::transport::LocalTransport;
 use spacedeck::usage::UsageCounter;
 use spacedeck_server::Spacedeck;
@@ -222,6 +225,7 @@ async fn initialize_advertises_machine_readable_safety_capability() {
         "safe_plan_summaries",
         "typed_mutations",
         "interactive_watches",
+        "coordinated_runs",
     ] {
         assert_eq!(safety["features"][feature], true, "{feature}");
     }
@@ -348,8 +352,8 @@ async fn plan_only_diagnostic_cleanup_preserves_lookalike_text() {
 }
 
 /// What a client can be *asked* to do, which is not the same question as
-/// which extensions it declared: elicitation is a capability, and it is the
-/// one the plan gate needs to have seen before it can become a dialog.
+/// which extensions it declared. Elicitation is recorded as a capability;
+/// recording it does not enable dialogs in the plan gate.
 #[tokio::test]
 async fn a_client_that_declares_elicitation_is_recorded_declaring_it() {
     let (deck, audit) = deck("declares-capabilities");
@@ -577,6 +581,68 @@ async fn every_tool_is_published_with_a_schema_and_a_description() {
             tool.name
         );
     }
+    let submit = listed
+        .tools
+        .iter()
+        .find(|tool| tool.name == "submit")
+        .unwrap();
+    let submit_schema = serde_json::Value::Object((*submit.input_schema).clone());
+    let submit_run_id_schema = &submit_schema["properties"]["run_id"];
+    assert!(!submit_run_id_schema.is_null(), "{submit_schema}");
+    assert!(
+        schema_validation::conforms(
+            &submit_schema,
+            submit_run_id_schema,
+            &serde_json::json!("a".repeat(64))
+        ) && schema_validation::conforms(
+            &submit_schema,
+            submit_run_id_schema,
+            &serde_json::Value::Null
+        ),
+        "submit must publish an optional string run identity: {submit_schema}"
+    );
+    let resume = listed
+        .tools
+        .iter()
+        .find(|tool| tool.name == "resume")
+        .unwrap();
+    let resume_schema = serde_json::Value::Object((*resume.input_schema).clone());
+    let resume_run_id_schema = &resume_schema["properties"]["run_id"];
+    assert!(!resume_run_id_schema.is_null(), "{resume_schema}");
+    assert!(
+        schema_validation::conforms(
+            &resume_schema,
+            resume_run_id_schema,
+            &serde_json::json!("b".repeat(64))
+        ) && schema_validation::conforms(
+            &resume_schema,
+            resume_run_id_schema,
+            &serde_json::Value::Null
+        ),
+        "resume must publish an optional string run selector: {resume_schema}"
+    );
+    let watch_start = listed
+        .tools
+        .iter()
+        .find(|tool| tool.name == "watch_start")
+        .unwrap();
+    let watch_schema = serde_json::Value::Object((*watch_start.input_schema).clone());
+    let watch_run_id_schema = &watch_schema["properties"]["run_id"];
+    assert!(!watch_run_id_schema.is_null(), "{watch_schema}");
+    assert!(
+        schema_validation::conforms(
+            &watch_schema,
+            watch_run_id_schema,
+            &serde_json::json!("c".repeat(64))
+        ) && schema_validation::conforms(
+            &watch_schema,
+            watch_run_id_schema,
+            &serde_json::Value::Null
+        ) && watch_schema["required"]
+            .as_array()
+            .is_some_and(|required| !required.iter().any(|field| field == "run_id")),
+        "watch_start must publish an optional string run selector: {watch_schema}"
+    );
     client.cancel().await.unwrap();
 }
 
@@ -608,7 +674,7 @@ async fn every_mutating_tool_answers_a_wide_call_with_a_plan_and_touches_nothing
                 "idempotency_token": "t1",
                 "manifest": "[manifest]\nname = \"m\"\non = \"@work\"\n\n[job]\ncommand = [\"true\"]\n",
             }),
-            "plan_token",
+            "needs [token_authority]",
         ),
         ("sync", serde_json::json!({"profile": "nosuch"}), "nosuch"),
         (
@@ -619,7 +685,7 @@ async fn every_mutating_tool_answers_a_wide_call_with_a_plan_and_touches_nothing
         (
             "resume",
             serde_json::json!({"hosts": "@work", "manifest_id": "m"}),
-            "manifest",
+            "token_authority",
         ),
         // Not the gate: this fixture's hosts have no `mac`, and `wake`
         // refuses a set it could only half do before it plans anything.
@@ -747,84 +813,6 @@ async fn the_prompts_are_listed_and_render_their_arguments() {
     client.cancel().await.unwrap();
 }
 
-/// Whether `value` satisfies `schema`, resolving `$ref` against `document`.
-///
-/// A small JSON Schema validator rather than a dependency: these documents use
-/// exactly `type`, `required`, `properties`, `items`, `anyOf` and `$ref`, and a
-/// hundred lines that check those is easier to trust than a crate that checks
-/// three hundred keywords none of which appear here. It is deliberately strict
-/// about the one thing that matters — a required field that is absent, or a
-/// field whose type is not what was advertised — and silent about keywords it
-/// does not implement, which cannot make a wrong document look right because
-/// nothing here emits them.
-fn validates(
-    document: &serde_json::Value,
-    schema: &serde_json::Value,
-    value: &serde_json::Value,
-) -> bool {
-    if let Some(reference) = schema.get("$ref").and_then(|r| r.as_str()) {
-        let Some(name) = reference.strip_prefix("#/$defs/") else {
-            return true;
-        };
-        let Some(target) = document.get("$defs").and_then(|defs| defs.get(name)) else {
-            return true;
-        };
-        return validates(document, target, value);
-    }
-    if let Some(shapes) = schema.get("anyOf").and_then(|a| a.as_array()) {
-        return shapes.iter().any(|shape| validates(document, shape, value));
-    }
-    let type_ok = |name: &str| match name {
-        "object" => value.is_object(),
-        "array" => value.is_array(),
-        "string" => value.is_string(),
-        "boolean" => value.is_boolean(),
-        "integer" => value.is_i64() || value.is_u64(),
-        "number" => value.is_number(),
-        "null" => value.is_null(),
-        _ => true,
-    };
-    match schema.get("type") {
-        Some(serde_json::Value::String(name)) => {
-            if !type_ok(name) {
-                return false;
-            }
-        }
-        Some(serde_json::Value::Array(names)) => {
-            if !names.iter().filter_map(|n| n.as_str()).any(type_ok) {
-                return false;
-            }
-        }
-        _ => {}
-    }
-    if let Some(required) = schema.get("required").and_then(|r| r.as_array()) {
-        let Some(object) = value.as_object() else {
-            return false;
-        };
-        for name in required.iter().filter_map(|n| n.as_str()) {
-            if !object.contains_key(name) {
-                return false;
-            }
-        }
-    }
-    if let (Some(properties), Some(object)) = (
-        schema.get("properties").and_then(|p| p.as_object()),
-        value.as_object(),
-    ) {
-        for (name, property) in properties {
-            if let Some(held) = object.get(name)
-                && !validates(document, property, held)
-            {
-                return false;
-            }
-        }
-    }
-    if let (Some(items), Some(list)) = (schema.get("items"), value.as_array()) {
-        return list.iter().all(|item| validates(document, items, item));
-    }
-    true
-}
-
 /// Every tool's answer validates against the schema that tool publishes.
 ///
 /// Until that change each tool advertised an `outputSchema` of `{}` — a schema that
@@ -833,7 +821,7 @@ fn validates(
 /// makes that a checked claim rather than a plausible one.
 #[tokio::test]
 async fn every_answer_validates_against_the_schema_its_tool_publishes() {
-    let (deck, _) = deck("output-schemas");
+    let (deck, _) = deck_with_authority("output-schemas");
     let client = connect(deck, ProtocolVersion::LATEST, &[]).await;
     let listed = client.list_tools(None).await.unwrap();
 
@@ -870,6 +858,15 @@ async fn every_answer_validates_against_the_schema_its_tool_publishes() {
             serde_json::json!({"hosts": "@work", "command": ["true"]}),
         ),
         (
+            "submit",
+            serde_json::json!({
+                "hosts": "@work",
+                "idempotency_token": "output-schema-submit",
+                "manifest": "[manifest]\nname = \"output-schema-submit\"\non = \"@work\"\n\n[job]\ncommand = [\"true\"]\n",
+                "plan": true
+            }),
+        ),
+        (
             "copy",
             serde_json::json!({
                 "hosts": "@work",
@@ -888,7 +885,7 @@ async fn every_answer_validates_against_the_schema_its_tool_publishes() {
         let schema = serde_json::Value::Object((**tool.output_schema.as_ref().unwrap()).clone());
         let answer = call_json(&client, name, arguments).await;
         assert!(
-            validates(&schema, &schema, &answer),
+            schema_validation::mismatch(&schema, &schema, &answer, "$").is_none(),
             "{name} answered something its own schema refuses:\n{}\nagainst\n{}",
             serde_json::to_string_pretty(&answer).unwrap(),
             serde_json::to_string_pretty(&schema).unwrap(),
@@ -1193,7 +1190,7 @@ async fn job_status_carries_the_lifecycle_journal_within_its_published_schema() 
 
     let body = call_json(&client, "job_status", serde_json::json!({"job_id": job})).await;
     assert!(
-        validates(&schema, &schema, &body),
+        schema_validation::mismatch(&schema, &schema, &body, "$").is_none(),
         "job_status answered something its own schema refuses:\n{}",
         serde_json::to_string_pretty(&body).unwrap()
     );
@@ -1387,7 +1384,7 @@ async fn a_ping_is_read_only_and_each_row_says_whether_to_retry() {
 
     let body = call_json(&client, "ping", serde_json::json!({"hosts": "h1,h2"})).await;
     assert!(
-        validates(&schema, &schema, &body),
+        schema_validation::mismatch(&schema, &schema, &body, "$").is_none(),
         "ping answered something its own schema refuses:\n{}",
         serde_json::to_string_pretty(&body).unwrap()
     );
@@ -1445,7 +1442,7 @@ async fn job_status_listings_count_unreachable_hosts_within_their_published_sche
 
     let active = call_json(&client, "job_status", serde_json::json!({"hosts": "h2"})).await;
     assert!(
-        validates(&schema, &schema, &active),
+        schema_validation::mismatch(&schema, &schema, &active, "$").is_none(),
         "job_status answered something its own schema refuses:\n{}",
         serde_json::to_string_pretty(&active).unwrap()
     );
@@ -1460,7 +1457,7 @@ async fn job_status_listings_count_unreachable_hosts_within_their_published_sche
     )
     .await;
     assert!(
-        validates(&schema, &schema, &manifest),
+        schema_validation::mismatch(&schema, &schema, &manifest, "$").is_none(),
         "job_status answered something its own schema refuses:\n{}",
         serde_json::to_string_pretty(&manifest).unwrap()
     );
@@ -1588,23 +1585,34 @@ async fn a_log_read_and_a_peek_need_the_arguments_they_declare() {
 /// A server whose configuration names a token authority, so a confirming
 /// `submit` reaches the plan gate rather than refusing for want of one.
 fn deck_with_authority(name: &str) -> (Spacedeck, std::path::PathBuf) {
-    let (mut config, inventory) = Inventory::from_toml(INVENTORY).unwrap();
-    config.token_authority = Some(
-        spacedeck::token::TokenAuthority::new("h1", "fixture-machine", "fixture-namespace")
-            .unwrap(),
-    );
     let dir = std::env::temp_dir().join(format!(
         "spacedeck-mcp-authority-{}-{name}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
+    let state_root = dir.join("authority-state");
+    let inventory_text = format!(
+        "[hosts.h1]\nlocal = true\npeer_addr = \"127.0.0.1\"\ntags = [\"gpu\"]\nstate_root = {:?}\n\n[hosts.\"h[2-6]\"]\naddr = \"h[2-6].example\"\ntags = [\"gpu\"]\nstate_root = {:?}\n\n[groups]\nwork = [\"h1\", \"h[2-6]\"]\n",
+        state_root.display().to_string(),
+        state_root.display().to_string()
+    );
+    let (mut config, inventory) = Inventory::from_toml(&inventory_text).unwrap();
+    config.token_authority = Some(
+        spacedeck::token::TokenAuthority::new("h1", local_machine_id(), "fixture-namespace")
+            .unwrap(),
+    );
     let audit = dir.join("audit.jsonl");
-    let deck = Spacedeck::new(
+    let transport = HostTransport::from_ssh(SshTransport::new(
+        SshConfigFile::default(),
+        "spacedeck-fixture".to_owned(),
+    ));
+    let deck = Spacedeck::new_with_transport(
         config,
         inventory,
-        SshTransport::from_user_config("nobody".to_owned()),
+        Arc::new(transport),
         PlanStore::at(dir),
         Some(AuditLog::at(audit.clone())),
+        None,
         None,
     )
     .with_schema(serde_json::json!({"schema": "spacedeck/v1"}));
@@ -1655,6 +1663,7 @@ async fn a_submit_token_minted_without_drain_does_not_confirm_a_drain_and_is_spe
     )
     .await;
     assert_eq!(plan["confirmation_required"], true, "{plan}");
+    let run_id = plan["run_id"].as_str().expect("planned run ID").to_owned();
     let token = plan["plan_token"].as_str().unwrap().to_owned();
 
     let refused = call(
@@ -1666,6 +1675,7 @@ async fn a_submit_token_minted_without_drain_does_not_confirm_a_drain_and_is_spe
             "manifest": manifest,
             "drain": true,
             "plan_token": token,
+            "run_id": run_id,
         }),
     )
     .await;
@@ -1685,6 +1695,7 @@ async fn a_submit_token_minted_without_drain_does_not_confirm_a_drain_and_is_spe
             "manifest": manifest,
             "drain": false,
             "plan_token": token,
+            "run_id": run_id,
         }),
     )
     .await;
@@ -1702,7 +1713,7 @@ async fn a_submit_token_minted_without_drain_does_not_confirm_a_drain_and_is_spe
 
 #[tokio::test]
 async fn a_gang_submit_plan_exposes_ranked_safe_command_previews() {
-    let (deck, _) = deck("gang-command-previews");
+    let (deck, _) = deck_with_authority("gang-command-previews");
     let client = connect(deck, ProtocolVersion::LATEST, &[]).await;
     let manifest = r#"
 [manifest]
@@ -1765,6 +1776,21 @@ async fn a_watch_control_identity_refusal_states_the_rule_the_schema_carries() {
     )
     .await;
     assert!(start.contains("16-128"), "{start}");
+    let selector_on_sync = call(
+        &client,
+        "watch_start",
+        serde_json::json!({
+            "control_id": "c123456789abcdef",
+            "kind": "sync",
+            "profile": "p",
+            "run_id": "a".repeat(64),
+        }),
+    )
+    .await;
+    assert!(
+        selector_on_sync.contains("run_id applies only to gang watches"),
+        "{selector_on_sync}"
+    );
 
     let tools = client.list_all_tools().await.unwrap();
     for name in [
