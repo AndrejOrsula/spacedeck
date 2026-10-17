@@ -1007,6 +1007,21 @@ const LIFECYCLE_EVENT_SCHEMA_MARKER: &str = "__spacedeck_lifecycle_event_schema_
 ///
 /// Arguments: control path, nonce, readiness path, controller pid path, ack
 /// path, payload-done path, state path, event path, safe job id, broker pid.
+///
+/// The controller's own process group is read from `/proc`, else from `ps`.
+/// When neither answers, it exits before publishing readiness rather than
+/// assume its pid names the group: it is a background child of the session
+/// leader, so its pid never does, and a group probe against the wrong number
+/// would find the group "empty" while the payload ran. The launch then stays
+/// indeterminate, which keeps the job and its leases.
+///
+/// `sd_has_payload` skips a `/proc` entry whose `stat` it cannot read: that
+/// is a process that exited mid-scan, or one this user may not inspect. Under
+/// a `hidepid` mount the second includes a group member that changed
+/// credentials, so the group can look empty while it runs. Counting such
+/// entries as members would block every completion on those hosts, where
+/// other users' processes are never readable; the limit is disclosed in the
+/// architecture instead.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn controller_script() -> String {
     r#"set -u
@@ -1025,7 +1040,7 @@ SD_GROUP=$(sed 's/.*) //' "/proc/$$/stat" 2>/dev/null | cut -d' ' -f3)
 case "$SD_GROUP" in
   ''|*[!0-9]*)
     SD_GROUP=$(ps -o pgid= -p "$$" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
-    case "$SD_GROUP" in ''|*[!0-9]*) SD_GROUP=$$ ;; esac
+    case "$SD_GROUP" in ''|*[!0-9]*) exit 1 ;; esac
     ;;
 esac
 SD_MAX=512
@@ -2801,14 +2816,11 @@ mod tests {
 
     #[test]
     fn a_host_without_a_usable_id_refuses_supervision() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let tmp = private_tmp("no-id");
         let bin = tmp.join("bin");
         std::fs::create_dir(&bin).unwrap();
         let id = bin.join("id");
-        std::fs::write(&id, "#!/bin/sh\nexit 1\n").unwrap();
-        std::fs::set_permissions(&id, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::install_executable(&id, "#!/bin/sh\nexit 1\n");
         let path = format!(
             "{}:{}",
             bin.display(),
@@ -3212,15 +3224,12 @@ mod tests {
 
     #[test]
     fn fallback_collection_retains_when_python_is_unavailable() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let tmp = private_tmp("fallback-no-python");
         let fallback = write_terminal_fallback(&tmp, "55555555", "no-python", "drained");
         let bin = tmp.join("bin");
         std::fs::create_dir(&bin).unwrap();
         let python = bin.join("python3");
-        std::fs::write(&python, "#!/bin/sh\nexit 127\n").unwrap();
-        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::install_executable(&python, "#!/bin/sh\nexit 127\n");
         let path = format!(
             "{}:{}",
             bin.display(),

@@ -19,12 +19,16 @@ const TOKEN: &str = "correct-horse-battery-staple";
 
 /// A server on a loopback port, over three hosts nobody can reach.
 async fn served() -> (String, tokio::task::JoinHandle<()>) {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let text = r#"
 [hosts."h[1-3]"]
 addr = "h[1-3].example"
 "#;
     let (config, inventory) = Inventory::from_toml(text).unwrap();
-    let dir = std::env::temp_dir().join(format!("spacedeck-ws-{}", std::process::id()));
+    // One plan store per server: the tests run in parallel, and a shared
+    // directory let one test's cleanup delete another's plans.
+    let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("spacedeck-ws-{}-{sequence}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let deck = Spacedeck::new(
         config,

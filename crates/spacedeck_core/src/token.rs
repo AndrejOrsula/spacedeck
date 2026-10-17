@@ -1786,7 +1786,14 @@ pub fn plan_legacy_migration(
     let mut grouped: std::collections::BTreeMap<String, Vec<TokenOwner>> =
         std::collections::BTreeMap::new();
     for claim in claims {
-        let owner = if claim.owner.starts_with(TOKEN_OWNER_FRAME_VERSION) {
+        // A frame is `owner-v1.<len>.<payload>` (see `frame_owner`), so only
+        // the version *followed by its delimiter* marks one; a raw legacy
+        // owner such as `owner-v1legacy` merely shares the letters.
+        let is_frame = claim
+            .owner
+            .strip_prefix(TOKEN_OWNER_FRAME_VERSION)
+            .is_some_and(|rest| rest.starts_with('.'));
+        let owner = if is_frame {
             TokenOwner::from_frame(&claim.owner, claim.fingerprint.as_deref())
         } else {
             TokenOwner::new(&claim.owner, claim.fingerprint.as_deref())
@@ -2229,6 +2236,39 @@ mod tests {
             state_root: None,
             mac: None,
         }
+    }
+
+    #[test]
+    fn a_legacy_owner_that_merely_starts_with_the_frame_version_is_a_raw_owner() {
+        // A frame is `owner-v1.<len>.<payload>`; a legacy display name such as
+        // `owner-v1legacy` shares the version's letters but not its delimiter
+        // and must migrate as a raw owner rather than fail as a broken frame.
+        let authority = TokenAuthority {
+            locator: "authority".to_owned(),
+            machine_id: "machine-a".to_owned(),
+            namespace: "fleet-v1".to_owned(),
+        };
+        let claim = |digest: &str, owner: String| LegacyClaim {
+            authority: "old-a".to_owned(),
+            namespace: "fleet-v1".to_owned(),
+            digest: digest.to_owned(),
+            owner,
+            fingerprint: None,
+        };
+        let claims = [
+            claim("legacy", "owner-v1legacy".to_owned()),
+            claim("framed", frame_owner("client").unwrap()),
+        ];
+        let plan = plan_legacy_migration(authority, &["old-a".to_owned()], &claims, true, true)
+            .expect("a raw legacy owner must migrate");
+        assert_eq!(
+            plan.claims["legacy"],
+            TokenOwner::new("owner-v1legacy", None).unwrap()
+        );
+        assert_eq!(
+            plan.claims["framed"],
+            TokenOwner::new("client", None).unwrap()
+        );
     }
 
     #[test]

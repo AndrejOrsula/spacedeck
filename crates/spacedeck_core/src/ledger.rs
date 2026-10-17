@@ -68,9 +68,7 @@ impl LedgerEntry {
             schema: crate::contract::SCHEMA.to_owned(),
             at_unix_ms: now_unix_ms,
             at: crate::audit::rfc3339_utc(now_unix_ms / 1000),
-            actor: std::env::var("USER")
-                .or_else(|_| std::env::var("LOGNAME"))
-                .unwrap_or_else(|_| "unknown".to_owned()),
+            actor: crate::audit::current_actor(),
             from: crate::audit::local_hostname(),
             manifest: manifest.map(ToOwned::to_owned),
             job_id: outcome.id.to_string(),
@@ -407,10 +405,11 @@ mod tests {
         // bounded wait, so a busy test process can report WouldBlock even
         // though the writer is making progress; retry only that expected
         // contention within a test-wide budget. Other I/O errors and a lock
-        // that never makes progress still fail the test.
+        // that never makes progress still fail the test. The budget covers
+        // all 128 fsynced appends; 10 s expired on a host at load average 50.
         const THREADS: usize = 8;
         const APPENDS_PER_THREAD: u32 = 16;
-        const CONTENTION_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+        const CONTENTION_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
         let dir = std::env::temp_dir().join(format!(
             "spacedeck-ledger-concurrent-{}",
             std::process::id()

@@ -647,6 +647,17 @@ impl Manifest {
             }
         }
 
+        // A gang places every rank at once by its `placement` strategy; the
+        // drain-round tie-break `prefer` names never runs for one, and a key
+        // that is accepted and then ignored reads as honoured.
+        if self.manifest.kind == ManifestKind::Gang && self.manifest.prefer.is_some() {
+            return Err(ManifestError::UnimplementedKey {
+                name: name.clone(),
+                key: "prefer",
+                instead: "gangs choose hosts by placement (spread or pack); prefer breaks ties between matrix jobs only",
+            });
+        }
+
         // `sync_before` and `sync_after` are run by the submit path. This one
         // is not: "after each job" needs a hook inside the drain loop that does
         // not exist, and accepting the key meanwhile would repeat exactly the
@@ -1485,6 +1496,31 @@ command = ["python", "learner.py"]
             matches!(err, ManifestError::GangNotSupported { .. }),
             "{err}"
         );
+    }
+
+    #[test]
+    fn a_gang_preference_is_refused_rather_than_ignored() {
+        // Gang placement never consults `prefer`; accepting it would make a
+        // `prefer = "coolest"` gang look honoured while it packed or spread.
+        let text = r#"
+[manifest]
+name = "rl"
+kind = "gang"
+on = "edge"
+workers = 2
+coord_port = 5555
+prefer = "coolest"
+
+[job]
+command = ["python", "main.py"]
+"#;
+        let err = Manifest::from_toml(text).unwrap().validate().unwrap_err();
+        assert!(
+            matches!(err, ManifestError::UnimplementedKey { key: "prefer", .. }),
+            "{err}"
+        );
+        let plain = text.replace("prefer = \"coolest\"\n", "");
+        Manifest::from_toml(&plain).unwrap().validate().unwrap();
     }
 
     #[test]

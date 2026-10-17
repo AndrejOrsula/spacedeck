@@ -376,6 +376,15 @@ pub struct Prepared {
     pub max_parallel: usize,
     /// The manifest text, as stored for `resume`.
     pub text: String,
+    /// The limits used during preparation, retained for coordinated
+    /// rediscovery.
+    ///
+    /// The run-authority submit re-expands the immutable run snapshot before
+    /// it drains. That expansion and its running cap must be the ones this
+    /// plan was shown under, not the compiled-in defaults: a deployment whose
+    /// configured `[limits]` exceed them would otherwise refuse a valid large
+    /// manifest or silently clamp its cap.
+    pub limits: crate::inventory::Limits,
 }
 
 /// A gang prepared by the same submit seam as a matrix.
@@ -566,6 +575,7 @@ pub fn prepare_submit_with(
         host_sets,
         expression,
         text,
+        limits: limits.clone(),
     })
 }
 
@@ -793,6 +803,12 @@ pub struct CoordinatedResumption {
     pub record: crate::run::RunRecord,
     /// Existing discovery projection used by faces for prior-job summaries.
     pub inner: Resumption,
+    /// The limits this selection expanded and capped the snapshot under.
+    ///
+    /// Resume revalidation re-runs discovery after approval and must reuse
+    /// these rather than the compiled-in defaults, so the approved expansion
+    /// and running cap are the ones that launch.
+    pub limits: crate::inventory::Limits,
 }
 
 /// A selected coordinated run and its immutable manifest snapshot.
@@ -1563,7 +1579,7 @@ where
                     &run.manifest_id,
                     Some(&run_id),
                     Some(matrix.max_parallel),
-                    &crate::inventory::Limits::default(),
+                    &matrix.limits,
                     &resolve,
                     options.concurrency,
                     Some(&matrix.expression),
@@ -1592,6 +1608,7 @@ where
                     expression: resumption.manifest.manifest.on.clone(),
                     max_parallel: resumption.max_parallel,
                     text: String::from_utf8_lossy(prepared.text().as_bytes()).into_owned(),
+                    limits: matrix.limits.clone(),
                 };
                 let created_at_ms = run.created_at_ms;
                 let mut admission = RunMatrixAdmission {
@@ -2704,6 +2721,14 @@ fn token_execution_unknown(
 
 /// Confirms that every acknowledged rank in a partial coordinated retry is
 /// still attributable and live before another rank can be launched.
+///
+/// Acknowledgement is a target fact, not only a durable record. A rank whose
+/// launch succeeded but whose permit CAS then failed (or whose client stopped
+/// first) keeps only a Reserved permit, and the launch path would later
+/// accept its deterministic id as an existing job without asking whether it
+/// still runs. Such ranks are found by probing each Reserved rank's
+/// deterministic id on its pinned target and are reconciled exactly like
+/// recorded ones; an unreadable probe refuses the retry.
 async fn preflight_partial_gang_retry(
     client: &JobClient<'_>,
     hosts: &[Host],
@@ -2717,12 +2742,35 @@ async fn preflight_partial_gang_retry(
         run_id: run_id.clone(),
         detail,
     };
-    let Some(ranks) = partial_gang_acknowledgements(run, submission, admission).map_err(unknown)?
-    else {
+    let recorded = recorded_gang_acknowledgements(run, submission, admission).map_err(unknown)?;
+    // Every acknowledgement durably recorded is a fully recorded idempotent
+    // retry; it launches no new peer and keeps its existing behavior.
+    if recorded.len() == admission.assignments.len() {
         return Ok(());
-    };
-    let peers = pinned_gang_retry_peers(hosts, run, submission, admission, run_id, &ranks)
-        .map_err(unknown)?;
+    }
+    let unrecorded =
+        unrecorded_gang_acknowledgements(client, hosts, run, admission, run_id, &recorded)
+            .await
+            .map_err(unknown)?;
+    let mut ranks = recorded;
+    ranks.extend(unrecorded.iter().copied());
+    // Nothing acknowledged is an initial launch. Otherwise at least one rank
+    // is unrecorded, and the launch path would accept its existing job without
+    // asking whether it still runs, so reconcile every acknowledged rank even
+    // when they cover all assignments (for example a one-rank gang).
+    if ranks.is_empty() {
+        return Ok(());
+    }
+    let peers = pinned_gang_retry_peers(
+        hosts,
+        run,
+        submission,
+        admission,
+        run_id,
+        &ranks,
+        &unrecorded,
+    )
+    .map_err(unknown)?;
     validate_gang_retry_metadata(client, run, run_id, gang_id, &peers)
         .await
         .map_err(unknown)?;
@@ -2738,11 +2786,13 @@ struct AcknowledgedGangPeer<'a> {
     host: &'a Host,
 }
 
-fn partial_gang_acknowledgements(
+/// Ranks whose acknowledgement is durably recorded: a Submitted permit or a
+/// launched submission member.
+fn recorded_gang_acknowledgements(
     run: &crate::run::RunRecord,
     submission: &crate::token::SubmissionRecord,
     admission: &crate::gang::Admission,
-) -> Result<Option<std::collections::BTreeSet<u32>>, String> {
+) -> Result<std::collections::BTreeSet<u32>, String> {
     let expected_world = u32::try_from(admission.assignments.len()).unwrap_or(u32::MAX);
     if admission.world_size != expected_world {
         return Err(format!(
@@ -2789,10 +2839,64 @@ fn partial_gang_acknowledgements(
     {
         return Err(format!("acknowledgement names unknown gang rank {rank}"));
     }
-    if acknowledged.is_empty() || acknowledged.len() == admission.assignments.len() {
-        return Ok(None);
+    Ok(acknowledged)
+}
+
+/// Ranks that hold only a Reserved permit although their deterministic job
+/// exists on the pinned target. Absence means the rank never launched; an
+/// indeterminate or failed probe cannot tell and therefore refuses.
+async fn unrecorded_gang_acknowledgements(
+    client: &JobClient<'_>,
+    hosts: &[Host],
+    run: &crate::run::RunRecord,
+    admission: &crate::gang::Admission,
+    run_id: &crate::run::RunId,
+    recorded: &std::collections::BTreeSet<u32>,
+) -> Result<std::collections::BTreeSet<u32>, String> {
+    let mut unrecorded = std::collections::BTreeSet::new();
+    for assignment in &admission.assignments {
+        if recorded.contains(&assignment.rank) {
+            continue;
+        }
+        let id = format!("gang-rank:{}", assignment.rank);
+        let Some(permit) = run.permits.iter().find(|permit| permit.member_id == id) else {
+            // Gang permits are reserved in one transaction before any launch,
+            // so an unreserved rank cannot have reached its target.
+            continue;
+        };
+        if permit.state != crate::run::RunPermitState::Reserved {
+            continue;
+        }
+        let expected_job = crate::token::stable_job_id(run_id.as_str(), &id, run.created_at_ms);
+        if permit.job_id != expected_job.to_string() || permit.host != assignment.host {
+            return Err(format!(
+                "reserved rank {} does not match its durable job and host pin",
+                assignment.rank
+            ));
+        }
+        let Some(host) = hosts.iter().find(|host| host.name == assignment.host) else {
+            return Err(format!("pinned host {:?} is unavailable", assignment.host));
+        };
+        match client.deterministic_job_state(host, &expected_job).await {
+            Ok(crate::jobs::ExistingJobState::Absent) => {}
+            Ok(crate::jobs::ExistingJobState::Present) => {
+                unrecorded.insert(assignment.rank);
+            }
+            Ok(crate::jobs::ExistingJobState::Indeterminate { reason }) => {
+                return Err(format!(
+                    "cannot establish whether reserved rank {} launched on {:?}: {reason}",
+                    assignment.rank, host.name
+                ));
+            }
+            Err(error) => {
+                return Err(format!(
+                    "cannot probe reserved rank {} on {:?}: {error}",
+                    assignment.rank, host.name
+                ));
+            }
+        }
     }
-    Ok(Some(acknowledged))
+    Ok(unrecorded)
 }
 
 fn pinned_gang_retry_peers<'a>(
@@ -2802,6 +2906,7 @@ fn pinned_gang_retry_peers<'a>(
     admission: &crate::gang::Admission,
     run_id: &crate::run::RunId,
     ranks: &std::collections::BTreeSet<u32>,
+    unrecorded: &std::collections::BTreeSet<u32>,
 ) -> Result<Vec<AcknowledgedGangPeer<'a>>, String> {
     let mut peers = Vec::new();
     for rank in ranks {
@@ -2815,7 +2920,12 @@ fn pinned_gang_retry_peers<'a>(
                 "acknowledged rank {rank} has no retained run permit"
             ));
         };
-        if permit.state != crate::run::RunPermitState::Submitted
+        let expected_state = if unrecorded.contains(rank) {
+            crate::run::RunPermitState::Reserved
+        } else {
+            crate::run::RunPermitState::Submitted
+        };
+        if permit.state != expected_state
             || permit.job_id != expected_job.to_string()
             || permit.host != assignment.host
         {
@@ -3643,6 +3753,7 @@ pub async fn find_coordinated_resumption(
         run_ids: catalog_run_ids,
         record: selected.record,
         inner,
+        limits: limits.clone(),
     })
 }
 
@@ -3710,6 +3821,16 @@ fn validate_run_target_evidence(
     record: &crate::run::RunRecord,
     existing: &[(String, crate::job::JobMeta, JobStatus)],
 ) -> Result<(), ResumeError> {
+    // Each member's stable ID is a digest; computed once per member rather
+    // than once per (record, member) pair, and the first member wins as the
+    // scan's `find` did. Built only when some record belongs to this run.
+    let mut stable_ids = None;
+    let mut permits_by_member = BTreeMap::new();
+    for permit in &record.permits {
+        permits_by_member
+            .entry(permit.member_id.as_str())
+            .or_insert(permit);
+    }
     for (host, meta, _) in existing {
         let Some(run_id) = meta.run_id.as_ref() else {
             continue;
@@ -3717,10 +3838,19 @@ fn validate_run_target_evidence(
         if run_id != &record.run_id {
             continue;
         }
-        let member = record.members.iter().find(|member| {
-            crate::token::stable_job_id(record.run_id.as_str(), &member.id, record.created_at_ms)
-                == meta.job_id
+        let stable_ids = stable_ids.get_or_insert_with(|| {
+            let mut ids = BTreeMap::new();
+            for member in &record.members {
+                ids.entry(crate::token::stable_job_id(
+                    record.run_id.as_str(),
+                    &member.id,
+                    record.created_at_ms,
+                ))
+                .or_insert(member);
+            }
+            ids
         });
+        let member = stable_ids.get(&meta.job_id);
         let Some(member) = member else {
             return Err(ResumeError::Stored {
                 host: host.clone(),
@@ -3731,11 +3861,7 @@ fn validate_run_target_evidence(
                 ),
             });
         };
-        let Some(permit) = record
-            .permits
-            .iter()
-            .find(|permit| permit.member_id == member.id)
-        else {
+        let Some(permit) = permits_by_member.get(member.id.as_str()) else {
             return Err(ResumeError::Stored {
                 host: host.clone(),
                 detail: format!(
@@ -3754,15 +3880,16 @@ fn validate_run_target_evidence(
             });
         }
     }
+    let attributable: std::collections::BTreeSet<(&str, &str)> = existing
+        .iter()
+        .map(|(host, meta, _)| (host.as_str(), meta.job_id.as_str()))
+        .collect();
     for permit in record
         .permits
         .iter()
         .filter(|permit| permit.state == crate::run::RunPermitState::Submitted)
     {
-        if !existing
-            .iter()
-            .any(|(host, meta, _)| host == &permit.host && meta.job_id.to_string() == permit.job_id)
-        {
+        if !attributable.contains(&(permit.host.as_str(), permit.job_id.as_str())) {
             return Err(ResumeError::Stored {
                 host: permit.host.clone(),
                 detail: format!(
@@ -3870,6 +3997,7 @@ pub async fn resume_coordinated_manifest(
         expression: resumption.manifest.manifest.on.clone(),
         max_parallel: resumption.max_parallel,
         text: String::new(),
+        limits: coordinated.limits.clone(),
     };
     let mut run_options = options.clone();
     run_options.run_id = Some(coordinated.run_id.clone());
@@ -4011,7 +4139,7 @@ async fn revalidate_coordinated_selection(
         &coordinated.record.manifest_id,
         coordinated.requested_run_id.as_ref(),
         Some(caller_cap),
-        &crate::inventory::Limits::default(),
+        &coordinated.limits,
         &resolve,
         options.concurrency,
         Some(&coordinated.inner.manifest.manifest.on),
@@ -4314,6 +4442,9 @@ pub async fn resume_manifest(
             expression: resumption.manifest.manifest.on.clone(),
             max_parallel: resumption.max_parallel,
             text: String::new(),
+            // Unreachable legacy path: a bare `Resumption` carries no limits,
+            // and this block never reaches a drain or a rediscovery.
+            limits: crate::inventory::Limits::default(),
         };
         // Capture passthrough values once for the whole recovery operation. The
         // same snapshot determines the retry identity and every job request; a
@@ -4411,6 +4542,17 @@ pub trait DrainObserver: Send + Sync {
     fn finished(&self, _outcome: &JobOutcome) {}
     /// A matrix point could not be placed on this round.
     fn waiting(&self, _index: usize, _reason: &str) {}
+    /// A job this drain observed as `lost` kept its leases, because the
+    /// reclaim that should have freed them failed.
+    ///
+    /// Non-fatal by design: the job is still reported with the status the
+    /// target gave it and the drain carries on with the rest of the fleet. But
+    /// it is not nothing — the host keeps those slots held until a later
+    /// reclaim succeeds, which is exactly the slow capacity leak reclaim
+    /// exists to close — so it is reported here rather than dropped. Nothing
+    /// in a serialized drain report changes; a face that wants to show it
+    /// overrides this, and [`Recorder`] also routes it to its warning sink.
+    fn reclaim_failed(&self, _outcome: &JobOutcome, _error: &JobClientError) {}
 }
 
 /// The observer every face needs underneath its own: the ledger line and the
@@ -4481,10 +4623,12 @@ impl<'a> Recorder<'a> {
         self
     }
 
-    /// Where to report a ledger write or a hook that failed.
+    /// Where to report a ledger write, a hook, or a lost-job reclaim that
+    /// failed.
     ///
-    /// Absent, both are silent: a cockpit has no stderr to print to, and
-    /// neither failure is worth ending a drain over.
+    /// Absent, all three are silent here (the inner observer still hears about
+    /// a failed reclaim): a cockpit has no stderr to print to, and none of
+    /// them is worth ending a drain over.
     #[must_use]
     pub fn reporting_to(mut self, warn: &'a (dyn Fn(&str) + Send + Sync)) -> Self {
         self.warn = Some(warn);
@@ -4518,6 +4662,18 @@ impl DrainObserver for Recorder<'_> {
         if let Some(inner) = self.inner {
             inner.waiting(index, reason);
         }
+    }
+
+    fn reclaim_failed(&self, outcome: &JobOutcome, error: &JobClientError) {
+        if let Some(inner) = self.inner {
+            inner.reclaim_failed(outcome, error);
+        }
+        // Every time, not once like the hook: each line names a different
+        // job whose slots are still held, which is the thing to go and fix.
+        self.report(&format!(
+            "could not reclaim the leases of lost job {} on {}: {error}",
+            outcome.id, outcome.host
+        ));
     }
 
     fn finished(&self, outcome: &JobOutcome) {
@@ -4560,7 +4716,7 @@ impl DrainObserver for SilentObserver {}
 /// The moving parts of one drain, kept together so the round functions can be
 /// read on their own.
 struct DrainState<'a> {
-    queue: Vec<&'a PlannedJob>,
+    queue: std::collections::VecDeque<&'a PlannedJob>,
     in_flight: BTreeMap<JobId, JobOutcome>,
     earlier: BTreeMap<(String, JobId), EarlierJob>,
     terminal_holds: BTreeMap<JobId, JobOutcome>,
@@ -4617,14 +4773,26 @@ fn resumption_prior_jobs(
     resumption: &Resumption,
     coordinated_run: Option<&crate::run::RunRecord>,
 ) -> Vec<EarlierJob> {
+    // Keyed once rather than formatted twice per (existing, planned) pair;
+    // the first planned job with a key wins, as the scan's `find` did.
+    let mut planned_by_axes = BTreeMap::new();
+    for job in &resumption.planned {
+        planned_by_axes.entry(axes_key(&job.axes)).or_insert(job);
+    }
+    let unreleased: std::collections::BTreeSet<&str> = coordinated_run
+        .map(|run| {
+            run.permits
+                .iter()
+                .filter(|permit| permit.state != crate::run::RunPermitState::Released)
+                .map(|permit| permit.job_id.as_str())
+                .collect()
+        })
+        .unwrap_or_default();
     resumption
         .existing
         .iter()
         .map(|(host, meta, status)| {
-            let planned = resumption
-                .planned
-                .iter()
-                .find(|job| axes_key(&job.axes) == axes_key(&meta.axes));
+            let planned = planned_by_axes.get(&axes_key(&meta.axes)).copied();
             EarlierJob {
                 outcome: JobOutcome {
                     index: planned.map_or(usize::MAX, |job| job.index),
@@ -4641,12 +4809,7 @@ fn resumption_prior_jobs(
                 liveness_uncertain: resumption
                     .liveness_errors
                     .contains_key(&(host.clone(), meta.job_id.clone()))
-                    || coordinated_run.is_some_and(|run| {
-                        run.permits.iter().any(|permit| {
-                            permit.job_id == meta.job_id.as_str()
-                                && permit.state != crate::run::RunPermitState::Released
-                        })
-                    }),
+                    || unreleased.contains(meta.job_id.as_str()),
             }
         })
         .collect()
@@ -5104,6 +5267,7 @@ impl MatrixAdmission for RunMatrixAdmission<'_, '_, '_> {
         let job_id = job_id.to_owned();
         let host = host.to_owned();
         Box::pin(async move {
+            let mut refreshed_after_full = false;
             for _ in 0..5 {
                 let expected = self.record.clone();
                 let mut next = expected.clone();
@@ -5114,7 +5278,40 @@ impl MatrixAdmission for RunMatrixAdmission<'_, '_, '_> {
                         message: error.to_string(),
                     })?;
                 match reservation {
-                    crate::run::RunReserveResult::Full { .. } => return Ok(false),
+                    crate::run::RunReserveResult::Full { .. } => {
+                        // `Full` is computed from this client's snapshot, and
+                        // only a CAS conflict used to refresh it. A refusal
+                        // never writes, so a snapshot taken while a concurrent
+                        // client held the cap stayed full for the rest of the
+                        // drain: the loser never saw the winner release its
+                        // permits or reserve this very member, and only the
+                        // barren give-up ended it, reporting the member as
+                        // never having had room. Reread the authoritative
+                        // record once per admission so independent clients
+                        // converge on the winning reservation. An unreadable
+                        // sidecar keeps the safe answer, full, and the next
+                        // round asks again.
+                        if refreshed_after_full {
+                            return Ok(false);
+                        }
+                        refreshed_after_full = true;
+                        match self
+                            .client
+                            .read_run_with_authority(
+                                Some(self.authority),
+                                self.inventory,
+                                &expected.manifest_id,
+                                &expected.run_id,
+                            )
+                            .await
+                        {
+                            Ok(fresh) => {
+                                *self.record = fresh.record;
+                                continue;
+                            }
+                            Err(_) => return Ok(false),
+                        }
+                    }
                     crate::run::RunReserveResult::Conflict => {
                         return Err(JobClientError::RunSidecarProtocol {
                             host: self.authority.locator.clone(),
@@ -5840,7 +6037,7 @@ async fn place_round(
             Err(error) => {
                 // A template failure is permanent for this job, so it leaves
                 // the queue instead of being retried every round.
-                state.queue.remove(0);
+                state.queue.pop_front();
                 state.report.unplaced.push((job.index, error.to_string()));
                 continue;
             }
@@ -5903,7 +6100,7 @@ async fn place_round(
                     };
                     return (placed, seen, true, Some(error));
                 }
-                state.queue.remove(0);
+                state.queue.pop_front();
                 state.placements += 1;
                 placed += 1;
                 if let Some(slot) = room.iter_mut().find(|c| c.host.name == host_name) {
@@ -5940,7 +6137,7 @@ async fn place_round(
                 }
             }
             Err(error) => {
-                state.queue.remove(0);
+                state.queue.pop_front();
                 state.report.unplaced.push((job.index, error.to_string()));
             }
         }
@@ -6067,8 +6264,12 @@ async fn observe_round(
             let status = observation.reconcile(&poll.boot_id);
             if prior && let Some(earlier) = state.earlier.get_mut(&key) {
                 let update = earlier.update_observation(Some((status.clone(), false)));
-                if status == JobStatus::Lost {
-                    let _ = client.reclaim_lost(host, &observation.id).await;
+                // A failed reclaim is reported, never fatal and never dropped:
+                // the host keeps those slots until a later reclaim succeeds.
+                if status == JobStatus::Lost
+                    && let Err(error) = client.reclaim_lost(host, &observation.id).await
+                {
+                    observer.reclaim_failed(&earlier.outcome, &error);
                 }
                 if update.released {
                     finished += 1;
@@ -6083,8 +6284,10 @@ async fn observe_round(
                     && let Some(done) = done
                 {
                     state.in_flight.remove(&observation.id);
-                    if status == JobStatus::Lost {
-                        let _ = client.reclaim_lost(host, &observation.id).await;
+                    if status == JobStatus::Lost
+                        && let Err(error) = client.reclaim_lost(host, &observation.id).await
+                    {
+                        observer.reclaim_failed(&done, &error);
                     }
                     if status.holds_slots() {
                         state
@@ -6121,11 +6324,17 @@ async fn sample_room(
     let fresh = sampler
         .sample(client.transport(), hosts, room.len().max(1))
         .await;
+    // Indexed once, so the room costs O(hosts log hosts) rather than a scan of
+    // every sample per candidate; the first sample of a host wins, as `find`
+    // chose it.
+    let mut by_host = BTreeMap::new();
+    for sample in &fresh {
+        by_host.entry(sample.host.as_str()).or_insert(sample);
+    }
     for candidate in room {
-        candidate.sample = fresh
-            .iter()
-            .find(|s| s.host == candidate.host.name)
-            .cloned();
+        candidate.sample = by_host
+            .get(candidate.host.name.as_str())
+            .map(|sample| (*sample).clone());
     }
 }
 
@@ -6454,7 +6663,7 @@ mod tests {
             earlier_job(JobStatus::Running, false).outcome,
         );
         let state = DrainState {
-            queue: Vec::new(),
+            queue: std::collections::VecDeque::new(),
             in_flight,
             earlier: BTreeMap::from([(earlier_key, earlier)]),
             terminal_holds: BTreeMap::from([(own_terminal.id.clone(), own_terminal)]),
@@ -7044,6 +7253,214 @@ seed = ["running", "queued"]
         assert_eq!(transport.reclaims.load(Ordering::Relaxed), 0);
     }
 
+    /// A local job client whose polls report every job `lost` and whose lease
+    /// reclaim never reaches the target: the shape of a host that answered the
+    /// poll and then dropped the connection before the reclaim.
+    #[cfg(target_os = "linux")]
+    struct LostWithFailingReclaim {
+        inner: crate::transport::LocalTransport,
+        reclaims: std::sync::atomic::AtomicUsize,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl crate::transport::Transport for LostWithFailingReclaim {
+        fn exec<'a>(
+            &'a self,
+            host: &'a Host,
+            command: &'a str,
+            stdin: Option<&'a [u8]>,
+        ) -> crate::transport::BoxFuture<
+            'a,
+            Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
+        > {
+            Box::pin(async move {
+                use base64::Engine as _;
+
+                let script = command
+                    .split_whitespace()
+                    .find_map(|word| word.strip_prefix("SPACEDECK_SCRIPT_B64="))
+                    .and_then(|encoded| {
+                        base64::engine::general_purpose::STANDARD
+                            .decode(encoded)
+                            .ok()
+                    })
+                    .and_then(|bytes| String::from_utf8(bytes).ok())
+                    .unwrap_or_default();
+                if script.contains("SD_TOMB=") {
+                    self.reclaims
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return Err(crate::transport::TransportError::ExecFailed {
+                        host: host.name.clone(),
+                        message: "injected reclaim failure".to_owned(),
+                    });
+                }
+                let mut outcome = self.inner.exec(host, command, stdin).await?;
+                if script.contains("SD_ANY_UNKNOWN=no") {
+                    let mut stdout = String::new();
+                    for line in outcome.stdout.lines() {
+                        if let Some(row) = line.strip_prefix("job\t") {
+                            let mut fields: Vec<&str> = row.split('\t').collect();
+                            if matches!(fields.len(), 10 | 11) {
+                                // An attributable, terminal `lost`: dead group,
+                                // dead supervisor, no liveness diagnostic.
+                                fields[1] = "lost";
+                                fields[3] = "no,no";
+                                fields[9] = "liveness=ok";
+                                stdout.push_str("job\t");
+                                stdout.push_str(&fields.join("\t"));
+                                stdout.push('\n');
+                                continue;
+                            }
+                        }
+                        stdout.push_str(line);
+                        stdout.push('\n');
+                    }
+                    outcome.stdout = stdout;
+                }
+                Ok(outcome)
+            })
+        }
+    }
+
+    /// A reclaim that fails must reach the observer — and through the
+    /// recorder, the face's warning sink — rather than vanish into `let _`,
+    /// and must not abort the drain or change the job's reported outcome.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the drain, real-payload settling, cleanup, and observer assertions stay in order"
+    )]
+    async fn a_failed_lost_job_reclaim_is_reported_and_the_drain_continues() {
+        use std::sync::atomic::Ordering;
+
+        #[derive(Default)]
+        struct Events {
+            finished: std::sync::Mutex<Vec<JobOutcome>>,
+            reclaim_failures: std::sync::Mutex<Vec<(JobOutcome, String)>>,
+        }
+        impl DrainObserver for Events {
+            fn finished(&self, outcome: &JobOutcome) {
+                self.finished.lock().unwrap().push(outcome.clone());
+            }
+            fn reclaim_failed(&self, outcome: &JobOutcome, error: &JobClientError) {
+                self.reclaim_failures
+                    .lock()
+                    .unwrap()
+                    .push((outcome.clone(), error.to_string()));
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "spacedeck-failed-reclaim-{}-{}",
+            std::process::id(),
+            JobId::mint().as_str()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let mut target = host("failed-reclaim", &[], 1);
+        target.state_root = Some(root.to_string_lossy().into_owned());
+        let transport = LostWithFailingReclaim {
+            inner: crate::transport::LocalTransport::new(),
+            reclaims: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let client = JobClient::new(&transport);
+        let manifest = Manifest::from_toml(
+            r#"
+[manifest]
+name = "failed-reclaim"
+on = "failed-reclaim"
+
+[job]
+command = ["true"]
+"#,
+        )
+        .unwrap();
+        let planned = manifest.expand(256).unwrap();
+        let options = DrainOptions {
+            max_parallel: 1,
+            poll_interval: std::time::Duration::from_millis(5),
+            capacity_refresh_interval: std::time::Duration::from_millis(5),
+            log_cap_bytes: 0,
+            ..DrainOptions::default()
+        };
+        let events = Events::default();
+        let warnings = std::sync::Mutex::new(Vec::<String>::new());
+        let warn = |message: &str| warnings.lock().unwrap().push(message.to_owned());
+        let recorder = Recorder::for_manifest("failed-reclaim")
+            .with_inner(&events)
+            .reporting_to(&warn);
+        let report = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            drain_with_clock(
+                &client,
+                std::slice::from_ref(&target),
+                &manifest,
+                &planned,
+                &options,
+                &recorder,
+                &std::time::Instant::now,
+            ),
+        )
+        .await
+        .expect("a failed reclaim must not wedge the drain")
+        .expect("a failed reclaim must not abort the drain");
+
+        // The real payload is `true`; let its supervisor finish before the
+        // state root goes, observed without the lying transport.
+        let id = report.finished[0].id.clone();
+        let real_client = JobClient::with_contexts(&transport.inner, client.contexts());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let settled = real_client
+                .poll_scoped(
+                    &target,
+                    std::slice::from_ref(&id),
+                    crate::launch::PollScope::All,
+                )
+                .await
+                .is_ok_and(|poll| {
+                    poll.jobs.iter().any(|job| {
+                        job.id == id
+                            && job.status.is_terminal()
+                            && !job.group_alive
+                            && !job.supervisor_alive
+                    })
+                });
+            if settled {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "payload did not settle"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(report.finished.len(), 1, "{report:?}");
+        assert_eq!(report.finished[0].status, JobStatus::Lost);
+        assert!(report.running.is_empty(), "{report:?}");
+        assert!(report.unplaced.is_empty(), "{report:?}");
+        assert_eq!(events.finished.lock().unwrap().len(), 1);
+        assert!(transport.reclaims.load(Ordering::Relaxed) >= 1);
+        let failures = events.reclaim_failures.lock().unwrap();
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert_eq!(failures[0].0.id, id);
+        assert_eq!(failures[0].0.status, JobStatus::Lost);
+        assert!(
+            failures[0].1.contains("injected reclaim failure"),
+            "{failures:?}"
+        );
+        let warnings = warnings.lock().unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("could not reclaim")
+                && warnings[0].contains(id.as_str())
+                && warnings[0].contains("injected reclaim failure"),
+            "{warnings:?}"
+        );
+    }
+
     #[cfg(all(feature = "system", target_os = "linux"))]
     #[tokio::test]
     #[allow(
@@ -7557,7 +7974,7 @@ command = ["sh", "-c", "if [ \"{seed}\" = own ]; then : > __OWN_STARTED__; while
         };
         let queued = job(1, &[]);
         let mut state = DrainState {
-            queue: vec![&queued],
+            queue: std::collections::VecDeque::from([&queued]),
             in_flight: BTreeMap::from([(owned_id, owned)]),
             earlier: BTreeMap::from([((target.name.clone(), earlier_id), earlier)]),
             terminal_holds: BTreeMap::new(),
@@ -8001,6 +8418,7 @@ command = ["true"]
             expression: "@all".to_owned(),
             max_parallel: 1,
             text: String::new(),
+            limits: crate::inventory::Limits::default(),
         };
         let (remaining, unplaced) =
             narrow_matrix_retry(&record, &prepared, prepared.planned.clone()).unwrap();
@@ -8107,6 +8525,238 @@ command = ["true"]
             .unwrap();
     }
 
+    /// The real local host transport, counting run-sidecar CAS commands.
+    #[cfg(all(feature = "system", target_os = "linux"))]
+    ///
+    /// When armed, the next CAS first finds its sidecar one revision ahead of
+    /// what the caller read, exactly as if another writer had won the flock.
+    struct CountRunCas {
+        inner: crate::local::HostTransport,
+        cas: std::sync::atomic::AtomicUsize,
+        conflict_once: std::sync::Mutex<Option<std::path::PathBuf>>,
+    }
+
+    #[cfg(all(feature = "system", target_os = "linux"))]
+    impl crate::transport::Transport for CountRunCas {
+        fn approval_identity(
+            &self,
+            host: &Host,
+        ) -> Result<serde_json::Value, crate::transport::TransportError> {
+            self.inner.approval_identity(host)
+        }
+
+        fn wire_command_for<'a>(
+            &'a self,
+            host: &'a Host,
+            wire: &'a crate::render::WireCommand,
+        ) -> crate::transport::BoxFuture<
+            'a,
+            Result<crate::render::WireCommand, crate::transport::TransportError>,
+        > {
+            self.inner.wire_command_for(host, wire)
+        }
+
+        fn exec<'a>(
+            &'a self,
+            host: &'a Host,
+            command: &'a str,
+            stdin: Option<&'a [u8]>,
+        ) -> crate::transport::BoxFuture<
+            'a,
+            Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
+        > {
+            if FailProgressAfterTargetAck::is_run_cas(command) {
+                self.cas.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if let Some(path) = self.conflict_once.lock().unwrap().take() {
+                    let mut competing =
+                        crate::run::RunRecord::decode(&std::fs::read(&path).unwrap()).unwrap();
+                    competing.revision += 1;
+                    std::fs::write(&path, competing.encode().unwrap()).unwrap();
+                }
+            }
+            self.inner.exec(host, command, stdin)
+        }
+    }
+
+    /// Coordinated prune releases every quiescent held permit of one run in a
+    /// single sidecar CAS — one revision, one target round trip — rather than
+    /// one CAS per member, and still prunes exactly those members.
+    #[cfg(all(feature = "system", target_os = "linux"))]
+    #[tokio::test]
+    async fn coordinated_prune_releases_one_run_s_members_in_one_cas() {
+        assert_prune_releases_run_members_together(false).await;
+    }
+
+    /// A competing writer between read and CAS costs one more CAS for the
+    /// whole run, restaged from a reread record and one batched re-poll.
+    #[cfg(all(feature = "system", target_os = "linux"))]
+    #[tokio::test]
+    async fn coordinated_prune_retries_a_conflicted_run_release_as_one_cas() {
+        assert_prune_releases_run_members_together(true).await;
+    }
+
+    /// Every regular file under `root`, symlinks not followed.
+    #[cfg(all(feature = "system", target_os = "linux"))]
+    fn walk_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut files = Vec::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(directory) = pending.pop() {
+            for entry in std::fs::read_dir(&directory).unwrap() {
+                let entry = entry.unwrap();
+                let kind = entry.file_type().unwrap();
+                if kind.is_dir() {
+                    pending.push(entry.path());
+                } else if kind.is_file() {
+                    files.push(entry.path());
+                }
+            }
+        }
+        files
+    }
+
+    #[cfg(all(feature = "system", target_os = "linux"))]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "submit, quiescence, aging, counted prune, and sidecar assertions stay in order"
+    )]
+    async fn assert_prune_releases_run_members_together(inject_conflict: bool) {
+        use std::sync::atomic::Ordering;
+
+        let root = std::env::temp_dir().join(format!(
+            "spacedeck-prune-one-cas-{}-{}",
+            std::process::id(),
+            JobId::mint().as_str()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut target = host("authority", &[], 3);
+        target.local = true;
+        target.state_root = Some(root.to_string_lossy().into_owned());
+        let inventory = vec![target.clone()];
+        let machine_id = std::fs::read_to_string("/etc/machine-id")
+            .unwrap()
+            .trim()
+            .to_owned();
+        let authority =
+            crate::token::TokenAuthority::new("authority", machine_id, "prune-one-cas").unwrap();
+        let transport = CountRunCas {
+            inner: crate::local::HostTransport::from_ssh(crate::ssh::SshTransport::new(
+                crate::ssh::SshConfigFile::default(),
+                "fixture-user".to_owned(),
+            )),
+            cas: std::sync::atomic::AtomicUsize::new(0),
+            conflict_once: std::sync::Mutex::new(None),
+        };
+        let client = crate::jobs::JobClient::new(&transport);
+        let manifest_text = r#"
+[manifest]
+name = "prune-one-cas"
+on = "authority"
+
+[job]
+command = ["true"]
+
+[matrix]
+seed = ["zero", "one", "two"]
+"#;
+        let prepared = prepare_submit(
+            manifest_text,
+            None,
+            Some(3),
+            &crate::inventory::Limits::default(),
+            &|_| Ok(inventory.clone()),
+        )
+        .unwrap();
+        let options = SubmitOptions {
+            token: Some("prune-one-cas-token".to_owned()),
+            drain_to_completion: false,
+            concurrency: 3,
+            ..SubmitOptions::default()
+        };
+        let submitted = submit_prepared_with_run_authority(
+            &client,
+            &PreparedSubmission::Matrix(prepared),
+            &options,
+            &authority,
+            &inventory,
+            &SilentObserver,
+        )
+        .await
+        .unwrap();
+        let run_id = submitted.run_id;
+        let before = select_coordinated_run(
+            &client,
+            &authority,
+            &inventory,
+            "prune-one-cas",
+            Some(&run_id),
+        )
+        .await
+        .unwrap()
+        .record;
+        assert_eq!(before.permits.len(), 3, "{before:?}");
+        assert!(
+            before
+                .permits
+                .iter()
+                .all(|permit| permit.state == crate::run::RunPermitState::Submitted),
+            "every member must still hold its permit before the prune: {before:?}"
+        );
+        let state_root =
+            std::path::PathBuf::from(client.context(&target).await.unwrap().state_root.path());
+        let ids: Vec<JobId> = before
+            .permits
+            .iter()
+            .map(|permit| JobId::parse(&permit.job_id).unwrap())
+            .collect();
+        for id in &ids {
+            await_quiescent_job(&client, &target, id).await;
+            backdate_ended(&state_root, id);
+        }
+
+        transport.cas.store(0, Ordering::Relaxed);
+        if inject_conflict {
+            let sidecars: Vec<_> = walk_files(&root)
+                .into_iter()
+                .filter(|path| path.file_name().is_some_and(|name| name == "run.json"))
+                .collect();
+            assert_eq!(sidecars.len(), 1, "{sidecars:?}");
+            *transport.conflict_once.lock().unwrap() = sidecars.into_iter().next();
+        }
+        let pruned = client
+            .prune_with_run_authority(&target, 1, Some(&authority), &inventory)
+            .await
+            .unwrap();
+        let cas = transport.cas.load(Ordering::Relaxed);
+        let after = client
+            .read_run_with_authority(Some(&authority), &inventory, "prune-one-cas", &run_id)
+            .await
+            .unwrap()
+            .record;
+        let remaining: Vec<_> = ids
+            .iter()
+            .filter(|id| state_root.join("jobs").join(id.as_str()).exists())
+            .collect();
+        std::fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(pruned, 3);
+        assert!(remaining.is_empty(), "{remaining:?}");
+        let rounds = if inject_conflict { 2 } else { 1 };
+        assert_eq!(cas, rounds, "one run's members must be released in one CAS");
+        assert!(transport.conflict_once.lock().unwrap().is_none());
+        assert_eq!(after.revision, before.revision + rounds as u64);
+        assert_eq!(after.permits.len(), before.permits.len());
+        for (prior, permit) in before.permits.iter().zip(&after.permits) {
+            assert_eq!(permit.member_id, prior.member_id);
+            assert_eq!(permit.job_id, prior.job_id);
+            assert_eq!(permit.host, prior.host);
+            assert_eq!(permit.state, crate::run::RunPermitState::Released);
+        }
+    }
+
     #[cfg(all(feature = "system", target_os = "linux"))]
     #[derive(Clone, Copy)]
     enum AckProgressFault {
@@ -8122,6 +8772,9 @@ command = ["true"]
         acknowledged: std::sync::atomic::AtomicBool,
         acknowledgements: std::sync::atomic::AtomicUsize,
         injected_failures: std::sync::atomic::AtomicUsize,
+        /// Total injections allowed, so a later retry can observe the
+        /// authority without another fault.
+        injection_limit: usize,
     }
 
     #[cfg(all(feature = "system", target_os = "linux"))]
@@ -8145,7 +8798,12 @@ command = ["true"]
         }
 
         fn should_fail(&self, command: &str, stdin: Option<&[u8]>) -> bool {
-            if !self.acknowledged.load(std::sync::atomic::Ordering::Acquire) {
+            if !self.acknowledged.load(std::sync::atomic::Ordering::Acquire)
+                || self
+                    .injected_failures
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    >= self.injection_limit
+            {
                 return false;
             }
             match self.fault {
@@ -8285,6 +8943,7 @@ command = ["true"]
             acknowledged: std::sync::atomic::AtomicBool::new(false),
             acknowledgements: AtomicUsize::new(0),
             injected_failures: AtomicUsize::new(0),
+            injection_limit: 1,
         };
         let client = JobClient::new(&transport);
         let command = match kind {
@@ -8451,6 +9110,264 @@ command = ["true"]
             crate::run::RunPermitState::Submitted,
         )
         .await;
+    }
+
+    #[cfg(all(feature = "system", target_os = "linux"))]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum UnrecordedRankState {
+        Terminal,
+        Live,
+    }
+
+    #[cfg(all(feature = "system", target_os = "linux"))]
+    async fn await_live_job(client: &JobClient<'_>, target: &Host, id: &JobId) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let poll = client
+                .poll_scoped(
+                    target,
+                    std::slice::from_ref(id),
+                    crate::launch::PollScope::All,
+                )
+                .await
+                .unwrap();
+            if poll.jobs.iter().any(|observation| {
+                observation.id == *id
+                    && observation.status == JobStatus::Running
+                    && observation.group_alive
+                    && observation.liveness_error.is_none()
+            }) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "job {id} did not become affirmatively live"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// A rank whose target launch succeeded but whose permit CAS failed keeps
+    /// only a Reserved permit. A same-token retry must reconcile that rank's
+    /// deterministic job like a recorded acknowledgement before launching any
+    /// missing peer: a terminal rank refuses, a live one may continue. With
+    /// `workers = 1` the unrecorded rank alone covers every assignment, so no
+    /// peer remains to launch and the preflight must still reconcile it.
+    #[cfg(all(feature = "system", target_os = "linux"))]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "exercise the lost acknowledgement, retry preflight, exact permits and cleanup together"
+    )]
+    async fn assert_unrecorded_gang_rank_retry(state: UnrecordedRankState, workers: usize) {
+        struct Quiet;
+        impl DrainObserver for Quiet {}
+
+        let suffix = format!(
+            "{}-{}-{}",
+            std::process::id(),
+            crate::ring::now_unix_ms(),
+            JobId::mint().as_str()
+        );
+        let manifest_id = format!("unrecorded-gang-{suffix}");
+        let root = std::env::temp_dir().join(format!("spacedeck-{manifest_id}"));
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(0o700);
+            builder.create(&root).unwrap();
+        }
+        let mut target = host(&manifest_id, &[], u32::try_from(workers).unwrap());
+        target.local = true;
+        target.peer_addr = Some("127.0.0.1".to_owned());
+        target.state_root = Some(root.to_string_lossy().into_owned());
+        let inventory = vec![target.clone()];
+        let machine_id = std::fs::read_to_string("/etc/machine-id")
+            .unwrap()
+            .trim()
+            .to_owned();
+        let authority = crate::token::TokenAuthority::new(
+            &target.name,
+            machine_id,
+            format!("unrecorded-gang-{suffix}"),
+        )
+        .unwrap();
+        let transport = FailProgressAfterTargetAck {
+            inner: crate::local::HostTransport::from_ssh(crate::ssh::SshTransport::new(
+                crate::ssh::SshConfigFile::default(),
+                "fixture-user".to_owned(),
+            )),
+            target_name: target.name.clone(),
+            fault: AckProgressFault::RunSidecarCas,
+            acknowledged: std::sync::atomic::AtomicBool::new(false),
+            acknowledgements: std::sync::atomic::AtomicUsize::new(0),
+            injected_failures: std::sync::atomic::AtomicUsize::new(0),
+            injection_limit: 1,
+        };
+        let client = JobClient::new(&transport);
+        let command = match state {
+            UnrecordedRankState::Terminal => "[\"true\"]",
+            UnrecordedRankState::Live => "[\"sleep\", \"30\"]",
+        };
+        let text = format!(
+            "[manifest]\nname = {manifest_id:?}\nkind = \"gang\"\non = {:?}\nworkers = {workers}\nmin_workers = {workers}\non_worker_exit = \"ignore\"\n\n[job]\ncommand = {command}\nslots_per_job = 1\n",
+            target.name
+        );
+        let prepared = prepare_submission(
+            &text,
+            None,
+            Some(workers),
+            &crate::inventory::Limits::default(),
+            &|_| Ok(inventory.clone()),
+        )
+        .unwrap();
+        let options = SubmitOptions {
+            token: Some(format!("token-{suffix}")),
+            drain_to_completion: false,
+            concurrency: 1,
+            ..SubmitOptions::default()
+        };
+        let expected_run_id = submission_run_id(&prepared, &options).unwrap();
+        let first = submit_prepared_with_run_authority(
+            &client, &prepared, &options, &authority, &inventory, &Quiet,
+        )
+        .await
+        .expect_err("the injected permit CAS failure must fail the first attempt");
+        assert!(
+            matches!(
+                &first,
+                SubmitError::Client(crate::jobs::JobClientError::AcknowledgedRunProgress {
+                    member_id,
+                    ..
+                }) if member_id == "gang-rank:0"
+            ),
+            "rank zero's lost acknowledgement must keep its target evidence: {first}"
+        );
+        let before = select_coordinated_run(
+            &client,
+            &authority,
+            &inventory,
+            &manifest_id,
+            Some(&expected_run_id),
+        )
+        .await
+        .unwrap();
+        let rank_zero = before
+            .record
+            .permits
+            .iter()
+            .find(|permit| permit.member_id == "gang-rank:0")
+            .expect("rank zero permit must be retained");
+        assert_eq!(rank_zero.state, crate::run::RunPermitState::Reserved);
+        let rank_zero_job = JobId::parse(&rank_zero.job_id).unwrap();
+        match state {
+            UnrecordedRankState::Terminal => {
+                await_quiescent_job(&client, &target, &rank_zero_job).await;
+            }
+            UnrecordedRankState::Live => await_live_job(&client, &target, &rank_zero_job).await,
+        }
+
+        let retry = submit_prepared_with_run_authority(
+            &client, &prepared, &options, &authority, &inventory, &Quiet,
+        )
+        .await;
+        let mut on_target = client
+            .poll_scoped(&target, &[], crate::launch::PollScope::All)
+            .await
+            .unwrap()
+            .jobs
+            .into_iter()
+            .map(|observation| observation.id)
+            .collect::<Vec<_>>();
+        on_target.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+        on_target.dedup();
+        let after = select_coordinated_run(
+            &client,
+            &authority,
+            &inventory,
+            &manifest_id,
+            Some(&expected_run_id),
+        )
+        .await
+        .unwrap();
+        // Quiesce every owned job before asserting so a failed expectation
+        // still removes the private fixture root.
+        for id in &on_target {
+            let _ = client.cancel(&target, id, 1).await;
+            await_quiescent_job(&client, &target, id).await;
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(!root.exists(), "owned fixture root remained after cleanup");
+
+        match state {
+            UnrecordedRankState::Terminal => {
+                assert!(
+                    matches!(
+                        &retry,
+                        Err(SubmitError::RunProgressUnknown { run_id, .. })
+                            if *run_id == expected_run_id
+                    ),
+                    "retry must refuse a terminal rank whose acknowledgement was never recorded, got {retry:?}"
+                );
+                assert_eq!(
+                    on_target,
+                    vec![rank_zero_job],
+                    "a refused retry must not launch another rank"
+                );
+                assert_eq!(after.record.held_permits(), workers);
+                assert!(
+                    after
+                        .record
+                        .permits
+                        .iter()
+                        .all(|permit| permit.state == crate::run::RunPermitState::Reserved),
+                    "a refused retry must retain every reservation unchanged"
+                );
+            }
+            UnrecordedRankState::Live => {
+                let SubmittedSubmission::Gang(report) = retry
+                    .expect("a live unrecorded rank may continue the gang")
+                    .outcome
+                else {
+                    panic!("live unrecorded retry must return the gang submission");
+                };
+                assert_eq!(report.launched.len(), workers);
+                assert_eq!(report.launched[0].2, rank_zero_job);
+                assert_eq!(on_target.len(), workers);
+                assert!(
+                    after
+                        .record
+                        .permits
+                        .iter()
+                        .all(|permit| permit.state == crate::run::RunPermitState::Submitted),
+                    "a continued retry must record every rank Submitted"
+                );
+            }
+        }
+    }
+
+    #[cfg(all(feature = "system", target_os = "linux"))]
+    #[tokio::test]
+    async fn gang_retry_refuses_terminal_rank_with_unrecorded_acknowledgement() {
+        assert_unrecorded_gang_rank_retry(UnrecordedRankState::Terminal, 2).await;
+    }
+
+    /// A one-rank gang's unrecorded acknowledgement covers every assignment.
+    #[cfg(all(feature = "system", target_os = "linux"))]
+    #[tokio::test]
+    async fn gang_retry_refuses_terminal_sole_rank_with_unrecorded_acknowledgement() {
+        assert_unrecorded_gang_rank_retry(UnrecordedRankState::Terminal, 1).await;
+    }
+
+    #[cfg(all(feature = "system", target_os = "linux"))]
+    #[tokio::test]
+    async fn gang_retry_continues_live_rank_with_unrecorded_acknowledgement() {
+        assert_unrecorded_gang_rank_retry(UnrecordedRankState::Live, 2).await;
+    }
+
+    #[cfg(all(feature = "system", target_os = "linux"))]
+    #[tokio::test]
+    async fn gang_retry_continues_live_sole_rank_with_unrecorded_acknowledgement() {
+        assert_unrecorded_gang_rank_retry(UnrecordedRankState::Live, 1).await;
     }
 
     #[cfg(all(feature = "system", target_os = "linux"))]
@@ -9171,6 +10088,152 @@ seed = ["zero", "one"]
         assert_eq!(hook_calls.load(Ordering::Relaxed), 1);
         std::fs::remove_dir_all(&root).unwrap();
         assert!(!root.exists(), "owned recovery root remained after cleanup");
+    }
+
+    /// Coordinated matrix rediscovery must reuse the limits the submission
+    /// was prepared under. Both the submit's drain rediscovery and the
+    /// resume's post-approval revalidation re-expand the immutable snapshot;
+    /// with the compiled-in defaults instead of the configured `[limits]`, a
+    /// manifest larger than the default `max_jobs_per_manifest` fails that
+    /// expansion and a cap above the default `max_running_per_manifest` is
+    /// silently clamped.
+    #[cfg(all(feature = "system", target_os = "linux"))]
+    #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the regression exercises submit rediscovery and resume revalidation end to end"
+    )]
+    async fn coordinated_rediscovery_keeps_configured_limits_above_defaults() {
+        let defaults = crate::inventory::Limits::default();
+        let limits = crate::inventory::Limits {
+            max_jobs_per_manifest: defaults.max_jobs_per_manifest * 2,
+            max_running_per_manifest: defaults.max_running_per_manifest * 2,
+            ..defaults.clone()
+        };
+        let points = defaults.max_jobs_per_manifest + 1;
+        let cap = defaults.max_running_per_manifest + 1;
+
+        let root = std::env::temp_dir().join(format!(
+            "spacedeck-wide-limits-{}-{}",
+            std::process::id(),
+            crate::ring::now_unix_ms()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        // One slot keeps the drain to a single launched member.
+        let mut target = host("authority", &[], 1);
+        target.local = true;
+        target.state_root = Some(root.to_string_lossy().into_owned());
+        let inventory = vec![target.clone()];
+        let machine_id = std::fs::read_to_string("/etc/machine-id")
+            .unwrap()
+            .trim()
+            .to_owned();
+        let authority =
+            crate::token::TokenAuthority::new("authority", machine_id, "wide-limits").unwrap();
+        let transport = crate::local::HostTransport::from_ssh(crate::ssh::SshTransport::new(
+            crate::ssh::SshConfigFile::default(),
+            "fixture-user".to_owned(),
+        ));
+        let client = JobClient::new(&transport);
+
+        let seeds = (0..points)
+            .map(|seed| seed.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let manifest_text = format!(
+            "[manifest]\nname = \"wide-limits\"\non = \"authority\"\n\n[job]\ncommand = [\"true\"]\n\n[matrix]\nseed = [{seeds}]\n"
+        );
+        let prepared = prepare_submit(&manifest_text, None, Some(cap), &limits, &|_| {
+            Ok(inventory.clone())
+        })
+        .unwrap();
+        assert_eq!(prepared.planned.len(), points);
+        assert_eq!(prepared.max_parallel, cap);
+        let options = SubmitOptions {
+            token: Some("wide-limits-token".to_owned()),
+            drain_to_completion: false,
+            concurrency: 1,
+            ..SubmitOptions::default()
+        };
+        let submitted = submit_prepared_with_run_authority_and_hook(
+            &client,
+            &PreparedSubmission::Matrix(prepared),
+            &options,
+            &authority,
+            &inventory,
+            &SilentObserver,
+            || async { Ok(()) },
+        )
+        .await
+        .expect("submit rediscovery must expand under the prepared limits");
+        let run_id = submitted.run_id;
+        let SubmittedSubmission::Matrix(report) = submitted.outcome else {
+            panic!("wide-limits submit did not return a matrix report");
+        };
+        let launched = report
+            .report
+            .running
+            .iter()
+            .chain(&report.report.finished)
+            .map(|outcome| outcome.id.clone())
+            .collect::<Vec<_>>();
+        assert!(!launched.is_empty(), "{report:?}");
+        for id in &launched {
+            await_quiescent_job(&client, &target, id).await;
+        }
+
+        let hosts_for = |expression: &str| {
+            if expression == "authority" {
+                Ok(inventory.clone())
+            } else {
+                Err(format!("unexpected expression {expression:?}"))
+            }
+        };
+        let coordinated = find_coordinated_resumption(
+            &client,
+            &authority,
+            &inventory,
+            "wide-limits",
+            Some(&run_id),
+            None,
+            &limits,
+            &hosts_for,
+            1,
+            Some("authority"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(coordinated.inner.planned.len(), points);
+        assert_eq!(coordinated.inner.max_parallel, cap);
+
+        let resume_options = SubmitOptions {
+            run_id: Some(run_id.clone()),
+            ..options.clone()
+        };
+        let fresh = revalidate_coordinated_selection(
+            &client,
+            &coordinated,
+            &resume_options,
+            &authority,
+            &inventory,
+        )
+        .await
+        .expect("resume revalidation must expand under the selected limits");
+        assert_eq!(fresh.inner.planned.len(), points);
+        assert_eq!(
+            fresh.inner.max_parallel, cap,
+            "resume revalidation clamped the run cap to the default limits"
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(
+            !root.exists(),
+            "owned wide-limits root remained after cleanup"
+        );
     }
 
     /// Each stage is its own variant, because the CLI names the file for two

@@ -357,6 +357,10 @@ mod runtime_examples {
                 &root.join("tmp"),
             ] {
                 std::fs::create_dir_all(path).expect("private runtime fixture directory");
+                // The coordinated-run sidecar refuses a group-writable state
+                // component, so the fixture must not inherit a umask like 002.
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+                    .expect("private runtime fixture directory permissions");
             }
             let source = source_dir.join("payload.txt");
             std::fs::write(&source, "z3b local payload\n").expect("runtime source");
@@ -369,9 +373,7 @@ mod runtime_examples {
                 ("xpu-smi", "#!/bin/sh\nexit 0\n"),
             ] {
                 let guard = bin.join(name);
-                std::fs::write(&guard, script).expect("private fixture command guard");
-                std::fs::set_permissions(&guard, std::fs::Permissions::from_mode(0o700))
-                    .expect("private fixture command guard permissions");
+                super::install_executable(&guard, script);
             }
             std::fs::write(&init_ssh, "Host z3b-ssh-example\n    HostName 127.0.0.1\n")
                 .expect("private ssh config");
@@ -1522,4 +1524,32 @@ mod runtime_examples {
             "runtime dispositions without schema leaves: {extra:?}"
         );
     }
+}
+
+#[cfg(all(unix, target_os = "linux"))]
+/// Installed by a child process so this process never holds a writable
+/// descriptor on the executable: another thread's `fork` could inherit it,
+/// `exec` of the shim would fail with `ETXTBSY`, and a PATH search would run
+/// the real tool instead.
+fn install_executable(path: impl AsRef<std::path::Path>, text: impl AsRef<[u8]>) {
+    let path = path.as_ref();
+    let mut staging = path.as_os_str().to_owned();
+    staging.push(".src");
+    let staging = std::path::PathBuf::from(staging);
+    std::fs::write(&staging, text)
+        .unwrap_or_else(|error| panic!("write {}: {error}", staging.display()));
+    let installed = std::process::Command::new("/usr/bin/install")
+        .args(["-m", "700"])
+        .arg(&staging)
+        .arg(path)
+        .output()
+        .unwrap_or_else(|error| panic!("install {}: {error}", path.display()));
+    assert!(
+        installed.status.success(),
+        "install {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    std::fs::remove_file(&staging)
+        .unwrap_or_else(|error| panic!("remove {}: {error}", staging.display()));
 }

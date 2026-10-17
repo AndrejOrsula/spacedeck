@@ -168,6 +168,8 @@ impl Fixture {
         let source = root.join("source");
         for directory in [&home, &state, &tmp, &target_state, &bin, &source] {
             std::fs::create_dir_all(directory).expect("create fixture directory");
+            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
+                .expect("restrict fixture directory");
         }
 
         let tmux_socket = root.join("tmux.sock");
@@ -1027,7 +1029,11 @@ async fn run_isolated_child() {
     let tmp = root.join("tmp");
     for directory in [&home, &state, &cache, &runtime, &tmp] {
         std::fs::create_dir_all(directory).expect("create isolated child directory");
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
+            .expect("restrict isolated child directory");
     }
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+        .expect("restrict isolated child root");
     let mut command =
         tokio::process::Command::new(std::env::current_exe().expect("native TUI test executable"));
     command
@@ -1116,10 +1122,30 @@ fn assert_operator_sentinels(sentinels: &[Sentinel]) {
     }
 }
 
+/// Installed by a child process so this process never holds a writable
+/// descriptor on the executable: another thread's `fork` could inherit it,
+/// `exec` of the shim would fail with `ETXTBSY`, and a PATH search would run
+/// the real tool instead.
 fn write_executable(path: &Path, text: &str) {
-    std::fs::write(path, text).unwrap_or_else(|error| panic!("write {}: {error}", path.display()));
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-        .unwrap_or_else(|error| panic!("chmod {}: {error}", path.display()));
+    let mut staging = path.as_os_str().to_owned();
+    staging.push(".src");
+    let staging = std::path::PathBuf::from(staging);
+    std::fs::write(&staging, text)
+        .unwrap_or_else(|error| panic!("write {}: {error}", staging.display()));
+    let installed = std::process::Command::new("/usr/bin/install")
+        .args(["-m", "700"])
+        .arg(&staging)
+        .arg(path)
+        .output()
+        .unwrap_or_else(|error| panic!("install {}: {error}", path.display()));
+    assert!(
+        installed.status.success(),
+        "install {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    std::fs::remove_file(&staging)
+        .unwrap_or_else(|error| panic!("remove {}: {error}", staging.display()));
 }
 
 fn shell_quote(path: &Path) -> String {

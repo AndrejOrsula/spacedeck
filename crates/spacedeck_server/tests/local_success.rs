@@ -59,6 +59,8 @@ impl Fixture {
         ));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).expect("fixture root");
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+            .expect("restrict fixture root");
         let target_root = root.join("target-state");
         let source_root = root.join("source");
         let target_data_root = root.join("target-data");
@@ -81,8 +83,12 @@ impl Fixture {
             .expect("served tmux socket directory");
         let tmux_socket = tmux_root.join("tmux.sock");
         std::fs::create_dir_all(&target_root).expect("target state root");
+        std::fs::set_permissions(&target_root, std::fs::Permissions::from_mode(0o700))
+            .expect("restrict target state root");
         for directory in [&source_root, &target_data_root, &pull_root, &bin] {
             std::fs::create_dir_all(directory).expect("transfer fixture directory");
+            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
+                .expect("restrict transfer fixture directory");
         }
         std::fs::write(source_root.join("payload.txt"), b"served-sync-payload\n")
             .expect("served sync source");
@@ -342,7 +348,11 @@ async fn run_isolated_child(test_name: &str) -> bool {
     let _ = std::fs::remove_dir_all(&root);
     for directory in ["home", "state", "config", "cache", "tmp"] {
         std::fs::create_dir_all(root.join(directory)).expect("isolated child directory");
+        std::fs::set_permissions(root.join(directory), std::fs::Permissions::from_mode(0o700))
+            .expect("restrict isolated child directory");
     }
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+        .expect("restrict isolated child root");
     let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
     let mut child =
         std::process::Command::new(std::env::current_exe().expect("local success test executable"))
@@ -613,13 +623,30 @@ fn gang_manifest(name: &str) -> String {
     )
 }
 
+/// Installed by a child process so this process never holds a writable
+/// descriptor on the executable: another thread's `fork` could inherit it,
+/// `exec` of the shim would fail with `ETXTBSY`, and a PATH search would run
+/// the real tool instead.
 fn write_executable(path: &Path, text: &str) {
-    std::fs::write(path, text).expect("fixture executable");
-    let mut permissions = std::fs::metadata(path)
-        .expect("fixture executable metadata")
-        .permissions();
-    permissions.set_mode(0o700);
-    std::fs::set_permissions(path, permissions).expect("fixture executable permissions");
+    let mut staging = path.as_os_str().to_owned();
+    staging.push(".src");
+    let staging = std::path::PathBuf::from(staging);
+    std::fs::write(&staging, text)
+        .unwrap_or_else(|error| panic!("write {}: {error}", staging.display()));
+    let installed = std::process::Command::new("/usr/bin/install")
+        .args(["-m", "700"])
+        .arg(&staging)
+        .arg(path)
+        .output()
+        .unwrap_or_else(|error| panic!("install {}: {error}", path.display()));
+    assert!(
+        installed.status.success(),
+        "install {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    std::fs::remove_file(&staging)
+        .unwrap_or_else(|error| panic!("remove {}: {error}", staging.display()));
 }
 
 fn shell_quote(path: &Path) -> String {

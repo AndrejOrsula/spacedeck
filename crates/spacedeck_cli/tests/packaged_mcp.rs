@@ -116,6 +116,8 @@ impl Fixture {
             &bin_dir,
         ] {
             std::fs::create_dir_all(dir).expect("create isolated fixture directory");
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                .expect("restrict isolated fixture directory");
         }
         let ssh_calls = root.join("ssh.calls");
         write_executable(
@@ -1312,11 +1314,30 @@ fn verify_binding(actual: &str, expected: Option<&str>) -> Result<(), String> {
     }
 }
 
+/// Installed by a child process so this process never holds a writable
+/// descriptor on the executable: another thread's `fork` could inherit it,
+/// `exec` of the shim would fail with `ETXTBSY`, and a PATH search would run
+/// the real tool instead.
 fn write_executable(path: &Path, contents: &str) {
-    std::fs::write(path, contents)
-        .unwrap_or_else(|error| panic!("write {}: {error}", path.display()));
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-        .unwrap_or_else(|error| panic!("chmod {}: {error}", path.display()));
+    let mut staging = path.as_os_str().to_owned();
+    staging.push(".src");
+    let staging = std::path::PathBuf::from(staging);
+    std::fs::write(&staging, contents)
+        .unwrap_or_else(|error| panic!("write {}: {error}", staging.display()));
+    let installed = std::process::Command::new("/usr/bin/install")
+        .args(["-m", "700"])
+        .arg(&staging)
+        .arg(path)
+        .output()
+        .unwrap_or_else(|error| panic!("install {}: {error}", path.display()));
+    assert!(
+        installed.status.success(),
+        "install {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    std::fs::remove_file(&staging)
+        .unwrap_or_else(|error| panic!("remove {}: {error}", staging.display()));
 }
 
 fn shell_quote(value: &Path) -> String {

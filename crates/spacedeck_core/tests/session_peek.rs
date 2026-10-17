@@ -1,6 +1,7 @@
-//! Executable regressions for the zellij pane-read recipe.
+//! Executable regressions for the zellij and tmux pane-read recipes.
 //!
-//! The fake zellij is deliberately the only multiplexer fixture.  The script
+//! The fake zellij and fake tmux are deliberately the only multiplexer
+//! fixtures; neither touches a real server.  The script
 //! still runs through the host's `/bin/sh`, `tail`, `base64`, `mktemp` and
 //! `rm`, so these tests exercise the generated target command rather than a
 //! Rust reimplementation of it.
@@ -13,16 +14,26 @@ use std::io::Read;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use spacedeck_core::session::{Backend, SessionError, parse_peek, peek_script};
 
 const EXPECTED_SESSION: &str = "fixture session";
+/// How the peek script names the session to zellij: one `--session=` word, so
+/// a name that begins with `-` is a value rather than an option.
+const SESSION_FLAG: &str = "--session=fixture session";
 const MAX_OUTPUT: usize = 64 * 1024;
 const COMMAND_BOUND: Duration = Duration::from_secs(5);
 
 static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
+
+/// Writing a fake executable holds this exclusively and spawning shares it.
+/// Otherwise another test's `fork` between the write's `open` and `close`
+/// inherits the writable descriptor, the shim's `exec` fails with `ETXTBSY`,
+/// and the shell's PATH search falls through to the real utility.
+static EXEC_WRITE: RwLock<()> = RwLock::new(());
 
 /// A private target environment and a fake zellij executable.
 struct Fixture {
@@ -101,9 +112,7 @@ impl Fixture {
         let mode_log = root.join("read-modes.log");
         private_file(&mode_log, b"");
         let zellij = bin.join("zellij");
-        private_file(&zellij, FAKE_ZELLIJ.as_bytes());
-        fs::set_permissions(&zellij, fs::Permissions::from_mode(0o700))
-            .expect("make fake zellij executable");
+        private_executable(&zellij, FAKE_ZELLIJ.as_bytes());
 
         Self {
             root,
@@ -187,11 +196,22 @@ impl Fixture {
     }
 
     fn path_with_shim(&self, name: &str, body: &str) -> PathBuf {
-        let directory = private_dir(&self.root.join(format!("shim-{name}")));
-        let executable = directory.join(name);
-        private_file(&executable, body.as_bytes());
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))
-            .expect("make utility shim executable");
+        self.path_with_shims(&[(name, body)])
+    }
+
+    /// A PATH whose first directory holds every given shim, ahead of the real
+    /// utilities and the fake zellij.
+    fn path_with_shims(&self, shims: &[(&str, &str)]) -> PathBuf {
+        let label = shims
+            .iter()
+            .map(|(name, _)| *name)
+            .collect::<Vec<_>>()
+            .join("-");
+        let directory = private_dir(&self.root.join(format!("shim-{label}")));
+        for (name, body) in shims {
+            let executable = directory.join(name);
+            private_executable(&executable, body.as_bytes());
+        }
         let mut path = directory.to_string_lossy().into_owned();
         path.push(':');
         path.push_str(&self.real_path().to_string_lossy());
@@ -262,6 +282,14 @@ fn private_file(path: &Path, contents: &[u8]) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("make file private");
 }
 
+fn private_executable(path: &Path, contents: &[u8]) {
+    let _exclusive = EXEC_WRITE
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    private_file(path, contents);
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("make file executable");
+}
+
 fn mode(path: &Path) -> u32 {
     fs::metadata(path)
         .expect("stat private path")
@@ -317,7 +345,12 @@ fn restore_permissions(path: &Path) {
 }
 
 fn bounded_output(mut command: Command) -> Run {
-    let mut child = command.spawn().expect("spawn generated peek script");
+    let mut child = {
+        let _shared = EXEC_WRITE
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        command.spawn().expect("spawn generated peek script")
+    };
     let deadline = Instant::now() + COMMAND_BOUND;
     let status = loop {
         match child.try_wait().expect("poll generated peek script") {
@@ -440,19 +473,13 @@ fn modern_path_success_returns_tail_bounded_bytes_and_cleans_owned_scratch() {
     let calls = fixture.calls();
     assert_eq!(calls.len(), 1);
     assert_eq!(
-        calls[0].args[..5]
+        calls[0].args[..4]
             .iter()
             .map(String::as_str)
             .collect::<Vec<_>>(),
-        vec![
-            "--session",
-            EXPECTED_SESSION,
-            "action",
-            "dump-screen",
-            "--path",
-        ]
+        vec![SESSION_FLAG, "action", "dump-screen", "--path",]
     );
-    assert_eq!(calls[0].args.len(), 6);
+    assert_eq!(calls[0].args.len(), 5);
     assert!(!calls[0].existed_before_action);
     assert_eq!(calls[0].parent_mode, Some(0o700));
     assert_eq!(calls[0].target_mode, Some(0o600));
@@ -473,27 +500,21 @@ fn positional_fallback_uses_exact_arguments_and_reads_the_produced_dump() {
     let calls = fixture.calls();
     assert_eq!(calls.len(), 2);
     assert_eq!(
-        calls[0].args[..5]
+        calls[0].args[..4]
             .iter()
             .map(String::as_str)
             .collect::<Vec<_>>(),
-        vec![
-            "--session",
-            EXPECTED_SESSION,
-            "action",
-            "dump-screen",
-            "--path",
-        ]
+        vec![SESSION_FLAG, "action", "dump-screen", "--path",]
     );
     assert_eq!(
-        calls[1].args[..4]
+        calls[1].args[..3]
             .iter()
             .map(String::as_str)
             .collect::<Vec<_>>(),
-        vec!["--session", EXPECTED_SESSION, "action", "dump-screen"]
+        vec![SESSION_FLAG, "action", "dump-screen"]
     );
-    assert_eq!(calls[0].args.len(), 6);
-    assert_eq!(calls[1].args.len(), 5);
+    assert_eq!(calls[0].args.len(), 5);
+    assert_eq!(calls[1].args.len(), 4);
     assert!(!calls[0].existed_before_action);
     assert!(!calls[1].existed_before_action);
     assert_eq!(calls[0].parent_mode, Some(0o700));
@@ -532,8 +553,8 @@ fn a_successful_no_write_action_fails_after_both_zellij_spellings() {
 
     let calls = fixture.calls();
     assert_eq!(calls.len(), 2);
-    assert_eq!(calls[0].args.get(4).map(String::as_str), Some("--path"));
-    assert_eq!(calls[1].args.len(), 5);
+    assert_eq!(calls[0].args.get(3).map(String::as_str), Some("--path"));
+    assert_eq!(calls[1].args.len(), 4);
     assert!(!calls[0].existed_before_action);
     assert!(!calls[1].existed_before_action);
     fixture.assert_scratch_empty();
@@ -552,7 +573,7 @@ fn a_successful_modern_no_write_does_not_trigger_the_old_fallback() {
 
     let calls = fixture.calls();
     assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].args.get(4).map(String::as_str), Some("--path"));
+    assert_eq!(calls[0].args.get(3).map(String::as_str), Some("--path"));
     assert!(!calls[0].existed_before_action);
     assert_eq!(calls[0].target_mode, None);
     fixture.assert_scratch_empty();
@@ -713,21 +734,129 @@ fn parse_peek_rejects_an_encoding_failure() {
     ));
 }
 
+fn run_tmux(fixture: &Fixture, mode: &str, bytes: &str, lines: u32, extra: &[(&str, &str)]) -> Run {
+    let mut shims = vec![("tmux", FAKE_TMUX)];
+    shims.extend_from_slice(extra);
+    fixture.run_with_path(
+        mode,
+        bytes,
+        &peek_script(Backend::Tmux, EXPECTED_SESSION, lines),
+        &fixture.path_with_shims(&shims),
+    )
+}
+
+#[test]
+fn tmux_success_preserves_the_exact_tail_including_trailing_newlines() {
+    // The capture is held in a shell variable, and command substitution strips
+    // trailing newlines; the sentinel keeps them, so blank lines at the bottom
+    // of a pane survive exactly as `tail` selected them.
+    let fixture = Fixture::new();
+    let run = run_tmux(&fixture, "ok", "one\ntwo\n\n\n", 3, &[]);
+    assert_pane(&run, b"two\n\n\n");
+    assert_eq!(
+        fixture.mode_log(),
+        format!("has-session -t ={EXPECTED_SESSION}:\ncapture-pane -p -t ={EXPECTED_SESSION}:\n")
+    );
+    fixture.assert_scratch_empty();
+    fixture.assert_roots_unchanged();
+}
+
+#[test]
+fn tmux_an_empty_capture_is_a_successful_empty_pane() {
+    let fixture = Fixture::new();
+    let run = run_tmux(&fixture, "ok", "", 10, &[]);
+    assert_pane(&run, b"");
+    fixture.assert_roots_unchanged();
+}
+
+#[test]
+fn tmux_a_failed_capture_is_a_failure_rather_than_an_empty_pane() {
+    // `capture-pane | tail | base64 | tr` reports `tr`'s status, so a
+    // pane that vanished between the listing and the read used to arrive as
+    // `data=` with nothing after it, which parses as a valid empty pane.
+    for mode in ["capture-fails", "capture-partial"] {
+        let fixture = Fixture::new();
+        let run = run_tmux(&fixture, mode, "partial\n", 10, &[]);
+        assert_failed_without_data(&run);
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(stderr.contains("can't find pane"), "{mode}: {stderr}");
+        assert!(
+            parse_peek(&String::from_utf8_lossy(&run.stdout), "fixture").is_err(),
+            "{mode}: a failed capture parsed as a pane"
+        );
+        fixture.assert_roots_unchanged();
+    }
+}
+
+#[test]
+fn tmux_a_vanished_session_fails_before_any_capture() {
+    let fixture = Fixture::new();
+    let run = run_tmux(&fixture, "vanished", "unused", 10, &[]);
+    assert_failed_without_data(&run);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(stderr.contains("can't find session"), "{stderr}");
+    assert_eq!(
+        fixture.mode_log(),
+        format!("has-session -t ={EXPECTED_SESSION}:\n"),
+        "a missing session must not reach capture-pane"
+    );
+    fixture.assert_roots_unchanged();
+}
+
+#[test]
+fn tmux_pipeline_utility_failures_emit_no_data() {
+    for (utility, body) in [
+        ("tail", "#!/bin/sh\nprintf 'partial-tail'\nexit 42\n"),
+        ("base64", "#!/bin/sh\nprintf 'partial-base64'\nexit 42\n"),
+        ("tr", "#!/bin/sh\nprintf 'partial-tr'\nexit 42\n"),
+    ] {
+        let fixture = Fixture::new();
+        let run = run_tmux(&fixture, "ok", "pipeline\n", 1, &[(utility, body)]);
+        assert_failed_without_data(&run);
+        fixture.assert_roots_unchanged();
+    }
+}
+
+/// Fake target tmux.  It logs argv to the mode log, checks the exact
+/// `=<name>:` target, and implements the success and failure modes above.
+const FAKE_TMUX: &str = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$SD_MODE_LOG"
+SD_WANT="=$SD_EXPECTED_SESSION:"
+case "$1" in
+  has-session)
+    [ "$#" -eq 3 ] && [ "$2" = -t ] && [ "$3" = "$SD_WANT" ] || exit 64
+    if [ "$SD_FAKE_MODE" = vanished ]; then
+      printf "can't find session: %s\n" "$SD_EXPECTED_SESSION" >&2
+      exit 1
+    fi
+    exit 0
+    ;;
+  capture-pane)
+    [ "$#" -eq 4 ] && [ "$2" = -p ] && [ "$3" = -t ] && [ "$4" = "$SD_WANT" ] || exit 64
+    case "$SD_FAKE_MODE" in
+      ok) printf '%s' "$SD_FAKE_BYTES"; exit 0 ;;
+      capture-partial) printf '%s' "$SD_FAKE_BYTES"; printf "can't find pane\n" >&2; exit 1 ;;
+      *) printf "can't find pane: %s\n" "$SD_WANT" >&2; exit 1 ;;
+    esac
+    ;;
+esac
+exit 64
+"#;
+
 /// Fake target zellij.  It logs argv and the scratch state before each action,
 /// then implements the old/new CLI behaviors needed by the regressions.
 const FAKE_ZELLIJ: &str = r#"#!/bin/sh
-[ "$1" = '--session' ] || exit 64
-[ "$2" = "$SD_EXPECTED_SESSION" ] || exit 64
-[ "$3" = 'action' ] || exit 64
-[ "$4" = 'dump-screen' ] || exit 64
-case "$5" in
+[ "$1" = "--session=$SD_EXPECTED_SESSION" ] || exit 64
+[ "$2" = 'action' ] || exit 64
+[ "$3" = 'dump-screen' ] || exit 64
+case "$4" in
   --path)
-    [ "$#" -eq 6 ] || exit 64
-    SD_DUMP=$6
-    ;;
-  *)
     [ "$#" -eq 5 ] || exit 64
     SD_DUMP=$5
+    ;;
+  *)
+    [ "$#" -eq 4 ] || exit 64
+    SD_DUMP=$4
     ;;
 esac
 SD_PARENT=${SD_DUMP%/*}
@@ -739,7 +868,7 @@ SD_PARENT=${SD_DUMP%/*}
     printf 'PARENT_MODE:%s\n' "$(/bin/stat -c '%a' "$SD_PARENT" 2>/dev/null || printf unknown)"
   fi
 } >> "$SD_FAKE_LOG"
-case "$SD_FAKE_MODE:$5" in
+case "$SD_FAKE_MODE:$4" in
   modern:--path|modern-empty:--path)
     if [ "$SD_FAKE_MODE" = modern-empty ]; then : > "$SD_DUMP"; else printf '%s' "$SD_FAKE_BYTES" > "$SD_DUMP"; fi
     printf 'TARGET_MODE:%s\n' "$(/bin/stat -c '%a' "$SD_DUMP" 2>/dev/null || printf unknown)" >> "$SD_FAKE_LOG"

@@ -8,6 +8,7 @@
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -117,6 +118,49 @@ fn decode_wire(command: &str) -> String {
     String::from_utf8(bytes).expect("wire script is UTF-8")
 }
 
+/// Answers a batched metadata read the way the target script frames it: one
+/// `present` record per requested job, in the order the script names them.
+fn metadata_batch(script: &str) -> String {
+    let mut ids: Vec<(usize, &str)> = [GOOD, UNKNOWN]
+        .into_iter()
+        .filter_map(|id| script.find(id).map(|at| (at, id)))
+        .collect();
+    ids.sort_unstable();
+    let mut answer = "meta-batch-v1\n".to_owned();
+    for (_, id) in &ids {
+        let record = encode_base64(metadata(id).as_bytes());
+        writeln!(answer, "record\t{id}\tpresent\t{record}").expect("write to String");
+    }
+    writeln!(answer, "count\t{}\ncomplete", ids.len()).expect("write to String");
+    answer
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let group = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let sextets = [
+            group[0] >> 2,
+            ((group[0] & 0x03) << 4) | (group[1] >> 4),
+            ((group[1] & 0x0f) << 2) | (group[2] >> 6),
+            group[2] & 0x3f,
+        ];
+        for (index, sextet) in sextets.into_iter().enumerate() {
+            if index <= chunk.len() {
+                encoded.push(char::from(ALPHABET[usize::from(sextet)]));
+            } else {
+                encoded.push('=');
+            }
+        }
+    }
+    encoded
+}
+
 fn base64_value(character: u8) -> Option<u8> {
     match character {
         b'A'..=b'Z' => Some(character - b'A'),
@@ -144,6 +188,8 @@ impl Transport for MixedTransport {
                 CAPABILITIES.to_owned()
             } else if script.contains("poll_complete") {
                 poll()
+            } else if script.contains("meta-batch-v1") {
+                metadata_batch(&script)
             } else if script.contains("meta.json") {
                 let id = script
                     .split("/jobs/")

@@ -547,17 +547,26 @@ pub fn launch(spec: &LaunchSpec) -> Result<Launch, LaunchError> {
     let _ = writeln!(s, "SD_HANDOFF=yes");
     let _ = writeln!(s, "trap - 0");
     // The readiness markers are created by the launch-owned controller. A
-    // bounded one-second wait makes the returned id mean the new protocol is
-    // observable even when a loaded target delays shell scheduling;
-    // a timeout with a process-group marker leaves the active record and leases
-    // in place for reconciliation. Only a supervisor that is provably gone
-    // before publishing either process marker is a failed handoff.
+    // bounded wait makes the returned id mean the new protocol is observable
+    // even when a loaded target delays shell scheduling; a timeout with a
+    // process-group marker leaves the active record and leases in place for
+    // reconciliation. Only a supervisor that is provably gone before
+    // publishing either process marker is a failed handoff.
+    //
+    // The bound is about five seconds: one second of 10 ms polls for the
+    // ordinary case, then 100 ms polls. A one-second bound was routinely
+    // missed on a busy target (a training host with every core taken), and
+    // each miss is an indeterminate launch the operator must reconcile by
+    // hand for a job that started a moment later. The markers are read with
+    // the `read` builtin rather than `$(cat …)`: two forks per poll were most
+    // of the cost of a poll, and forks are exactly what a loaded host is slow
+    // at.
     let _ = writeln!(s, "SD_READY_I=0");
     let _ = writeln!(s, "SD_READY_VALUE=");
     let _ = writeln!(s, "SD_CONTROLLER_VALUE=");
     let _ = writeln!(
         s,
-        "while [ \"$SD_READY_I\" -lt 100 ]; do\n  SD_READY_VALUE=$(cat \"$SD_DIR/controller_ready\" 2>/dev/null || echo)\n  SD_CONTROLLER_VALUE=$(cat \"$SD_DIR/controller_pgid\" 2>/dev/null || echo)\n  case \"$SD_READY_VALUE:$SD_CONTROLLER_VALUE\" in\n    ready:[0-9]*) break ;;\n  esac\n  SD_READY_I=$((SD_READY_I + 1)); sleep 0.01\ndone"
+        "while [ \"$SD_READY_I\" -lt 140 ]; do\n  SD_READY_VALUE=\n  SD_CONTROLLER_VALUE=\n  {{ IFS= read -r SD_READY_VALUE <\"$SD_DIR/controller_ready\"; }} 2>/dev/null || :\n  {{ IFS= read -r SD_CONTROLLER_VALUE <\"$SD_DIR/controller_pgid\"; }} 2>/dev/null || :\n  case \"$SD_READY_VALUE:$SD_CONTROLLER_VALUE\" in\n    ready:[0-9]*) break ;;\n  esac\n  SD_READY_I=$((SD_READY_I + 1))\n  if [ \"$SD_READY_I\" -lt 100 ]; then sleep 0.01; else sleep 0.1; fi\ndone"
     );
     let _ = writeln!(s, "case \"$SD_READY_VALUE:$SD_CONTROLLER_VALUE\" in");
     let _ = writeln!(s, "  ready:[0-9]*) : ;; ");
@@ -3900,7 +3909,6 @@ mod tests {
         // A failed `setsid` used to leave an active `launching` record and its
         // slot forever. Exercise the target script with a failing stand-in so
         // the recovery path is checked against a real shell and filesystem.
-        use std::os::unix::fs::PermissionsExt as _;
         use std::path::PathBuf;
 
         let base =
@@ -3931,8 +3939,7 @@ mod tests {
         let fake_bin = base.join("bin");
         std::fs::create_dir_all(&fake_bin).unwrap();
         let fake_setsid = fake_bin.join("setsid");
-        std::fs::write(&fake_setsid, "#!/bin/sh\nexit 1\n").unwrap();
-        std::fs::set_permissions(&fake_setsid, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::test_exec::install_executable(&fake_setsid, "#!/bin/sh\nexit 1\n");
         let path = format!("{}:/usr/bin:/bin", fake_bin.display());
         let out = Command::new("sh")
             .arg("-c")
@@ -4826,11 +4833,9 @@ mod tests {
         let bin = home.join("fake-bin");
         std::fs::create_dir_all(&bin).unwrap();
         let id = bin.join("id");
-        std::fs::write(&id, "#!/bin/sh\nprintf '1001\\n'\n").unwrap();
-        std::fs::set_permissions(&id, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::install_executable(&id, "#!/bin/sh\nprintf '1001\\n'\n");
         let stat = bin.join("stat");
-        std::fs::write(&stat, "#!/bin/sh\nprintf '2002\\n'\n").unwrap();
-        std::fs::set_permissions(&stat, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::install_executable(&stat, "#!/bin/sh\nprintf '2002\\n'\n");
 
         let text = "[manifest]\nname = \"new\"\n";
         let mut child = Command::new("sh")

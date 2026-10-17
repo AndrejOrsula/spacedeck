@@ -989,6 +989,72 @@ fn prune_preserves_malformed_and_kept_line_bytes() {
     clean(&dir);
 }
 
+/// A trail past the read budget refuses every reader, and `history --prune`
+/// is the documented way back: it streams rather than reading the file whole,
+/// so it can bring the trail under the budget, keeping the current records
+/// byte for byte and leaving no temporary behind. A dry run writes nothing.
+#[test]
+fn prune_brings_a_trail_over_the_read_budget_back_under_it() {
+    use std::io::Write as _;
+
+    let dir = scratch("prune-oversized");
+    clean(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("audit.jsonl");
+    let mut old = AuditEntry::new(Face::Cli, "old");
+    old.at_unix_ms = 0;
+    let old_line = serde_json::to_string(&old).unwrap() + "\n";
+    let mut current = AuditEntry::new(Face::Cli, "current");
+    current.at_unix_ms = 1_000;
+    let current_line = serde_json::to_string(&current).unwrap() + "\n";
+    let old_count = usize::try_from(MAX_STATE_READ_BYTES).unwrap() / old_line.len() + 1;
+    {
+        let mut file = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+        for _ in 0..old_count {
+            file.write_all(old_line.as_bytes()).unwrap();
+        }
+        file.write_all(b"not-json\n").unwrap();
+        file.write_all(current_line.as_bytes()).unwrap();
+    }
+    let size = std::fs::metadata(&path).unwrap().len();
+    assert!(size > MAX_STATE_READ_BYTES);
+    let log = AuditLog::at(&path);
+    let error = log.read_counted(MAX_AUDIT_RESULTS, &|_| true).unwrap_err();
+    assert!(is_read_budget_error(&error), "{error}");
+
+    let preview = log.prune(1, 1_000, true).unwrap();
+    assert_eq!(preview.removed, old_count);
+    assert_eq!(preview.kept, 2);
+    assert_eq!(preview.unreadable, 1);
+    assert_eq!(preview.bytes_before, size);
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().len(),
+        size,
+        "a dry run wrote"
+    );
+
+    let report = log.prune(1, 1_000, false).unwrap();
+    assert_eq!(report, preview);
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "not-json\n".to_owned() + &current_line
+    );
+    let read = log.read_counted(MAX_AUDIT_RESULTS, &|_| true).unwrap();
+    assert_eq!(read.entries.len(), 1);
+    assert_eq!(read.skipped, 1);
+    let mut names: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        ["audit.jsonl", "audit.jsonl.lock"],
+        "a temporary leaked"
+    );
+    clean(&dir);
+}
+
 #[test]
 fn missing_io_and_corrupt_state_are_distinct_for_each_local_store() {
     let dir = scratch("diagnostic-classes");

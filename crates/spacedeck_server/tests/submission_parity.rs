@@ -529,11 +529,31 @@ fn mkdir_0700(path: &std::path::Path) {
     builder.create(path).expect("private directory");
 }
 
+/// Installed by a child process so this process never holds a writable
+/// descriptor on the executable: another thread's `fork` could inherit it,
+/// `exec` of the shim would fail with `ETXTBSY`, and a PATH search would run
+/// the real tool instead.
 #[cfg(target_os = "linux")]
 fn write_executable(path: &std::path::Path, text: &str) {
-    std::fs::write(path, text).expect("fixture shim");
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-        .expect("fixture shim mode");
+    let mut staging = path.as_os_str().to_owned();
+    staging.push(".src");
+    let staging = std::path::PathBuf::from(staging);
+    std::fs::write(&staging, text)
+        .unwrap_or_else(|error| panic!("write {}: {error}", staging.display()));
+    let installed = std::process::Command::new("/usr/bin/install")
+        .args(["-m", "700"])
+        .arg(&staging)
+        .arg(path)
+        .output()
+        .unwrap_or_else(|error| panic!("install {}: {error}", path.display()));
+    assert!(
+        installed.status.success(),
+        "install {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    std::fs::remove_file(&staging)
+        .unwrap_or_else(|error| panic!("remove {}: {error}", staging.display()));
 }
 
 #[cfg(target_os = "linux")]
@@ -686,7 +706,7 @@ fn proc_record(pid: u32) -> Result<Option<ProcRecord>, ()> {
     let path = format!("/proc/{pid}/stat");
     let raw = match std::fs::read_to_string(path) {
         Ok(raw) => raw,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if process_gone(&error) => return Ok(None),
         Err(_) => return Err(()),
     };
     let Some((_, fields)) = raw.rsplit_once(')') else {
@@ -706,6 +726,16 @@ fn proc_record(pid: u32) -> Result<Option<ProcRecord>, ()> {
         state,
         pgid: process_group,
     }))
+}
+
+/// Whether a `/proc/<pid>` read failed because the process went away. One
+/// that exits between the open and the read fails with `ESRCH`, which is not
+/// `NotFound`; a scan over every process on a busy machine meets that often
+/// enough to flip a quiescence check that has just passed.
+#[cfg(target_os = "linux")]
+fn process_gone(error: &std::io::Error) -> bool {
+    const ESRCH: i32 = 3;
+    error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(ESRCH)
 }
 
 #[cfg(target_os = "linux")]
@@ -760,7 +790,7 @@ fn processes_reference_path(root: &std::path::Path) -> bool {
         }
         let cmdline = match std::fs::read(format!("/proc/{pid}/cmdline")) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) if process_gone(&error) => continue,
             Err(_) => return true,
         };
         if cmdline.windows(needle.len()).any(|window| window == needle) {
@@ -1192,7 +1222,11 @@ async fn submit_without_an_injected_ledger_writes_no_ledger_record() {
         let _ = std::fs::remove_dir_all(&root);
         for directory in ["home", "state", "config", "cache", "tmp"] {
             std::fs::create_dir_all(root.join(directory)).expect("ambient regression root");
+            std::fs::set_permissions(root.join(directory), std::fs::Permissions::from_mode(0o700))
+                .expect("restrict ambient regression directory");
         }
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+            .expect("restrict ambient regression root");
         let status = std::process::Command::new(
             std::env::current_exe().expect("submission parity test executable"),
         )

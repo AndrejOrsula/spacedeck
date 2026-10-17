@@ -24,6 +24,9 @@ pub struct RunOptions {
     /// Most hosts operated on at once.
     pub max_concurrent: usize,
     /// How long one host's command may take; zero means unlimited.
+    ///
+    /// On first contact the host's capability probe runs inside this bound
+    /// too, and the command gets what the probe left of it.
     pub timeout: Duration,
     /// How many times to retry a *retryable* transport failure.
     ///
@@ -394,9 +397,10 @@ fn row_supervision_token(options: &RunOptions, host: &Host) -> Option<String> {
 /// Returns the hosts where something was actually killed, which is what lets
 /// the caller say "signalled" instead of guessing.
 ///
-/// The kill runs on its own short deadline. The reason the caller is here at
-/// all is that something is not answering in time, and a cancel that waits for
-/// the same silent host is a cancel nobody sees.
+/// The kill runs on its own short deadline, which covers a cold host's
+/// capability probe as well as the kill itself. The reason the caller is here
+/// at all is that something is not answering in time, and a cancel that waits
+/// for the same silent host is a cancel nobody sees.
 pub async fn cancel_supervised(
     transport: &dyn Transport,
     hosts: &[Host],
@@ -407,6 +411,18 @@ pub async fn cancel_supervised(
     /// short enough that a fleet of dead hosts does not hold the terminal.
     const KILL_TIMEOUT: Duration = Duration::from_secs(10);
 
+    cancel_supervised_within(transport, hosts, token, grace, KILL_TIMEOUT).await
+}
+
+/// [`cancel_supervised`] with its per-host deadline supplied, so a test can
+/// hold a host past it without waiting the real ten seconds.
+async fn cancel_supervised_within(
+    transport: &dyn Transport,
+    hosts: &[Host],
+    token: &str,
+    grace: Duration,
+    kill_timeout: Duration,
+) -> Vec<String> {
     if crate::render::supervision_path(token).is_none() {
         return Vec::new();
     }
@@ -417,15 +433,21 @@ pub async fn cancel_supervised(
         async move {
             let token = host_supervision_token(token, host);
             let script = Script::from_body(crate::render::kill_script(&token, grace_secs)?);
-            let Ok(wire) = transport.wire_command_for(host, fallback).await else {
-                return None;
+            // One deadline over the capability lookup and the kill together,
+            // as `run_one_for_host` shares one between probe and command. On
+            // first contact the lookup is a probe exec with no bound of its
+            // own, and it used to run before the kill's deadline started: a
+            // host that accepted SSH and never finished it held the cancel
+            // forever. Running out of time is the unanswered outcome, `None`,
+            // which the caller reports as not confirmed stopped — never as
+            // stopped.
+            let attempt = async {
+                let wire = transport.wire_command_for(host, fallback).await.ok()?;
+                let command = wire.render_script(&script).ok()?;
+                transport.exec(host, &command, None).await.ok()
             };
-            let Ok(command) = wire.render_script(&script) else {
-                return None;
-            };
-            let attempt = transport.exec(host, &command, None);
-            match tokio::time::timeout(KILL_TIMEOUT.saturating_add(grace), attempt).await {
-                Ok(Ok(out)) if out.stdout.contains("killed=yes") => Some(host.name.clone()),
+            match tokio::time::timeout(kill_timeout.saturating_add(grace), attempt).await {
+                Ok(Some(out)) if out.stdout.contains("killed=yes") => Some(host.name.clone()),
                 _ => None,
             }
         }
@@ -829,6 +851,18 @@ fn emit_complete_line(buffer: &mut LineRemainder, stream: Stream, host: &str, ev
 /// the command. The transport owns that lookup so native SSH can probe once
 /// and cache by resolved target, while test transports keep the supplied wire
 /// command through the trait's compatibility default.
+///
+/// `RunOptions::timeout` is one deadline for the lookup and the first attempt
+/// together. On first contact the lookup is a capability probe — an exec with
+/// no bound of its own — so a host that accepted SSH and never finished it
+/// held the row past the timeout the caller set, forever if it never spoke.
+/// The probe now runs under the whole timeout and the command gets what is
+/// left of it. A probe that does not finish in time is `unreachable`, as the
+/// command timeout is, but retryable: no command was started, so a
+/// second try cannot run anything twice. It is not retried here,
+/// because the deadline it would be retried under has already gone. An
+/// `Unreachable` retry of the command itself keeps its own full timeout, as
+/// before.
 #[allow(clippy::too_many_arguments)]
 async fn run_one_for_host(
     transport: &dyn Transport,
@@ -841,7 +875,36 @@ async fn run_one_for_host(
     output_limit: usize,
 ) -> HostRun {
     let started = Instant::now();
-    let wire = match transport.wire_command_for(host, wire).await {
+    let probe_timed_out = || TransportError::Unreachable {
+        host: host.name.clone(),
+        message: format!(
+            "the capability probe did not finish within the {} ms run timeout; \
+             the command was not started",
+            options.timeout.as_millis()
+        ),
+    };
+    let lookup = transport.wire_command_for(host, wire);
+    let looked_up = if options.timeout.is_zero() {
+        lookup.await
+    } else {
+        tokio::time::timeout(options.timeout, lookup)
+            .await
+            .unwrap_or_else(|_| Err(probe_timed_out()))
+    };
+    // What the first attempt may still spend. Zero would read as "no bound"
+    // to `attempt_once`, so a probe that used the whole timeout without
+    // tripping it is reported as the probe timing out: the command was not
+    // started either way.
+    let first_limit = if options.timeout.is_zero() {
+        Duration::ZERO
+    } else {
+        options.timeout.saturating_sub(started.elapsed())
+    };
+    let looked_up = match looked_up {
+        Ok(_) if !options.timeout.is_zero() && first_limit.is_zero() => Err(probe_timed_out()),
+        other => other,
+    };
+    let wire = match looked_up {
         Ok(wire) => wire,
         Err(error) => {
             return HostRun {
@@ -869,6 +932,7 @@ async fn run_one_for_host(
         host,
         &command,
         options,
+        first_limit,
         chunks,
         stdin,
         started,
@@ -896,12 +960,17 @@ fn transport_error_result(host: &Host, error: &TransportError, started: Instant)
 /// `chunks`, when given, receives output as it arrives rather than at the end.
 /// A retry cannot replay what a reader already saw: the only retryable error is
 /// `Unreachable`, which is raised before the remote command starts.
+///
+/// `first_limit` is what the first attempt may spend: the share of
+/// `options.timeout` the capability lookup left (`run_one_for_host`). Zero
+/// means no bound, and is passed only when `options.timeout` is zero.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn run_one(
     transport: &dyn Transport,
     host: &Host,
     command: &str,
     options: &RunOptions,
+    first_limit: Duration,
     chunks: Option<mpsc::Sender<crate::transport::Chunk>>,
     stdin: Option<&[u8]>,
     started: Instant,
@@ -916,6 +985,11 @@ async fn run_one(
             host,
             command,
             options.timeout,
+            if attempt == 0 {
+                first_limit
+            } else {
+                options.timeout
+            },
             chunks.as_ref(),
             stdin,
             output_limit / 2,
@@ -1089,11 +1163,18 @@ async fn run_one(
     }
 }
 
+/// One exec under `limit`, reported as having exceeded `timeout`.
+///
+/// The two differ only for a first attempt that shares the run timeout with
+/// a capability probe: it is abandoned when the remainder runs out, and the
+/// row names the timeout the caller set, which is the one that was exceeded.
+#[allow(clippy::too_many_arguments)]
 async fn attempt_once(
     transport: &dyn Transport,
     host: &Host,
     command: &str,
     timeout: Duration,
+    limit: Duration,
     chunks: Option<&mpsc::Sender<crate::transport::Chunk>>,
     stdin: Option<&[u8]>,
     output_limit: usize,
@@ -1112,10 +1193,10 @@ async fn attempt_once(
             }
         }
     };
-    if timeout.is_zero() {
+    if limit.is_zero() {
         return attempt.await;
     }
-    match tokio::time::timeout(timeout, attempt).await {
+    match tokio::time::timeout(limit, attempt).await {
         Ok(result) => result,
         Err(_) => Err(TransportError::TimedOut {
             host: host.name.clone(),
@@ -1514,6 +1595,137 @@ mod tests {
             !marker.exists(),
             "the payload outlived the timeout that claimed to have stopped it"
         );
+    }
+
+    /// A transport whose capability lookup takes `probe` (forever when
+    /// `None`), and whose command then takes `command` and succeeds: native
+    /// SSH on first contact with a host that accepted the connection.
+    struct SlowProbe {
+        probe: Option<Duration>,
+        command: Duration,
+    }
+
+    impl Transport for SlowProbe {
+        fn wire_command_for<'a>(
+            &'a self,
+            _host: &'a Host,
+            wire: &'a WireCommand,
+        ) -> crate::transport::BoxFuture<'a, Result<WireCommand, TransportError>> {
+            Box::pin(async move {
+                match self.probe {
+                    Some(probe) => tokio::time::sleep(probe).await,
+                    None => std::future::pending::<()>().await,
+                }
+                Ok(wire.clone())
+            })
+        }
+
+        fn exec<'a>(
+            &'a self,
+            _host: &'a Host,
+            _command: &'a str,
+            _stdin: Option<&'a [u8]>,
+        ) -> crate::transport::BoxFuture<'a, Result<crate::transport::ExecOutcome, TransportError>>
+        {
+            Box::pin(async move {
+                tokio::time::sleep(self.command).await;
+                Ok(crate::transport::ExecOutcome {
+                    exit: Some(0),
+                    stdout: "ran".to_owned(),
+                    stderr: String::new(),
+                    truncated: false,
+                })
+            })
+        }
+    }
+
+    async fn run_bounded(transport: &SlowProbe, timeout: Duration) -> HostResult {
+        let options = RunOptions {
+            timeout,
+            supervision: None,
+            ..RunOptions::default()
+        };
+        let results = tokio::time::timeout(
+            Duration::from_secs(5),
+            run(
+                transport,
+                &hosts(&["cold"]),
+                &Script::new(["true"]),
+                &WireCommand::default(),
+                &options,
+            ),
+        )
+        .await
+        .expect("the run timeout must bound the capability probe too")
+        .unwrap();
+        results.into_iter().next().unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_capability_probe_that_never_finishes_is_bounded_by_the_run_timeout() {
+        // First contact probes the host before the command, and that probe
+        // ran outside `RunOptions::timeout`: a host that accepted SSH and
+        // never finished it held the run forever, whatever the timeout said.
+        let transport = SlowProbe {
+            probe: None,
+            command: Duration::ZERO,
+        };
+        let row = run_bounded(&transport, Duration::from_millis(100)).await;
+        assert_eq!(row.status, HostStatus::Unreachable, "{row:?}");
+        // No command started, so a retry cannot run anything twice.
+        assert_eq!(row.retryable, Some(true), "{row:?}");
+        let error = row.error.unwrap_or_default();
+        assert!(error.contains("capability probe"), "{error}");
+        assert!(error.contains("100 ms"), "{error}");
+        assert!(error.contains("not started"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn the_probe_and_the_command_share_one_run_timeout() {
+        // Each alone fits in 400 ms, together they do not. The command gets
+        // what the probe left, so the row is the command timeout's: not
+        // retryable, because the command may be running, and naming
+        // the timeout the caller set rather than the remainder.
+        let transport = SlowProbe {
+            probe: Some(Duration::from_millis(250)),
+            command: Duration::from_millis(250),
+        };
+        let row = run_bounded(&transport, Duration::from_millis(400)).await;
+        assert_eq!(row.status, HostStatus::Unreachable, "{row:?}");
+        assert_eq!(row.retryable, Some(false), "{row:?}");
+        let error = row.error.unwrap_or_default();
+        assert!(error.contains("exceeded its 400 ms timeout"), "{error}");
+
+        // And with room for both, the command runs as it always did.
+        let row = run_bounded(&transport, Duration::from_secs(3)).await;
+        assert_eq!(row.status, HostStatus::Ok, "{row:?}");
+        assert_eq!(row.stdout, "ran");
+    }
+
+    #[tokio::test]
+    async fn a_cancel_whose_capability_probe_never_finishes_is_bounded_and_unconfirmed() {
+        // The cancel awaited the probe before its own kill deadline started,
+        // so a host that accepted SSH and never finished the probe held the
+        // cancellation forever: the one path meant for a host that is not
+        // answering waited on that host without a bound.
+        let transport = SlowProbe {
+            probe: None,
+            command: Duration::ZERO,
+        };
+        let killed = tokio::time::timeout(
+            Duration::from_secs(5),
+            cancel_supervised_within(
+                &transport,
+                &hosts(&["cold"]),
+                "cancel-probe-token",
+                Duration::ZERO,
+                Duration::from_millis(100),
+            ),
+        )
+        .await
+        .expect("the kill deadline must bound the capability probe too");
+        // Unanswered is not stopped: the caller reports it as unconfirmed.
+        assert!(killed.is_empty(), "{killed:?}");
     }
 
     #[tokio::test]

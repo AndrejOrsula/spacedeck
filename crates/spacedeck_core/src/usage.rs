@@ -147,8 +147,17 @@ impl UsageCounter {
     ///
     /// # Errors
     ///
-    /// As [`Self::note`].
+    /// As [`Self::note`], and [`std::io::ErrorKind::InvalidInput`] before
+    /// anything is written for a date that is not a calendar `YYYY-MM-DD`, or a
+    /// verb that is empty or holds a control character: either would be a
+    /// line the tally skips, or several lines where one use was meant.
     pub fn note_on(&self, date: &str, face: Face, verb: &str) -> std::io::Result<()> {
+        if !valid_date(date) || verb.is_empty() || verb.chars().any(char::is_control) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("not a usage line: date {date:?}, verb {verb:?}"),
+            ));
+        }
         if let Some(dir) = self.path.parent() {
             crate::statedir::create_private_dir(dir)?;
         }
@@ -302,15 +311,31 @@ fn tally_lines(text: &str, since: &str) -> Tally {
     tally
 }
 
+/// A calendar date as `YYYY-MM-DD`, Gregorian, so that comparing two of them
+/// as strings orders them as days.
 #[cfg(feature = "system")]
 fn valid_date(date: &str) -> bool {
-    date.len() == 10
+    let shaped = date.len() == 10
         && date.as_bytes()[4] == b'-'
         && date.as_bytes()[7] == b'-'
         && date
             .bytes()
             .enumerate()
-            .all(|(index, byte)| matches!(index, 4 | 7) || byte.is_ascii_digit())
+            .all(|(index, byte)| matches!(index, 4 | 7) || byte.is_ascii_digit());
+    if !shaped {
+        return false;
+    }
+    let number = |range: std::ops::Range<usize>| date[range].parse::<u32>().unwrap_or(0);
+    let (year, month, day) = (number(0..4), number(5..7), number(8..10));
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1..=days).contains(&day)
 }
 
 #[cfg(test)]
@@ -394,6 +419,49 @@ mod tests {
         );
         assert_eq!(tally.total, 1);
         assert_eq!(tally.skipped, 2);
+        // Shaped like dates, and not days: they would sort after every real one.
+        let tally = tally_lines(
+            "2026-13-01\tcli\tx\n2026-02-30\tcli\tx\n2026-04-31\tcli\tx\n2026-00-10\tcli\tx\n",
+            "2026-01-01",
+        );
+        assert_eq!((tally.total, tally.skipped), (0, 4));
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn calendar_dates_are_checked_by_month_and_leap_year() {
+        for good in ["2024-02-29", "2000-02-29", "2026-12-31", "2026-04-30"] {
+            assert!(valid_date(good), "{good}");
+        }
+        for bad in [
+            "2026-02-29",
+            "1900-02-29",
+            "2026-04-31",
+            "2026-13-01",
+            "2026-01-00",
+        ] {
+            assert!(!valid_date(bad), "{bad}");
+        }
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn a_note_that_would_not_be_one_line_is_refused_before_writing() {
+        let counter = scratch("refused");
+        for (date, verb) in [
+            ("2026-02-30", "status"),
+            ("2026-09-04", ""),
+            ("2026-09-04", "status\n2026-09-04\tcli\tforged"),
+            ("2026-09-04", "a\tb"),
+        ] {
+            let error = counter.note_on(date, Face::Cli, verb).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::InvalidInput,
+                "{date} {verb:?}"
+            );
+        }
+        assert!(!counter.path().exists());
     }
 
     #[cfg(unix)]

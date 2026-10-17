@@ -33,12 +33,12 @@ def _code() -> str:
     return SCRIPT.read_text(encoding="utf-8")
 
 
-def control(request: dict, state: Path | None = None) -> tuple[int, dict, str]:
+def control(request: dict, state: Path | None = None, code: str | None = None) -> tuple[int, dict, str]:
     request = dict(request)
     if state is not None:
         request.setdefault("state_base", str(state))
     proc = subprocess.run(
-        [sys.executable, "-c", _code(), "control"],
+        [sys.executable, "-c", _code() if code is None else code, "control"],
         input=json.dumps(request),
         text=True,
         capture_output=True,
@@ -52,11 +52,11 @@ def control(request: dict, state: Path | None = None) -> tuple[int, dict, str]:
     return proc.returncode, reply, proc.stderr
 
 
-def guard(context: dict, argv: list[str], stdin: bytes = b"") -> subprocess.CompletedProcess:
+def guard(context: dict, argv: list[str], stdin: bytes = b"", code: str | None = None) -> subprocess.CompletedProcess:
     encoded = base64.b64encode(json.dumps(context).encode("utf-8")).decode("ascii")
     try:
         return subprocess.run(
-            [sys.executable, "-c", _code(), "guard", encoded, "--", *argv],
+            [sys.executable, "-c", _code() if code is None else code, "guard", encoded, "--", *argv],
             input=stdin,
             capture_output=True,
             check=False,
@@ -160,6 +160,38 @@ def post_spawn_failure_code(ready: Path, observed: Path, release: Path) -> str:
             raise OSError("injected post-spawn failure")
 
         subprocess.Popen = injected_popen
+        """
+    )
+    marker = 'if __name__ == "__main__":'
+    return _code().replace(marker, injected + "\n" + marker, 1)
+
+
+def durability_trace_code(log: Path) -> str:
+    """The helper with every directory creation and fsync appended to ``log``.
+
+    Each record is ``mkdir <path>`` or ``fsync <path>``; an fsync is named by
+    the path its descriptor resolves to, so a test can tell which directory
+    entry was made durable and in what order.
+    """
+    injected = textwrap.dedent(
+        f"""
+        _traced_mkdir = os.mkdir
+        _traced_fsync = os.fsync
+
+        def _trace(kind, path):
+            with open({str(log)!r}, "a", encoding="utf-8") as stream:
+                stream.write(kind + " " + path + "\\n")
+
+        def traced_mkdir(path, *args, **kwargs):
+            _traced_mkdir(path, *args, **kwargs)
+            _trace("mkdir", os.path.abspath(path))
+
+        def traced_fsync(fd):
+            _traced_fsync(fd)
+            _trace("fsync", os.readlink("/proc/self/fd/%d" % fd))
+
+        os.mkdir = traced_mkdir
+        os.fsync = traced_fsync
         """
     )
     marker = 'if __name__ == "__main__":'
@@ -728,6 +760,31 @@ class WorkflowTargetTests(unittest.TestCase):
         self.assertEqual(marker.read_text(encoding="utf-8"), "x")
         different = guard(self.context(), ["sh", "-c", "exit 0"])
         self.assertEqual(different.returncode, 2)
+
+    def test_created_directories_are_durable_before_work_starts(self) -> None:
+        # A crash may drop a directory entry whose parent was never fsynced.
+        # A lost stage directory reads as "no stages" to reboot fencing, so
+        # every directory the authority creates must be named durably in its
+        # parent before the marker inside it, and the payload, can count.
+        log = Path(self.tmp.name) / "trace"
+        code = durability_trace_code(log)
+        self.assertEqual(control(dict(self.base, action="acquire"), self.state, code)[0], 0)
+        payload = f"printf 'payload -\\n' >> {log}"
+        self.assertEqual(guard(self.context(), ["sh", "-c", payload], b"", code).returncode, 0)
+        events = [tuple(line.split(" ", 1)) for line in log.read_text(encoding="utf-8").splitlines()]
+        created = [index for index, (kind, _) in enumerate(events) if kind == "mkdir"]
+        stages = str(self.marker_path().parent)
+        self.assertIn(("mkdir", str(self.state)), events)
+        self.assertIn(("mkdir", stages), events)
+        payload_at = events.index(("payload", "-"))
+        for index in created:
+            path = events[index][1]
+            parent_synced = [
+                later for later in range(index + 1, len(events))
+                if events[later] == ("fsync", os.path.dirname(path))
+            ]
+            self.assertTrue(parent_synced, f"parent of {path} never fsynced after mkdir: {events}")
+            self.assertLess(parent_synced[0], payload_at, f"parent of {path} synced after work began")
 
     def test_duplicate_stage_cannot_switch_external_work_policy(self) -> None:
         self.acquire()

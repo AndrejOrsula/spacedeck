@@ -913,7 +913,7 @@ async fn jobs_retention_warnings_match_test_backend_and_clear_when_refreshed() {
             assert_eq!(rendered, native, "current jobs retention DOM differs at {width} columns");
             let flat = rendered.split_whitespace().collect::<Vec<_>>().join(" ");
             assert!(
-                flat.contains("retention warning: prune failed on retention-host"),
+                flat.contains("retention warning: prune did not finish on retention-host"),
                 "current warning missing at {width} columns:\n{rendered}"
             );
             assert!(rendered.contains("sd-readable"), "readable job missing:\n{rendered}");
@@ -935,7 +935,7 @@ async fn jobs_retention_warnings_match_test_backend_and_clear_when_refreshed() {
             assert_eq!(rendered, native, "stale jobs retention DOM differs at {width} columns");
             let flat = rendered.split_whitespace().collect::<Vec<_>>().join(" ");
             assert!(
-                flat.contains("retention warning (stale; last successful listing): prune failed on retention-host"),
+                flat.contains("retention warning (stale; last successful listing): prune did not finish on retention-host"),
                 "stale warning missing at {width} columns:\n{rendered}"
             );
             assert!(rendered.contains("sd-readable"), "stale readable job missing:\n{rendered}");

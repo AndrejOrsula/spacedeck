@@ -589,6 +589,25 @@ mod tests {
     }
 
     #[test]
+    fn an_explicit_resume_run_id_is_documented_as_always_selecting_that_run() {
+        // `run_id`, when given, selects exactly that run whatever else the
+        // manifest name matches; it is *required* only when the name is
+        // ambiguous. "Selects ... when the manifest name has multiple runs"
+        // read as if it were ignored otherwise.
+        let page = McpReference.render().unwrap();
+        let resume = page
+            .split("### `resume`")
+            .nth(1)
+            .and_then(|rest| rest.split("\n### ").next())
+            .expect("resume is on the page");
+        assert!(
+            !resume.contains("when the manifest name has multiple runs"),
+            "{resume}"
+        );
+        assert!(resume.contains("selects exactly that run"), "{resume}");
+    }
+
+    #[test]
     fn an_index_row_is_one_line() {
         // A doc comment is wrapped for source width, and a table row that kept
         // those breaks would end the table at the first one.

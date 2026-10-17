@@ -825,14 +825,10 @@ impl NoSetsidWait {
         assert!(!real.is_empty(), "this test needs a real setsid to shadow");
 
         let shim = bin.join("setsid");
-        std::fs::write(
+        install_executable(
             &shim,
             format!("#!/bin/sh\ncase \"$1\" in --wait) exit 1;; esac\nexec {real} \"$@\"\n"),
-        )
-        .unwrap();
-        let mut perms = std::fs::metadata(&shim).unwrap().permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
-        std::fs::set_permissions(&shim, perms).unwrap();
+        );
         Self {
             inner: LocalTransport::new(),
             bin,
@@ -1073,4 +1069,31 @@ slots_per_job = 1
         2,
         "the unwind left a rank holding a slot: {occupancy:?}"
     );
+}
+
+/// Installed by a child process so this process never holds a writable
+/// descriptor on the executable: another thread's `fork` could inherit it,
+/// `exec` of the shim would fail with `ETXTBSY`, and a PATH search would run
+/// the real tool instead.
+fn install_executable(path: impl AsRef<std::path::Path>, text: impl AsRef<[u8]>) {
+    let path = path.as_ref();
+    let mut staging = path.as_os_str().to_owned();
+    staging.push(".src");
+    let staging = std::path::PathBuf::from(staging);
+    std::fs::write(&staging, text)
+        .unwrap_or_else(|error| panic!("write {}: {error}", staging.display()));
+    let installed = std::process::Command::new("/usr/bin/install")
+        .args(["-m", "700"])
+        .arg(&staging)
+        .arg(path)
+        .output()
+        .unwrap_or_else(|error| panic!("install {}: {error}", path.display()));
+    assert!(
+        installed.status.success(),
+        "install {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    std::fs::remove_file(&staging)
+        .unwrap_or_else(|error| panic!("remove {}: {error}", staging.display()));
 }

@@ -42,6 +42,7 @@ use spacedeck::contract::Summary;
 use spacedeck::job::JobId;
 
 use crate::answers;
+use crate::operations::folded;
 #[cfg(test)]
 use crate::operations::{cancel_answer, cancel_stopped, sync_counts, transfer_verdict};
 use crate::state::{FaceError, Spacedeck};
@@ -94,25 +95,6 @@ pub use crate::requests::{
     NoArgs, PeekBackend, PeekSessionArgs, PlansRevokeArgs, ReplayArgs, ResumeArgs, RunArgs,
     SubmitArgs, SyncArgs, SyncPlanArgs, WakeArgs,
 };
-
-struct ReplayRunRequest<'a> {
-    args: &'a ReplayArgs,
-    entry: &'a AuditEntry,
-    expression: &'a str,
-    command: &'a [String],
-    cwd: Option<String>,
-    env: &'a [String],
-    script: Option<std::path::PathBuf>,
-}
-
-struct PreparedReplayRun {
-    hosts: Vec<spacedeck::Host>,
-    names: Vec<String>,
-    script_argv: Vec<String>,
-    script_body: Option<String>,
-    rendered: spacedeck::render::Script,
-    options: spacedeck::exec::RunOptions,
-}
 
 #[rmcp::tool_router]
 impl Spacedeck {
@@ -651,8 +633,10 @@ impl Spacedeck {
     /// Every target needs a `mac` in the inventory, and a set containing one
     /// without is refused whole rather than half done. The packet is UDP to
     /// the broadcast address and is harmless where it cannot reach, so the
-    /// local send is always attempted; `via` names peers to send it from as
-    /// well, for a fleet this machine has no broadcast route to.
+    /// local send is attempted whenever the wake goes ahead; `via` names peers
+    /// to send it from as well, for a fleet this machine has no broadcast
+    /// route to. Each relay is checked first, within the connect timeout, and
+    /// the first unusable one refuses the wake with nothing sent.
     #[rmcp::tool(annotations(read_only_hint = false, destructive_hint = false))]
     pub(crate) async fn wake(
         &self,
@@ -676,267 +660,10 @@ impl Spacedeck {
         &self,
         Parameters(args): Parameters<ReplayArgs>,
     ) -> Result<Json<answers::Gated<answers::Replay>>, ErrorData> {
-        let log = self
-            .audit_log()
-            .ok_or_else(|| {
-                ErrorData::invalid_params(
-                    "this server keeps no audit log, so there is no record to replay",
-                    None,
-                )
-            })?
-            .clone();
-        // Every actor's records: a server is driven by agents that do not
-        // share the operator's user name, and a record made through this face
-        // must be replayable through it.
-        let record_id = args.record_id.clone();
-        let entry = self
-            .run_blocking(move || spacedeck::audit::find_record(&log, &record_id, ""))
+        self.replay_operation(args)
             .await
-            .map_err(|error| ErrorData::internal_error(error, None))?
-            .map_err(|error| replay_lookup_error(&error))?;
-        let replay =
-            spacedeck::audit::replay_of(&entry).map_err(|e| ErrorData::invalid_params(e, None))?;
-
-        match replay {
-            spacedeck::audit::Replay::Run {
-                on,
-                argv,
-                cwd,
-                env,
-                script,
-            } => {
-                let expression = args.hosts.clone().unwrap_or(on);
-                let Json(answer) = self
-                    .replay_run(ReplayRunRequest {
-                        args: &args,
-                        entry: &entry,
-                        expression: &expression,
-                        command: &argv,
-                        cwd,
-                        env: &env,
-                        script,
-                    })
-                    .await?;
-                Ok(Json(match answer {
-                    answers::Gated::Plan(plan) => answers::Gated::Plan(plan),
-                    answers::Gated::Done(run) => answers::Gated::Done(answers::Replay::Run(run)),
-                }))
-            }
-            spacedeck::audit::Replay::Submit {
-                on,
-                manifest,
-                digest,
-            } => {
-                let token = args.idempotency_token.clone().ok_or_else(|| {
-                    ErrorData::invalid_params(
-                        format!(
-                            "record {} is a submit, and replaying it needs an \
-                             `idempotency_token`: without one a retry after a timeout places the \
-                             work twice",
-                            entry.id
-                        ),
-                        None,
-                    )
-                })?;
-                let manifest_path = manifest.clone();
-                let text = self
-                    .run_blocking(move || {
-                        spacedeck::statedir::read_to_string_bounded(
-                            &manifest_path,
-                            spacedeck::statedir::MAX_STATE_READ_BYTES,
-                        )
-                    })
-                    .await
-                    .map_err(|error| ErrorData::internal_error(error, None))?
-                    .map_err(|error| {
-                        ErrorData::invalid_params(
-                            format!("could not read {}: {error}", manifest.display()),
-                            None,
-                        )
-                    })?;
-                if spacedeck::token::digest(&text) != digest {
-                    return Err(ErrorData::invalid_params(
-                        format!(
-                            "{} has changed since record {} submitted it; submit it afresh \
-                             rather than replaying a record of a different file",
-                            manifest.display(),
-                            entry.id
-                        ),
-                        None,
-                    ));
-                }
-                let Json(answer) = self
-                    .submit(Parameters(SubmitArgs {
-                        manifest: text,
-                        drain: Some(false),
-                        idempotency_token: token,
-                        run_id: args.run_id.clone(),
-                        hosts: args.hosts.clone().or(on),
-                        plan: args.plan,
-                        plan_token: args.plan_token.clone(),
-                    }))
-                    .await?;
-                Ok(Json(match answer {
-                    answers::Gated::Plan(plan) => answers::Gated::Plan(plan),
-                    answers::Gated::Done(submitted) => {
-                        answers::Gated::Done(answers::Replay::Submit(Box::new(submitted)))
-                    }
-                }))
-            }
-        }
-    }
-
-    async fn prepare_replay_run(
-        &self,
-        request: &ReplayRunRequest<'_>,
-    ) -> Result<PreparedReplayRun, ErrorData> {
-        let hosts = self.exec_hosts(request.expression)?;
-        let names: Vec<String> = hosts.iter().map(|h| h.name.clone()).collect();
-        let script_argv;
-        let mut script_body = None;
-        let mut rendered = if let Some(path) = &request.script {
-            let display = path.display().to_string();
-            let read_path = path.clone();
-            let body = self
-                .run_blocking(move || {
-                    spacedeck::statedir::read_to_string_bounded(
-                        &read_path,
-                        spacedeck::statedir::MAX_STATE_READ_BYTES,
-                    )
-                })
-                .await
-                .map_err(|error| ErrorData::internal_error(error, None))?
-                .map_err(|error| {
-                    ErrorData::invalid_params(format!("could not read {display}: {error}"), None)
-                })?;
-            script_body = Some(body.clone());
-            script_argv = vec!["--script".to_owned(), display];
-            spacedeck::render::Script::from_body(body)
-        } else {
-            script_argv = request.command.to_vec();
-            spacedeck::render::Script::new(request.command.to_vec())
-        };
-        if let Some(cwd) = &request.cwd {
-            rendered = rendered.with_cwd(cwd);
-        }
-        // The record names the variables it carried, not their values: a
-        // secret travels on stdin and is never written to the trail.
-        // So a replay lifts them from *this* process's environment, and a name
-        // that is not set here is refused rather than sent empty — the failure
-        // a silently absent credential produces is minutes away from its cause.
-        let missing = spacedeck::env::missing(request.env);
-        if !missing.is_empty() {
-            return Err(ErrorData::invalid_params(
-                format!(
-                    "record {} carried {}, which {} not set for this server, so a replay would \
-                     run without {}",
-                    request.entry.id,
-                    missing.join(", "),
-                    if missing.len() == 1 { "is" } else { "are" },
-                    if missing.len() == 1 { "it" } else { "them" }
-                ),
-                None,
-            ));
-        }
-        for (name, value) in spacedeck::env::lift(request.env) {
-            rendered = rendered.with_secret_env(name, value);
-        }
-        let options = spacedeck::exec::RunOptions::for_commands(&self.config().defaults);
-        Ok(PreparedReplayRun {
-            hosts,
-            names,
-            script_argv,
-            script_body,
-            rendered,
-            options,
-        })
-    }
-
-    /// The `run` half of a replay: the gate, the run, and a record that says
-    /// which record it came from.
-    ///
-    /// Not `run`'s own body, because a replay carries a working directory and
-    /// an environment that a `run` call over this face cannot: they came from
-    /// wherever the original ran, and dropping them would replay something
-    /// else.
-    async fn replay_run(
-        &self,
-        request: ReplayRunRequest<'_>,
-    ) -> Result<Json<answers::Gated<answers::ReplayRun>>, ErrorData> {
-        let PreparedReplayRun {
-            hosts,
-            names,
-            script_argv,
-            script_body,
-            rendered,
-            options,
-        } = self.prepare_replay_run(&request).await?;
-        let summary = format!(
-            "replay {} on {} host(s): {}",
-            request.entry.id,
-            names.len(),
-            names.join(", ")
-        );
-        if let Some(plan) = self.gate_with_plan(
-            &crate::state::Gate {
-                face: self.face(),
-                action: "replay",
-                token: request.args.plan_token.as_deref(),
-                summary: &summary,
-                on: request.expression,
-                argv: script_argv.clone(),
-                hosts: &names,
-                payload: json!({
-                    "record_id": request.entry.id,
-                    "hosts": request.expression,
-                    "argv": script_argv.clone(),
-                    "cwd": request.cwd.clone(),
-                    "env_names": request.env.to_vec(),
-                    "script": request.script.as_ref().map(|path| path.display().to_string()),
-                    "script_body": script_body,
-                    "timeout_secs": options.timeout.as_secs(),
-                    "max_concurrent": options.max_concurrent,
-                    "retries": options.retries,
-                    "retry_backoff_ms": options.retry_backoff.as_millis(),
-                    "aggregate_output_bytes": options.aggregate_output_bytes,
-                }),
-                plan_only: false,
-            },
-            request.args.plan.unwrap_or(false),
-        )? {
-            return Ok(Json(answers::Gated::Plan(plan)));
-        }
-
-        let wire = spacedeck::WireCommand::default();
-        let results = spacedeck::exec::run(self.transport(), &hosts, &rendered, &wire, &options)
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-        let summary_counts = Summary::of(&results);
-        self.record(
-            &AuditEntry::for_run(spacedeck::audit::RunRecord {
-                face: self.face(),
-                on: request.expression,
-                hosts: &names,
-                argv: &script_argv,
-                cwd: request.cwd.as_deref(),
-                env: request.env,
-                script: request
-                    .script
-                    .as_ref()
-                    .map(|path| path.display().to_string())
-                    .as_deref(),
-                replay_of: Some(&request.entry.id),
-            })
-            .summary(summary_counts),
-        );
-        let folds = spacedeck::contract::fold_results(&results);
-        Ok(Json(answers::Gated::Done(answers::ReplayRun {
-            schema: answers::schema(),
-            ok: summary_counts.failed == 0 && summary_counts.unreachable == 0,
-            replay_of: request.entry.id.clone(),
-            folded: folded(&results, folds),
-            summary: summary_counts,
-        })))
+            .map(Json)
+            .map_err(ErrorData::from)
     }
 
     /// Queue a manifest's jobs onto the fleet.
@@ -1023,11 +750,12 @@ impl Spacedeck {
             .map_err(ErrorData::from)
     }
 
-    /// Re-adopt a coordinated run and place what is left. Optional `run_id`
-    /// selects one exact submission when the manifest name has multiple runs;
-    /// omission succeeds only for one catalog match. Legacy state is readable
-    /// but cannot authorize placement. A partial gang restart remains refused
-    /// because its original admission and peer world must remain fixed.
+    /// Re-adopt a coordinated run and place what is left. An explicit
+    /// `run_id` selects exactly that run; it is required only when the
+    /// manifest name matches more than one, since omission succeeds only for
+    /// one catalog match. Legacy state is readable but cannot authorize
+    /// placement. A partial gang restart remains refused because its original
+    /// admission and peer world must remain fixed.
     #[rmcp::tool(annotations(read_only_hint = false, destructive_hint = true))]
     pub(crate) async fn resume(
         &self,
@@ -1062,23 +790,6 @@ impl Spacedeck {
             .map(Json)
             .map_err(ErrorData::from)
     }
-}
-
-/// A replay whose record could not be picked, classified as the command line
-/// classifies it.
-///
-/// A missing record is `not_found`; an ambiguous prefix is
-/// `invalid_arguments`, because more of the id is the caller's fix; an
-/// unreadable log is `internal`. Classification never parses display text.
-fn replay_lookup_error(error: &spacedeck::audit::AuditLookupError) -> ErrorData {
-    use spacedeck::audit::AuditLookupError;
-    let message = error.to_string();
-    let code = match error {
-        AuditLookupError::NotFound { .. } => spacedeck::contract::ErrorCode::NotFound,
-        AuditLookupError::Ambiguous { .. } => spacedeck::contract::ErrorCode::InvalidArguments,
-        AuditLookupError::Read { .. } => return FaceError::internal(message).into(),
-    };
-    FaceError::coded(code, message).into()
 }
 
 /// Which of a listener's tokens authorised this request, if either.
@@ -1153,83 +864,6 @@ fn tool_is_read_only(name: &str) -> bool {
         .and_then(|tool| tool.annotations.as_ref())
         .and_then(|annotations| annotations.read_only_hint)
         .unwrap_or(false)
-}
-
-/// The folded answers, as the answer type carries them.
-///
-/// `Fold` keeps the hosts as a list and renders them as a rangeset on demand;
-/// the answer carries the rendered form, because that is what a reader wants
-/// and what this face has always sent.
-///
-/// The core folds on output and exit code. Each of its folds is split again
-/// here by the class of the outcome: `status` and `retryable`, in
-/// first-seen order. Not by the error sentence: a transport error names its
-/// host ("could not reach a: ..."), so splitting on it gave every down host a
-/// row of its own and fifty down hosts fifty rows. The row carries the first
-/// host's `error`, and `errors` by host when the hosts' sentences differ, so
-/// no reason is lost. Status follows the exit code, so a core fold almost never
-/// splits; when it does, the shared text is cloned for the earlier splits and
-/// moved into the last, and for a fold that does not split nothing is cloned.
-fn folded(
-    results: &[spacedeck::contract::HostResult],
-    folds: Vec<spacedeck::contract::Fold>,
-) -> Vec<answers::Fold> {
-    let by_host: std::collections::HashMap<&str, &spacedeck::contract::HostResult> = results
-        .iter()
-        .map(|result| (result.host.as_str(), result))
-        .collect();
-    let mut rows = Vec::with_capacity(folds.len());
-    for fold in folds {
-        let mut splits: Vec<(&spacedeck::contract::HostResult, Vec<String>)> = Vec::new();
-        for host in &fold.hosts {
-            let Some(result) = by_host.get(host.as_str()).copied() else {
-                continue;
-            };
-            match splits.iter_mut().find(|(first, _)| {
-                first.status == result.status && first.retryable == result.retryable
-            }) {
-                Some((_, hosts)) => hosts.push(host.clone()),
-                None => splits.push((result, vec![host.clone()])),
-            }
-        }
-        let spacedeck::contract::Fold {
-            output,
-            stderr,
-            exit,
-            ..
-        } = fold;
-        let mut shared = Some((output, stderr));
-        let last = splits.len().saturating_sub(1);
-        for (index, (first, hosts)) in splits.into_iter().enumerate() {
-            let (stdout, stderr) = if index == last {
-                shared.take().unwrap_or_default()
-            } else {
-                shared.clone().unwrap_or_default()
-            };
-            let distinct = hosts
-                .iter()
-                .filter_map(|host| by_host.get(host.as_str()))
-                .any(|result| result.error != first.error);
-            let errors = distinct.then(|| {
-                hosts
-                    .iter()
-                    .filter_map(|host| by_host.get(host.as_str()))
-                    .filter_map(|result| Some((result.host.clone(), result.error.clone()?)))
-                    .collect()
-            });
-            rows.push(answers::Fold {
-                hosts: spacedeck::contract::fold_hosts(&hosts),
-                status: first.status,
-                exit,
-                stdout,
-                stderr,
-                error: first.error.clone(),
-                errors,
-                retryable: first.retryable,
-            });
-        }
-    }
-    rows
 }
 
 pub(crate) fn profile_lookup_error(error: &spacedeck::sync::SyncError) -> ErrorData {
@@ -1994,7 +1628,7 @@ mod tests {
         ];
         for (error, code) in cases {
             let message = error.to_string();
-            let mapped = super::replay_lookup_error(&error);
+            let mapped = rmcp::ErrorData::from(crate::operations::replay_lookup_error(&error));
             assert_eq!(mapped.message, message);
             assert_eq!(mapped.data.as_ref().unwrap()["code"], code);
         }

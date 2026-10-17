@@ -859,6 +859,39 @@ pub fn resume_liveness_detail(errors: &[ResumeLivenessError]) -> Option<String> 
     })
 }
 
+/// What introduces each non-fatal drain warning appended to an answer note.
+///
+/// A drain that places work can hit problems that do not end it, chiefly a
+/// lost job whose leases could not be reclaimed, so its slots stay held. The
+/// answers have no field for them; they ride on the note instead, each behind
+/// this separator, so a face that otherwise replaces the note with its own
+/// sentence can still find and show them. A served answer uses the same text.
+pub const NOTE_WARNING_SEPARATOR: &str = "; warning: ";
+
+/// The most drain warnings one answer note carries; the rest are counted.
+pub const MAX_NOTE_WARNINGS: usize = 8;
+
+/// `note` with each drain warning appended behind [`NOTE_WARNING_SEPARATOR`].
+#[must_use]
+pub fn note_with_warnings(mut note: String, warnings: &[String]) -> String {
+    for warning in warnings {
+        note.push_str(NOTE_WARNING_SEPARATOR);
+        note.push_str(warning);
+    }
+    note
+}
+
+/// The drain warnings carried by an answer note, as one line starting at the
+/// first `warning: `, when there are any.
+///
+/// The notes warnings are appended to are fixed sentences, none containing
+/// [`NOTE_WARNING_SEPARATOR`], so its first occurrence starts the warnings.
+#[must_use]
+pub fn note_warnings(note: &str) -> Option<&str> {
+    note.find(NOTE_WARNING_SEPARATOR)
+        .map(|at| &note[at + "; ".len()..])
+}
+
 /// Typed resume result.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(untagged)]
@@ -1252,6 +1285,19 @@ pub trait FleetOps: Threadsafe {
         Box::pin(async move { Err(OpsError::unsupported("peek")) })
     }
 
+    /// One session's visible pane, constrained to the backend named by its
+    /// selected listing row. Implementations without backend-aware peeking
+    /// retain their existing behavior through `peek`.
+    fn peek_for_backend<'a>(
+        &'a self,
+        host: &'a str,
+        session: &'a str,
+        backend: spacedeck::session::Backend,
+    ) -> OpsFuture<'a, Result<String, OpsError>> {
+        let _ = backend;
+        self.peek(host, session)
+    }
+
     /// The argv that attaches a terminal to a session, or `None` if this
     /// backend has no terminal to hand over or `backend` names no multiplexer
     /// it knows.
@@ -1587,9 +1633,15 @@ impl FleetOps for CannedOps {
     ) -> OpsFuture<'a, Result<LogChunk, OpsError>> {
         Box::pin(async move {
             let whole = self.logs.get(job).cloned().unwrap_or_default();
-            let start = usize::try_from(offset)
+            let mut start = usize::try_from(offset)
                 .unwrap_or(usize::MAX)
                 .min(whole.len());
+            // A byte offset can land inside a multi-byte character, where a
+            // slice panics; skip to the next whole one. `whole.len()` is
+            // always a boundary, so this ends.
+            while !whole.is_char_boundary(start) {
+                start += 1;
+            }
             let text = whole[start..].to_owned();
             Ok(LogChunk {
                 next_offset: whole.len() as u64,
@@ -1711,6 +1763,50 @@ mod native {
 
     /// Maximum manifest paths retained by the native picker.
     const MAX_MANIFEST_FILES: usize = 256;
+
+    /// A drain's non-fatal warnings, collected for its answer.
+    ///
+    /// The recorder's sink is a shared `Fn` called from inside the drain, so
+    /// the lines go through a mutex rather than to stderr, which would corrupt
+    /// the terminal the cockpit is drawn on.
+    ///
+    /// At most [`super::MAX_NOTE_WARNINGS`] are kept, then counted: a failing
+    /// ledger warns once per placed job, and a status line is one row.
+    #[derive(Default)]
+    struct DrainWarnings(std::sync::Mutex<(Vec<String>, usize)>);
+
+    impl DrainWarnings {
+        fn push(&self, message: &str) {
+            let mut kept = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if kept.0.len() < super::MAX_NOTE_WARNINGS {
+                kept.0.push(message.to_owned());
+            } else {
+                kept.1 += 1;
+            }
+        }
+
+        fn take(&self) -> Vec<String> {
+            let (mut warnings, omitted) = std::mem::take(
+                &mut *self
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            if omitted > 0 {
+                warnings.push(format!("{omitted} more not shown"));
+            }
+            warnings
+        }
+
+        /// A failed drain's error, still carrying what went wrong before it.
+        fn onto_error(&self, mut error: OpsError) -> OpsError {
+            error.message = super::note_with_warnings(error.message, &self.take());
+            error
+        }
+    }
 
     /// Maximum successful job-to-host bindings retained by one cockpit.
     ///
@@ -2210,6 +2306,23 @@ mod native {
         /// Makes a short-lived client over this session's shared context.
         fn job_client(&self) -> JobClient<'_> {
             JobClient::with_contexts(self.transport.as_ref(), Arc::clone(&self.contexts))
+        }
+
+        /// The recorder a submit or resume drain reports through: ledger,
+        /// `job_done` hook, and `warn` for what fails without ending the
+        /// drain — a ledger write, a hook, or a lost job's reclaim.
+        ///
+        /// The CLI and the server print those to stderr; here stderr is the
+        /// screen, so the caller collects them into the answer instead.
+        fn drain_recorder<'a>(
+            &self,
+            manifest: &str,
+            warn: &'a (dyn Fn(&str) + Send + Sync),
+        ) -> spacedeck::schedule::Recorder<'a> {
+            spacedeck::schedule::Recorder::for_manifest(manifest)
+                .with_ledger(self.ledger.clone())
+                .with_job_done(self.config.hooks.job_done.clone())
+                .reporting_to(warn)
         }
 
         /// The configured bound for concurrent native reads.
@@ -3756,10 +3869,9 @@ mod native {
             let PreparedSubmit {
                 prepared, names, ..
             } = prepared;
-            let recorder =
-                spacedeck::schedule::Recorder::for_manifest(&prepared.manifest.manifest.name)
-                    .with_ledger(self.ledger.clone())
-                    .with_job_done(self.config.hooks.job_done.clone());
+            let warnings = DrainWarnings::default();
+            let warn = |message: &str| warnings.push(message);
+            let recorder = self.drain_recorder(&prepared.manifest.manifest.name, &warn);
             // Placed, not drained, unless the request explicitly asks for
             // the bounded drain path. A tokened submission is claimed at the
             // pinned authority, as the CLI and the server claim it;
@@ -3776,7 +3888,7 @@ mod native {
                 &recorder,
             )
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| warnings.onto_error(e.to_string().into()))?;
             self.record(
                 &spacedeck::audit::AuditEntry::new(spacedeck::audit::Face::Tui, "submit")
                     .on(&prepared.expression)
@@ -3787,13 +3899,17 @@ mod native {
                 &prepared,
                 &submitted.run_id,
                 submitted.outcome,
+                &warnings.take(),
             )?))
         }
 
+        /// The submit answer, with the drain's non-fatal `warnings` on its
+        /// note so the status line shows them.
         fn submit_answer(
             prepared: &spacedeck::schedule::Prepared,
             run_id: &spacedeck::run::RunId,
             submitted: spacedeck::schedule::SubmittedSubmission,
+            warnings: &[String],
         ) -> Result<SubmitAnswer, OpsError> {
             match submitted {
                 spacedeck::schedule::SubmittedSubmission::AlreadyDone { owner } => {
@@ -3845,7 +3961,10 @@ mod native {
                         finished,
                         running,
                         unplaced,
-                        note: "watch the Jobs tab for live status".to_owned(),
+                        note: super::note_with_warnings(
+                            "watch the Jobs tab for live status".to_owned(),
+                            warnings,
+                        ),
                     }))
                 }
                 spacedeck::schedule::SubmittedSubmission::Gang(_) => Err(OpsError::refused(
@@ -3971,11 +4090,14 @@ mod native {
             Ok(Gated::Plan(plan))
         }
 
+        /// The resume answer, with the drain's non-fatal `warnings` on its
+        /// note so the status line shows them.
         fn resumed_answer(
             request: &ResumeRequest,
             found: spacedeck::schedule::Resumption,
             run_id: &spacedeck::run::RunId,
             report: &spacedeck::schedule::DrainReport,
+            warnings: &[String],
         ) -> Resumed {
             let running = report
                 .running
@@ -4005,7 +4127,10 @@ mod native {
                 remaining: found.remaining.len(),
                 running,
                 unplaced,
-                note: "what fitted now was placed; call resume again for the rest".to_owned(),
+                note: super::note_with_warnings(
+                    "what fitted now was placed; call resume again for the rest".to_owned(),
+                    warnings,
+                ),
                 unread_excluded: found.unread_excluded,
                 liveness_errors: resume_liveness_errors(&found.liveness_errors),
             }
@@ -4064,18 +4189,18 @@ mod native {
             let client = self.job_client();
             let mut options = self.submit_options(None, false);
             options.run_id = Some(coordinated.run_id.clone());
+            let warnings = DrainWarnings::default();
+            let warn = |message: &str| warnings.push(message);
             let drained = spacedeck::schedule::resume_coordinated_manifest(
                 &client,
                 &coordinated,
                 &options,
                 &authority,
                 self.inventory.hosts(),
-                &spacedeck::schedule::Recorder::for_manifest(&found.manifest.manifest.name)
-                    .with_ledger(self.ledger.clone())
-                    .with_job_done(self.config.hooks.job_done.clone()),
+                &self.drain_recorder(&found.manifest.manifest.name, &warn),
             )
             .await
-            .map_err(|error| coordinated_resume_ops_error(&error))?;
+            .map_err(|error| warnings.onto_error(coordinated_resume_ops_error(&error)))?;
             let run_id = drained.run_id;
             let report = drained.report;
             self.record(
@@ -4085,7 +4210,7 @@ mod native {
                     .argv([request.manifest_id.clone()]),
             );
             Ok(Gated::Completed(ResumeAnswer::Placed(
-                Self::resumed_answer(&request, found, &run_id, &report),
+                Self::resumed_answer(&request, found, &run_id, &report, &warnings.take()),
             )))
         }
     }
@@ -4433,7 +4558,7 @@ mod native {
                 // against a 0.15 s baseline. An unreachable host still
                 // contributes nothing rather than failing the whole view, and
                 // is still counted, so the gap is announced rather than hidden.
-                let listing = spacedeck::listing::list_jobs_with_run_authority(
+                let listing = spacedeck::listing::list_jobs_within(
                     &client,
                     &self.hosts,
                     scope,
@@ -4441,6 +4566,7 @@ mod native {
                     spacedeck::listing::Retention::Days(self.config.defaults.job_retention_days),
                     self.config.token_authority.as_ref(),
                     self.inventory.hosts(),
+                    self.config.defaults.telemetry_timeout,
                 )
                 .await;
                 if let Some(error) =
@@ -4957,8 +5083,13 @@ mod native {
                 // The sweep is the core's; the rows are this view's. A host
                 // that cannot be reached contributes nothing and is counted,
                 // which is the same everywhere because it happens once.
-                let sweep =
-                    spacedeck::ops::sessions(&client, &self.hosts, self.read_concurrency()).await;
+                let sweep = spacedeck::ops::sessions(
+                    &client,
+                    &self.hosts,
+                    self.read_concurrency(),
+                    self.config.defaults.telemetry_timeout,
+                )
+                .await;
                 if let Some(error) =
                     unanswered_listing("sessions", self.hosts.len(), sweep.unreachable)
                 {
@@ -4998,6 +5129,29 @@ mod native {
                     session,
                     None,
                     spacedeck::ops::DEFAULT_PEEK_LINES,
+                    self.config.defaults.telemetry_timeout,
+                )
+                .await?;
+                Ok(peek.text)
+            })
+        }
+
+        fn peek_for_backend<'a>(
+            &'a self,
+            host: &'a str,
+            session: &'a str,
+            backend: spacedeck::session::Backend,
+        ) -> OpsFuture<'a, Result<String, OpsError>> {
+            Box::pin(async move {
+                let entry = self.host_named(host)?;
+                let client = self.job_client();
+                let peek = spacedeck::ops::peek_session(
+                    &client,
+                    entry,
+                    session,
+                    Some(backend),
+                    spacedeck::ops::DEFAULT_PEEK_LINES,
+                    self.config.defaults.telemetry_timeout,
                 )
                 .await?;
                 Ok(peek.text)
@@ -5009,6 +5163,7 @@ mod native {
             // exactly how a tmux session came to be attached with the wrong
             // client.
             let backend = spacedeck::session::Backend::parse(backend)?;
+            spacedeck::session::check_attach_name(backend, session).ok()?;
             let entry = self.inventory.get(host)?;
             if entry.local {
                 return Some(match backend {
@@ -5032,12 +5187,7 @@ mod native {
             // line logs in as whoever runs it, whose $HOME holds none of the
             // sessions just listed.
             let user = (resolved.user != local).then(|| resolved.user.clone());
-            Some(spacedeck::session::attach_command(
-                backend,
-                &entry.addr,
-                session,
-                user.as_deref(),
-            ))
+            spacedeck::session::attach_command(backend, &entry.addr, session, user.as_deref()).ok()
         }
 
         fn attach_argv_async<'a>(
@@ -5079,7 +5229,7 @@ mod native {
                 let Some(log) = self.audit.clone() else {
                     return Ok(Counted::default());
                 };
-                let actor = std::env::var("USER").unwrap_or_default();
+                let actor = spacedeck::audit::current_actor();
                 let read = self
                     .run_blocking(move || {
                         log.read_counted(200, &|entry| {
@@ -5538,19 +5688,22 @@ mod native {
                         "there is no plan store on this machine",
                     ));
                 };
-                match store.revoke(token) {
-                    Ok(()) => {
-                        self.record(
-                            &spacedeck::audit::AuditEntry::new(
-                                spacedeck::audit::Face::Tui,
-                                "plans revoke",
-                            )
-                            .argv([token.to_owned()]),
-                        );
-                        Ok(format!("{token} revoked"))
+                let note = match store.revoke(token) {
+                    Ok(()) => format!("{token} revoked"),
+                    // As the server answers it: cleanup revokes tokens that may
+                    // already be spent, and must not replace a real failure.
+                    Err(spacedeck::plan::PlanError::Unknown { .. }) => {
+                        "no such token; it was already used, revoked, or expired".to_owned()
                     }
-                    Err(error) => Err(error.to_string().into()),
-                }
+                    Err(error) => return Err(error.to_string().into()),
+                };
+                // The token is a bearer credential: kept out of the trail, as
+                // the server and CLI record it.
+                self.record(
+                    &spacedeck::audit::AuditEntry::new(spacedeck::audit::Face::Tui, "plans revoke")
+                        .argv(["revoke"]),
+                );
+                Ok(note)
             })
         }
 
@@ -5618,7 +5771,7 @@ mod native {
                 if request.plan_only {
                     self.plan_resume(prepared)
                 } else {
-                    self.execute_resume(prepared).await
+                    Box::pin(self.execute_resume(prepared)).await
                 }
             })
         }
@@ -6146,6 +6299,9 @@ command = ["true"]
                     "work run".to_owned(),
                 ])
             );
+            for name in ["-c", "--help"] {
+                assert_eq!(ops.attach_argv("localhost", name, "zellij"), None);
+            }
         }
 
         #[tokio::test]
@@ -6289,6 +6445,91 @@ command = ["true"]
                 assert!(error.message.contains("may still be running"), "{error}");
                 assert!(!error.message.contains("no job"), "{error}");
             }
+            let _ = std::fs::remove_dir_all(state);
+        }
+
+        #[test]
+        fn drain_warnings_are_capped_and_the_rest_counted() {
+            let warnings = super::DrainWarnings::default();
+            for index in 0..20 {
+                warnings.push(&format!("w{index}"));
+            }
+            let kept = warnings.take();
+            assert_eq!(kept.len(), crate::ops::MAX_NOTE_WARNINGS + 1, "{kept:?}");
+            assert_eq!(kept.last().map(String::as_str), Some("12 more not shown"));
+            assert!(warnings.take().is_empty());
+        }
+
+        #[test]
+        fn a_failed_lost_job_reclaim_reaches_the_submit_answer_and_status_line() {
+            use spacedeck::schedule::DrainObserver as _;
+
+            // The drain calls this when a job it saw `lost` kept its leases
+            // because the reclaim failed. Without a sink on the recorder the
+            // TUI dropped it, and stderr would corrupt the screen.
+            let (ops, state) =
+                native_plan_ops_with_transport("reclaim-warning", refusing_transport());
+            let id = spacedeck::job::JobId::mint();
+            let lost = spacedeck::schedule::JobOutcome {
+                index: 0,
+                id: id.clone(),
+                host: "edge".to_owned(),
+                tag: None,
+                status: spacedeck::job::JobStatus::Lost,
+                slots: 1,
+                placed_at_unix_ms: 0,
+            };
+            let failure = spacedeck::jobs::JobClientError::Transport(
+                spacedeck::transport::TransportError::ExecFailed {
+                    host: "edge".to_owned(),
+                    message: "injected reclaim failure".to_owned(),
+                },
+            );
+            let warnings = super::DrainWarnings::default();
+            let warn = |message: &str| warnings.push(message);
+            ops.drain_recorder("reclaim", &warn)
+                .reclaim_failed(&lost, &failure);
+
+            let host = ops.inventory.hosts()[0].clone();
+            let prepared = spacedeck::schedule::prepare_submit(
+                "[manifest]\nname = \"reclaim\"\non = \"edge\"\n\n[job]\ncommand = [\"true\"]\n",
+                None,
+                None,
+                &ops.config.limits,
+                &|_| Ok(vec![host.clone()]),
+            )
+            .unwrap();
+            let run_id = spacedeck::run::RunId::parse("a".repeat(64)).unwrap();
+            let submitted = spacedeck::schedule::SubmittedSubmission::Matrix(Box::new(
+                spacedeck::schedule::SubmitReport {
+                    report: spacedeck::schedule::DrainReport {
+                        finished: vec![lost],
+                        running: Vec::new(),
+                        unplaced: Vec::new(),
+                    },
+                    prune_failed: Vec::new(),
+                    stored_on: Some("edge".to_owned()),
+                },
+            ));
+            let answer =
+                NativeOps::submit_answer(&prepared, &run_id, submitted, &warnings.take()).unwrap();
+
+            let super::SubmitAnswer::Placed(placed) = &answer else {
+                panic!("a drained matrix is a placement: {answer:?}")
+            };
+            let expected = format!(
+                "warning: could not reclaim the leases of lost job {id} on edge: \
+                 could not execute on edge: injected reclaim failure"
+            );
+            assert_eq!(
+                super::super::note_warnings(&placed.note),
+                Some(expected.as_str()),
+                "{}",
+                placed.note
+            );
+            let status = crate::submit_status(&answer);
+            assert!(status.contains(&expected), "{status}");
+            assert!(warnings.take().is_empty(), "each warning is reported once");
             let _ = std::fs::remove_dir_all(state);
         }
 
@@ -6603,6 +6844,35 @@ command = ["true"]
             let _ = std::fs::remove_dir_all(state);
         }
 
+        /// Revoking a token that is already spent is the no-op the server
+        /// answers, so cleanup after a failed approval never reports an error
+        /// over the failure it is cleaning up after.
+        #[tokio::test]
+        async fn revoking_an_unknown_or_spent_token_locally_is_a_no_op() {
+            let (mut ops, state) = native_plan_ops("revoke-unknown");
+            let audit = spacedeck::audit::AuditLog::at(state.join("audit.jsonl"));
+            ops.audit = Some(audit.clone());
+            let store = ops.plans.clone().unwrap();
+            assert!(
+                ops.revoke_plan("never-minted")
+                    .await
+                    .unwrap()
+                    .contains("no such token")
+            );
+            let plan = expired_plan(&store, "submit");
+            let first = ops.revoke_plan(&plan.token).await.unwrap();
+            assert!(first.ends_with("revoked"), "{first}");
+            let again = ops.revoke_plan(&plan.token).await.unwrap();
+            assert!(again.contains("no such token"), "{again}");
+            // Every revocation is recorded, and none records the token.
+            let entries = audit.read(16, &|_| true).unwrap();
+            assert_eq!(entries.len(), 3, "{entries:?}");
+            let trail = std::fs::read_to_string(state.join("audit.jsonl")).unwrap();
+            assert!(!trail.contains(&plan.token), "{trail}");
+            assert!(!trail.contains("never-minted"), "{trail}");
+            let _ = std::fs::remove_dir_all(state);
+        }
+
         /// Every host silent is a failure; one host answering nothing is an
         /// answer, as on the HTTP face.
         #[test]
@@ -6690,7 +6960,7 @@ command = ["true"]
                 jobs: Vec::new(),
                 summary: "native plan fixture".to_owned(),
             };
-            let error = ops.execute_resume(prepared).await.unwrap_err();
+            let error = Box::pin(ops.execute_resume(prepared)).await.unwrap_err();
             assert_eq!(error.kind, super::super::OpsErrorKind::Refused);
             assert!(error.message.contains("expired"), "{error}");
 
@@ -6944,13 +7214,12 @@ command = ["true"]
                 .unwrap()
                 .token;
             assert!(matches!(
-                ops.execute_resume(make_resume(resume_token.clone()))
+                Box::pin(ops.execute_resume(make_resume(resume_token.clone())))
                     .await
                     .unwrap(),
                 super::super::Gated::Completed(super::super::ResumeAnswer::Preview(_))
             ));
-            let error = ops
-                .execute_resume(make_resume(resume_token))
+            let error = Box::pin(ops.execute_resume(make_resume(resume_token)))
                 .await
                 .unwrap_err();
             assert_eq!(error.kind, super::super::OpsErrorKind::Refused);
@@ -7347,6 +7616,23 @@ mod tests {
     use super::gpu_process_rows;
     use spacedeck::telemetry::{GpuProcess, HostSample};
 
+    #[test]
+    fn note_warnings_round_trip_and_stay_absent_without_any() {
+        let note = "watch the Jobs tab for live status".to_owned();
+        assert_eq!(super::note_with_warnings(note.clone(), &[]), note);
+        assert_eq!(super::note_warnings(&note), None);
+        let warned =
+            super::note_with_warnings(note, &["first on a".to_owned(), "second on b".to_owned()]);
+        assert_eq!(
+            warned,
+            "watch the Jobs tab for live status; warning: first on a; warning: second on b"
+        );
+        assert_eq!(
+            super::note_warnings(&warned),
+            Some("warning: first on a; warning: second on b")
+        );
+    }
+
     /// The methods `FleetOps` defaults to a refusal, and the backends that
     /// answer them for real.
     ///
@@ -7560,6 +7846,24 @@ mod tests {
     #[tokio::test]
     async fn a_backend_that_takes_the_defaults_refuses_in_one_voice() {
         conformance_a_refusal_is_typed_as_one(&super::CannedOps::default()).await;
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn canned_logs_resume_mid_character_without_panicking() {
+        // Offsets are bytes, and a byte offset can land inside a multi-byte
+        // character; slicing there panicked. The canned backend skips forward
+        // to the next character rather than answer half of one.
+        use super::FleetOps as _;
+        let mut ops = super::CannedOps::default();
+        ops.logs.insert("job".to_owned(), "λx".to_owned());
+        let len = "λx".len() as u64;
+        let mid = ops.logs("job", 1, false).await.unwrap();
+        assert_eq!(mid.text, "x");
+        assert_eq!(mid.next_offset, len);
+        assert_eq!(ops.logs("job", 0, false).await.unwrap().text, "λx");
+        assert_eq!(ops.logs("job", 2, false).await.unwrap().text, "x");
+        assert_eq!(ops.logs("job", 99, false).await.unwrap().text, "");
     }
 
     #[test]

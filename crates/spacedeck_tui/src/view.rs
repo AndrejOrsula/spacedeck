@@ -746,9 +746,10 @@ fn fleet_groups<'a>(
         return visible.iter().map(|sample| vec![*sample]).collect();
     }
 
+    let job_counts = host_job_counts(app);
     let mut groups: Vec<(String, Vec<&'a spacedeck::telemetry::HostSample>)> = Vec::new();
     for sample in visible {
-        let key = fleet_key(app, sample);
+        let key = fleet_key_with_job_counts(app, sample, &job_counts);
         if let Some((_, members)) = groups.iter_mut().find(|(member_key, _)| member_key == &key) {
             members.push(*sample);
         } else {
@@ -759,7 +760,17 @@ fn fleet_groups<'a>(
 }
 
 /// The rendered cells that must match before two host rows can fold together.
+#[cfg(test)]
 fn fleet_key(app: &App, sample: &spacedeck::telemetry::HostSample) -> String {
+    let job_counts = host_job_counts(app);
+    fleet_key_with_job_counts(app, sample, &job_counts)
+}
+
+fn fleet_key_with_job_counts(
+    app: &App,
+    sample: &spacedeck::telemetry::HostSample,
+    job_counts: &std::collections::BTreeMap<&str, usize>,
+) -> String {
     let trend = app
         .trends
         .get(&sample.host)
@@ -780,7 +791,7 @@ fn fleet_key(app: &App, sample: &spacedeck::telemetry::HostSample) -> String {
     let capability = sample.slots.to_string();
     // A partial or unread job listing cannot prove zero jobs on any host. The
     // unknown marker is deliberately distinct from a completed zero count.
-    let jobs = fleet_job_count(app, &sample.host);
+    let jobs = fleet_job_count_with_counts(app, &sample.host, job_counts);
     format!(
         "{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}",
         sample.reachable,
@@ -878,19 +889,41 @@ fn free_capacity_cell(app: &App, sample: &spacedeck::telemetry::HostSample) -> S
     )
 }
 
-/// Counts the jobs known for one host without turning a partial listing into
-/// a false zero. A host with returned rows has a known positive count; a host
-/// with no rows is unknown while any host was unreachable.
-fn fleet_job_count(app: &App, host: &str) -> String {
+/// Precomputes job counts per host across all listed jobs for one draw pass.
+fn host_job_counts(app: &App) -> std::collections::BTreeMap<&str, usize> {
+    let mut counts = std::collections::BTreeMap::new();
+    if app.jobs_loaded {
+        for job in &app.jobs {
+            *counts.entry(job.host.as_str()).or_default() += 1;
+        }
+    }
+    counts
+}
+
+/// Formats the job count for one host using precomputed job counts.
+fn fleet_job_count_with_counts(
+    app: &App,
+    host: &str,
+    counts: &std::collections::BTreeMap<&str, usize>,
+) -> String {
     if !app.jobs_loaded {
         return "unknown".to_owned();
     }
-    let count = app.jobs.iter().filter(|job| job.host == host).count();
+    let count = counts.get(host).copied().unwrap_or(0);
     if count == 0 && app.jobs_unreachable > 0 {
         "unknown".to_owned()
     } else {
         count.to_string()
     }
+}
+
+/// Counts the jobs known for one host without turning a partial listing into
+/// a false zero. A host with returned rows has a known positive count; a host
+/// with no rows is unknown while any host was unreachable.
+#[cfg(test)]
+fn fleet_job_count(app: &App, host: &str) -> String {
+    let counts = host_job_counts(app);
+    fleet_job_count_with_counts(app, host, &counts)
 }
 
 /// A selected host's measured jobs fact. The table carries this on wide
@@ -1135,7 +1168,7 @@ fn draw_jobs_retention_warning(frame: &mut Frame, area: Rect, app: &App) -> Rect
     } else {
         "retention warning"
     };
-    let text = format!("{label}: prune failed on {}", hosts.join(", "));
+    let text = format!("{label}: prune did not finish on {}", hosts.join(", "));
     let width = usize::from(area.width.max(1));
     let needed = u16::try_from(wrapped_warning_lines(&text, width)).unwrap_or(WARNING_ROWS);
     let rows = needed.clamp(1, WARNING_ROWS).min(area.height);
@@ -1528,43 +1561,42 @@ fn draw_logs(frame: &mut Frame, area: Rect, app: &App) {
     // The tail, not the head: a follower wants the newest lines, and a
     // multi-megabyte log rendered from byte zero shows the start of a run
     // nobody is watching any more.
+    //
+    // Only the shown lines are read. The buffer keeps a line index and caches
+    // search hits, so a redraw with nothing new does no work proportional to
+    // the log, however long the job has been writing it.
     let height = usize::from(area.height.saturating_sub(2)).max(1);
-    let all: Vec<&str> = app.log_text.lines().collect();
+    let log = &app.log_text;
     let shown: Vec<&str> = if app.log_search.is_empty() {
+        let total = log.line_count();
         let start = if app.follow {
-            all.len().saturating_sub(height)
+            total.saturating_sub(height)
         } else {
             app.log_cursor
-                .min(all.len().saturating_sub(1))
+                .min(total.saturating_sub(1))
                 .saturating_sub(height.saturating_sub(1))
         };
-        all.get(start..start.saturating_add(height).min(all.len()))
-            .unwrap_or_default()
-            .to_vec()
+        (start..start.saturating_add(height).min(total))
+            .filter_map(|index| log.line(index))
+            .collect()
     } else {
         // Search navigation stores source-line positions, so a match remains
         // stable when the same text occurs in several lines.
-        let needle = app.log_search.to_lowercase();
-        let hits: Vec<(usize, &str)> = all
-            .iter()
-            .enumerate()
-            .filter(|(_, line)| line.to_lowercase().contains(&needle))
-            .map(|(index, line)| (index, *line))
-            .collect();
-        let start = if app.follow {
-            hits.len().saturating_sub(height)
-        } else {
-            let selected = hits
+        log.with_matches(&app.log_search, |hits| {
+            let start = if app.follow {
+                hits.len().saturating_sub(height)
+            } else {
+                // Hits ascend, so the cursor's hit is a binary search; a
+                // cursor on no hit shows the first ones.
+                let selected = hits.binary_search(&app.log_cursor).unwrap_or(0);
+                selected.saturating_sub(height.saturating_sub(1))
+            };
+            hits.get(start..start.saturating_add(height).min(hits.len()))
+                .unwrap_or_default()
                 .iter()
-                .position(|(index, _)| *index == app.log_cursor)
-                .unwrap_or(0);
-            selected.saturating_sub(height.saturating_sub(1))
-        };
-        hits.get(start..start.saturating_add(height).min(hits.len()))
-            .unwrap_or_default()
-            .iter()
-            .map(|(_, line)| *line)
-            .collect()
+                .filter_map(|index| log.line(*index))
+                .collect()
+        })
     };
     let body = if shown.is_empty() && !app.log_search.is_empty() {
         format!("no line matches {:?}", app.log_search)
@@ -1831,33 +1863,34 @@ fn draw_diff(frame: &mut Frame, area: Rect, app: &App) {
         );
         return;
     };
-    let (text, hunks) = spacedeck::diff::unified(&from.output, &to.output, &from.hosts, &to.hosts);
-    let lines: Vec<Line> = text
-        .lines()
-        .map(|line| {
-            let style = match line.as_bytes().first() {
-                Some(b'+') => Style::default().fg(palette.good),
-                Some(b'-') => Style::default().fg(palette.bad),
-                Some(b'@') => Style::default().fg(palette.accent),
-                _ => Style::default(),
-            };
-            Line::from(Span::styled(line.to_owned(), style))
-        })
-        .collect();
-    let title = if hunks == 0 {
-        format!("{} vs {} — same output; D unmarks", from.hosts, to.hosts)
-    } else {
-        format!(
-            "{} vs {} — {hunks} hunk(s); D unmarks",
-            from.hosts, to.hosts
-        )
-    };
-    frame.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .block(Block::default().borders(Borders::ALL).title(title)),
-        area,
-    );
+    app.with_diff(from, to, |text, hunks| {
+        let lines: Vec<Line> = text
+            .lines()
+            .map(|line| {
+                let style = match line.as_bytes().first() {
+                    Some(b'+') => Style::default().fg(palette.good),
+                    Some(b'-') => Style::default().fg(palette.bad),
+                    Some(b'@') => Style::default().fg(palette.accent),
+                    _ => Style::default(),
+                };
+                Line::from(Span::styled(line.to_owned(), style))
+            })
+            .collect();
+        let title = if hunks == 0 {
+            format!("{} vs {} — same output; D unmarks", from.hosts, to.hosts)
+        } else {
+            format!(
+                "{} vs {} — {hunks} hunk(s); D unmarks",
+                from.hosts, to.hosts
+            )
+        };
+        frame.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .block(Block::default().borders(Borders::ALL).title(title)),
+            area,
+        );
+    });
 }
 
 /// How many hosts a folded label names.
@@ -2317,7 +2350,7 @@ mod tests {
             }
             let flat = rendered.split_whitespace().collect::<Vec<_>>().join(" ");
             assert!(
-                flat.contains("retention warning: prune failed on retention-host"),
+                flat.contains("retention warning: prune did not finish on retention-host"),
                 "{rendered}"
             );
             assert!(
@@ -2521,11 +2554,13 @@ mod tests {
             job("sd-bad", spacedeck::job::JobStatus::Exited(1)),
         ]);
         app.log_job = Some("sd-ok".to_owned());
-        app.log_text = (0..500).fold(String::new(), |mut acc, n| {
-            use std::fmt::Write as _;
-            let _ = writeln!(acc, "line {n}");
-            acc
-        });
+        app.log_text = (0..500)
+            .fold(String::new(), |mut acc, n| {
+                use std::fmt::Write as _;
+                let _ = writeln!(acc, "line {n}");
+                acc
+            })
+            .into();
         app.run_results = vec![RunRow {
             hosts: "edge".to_owned(),
             exit: Some(0),
@@ -2572,7 +2607,7 @@ mod tests {
             exited: false,
         }]);
         app.log_job = Some("sd-gang".to_owned());
-        app.log_text = "rank 0 attached\nrank 1 attached\n".to_owned();
+        app.log_text = "rank 0 attached\nrank 1 attached\n".into();
         app.run_results = vec![RunRow {
             hosts: "edge".to_owned(),
             exit: Some(0),
@@ -2606,7 +2641,7 @@ mod tests {
         app.log_job = Some("sd-x".to_owned());
         app.log_text = "épée ✓ 日本語のログ行 🚀🚀🚀\r\nprogress\t50%\u{1b}[31m red \u{1b}[0m\n\
                         ────────────────────────────\n"
-            .to_owned();
+            .into();
         for (width, height) in [(1, 2), (3, 3), (7, 4), (40, 6)] {
             let backend = TestBackend::new(width, height);
             let mut terminal = Terminal::new(backend).unwrap();
@@ -2684,6 +2719,43 @@ mod tests {
         let rendered = screen_sized(&app, 110, 20);
         assert_eq!(fleet_rows(&rendered), 1, "{rendered}");
         assert_eq!(fleet_groups(&app, &app.visible_hosts()).len(), 1);
+    }
+
+    /// Fleet grouping counts jobs per host using a single precomputed pass over
+    /// all listed jobs, keeping visible folding identical to individual counts.
+    #[test]
+    fn precomputed_host_job_counts_match_individual_job_counts_across_the_fleet() {
+        let mut j1 = job("sd-node1-1", spacedeck::job::JobStatus::Running);
+        j1.host = "node1".to_owned();
+        let mut j2 = job("sd-node1-2", spacedeck::job::JobStatus::Running);
+        j2.host = "node1".to_owned();
+        let mut j3 = job("sd-node2-1", spacedeck::job::JobStatus::Running);
+        j3.host = "node2".to_owned();
+
+        let mut app = App::new(Vec::new());
+        app.absorb_fleet(vec![
+            sample("node1", true),
+            sample("node2", true),
+            sample("node3", true),
+        ]);
+        app.absorb_jobs(vec![j1, j2, j3]);
+
+        let counts = host_job_counts(&app);
+        assert_eq!(counts.get("node1").copied(), Some(2));
+        assert_eq!(counts.get("node2").copied(), Some(1));
+        assert_eq!(counts.get("node3").copied(), None);
+
+        assert_eq!(fleet_job_count(&app, "node1"), "2");
+        assert_eq!(fleet_job_count(&app, "node2"), "1");
+        assert_eq!(fleet_job_count(&app, "node3"), "0");
+        assert_eq!(
+            fleet_job_count_with_counts(&app, "node1", &counts),
+            fleet_job_count(&app, "node1")
+        );
+        assert_eq!(
+            fleet_job_count_with_counts(&app, "node3", &counts),
+            fleet_job_count(&app, "node3")
+        );
     }
 
     #[test]
@@ -3042,14 +3114,81 @@ mod tests {
         let mut app = App::new(Vec::new());
         app.view = View::Logs;
         app.log_job = Some("sd-x".to_owned());
-        app.log_text = (0..500).fold(String::new(), |mut acc, n| {
-            use std::fmt::Write as _;
-            let _ = writeln!(acc, "line {n}");
-            acc
-        });
+        app.log_text = (0..500)
+            .fold(String::new(), |mut acc, n| {
+                use std::fmt::Write as _;
+                let _ = writeln!(acc, "line {n}");
+                acc
+            })
+            .into();
         let screen = screen(&app);
         assert!(screen.contains("line 499"), "{screen}");
         assert!(!screen.contains("line 0\n"), "{screen}");
+    }
+
+    /// An idle redraw of the log view reads the lines it shows and no others.
+    ///
+    /// Drawing used to split the whole retained buffer into lines, and with a
+    /// search filter lowercase every one of them, on every frame — so an idle
+    /// cockpit following a long job did work proportional to the log's size
+    /// sixty times a minute to draw twenty lines. Counted rather than timed:
+    /// the buffer counts every line it hands out, by index or by a search
+    /// scan, which is the work in question.
+    #[test]
+    fn an_idle_log_redraw_reads_only_the_lines_it_shows() {
+        const LINES: usize = 20_000;
+        // Within the 20-row test frame, the log pane can show at most this
+        // many lines; a draw may read no more.
+        const ROWS: usize = 20;
+        for (follow, search, cursor, newest_shown) in [
+            (true, "", 0, true),
+            (false, "", 7_000, false),
+            (true, "line 1", 0, true),
+            (false, "7", 12_347, false),
+        ] {
+            let mut app = App::new(Vec::new());
+            app.view = View::Logs;
+            app.log_job = Some("sd-x".to_owned());
+            app.log_text = (0..LINES)
+                .fold(String::new(), |mut acc, n| {
+                    use std::fmt::Write as _;
+                    let _ = writeln!(acc, "line {n}");
+                    acc
+                })
+                .into();
+            app.follow = follow;
+            app.log_search = search.to_owned();
+            app.log_cursor = cursor;
+            let case = format!("follow={follow} search={search:?}");
+
+            // The first draw with a search may scan the whole log once: that
+            // is the search's cost, paid when the term or text changes.
+            let first = screen(&app);
+            let before = app.log_text.touched();
+            let again = screen(&app);
+            let idle = app.log_text.touched() - before;
+            assert_eq!(first, again, "{case}");
+            assert!(idle <= ROWS, "{case}: an idle redraw read {idle} lines");
+            if cursor != 0 {
+                let anchor = format!("line {cursor}");
+                assert!(again.contains(&anchor), "{case}: {again}");
+            }
+
+            // New output costs the lines it adds, not the lines before them.
+            app.absorb_logs(&crate::ops::LogChunk {
+                text: "line 17 newest\n".to_owned(),
+                next_offset: 1,
+                generation: 0,
+            });
+            let before = app.log_text.touched();
+            let fresh = screen(&app);
+            let grown = app.log_text.touched() - before;
+            assert!(
+                grown <= ROWS + 1,
+                "{case}: a grown redraw read {grown} lines"
+            );
+            assert_eq!(fresh.contains("newest"), newest_shown, "{case}: {fresh}");
+        }
     }
 
     /// The help overlay lists exactly what the current view accepts.
@@ -3591,6 +3730,53 @@ mod tests {
         assert!(screen.contains("1 hunk(s)"), "{screen}");
         assert!(screen.contains("-VERSION_ID=24.04"), "{screen}");
         assert!(screen.contains("+VERSION_ID=22.04"), "{screen}");
+    }
+
+    /// Diff computation is expensive, so unified diff text is cached across
+    /// idle frames and recomputed only when the pair of rows changes.
+    #[test]
+    fn diff_is_computed_once_across_idle_redraws_and_recomputed_on_mark_change() {
+        let mut app = App::new(Vec::new());
+        app.view = View::Run;
+        app.run_results = vec![
+            RunRow {
+                hosts: "queue[1-5]".to_owned(),
+                exit: Some(0),
+                output: "NAME=Ubuntu\nVERSION_ID=24.04\n".to_owned(),
+            },
+            RunRow {
+                hosts: "queue6".to_owned(),
+                exit: Some(0),
+                output: "NAME=Ubuntu\nVERSION_ID=22.04\n".to_owned(),
+            },
+            RunRow {
+                hosts: "queue7".to_owned(),
+                exit: Some(0),
+                output: "NAME=Ubuntu\nVERSION_ID=20.04\n".to_owned(),
+            },
+        ];
+        app.diff_marks = vec![1];
+        let screen1 = screen_sized(&app, 100, 24);
+        assert!(screen1.contains("queue[1-5] vs queue6"), "{screen1}");
+        assert_eq!(app.diff_evaluations(), 1);
+
+        // Drawing a second time with identical state uses the cached diff.
+        let screen2 = screen_sized(&app, 100, 24);
+        assert_eq!(screen1, screen2);
+        assert_eq!(app.diff_evaluations(), 1);
+
+        // Changing the marked row recomputes the diff.
+        app.diff_marks = vec![2];
+        let screen3 = screen_sized(&app, 100, 24);
+        assert!(screen3.contains("queue[1-5] vs queue7"), "{screen3}");
+        assert_eq!(app.diff_evaluations(), 2);
+
+        // A row whose output changed under the same marks, as a live refold
+        // does, recomputes too; the cache keys on content, not on who changed it.
+        app.run_results[2].output = "NAME=Ubuntu\nVERSION_ID=18.04\n".to_owned();
+        let screen4 = screen_sized(&app, 100, 24);
+        assert!(screen4.contains("+VERSION_ID=18.04"), "{screen4}");
+        assert_eq!(app.diff_evaluations(), 3);
     }
 
     #[test]

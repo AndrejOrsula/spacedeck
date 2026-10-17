@@ -437,7 +437,8 @@ pub fn idle_over_result(
 /// zero stamp, plus the newline. Real stamps are thirteen digits, so real lines
 /// are around forty; this is the floor, not the average, because it is used as a
 /// lower bound to decide whether a file *could* hold more lines than the cap.
-/// How many it does hold is still counted by reading, when it might matter.
+/// How many it does hold is still counted, when it might matter: by reading the
+/// file once, then by following each append's new bytes (`LineTally`).
 #[cfg(feature = "system")]
 const MIN_POINT_LINE_BYTES: usize = 24;
 
@@ -449,8 +450,10 @@ pub const MAX_RING_READ_POINTS: usize = 4096;
 /// The ring on disk: one NDJSON file per host, capped at `keep` points.
 ///
 /// Appends are cheap; when a file grows past twice the point cap it is
-/// rewritten to the last `keep` rows. The byte ceiling can trigger earlier
-/// compaction and retain fewer rows. Telemetry remains best effort: a failed
+/// rewritten to the last `keep` rows. A ring and its clones remember, in
+/// memory only, how many lines each file held, so an append that is not due
+/// for compaction reads only bytes it has not counted yet. The byte ceiling
+/// can trigger earlier compaction and retain fewer rows. Telemetry remains best effort: a failed
 /// append after successful compaction can leave the retained older suffix.
 #[cfg(feature = "system")]
 #[derive(Debug, Clone)]
@@ -458,6 +461,104 @@ pub struct Ring {
     dir: std::path::PathBuf,
     keep: usize,
     sampled_by: Option<String>,
+    /// Line counts this ring (and its clones) last observed per host file.
+    tallies: std::sync::Arc<std::sync::Mutex<LineTallies>>,
+}
+
+/// The per-file line counts a [`Ring`] carries between appends.
+///
+/// Memory only; nothing here is written to disk. A tally is a hint that saves
+/// re-reading a file to count its lines, and is trusted only while the file
+/// is recognisably the one counted (see [`Ring::tallied_lines`]).
+#[cfg(feature = "system")]
+#[derive(Debug, Default)]
+struct LineTallies {
+    files: std::collections::HashMap<std::path::PathBuf, LineTally>,
+    /// Appends that had to read a whole host file only to count its lines.
+    #[cfg(test)]
+    full_counts: usize,
+}
+
+/// Bytes of a counted file's end kept to recognise it on the next append.
+#[cfg(feature = "system")]
+const TALLY_TAIL_BYTES: usize = 64;
+
+/// What one count of a host file found, and how to recognise that file.
+///
+/// `newlines` and `open_line` reproduce `str::lines().count()` exactly: one
+/// line per newline, plus one for unterminated bytes after the last newline.
+#[cfg(feature = "system")]
+#[derive(Debug, Clone)]
+struct LineTally {
+    /// Device and inode: an append keeps them, a rename-replacement does not.
+    identity: (u64, u64),
+    /// The file length this tally describes.
+    len: u64,
+    newlines: usize,
+    open_line: bool,
+    /// The last [`TALLY_TAIL_BYTES`] bytes before `len`.
+    tail: Vec<u8>,
+}
+
+#[cfg(feature = "system")]
+impl LineTally {
+    fn of(identity: (u64, u64), bytes: &[u8]) -> Self {
+        Self {
+            identity,
+            len: 0,
+            newlines: 0,
+            open_line: false,
+            tail: Vec::new(),
+        }
+        .extended(bytes)
+    }
+
+    /// This tally after `appended` was written at its end.
+    fn extended(&self, appended: &[u8]) -> Self {
+        let mut tail = Vec::with_capacity(TALLY_TAIL_BYTES);
+        let keep_old = TALLY_TAIL_BYTES.saturating_sub(appended.len());
+        tail.extend_from_slice(&self.tail[self.tail.len().saturating_sub(keep_old)..]);
+        tail.extend_from_slice(&appended[appended.len().saturating_sub(TALLY_TAIL_BYTES)..]);
+        Self {
+            identity: self.identity,
+            len: self.len.saturating_add(appended.len() as u64),
+            newlines: self.newlines.saturating_add(
+                appended
+                    .iter()
+                    .fold(0, |count, byte| count + usize::from(*byte == b'\n')),
+            ),
+            open_line: appended
+                .last()
+                .map_or(self.open_line, |byte| *byte != b'\n'),
+            tail,
+        }
+    }
+
+    fn lines(&self) -> usize {
+        self.newlines.saturating_add(usize::from(self.open_line))
+    }
+}
+
+/// The device and inode that name one file, where the platform has them.
+#[cfg(feature = "system")]
+#[cfg_attr(
+    unix,
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "only Unix names a file by device and inode"
+    )
+)]
+fn file_identity(metadata: &std::fs::Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Some((metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        None
+    }
 }
 
 /// What one ring-file read found.
@@ -491,6 +592,7 @@ impl Ring {
             dir: dir.into(),
             keep,
             sampled_by: None,
+            tallies: std::sync::Arc::default(),
         }
     }
 
@@ -759,10 +861,26 @@ impl Ring {
         if std::fs::metadata(path)?.len() < threshold as u64 {
             return Ok(());
         }
+        // Real rows are several times that floor, so a file passes the size
+        // long before it holds `2 * keep` lines. Past it, the count follows
+        // the appends: only bytes this ring has not yet counted are read, and
+        // the whole file is read to count it only when no tally applies.
+        let due = self.keep.saturating_mul(2);
+        let tallied = self.tallied_lines(path)?;
+        if tallied.is_some_and(|lines| lines <= due) {
+            return Ok(());
+        }
+        #[cfg(test)]
+        if tallied.is_none() {
+            self.tallies
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .full_counts += 1;
+        }
         let text =
             crate::statedir::read_to_string_bounded(path, crate::statedir::MAX_STATE_READ_BYTES)?;
         let lines = text.lines().count();
-        if lines > self.keep.saturating_mul(2) {
+        if lines > due {
             let mut kept: String =
                 text.lines()
                     .skip(lines - self.keep)
@@ -777,8 +895,88 @@ impl Ring {
             // inside it lost every point for that host, and a concurrent reader
             // saw a host with no history at all.
             crate::statedir::replace_private(path, kept.as_bytes())?;
+            self.remember_lines(path, kept.as_bytes())?;
+        } else {
+            self.remember_lines(path, text.as_bytes())?;
         }
         Ok(())
+    }
+
+    /// The line count of `path` from this ring's tally, reading only the
+    /// bytes appended since it was taken; `None` when no tally applies.
+    ///
+    /// Called under the host lock, so every other writer of the file is
+    /// either finished appending or has replaced it by rename. A tally
+    /// applies while the file has the same device and inode, has not shrunk,
+    /// and still holds the bytes the tally ended with; anything else (a
+    /// compaction by another process, a hand edit, a reused inode) is
+    /// counted in full again. An in-place edit that keeps all three is not
+    /// detected, and only shifts when compaction runs: reads still keep the
+    /// last `keep` rows, and the byte ceiling still bounds the file.
+    fn tallied_lines(&self, path: &std::path::Path) -> std::io::Result<Option<usize>> {
+        use std::io::{Read as _, Seek as _};
+
+        let tally = self
+            .tallies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .files
+            .get(path)
+            .cloned();
+        let Some(tally) = tally else {
+            return Ok(None);
+        };
+        let mut file = std::fs::File::open(path)?;
+        let metadata = file.metadata()?;
+        let len = metadata.len();
+        if !metadata.is_file()
+            || file_identity(&metadata) != Some(tally.identity)
+            || len < tally.len
+            || len > crate::statedir::MAX_STATE_READ_BYTES
+        {
+            self.forget_lines(path);
+            return Ok(None);
+        }
+        let start = tally.len.saturating_sub(tally.tail.len() as u64);
+        file.seek(std::io::SeekFrom::Start(start))?;
+        let mut bytes = Vec::new();
+        file.take(len - start).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != len - start || !bytes.starts_with(&tally.tail) {
+            self.forget_lines(path);
+            return Ok(None);
+        }
+        let next = tally.extended(&bytes[tally.tail.len()..]);
+        let lines = next.lines();
+        self.tallies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .files
+            .insert(path.to_path_buf(), next);
+        Ok(Some(lines))
+    }
+
+    /// Records that `path` now holds exactly `bytes`, for the next append.
+    fn remember_lines(&self, path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+        let metadata = std::fs::metadata(path)?;
+        match file_identity(&metadata) {
+            Some(identity) if metadata.is_file() && metadata.len() == bytes.len() as u64 => {
+                self.tallies
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .files
+                    .insert(path.to_path_buf(), LineTally::of(identity, bytes));
+            }
+            _ => self.forget_lines(path),
+        }
+        Ok(())
+    }
+
+    fn forget_lines(&self, path: &std::path::Path) {
+        self.tallies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .files
+            .remove(path);
     }
 
     /// Appends one sample's point, stamped now.
@@ -1422,7 +1620,7 @@ fn identity_matches_path(name: &str, host: &str) -> bool {
 )]
 mod tests {
     use super::*;
-    use crate::telemetry::{GpuProcess, GpuSample};
+    use crate::telemetry::GpuSample;
 
     fn gpu(index: u32, util: u32) -> GpuSample {
         GpuSample {
@@ -1600,6 +1798,91 @@ mod tests {
                 .count(),
             1,
             "{names:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "system")]
+    fn file_lines(ring: &Ring, host: &str) -> usize {
+        let path = ring.read_path_locked(host).unwrap().unwrap();
+        std::fs::read_to_string(path).unwrap().lines().count()
+    }
+
+    #[cfg(feature = "system")]
+    fn full_counts(ring: &Ring) -> usize {
+        ring.tallies.lock().unwrap().full_counts
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn appends_between_compactions_do_not_reread_the_whole_file() {
+        // Real rows are several times the byte floor, so the file passes the
+        // "could hold more than 2 * keep lines" size long before it does.
+        // Counting must then follow the appends rather than re-read the file
+        // on each one, and the rows kept must be exactly what a full count
+        // keeps: grow to 2 * keep, then compact back to the last keep.
+        let dir = std::env::temp_dir().join(format!("spacedeck-ring-tally-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ring = Ring::at(&dir, 4);
+        let mut expected = 0;
+        for n in 0..60_u64 {
+            ring.record_at(&sample("queue1", true, n as f64, vec![gpu(0, 2)]), n)
+                .unwrap();
+            expected = if expected + 1 > 8 { 4 } else { expected + 1 };
+            assert_eq!(file_lines(&ring, "queue1"), expected, "after append {n}");
+        }
+        assert_eq!(full_counts(&ring), 1, "only the first count reads the file");
+        let points = ring.read("queue1");
+        assert_eq!(
+            points.iter().map(|point| point.at).collect::<Vec<_>>(),
+            (56..60).collect::<Vec<_>>()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn line_tallies_follow_other_writers_and_in_place_rewrites() {
+        // Two rings with separate tallies share one file, as `serve`, the
+        // cockpit and `status --watch` do. Each counts the other's appends
+        // from the bytes it has not seen, and still compacts at 2 * keep.
+        let dir = std::env::temp_dir().join(format!(
+            "spacedeck-ring-tally-writers-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = Ring::at(&dir, 4);
+        let second = Ring::at(&dir, 4);
+        let mut expected = 0;
+        for n in 0..60_u64 {
+            let ring = if n % 3 == 0 { &second } else { &first };
+            ring.record_at(&sample("queue1", true, n as f64, vec![gpu(0, 2)]), n)
+                .unwrap();
+            expected = if expected + 1 > 8 { 4 } else { expected + 1 };
+            assert_eq!(file_lines(&first, "queue1"), expected, "after append {n}");
+        }
+        // An in-place rewrite to a different file of the same identity is
+        // not mistaken for growth: the tally no longer matches, so the next
+        // append counts the whole file again.
+        let path = first.read_path_locked("queue1").unwrap().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut rows: Vec<&str> = text.lines().rev().collect();
+        rows.extend(text.lines());
+        let doubled = rows.join("\n") + "\n";
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, doubled.as_bytes()))
+            .unwrap();
+        let before = full_counts(&first);
+        first
+            .record_at(&sample("queue1", true, 0.0, vec![gpu(0, 2)]), 99)
+            .unwrap();
+        assert_eq!(full_counts(&first), before + 1);
+        let lines = 2 * expected + 1;
+        assert_eq!(
+            file_lines(&first, "queue1"),
+            if lines > 8 { 4 } else { lines }
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

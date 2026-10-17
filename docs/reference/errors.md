@@ -26,7 +26,7 @@ A job's exit status is data too, never the CLI's exit code: `job`, `jobs` and
 
 ## Exit codes
 
-The exit code classifies the *fan-out*, never a remote command's own status: a remote exit code is per-host data in the results. A query that succeeded exits 0 whatever it found.
+The exit code classifies the *fan-out*, never a remote command's own status: a remote exit code is per-host data in the results. A query that succeeded exits 0 whatever it found. `jobs` and `sessions` listings succeed when at least one host answered; unreachable hosts remain counted in the summary. They exit 3 only when no host answered.
 
 | Code | Name | Meaning |
 |------|------|---------|
@@ -53,7 +53,7 @@ A machine-readable classification of a refusal.<br><br>The exit code classifies 
 | `plan_required` | The call needs a plan token it did not carry. |
 | `plan_refused` | The plan token was unknown, spent, expired, or minted for another call. |
 | `not_found` | What was asked for is not there: a job, a manifest, a profile, a session. The caller's error on every face — MCP `invalid_params`, HTTP 404, command-line exit 2 — because nothing ran on its behalf. |
-| `unreachable` | A host could not be reached, or the command could not be run on it. Retryable when the transport says so — MCP `internal_error` with `retryable` in `data`, or an `isError` result for a listing no host answered; HTTP 503, beside the row for a ping; command-line exit 3 (or 1 when some hosts answered). |
+| `unreachable` | A host could not be reached, or the command could not be run on it. Retryable when the transport says so — MCP `internal_error` with `retryable` in `data`, or an `isError` result for a listing no host answered; HTTP 503, beside the row for a ping; command-line exit 3 when no host answered (or 1 for a partial failure in other fan-outs). `jobs` and `sessions` listings exit 0 when any host answers; remaining unreachable hosts stay in `summary.unreachable`. |
 | `internal` | Something went wrong that is not the caller's fault, including a host that answered with malformed pane data. |
 
 ## `AuditLookupError`
@@ -233,6 +233,7 @@ Declared in `spacedeck_core::inventory` (`crates/spacedeck_core/src/inventory.rs
 | `PatternArityMismatch { pattern, field, hosts, addrs }` | `host pattern {pattern:?} expands to {hosts} hosts but its {field} pattern expands to {addrs}; the two must match one to one` | A host pattern and its `addr` pattern expand to different counts.<br><br>`[hosts."queue[1-10]"]` with `addr = "queue[1-3]…"` is a typo, and guessing which address belongs to which host would be worse than refusing. |
 | `DuplicateHost { name, first, second }` | `host {name:?} is defined more than once (from patterns {first:?} and {second:?})` | Two `[hosts.*]` blocks expand to the same host name. |
 | `GroupNamesUnknownHost { group, host }` | `group {group:?} names host {host:?}, which is not defined in [hosts.*]` | A group names a host that no `[hosts.*]` block defines.<br><br>The inventory is the allowlist, so this fails `config check` rather than silently refusing the host at run time. |
+| `ReservedGroupName { name }` | `group {name:?} uses a reserved name; @{name} always means every inventory host eligible for it, so rename the group` | A `[groups]` entry uses a name the host-set grammar reserves.<br><br>`@all` always means every inventory host eligible for it (every host not marked `no-exec`) and is resolved before configured groups are consulted, so a group spelled `all` could never narrow a set. Accepting it would let `all = ["queue1"]` read as a one-host group while `@all` still touches the whole fleet. |
 | `MacOnPattern { pattern, count }` | `[hosts.{pattern:?}] names {count} hosts and one mac; a MAC address is one NIC's, so give each host its own block` | A host pattern naming several hosts carries a `mac`, which is one NIC's address and cannot belong to all of them. |
 | `OptionLikeAddress { pattern, field, value }` | `[hosts.{pattern:?}] {field} {value:?} begins with '-', which an SSH client reads as an option rather than as a host; an address that starts with a dash cannot be distinguished from `-oProxyCommand=…` and is refused` | An `addr` or `peer_addr` that an SSH client would read as an option.<br><br>`addr = "-oProxyCommand=…"` is a host that runs a command on the *operator's* machine the first time anything reaches for it. The inventory is the allowlist and adding a host to it is already a grant of access, but a grant of access to a remote machine is not a grant to execute locally, and the two must not be spelled the same way. |
 | `LocalWithAddress { pattern }` | `[hosts.{pattern:?}] local = true cannot be combined with an explicit addr; omit addr for local hosts` | A local host cannot also configure an explicit SSH address. |
@@ -481,7 +482,8 @@ Declared in `spacedeck_core::transport` (`crates/spacedeck_core/src/transport.rs
 | `ChannelOpenFailed { host, message }` | `could not open a channel on {host}: {message}` | The session was established but no channel could be opened on it.<br><br>Distinct from `Self::ExecFailed` because of *when* it happens: no exec request has been written, so the remote command demonstrably has not started and one retry on a fresh session cannot run anything twice. `ExecFailed` used to cover this case too, and the retry that keyed on it could therefore re-send a job launch, a `kill` or an rsync whose request had already reached the wire. |
 | `ExecFailed { host, message }` | `could not execute on {host}: {message}` | The session was established but the command could not be started.<br><br>This means the command was *not* started: the exec request could not be sent on the channel, the command could not be rendered (no supported decoder, an unusable SSH configuration or `ProxyJump`), or a local `spawn` failed. A launch path may treat it as proof of a non-launch and return capacity. Anything that goes wrong once the request has been handed to the session or the child exists is `Self::PostSpawnFailed`, never this. |
 | `PostSpawnFailed { host, message }` | `{host}: command started but the transport failed afterwards: {message}` | The command was started, and the transport failed afterwards.<br><br>Pipe capture, a bounded read, `wait`, or an SSH channel write after the exec request was accepted. The child exists — it may be running right now — so no launch path may treat this as proof of a non-launch, and `run` reports it as `failed` without a replay. `ExecFailed` used to cover these too, and a post-spawn plumbing fault could therefore let a job launch be retried and start a second copy. |
-| `TimedOut { host, timeout_ms }` | `command on {host} exceeded its {timeout_ms} ms timeout` | The command exceeded its timeout and was abandoned. |
+| `TimedOut { host, timeout_ms }` | `command on {host} exceeded its {timeout_ms} ms timeout` | The command exceeded its timeout and was abandoned.<br><br>Not retryable: the command may still be running on the host. |
+| `ReadTimedOut { host, timeout_ms }` | `read on {host} did not finish within its {timeout_ms} ms deadline` | An idempotent read was abandoned at its deadline by `within`.<br><br>Distinct from `Self::TimedOut` because of what was abandoned: a session listing, a pane dump or a cold host's capability probe in front of one, never a command with an effect. The read may still be running there too, but running it again changes nothing, so this one is retryable. Folding it into `TimedOut` made every face refuse a refresh of a listing as though it were a second `git pull`. |
 
 ## `JobClientError`
 
@@ -530,7 +532,7 @@ Declared in `spacedeck_core::jobs` (`crates/spacedeck_core/src/jobs.rs`).
 | `RemoteFailed { operation, host, exit, stderr }` | `{operation} on {host} failed with exit {exit}: {stderr}` | A remote command exited non-zero. |
 | `NoSuchJob { id, host, message }` | `cannot read job {id} on {host}: {message}` | A job's metadata could not be read back. |
 | `SchemaMismatch { id, host, found, expected }` | `job {id} on {host} was written under contract {found}, and this client speaks          {expected}; upgrade the client that reads it, or leave the job to the one that          launched it` | A job was written by a client speaking a different contract version.<br><br>Refused rather than interpreted: `JobMeta` carries a `schema` field for exactly this, and reading a newer layout with an older reader is how a field that changed meaning becomes a wrong answer instead of an error. |
-| `CorruptMetadata { id, host, message }` | `job {id} on {host} has a meta.json that could not be read as one ({message}); the job may well be running — check `spacedeck jobs --on {host}` before assuming it is gone` | The job's `meta.json` is there and is not readable as one.<br><br>Distinct from `JobClientError::NoSuchJob`, which is what a *missing* record is, and the distinction is the point: a partial read used to surface as "no such job", so a live job became invisible and the error told the operator something false about their fleet. The record is written through `.tmp` plus `mv` so this should not happen from a concurrent read at all — which is why, if it does, saying what was actually found matters more than guessing. |
+| `CorruptMetadata { id, host, message }` | `job {id} on {host} has a meta.json that could not be read as one ({message}); the job may well be running — check `spacedeck jobs --on {host}` before assuming it is gone` | The job's `meta.json` is there and is not readable as one, or cannot be read at all (permissions, an unsearchable directory, an I/O error).<br><br>Distinct from `JobClientError::NoSuchJob`, which is what a *missing* record is, and the distinction is the point: a partial read used to surface as "no such job", so a live job became invisible and the error told the operator something false about their fleet. The record is written through `.tmp` plus `mv` so this should not happen from a concurrent read at all — which is why, if it does, saying what was actually found matters more than guessing. |
 
 ## `CancelError`
 
@@ -622,6 +624,7 @@ Declared in `spacedeck_core::session` (`crates/spacedeck_core/src/session.rs`).
 |---------|---------|---------------|
 | `MalformedTarget { text }` | `{text:?} is not <host>/<session>; peek and watch-session need both halves` | A `<host>/<session>` argument had no slash. |
 | `MalformedName { name }` | `session name {name:?} contains a control character, which no multiplexer produces` | A session name could not be used.<br><br>Names reach this layer from agents and HTTP requests, and they become arguments to a command on a target. They are quoted rather than interpolated, so this refuses only what a multiplexer could not have produced in the first place. |
+| `ZellijOptionLikeName { name }` | `zellij cannot attach session {name:?} by name: a name that begins with `-` is read as an option; rename the session from inside zellij to attach it` | A zellij session whose name begins with `-` was asked to attach.<br><br>`zellij attach` reads such a name as an option, and its `--` starts an initial command rather than ending options, so no spelling attaches it. Listing and peeking still work: they pass `--session=NAME`. |
 | `NoSuchSession { name, host }` | `no session {name:?} on {host}; `spacedeck sessions --on {host}` lists what is there` | The named session is not on that host. |
 | `NotLocal { host }` | `{host} is an SSH host; direct session attach requires `local = true`` | A direct multiplexer attach was requested for an SSH host. |
 | `Transport { host, name, source }` | `could not resolve local session {name:?} on {host}: {source}` | A local tmux-name lookup could not be completed. |
@@ -636,7 +639,7 @@ Declared in `spacedeck_core::workflow` (`crates/spacedeck_core/src/workflow.rs`)
 | Variant | Message | When it fires |
 |---------|---------|---------------|
 | `Invalid(…)` | `invalid workflow request: {0}` | Invalid inputs are refused before network or target mutation. |
-| `Refused { code, message }` | `workflow refused: {code}: {message}` | A target explicitly refused the operation. |
+| `Refused { code, message }` | `workflow refused: {code}: {message}` | A target explicitly refused the operation. Faces report it as a refused request (`invalid_arguments`, MCP `invalid_params`) unless the code names the target's own state or platform, which is `internal`. |
 | `Protocol(…)` | `incompatible workflow response: {0}` | Missing, malformed, truncated, or incompatible target evidence. |
 | `Timeout` | `workflow control timed out; query ownership before retrying` | The target did not provide a response within the bounded control wait. |
 | `Transport(…)` | *(the wrapped error's own message)* | A transport failure can leave an already-delivered operation uncertain. |
@@ -652,5 +655,18 @@ Declared in `spacedeck_server::http` (`crates/spacedeck_server/src/http.rs`).
 | `PublicBind { addr }` | `{addr} is not a loopback or private address; this listener reaches every host in the inventory, so pass --allow-public-bind if that is really what you want` | The bind address is public and nobody said that was intended. |
 | `NoToken` | `a bearer token is required: set SPACEDECK_SERVE_TOKEN or pass --token` | No token was supplied. |
 | `Bind { addr, message }` | `cannot listen on {addr}: {message}` | The socket could not be opened. |
+
+## `BoundedSessionError`
+
+Why the `/mcp` mount's session table refused or failed an operation.
+
+Not sent as written: `Full` reaches the client as the 503 `refused` body `guard_mcp` writes, and `Local` as rmcp's own answer for the request.
+
+Declared in `spacedeck_server::mcp_sessions` (`crates/spacedeck_server/src/mcp_sessions.rs`).
+
+| Variant | Message | When it fires |
+|---------|---------|---------------|
+| `Full(…)` | `{0} MCP sessions are open, the most this server holds` | An `initialize` would open one session more than the mount holds. |
+| `Local(…)` | *(the wrapped error's own message)* | rmcp's session manager failed: an unknown session id, or a session whose worker has stopped. |
 
 <!-- End auto-generated errors -->

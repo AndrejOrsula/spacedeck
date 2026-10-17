@@ -616,17 +616,95 @@ pub fn current() -> Schema {
 
 /// The failure object, which every `--json` verb answers with in place of its
 /// findings: the envelope with the results missing, never a bare message.
+///
+/// The four required keys are what every failure carries. The rest are
+/// additive and appear only when the failing operation knows them: the
+/// class every face shares (`code`, `host`, `retryable`), and what a drain's
+/// closing `summary` record adds — `placed_before_failure`, `indeterminate`,
+/// its coordinated `run_id`, and `kind` (`gang` for a gang submit, the lookup
+/// failure's kind beside `lookup` when a job could not be looked up).
 fn error_shape() -> serde_json::Value {
+    // The closed set of codes, from the type the envelopes serialize, so a
+    // code added there is published here without a second list to forget.
+    let mut code = schemars::schema_for!(spacedeck::contract::ErrorCode).to_value();
+    if let Some(map) = code.as_object_mut() {
+        map.remove("$schema");
+        map.remove("title");
+        map.insert(
+            "description".to_owned(),
+            serde_json::json!(
+                "The machine-readable class of the failure, when the operation named one."
+            ),
+        );
+    }
     serde_json::json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "Error",
-        "description": "What a --json verb prints when it could not answer: the same `schema`, `ok` and `command` keys as its envelope, `ok` false, and the reason. The exit code says which class of failure it was.",
+        "description": "What a --json verb prints when it could not answer: the same `schema`, `ok` and `command` keys as its envelope, `ok` false, and the reason. The exit code says which class of failure it was. Every other key is optional and present only when known.",
         "type": "object",
         "properties": {
             "schema": { "type": "string", "const": SCHEMA },
             "ok": { "type": "boolean", "const": false },
             "command": { "type": "string" },
-            "error": { "type": "string" }
+            "error": { "type": "string" },
+            "code": code,
+            "host": {
+                "type": "string",
+                "description": "The one host the failure is about, when there is exactly one."
+            },
+            "retryable": {
+                "type": "boolean",
+                "description": "Whether the same call could succeed later, when the operation knows."
+            },
+            "type": {
+                "type": "string",
+                "const": "summary",
+                "description": "Present when the failure closes an NDJSON stream as its `summary` record."
+            },
+            "placed_before_failure": {
+                "type": "boolean",
+                "description": "On a failed drain: whether any job was placed before it failed."
+            },
+            "indeterminate": {
+                "type": "boolean",
+                "description": "On a failed drain: whether the failure leaves target state unknown, so work may have launched without an acknowledgement."
+            },
+            "run_id": {
+                "type": "string",
+                "description": "On a failed coordinated drain: the run's identity, for `resume`."
+            },
+            "kind": {
+                "type": "string",
+                "description": "`gang` on a failed gang submit; on a job lookup that found no job while at least one host failed, the failure kind (`transport` today; the type also allows `unsupported`, `refused`, `not_found` and `other`)."
+            },
+            "lookup": {
+                "type": "object",
+                "description": "On a job lookup that found no job while at least one host failed, so absence is not authoritative: how many hosts were asked, answered and failed, with the bounded failures.",
+                "properties": {
+                    "queried": { "type": "integer", "minimum": 0 },
+                    "answered": { "type": "integer", "minimum": 0 },
+                    "failed": { "type": "integer", "minimum": 0 },
+                    "failures": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "host": { "type": "string" },
+                                "kind": {
+                                    "type": "string",
+                                    "enum": ["unsupported", "refused", "transport", "not_found", "other"]
+                                },
+                                "retryable": { "type": "boolean" },
+                                "message": { "type": "string" },
+                                "truncated": { "type": "boolean" }
+                            },
+                            "required": ["host", "kind", "retryable", "message", "truncated"]
+                        }
+                    },
+                    "omitted_failures": { "type": "integer", "minimum": 0 }
+                },
+                "required": ["queried", "answered", "failed", "failures", "omitted_failures"]
+            }
         },
         "required": ["schema", "ok", "command", "error"]
     })
@@ -1172,6 +1250,85 @@ mod tests {
             .find(|a| a.name == "on_flag")
             .unwrap();
         assert_eq!(on.defaults, vec!["@all".to_owned()]);
+    }
+
+    #[test]
+    fn the_error_shape_names_every_optional_field_a_failure_can_carry() {
+        // A failed `--json` verb adds the class (`code`, `host`,
+        // `retryable`), and a failed drain's closing record adds its
+        // lineage and placement facts. A reader validating against the
+        // published shape met all of them as undocumented keys.
+        let schema = current();
+        let shape = &schema.shapes["error"];
+        let properties = shape["properties"].as_object().unwrap();
+        for (name, kind) in [
+            ("host", "string"),
+            ("retryable", "boolean"),
+            ("type", "string"),
+            ("placed_before_failure", "boolean"),
+            ("indeterminate", "boolean"),
+            ("run_id", "string"),
+            ("kind", "string"),
+            ("lookup", "object"),
+        ] {
+            let property = properties
+                .get(name)
+                .unwrap_or_else(|| panic!("error shape is missing {name}: {shape}"));
+            assert_eq!(property["type"], kind, "{name}: {property}");
+        }
+        // `code` is the closed `ErrorCode` set, every wire value of it.
+        let codes: Vec<&str> = properties["code"]["oneOf"]
+            .as_array()
+            .unwrap_or_else(|| panic!("code is an enumeration: {shape}"))
+            .iter()
+            .filter_map(|choice| choice["const"].as_str())
+            .collect();
+        for code in ["unknown_host", "plan_required", "unreachable", "internal"] {
+            assert!(codes.contains(&code), "{code} missing from {codes:?}");
+        }
+        // Additive: none of them became required, and the shape stays open.
+        assert_eq!(
+            shape["required"],
+            serde_json::json!(["schema", "ok", "command", "error"])
+        );
+        assert!(shape.get("additionalProperties").is_none(), "{shape}");
+    }
+
+    #[test]
+    fn lookup_error_schema_properties_match_serialized_evidence() {
+        let evidence = spacedeck::ops::JobLookupEvidence {
+            queried: 1,
+            answered: 0,
+            failed: 1,
+            failures: vec![spacedeck::ops::JobLookupFailure {
+                host: "builder".to_owned(),
+                kind: spacedeck::ops::FleetErrorKind::Transport,
+                retryable: true,
+                message: "connection timed out".to_owned(),
+                truncated: false,
+            }],
+            omitted_failures: 0,
+        };
+        let serialized = serde_json::to_value(evidence).unwrap();
+        let schema = current();
+        let lookup = &schema.shapes["error"]["properties"]["lookup"];
+        let evidence_properties = serialized.as_object().unwrap();
+        let schema_properties = lookup["properties"].as_object().unwrap();
+        let mut evidence_names: Vec<_> = evidence_properties.keys().collect();
+        let mut schema_names: Vec<_> = schema_properties.keys().collect();
+        evidence_names.sort();
+        schema_names.sort();
+        assert_eq!(schema_names, evidence_names);
+
+        let serialized_failure = &serialized["failures"][0];
+        let failure_properties = lookup["properties"]["failures"]["items"]["properties"]
+            .as_object()
+            .unwrap();
+        let mut failure_names: Vec<_> = serialized_failure.as_object().unwrap().keys().collect();
+        let mut failure_schema_names: Vec<_> = failure_properties.keys().collect();
+        failure_names.sort();
+        failure_schema_names.sort();
+        assert_eq!(failure_schema_names, failure_names);
     }
 
     #[test]

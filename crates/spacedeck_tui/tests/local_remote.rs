@@ -94,24 +94,28 @@ impl StorePaths {
         let telemetry = root.join("telemetry");
         for directory in [&source, &target_data, &pull, &bin] {
             std::fs::create_dir_all(directory).expect("create transfer fixture directory");
-        }
-        for tool in ["nvidia-smi", "rocm-smi", "xpu-smi", "ssh"] {
-            let shim = bin.join(tool);
-            std::fs::write(
-                &shim,
-                "#!/bin/sh\nprintf 'invoked\\n' >> \"$0.invoked\"\nexit 127\n",
-            )
-            .expect("write isolated tool shim");
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt as _;
-                std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700))
-                    .expect("make isolated tool shim executable");
+                std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
+                    .expect("restrict transfer fixture directory");
             }
+        }
+        for tool in ["nvidia-smi", "rocm-smi", "xpu-smi", "ssh"] {
+            write_executable(
+                &bin.join(tool),
+                "#!/bin/sh\nprintf 'invoked\\n' >> \"$0.invoked\"\nexit 127\n",
+            );
         }
         std::fs::write(source.join("payload.txt"), b"remote-sync-payload\n")
             .expect("write remote sync source");
         std::fs::create_dir_all(&plans).expect("create plan store");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&plans, std::fs::Permissions::from_mode(0o700))
+                .expect("restrict plan store");
+        }
         Self {
             root,
             cleanup_verified: false,
@@ -1082,6 +1086,18 @@ async fn run_isolated_child() {
     let tmp = root.join("tmp");
     for directory in [&home, &state, &config, &cache, &tmp] {
         std::fs::create_dir_all(directory).expect("create isolated child directory");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
+                .expect("restrict isolated child directory");
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+            .expect("restrict isolated child root");
     }
 
     let mut command = tokio::process::Command::new(
@@ -1264,4 +1280,30 @@ async fn local_http_remote_tui_covers_successful_operations() {
             panic!("local remote TUI exercise timed out: {elapsed}");
         }
     }
+}
+
+/// Installed by a child process so this process never holds a writable
+/// descriptor on the executable: another thread's `fork` could inherit it,
+/// `exec` of the shim would fail with `ETXTBSY`, and a PATH search would run
+/// the real tool instead.
+fn write_executable(path: &std::path::Path, text: &str) {
+    let mut staging = path.as_os_str().to_owned();
+    staging.push(".src");
+    let staging = std::path::PathBuf::from(staging);
+    std::fs::write(&staging, text)
+        .unwrap_or_else(|error| panic!("write {}: {error}", staging.display()));
+    let installed = std::process::Command::new("/usr/bin/install")
+        .args(["-m", "700"])
+        .arg(&staging)
+        .arg(path)
+        .output()
+        .unwrap_or_else(|error| panic!("install {}: {error}", path.display()));
+    assert!(
+        installed.status.success(),
+        "install {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    std::fs::remove_file(&staging)
+        .unwrap_or_else(|error| panic!("remove {}: {error}", staging.display()));
 }

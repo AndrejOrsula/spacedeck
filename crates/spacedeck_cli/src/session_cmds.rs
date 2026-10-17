@@ -324,9 +324,16 @@ pub async fn list(
     // this linear in the fleet, and a host that is switched off put its whole
     // `connect_timeout` in series with the rest — `sessions` over six machines
     // with one down took 3.8s. The order of the results is unchanged, because
-    // the fan-out keeps the hosts' order.
-    let sweep =
-        spacedeck::ops::sessions(&client, hosts, config.defaults.max_concurrent.max(1)).await;
+    // the fan-out keeps the hosts' order. Each host's read is bounded by the
+    // read-sweep deadline, so one wedged multiplexer is an unreachable host
+    // rather than a listing that never ends.
+    let sweep = spacedeck::ops::sessions(
+        &client,
+        hosts,
+        config.defaults.max_concurrent.max(1),
+        config.defaults.telemetry_timeout,
+    )
+    .await;
     let rows: Vec<(String, Session)> = sweep
         .sightings
         .into_iter()
@@ -461,12 +468,21 @@ fn backend_hint(raw: Option<&str>) -> Result<Option<Backend>, String> {
 pub async fn peek(cli: &crate::Cli, args: &PeekArgs, hosts: &[Host]) -> Result<ExitCode, CliError> {
     let (host_name, session_name) = session::split_target(&args.target)?;
     let hint = backend_hint(args.backend.as_deref())?;
-    let transport = crate::transport_for(cli)?;
+    let (config, _) = crate::load(cli)?;
+    let transport = crate::transport(&config, false);
     let client = JobClient::new(&transport);
-    let (host, backend) = locate(&client, hosts, host_name, session_name, hint).await?;
 
-    let pane = client
-        .peek(&host, backend, session_name, args.lines)
+    // One deadline over the lookup and the pane read, as the core's
+    // `peek_session` applies for the other faces: a host whose multiplexer
+    // never answers is a typed timeout, not a command that never returns.
+    let (backend, pane) =
+        spacedeck::transport::within(host_name, config.defaults.telemetry_timeout, async {
+            let (host, backend) = locate(&client, hosts, host_name, session_name, hint).await?;
+            let pane = client
+                .peek(&host, backend, session_name, args.lines)
+                .await?;
+            Ok::<_, CliError>((backend, pane))
+        })
         .await?;
     emit(cli, host_name, session_name, backend, &pane);
     Ok(ExitCode::Success)
@@ -489,8 +505,13 @@ pub async fn watch_session(
 ) -> Result<ExitCode, CliError> {
     let (host_name, session_name) = session::split_target(&args.target)?;
     let hint = backend_hint(args.backend.as_deref())?;
-    let transport = crate::transport_for(cli)?;
+    let (config, _) = crate::load(cli)?;
+    let transport = crate::transport(&config, false);
     let client = JobClient::new(&transport);
+    // Each read — the lookup, then every pane — is bounded as `peek` is, so a
+    // host that stops answering ends the watch with its timeout instead of
+    // holding it silently.
+    let deadline = config.defaults.telemetry_timeout;
     // Keep one listener for the whole watch. Creating it inside the interval
     // leaves lookup and pane reads with the signal's default disposition, and
     // recreating it each round leaves a gap in which Ctrl-C is lost.
@@ -505,7 +526,11 @@ pub async fn watch_session(
             }
             return Ok(ExitCode::Cancelled);
         }
-        result = locate(&client, hosts, host_name, session_name, hint) => result?,
+        result = spacedeck::transport::within(
+            host_name,
+            deadline,
+            locate(&client, hosts, host_name, session_name, hint),
+        ) => result?,
     };
 
     let mut last: Option<Vec<u8>> = None;
@@ -518,7 +543,11 @@ pub async fn watch_session(
                 }
                 return Ok(ExitCode::Cancelled);
             }
-            result = client.peek(&host, backend, session_name, args.lines) => result,
+            result = spacedeck::transport::within(
+                host_name,
+                deadline,
+                client.peek(&host, backend, session_name, args.lines),
+            ) => result,
         };
         match result {
             Ok(pane) => {
@@ -603,7 +632,8 @@ pub async fn attach(
     args: &AttachArgs,
     hosts: &[Host],
 ) -> Result<ExitCode, CliError> {
-    let transport = crate::transport_for(cli)?;
+    let (config, _) = crate::load(cli)?;
+    let transport = crate::transport(&config, false);
     let client = JobClient::new(&transport);
 
     // `<host>` alone means "whatever is there", which is the ordinary way a
@@ -617,7 +647,14 @@ pub async fn attach(
         .find(|h| h.name == host_name)
         .ok_or_else(|| not_in_host_set(host_name))?;
 
-    let sessions = client.sessions(host).await?;
+    // Bounded as `sessions` bounds each host: a wedged multiplexer is a typed
+    // timeout rather than an attach that never prints its command.
+    let sessions = spacedeck::transport::within(
+        host_name,
+        config.defaults.telemetry_timeout,
+        client.sessions(host),
+    )
+    .await?;
     // An exited session is not somewhere to attach; offering it would produce a
     // command that fails for a reason the listing already knew.
     let attachable: Vec<&Session> = sessions.iter().filter(|s| !s.exited).collect();
@@ -649,7 +686,7 @@ pub async fn attach(
         let resolved = ssh.resolve(host);
         let local = std::env::var("USER").unwrap_or_default();
         let user = (resolved.user != local).then(|| resolved.user.clone());
-        session::attach_command(target.backend, &host.addr, &target.name, user.as_deref())
+        session::attach_command(target.backend, &host.addr, &target.name, user.as_deref())?
     };
     if cli.json {
         println!(

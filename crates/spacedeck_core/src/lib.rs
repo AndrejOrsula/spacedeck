@@ -41,6 +41,8 @@ pub mod session;
 #[cfg(feature = "system")]
 pub mod statedir;
 pub mod sync;
+#[cfg(all(test, unix))]
+mod test_exec;
 pub mod token;
 #[cfg(feature = "system")]
 pub mod token_migration;

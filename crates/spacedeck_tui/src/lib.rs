@@ -1,10 +1,11 @@
 //! The terminal cockpit.
 //!
-//! Five views over one fleet: hosts, jobs, one job's log, an interactive
-//! fan-out, and the sync profiles. The crate is split three ways on purpose —
-//! [`ops`] is where data comes from, [`app`] is what the cockpit knows, and
-//! [`view`] is what it draws — so that the parts a person judges the product by
-//! can be tested without a terminal or a fleet.
+//! Seven views over one fleet: hosts, jobs, one job's log, an interactive
+//! fan-out, the sync profiles, terminal sessions and the configuration. The
+//! crate is split three ways on purpose — [`ops`] is where data comes from,
+//! [`app`] is what the cockpit knows, and [`view`] is what it draws — so that
+//! the parts a person judges the product by can be tested without a terminal
+//! or a fleet.
 //!
 //! That split is also what the web cockpit needs: under
 //! `wasm32-unknown-unknown` the core is types only and the data source becomes
@@ -21,7 +22,7 @@ pub mod view;
 #[cfg(feature = "native")]
 use std::time::Instant;
 
-#[cfg(feature = "native")]
+#[cfg(all(feature = "native", unix))]
 use futures::FutureExt as _;
 
 #[cfg(feature = "native")]
@@ -275,6 +276,7 @@ enum Answer {
     Peek {
         host: String,
         session: String,
+        backend: spacedeck::session::Backend,
         /// Started by the watch timer rather than by a key: dropped if the
         /// operator has since peeked at something else.
         refresh: bool,
@@ -361,6 +363,9 @@ type AnswerFuture<'a> = ops::OpsFuture<'a, Answer>;
 /// current row merely because its job id happens to match.
 struct InFlight<'a> {
     ticket: RequestTicket,
+    /// The plan token this request spends: an approval, or the plan a
+    /// revocation withdraws. Revoked (again) if the request is abandoned.
+    approved_plan_token: Option<String>,
     future: AnswerFuture<'a>,
 }
 
@@ -404,10 +409,83 @@ fn request_spec(effect: &Effect) -> (RequestKind, bool) {
 }
 
 #[cfg(feature = "native")]
-fn attach_ticket<'a>(app: &mut App, effect: &Effect, future: AnswerFuture<'a>) -> InFlight<'a> {
+fn attach_ticket<'a>(
+    app: &mut App,
+    effect: &Effect,
+    future: AnswerFuture<'a>,
+    approved_plan_token: Option<String>,
+) -> InFlight<'a> {
     let (kind, mutating) = request_spec(effect);
     let ticket = app.begin_request(kind, mutating);
-    InFlight { ticket, future }
+    InFlight {
+        ticket,
+        approved_plan_token,
+        future,
+    }
+}
+
+#[cfg(feature = "native")]
+fn approved_plan_token(app: &App, effect: &Effect) -> Option<String> {
+    match effect {
+        // A revocation cut off on exit is sent again; its own failure is never
+        // revoked again (`approved_plan_needs_revoke`).
+        Effect::RevokePlan { token } => Some(token.clone()),
+        Effect::ConfirmRun { plan_token, .. } => Some(plan_token.clone()),
+        Effect::Submit { plan: false, .. } => match app.pending_plan.as_ref() {
+            Some(crate::PendingPlan::Submit(request)) => request.plan_token.clone(),
+            _ => None,
+        },
+        Effect::Resume { .. } => match app.pending_plan.as_ref() {
+            Some(crate::PendingPlan::Resume(request)) => request.plan_token.clone(),
+            _ => None,
+        },
+        Effect::Sync { plan: false, .. } => match app.pending_plan.as_ref() {
+            Some(crate::PendingPlan::Sync(request)) => request.plan_token.clone(),
+            _ => None,
+        },
+        Effect::Cancel { .. } => match app.pending_plan.as_ref() {
+            Some(crate::PendingPlan::Cancel(request)) => request.plan_token.clone(),
+            _ => None,
+        },
+        Effect::Wake { .. } => match app.pending_plan.as_ref() {
+            Some(crate::PendingPlan::Wake(request)) => request.plan_token.clone(),
+            _ => None,
+        },
+        Effect::WatchStart { plan: false, .. } | Effect::WatchGangStart { plan: false, .. } => {
+            match app.pending_plan.as_ref() {
+                Some(crate::PendingPlan::Watch(request)) => request.plan_token.clone(),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+#[cfg(feature = "native")]
+fn approved_plan_needs_revoke(answer: &Answer) -> bool {
+    match answer {
+        Answer::Run { result, .. } => result.is_err(),
+        Answer::Submit { result } => matches!(result, Err(_) | Ok(crate::ops::Gated::Plan(_))),
+        Answer::Resume { result } => matches!(result, Err(_) | Ok(crate::ops::Gated::Plan(_))),
+        Answer::Sync { result } => matches!(result, Err(_) | Ok(crate::ops::Gated::Plan(_))),
+        Answer::Cancel { result, .. } => {
+            matches!(result, Err(_) | Ok(crate::ops::Gated::Plan(_)))
+        }
+        Answer::Wake { result, .. } => matches!(result, Err(_) | Ok(crate::ops::Gated::Plan(_))),
+        Answer::WatchStart { result } => matches!(
+            result,
+            Err(_) | Ok(crate::ops::WatchStartAnswer::Planned { .. })
+        ),
+        _ => false,
+    }
+}
+
+#[cfg(feature = "native")]
+fn approved_plan_token_to_revoke(token: Option<&str>, answer: &Answer) -> Option<String> {
+    match (token, approved_plan_needs_revoke(answer)) {
+        (Some(token), true) => Some(token.to_owned()),
+        _ => None,
+    }
 }
 
 #[cfg(feature = "native")]
@@ -491,34 +569,36 @@ fn watch_start_future<'a>(
 fn start_sweep<'a>(app: &mut App, ops: &'a dyn FleetOps, repeek: bool) -> Option<InFlight<'a>> {
     match app.view {
         View::Sessions if repeek => {
-            let (host, session) = app.last_peek.clone()?;
+            let (host, session, backend) = app.last_peek.clone()?;
             let effect = Effect::Peek {
                 host: host.clone(),
                 session: session.clone(),
+                backend,
             };
             let future = Box::pin(async move {
-                let result = ops.peek(&host, &session).await;
+                let result = ops.peek_for_backend(&host, &session, backend).await;
                 Answer::Peek {
                     host,
                     session,
+                    backend,
                     refresh: true,
                     result,
                 }
             });
-            Some(attach_ticket(app, &effect, future))
+            Some(attach_ticket(app, &effect, future, None))
         }
         View::Fleet => {
             let future = Box::pin(async move {
                 let fleet = ops.fleet().await;
                 Answer::Fleet(fleet, ops.trends().await.unwrap_or_default())
             });
-            Some(attach_ticket(app, &Effect::RefreshFleet, future))
+            Some(attach_ticket(app, &Effect::RefreshFleet, future, None))
         }
         View::Jobs => {
             let all = app.jobs_all;
             let future =
                 Box::pin(async move { Answer::Jobs(ops.jobs_with_diagnostics(all).await) });
-            Some(attach_ticket(app, &Effect::RefreshJobs, future))
+            Some(attach_ticket(app, &Effect::RefreshJobs, future, None))
         }
         View::Logs if app.follow && app.log_job.is_some() => {
             let job = app.log_job.clone()?;
@@ -527,11 +607,11 @@ fn start_sweep<'a>(app: &mut App, ops: &'a dyn FleetOps, repeek: bool) -> Option
                 let result = ops.logs(&job, offset, stderr).await;
                 Answer::Logs { job, result }
             });
-            Some(attach_ticket(app, &Effect::FetchLogs, future))
+            Some(attach_ticket(app, &Effect::FetchLogs, future, None))
         }
         View::Sessions => {
             let future = Box::pin(async move { Answer::Sessions(ops.sessions().await) });
-            Some(attach_ticket(app, &Effect::RefreshSessions, future))
+            Some(attach_ticket(app, &Effect::RefreshSessions, future, None))
         }
         _ => None,
     }
@@ -737,11 +817,16 @@ fn start<'a>(app: &mut App, ops: &'a dyn FleetOps, effect: Effect) -> Option<Ans
             Box::pin(async move { Answer::JobDetail(Box::new(ops.job_detail(&job).await)) })
         }
         Effect::History => Box::pin(async move { Answer::History(ops.history().await) }),
-        Effect::Peek { host, session } => Box::pin(async move {
-            let result = ops.peek(&host, &session).await;
+        Effect::Peek {
+            host,
+            session,
+            backend,
+        } => Box::pin(async move {
+            let result = ops.peek_for_backend(&host, &session, backend).await;
             Answer::Peek {
                 host,
                 session,
+                backend,
                 refresh: false,
                 result,
             }
@@ -926,8 +1011,9 @@ fn start<'a>(app: &mut App, ops: &'a dyn FleetOps, effect: Effect) -> Option<Ans
 /// future. Local confirmations and terminal actions therefore never occupy a
 /// request slot.
 fn start_fenced<'a>(app: &mut App, ops: &'a dyn FleetOps, effect: &Effect) -> Option<InFlight<'a>> {
+    let approved_plan_token = approved_plan_token(app, effect);
     let future = start(app, ops, effect.clone())?;
-    Some(attach_ticket(app, effect, future))
+    Some(attach_ticket(app, effect, future, approved_plan_token))
 }
 
 #[cfg(feature = "native")]
@@ -939,7 +1025,10 @@ fn finish_request(
     ops: &dyn FleetOps,
     in_flight: &InFlight<'_>,
     answer: Answer,
-) {
+) -> Vec<String> {
+    let returned_plan = answer_plan_token(&answer);
+    let failed_approved_token =
+        approved_plan_token_to_revoke(in_flight.approved_plan_token.as_deref(), &answer);
     // A face can change selection without starting another request (including
     // moving away and back before this answer is polled). Observe that change
     // before checking the ticket, so an old answer cannot regain ownership by
@@ -949,7 +1038,10 @@ fn finish_request(
     let mutation_completed = mutation_completed(&in_flight.ticket, &answer);
     let owned = app.finish_request(&in_flight.ticket, mutation_completed);
     if !owned {
-        return;
+        return revocation_tokens(
+            failed_approved_token,
+            returned_plan.filter(|token| !app_holds_plan_token(app, token)),
+        );
     }
     // A completed mutation carries its target and canonical request in its own
     // effect. Moving the cursor while it runs must not erase its successful
@@ -959,6 +1051,76 @@ fn finish_request(
     if current || (in_flight.ticket.mutating && mutation_completed) {
         absorb(app, fresh, ops, answer);
     }
+    revocation_tokens(
+        failed_approved_token,
+        returned_plan.filter(|token| !app_holds_plan_token(app, token)),
+    )
+}
+
+#[cfg(feature = "native")]
+fn revocation_tokens(first: Option<String>, second: Option<String>) -> Vec<String> {
+    let mut tokens = Vec::with_capacity(2);
+    if let Some(token) = first {
+        tokens.push(token);
+    }
+    if let Some(token) = second
+        && !tokens.contains(&token)
+    {
+        tokens.push(token);
+    }
+    tokens
+}
+
+#[cfg(feature = "native")]
+fn answer_plan_token(answer: &Answer) -> Option<String> {
+    let token = match answer {
+        Answer::Run {
+            result: Ok(crate::ops::RunAnswer::NeedsConfirmation { token, .. }),
+            ..
+        } => Some(token.clone()),
+        Answer::Sync {
+            result: Ok(crate::ops::Gated::Plan(plan)),
+        } => Some(plan.token.clone()),
+        Answer::Submit {
+            result: Ok(crate::ops::Gated::Plan(plan)),
+        } => Some(plan.token.clone()),
+        Answer::Resume {
+            result: Ok(crate::ops::Gated::Plan(plan)),
+        } => Some(plan.token.clone()),
+        Answer::Cancel {
+            result: Ok(crate::ops::Gated::Plan(plan)),
+            ..
+        } => Some(plan.token.clone()),
+        Answer::Wake {
+            result: Ok(crate::ops::Gated::Plan(plan)),
+        } => Some(plan.token.clone()),
+        Answer::WatchStart {
+            result: Ok(crate::ops::WatchStartAnswer::Planned { plan_token, .. }),
+        } => Some(plan_token.clone()),
+        _ => None,
+    }?;
+    (!token.is_empty()).then_some(token)
+}
+
+#[cfg(feature = "native")]
+fn app_holds_plan_token(app: &App, token: &str) -> bool {
+    app.submit_plan_token.as_deref() == Some(token)
+        || app
+            .confirmation
+            .as_ref()
+            .and_then(|confirmation| confirmation.plan_token.as_deref())
+            == Some(token)
+        || app.pending_plan.as_ref().is_some_and(|plan| {
+            let pending_token = match plan {
+                crate::PendingPlan::Submit(request) => request.plan_token.as_deref(),
+                crate::PendingPlan::Resume(request) => request.plan_token.as_deref(),
+                crate::PendingPlan::Sync(request) => request.plan_token.as_deref(),
+                crate::PendingPlan::Cancel(request) => request.plan_token.as_deref(),
+                crate::PendingPlan::Wake(request) => request.plan_token.as_deref(),
+                crate::PendingPlan::Watch(request) => request.plan_token.as_deref(),
+            };
+            pending_token == Some(token)
+        })
 }
 
 #[cfg(feature = "native")]
@@ -1296,10 +1458,12 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
         Answer::Peek {
             host,
             session,
+            backend,
             refresh,
             result,
         } => {
-            if refresh && app.last_peek.as_ref() != Some(&(host.clone(), session.clone())) {
+            if refresh && app.last_peek.as_ref() != Some(&(host.clone(), session.clone(), backend))
+            {
                 return;
             }
             match result {
@@ -1308,7 +1472,7 @@ fn absorb(app: &mut App, fresh: &mut Freshness, ops: &dyn FleetOps, answer: Answ
                         format!("{host}/{session}"),
                         text.lines().map(ToOwned::to_owned).collect(),
                     );
-                    app.last_peek = Some((host, session));
+                    app.last_peek = Some((host, session, backend));
                 }
                 Err(error) => app.fail(error),
             }
@@ -1839,10 +2003,39 @@ async fn event_loop(
     // is the whole of `connect_timeout`.
     let mut sweep = start_sweep(app, ops, false);
     let mut action: Option<InFlight<'_>> = None;
+    let mut revoke_queue = std::collections::VecDeque::new();
+    // Every way out, a failed draw or key read included, passes through
+    // `leave`, so no approval in flight or revocation waiting is dropped
+    // with the loop.
+    let outcome = drive(
+        terminal,
+        app,
+        ops,
+        &mut action,
+        &mut sweep,
+        &mut revoke_queue,
+    )
+    .await;
+    leave(app, ops, &mut action, &mut sweep, &mut revoke_queue).await;
+    outcome
+}
+
+#[cfg(feature = "native")]
+async fn drive<'a>(
+    terminal: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
+    app: &mut App,
+    ops: &'a dyn FleetOps,
+    action: &mut Option<InFlight<'a>>,
+    sweep: &mut Option<InFlight<'a>>,
+    revoke_queue: &mut std::collections::VecDeque<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut fresh = Freshness::default();
     let mut last_refresh = Instant::now();
     let mut watch_heartbeat_due =
         Instant::now() + std::time::Duration::from_secs(spacedeck::ops::WATCH_HEARTBEAT_SECS);
+    // SIGTERM is Unix's; elsewhere (a compile surface only, native Windows
+    // being a non-goal) the cockpit is left by its keys.
+    #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
 
     loop {
@@ -1867,18 +2060,27 @@ async fn event_loop(
         if sweep.is_some() || action.is_some() {
             tokio::select! {
                 biased;
-                answer = poll_slot(&mut action) => {
-                    if let Some(in_flight) = action.take() {
-                        finish_request(app, &mut fresh, ops, &in_flight, answer);
+                answer = poll_slot(action) => {
+                    if let Some(in_flight) = action.take()
+                    {
+                        revoke_queue.extend(finish_request(app, &mut fresh, ops, &in_flight, answer));
                     }
                 }
-                answer = poll_slot(&mut sweep) => {
-                    if let Some(in_flight) = sweep.take() {
-                        finish_request(app, &mut fresh, ops, &in_flight, answer);
+                answer = poll_slot(sweep) => {
+                    // Sweeps carry reads, never plans; should one ever return
+                    // a plan, it must not displace an action still in flight.
+                    if let Some(in_flight) = sweep.take()
+                    {
+                        revoke_queue.extend(finish_request(app, &mut fresh, ops, &in_flight, answer));
                     }
                 }
                 () = tokio::time::sleep(std::time::Duration::from_millis(30)) => {}
             }
+        }
+        if action.is_none()
+            && let Some(token) = revoke_queue.pop_front()
+        {
+            *action = start_fenced(app, ops, &Effect::RevokePlan { token });
         }
 
         // Keep an attached watch alive without making the operator remember a
@@ -1902,20 +2104,17 @@ async fn event_loop(
                 watch_heartbeat_due = Instant::now()
                     + std::time::Duration::from_secs(spacedeck::ops::WATCH_HEARTBEAT_SECS);
             }
-            action = started;
+            *action = started;
         }
 
         // Poll briefly while something is running so the frame rate stays
         // high enough for the marker to read as motion; the long poll is what
         // keeps an idle cockpit from spinning the CPU.
-        let poll_for = if sweep.is_some() || action.is_some() {
-            10
-        } else {
-            200
-        };
+        let poll_for =
+            event_poll_timeout_millis(sweep.is_some(), action.is_some(), app.live.is_some());
         if event::poll(std::time::Duration::from_millis(poll_for))?
             && let Event::Key(key) = event::read()?
-            && handle_key_event(terminal, app, ops, &mut action, &mut sweep, key).await?
+            && handle_key_event(terminal, app, ops, action, sweep, revoke_queue, key).await?
         {
             return Ok(());
         }
@@ -1924,7 +2123,11 @@ async fn event_loop(
         // cockpit that is stuck, and the default disposition exits without
         // unwinding — past the restore, leaving raw mode behind. Treated as
         // a quit, so the restore runs.
-        if terminate.recv().now_or_never().is_some() {
+        #[cfg(unix)]
+        let terminated = terminate.recv().now_or_never().is_some();
+        #[cfg(not(unix))]
+        let terminated = false;
+        if terminated {
             return Ok(());
         }
 
@@ -1946,7 +2149,7 @@ async fn event_loop(
             if let Some(now) = app.now_ms {
                 app.schedule_refresh(now, ops.refresh_interval());
             }
-            sweep = start_sweep(app, ops, repeek);
+            *sweep = start_sweep(app, ops, repeek);
         }
     }
 }
@@ -1958,6 +2161,7 @@ async fn handle_key_event<'a>(
     ops: &'a dyn FleetOps,
     action: &mut Option<InFlight<'a>>,
     sweep: &mut Option<InFlight<'a>>,
+    revoke_queue: &mut std::collections::VecDeque<String>,
     key: crossterm::event::KeyEvent,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     if key.kind == KeyEventKind::Release {
@@ -1980,6 +2184,11 @@ async fn handle_key_event<'a>(
         }
         if let Some(in_flight) = action.take() {
             app.finish_request(&in_flight.ticket, false);
+            if let Some(token) = in_flight.approved_plan_token {
+                // Ctrl-C drops the request channel. The server may not have
+                // consumed this approval, so revoke it before abandoning.
+                let _ = ops.revoke_plan(&token).await;
+            }
             app.fail(
                 "abandoned on ctrl-c: whatever was started may still be \
                  running, and the audit log has no entry for it",
@@ -1996,45 +2205,85 @@ async fn handle_key_event<'a>(
         // Ctrl-T switches field in the run view.
         app.toggle_run_field();
     } else if let Some(mapped) = map_key(&key) {
-        let before = app.view;
-        let effect = app.on_key(mapped);
-        if app.quit {
-            return Ok(true);
-        }
-        note_usage(ops, before, app.view, &effect);
-        // The one effect the event loop performs itself: it needs the
-        // terminal, which `start` does not hold.
-        if let Effect::Exec { what, how } = &effect {
-            hand_over(terminal, app, ops, what, *how).await?;
-        } else if (action.is_some() || app.live.is_some())
-            && !matches!(effect, Effect::None)
-            && request_spec(&effect).0 != RequestKind::Action
-        {
-            // A read asked for while an action is out — the refresh of a view
-            // just switched to — goes to the sweep slot instead of being
-            // refused. Refusing it left the new view unread until the next
-            // timer, with "still waiting on the last action" as its only text.
-            *sweep = start_fenced(app, ops, &effect);
-        } else if (action.is_some() || app.live.is_some()) && !matches!(effect, Effect::None) {
-            // One action at a time. A second fan-out stacked behind a slow one
-            // would land on a screen the operator is no longer looking at.
-            app.fail("still waiting on the last action; ctrl-c abandons it");
-        } else {
-            let started = start_fenced(app, ops, &effect);
-            // A manual refresh of the same view supersedes an automatic sweep
-            // already waiting in the other slot. Dropping that future lets
-            // later automatic refreshes start.
-            if started.as_ref().is_some_and(|next| {
-                sweep
-                    .as_ref()
-                    .is_some_and(|current| current.ticket.kind == next.ticket.kind)
-            }) {
-                *sweep = None;
-            }
-            *action = started;
+        match apply_key(app, ops, action, sweep, revoke_queue, mapped) {
+            KeyOutcome::Quit => return Ok(true),
+            // The one effect the event loop performs itself: it needs the
+            // terminal, which `start` does not hold.
+            KeyOutcome::Exec { what, how } => hand_over(terminal, app, ops, &what, how).await?,
+            KeyOutcome::Done => {}
         }
     }
     Ok(false)
+}
+
+#[cfg(feature = "native")]
+/// What a mapped key left for the caller that holds the terminal.
+enum KeyOutcome {
+    Quit,
+    Exec { what: ExecTarget, how: Placement },
+    Done,
+}
+
+#[cfg(feature = "native")]
+/// Applies one mapped key to the app and the two request slots.
+fn apply_key<'a>(
+    app: &mut App,
+    ops: &'a dyn FleetOps,
+    action: &mut Option<InFlight<'a>>,
+    sweep: &mut Option<InFlight<'a>>,
+    revoke_queue: &mut std::collections::VecDeque<String>,
+    mapped: Key,
+) -> KeyOutcome {
+    let busy = action.is_some() || app.live.is_some();
+    // `y` would dismiss the confirmation and then be refused below, losing
+    // the approval with nothing on screen to give it again. The slot is often
+    // only a watch heartbeat, so the confirmation stays up for a second `y`.
+    if busy
+        && mapped == Key::Char('y')
+        && matches!(app.overlay, crate::app::Overlay::Confirm { .. })
+        && !app.confirmation_expired()
+    {
+        app.fail("still waiting on the last action; press y again when it finishes");
+        return KeyOutcome::Done;
+    }
+    let before = app.view;
+    let effect = app.on_key(mapped);
+    if app.quit {
+        return KeyOutcome::Quit;
+    }
+    note_usage(ops, before, app.view, &effect);
+    if let Effect::Exec { what, how } = effect {
+        return KeyOutcome::Exec { what, how };
+    }
+    if busy && !matches!(effect, Effect::None) && request_spec(&effect).0 != RequestKind::Action {
+        // A read asked for while an action is out — the refresh of a view
+        // just switched to — goes to the sweep slot instead of being
+        // refused. Refusing it left the new view unread until the next
+        // timer, with "still waiting on the last action" as its only text.
+        *sweep = start_fenced(app, ops, &effect);
+    } else if let (true, Effect::RevokePlan { token }) = (busy, &effect) {
+        // A declined or expired plan is withdrawn after the action, never
+        // dropped: the plan stays spendable until revoked or expired.
+        revoke_queue.push_back(token.clone());
+    } else if busy && !matches!(effect, Effect::None) {
+        // One action at a time. A second fan-out stacked behind a slow one
+        // would land on a screen the operator is no longer looking at.
+        app.fail("still waiting on the last action; ctrl-c abandons it");
+    } else {
+        let started = start_fenced(app, ops, &effect);
+        // A manual refresh of the same view supersedes an automatic sweep
+        // already waiting in the other slot. Dropping that future lets
+        // later automatic refreshes start.
+        if started.as_ref().is_some_and(|next| {
+            sweep
+                .as_ref()
+                .is_some_and(|current| current.ticket.kind == next.ticket.kind)
+        }) {
+            *sweep = None;
+        }
+        *action = started;
+    }
+    KeyOutcome::Done
 }
 
 /// Whether Ctrl-C quits: yes, unless a mutation or a live run is out.
@@ -2045,6 +2294,19 @@ async fn handle_key_event<'a>(
 #[cfg(feature = "native")]
 fn ctrl_c_quits(action: Option<&RequestTicket>, live: bool) -> bool {
     !live && !action.is_some_and(|ticket| ticket.mutating)
+}
+
+/// The crossterm event poll timeout in milliseconds.
+///
+/// Poll briefly (10 ms) while something is running so the frame rate stays
+/// high enough for the marker to read as motion; the long poll (200 ms) is what
+/// keeps an idle cockpit from spinning the CPU. An active live run streams output
+/// without an action ticket, so it must short-poll too or live output lags behind
+/// remote execution.
+#[cfg(feature = "native")]
+#[must_use]
+const fn event_poll_timeout_millis(sweep: bool, action: bool, live: bool) -> u64 {
+    if sweep || action || live { 10 } else { 200 }
 }
 
 /// The wall clock, in milliseconds since the Unix epoch.
@@ -2069,6 +2331,36 @@ async fn poll_slot(slot: &mut Option<InFlight<'_>>) -> Answer {
     match slot {
         Some(in_flight) => in_flight.future.as_mut().await,
         None => std::future::pending().await,
+    }
+}
+
+#[cfg(feature = "native")]
+/// The way out of the event loop: abandons both slots and sends every
+/// revocation still waiting, so no plan this cockpit dropped outlives it
+/// unrevoked unless its revocation fails.
+async fn leave(
+    app: &mut App,
+    ops: &dyn FleetOps,
+    action: &mut Option<InFlight<'_>>,
+    sweep: &mut Option<InFlight<'_>>,
+    revoke_queue: &mut std::collections::VecDeque<String>,
+) {
+    abandon_inflight(app, ops, action).await;
+    abandon_inflight(app, ops, sweep).await;
+    for token in revoke_queue.drain(..) {
+        let _ = ops.revoke_plan(&token).await;
+    }
+}
+
+#[cfg(feature = "native")]
+async fn abandon_inflight(app: &mut App, ops: &dyn FleetOps, slot: &mut Option<InFlight<'_>>) {
+    if let Some(in_flight) = slot.take() {
+        app.finish_request(&in_flight.ticket, false);
+        if let Some(token) = in_flight.approved_plan_token {
+            // The request outcome is unknown after its channel is dropped.
+            // Revoke its still-live approval once before leaving.
+            let _ = ops.revoke_plan(&token).await;
+        }
     }
 }
 
@@ -2477,6 +2769,21 @@ mod ctrl_c_tests {
 }
 
 #[cfg(all(test, feature = "native"))]
+mod poll_tests {
+    /// An active live run, sweep, or action selects the short poll timeout (10 ms)
+    /// to keep animations smooth and stream draining prompt, while an idle cockpit
+    /// falls back to the long poll timeout (200 ms) to keep CPU idle.
+    #[test]
+    fn active_live_run_triggers_short_poll_and_idle_cockpit_long_polls() {
+        assert_eq!(super::event_poll_timeout_millis(false, false, false), 200);
+        assert_eq!(super::event_poll_timeout_millis(false, false, true), 10);
+        assert_eq!(super::event_poll_timeout_millis(true, false, false), 10);
+        assert_eq!(super::event_poll_timeout_millis(false, true, false), 10);
+        assert_eq!(super::event_poll_timeout_millis(true, true, true), 10);
+    }
+}
+
+#[cfg(all(test, feature = "native"))]
 mod theme_tests {
     use spacedeck::inventory::Theme;
 
@@ -2502,10 +2809,265 @@ mod sweep_tests {
     use crate::app::App;
     use crate::ops::{
         CancelAnswer, CancelRequest, CannedOps, FleetOps, Gated, JobListing, JobRow, Listing,
-        LogChunk, OpsError, OpsFuture, Plan, ResumeAnswer, ResumeRequest, RunAnswer,
+        LogChunk, OpsError, OpsFuture, Plan, ResumeAnswer, ResumeRequest, RunAnswer, WakeRequest,
     };
     use spacedeck::telemetry::{GpuSample, HostSample};
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn failed_approved_submit_and_run_return_their_token_for_one_revocation() {
+        let submit = Answer::Submit {
+            result: Err(OpsError::refused("submit failed")),
+        };
+        let run = Answer::Run {
+            result: Err("run failed".to_owned().into()),
+            host_set: "edge".to_owned(),
+            command: vec!["true".to_owned()],
+            cwd: None,
+            env: Vec::new(),
+            outcomes: Vec::new(),
+        };
+        assert_eq!(
+            super::approved_plan_token_to_revoke(Some("submit-token"), &submit).as_deref(),
+            Some("submit-token")
+        );
+        assert_eq!(
+            super::approved_plan_token_to_revoke(Some("run-token"), &run).as_deref(),
+            Some("run-token")
+        );
+    }
+
+    #[test]
+    fn successful_approved_submit_does_not_return_its_token_for_revocation() {
+        let answer = Answer::Submit {
+            result: Ok(Gated::Completed(crate::ops::SubmitAnswer::Already(
+                crate::ops::AlreadySubmitted {
+                    schema: "v1".to_owned(),
+                    ok: true,
+                    idempotent: true,
+                    manifest_id: "manifest".to_owned(),
+                    run_id: None,
+                    note: "already accepted".to_owned(),
+                },
+            ))),
+        };
+        assert_eq!(
+            super::approved_plan_token_to_revoke(Some("submit-token"), &answer),
+            None
+        );
+    }
+
+    #[test]
+    fn an_approved_plan_answer_retires_the_old_token_while_the_new_plan_stays_held() {
+        let answer = Answer::Submit {
+            result: Ok(Gated::Plan(Plan {
+                token: "replacement-token".to_owned(),
+                expires_at: 10,
+                action: "submit".to_owned(),
+                summary: "retry".to_owned(),
+                hosts: Vec::new(),
+                next_step: "retry".to_owned(),
+                jobs: None,
+                run_id: None,
+                request: crate::ops::SubmitRequest::text("manifest", "idempotency"),
+            })),
+        };
+        assert_eq!(
+            super::approved_plan_token_to_revoke(Some("approved-token"), &answer).as_deref(),
+            Some("approved-token")
+        );
+    }
+
+    #[test]
+    fn approved_effects_capture_tokens_from_every_pending_plan_kind() {
+        let effect_token = |plan: crate::app::PendingPlan, effect: crate::Effect| {
+            let mut app = App::new(Vec::new());
+            app.set_pending_plan(plan);
+            super::approved_plan_token(&app, &effect)
+        };
+        let mut submit = crate::ops::SubmitRequest::text("manifest", "submit-id");
+        submit.plan_token = Some("submit-plan".to_owned());
+        assert_eq!(
+            effect_token(
+                crate::app::PendingPlan::Submit(submit),
+                crate::Effect::Submit {
+                    manifest: "manifest".to_owned(),
+                    token: "submit-id".to_owned(),
+                    on: None,
+                    plan: false,
+                }
+            )
+            .as_deref(),
+            Some("submit-plan")
+        );
+        let mut resume = ResumeRequest::new("manifest");
+        resume.plan_token = Some("resume-plan".to_owned());
+        assert_eq!(
+            effect_token(
+                crate::app::PendingPlan::Resume(resume),
+                crate::Effect::Resume {
+                    manifest: "manifest".to_owned(),
+                    run_id: None,
+                    on: None,
+                }
+            )
+            .as_deref(),
+            Some("resume-plan")
+        );
+        let mut sync = crate::ops::SyncRequest::new("profile");
+        sync.plan_token = Some("sync-plan".to_owned());
+        assert_eq!(
+            effect_token(
+                crate::app::PendingPlan::Sync(sync),
+                crate::Effect::Sync {
+                    profile: "profile".to_owned(),
+                    on: None,
+                    plan: false,
+                }
+            )
+            .as_deref(),
+            Some("sync-plan")
+        );
+        let mut cancel = CancelRequest::new("job");
+        cancel.plan_token = Some("cancel-plan".to_owned());
+        assert_eq!(
+            effect_token(
+                crate::app::PendingPlan::Cancel(cancel),
+                crate::Effect::Cancel {
+                    job: "job".to_owned(),
+                }
+            )
+            .as_deref(),
+            Some("cancel-plan")
+        );
+        let mut wake = WakeRequest::new("host");
+        wake.plan_token = Some("wake-plan".to_owned());
+        assert_eq!(
+            effect_token(
+                crate::app::PendingPlan::Wake(wake),
+                crate::Effect::Wake {
+                    host: "host".to_owned(),
+                }
+            )
+            .as_deref(),
+            Some("wake-plan")
+        );
+        let watch = crate::ops::WatchStartRequest {
+            control_id: crate::ops::WatchControlId::new("tui-watch-test-0001").unwrap(),
+            spec: crate::ops::WatchSpec::Sync(crate::ops::SyncWatchSpec {
+                profile: "profile".to_owned(),
+                on: None,
+            }),
+            plan_only: false,
+            plan_token: Some("watch-plan".to_owned()),
+            snapshot: None,
+        };
+        assert_eq!(
+            effect_token(
+                crate::app::PendingPlan::Watch(watch),
+                crate::Effect::WatchStart {
+                    profile: "profile".to_owned(),
+                    on: None,
+                    plan: false,
+                }
+            )
+            .as_deref(),
+            Some("watch-plan")
+        );
+    }
+
+    struct PeekRecordingOps {
+        canned: CannedOps,
+        requested: Arc<Mutex<Vec<spacedeck::session::Backend>>>,
+    }
+
+    impl FleetOps for PeekRecordingOps {
+        fn fleet(&self) -> OpsFuture<'_, Result<Vec<spacedeck::telemetry::HostSample>, OpsError>> {
+            self.canned.fleet()
+        }
+
+        fn jobs(&self, all: bool) -> OpsFuture<'_, Result<Listing<JobRow>, OpsError>> {
+            self.canned.jobs(all)
+        }
+
+        fn logs<'a>(
+            &'a self,
+            job: &'a str,
+            offset: u64,
+            stderr: bool,
+        ) -> OpsFuture<'a, Result<LogChunk, OpsError>> {
+            self.canned.logs(job, offset, stderr)
+        }
+
+        fn sync_profiles(&self) -> Vec<crate::ops::SyncRow> {
+            self.canned.sync_profiles()
+        }
+
+        fn run<'a>(
+            &'a self,
+            host_set: &'a str,
+            command: &'a [String],
+            cwd: Option<&'a str>,
+            env: &'a [String],
+        ) -> OpsFuture<'a, Result<RunAnswer, OpsError>> {
+            self.canned.run(host_set, command, cwd, env)
+        }
+
+        fn cancel<'a>(
+            &'a self,
+            request: &'a CancelRequest,
+        ) -> OpsFuture<'a, Result<CancelAnswer, OpsError>> {
+            self.canned.cancel(request)
+        }
+
+        fn ssh_target(&self, host: &str) -> Option<String> {
+            self.canned.ssh_target(host)
+        }
+
+        fn peek_for_backend<'a>(
+            &'a self,
+            _host: &'a str,
+            _session: &'a str,
+            backend: spacedeck::session::Backend,
+        ) -> OpsFuture<'a, Result<String, OpsError>> {
+            self.requested.lock().unwrap().push(backend);
+            Box::pin(async { Ok("pane".to_owned()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn session_repeek_preserves_the_selected_backend() {
+        let requested = Arc::new(Mutex::new(Vec::new()));
+        let ops = PeekRecordingOps {
+            canned: CannedOps::default(),
+            requested: Arc::clone(&requested),
+        };
+        let mut app = App::new(Vec::new());
+        app.view = View::Sessions;
+        app.last_peek = Some((
+            "edge".to_owned(),
+            "main".to_owned(),
+            spacedeck::session::Backend::Zellij,
+        ));
+
+        let sweep = start_sweep(&mut app, &ops, true).expect("session re-peek");
+        match sweep.future.await {
+            Answer::Peek {
+                backend,
+                refresh: true,
+                result: Ok(text),
+                ..
+            } => {
+                assert_eq!(backend, spacedeck::session::Backend::Zellij);
+                assert_eq!(text, "pane");
+            }
+            _ => panic!("expected a successful session re-peek"),
+        }
+        assert_eq!(
+            requested.lock().unwrap().as_slice(),
+            [spacedeck::session::Backend::Zellij]
+        );
+    }
 
     #[derive(Clone)]
     struct ResumeRecordingOps {
@@ -2906,6 +3468,7 @@ mod sweep_tests {
             &crate::Effect::Peek {
                 host: "h1".to_owned(),
                 session: "main".to_owned(),
+                backend: spacedeck::session::Backend::Tmux,
             },
         );
         super::note_usage(&ops, View::Sessions, View::Sessions, &crate::Effect::None);
@@ -3268,6 +3831,178 @@ mod sweep_tests {
         assert_eq!(wakes[1].plan_token.as_deref(), Some("canned-wake-plan"));
     }
 
+    #[tokio::test]
+    async fn an_expired_typed_plan_dispatches_its_revocation() {
+        let ops = CannedOps::default();
+        let mut app = App::new(Vec::new());
+        app.show_confirmation(
+            "resume manifest.toml".to_owned(),
+            crate::Effect::Resume {
+                manifest: "manifest.toml".to_owned(),
+                run_id: None,
+                on: None,
+            },
+            Some("plan-resume".to_owned()),
+            Some(10),
+            Some("resume".to_owned()),
+        );
+        app.now_ms = Some(10_000);
+
+        let effect = app.on_key(crate::Key::Char('y'));
+        let crate::Effect::RevokePlan { token } = effect else {
+            panic!("expired confirmation should revoke its token");
+        };
+        assert_eq!(token, "plan-resume");
+        let Some(future) = super::start(&mut app, &ops, crate::Effect::RevokePlan { token }) else {
+            panic!("revocation should dispatch as an operation");
+        };
+        assert!(matches!(future.await, super::Answer::RevokePlan { .. }));
+    }
+
+    /// A confirmation answered while the action slot holds another request
+    /// (often only a watch heartbeat). `y` keeps it up for a second press
+    /// instead of dropping the approval; `n` withdraws the plan after the
+    /// action instead of refusing the withdrawal.
+    #[test]
+    fn a_confirmation_answered_while_the_action_slot_is_busy_keeps_its_plan() {
+        let ops = CannedOps::default();
+        for key in ['y', 'n'] {
+            let mut app = App::new(Vec::new());
+            app.show_confirmation(
+                "resume manifest.toml".to_owned(),
+                crate::Effect::Resume {
+                    manifest: "manifest.toml".to_owned(),
+                    run_id: None,
+                    on: None,
+                },
+                Some("plan-resume".to_owned()),
+                None,
+                None,
+            );
+            let busy: super::AnswerFuture<'_> = Box::pin(std::future::pending());
+            let mut action = Some(super::attach_ticket(
+                &mut app,
+                &crate::Effect::WatchHeartbeat,
+                busy,
+                None,
+            ));
+            let mut sweep = None;
+            let mut revoke_queue = std::collections::VecDeque::new();
+
+            let outcome = super::apply_key(
+                &mut app,
+                &ops,
+                &mut action,
+                &mut sweep,
+                &mut revoke_queue,
+                crate::Key::Char(key),
+            );
+
+            assert!(matches!(outcome, super::KeyOutcome::Done));
+            if key == 'y' {
+                assert!(
+                    matches!(app.overlay, crate::app::Overlay::Confirm { .. }),
+                    "{:?}",
+                    app.overlay
+                );
+                assert_eq!(
+                    app.confirmation
+                        .as_ref()
+                        .and_then(|confirmation| confirmation.plan_token.as_deref()),
+                    Some("plan-resume")
+                );
+                assert!(revoke_queue.is_empty());
+            } else {
+                assert!(app.confirmation.is_none());
+                assert_eq!(revoke_queue, ["plan-resume"]);
+            }
+        }
+    }
+
+    struct RevokeRecordingOps {
+        canned: CannedOps,
+        revoked: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl FleetOps for RevokeRecordingOps {
+        fn fleet(&self) -> OpsFuture<'_, Result<Vec<spacedeck::telemetry::HostSample>, OpsError>> {
+            self.canned.fleet()
+        }
+
+        fn jobs(&self, all: bool) -> OpsFuture<'_, Result<Listing<JobRow>, OpsError>> {
+            self.canned.jobs(all)
+        }
+
+        fn logs<'a>(
+            &'a self,
+            job: &'a str,
+            offset: u64,
+            stderr: bool,
+        ) -> OpsFuture<'a, Result<LogChunk, OpsError>> {
+            self.canned.logs(job, offset, stderr)
+        }
+
+        fn sync_profiles(&self) -> Vec<crate::ops::SyncRow> {
+            self.canned.sync_profiles()
+        }
+
+        fn run<'a>(
+            &'a self,
+            host_set: &'a str,
+            command: &'a [String],
+            cwd: Option<&'a str>,
+            env: &'a [String],
+        ) -> OpsFuture<'a, Result<RunAnswer, OpsError>> {
+            self.canned.run(host_set, command, cwd, env)
+        }
+
+        fn cancel<'a>(
+            &'a self,
+            request: &'a CancelRequest,
+        ) -> OpsFuture<'a, Result<CancelAnswer, OpsError>> {
+            self.canned.cancel(request)
+        }
+
+        fn ssh_target(&self, host: &str) -> Option<String> {
+            self.canned.ssh_target(host)
+        }
+
+        fn revoke_plan<'a>(&'a self, token: &'a str) -> OpsFuture<'a, Result<String, OpsError>> {
+            self.revoked.lock().unwrap().push(token.to_owned());
+            Box::pin(async { Ok("revoked".to_owned()) })
+        }
+    }
+
+    /// Leaving the cockpit sends the revocation it was waiting on and every
+    /// one still queued behind it, rather than dropping them with the loop.
+    #[tokio::test]
+    async fn leaving_resends_the_inflight_revocation_and_drains_the_queue() {
+        let revoked = Arc::new(Mutex::new(Vec::new()));
+        let ops = RevokeRecordingOps {
+            canned: CannedOps::default(),
+            revoked: Arc::clone(&revoked),
+        };
+        let mut app = App::new(Vec::new());
+        let withdraw = crate::Effect::RevokePlan {
+            token: "withdrawn".to_owned(),
+        };
+        let token = super::approved_plan_token(&app, &withdraw);
+        let busy: super::AnswerFuture<'_> = Box::pin(std::future::pending());
+        let mut action = Some(super::attach_ticket(&mut app, &withdraw, busy, token));
+        let mut sweep = None;
+        let mut revoke_queue =
+            std::collections::VecDeque::from(["queued-a".to_owned(), "queued-b".to_owned()]);
+
+        super::leave(&mut app, &ops, &mut action, &mut sweep, &mut revoke_queue).await;
+
+        assert!(action.is_none());
+        assert!(revoke_queue.is_empty());
+        assert_eq!(
+            revoked.lock().unwrap().as_slice(),
+            ["withdrawn", "queued-a", "queued-b"]
+        );
+    }
+
     #[test]
     fn a_delayed_run_plan_preserves_context_after_form_edits() {
         let ops = CannedOps::default();
@@ -3345,6 +4080,82 @@ mod sweep_tests {
             app.status,
             "1 host(s): 1 ok, 0 failed, 0 unreachable — 1 distinct answer(s)"
         );
+    }
+
+    #[tokio::test]
+    async fn a_plan_arriving_after_selection_change_returns_its_token_for_revocation() {
+        let ops = CannedOps::default();
+        let mut app = App::new(Vec::new());
+        app.view = View::Jobs;
+        let in_flight = super::start_fenced(
+            &mut app,
+            &ops,
+            &crate::Effect::Wake {
+                host: "work-1".to_owned(),
+            },
+        )
+        .expect("wake preview starts");
+        app.view = View::Config;
+        let answer = super::Answer::Wake {
+            result: Ok(Gated::Plan(Plan {
+                token: "stale-wake-plan".to_owned(),
+                expires_at: u64::MAX,
+                action: "wake".to_owned(),
+                run_id: None,
+                summary: "wake a host".to_owned(),
+                hosts: vec!["work-1".to_owned()],
+                next_step: "confirm".to_owned(),
+                jobs: None,
+                request: WakeRequest::new("work-1"),
+            })),
+        };
+
+        let token = super::finish_request(
+            &mut app,
+            &mut Freshness::default(),
+            &ops,
+            &in_flight,
+            answer,
+        );
+        assert_eq!(token.first().map(String::as_str), Some("stale-wake-plan"));
+        assert!(app.confirmation.is_none());
+
+        let revoke = crate::Effect::RevokePlan {
+            token: token.into_iter().next().expect("orphan token"),
+        };
+        let future = super::start(&mut app, &ops, revoke).expect("revocation starts");
+        assert!(matches!(future.await, super::Answer::RevokePlan { .. }));
+    }
+
+    /// An approved wake that fails before the server spends its approval
+    /// returns that approval for revocation, through the real request path.
+    #[tokio::test]
+    async fn a_failed_approved_wake_returns_its_approval_for_revocation() {
+        let ops = CannedOps::default();
+        let mut app = App::new(Vec::new());
+        let mut wake = WakeRequest::new("work-1");
+        wake.plan_token = Some("wake-plan".to_owned());
+        app.set_pending_plan(crate::app::PendingPlan::Wake(wake));
+        let in_flight = super::start_fenced(
+            &mut app,
+            &ops,
+            &crate::Effect::Wake {
+                host: "work-1".to_owned(),
+            },
+        )
+        .expect("approved wake starts");
+        assert_eq!(in_flight.approved_plan_token.as_deref(), Some("wake-plan"));
+
+        let tokens = super::finish_request(
+            &mut app,
+            &mut Freshness::default(),
+            &ops,
+            &in_flight,
+            super::Answer::Wake {
+                result: Err(OpsError::refused("relay unreachable")),
+            },
+        );
+        assert_eq!(tokens, ["wake-plan"]);
     }
 
     #[test]

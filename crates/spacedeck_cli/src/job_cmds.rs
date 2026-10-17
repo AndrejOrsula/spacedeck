@@ -2415,11 +2415,17 @@ fn summarise(
 
 /// Collects other users' jobs across the host set, with the count of home
 /// directories that could not be read.
+///
+/// Each host's read is bounded by `deadline`, the listing's own per-host bound:
+/// the listing before it could not hang on a wedged host, and this read then
+/// did. A host whose read times out is skipped exactly as one whose read
+/// failed. The read is a scan with no effect, so abandoning it is safe.
 async fn foreign_rows(
     client: &JobClient<'_>,
     hosts: &[Host],
     wanted: bool,
     concurrency: usize,
+    deadline: std::time::Duration,
 ) -> (Vec<(String, spacedeck::launch::ForeignJob)>, u32) {
     let mut foreign = Vec::new();
     let mut denied = 0u32;
@@ -2427,15 +2433,24 @@ async fn foreign_rows(
         return (foreign, denied);
     }
     let found = for_each_host(hosts, concurrency, move |host| async move {
-        client.foreign_jobs(host).await
+        spacedeck::transport::within(&host.name, deadline, client.foreign_jobs(host)).await
     })
     .await;
     for (host, result) in hosts.iter().zip(found) {
-        if let Ok((jobs, refused)) = result {
-            denied += refused;
-            for job in jobs {
-                foreign.push((host.name.clone(), job));
+        match result {
+            Ok((jobs, refused)) => {
+                denied += refused;
+                for job in jobs {
+                    foreign.push((host.name.clone(), job));
+                }
             }
+            // On stderr, like the prune warning, so `--json` stays one
+            // document: an unanswered scan must not read as "nobody else runs
+            // anything here".
+            Err(error) => eprintln!(
+                "warning: could not read other users' jobs on {}: {error}",
+                host.name
+            ),
         }
     }
     (foreign, denied)
@@ -2536,7 +2551,10 @@ async fn list_once(
     authority: Option<&spacedeck::token::TokenAuthority>,
     inventory: &[Host],
 ) -> Result<ExitCode, CliError> {
-    let transport = crate::transport_for(cli)?;
+    // The configuration `transport_for` would load anyway: one read gives the
+    // transport and the per-host listing deadline.
+    let (config, _) = crate::load(cli)?;
+    let transport = crate::transport(&config, false);
     let client = JobClient::new(&transport);
 
     // The fan-out, the reconciliation, the order and the retention sweep are
@@ -2549,7 +2567,7 @@ async fn list_once(
     } else {
         spacedeck::launch::PollScope::Active
     };
-    let listing = spacedeck::listing::list_jobs_with_run_authority(
+    let listing = spacedeck::listing::list_jobs_within(
         &client,
         hosts,
         scope,
@@ -2557,6 +2575,7 @@ async fn list_once(
         listing_retention(args, retention_days),
         authority,
         inventory,
+        config.defaults.telemetry_timeout,
     )
     .await;
     for host in &listing.prune_failed {
@@ -2564,13 +2583,22 @@ async fn list_once(
         // schema promises. A prune that has been failing on one host for a
         // month means the window that bounds a forwarded secret's life at rest
         // does not exist there, and nothing said so.
-        eprintln!("warning: could not prune finished job directories on {host}");
+        // Failed, or still running at the listing deadline: either way the
+        // window was not enforced there by this listing.
+        eprintln!("warning: could not finish pruning finished job directories on {host}");
     }
     let rows = listing.rows;
     let unreachable = listing.unreachable;
     let client = &client;
 
-    let (foreign, denied_total) = foreign_rows(client, hosts, args.all_users, concurrency).await;
+    let (foreign, denied_total) = foreign_rows(
+        client,
+        hosts,
+        args.all_users,
+        concurrency,
+        config.defaults.telemetry_timeout,
+    )
+    .await;
 
     // A query that succeeded exits 0 whatever the jobs did: otherwise an agent
     // cannot tell "the query failed" from "a job failed", and a payload's own
@@ -8255,6 +8283,34 @@ command = ["true"]
         );
     }
 
+    /// Installed by a child process so this process never holds a writable
+    /// descriptor on the executable: another thread's `fork` could inherit it,
+    /// `exec` of the shim would fail with `ETXTBSY`, and a PATH search would run
+    /// the real tool instead.
+    #[cfg(unix)]
+    fn install_executable(path: impl AsRef<std::path::Path>, text: impl AsRef<[u8]>) {
+        let path = path.as_ref();
+        let mut staging = path.as_os_str().to_owned();
+        staging.push(".src");
+        let staging = std::path::PathBuf::from(staging);
+        std::fs::write(&staging, text)
+            .unwrap_or_else(|error| panic!("write {}: {error}", staging.display()));
+        let installed = std::process::Command::new("/usr/bin/install")
+            .args(["-m", "700"])
+            .arg(&staging)
+            .arg(path)
+            .output()
+            .unwrap_or_else(|error| panic!("install {}: {error}", path.display()));
+        assert!(
+            installed.status.success(),
+            "install {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&installed.stderr)
+        );
+        std::fs::remove_file(&staging)
+            .unwrap_or_else(|error| panic!("remove {}: {error}", staging.display()));
+    }
+
     /// A completed authority record is the replay boundary for the whole
     /// matrix operation. The hook sits inside that boundary: it runs after the
     /// first claim and before the first launch, then never runs again when the
@@ -8266,8 +8322,6 @@ command = ["true"]
     )]
     #[tokio::test]
     async fn an_authority_matrix_replay_runs_the_hook_and_job_once() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let root = private_cli_fixture_root("authority-matrix-replay");
         let state_root = root.join("state");
         let source = root.join("source");
@@ -8284,16 +8338,13 @@ command = ["true"]
             !hook_marker_text.contains('\''),
             "temporary test path must be shell-safe"
         );
-        std::fs::write(
+        install_executable(
             &fake_ssh,
             format!(
                 "#!/bin/sh\nprintf 'hook\\n' >> '{}'\nshift 2\nexec /usr/bin/rsync \"$@\"\n",
                 hook_marker.display()
             ),
-        )
-        .expect("fake ssh");
-        std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755))
-            .expect("fake ssh permissions");
+        );
 
         let mut target = test_host("authority");
         target.local = true;
@@ -8857,6 +8908,91 @@ command = ["true"]
         assert_eq!(cancel_exit_code(&results, 0), ExitCode::TotalFailure);
     }
 
+    /// Answers every host's capability probe, then answers `fine`'s foreign
+    /// read with one job and never answers `wedged`'s.
+    struct WedgedForeignTransport {
+        calls: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+        wedged_reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl spacedeck::transport::Transport for WedgedForeignTransport {
+        fn exec<'a>(
+            &'a self,
+            host: &'a Host,
+            _command: &'a str,
+            _stdin: Option<&'a [u8]>,
+        ) -> spacedeck::transport::BoxFuture<
+            'a,
+            Result<spacedeck::transport::ExecOutcome, spacedeck::transport::TransportError>,
+        > {
+            let first = {
+                let mut calls = self.calls.lock().expect("wedged foreign transport lock");
+                let count = calls.entry(host.name.clone()).or_default();
+                *count += 1;
+                *count == 1
+            };
+            let stdout = if first {
+                format!(
+                    "uname=Linux x86_64\nhost={0}\nsetsid=yes\nsetsid_wait=yes\nbase64=-d\nmachine_id={0}\nboot_id=boot-{0}\nhome=/tmp\n",
+                    host.name
+                )
+            } else if host.name == "wedged" {
+                self.wedged_reads
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Box::pin(std::future::pending());
+            } else {
+                "foreign\talice\tsd-alice\trunning\ndenied\t1\n".to_owned()
+            };
+            Box::pin(async move {
+                Ok(spacedeck::transport::ExecOutcome {
+                    exit: Some(0),
+                    stdout,
+                    stderr: String::new(),
+                    truncated: false,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn an_all_users_listing_bounds_a_wedged_hosts_foreign_read() {
+        // `jobs --all-users` bounded the listing per host and then awaited the
+        // foreign read with no deadline, so one wedged host still hung the
+        // command. The timed-out host is dropped as a failed read is, and the
+        // answering host's foreign rows are kept.
+        let transport = WedgedForeignTransport {
+            calls: std::sync::Mutex::new(std::collections::HashMap::new()),
+            wedged_reads: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let client = JobClient::new(&transport);
+        let hosts = [test_host("fine"), test_host("wedged")];
+
+        let (foreign, denied) = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            super::foreign_rows(
+                &client,
+                &hosts,
+                true,
+                2,
+                std::time::Duration::from_millis(200),
+            ),
+        )
+        .await
+        .expect("the per-host deadline must end the foreign read");
+
+        assert_eq!(
+            transport
+                .wedged_reads
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(denied, 1);
+        assert_eq!(foreign.len(), 1, "{foreign:?}");
+        assert_eq!(foreign[0].0, "fine");
+        assert_eq!(foreign[0].1.owner, "alice");
+        assert_eq!(foreign[0].1.job_id, "sd-alice");
+    }
+
     /// Answers `up` like an idle target whose job directory is gone, and
     /// refuses every call for `down`.
     struct SplitCancelTransport {
@@ -8886,14 +9022,22 @@ command = ["true"]
                         message: "connection refused".to_owned(),
                     });
                 }
-                // Probe, then `meta.json` (absent), then the identity probe,
-                // then the cancel itself.
+                // Probe, then `meta.json` (absent, as the read script reports
+                // it: exit 72 with its marker on stderr), then the identity
+                // probe, then the cancel itself.
+                if call == 2 {
+                    return Ok(spacedeck::transport::ExecOutcome {
+                        exit: Some(72),
+                        stdout: String::new(),
+                        stderr: "spacedeck-meta=absent\n".to_owned(),
+                        truncated: false,
+                    });
+                }
                 let stdout = match call {
                     1 => format!(
                         "uname=Linux x86_64\nhost={0}\nsetsid=yes\nsetsid_wait=yes\nbase64=-d\nmachine_id={0}\nboot_id=boot-{0}\nhome=/tmp\n",
                         host.name
                     ),
-                    2 => String::new(),
                     3 => "result=absent\n".to_owned(),
                     _ => "result=already_gone\n".to_owned(),
                 };

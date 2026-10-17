@@ -29,6 +29,8 @@ pub mod answers;
 pub mod http;
 #[cfg(feature = "mcp")]
 pub mod mcp;
+#[cfg(feature = "mcp-http")]
+mod mcp_sessions;
 #[cfg(any(feature = "http", feature = "mcp"))]
 mod operations;
 #[cfg(feature = "mcp")]

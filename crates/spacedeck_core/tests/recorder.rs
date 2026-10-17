@@ -46,6 +46,7 @@ async fn recorder_default_drain_does_not_discover_xdg_ledger() {
     let tmp = root.join("tmp");
     for path in [&state, &home, &config, &cache, &tmp] {
         std::fs::create_dir_all(path).unwrap();
+        restrict_tree(&root, path);
     }
 
     let output = Command::new(std::env::current_exe().unwrap())
@@ -82,6 +83,7 @@ async fn run_real_drain() {
     let target_root = PathBuf::from(std::env::var_os("TMPDIR").unwrap()).join("target-state");
     let _ = std::fs::remove_dir_all(&target_root);
     std::fs::create_dir_all(&target_root).unwrap();
+    restrict_tree(&target_root, &target_root);
     let host = Host {
         name: "sandbox".to_owned(),
         addr: "sandbox".to_owned(),
@@ -180,4 +182,14 @@ fn recorder_explicit_ledger_wraps_inner_observer() {
     assert!(written.contains("sweep"), "{written}");
     assert_eq!(face.0.load(Ordering::Relaxed), 1);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Restricts every directory from `leaf` up to `root` to 0700, so the fixture
+/// does not depend on the process umask: target state refuses group-writable
+/// path components.
+fn restrict_tree(root: &std::path::Path, leaf: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    for dir in leaf.ancestors().take_while(|dir| dir.starts_with(root)) {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
 }

@@ -394,6 +394,185 @@ struct WatcherEntry {
     abort: tokio::task::AbortHandle,
 }
 
+/// Maximum hosts whose derived trend series one server retains.
+///
+/// The inventory normally bounds this far lower; the cap keeps a server whose
+/// callers name many distinct hosts from growing the cache without limit.
+pub const MAX_TREND_CACHE_HOSTS: usize = 4096;
+
+/// Ring directory entries beyond which no fingerprint is taken.
+///
+/// A directory this large is read uncached rather than stat'ed in full on
+/// every request.
+const MAX_TREND_FINGERPRINT_ENTRIES: usize = 16_384;
+
+/// Trend series derived from a ring directory that has not changed since.
+///
+/// The view needs [`spacedeck::ring::TREND_POINTS`] values per host, while a
+/// ring read parses the whole host file. Core chooses which file belongs to a
+/// host (v2 with identity, v1, refused legacy), so the server does not
+/// duplicate that selection; it fingerprints the whole ring directory
+/// instead. Every input of the selection and of the parse — data files,
+/// identity sidecars, legacy names and owner markers — is a directory entry,
+/// so any append, compaction, publication, migration or removal changes the
+/// fingerprint and empties the cache. A result is stored only when the
+/// fingerprint taken before the locked core read equals the one taken after
+/// it, so a concurrent writer can never pin a stale series. Errors are never
+/// cached: an unreadable or unverifiable file is reported on every request,
+/// exactly as before.
+#[derive(Debug, Default)]
+struct TrendCache {
+    state: std::sync::Mutex<TrendCacheState>,
+    /// Host files parsed through core, the narrowest observable seam.
+    ring_reads: AtomicU64,
+}
+
+#[derive(Debug, Default)]
+struct TrendCacheState {
+    fingerprint: Option<RingFingerprint>,
+    series: std::collections::HashMap<String, Vec<Option<u64>>>,
+}
+
+/// The observable state of one ring directory entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EntryStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    file_type: Option<std::fs::FileType>,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64, u32),
+}
+
+impl EntryStamp {
+    fn of(metadata: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+        Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            file_type: Some(metadata.file_type()),
+            // Inode, device, change time and mode catch replacement by
+            // rename and metadata-only changes that keep length and mtime.
+            #[cfg(unix)]
+            identity: (
+                metadata.ino(),
+                metadata.dev(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+                metadata.mode(),
+            ),
+        }
+    }
+}
+
+/// Sorted per-entry stamps of a ring directory, plus the directory itself.
+///
+/// A symlink entry also records its target's stamp, because core's existence
+/// checks follow links even though its reads refuse them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RingFingerprint {
+    directory: Option<EntryStamp>,
+    entries: Vec<(std::ffi::OsString, EntryStamp, Option<EntryStamp>)>,
+}
+
+impl RingFingerprint {
+    /// Takes the fingerprint, or `None` when it cannot be taken reliably.
+    fn take(dir: &std::path::Path) -> Option<Self> {
+        let directory = match std::fs::symlink_metadata(dir) {
+            Ok(metadata) => Some(EntryStamp::of(&metadata)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Some(Self {
+                    directory: None,
+                    entries: Vec::new(),
+                });
+            }
+            Err(_) => return None,
+        };
+        let mut entries = Vec::new();
+        for entry in std::fs::read_dir(dir).ok()? {
+            if entries.len() >= MAX_TREND_FINGERPRINT_ENTRIES {
+                return None;
+            }
+            let entry = entry.ok()?;
+            let path = entry.path();
+            let metadata = std::fs::symlink_metadata(&path).ok()?;
+            let target = metadata
+                .file_type()
+                .is_symlink()
+                .then(|| std::fs::metadata(&path).ok().map(|m| EntryStamp::of(&m)))
+                .flatten();
+            entries.push((entry.file_name(), EntryStamp::of(&metadata), target));
+        }
+        entries.sort_by(|left, right| left.0.cmp(&right.0));
+        Some(Self { directory, entries })
+    }
+}
+
+impl TrendCache {
+    /// Trend series for `hosts`, parsing only files not already cached for
+    /// the ring's current fingerprint. Runs on the blocking pool.
+    fn series(
+        &self,
+        ring: &spacedeck::ring::Ring,
+        hosts: Vec<Host>,
+    ) -> Result<std::collections::BTreeMap<String, Vec<Option<u64>>>, String> {
+        let before = RingFingerprint::take(ring.dir());
+        let mut trends = std::collections::BTreeMap::new();
+        let mut misses = Vec::new();
+        {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let current = before.is_some() && state.fingerprint == before;
+            for host in hosts {
+                match state.series.get(&host.name).filter(|_| current) {
+                    Some(series) => {
+                        trends.insert(host.name, series.clone());
+                    }
+                    None => misses.push(host.name),
+                }
+            }
+        }
+        if misses.is_empty() {
+            return Ok(trends);
+        }
+        let mut fresh = Vec::with_capacity(misses.len());
+        for name in misses {
+            self.ring_reads.fetch_add(1, Ordering::Relaxed);
+            let points = ring
+                .read_report(&name)
+                .map_err(|error| error.to_string())?
+                .points;
+            let series = spacedeck::ring::series(
+                &points,
+                spacedeck::ring::TREND_POINTS,
+                spacedeck::ring::Point::activity,
+            );
+            fresh.push((name.clone(), series.clone()));
+            trends.insert(name, series);
+        }
+        if let Some(before) = before
+            && RingFingerprint::take(ring.dir()).as_ref() == Some(&before)
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.fingerprint.as_ref() != Some(&before) {
+                state.series.clear();
+                state.fingerprint = Some(before);
+            }
+            for (name, series) in fresh {
+                if state.series.len() < MAX_TREND_CACHE_HOSTS || state.series.contains_key(&name) {
+                    state.series.insert(name, series);
+                }
+            }
+        }
+        Ok(trends)
+    }
+}
+
 /// Everything the tools share.
 struct Inner {
     config: Config,
@@ -449,6 +628,8 @@ struct Inner {
     resource_poller: Arc<crate::resources::ResourcePoller>,
     /// Bounded interactive operation registry shared by HTTP and MCP.
     watch_registry: crate::watch::WatchRegistry,
+    /// Trend series already derived from an unchanged ring directory.
+    trend_cache: Arc<TrendCache>,
 }
 
 /// The shared server state.
@@ -628,6 +809,7 @@ impl Spacedeck {
                     configured_concurrency,
                 )),
                 watch_registry: crate::watch::WatchRegistry::new(configured_watch_limit),
+                trend_cache: Arc::new(TrendCache::default()),
             }),
         }
     }
@@ -886,7 +1068,9 @@ impl Spacedeck {
     /// Ring files belong to the operator's state root and may be slow or
     /// networked. Callers on async faces must use this seam so a fleet view
     /// cannot stall a runtime worker while preserving the synchronous helper
-    /// for native callers that already run outside an async worker.
+    /// for native callers that already run outside an async worker. Series
+    /// derived from an unchanged ring directory are reused rather than
+    /// reparsed while its fingerprint is unchanged.
     ///
     /// # Errors
     ///
@@ -900,25 +1084,16 @@ impl Spacedeck {
             return Ok(std::collections::BTreeMap::new());
         };
         let hosts = hosts.to_vec();
-        self.run_blocking(move || {
-            let mut trends = std::collections::BTreeMap::new();
-            for host in hosts {
-                let points = ring
-                    .read_report(&host.name)
-                    .map_err(|error| error.to_string())?
-                    .points;
-                trends.insert(
-                    host.name,
-                    spacedeck::ring::series(
-                        &points,
-                        spacedeck::ring::TREND_POINTS,
-                        spacedeck::ring::Point::activity,
-                    ),
-                );
-            }
-            Ok::<_, String>(trends)
-        })
-        .await?
+        let cache = Arc::clone(&self.inner.trend_cache);
+        self.run_blocking(move || cache.series(&ring, hosts))
+            .await?
+    }
+
+    /// Host ring files parsed by [`Self::trends_bounded`], for tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn trend_ring_reads(&self) -> u64 {
+        self.inner.trend_cache.ring_reads.load(Ordering::Relaxed)
     }
 
     /// Reads historical job telemetry from this server's selected ring.
@@ -1792,6 +1967,78 @@ mod tests {
     /// No audit log on purpose: `AuditLog::discover` resolves `$HOME`, and a
     /// test that found it would append to the operator's own security trail —
     /// which is exactly what happened for a fortnight (see `Spacedeck::new`).
+    /// A scratch server whose sampler ring lives under a private directory.
+    fn deck_with_ring(name: &str) -> (Spacedeck, spacedeck::ring::Ring, Vec<Host>) {
+        let (config, inventory) = Inventory::from_toml(
+            r#"
+[hosts.queue1]
+addr = "10.254.0.2"
+
+[hosts.queue2]
+addr = "10.254.0.3"
+"#,
+        )
+        .unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "spacedeck-state-trends-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ring = spacedeck::ring::Ring::at(dir.join("telemetry"), 64);
+        let hosts = inventory.hosts().to_vec();
+        let deck = Spacedeck::new_with_transport(
+            config,
+            inventory,
+            Arc::new(HostTransport::from(SshTransport::from_user_config(
+                "nobody".to_owned(),
+            ))),
+            PlanStore::at(dir.join("plans")),
+            None,
+            None,
+            Some(ring.clone()),
+        );
+        (deck, ring, hosts)
+    }
+
+    fn sample(host: &str) -> spacedeck::telemetry::HostSample {
+        spacedeck::telemetry::HostSample {
+            host: host.to_owned(),
+            reachable: true,
+            ..spacedeck::telemetry::HostSample::default()
+        }
+    }
+
+    /// Repeated fleet views over an unchanged ring parse each file once, and
+    /// a changed ring is read again rather than served from the cache.
+    #[tokio::test]
+    async fn trends_bounded_reuses_unchanged_ring_and_rereads_changes() {
+        let (deck, ring, hosts) = deck_with_ring("cache");
+        for host in &hosts {
+            ring.record_at(&sample(&host.name), 1_000).unwrap();
+        }
+        let first = deck.trends_bounded(&hosts).await.unwrap();
+        let reads = deck.trend_ring_reads();
+        assert_eq!(reads, hosts.len() as u64);
+        assert_eq!(first["queue1"].len(), 1);
+
+        let second = deck.trends_bounded(&hosts).await.unwrap();
+        assert_eq!(second, first);
+        assert_eq!(
+            deck.trend_ring_reads(),
+            reads,
+            "an unchanged ring must not be parsed again"
+        );
+
+        ring.record_at(&sample("queue1"), 2_000).unwrap();
+        let third = deck.trends_bounded(&hosts).await.unwrap();
+        assert_eq!(third["queue1"].len(), 2, "the appended point is visible");
+        assert_eq!(third["queue2"].len(), 1);
+        assert!(
+            deck.trend_ring_reads() > reads,
+            "a changed ring must be read again"
+        );
+    }
+
     fn deck(name: &str) -> Spacedeck {
         let text = r#"
 [limits]

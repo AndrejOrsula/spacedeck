@@ -4,7 +4,6 @@
 #![cfg(all(feature = "system", target_os = "linux"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -43,8 +42,7 @@ impl DecoderFixture {
 
     fn set_decoder(&self, script: &str) {
         let path = self.directory.join("base64");
-        std::fs::write(&path, script).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        install_executable(&path, script);
     }
 }
 
@@ -127,8 +125,7 @@ async fn a_wedged_gpu_tool_is_ended_on_the_target_by_its_deadline() {
     }
     let fixture = DecoderFixture::new();
     let stub = fixture.directory.join("nvidia-smi");
-    std::fs::write(&stub, "#!/bin/sh\nexec sleep 1000\n").unwrap();
-    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o700)).unwrap();
+    install_executable(&stub, "#!/bin/sh\nexec sleep 1000\n");
     let script = spacedeck_core::telemetry::sample_script(Duration::from_millis(900));
     assert!(script.starts_with("gpu_deadline=1\n"), "{script}");
     let command = spacedeck_core::capability::bootstrap_wire_command(&script);
@@ -161,8 +158,7 @@ fn a_zero_deadline_leaves_the_gpu_tool_unbounded_on_the_target() {
 /// Installs an executable script named `name` in the fixture's `PATH` prefix.
 fn install(fixture: &DecoderFixture, name: &str, body: &str) {
     let path = fixture.directory.join(name);
-    std::fs::write(&path, body).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    install_executable(&path, body);
 }
 
 /// A GPU tool that answers one card and no compute processes.
@@ -250,4 +246,31 @@ async fn the_gpu_tool_runs_under_plain_timeout_when_kill_grace_is_unsupported() 
     for line in tool_lines {
         assert!(line.starts_with("30 nvidia-smi "), "{argv}");
     }
+}
+
+/// Installed by a child process so this process never holds a writable
+/// descriptor on the executable: another thread's `fork` could inherit it,
+/// `exec` of the shim would fail with `ETXTBSY`, and a PATH search would run
+/// the real tool instead.
+fn install_executable(path: impl AsRef<std::path::Path>, text: impl AsRef<[u8]>) {
+    let path = path.as_ref();
+    let mut staging = path.as_os_str().to_owned();
+    staging.push(".src");
+    let staging = std::path::PathBuf::from(staging);
+    std::fs::write(&staging, text)
+        .unwrap_or_else(|error| panic!("write {}: {error}", staging.display()));
+    let installed = std::process::Command::new("/usr/bin/install")
+        .args(["-m", "700"])
+        .arg(&staging)
+        .arg(path)
+        .output()
+        .unwrap_or_else(|error| panic!("install {}: {error}", path.display()));
+    assert!(
+        installed.status.success(),
+        "install {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    std::fs::remove_file(&staging)
+        .unwrap_or_else(|error| panic!("remove {}: {error}", staging.display()));
 }

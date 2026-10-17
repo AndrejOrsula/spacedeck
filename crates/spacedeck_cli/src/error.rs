@@ -323,11 +323,16 @@ impl From<WakeError> for CliError {
 
 impl From<WorkflowError> for CliError {
     /// An invalid request is refused before the target is contacted (exit 2);
-    /// everything else involved the target and is exit 3.
+    /// everything else involved the target and is exit 3. A target refusal
+    /// keeps `invalid_arguments` unless the target reported its own fault
+    /// ([`WorkflowError::is_target_fault`]), which is `internal`.
     fn from(error: WorkflowError) -> Self {
         match error {
             WorkflowError::Invalid(_) => {
                 Self::classified(error.to_string(), ErrorCode::InvalidArguments)
+            }
+            WorkflowError::Refused { .. } if error.is_target_fault() => {
+                Self::classified(error.to_string(), ErrorCode::Internal)
             }
             WorkflowError::Refused { .. } => {
                 Self::total_failure(error.to_string()).with_code(ErrorCode::InvalidArguments)
@@ -350,6 +355,7 @@ impl From<SessionError> for CliError {
         match error {
             SessionError::MalformedTarget { .. }
             | SessionError::MalformedName { .. }
+            | SessionError::ZellijOptionLikeName { .. }
             | SessionError::NotLocal { .. } => Self::classified(error.to_string(), code),
             SessionError::Transport { source, .. } => Self::from(source),
             SessionError::NoSuchSession { ref host, .. } => {
@@ -414,6 +420,32 @@ impl From<MigrationError> for CliError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_workflow_refusal_is_internal_only_when_the_target_reports_its_own_fault() {
+        let refused = |code: &str| {
+            CliError::from(WorkflowError::Refused {
+                code: code.to_owned(),
+                message: "m".to_owned(),
+            })
+        };
+        let busy = refused("busy");
+        assert_eq!(busy.exit, ExitCode::TotalFailure);
+        assert_eq!(busy.code, Some(ErrorCode::InvalidArguments));
+        let unknown = refused("a_code_from_the_future");
+        assert_eq!(unknown.code, Some(ErrorCode::InvalidArguments));
+        for code in [
+            "corrupt_state",
+            "state_io",
+            "unsupported_platform",
+            "uncertain",
+        ] {
+            let fault = refused(code);
+            assert_eq!(fault.exit, ExitCode::TotalFailure, "{code}");
+            assert_eq!(fault.code, Some(ErrorCode::Internal), "{code}");
+            assert!(fault.to_string().contains(code), "{code}");
+        }
+    }
 
     #[test]
     fn a_plain_message_is_a_usage_error_with_no_classification() {

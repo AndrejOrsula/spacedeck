@@ -919,7 +919,18 @@ fn expand_local_path(path: &str) -> String {
     }
 }
 
+/// A target refusal is `invalid_params`, with the target's code in `data`,
+/// unless the target reported its own fault
+/// ([`WorkflowError::is_target_fault`]), which is `internal_error`.
 fn workflow_error(error: WorkflowError) -> ErrorData {
+    if error.is_target_fault()
+        && let WorkflowError::Refused { code, message } = error
+    {
+        return ErrorData::internal_error(
+            message,
+            Some(json!({"code": code, "capability": CAPABILITY})),
+        );
+    }
     match error {
         WorkflowError::Invalid(message) => ErrorData::invalid_params(message, None),
         WorkflowError::Refused { code, message } => ErrorData::invalid_params(
@@ -959,7 +970,7 @@ mod tests {
     use super::{
         Action, ControlArgs, CopyArgs, DEFAULT_COPY_TIMEOUT, QueryArgs, SubmitArgs, control,
         is_rsync_daemon_destination, prepare_copy, query, reject_unsafe_rsync_args, submit,
-        submit_safe_argv,
+        submit_safe_argv, workflow_error,
     };
     use crate::answers;
     use crate::state::Spacedeck;
@@ -978,6 +989,24 @@ mod tests {
     }
 
     static FIXTURE_SERIAL: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn a_target_fault_refusal_is_an_internal_error_and_keeps_its_code() {
+        let refused = |code: &str| {
+            workflow_error(spacedeck::workflow::WorkflowError::Refused {
+                code: code.to_owned(),
+                message: "m".to_owned(),
+            })
+        };
+        let busy = refused("busy");
+        assert_eq!(busy.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        let fault = refused("corrupt_state");
+        assert_eq!(fault.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+        assert_eq!(
+            fault.data.as_ref().and_then(|data| data.get("code")),
+            Some(&serde_json::json!("corrupt_state"))
+        );
+    }
 
     impl Transport for RecordingTransport {
         fn exec<'a>(

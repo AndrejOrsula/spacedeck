@@ -92,8 +92,7 @@ raise SystemExit(subprocess.run(["/bin/sh", "-c", command], env=environment).ret
             log = log.display().to_string(),
             home = scratch.target_home.display().to_string(),
         );
-        std::fs::write(&scratch.ssh, script).unwrap();
-        std::fs::set_permissions(&scratch.ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        install_executable(&scratch.ssh, script);
         scratch
     }
 
@@ -404,4 +403,31 @@ fn mkpath_refuses_a_user_option_terminator_before_building_the_wrapper() {
         error.to_string(),
         "sync profile \"mkpath\": rsync_args cannot contain the standalone option terminator --"
     );
+}
+
+/// Installed by a child process so this process never holds a writable
+/// descriptor on the executable: another thread's `fork` could inherit it,
+/// `exec` of the shim would fail with `ETXTBSY`, and a PATH search would run
+/// the real tool instead.
+fn install_executable(path: impl AsRef<std::path::Path>, text: impl AsRef<[u8]>) {
+    let path = path.as_ref();
+    let mut staging = path.as_os_str().to_owned();
+    staging.push(".src");
+    let staging = std::path::PathBuf::from(staging);
+    std::fs::write(&staging, text)
+        .unwrap_or_else(|error| panic!("write {}: {error}", staging.display()));
+    let installed = std::process::Command::new("/usr/bin/install")
+        .args(["-m", "700"])
+        .arg(&staging)
+        .arg(path)
+        .output()
+        .unwrap_or_else(|error| panic!("install {}: {error}", path.display()));
+    assert!(
+        installed.status.success(),
+        "install {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    std::fs::remove_file(&staging)
+        .unwrap_or_else(|error| panic!("remove {}: {error}", staging.display()));
 }

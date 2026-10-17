@@ -16,15 +16,21 @@ struct Scratch {
 
 impl Scratch {
     fn new() -> Self {
+        // Unique by construction: tests run in parallel and each one's drop
+        // removes its root, so two started in one clock tick must not share
+        // it. A shared root losing its source mid-copy is the likely cause of
+        // an rsync exit 23 seen once in CI.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let root = std::env::temp_dir().join(format!(
-            "spacedeck-sync-local-{}-{nonce}",
+            "spacedeck-sync-local-{}-{sequence}-{nonce}",
             std::process::id()
         ));
-        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir(&root).unwrap();
         Self { root }
     }
 
@@ -56,6 +62,16 @@ fn workflow_host(scratch: &Scratch) -> Host {
     );
     let (_, inventory) = Inventory::from_toml(&text).unwrap();
     inventory.get("local").unwrap().clone()
+}
+
+/// Runs a transfer that must succeed, printing rsync's output when it does not.
+async fn assert_transferred(transfer: &spacedeck_core::sync::Transfer) {
+    let outcome = execute(transfer, &[]).await.unwrap();
+    assert_eq!(
+        outcome.exit, 0,
+        "rsync stdout: {}\nrsync stderr: {}",
+        outcome.stdout, outcome.stderr
+    );
 }
 
 fn run_local(profile: &SyncProfile, host: &Host, dry_run: bool) -> spacedeck_core::sync::Transfer {
@@ -106,7 +122,7 @@ async fn local_push_mkpath_creates_only_the_parent_and_preserves_spaces() {
     profile.mkpath = true;
     let transfer = run_local(&profile, &local_host(), false);
     assert!(transfer.local.is_some());
-    assert_eq!(execute(&transfer, &[]).await.unwrap().exit, 0);
+    assert_transferred(&transfer).await;
     assert!(destination.parent().unwrap().is_dir());
     assert_eq!(
         std::fs::read_to_string(destination).unwrap(),
@@ -130,7 +146,7 @@ async fn local_rsync_accepts_dollar_and_quote_paths_after_structural_validation(
     // local argv data and must survive into a real local rsync invocation.
     profile.validate("local").unwrap();
     let transfer = run_local(&profile, &local_host(), false);
-    assert_eq!(execute(&transfer, &[]).await.unwrap().exit, 0);
+    assert_transferred(&transfer).await;
     assert_eq!(
         std::fs::read_to_string(destination).unwrap(),
         "local sync fixture\n"
@@ -210,7 +226,7 @@ async fn guarded_local_workflow_copy_owns_nested_parent_and_stale_copy_is_inert(
     )
     .unwrap();
     transfer.mark_local_parent_guarded();
-    assert_eq!(execute(&transfer, &[]).await.unwrap().exit, 0);
+    assert_transferred(&transfer).await;
     assert_eq!(
         std::fs::read_to_string(&destination).unwrap(),
         "local sync fixture\n"
@@ -247,7 +263,7 @@ async fn local_pull_keeps_automatic_parent_creation() {
         &destination.display().to_string(),
     );
     let transfer = run_local(&profile, &local_host(), false);
-    assert_eq!(execute(&transfer, &[]).await.unwrap().exit, 0);
+    assert_transferred(&transfer).await;
     assert_eq!(
         std::fs::read_to_string(destination.join("remote source.txt")).unwrap(),
         "local sync fixture\n"

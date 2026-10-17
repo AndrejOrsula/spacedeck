@@ -168,10 +168,7 @@ def state_base(value: object | None, create: bool) -> str:
         except FileNotFoundError:
             if not create:
                 return value
-            try:
-                os.mkdir(current, 0o700)
-            except FileExistsError:
-                pass
+            make_dir(current)
             info = os.lstat(current)
         except OSError as exc:
             fail("unsafe_root", f"cannot inspect state root: {exc}")
@@ -186,14 +183,39 @@ def state_base(value: object | None, create: bool) -> str:
     return value
 
 
+def sync_dir(path: str) -> None:
+    """Flushes a directory so the entries it names survive a crash."""
+    try:
+        dfd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError as exc:
+        fail("state_io", f"cannot sync state directory: {exc}")
+
+
+def make_dir(path: str) -> None:
+    """Creates a private directory whose name in its parent is durable.
+
+    A new directory is only an entry in its parent until the parent is
+    flushed: a crash could drop a fresh stage directory together with the
+    marker inside it, and markers() reads an absent directory as no stages.
+    The parent is flushed even when another process won the creation race,
+    because that process may not have flushed it yet.
+    """
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        pass
+    sync_dir(os.path.dirname(path))
+
+
 def private_dir(path: str) -> None:
     try:
         info = os.lstat(path)
     except FileNotFoundError:
-        try:
-            os.mkdir(path, 0o700)
-        except FileExistsError:
-            pass
+        make_dir(path)
         info = os.lstat(path)
     except OSError as exc:
         fail("unsafe_root", f"cannot inspect workflow directory: {exc}")
@@ -290,11 +312,7 @@ def write_json(path: str, value: dict) -> None:
         os.close(fd)
         fd = -1
         os.replace(temporary, path)
-        dfd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-        try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
+        sync_dir(directory)
     except Failure:
         raise
     except OSError as exc:

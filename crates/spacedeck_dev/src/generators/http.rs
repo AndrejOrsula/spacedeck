@@ -37,6 +37,16 @@ const ROUTER: &str = "crates/spacedeck_server/src/http.rs";
 /// AST collection covers closures, static files or the nested MCP service.
 const CATALOG_SCOPE: &str = "This table covers API routes registered with a literal path and a named function handler. Literal named routes inside loops are included. Closure handlers, static-file mounts, and the nested `/mcp` service are documented separately because they are outside this collector's boundary.";
 
+/// Authentication boundary and browser files registered beside the API.
+///
+/// The hand-written introduction is outside this generator's marker. Keep the
+/// generated contract explicit about the route-layer boundary and the exact
+/// public paths so a broad statement there cannot be mistaken for router
+/// behavior.
+const AUTH_AND_SHELL: &str = "### Authentication and browser files\n\n\
+The bearer token is required on registered `/api/v1` routes and on the `/mcp` mount when MCP-over-HTTP is enabled. An unknown `/api/v1` path is not registered: it returns 404 with `not_found`, without a token challenge. `/health` and the browser files below are public. For HTTP routes, send `Authorization: Bearer <token>`; the scheme is case-insensitive. The full token authorizes reads and mutations. If a read-only token is configured, it authorizes read routes, while a mutation returns 403 with `refused`.\n\n\
+The compiled shell serves `/`, `/index.html`, `/manifest.webmanifest`, `/icon.svg`, `/icon-192.png`, `/icon-512.png`, `/icon-maskable-512.png`, `/apple-touch-icon.png` and `/sw.js` without a token. If a cockpit bundle directory is configured, `/cockpit.js` and `/cockpit_bg.wasm` are served from it; those two paths are absent otherwise. These files do not expose fleet data; API requests made by the cockpit still need a token.";
+
 /// How every refusal on `/api/v1` is shaped, and the listener's own codes.
 ///
 /// Prose in the generator rather than in the page's hand-written half: the page
@@ -46,8 +56,8 @@ const CATALOG_SCOPE: &str = "This table covers API routes registered with a lite
 const ERRORS: &str = "### Refusals\n\n\
 Every refusal under `/api/v1` is a JSON body `{\"schema\", \"ok\": false, \"code\", \"error\"}`, \
 whatever refused it — a handler, an extractor that could not read the body or query, or the router \
-itself. `code` is one of the refusal codes in `errors.md`: `not_found` with 404 for a path \
-that is not a route or a job, profile or record that is not there; `invalid_arguments` with 400, \
+itself. `code` is one of the refusal codes in `errors.md`: `not_found` with 404 for an \
+unknown `/api/v1` path, or a job, profile or record that is not there; `invalid_arguments` with 400, \
 405, 413, 415 or 422 for a request this API cannot read, including an unknown query key and any \
 query string at all on a route that is not a `GET` — a mutation's arguments are its JSON body, and \
 `POST /api/v1/run?plan=true` is refused rather than run; `unreachable` with 503 for a read no host \
@@ -60,11 +70,11 @@ keeping the listing's own fields; one host answering with nothing is a 200.";
 
 /// How the event stream authenticates, which a route table cannot show.
 const EVENTS: &str = "### The event stream's token\n\n\
-`/api/v1/events` accepts the bearer token in the `Authorization` header of the upgrade, as every \
-other route does. A browser's `WebSocket` cannot send a header, so a client without one upgrades \
-without it and sends the raw token — not `Bearer <token>` — as its first text frame, within five \
-seconds. Nothing is streamed until the token is accepted; a missing, wrong or late token closes the \
-socket with code 1008 and a readable reason.";
+`/api/v1/events` accepts `Authorization: Bearer <token>` on the upgrade. If no valid bearer token \
+is supplied in the header, the client must send the raw token — not `Bearer <token>` — as its first \
+text frame within five seconds. The full or configured read-only token is accepted. Nothing is \
+streamed until the token is accepted; a missing, wrong or late token closes the socket with code \
+1008 and a readable reason.";
 
 /// Generates the HTTP reference page.
 #[derive(Debug)]
@@ -109,12 +119,15 @@ impl GeneratedDoc for HttpReference {
             );
         }
 
+        let _ = writeln!(out, "\n{AUTH_AND_SHELL}");
         let _ = writeln!(out, "\n### Query parameters\n");
         let _ = writeln!(
             out,
             "A route reads only the keys listed for it and refuses any other with 400 and \
              `invalid_arguments`; a route with no rows here takes no query at all. `on` \
-             is accepted wherever `hosts` is listed below; request bodies take only `hosts`.\n"
+             is accepted wherever `hosts` is listed below. Where a request body takes a host \
+             set its key is `hosts` and `on` is refused, except the body of \
+             `POST /api/v1/sync`, whose key is `on` and which also accepts `hosts`.\n"
         );
         let _ = writeln!(out, "| Method | Path | Key | Required | Meaning |");
         let _ = writeln!(out, "|--------|------|-----|----------|---------|");
@@ -545,6 +558,118 @@ mod tests {
         );
         assert!(rendered.contains("`invalid_arguments`"), "{rendered}");
         assert!(rendered.contains("first text frame"), "{rendered}");
+    }
+
+    #[test]
+    fn generated_auth_and_shell_contract_matches_the_router_boundary() {
+        let source = std::fs::read_to_string(repo_root().join(ROUTER)).unwrap();
+        let file = syn::parse_file(&source).unwrap();
+        let shell_paths = file
+            .items
+            .iter()
+            .find_map(|item| match item {
+                syn::Item::Const(constant) if constant.ident == "SHELL" => {
+                    let syn::Expr::Array(array) = &*constant.expr else {
+                        panic!("SHELL must remain an array of public shell assets");
+                    };
+                    Some(
+                        array
+                            .elems
+                            .iter()
+                            .filter_map(|entry| match entry {
+                                syn::Expr::Tuple(tuple) => tuple.elems.first().and_then(literal),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                }
+                _ => None,
+            })
+            .expect("router must keep its compiled SHELL paths");
+        assert_eq!(
+            shell_paths,
+            [
+                "/",
+                "/index.html",
+                "/manifest.webmanifest",
+                "/icon.svg",
+                "/icon-192.png",
+                "/icon-512.png",
+                "/icon-maskable-512.png",
+                "/apple-touch-icon.png",
+            ]
+        );
+
+        let rendered = HttpReference.render().unwrap();
+        for path in &shell_paths {
+            assert!(
+                rendered.contains(&format!("`{path}`")),
+                "missing {path}: {rendered}"
+            );
+        }
+        assert!(source.contains("\"/sw.js\""), "{source}");
+        assert!(
+            rendered.contains("and `/sw.js` without a token"),
+            "{rendered}"
+        );
+
+        assert!(
+            source.contains("if let Some(dir) = cockpit_dir"),
+            "{source}"
+        );
+        for path in ["/cockpit.js", "/cockpit_bg.wasm"] {
+            assert!(
+                source.contains(&format!("\"{path}\"")),
+                "missing source path {path}"
+            );
+            assert!(
+                rendered.contains(&format!("`{path}`")),
+                "missing documented path {path}"
+            );
+        }
+        assert!(
+            rendered.contains("those two paths are absent otherwise"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("required on registered `/api/v1` routes"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("unknown `/api/v1` path is not registered: it returns 404 with `not_found`, without a token challenge"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn the_body_host_key_sentence_matches_the_router_s_bodies() {
+        // The page said bodies take only `hosts`, while the sync body's key is
+        // `on` with `hosts` as its alias. Pin which bodies read `on` so the
+        // sentence has to change with them.
+        let text = std::fs::read_to_string(repo_root().join(ROUTER)).unwrap();
+        let file = syn::parse_file(&text).unwrap();
+        let reads_on: Vec<String> = file
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                syn::Item::Struct(body) if body.ident.to_string().ends_with("Body") => {
+                    let on = body.fields.iter().any(|field| {
+                        field.ident.as_ref().is_some_and(|name| name == "on")
+                            || serde_alias(&field.attrs).as_deref() == Some("on")
+                    });
+                    on.then(|| body.ident.to_string())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reads_on, ["SyncBody"]);
+
+        let rendered = HttpReference.render().unwrap();
+        assert!(!rendered.contains("take only `hosts`"), "{rendered}");
+        assert!(
+            rendered.contains("the body of `POST /api/v1/sync`, whose key is `on`"),
+            "{rendered}"
+        );
     }
 
     #[test]

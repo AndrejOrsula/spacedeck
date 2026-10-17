@@ -1052,7 +1052,7 @@ $ spacedeck wake [OPTIONS] [SET]
 |--------|-------------|
 | `<SET>` | Host-set expression naming the hosts to wake. Each needs a `mac` |
 | `--on <SET>` | The same host set as a flag, as every other set-taking verb takes it |
-| `--via <SET>` | Hosts to relay the packet through, as a host-set expression, when this machine is not on the targets' LAN.<br><br>Each relay runs a `python3` one-liner that broadcasts the packet on its own network; a relay without `python3` is refused by name. |
+| `--via <SET>` | Hosts to relay the packet through, as a host-set expression, when this machine is not on the targets' LAN.<br><br>Each relay runs a `python3` one-liner that broadcasts the packet on its own network; a relay without `python3` is refused by name. Relays are checked in order, each within the connect timeout, before any packet is sent: the first unusable relay stops the wake with nothing sent. |
 | `--config <PATH>` | Path to the configuration file.<br><br>Defaults to `$SPACEDECK_CONFIG`, then `~/.config/spacedeck/config.toml`. |
 | `--json` | Emit machine-readable output<br><br>Default: `false` |
 | `--unsafe-any-host` | Operate on hosts that are not in the inventory.<br><br>The inventory is the allowlist, so this widens the blast radius past what the configuration sanctions. Deliberately absent from the MCP face.<br><br>Default: `false` |

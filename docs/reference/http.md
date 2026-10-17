@@ -12,10 +12,12 @@ behavior is documented separately below.
 
 ## Authentication
 
-Every path under `/api/v1` and the `/mcp` mount require the bearer token, which
-comes from `$SPACEDECK_SERVE_TOKEN` or `--token` and is compared in constant
-time. `/health` does not: it reveals only that something is listening, which
-whoever reached the port already knows. Neither does the PWA shell — the
+Registered routes under `/api/v1` and the `/mcp` mount (when MCP-over-HTTP is
+enabled) require a valid bearer token, which comes from `$SPACEDECK_SERVE_TOKEN`
+or `--token` and is compared in constant time. Unknown `/api/v1` paths return
+404 with `not_found` and no token challenge. `/health` does not: it reveals
+only that something is listening, which whoever reached the port already
+knows. Neither does the PWA shell — the
 `index.html`, the manifest, the icons, the service worker and the compiled
 cockpit bundle — because the page is where a token is entered: its *Browser
 controls* panel has a token field (open on a first visit, `Alt+K` from the
@@ -45,6 +47,7 @@ This table covers API routes registered with a literal path and a named function
 | Method | Path | Handler | What it is for |
 |--------|------|---------|----------------|
 | `GET` | `/api/v1/capabilities` | `capabilities` | Versions and safety semantics a remote client must understand before it posts a mutation. |
+| `GET` | `/api/v1/config/check` | `config_check` | Whether each host can carry detached jobs, and what it is missing. |
 | `POST` | `/api/v1/copy` | `copy` | Send local files to a host set, without a profile. |
 | `GET` | `/api/v1/doctor` | `doctor` | Why this machine cannot do what it is being asked to do. |
 | `GET` | `/api/v1/events` | `events` | The event stream the cockpit subscribes to. |
@@ -62,6 +65,7 @@ This table covers API routes registered with a literal path and a named function
 | `GET` | `/api/v1/ping/{host}` | `ping` | One fresh literal round trip to a host. |
 | `GET` | `/api/v1/plans` | `plans` | The plan tokens this fleet has minted and not yet consumed. |
 | `POST` | `/api/v1/plans/{token}/revoke` | `revoke_plan` | Withdraw a plan token before it is used or expires. |
+| `POST` | `/api/v1/replay` | `replay` | Run an earlier record again, exactly as it ran. |
 | `POST` | `/api/v1/resume` | `resume` | Re-adopt a half-drained manifest and place what fits. |
 | `POST` | `/api/v1/run` | `run` | Fan-out exec over HTTP, behind the plan gate. |
 | `GET` | `/api/v1/schema` | `schema` | The `spacedeck schema` document: every verb, argument and exit code. |
@@ -78,12 +82,19 @@ This table covers API routes registered with a literal path and a named function
 | `POST` | `/api/v1/watch/{id}/stop` | `stop_watch` | Stops an owned watch, detaching gang supervision where applicable. |
 | `GET` | `/health` | `health` | Liveness, and the only endpoint that does not need the token. |
 
+### Authentication and browser files
+
+The bearer token is required on registered `/api/v1` routes and on the `/mcp` mount when MCP-over-HTTP is enabled. An unknown `/api/v1` path is not registered: it returns 404 with `not_found`, without a token challenge. `/health` and the browser files below are public. For HTTP routes, send `Authorization: Bearer <token>`; the scheme is case-insensitive. The full token authorizes reads and mutations. If a read-only token is configured, it authorizes read routes, while a mutation returns 403 with `refused`.
+
+The compiled shell serves `/`, `/index.html`, `/manifest.webmanifest`, `/icon.svg`, `/icon-192.png`, `/icon-512.png`, `/icon-maskable-512.png`, `/apple-touch-icon.png` and `/sw.js` without a token. If a cockpit bundle directory is configured, `/cockpit.js` and `/cockpit_bg.wasm` are served from it; those two paths are absent otherwise. These files do not expose fleet data; API requests made by the cockpit still need a token.
+
 ### Query parameters
 
-A route reads only the keys listed for it and refuses any other with 400 and `invalid_arguments`; a route with no rows here takes no query at all. `on` is accepted wherever `hosts` is listed below; request bodies take only `hosts`.
+A route reads only the keys listed for it and refuses any other with 400 and `invalid_arguments`; a route with no rows here takes no query at all. `on` is accepted wherever `hosts` is listed below. Where a request body takes a host set its key is `hosts` and `on` is refused, except the body of `POST /api/v1/sync`, whose key is `on` and which also accepts `hosts`.
 
 | Method | Path | Key | Required | Meaning |
 |--------|------|-----|----------|---------|
+| `GET` | `/api/v1/config/check` | `hosts` (or `on`) | no | Host-set expression to sweep. Defaults to `@all`. |
 | `GET` | `/api/v1/doctor` | `probe` | no | Probe every host as well, one connection each. Defaults to true. |
 | `GET` | `/api/v1/fleet` | `hosts` (or `on`) | no | Host-set expression to sweep. Defaults to `@all`. |
 | `GET` | `/api/v1/free` | `hosts` (or `on`) | no | Host-set expression to read. Defaults to `@all`. |
@@ -119,11 +130,11 @@ A route reads only the keys listed for it and refuses any other with 400 and `in
 
 ### Refusals
 
-Every refusal under `/api/v1` is a JSON body `{"schema", "ok": false, "code", "error"}`, whatever refused it — a handler, an extractor that could not read the body or query, or the router itself. `code` is one of the refusal codes in `errors.md`: `not_found` with 404 for a path that is not a route or a job, profile or record that is not there; `invalid_arguments` with 400, 405, 413, 415 or 422 for a request this API cannot read, including an unknown query key and any query string at all on a route that is not a `GET` — a mutation's arguments are its JSON body, and `POST /api/v1/run?plan=true` is refused rather than run; `unreachable` with 503 for a read no host answered or a ping that never ran, with `retryable` when the transport could classify the failure. A failed ping keeps its row beside the `code`. Three codes belong to the listener rather than the operation: `unauthorized` (401, no valid bearer token), `refused` (403, the read-only token on a route that changes something) and `timeout` (408, the body did not arrive within the body deadline). `GET /api/v1/jobs` and `GET /api/v1/sessions` answer 503 with `ok: false` and `code: unreachable` when no host answered, keeping the listing's own fields; one host answering with nothing is a 200.
+Every refusal under `/api/v1` is a JSON body `{"schema", "ok": false, "code", "error"}`, whatever refused it — a handler, an extractor that could not read the body or query, or the router itself. `code` is one of the refusal codes in `errors.md`: `not_found` with 404 for an unknown `/api/v1` path, or a job, profile or record that is not there; `invalid_arguments` with 400, 405, 413, 415 or 422 for a request this API cannot read, including an unknown query key and any query string at all on a route that is not a `GET` — a mutation's arguments are its JSON body, and `POST /api/v1/run?plan=true` is refused rather than run; `unreachable` with 503 for a read no host answered or a ping that never ran, with `retryable` when the transport could classify the failure. A failed ping keeps its row beside the `code`. Three codes belong to the listener rather than the operation: `unauthorized` (401, no valid bearer token), `refused` (403, the read-only token on a route that changes something) and `timeout` (408, the body did not arrive within the body deadline). `GET /api/v1/jobs` and `GET /api/v1/sessions` answer 503 with `ok: false` and `code: unreachable` when no host answered, keeping the listing's own fields; one host answering with nothing is a 200.
 
 ### The event stream's token
 
-`/api/v1/events` accepts the bearer token in the `Authorization` header of the upgrade, as every other route does. A browser's `WebSocket` cannot send a header, so a client without one upgrades without it and sends the raw token — not `Bearer <token>` — as its first text frame, within five seconds. Nothing is streamed until the token is accepted; a missing, wrong or late token closes the socket with code 1008 and a readable reason.
+`/api/v1/events` accepts `Authorization: Bearer <token>` on the upgrade. If no valid bearer token is supplied in the header, the client must send the raw token — not `Bearer <token>` — as its first text frame within five seconds. The full or configured read-only token is accepted. Nothing is streamed until the token is accepted; a missing, wrong or late token closes the socket with code 1008 and a readable reason.
 
 <!-- End auto-generated http -->
 

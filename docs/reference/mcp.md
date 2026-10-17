@@ -642,11 +642,12 @@ Answers:
 
 ### `resume`
 
-Re-adopt a coordinated run and place what is left. Optional `run_id`
-selects one exact submission when the manifest name has multiple runs;
-omission succeeds only for one catalog match. Legacy state is readable
-but cannot authorize placement. A partial gang restart remains refused
-because its original admission and peer world must remain fixed.
+Re-adopt a coordinated run and place what is left. An explicit
+`run_id` selects exactly that run; it is required only when the
+manifest name matches more than one, since omission succeeds only for
+one catalog match. Legacy state is readable but cannot authorize
+placement. A partial gang restart remains refused because its original
+admission and peer world must remain fixed.
 
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|
@@ -654,7 +655,7 @@ because its original admission and peer world must remain fixed.
 | `manifest_id` | `string` | yes | The manifest's name, as its `[manifest] name` gives it. |
 | `plan` | `boolean` | no | Report what is left and place nothing. |
 | `plan_token` | `string` | no | A token from a previous `resume` answer, to confirm it. |
-| `run_id` | `string` | no | Select one coordinated run when the manifest name has multiple runs. Omit only when the authority catalog contains exactly one run. |
+| `run_id` | `string` | no | The coordinated run to re-adopt: when given, it selects exactly that run. Required only when the manifest name matches more than one run; omit it only when the authority catalog contains exactly one. |
 
 Answers:
 
@@ -804,8 +805,10 @@ Wake hosts that are off, by wake-on-LAN.
 Every target needs a `mac` in the inventory, and a set containing one
 without is refused whole rather than half done. The packet is UDP to
 the broadcast address and is harmless where it cannot reach, so the
-local send is always attempted; `via` names peers to send it from as
-well, for a fleet this machine has no broadcast route to.
+local send is attempted whenever the wake goes ahead; `via` names peers
+to send it from as well, for a fleet this machine has no broadcast
+route to. Each relay is checked first, within the connect timeout, and
+the first unusable one refuses the wake with nothing sent.
 
 | Argument | Type | Required | What it does |
 |----------|------|----------|--------------|

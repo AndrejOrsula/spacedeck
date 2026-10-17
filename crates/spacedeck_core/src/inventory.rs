@@ -32,6 +32,8 @@ pub struct Config {
     #[serde(default)]
     pub hosts: BTreeMap<String, HostSpec>,
     /// Named groups, each a list of host names or rangeset patterns.
+    ///
+    /// `all` is reserved: `@all` always means every host in the inventory.
     #[serde(default)]
     pub groups: BTreeMap<String, Vec<String>>,
     /// Named sync profiles, keyed by profile name.
@@ -308,7 +310,11 @@ pub struct Defaults {
     /// its session is pooled, after which a sweep pays none of the
     /// connection; raise this with those bounds, or set zero for no bound. The
     /// verdict is cached for `sampler_ttl` like any other unreachable sample,
-    /// so repeated refreshes do not each pay the whole wait again.
+    /// so repeated refreshes do not each pay the whole wait again. The same
+    /// bound applies to each host's session listing and pane read
+    /// (`sessions`, `peek`, `watch-session`, `attach`), so a host whose
+    /// multiplexer never answers reads as unreachable rather than holding
+    /// the face.
     #[serde(default = "default_telemetry_timeout", with = "duration_str")]
     pub telemetry_timeout: Duration,
     /// Samples kept per host in the telemetry ring under the state directory.
@@ -615,6 +621,9 @@ pub fn no_exec_refusal(hosts: &[Host]) -> Option<String> {
     ))
 }
 
+/// The group name the host-set grammar reserves for every host (`@all`).
+const RESERVED_GROUP_ALL: &str = "all";
+
 /// An expanded, validated inventory.
 #[derive(Debug, Clone, Default)]
 pub struct Inventory {
@@ -665,6 +674,21 @@ pub enum InventoryError {
         group: String,
         /// The undefined host.
         host: String,
+    },
+    /// A `[groups]` entry uses a name the host-set grammar reserves.
+    ///
+    /// `@all` always means every inventory host eligible for it (every host
+    /// not marked `no-exec`) and is resolved before
+    /// configured groups are consulted, so a group spelled `all` could never
+    /// narrow a set. Accepting it would let `all = ["queue1"]` read as a
+    /// one-host group while `@all` still touches the whole fleet.
+    #[error(
+        "group {name:?} uses a reserved name; @{name} always means every inventory host eligible \
+         for it, so rename the group"
+    )]
+    ReservedGroupName {
+        /// The reserved name the group used.
+        name: String,
     },
     /// A host pattern naming several hosts carries a `mac`, which is one
     /// NIC's address and cannot belong to all of them.
@@ -887,6 +911,13 @@ impl Inventory {
 
     fn validate_groups(&self) -> Result<(), InventoryError> {
         for (group, members) in &self.groups {
+            // `@all` is resolved before configured groups (see
+            // `hostset::resolve_term`), so the name can never select a group.
+            if group == RESERVED_GROUP_ALL {
+                return Err(InventoryError::ReservedGroupName {
+                    name: group.clone(),
+                });
+            }
             for member in members {
                 for host in expand_rangeset(member)? {
                     if !self.index.contains_key(&host) {
@@ -1490,6 +1521,27 @@ work = ["edge", "ghost"]
             Inventory::from_toml(text),
             Err(InventoryError::GroupNamesUnknownHost { host, .. }) if host == "ghost"
         ));
+    }
+
+    #[test]
+    fn a_group_named_all_is_refused_because_at_all_means_the_whole_fleet() {
+        // `@all` resolves to every host before configured groups are
+        // consulted, so a group spelled `all` could never narrow a set: it
+        // would only make `@all` look narrower than it is.
+        let text = r#"
+[hosts.edge]
+[hosts.queue1]
+[groups]
+all = ["queue1"]
+"#;
+        assert!(
+            matches!(
+                Inventory::from_toml(text),
+                Err(InventoryError::ReservedGroupName { ref name }) if name == "all"
+            ),
+            "{:?}",
+            Inventory::from_toml(text).map(|_| ())
+        );
     }
 
     #[test]

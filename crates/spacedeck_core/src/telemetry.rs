@@ -515,10 +515,14 @@ impl HostSample {
     #[must_use]
     pub fn memory_used_pct(&self) -> Option<u32> {
         let (total, available) = (self.mem_total_kb?, self.mem_available_kb?);
-        if total == 0 {
+        // More available than total is a malformed or torn /proc/meminfo
+        // read, not a percentage. Widening to u128 keeps `* 100` exact for
+        // any u64 figure, so the result is at most 100.
+        if total == 0 || available > total {
             return None;
         }
-        u32::try_from(((total - available) * 100) / total).ok()
+        let used = u128::from(total - available) * 100 / u128::from(total);
+        u32::try_from(used).ok()
     }
 
     /// Whether this host looks like a placement candidate right now.
@@ -1116,6 +1120,25 @@ gpu_procs=0
         assert_eq!(s.memory_used_pct(), Some(29));
         let partial = HostSample::parse(&host("x", 1, 0), "mem_total=100\n");
         assert_eq!(partial.memory_used_pct(), None);
+    }
+
+    #[test]
+    fn memory_use_is_none_for_impossible_figures_and_exact_for_huge_ones() {
+        // `available > total` is a malformed or torn /proc/meminfo read; it is
+        // no percentage at all rather than an underflow.
+        let sample = |total: u64, available: u64| HostSample {
+            mem_total_kb: Some(total),
+            mem_available_kb: Some(available),
+            ..HostSample::default()
+        };
+        assert_eq!(sample(1, 2).memory_used_pct(), None);
+        assert_eq!(sample(0, 0).memory_used_pct(), None);
+        assert_eq!(sample(u64::MAX, 0).memory_used_pct(), Some(100));
+        assert_eq!(
+            sample(u64::MAX, u64::MAX / 2 + 1).memory_used_pct(),
+            Some(49)
+        );
+        assert_eq!(sample(u64::MAX, u64::MAX).memory_used_pct(), Some(0));
     }
 
     #[test]

@@ -594,7 +594,8 @@ pub enum JobClientError {
         /// What this client speaks.
         expected: &'static str,
     },
-    /// The job's `meta.json` is there and is not readable as one.
+    /// The job's `meta.json` is there and is not readable as one, or cannot be
+    /// read at all (permissions, an unsearchable directory, an I/O error).
     ///
     /// Distinct from [`JobClientError::NoSuchJob`], which is what a *missing*
     /// record is, and the distinction is the point: a partial read used to
@@ -633,7 +634,8 @@ impl JobClientError {
                 | crate::session::SessionError::MalformedPeek { host, .. } => Some(host),
                 crate::session::SessionError::Transport { source, .. } => Some(source.host()),
                 crate::session::SessionError::MalformedTarget { .. }
-                | crate::session::SessionError::MalformedName { .. } => None,
+                | crate::session::SessionError::MalformedName { .. }
+                | crate::session::SessionError::ZellijOptionLikeName { .. } => None,
             },
             Self::AcknowledgedRunProgress { source, .. }
             | Self::PartialGangLaunch { source, .. }
@@ -1916,6 +1918,19 @@ impl<'a> JobClient<'a> {
             .await
     }
 
+    /// Probes whether a deterministic job id already has a target-side job
+    /// directory, without claiming leases or launching. Coordinated gang
+    /// retries use it to find ranks whose target acknowledgement was never
+    /// recorded, before any missing peer can launch.
+    pub(crate) async fn deterministic_job_state(
+        &self,
+        host: &Host,
+        id: &JobId,
+    ) -> Result<ExistingJobState, JobClientError> {
+        let context = self.context(host).await?;
+        self.existing_job_state(host, &context, id).await
+    }
+
     /// Reads the target-side job directory marker before acquiring another
     /// lease for a deterministic retry. A marker without complete metadata is
     /// deliberately indeterminate: a retry must not create a second job while
@@ -1926,14 +1941,7 @@ impl<'a> JobClient<'a> {
         context: &HostContext,
         id: &JobId,
     ) -> Result<ExistingJobState, JobClientError> {
-        let directory = context.state_root.job_dir(id);
-        let script = format!(
-            "SD_D={}; if [ -L \"$SD_D\" ]; then printf 'result=indeterminate\\n'; \
-             elif [ -d \"$SD_D\" ]; then printf 'result=present\\n'; \
-             elif [ -e \"$SD_D\" ]; then printf 'result=indeterminate\\n'; \
-             else printf 'result=absent\\n'; fi",
-            crate::render::sh_quote(&directory)
-        );
+        let script = existing_job_probe_script(&context.state_root, id);
         let out = match self
             .exec(host, context, "job identity probe", &script, None)
             .await
@@ -2670,63 +2678,62 @@ impl<'a> JobClient<'a> {
     ///
     /// # Errors
     ///
-    /// [`JobClientError::NoSuchJob`] when there is no record to read,
-    /// [`JobClientError::CorruptMetadata`] when there is one and it is not
-    /// readable as a record, and [`JobClientError::SchemaMismatch`] when it
-    /// names a contract this client does not speak.
+    /// [`JobClientError::NoSuchJob`] only when the target affirmatively reports
+    /// that there is no record, [`JobClientError::CorruptMetadata`] when there
+    /// is one and it cannot be read or is not readable as a record,
+    /// [`JobClientError::SchemaMismatch`] when it names a contract this client
+    /// does not speak, and [`JobClientError::RemoteFailed`] or
+    /// [`JobClientError::Transport`] when the read itself did not complete.
     pub async fn meta(&self, host: &Host, id: &JobId) -> Result<JobMeta, JobClientError> {
         let context = self.context(host).await?;
-        let script = Script::new([
-            "cat",
-            "--",
-            &format!("{}/meta.json", context.state_root.job_dir(id)),
-        ]);
-        let out = self
-            .transport
+        // Absent and unreadable are different facts and used to be the same
+        // error. An empty answer was taken to mean "no such job", but
+        // `cat` of a record it may not open writes nothing and exits 1, and a
+        // decoder that produced no script runs `eval ""` and exits 0 having
+        // done nothing: either way a running job was reported gone, and the
+        // callers that skip, forget or stop reclaiming a job act on that.
+        // Absence is now something the target has to say, and it says it out
+        // of band: a distinct exit status plus a marker on stderr, never a
+        // line on stdout, where a damaged record could print the same thing.
+        let out = match self
             .exec(
                 host,
-                &context
-                    .wire
-                    .render_script(&script)
-                    .map_err(|e| JobClientError::Launch(launch::LaunchError::from(e)))?,
+                &context,
+                "meta read",
+                &meta_read_script(&context.state_root, id),
                 None,
             )
-            .await?;
-        // Absent and unreadable are different facts and used to be the same
-        // error. `cat` of a file that is not there writes nothing, so an empty
-        // answer is "no such job"; anything else is a record that exists and
-        // did not parse, and calling that "no such job" tells an operator their
-        // running job is gone.
-        let meta: JobMeta = serde_json::from_str(&out.stdout).map_err(|e| {
-            if out.stdout.trim().is_empty() {
-                JobClientError::NoSuchJob {
+            .await
+        {
+            Ok(out) => out,
+            Err(JobClientError::RemoteFailed {
+                exit: META_UNREADABLE_EXIT,
+                stderr,
+                ..
+            }) => {
+                return Err(JobClientError::CorruptMetadata {
                     id: id.to_string(),
                     host: host.name.clone(),
-                    message: e.to_string(),
-                }
-            } else {
-                JobClientError::CorruptMetadata {
-                    id: id.to_string(),
-                    host: host.name.clone(),
-                    message: e.to_string(),
-                }
+                    message: format!("the record exists but could not be read: {stderr}"),
+                });
             }
-        })?;
-        // The field exists "so an older client can refuse a newer layout"
-        // (`JobMeta::schema`), and until now nothing read it — a promise of
-        // forward compatibility that would have been discovered as a
-        // misinterpretation instead of a refusal. Compared rather than parsed:
-        // the contract is one string, and a client that does not recognise it
-        // has nothing to fall back on.
-        if !meta.is_supported_version() {
-            return Err(JobClientError::SchemaMismatch {
-                id: id.to_string(),
-                host: host.name.clone(),
-                found: meta.schema,
-                expected: crate::contract::SCHEMA,
-            });
-        }
-        Ok(meta)
+            // Both halves, so an exit 72 that some other layer produced is a
+            // failed read rather than a job declared gone. The marker is
+            // matched per line: a login shell may write its own noise first.
+            Err(JobClientError::RemoteFailed {
+                exit: META_ABSENT_EXIT,
+                stderr,
+                ..
+            }) if stderr.lines().any(|line| line.trim() == META_ABSENT_MARKER) => {
+                return Err(JobClientError::NoSuchJob {
+                    id: id.to_string(),
+                    host: host.name.clone(),
+                    message: "the target reports no meta.json for this job".to_owned(),
+                });
+            }
+            Err(error) => return Err(error),
+        };
+        parse_meta_record(host, id, &out)
     }
 
     /// Reads one job's recorded status directly, without the index.
@@ -2780,23 +2787,146 @@ impl<'a> JobClient<'a> {
                 ),
             ));
         }
-        for candidate in &candidates {
-            let metadata = self.meta(host, &candidate.job_id).await?;
-            if metadata.job_id != candidate.job_id
+        // Every candidate's whole record is parsed here before anything is
+        // removed; the target-side identity check is a `sed` over line one and
+        // cannot see a record that is damaged further in. That check used to
+        // cost one exec per candidate. The records now arrive in framed
+        // batches (`meta_records`), each judged exactly as `meta` would judge
+        // it and in candidate order, so the first failure, and therefore what
+        // is pruned, is unchanged; only the round trips are not.
+        let ids: Vec<JobId> = candidates
+            .iter()
+            .map(|candidate| candidate.job_id.clone())
+            .collect();
+        self.check_meta_records(host, &ids, |id, metadata| {
+            if metadata.job_id != *id
                 || metadata.schema != crate::contract::SCHEMA
                 || metadata.run_id.is_some()
             {
                 return Err(prune_protocol_error(
                     host,
                     format!(
-                        "job {} metadata does not match its verified legacy candidate identity",
-                        candidate.job_id
+                        "job {id} metadata does not match its verified legacy candidate identity"
                     ),
                 ));
             }
-        }
+            Ok(())
+        })
+        .await?;
         self.prune_selected_candidates(host, days, &candidates)
             .await
+    }
+
+    /// Reads every job's `meta.json` in framed batches and hands each record,
+    /// judged exactly as [`Self::meta`] judges it, to `check` in `ids` order.
+    ///
+    /// The first failure — a record that is absent, unreadable or damaged, or
+    /// one `check` refuses — ends the walk, so it is the same failure one read
+    /// per job would have met first; only the round trips differ. A record too
+    /// large to share a frame, or one the batch could not read, is read on its
+    /// own, so its failure is the single read's.
+    pub(crate) async fn check_meta_records(
+        &self,
+        host: &Host,
+        ids: &[JobId],
+        mut check: impl FnMut(&JobId, JobMeta) -> Result<(), JobClientError>,
+    ) -> Result<(), JobClientError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let context = self.context(host).await?;
+        let mut next = 0;
+        while next < ids.len() {
+            let end = (next + launch::MAX_PRUNE_BATCH).min(ids.len());
+            let records = self.meta_records(host, &context, &ids[next..end]).await?;
+            for (id, record) in ids[next..].iter().zip(&records) {
+                let metadata = self.judge_meta_record(host, id, record).await?;
+                check(id, metadata)?;
+            }
+            next += records.len();
+        }
+        Ok(())
+    }
+
+    /// Reads every job's `meta.json` in framed batches and answers, per id and
+    /// in `ids` order, what [`Self::meta`] would have answered for it.
+    ///
+    /// Unlike [`Self::check_meta_records`] a record's own failure does not end
+    /// the walk: it is that id's answer, for a caller that decides per record.
+    /// Only a batch exec that fails fails the whole read, as the first single
+    /// read to fail that way would have.
+    async fn meta_each(
+        &self,
+        host: &Host,
+        ids: &[JobId],
+    ) -> Result<Vec<Result<JobMeta, JobClientError>>, JobClientError> {
+        let mut answers = Vec::with_capacity(ids.len());
+        if ids.is_empty() {
+            return Ok(answers);
+        }
+        let context = self.context(host).await?;
+        let mut next = 0;
+        while next < ids.len() {
+            let end = (next + launch::MAX_PRUNE_BATCH).min(ids.len());
+            let records = self.meta_records(host, &context, &ids[next..end]).await?;
+            for (id, record) in ids[next..].iter().zip(&records) {
+                answers.push(self.judge_meta_record(host, id, record).await);
+            }
+            next += records.len();
+        }
+        Ok(answers)
+    }
+
+    /// What [`Self::meta`] answers for one batched record.
+    async fn judge_meta_record(
+        &self,
+        host: &Host,
+        id: &JobId,
+        record: &MetaRecord,
+    ) -> Result<JobMeta, JobClientError> {
+        match record {
+            MetaRecord::Present(text) => parse_meta_record(host, id, text),
+            // A record too large to share a frame, or one the batch could not
+            // read, is read on its own: the single read's failure names what
+            // the target saw, which the batch's fixed reason does not.
+            MetaRecord::Large | MetaRecord::Unreadable(_) => self.meta(host, id).await,
+            MetaRecord::Absent => Err(JobClientError::NoSuchJob {
+                id: id.to_string(),
+                host: host.name.clone(),
+                message: "the target reports no meta.json for this job".to_owned(),
+            }),
+        }
+    }
+
+    /// Reads the `meta.json` of a prefix of `ids` in one exec.
+    ///
+    /// The answer always covers at least the first id and stops early before
+    /// the record that would take it past [`META_BATCH_BUDGET_BYTES`], frames
+    /// and envelope included, so the response stays well inside the
+    /// transport's output ceiling however many ids were asked for; the caller
+    /// asks again from where it stopped. Each
+    /// record is classified with the same walk as [`meta_read_script`].
+    async fn meta_records(
+        &self,
+        host: &Host,
+        context: &HostContext,
+        ids: &[JobId],
+    ) -> Result<Vec<MetaRecord>, JobClientError> {
+        let out = self
+            .exec(
+                host,
+                context,
+                "meta batch read",
+                &meta_batch_read_script(&context.state_root, ids),
+                None,
+            )
+            .await?;
+        parse_meta_batch(&out, ids).map_err(|message| JobClientError::RemoteFailed {
+            operation: "meta batch read".to_owned(),
+            host: host.name.clone(),
+            exit: 0,
+            stderr: message,
+        })
     }
 
     /// Lists bounded expired target jobs with their proven identity.
@@ -3813,6 +3943,9 @@ impl<'a> JobClient<'a> {
     /// # Errors
     ///
     /// [`JobClientError`] when a host poll or retained metadata read fails.
+    /// Every polled job's record is read, in framed batches: membership is
+    /// decided by `meta.json` alone, never by the poll line's label, so a
+    /// record whose label disagrees can neither drop a rank nor hide a failure.
     pub async fn jobs_of_manifest_strict(
         &self,
         hosts: &[Host],
@@ -3821,8 +3954,16 @@ impl<'a> JobClient<'a> {
         let mut out = Vec::new();
         for host in hosts {
             let report = self.poll_scoped(host, &[], PollScope::All).await?;
-            for observation in &report.jobs {
-                let meta = self.meta(host, &observation.id).await?;
+            let ids: Vec<JobId> = report
+                .jobs
+                .iter()
+                .map(|observation| observation.id.clone())
+                .collect();
+            let mut next = report.jobs.iter();
+            self.check_meta_records(host, &ids, |_, meta| {
+                let Some(observation) = next.next() else {
+                    return Ok(());
+                };
                 if meta.manifest_id.as_deref() == Some(manifest_id) {
                     out.push((
                         host.name.clone(),
@@ -3830,7 +3971,9 @@ impl<'a> JobClient<'a> {
                         observation.reconcile(&report.boot_id),
                     ));
                 }
-            }
+                Ok(())
+            })
+            .await?;
         }
         Ok(out)
     }
@@ -3924,19 +4067,22 @@ impl<'a> JobClient<'a> {
         // The poll line carries the name as `poll_label` leaves it, so that is
         // what it is compared with; the raw name is compared with `meta.json`.
         let label = crate::job::poll_label(manifest_id);
-        for observation in &report.jobs {
-            // Another manifest's job, by its own poll line: not this answer's
-            // business, and not worth a round trip. A label equal to this
-            // name's may still be another manifest (`"sweep "` and `"sweep"`
-            // share one), which the metadata read below settles.
-            if observation
-                .manifest
-                .as_ref()
-                .is_some_and(|manifest| Some(manifest) != label.as_ref())
-            {
-                continue;
-            }
-            let meta = match self.meta(host, &observation.id).await {
+        let candidates: Vec<_> = report
+            .jobs
+            .iter()
+            .filter(|observation| may_be_of_manifest(observation, label.as_ref()))
+            .collect();
+        // One framed read per batch rather than one exec per job: a sweep of
+        // hundreds of points was as many round trips per host. Each answer is
+        // what the single read would have said, so the arms below decide each
+        // record exactly as before.
+        let ids: Vec<JobId> = candidates
+            .iter()
+            .map(|observation| observation.id.clone())
+            .collect();
+        let reads = self.meta_each(host, &ids).await?;
+        for (observation, read) in candidates.into_iter().zip(reads) {
+            let meta = match read {
                 Ok(meta) => meta,
                 // A launch that failed before handoff: never ran, see above.
                 // The raw status, not the reconciled one — reconciliation can
@@ -4669,11 +4815,19 @@ impl<'a> JobClient<'a> {
     /// # Errors
     ///
     /// [`JobClientError::Transport`] or [`JobClientError::LaunchIndeterminate`]
-    /// when the target cannot establish that an owner process group is absent.
+    /// when the target cannot establish that an owner process group is absent,
+    /// and any error of [`Self::meta`] other than
+    /// [`JobClientError::NoSuchJob`] when the job's slots cannot be learned.
     pub async fn reclaim_lost(&self, host: &Host, id: &JobId) -> Result<usize, JobClientError> {
         let context = self.context(host).await?;
-        let Ok(meta) = self.meta(host, id).await else {
-            return Ok(0);
+        // Only a record the target says is not there means there is nothing to
+        // reclaim. An unreachable host or an unreadable record is a reclaim
+        // that did not happen, and reporting it as zero leases freed hides a
+        // host that is still losing capacity.
+        let meta = match self.meta(host, id).await {
+            Ok(meta) => meta,
+            Err(JobClientError::NoSuchJob { .. }) => return Ok(0),
+            Err(error) => return Err(error),
         };
         let mut reclaimed = 0;
         for (index, slot) in meta.slots.iter().enumerate() {
@@ -4794,7 +4948,7 @@ enum TenantClaim {
 
 /// Result of the side-effect-free marker read used by deterministic retries.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum ExistingJobState {
+pub(crate) enum ExistingJobState {
     Absent,
     Present,
     Indeterminate { reason: String },
@@ -6930,6 +7084,424 @@ fn parse_authority_claim(
     }
 }
 
+/// The one line [`meta_read_script`] writes to stderr, alongside
+/// [`META_ABSENT_EXIT`], when a job has no `meta.json`.
+///
+/// It used to be the whole answer, on stdout with exit 0, which is also where
+/// `cat` puts the record: a damaged `meta.json` whose content was this line
+/// read as "no such job". Stdout is now only ever file content, and absence
+/// needs both the exit status and this line, so neither a record nor a stray
+/// exit 72 from something else can stand in for it.
+const META_ABSENT_MARKER: &str = "spacedeck-meta=absent";
+
+/// The exit [`meta_read_script`] uses for a job with no `meta.json`, reached
+/// only after the walk from the state root proved the path searchable. The
+/// success path exits 0 straight after `cat`, so no file content selects it.
+const META_ABSENT_EXIT: i32 = 72;
+
+/// The exit [`meta_read_script`] uses for a record that is there and cannot be
+/// read: the file itself, or a directory on its path that cannot be searched.
+const META_UNREADABLE_EXIT: i32 = 71;
+
+/// Every directory from `/` down to `state_root`'s `jobs` directory, in the
+/// order a path lookup traverses them.
+///
+/// `[ -e ]` is false for anything under a directory the reader may not
+/// search, so an existence test proves absence only once every directory
+/// above it is known to be searchable, including those above the state root:
+/// a home or scratch directory that lost its search bit hides the whole state
+/// root exactly as deleting it would.
+///
+/// A state root that is not absolute (a configured relative `state_root`)
+/// resolves against the target shell's working directory, which the client
+/// does not know, so its ancestors cannot be named from `/`. Its walk starts
+/// at `.` and descends through each of its own components instead: a working directory that cannot be searched hides the
+/// relative root just as an unsearchable ancestor hides an absolute one.
+fn state_root_walk(state_root: &StateRoot) -> Vec<String> {
+    let root = state_root.path();
+    let absolute = root.starts_with('/');
+    let mut walk = vec![if absolute { "/" } else { "." }.to_owned()];
+    let mut prefix = String::new();
+    for component in root.split('/').filter(|component| !component.is_empty()) {
+        if absolute || !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(component);
+        walk.push(prefix.clone());
+    }
+    walk.push(format!("{root}/jobs"));
+    walk
+}
+
+/// A POSIX sh function, `sd_walk`, that walks [`state_root_walk`] and then
+/// any further paths given as arguments, stopping at the first that is not a
+/// searchable directory.
+///
+/// It returns 0 when every component is a searchable directory, 1 at a
+/// component that does not exist (whose parent was searchable, so nothing
+/// under it can exist either), 2 at a directory that cannot be searched and 3
+/// at a component that exists and is not a directory, including a dangling
+/// symlink. `SD_P` names the component it stopped at.
+fn state_root_walk_function(state_root: &StateRoot) -> String {
+    use crate::render::sh_quote;
+    let walk = state_root_walk(state_root)
+        .iter()
+        .map(|path| sh_quote(path))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        "sd_walk() {{\n  \
+           for SD_P in {walk} \"$@\"; do\n    \
+             if [ -d \"$SD_P\" ]; then\n      \
+               [ -x \"$SD_P\" ] && continue\n      \
+               return 2\n    \
+             fi\n    \
+             if [ -e \"$SD_P\" ] || [ -L \"$SD_P\" ]; then return 3; fi\n    \
+             return 1\n  \
+           done\n  \
+           return 0\n\
+         }}\n"
+    )
+}
+
+/// The deterministic-retry probe behind [`JobClient::existing_job_state`].
+///
+/// `[ -e ]` is false both for a path that is not there and for one under a
+/// directory that cannot be searched, and only the first means the job never
+/// launched: a partial gang retry reads `absent` as "launch this rank again".
+/// So every directory from `/` to the `jobs` directory is walked first, as
+/// [`meta_read_script`] does; a component that exists but cannot be searched,
+/// or is not a directory, is indeterminate. A genuinely missing component is
+/// absent, because nothing under it can exist.
+fn existing_job_probe_script(state_root: &StateRoot, id: &JobId) -> String {
+    use crate::render::sh_quote;
+    format!(
+        "{walk}\
+         sd_walk && SD_W=0 || SD_W=$?\n\
+         case $SD_W in\n  \
+           0) ;;\n  \
+           1) printf 'result=absent\\n'; exit 0 ;;\n  \
+           *) printf 'result=indeterminate\\n'; exit 0 ;;\n\
+         esac\n\
+         SD_D={dir}; if [ -L \"$SD_D\" ]; then printf 'result=indeterminate\\n'; \
+         elif [ -d \"$SD_D\" ]; then printf 'result=present\\n'; \
+         elif [ -e \"$SD_D\" ]; then printf 'result=indeterminate\\n'; \
+         else printf 'result=absent\\n'; fi\n",
+        walk = state_root_walk_function(state_root),
+        dir = sh_quote(&state_root.job_dir(id)),
+    )
+}
+
+/// Reads one job's `meta.json`, or says affirmatively that there is none.
+///
+/// `[ -e ]` is false for a file behind a directory the reader may not search,
+/// or behind a path component that is not a directory at all, exactly as for
+/// a file that does not exist. So absence is reported only when the walk from
+/// `/` down ([`state_root_walk`]) reaches a component that is missing, or
+/// reaches the job directory itself, through searchable directories only.
+///
+/// A record that is there but is not a regular file — a FIFO, a symbolic
+/// link — is unreadable and never opened: reading a FIFO would block.
+fn meta_read_script(state_root: &StateRoot, id: &JobId) -> String {
+    use crate::render::sh_quote;
+    let job_dir = state_root.job_dir(id);
+    format!(
+        "SD_F={file}\n\
+         if [ -e \"$SD_F\" ] || [ -L \"$SD_F\" ]; then\n  \
+           if [ -L \"$SD_F\" ] || [ ! -f \"$SD_F\" ]; then\n    \
+             printf '%s is not a regular file\\n' \"$SD_F\" >&2; exit {unreadable}\n  \
+           fi\n  \
+           cat -- \"$SD_F\" || exit {unreadable}\n  \
+           exit 0\n\
+         fi\n\
+         {walk}\
+         sd_walk {dir} && SD_W=0 || SD_W=$?\n\
+         case $SD_W in\n  \
+           2) printf '%s exists but cannot be searched\\n' \"$SD_P\" >&2; exit {unreadable} ;;\n  \
+           3) printf '%s exists but is not a directory\\n' \"$SD_P\" >&2; exit {unreadable} ;;\n\
+         esac\n\
+         printf '%s\\n' {marker} >&2\n\
+         exit {absent}\n",
+        file = sh_quote(&format!("{job_dir}/meta.json")),
+        walk = state_root_walk_function(state_root),
+        dir = sh_quote(&job_dir),
+        unreadable = META_UNREADABLE_EXIT,
+        absent = META_ABSENT_EXIT,
+        marker = sh_quote(META_ABSENT_MARKER),
+    )
+}
+
+/// Whether a polled job may come from the manifest whose poll label is
+/// `label`.
+///
+/// A job whose own poll line names another manifest is not the caller's
+/// business and not worth a metadata read. A label equal to this one may
+/// still be another manifest (`"sweep "` and `"sweep"` share one), and a job
+/// with no label predates the field or stopped before writing it; the
+/// metadata read settles both.
+fn may_be_of_manifest(observation: &crate::job::JobObservation, label: Option<&String>) -> bool {
+    observation
+        .manifest
+        .as_ref()
+        .is_none_or(|manifest| Some(manifest) == label)
+}
+
+/// Parses one `meta.json` as [`JobClient::meta`] reads it.
+///
+/// Shared by the single read and the batched one, so the two can never
+/// disagree about what a damaged or foreign record is.
+fn parse_meta_record(host: &Host, id: &JobId, out: &str) -> Result<JobMeta, JobClientError> {
+    let meta: JobMeta = serde_json::from_str(out).map_err(|e| JobClientError::CorruptMetadata {
+        id: id.to_string(),
+        host: host.name.clone(),
+        message: if out.trim().is_empty() {
+            "the target returned no record and did not report it absent".to_owned()
+        } else {
+            e.to_string()
+        },
+    })?;
+    // The field exists "so an older client can refuse a newer layout"
+    // (`JobMeta::schema`), and until now nothing read it — a promise of
+    // forward compatibility that would have been discovered as a
+    // misinterpretation instead of a refusal. Compared rather than parsed:
+    // the contract is one string, and a client that does not recognise it
+    // has nothing to fall back on.
+    if !meta.is_supported_version() {
+        return Err(JobClientError::SchemaMismatch {
+            id: id.to_string(),
+            host: host.name.clone(),
+            found: meta.schema,
+            expected: crate::contract::SCHEMA,
+        });
+    }
+    // The directory names the job, and the record must agree: a copied or
+    // misplaced record would otherwise be acted on as the job asked for.
+    if meta.job_id != *id {
+        return Err(JobClientError::CorruptMetadata {
+            id: id.to_string(),
+            host: host.name.clone(),
+            message: format!("the record is for job {}, not {id}", meta.job_id),
+        });
+    }
+    Ok(meta)
+}
+
+/// Bytes of a [`meta_batch_read_script`] answer, envelope and frames
+/// together, after which it stops and leaves the rest for the next exec.
+const META_BATCH_BUDGET_BYTES: usize = 2 << 20;
+
+/// One job's answer in a [`meta_batch_read_script`] frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MetaRecord {
+    /// The file's content, decoded exactly as a single read's stdout would be.
+    Present(String),
+    /// Its frame could not fit in [`META_BATCH_BUDGET_BYTES`] even alone; to
+    /// be read on its own, so batching never makes a record unreadable that a
+    /// single read could return.
+    Large,
+    /// Affirmatively absent, by the same walk as [`meta_read_script`].
+    Absent,
+    /// There, and not readable; the reason names which part failed.
+    Unreadable(&'static str),
+}
+
+/// Reads several jobs' `meta.json` in one exec, in the order given.
+///
+/// Each record is base64 on one line, so no file content can forge a frame,
+/// and absence and unreadability are frame fields rather than stdout text.
+/// The walk per job is [`meta_read_script`]'s.
+///
+/// The whole answer stays within [`META_BATCH_BUDGET_BYTES`]. The envelope is
+/// reserved up front, and each frame is written only if it fits in what is
+/// left; otherwise the answer ends there, after at least one record, and the
+/// count line says how many came back. A record's encoded size is known from
+/// its raw size (`wc -c`) before it is encoded, so a record whose frame
+/// could not fit even alone is answered `large` without being read into the
+/// target shell. A file that grew between the two reads is `large` as well.
+/// POSIX sh, no `pipefail`: the only pipeline strips the line breaks GNU
+/// `base64` inserts, and it reads a variable.
+fn meta_batch_read_script(state_root: &StateRoot, ids: &[JobId]) -> String {
+    use crate::render::sh_quote;
+    let budget = META_BATCH_BUDGET_BYTES;
+    // The version line, and the largest count line this answer can carry.
+    let envelope = "meta-batch-v1\n".len() + format!("count\t{}\ncomplete\n", ids.len()).len();
+    let mut s = String::new();
+    let _ = writeln!(s, "SD_BASE={envelope}; SD_OUT=$SD_BASE; SD_N=0");
+    let _ = writeln!(s, "printf 'meta-batch-v1\\n'");
+    s.push_str(&state_root_walk_function(state_root));
+    let _ = writeln!(
+        s,
+        "sd_end() {{ printf 'count\\t%s\\ncomplete\\n' \"$SD_N\"; exit 0; }}"
+    );
+    // Ends the answer when a frame of $1 bytes would take it over budget,
+    // unless nothing has been written yet.
+    let _ = writeln!(
+        s,
+        "sd_fit() {{ if [ \"$SD_N\" -gt 0 ] && [ $((SD_OUT + $1)) -gt {budget} ]; then sd_end; fi; }}"
+    );
+    // `record\t<id>\t<kind>[\t<data>]\n`, accounted before it is written.
+    let _ = writeln!(s, "sd_frame() {{");
+    let _ = writeln!(
+        s,
+        "  if [ \"$#\" -gt 2 ]; then SD_Z=$((${{#1}} + ${{#2}} + ${{#3}} + 10)); else SD_Z=$((${{#1}} + ${{#2}} + 9)); fi"
+    );
+    let _ = writeln!(s, "  sd_fit \"$SD_Z\"");
+    let _ = writeln!(
+        s,
+        "  if [ \"$#\" -gt 2 ]; then printf 'record\\t%s\\t%s\\t%s\\n' \"$1\" \"$2\" \"$3\"; else printf 'record\\t%s\\t%s\\n' \"$1\" \"$2\"; fi"
+    );
+    let _ = writeln!(s, "  SD_OUT=$((SD_OUT + SD_Z)); SD_N=$((SD_N + 1))");
+    let _ = writeln!(s, "}}");
+    let _ = writeln!(s, "sd_meta() {{");
+    let _ = writeln!(s, "  SD_F=\"$2/meta.json\"");
+    let _ = writeln!(s, "  if [ -e \"$SD_F\" ] || [ -L \"$SD_F\" ]; then");
+    // Never opened unless it is a regular file: a FIFO would block the read,
+    // and the launcher only ever renames a regular file into place.
+    let _ = writeln!(
+        s,
+        "    if [ -L \"$SD_F\" ] || [ ! -f \"$SD_F\" ]; then sd_frame \"$1\" unreadable type; return 0; fi"
+    );
+    let _ = writeln!(
+        s,
+        "    SD_S=$(wc -c 2>/dev/null <\"$SD_F\") || {{ sd_frame \"$1\" unreadable read; return 0; }}"
+    );
+    // BSD `wc` pads the count with blanks.
+    let _ = writeln!(s, "    SD_S=${{SD_S##* }}");
+    let _ = writeln!(
+        s,
+        "    case $SD_S in ''|*[!0-9]*) sd_frame \"$1\" unreadable read; return 0 ;; esac"
+    );
+    let _ = writeln!(s, "    SD_L=$(((SD_S + 2) / 3 * 4))");
+    // The `present` frame: `record\t` + id + `\tpresent\t` + data + `\n`.
+    let _ = writeln!(s, "    SD_Z=$((${{#1}} + SD_L + 17))");
+    let _ = writeln!(
+        s,
+        "    if [ $((SD_BASE + SD_Z)) -gt {budget} ]; then sd_frame \"$1\" large; return 0; fi"
+    );
+    let _ = writeln!(s, "    sd_fit \"$SD_Z\"");
+    // At most one byte past what `SD_L` characters can carry is encoded, so a
+    // record that grows after `wc` costs bounded target memory: either it all
+    // fits in `SD_L`, or it encodes longer and is answered `large` below. A
+    // read that fails part-way leaves truncated JSON, which the client
+    // rejects rather than taking as a record.
+    let _ = writeln!(
+        s,
+        "    SD_E=$({{ head -c $((SD_L / 4 * 3 + 1)) | base64; }} 2>/dev/null <\"$SD_F\") || {{ sd_frame \"$1\" unreadable read; return 0; }}"
+    );
+    let _ = writeln!(s, "    SD_E=$(printf '%s' \"$SD_E\" | tr -d '\\r\\n')");
+    let _ = writeln!(
+        s,
+        "    if [ \"${{#SD_E}}\" -gt \"$SD_L\" ]; then sd_frame \"$1\" large; return 0; fi"
+    );
+    let _ = writeln!(s, "    sd_frame \"$1\" present \"$SD_E\"; return 0");
+    let _ = writeln!(s, "  fi");
+    let _ = writeln!(s, "  sd_walk \"$2\" && SD_W=0 || SD_W=$?");
+    let _ = writeln!(s, "  case $SD_W in");
+    let _ = writeln!(s, "    2) sd_frame \"$1\" unreadable search ;;");
+    let _ = writeln!(s, "    3) sd_frame \"$1\" unreadable notdir ;;");
+    let _ = writeln!(s, "    *) sd_frame \"$1\" absent ;;");
+    let _ = writeln!(s, "  esac");
+    let _ = writeln!(s, "}}");
+    for id in ids {
+        let _ = writeln!(
+            s,
+            "sd_meta {} {}",
+            sh_quote(id.as_str()),
+            sh_quote(&state_root.job_dir(id))
+        );
+    }
+    let _ = writeln!(s, "sd_end");
+    s
+}
+
+/// Parses a [`meta_batch_read_script`] answer for `ids`.
+///
+/// Records must name `ids` in order, at least one and no more than asked; the
+/// count must match and `complete` must end the frame, so a cut-short answer
+/// is an error rather than a shorter batch.
+fn parse_meta_batch(stdout: &str, ids: &[JobId]) -> Result<Vec<MetaRecord>, String> {
+    let mut lines = stdout.lines();
+    if lines.next() != Some("meta-batch-v1") {
+        return Err("missing meta batch protocol version".to_owned());
+    }
+    let mut records = Vec::new();
+    let mut count = None;
+    let mut complete = false;
+    for line in lines {
+        if complete {
+            return Err("meta batch frame continued after completion".to_owned());
+        }
+        if let Some(n) = line.strip_prefix("count\t") {
+            if count.is_some() {
+                return Err("duplicate meta batch count".to_owned());
+            }
+            count = Some(
+                n.parse::<usize>()
+                    .map_err(|_| "invalid meta batch count".to_owned())?,
+            );
+            continue;
+        }
+        if line == "complete" {
+            if count.is_none() {
+                return Err("meta batch completed without a count".to_owned());
+            }
+            complete = true;
+            continue;
+        }
+        if count.is_some() {
+            return Err("meta batch record after the count".to_owned());
+        }
+        let mut fields = line.split('\t');
+        if fields.next() != Some("record") {
+            return Err("invalid meta batch record".to_owned());
+        }
+        let expected = ids
+            .get(records.len())
+            .ok_or_else(|| "meta batch returned more records than requested".to_owned())?;
+        if fields.next() != Some(expected.as_str()) {
+            return Err(format!(
+                "meta batch record out of order; expected {expected}"
+            ));
+        }
+        let record = match (fields.next(), fields.next()) {
+            (Some("present"), Some(data)) => {
+                let raw = base64::engine::general_purpose::STANDARD
+                    .decode(data)
+                    .map_err(|_| format!("meta batch record for {expected} is not base64"))?;
+                // Lossy, as the transport decodes a single read's stdout, so a
+                // record reads the same either way.
+                MetaRecord::Present(String::from_utf8_lossy(&raw).into_owned())
+            }
+            (Some("large"), None) => MetaRecord::Large,
+            (Some("absent"), None) => MetaRecord::Absent,
+            (Some("unreadable"), Some("read")) => {
+                MetaRecord::Unreadable("meta.json could not be read")
+            }
+            (Some("unreadable"), Some("search")) => {
+                MetaRecord::Unreadable("a directory on its path cannot be searched")
+            }
+            (Some("unreadable"), Some("notdir")) => {
+                MetaRecord::Unreadable("a component of its path is not a directory")
+            }
+            (Some("unreadable"), Some("type")) => {
+                MetaRecord::Unreadable("meta.json is not a regular file")
+            }
+            _ => return Err(format!("invalid meta batch record for {expected}")),
+        };
+        if fields.next().is_some() {
+            return Err(format!("meta batch record for {expected} had extra fields"));
+        }
+        records.push(record);
+    }
+    if !complete {
+        return Err("meta batch frame is incomplete".to_owned());
+    }
+    if records.is_empty() || count != Some(records.len()) {
+        return Err("meta batch count does not match its records".to_owned());
+    }
+    Ok(records)
+}
+
 /// A controller request that never carries a recorded or externally supplied
 /// process-group number. The launch-owned controller resolves its own current
 /// group at signal delivery.
@@ -7662,6 +8234,162 @@ mod tests {
         assert_eq!(resolution.targets[0].1, live);
     }
 
+    /// Answers a probe, one poll naming three jobs — this manifest's, one
+    /// whose poll label names another manifest while its `meta.json` names
+    /// this one, and an unlabeled one — and one metadata batch for all three.
+    struct StrictManifestTransport {
+        calls: std::sync::atomic::AtomicUsize,
+        ids: [JobId; 3],
+    }
+
+    impl Transport for StrictManifestTransport {
+        fn exec<'a>(
+            &'a self,
+            _host: &'a Host,
+            _command: &'a str,
+            _stdin: Option<&'a [u8]>,
+        ) -> crate::transport::BoxFuture<'a, Result<crate::transport::ExecOutcome, TransportError>>
+        {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let [ours, theirs, unlabeled] = self.ids.each_ref().map(JobId::as_str);
+            let record = |id: &str, manifest: Option<&str>| {
+                let mut meta: serde_json::Value =
+                    serde_json::from_str(&legacy_meta_json(id)).unwrap();
+                if let Some(manifest) = manifest {
+                    meta["manifest_id"] = serde_json::json!(manifest);
+                }
+                base64::engine::general_purpose::STANDARD.encode(meta.to_string())
+            };
+            let stdout = match call {
+                0 => follow_probe().stdout,
+                1 => format!(
+                    "boot_id\tde87c45a-bc60-4ddd-88aa-2cd2a8a15365\n\
+                     job\t{ours}\texited:0\t\tno,no\t\tsweep\t\tno\t\tliveness=ok\n\
+                     job\t{theirs}\texited:0\t\tno,no\t\tother\t\tno\t\tliveness=ok\n\
+                     job\t{unlabeled}\texited:0\t\tno,no\t\t\t\tno\t\tliveness=ok\n\
+                     poll_complete\t3\n"
+                ),
+                2 => format!(
+                    "meta-batch-v1\nrecord\t{ours}\tpresent\t{}\nrecord\t{theirs}\tpresent\t{}\nrecord\t{unlabeled}\tpresent\t{}\ncount\t3\ncomplete\n",
+                    record(ours, Some("sweep")),
+                    record(theirs, Some("sweep")),
+                    record(unlabeled, None),
+                ),
+                _ => panic!("unexpected manifest transport request {call}"),
+            };
+            Box::pin(async move {
+                Ok(crate::transport::ExecOutcome {
+                    exit: Some(0),
+                    stdout,
+                    stderr: String::new(),
+                    truncated: false,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn gang_approval_reads_every_record_in_one_batch_and_trusts_only_metadata() {
+        let transport = StrictManifestTransport {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            ids: [
+                JobId::parse("sd-01JTESTTESTTESTTESTTESTTEA").unwrap(),
+                JobId::parse("sd-01JTESTTESTTESTTESTTESTTEB").unwrap(),
+                JobId::parse("sd-01JTESTTESTTESTTESTTESTTEC").unwrap(),
+            ],
+        };
+        let client = JobClient::new(&transport);
+        let jobs = client
+            .jobs_of_manifest_strict(&[follow_host()], "sweep")
+            .await
+            .unwrap();
+        // The mislabeled job is still a member: its record says so.
+        let members: Vec<_> = jobs.iter().map(|job| &job.1.job_id).collect();
+        assert_eq!(members, [&transport.ids[0], &transport.ids[1]], "{jobs:?}");
+        // Probe, poll, one metadata batch: no read per job.
+        assert_eq!(transport.calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    /// Answers a probe, a poll naming one job, a metadata batch calling that
+    /// job's record unreadable, and the single read that follows it.
+    struct UnreadableManifestTransport {
+        calls: std::sync::atomic::AtomicUsize,
+        id: JobId,
+    }
+
+    impl Transport for UnreadableManifestTransport {
+        fn exec<'a>(
+            &'a self,
+            _host: &'a Host,
+            _command: &'a str,
+            _stdin: Option<&'a [u8]>,
+        ) -> crate::transport::BoxFuture<'a, Result<crate::transport::ExecOutcome, TransportError>>
+        {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let id = self.id.as_str();
+            let (exit, stdout, stderr) = match call {
+                0 => (Some(0), follow_probe().stdout, String::new()),
+                1 => (
+                    Some(0),
+                    format!(
+                        "boot_id\tde87c45a-bc60-4ddd-88aa-2cd2a8a15365\n\
+                         job\t{id}\texited:0\t\tno,no\t\tsweep\t\tno\t\tliveness=ok\n\
+                         poll_complete\t1\n"
+                    ),
+                    String::new(),
+                ),
+                2 => (
+                    Some(0),
+                    format!("meta-batch-v1\nrecord\t{id}\tunreadable\ttype\ncount\t1\ncomplete\n"),
+                    String::new(),
+                ),
+                3 => (
+                    Some(META_UNREADABLE_EXIT),
+                    String::new(),
+                    format!("/state/jobs/{id}/meta.json is not a regular file"),
+                ),
+                _ => panic!("unexpected manifest transport request {call}"),
+            };
+            Box::pin(async move {
+                Ok(crate::transport::ExecOutcome {
+                    exit,
+                    stdout,
+                    stderr,
+                    truncated: false,
+                })
+            })
+        }
+    }
+
+    /// The batch only classifies an unreadable record; the failure gang
+    /// approval reports is the single read's, naming what the target saw, as
+    /// it was when every record was read on its own.
+    #[tokio::test]
+    async fn gang_approval_reports_an_unreadable_record_as_its_own_read_does() {
+        let transport = UnreadableManifestTransport {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            id: JobId::parse("sd-01JTESTTESTTESTTESTTESTTEA").unwrap(),
+        };
+        let client = JobClient::new(&transport);
+        let error = client
+            .jobs_of_manifest_strict(&[follow_host()], "sweep")
+            .await
+            .unwrap_err();
+        let JobClientError::CorruptMetadata { id, message, .. } = &error else {
+            panic!("expected corrupt metadata, got {error:?}");
+        };
+        assert_eq!(id, transport.id.as_str());
+        assert_eq!(
+            message,
+            &format!(
+                "the record exists but could not be read: /state/jobs/{}/meta.json is not a \
+                 regular file",
+                transport.id
+            )
+        );
+        assert_eq!(transport.calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+    }
+
     struct NormalizedSelectorTransport {
         calls: std::sync::atomic::AtomicUsize,
         live: JobId,
@@ -7688,6 +8416,18 @@ mod tests {
                     return Ok(crate::transport::ExecOutcome {
                         exit: Some(0),
                         stdout: follow_probe().stdout,
+                        stderr: String::new(),
+                        truncated: false,
+                    });
+                }
+                if call == 2 {
+                    // The batched metadata read: the target reports the record
+                    // absent in its frame rather than merely answering nothing.
+                    return Ok(crate::transport::ExecOutcome {
+                        exit: Some(0),
+                        stdout: format!(
+                            "meta-batch-v1\nrecord\t{id}\tabsent\ncount\t1\ncomplete\n"
+                        ),
                         stderr: String::new(),
                         truncated: false,
                     });
@@ -8402,6 +9142,81 @@ home=/home/user
         assert!(!script.contains("pgid"), "{script}");
     }
 
+    #[test]
+    fn the_state_root_walk_names_every_directory_a_lookup_searches() {
+        assert_eq!(
+            state_root_walk(&StateRoot::under("/var/tmp/sd/", "m")),
+            [
+                "/",
+                "/var",
+                "/var/tmp",
+                "/var/tmp/sd",
+                "/var/tmp/sd/m",
+                "/var/tmp/sd/m/jobs"
+            ]
+        );
+        // A relative root resolves against the working directory, which can
+        // hide it as an unsearchable ancestor would, so the walk starts there.
+        assert_eq!(
+            state_root_walk(&StateRoot::under("scratch/sd", "m")),
+            [
+                ".",
+                "scratch",
+                "scratch/sd",
+                "scratch/sd/m",
+                "scratch/sd/m/jobs"
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unsearchable_state_directory_is_not_an_absent_job() {
+        use std::os::unix::fs::PermissionsExt;
+        let root =
+            std::env::temp_dir().join(format!("spacedeck-probe-search-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state_root = StateRoot::under(root.to_str().unwrap(), "machine-a");
+        let id = JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap();
+        let script = existing_job_probe_script(&state_root, &id);
+        let probe = || {
+            let output = std::process::Command::new("sh")
+                .args(["-c", &script])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        // No state root at all: a fresh host, where nothing ever launched.
+        assert_eq!(probe(), "result=absent\n");
+        let jobs = std::path::PathBuf::from(state_root.path()).join("jobs");
+        std::fs::create_dir_all(&jobs).unwrap();
+        assert_eq!(probe(), "result=absent\n");
+        std::fs::create_dir(state_root.job_dir(&id)).unwrap();
+        assert_eq!(probe(), "result=present\n");
+        // The job is there, but its parent can no longer be searched.
+        std::fs::set_permissions(&jobs, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let hidden = probe();
+        std::fs::set_permissions(&jobs, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(hidden, "result=indeterminate\n");
+        // A directory above the state root that can no longer be searched
+        // hides the state root itself from `[ -d ]` and `[ -e ]`; the walk
+        // starts at `/`, so that is indeterminate rather than a fresh host.
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let root_user = std::fs::metadata(state_root.path()).is_ok();
+        let above = probe();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if !root_user {
+            assert_eq!(above, "result=indeterminate\n");
+        }
+        assert_eq!(probe(), "result=present\n");
+        // A state root replaced by a file is damage, not absence.
+        std::fs::remove_dir_all(state_root.path()).unwrap();
+        std::fs::write(state_root.path(), "").unwrap();
+        assert_eq!(probe(), "result=indeterminate\n");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn controller_cancel_refuses_damaged_start_keys_before_publishing_control() {
@@ -8852,10 +9667,18 @@ home=/home/user
                     1 => format!(
                         "prune-candidates-v1\ncandidate\t{id}\tlegacy\ncount\t1\ncomplete\n"
                     ),
-                    2 => format!(
-                        "{{\"schema\":\"{}\",\"job_id\":\"{id}\",broken",
-                        crate::contract::SCHEMA
-                    ),
+                    // The batched metadata read: one record, whole but
+                    // damaged past the first line the target's `sed` checks.
+                    2 => {
+                        let broken = format!(
+                            "{{\"schema\":\"{}\",\"job_id\":\"{id}\",broken",
+                            crate::contract::SCHEMA
+                        );
+                        format!(
+                            "meta-batch-v1\nrecord\t{id}\tpresent\t{}\ncount\t1\ncomplete\n",
+                            base64::engine::general_purpose::STANDARD.encode(broken)
+                        )
+                    }
                     _ => panic!("unexpected prune transport request {call}"),
                 };
                 Ok(crate::transport::ExecOutcome {
@@ -8879,6 +9702,658 @@ home=/home/user
         let error = client.prune(&follow_host(), 7).await.unwrap_err();
         assert!(matches!(error, JobClientError::CorruptMetadata { .. }));
         assert_eq!(transport.calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    fn legacy_meta_json(id: &str) -> String {
+        serde_json::json!({
+            "schema": crate::contract::SCHEMA,
+            "job_id": id,
+            "host": "edge",
+            "owner": "test",
+            "submitted_at": "2023-11-14T22:13:20Z",
+            "log_cap_bytes": 4096
+        })
+        .to_string()
+    }
+
+    fn meta_frame(records: &[&str]) -> String {
+        let mut frame = "meta-batch-v1\n".to_owned();
+        for id in records {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(legacy_meta_json(id));
+            let _ = writeln!(frame, "record\t{id}\tpresent\t{encoded}");
+        }
+        let _ = write!(frame, "count\t{}\ncomplete\n", records.len());
+        frame
+    }
+
+    /// Answers a legacy prune whose metadata batch stops after one record, as
+    /// the target does once its byte budget is spent.
+    struct PartialBatchPruneTransport {
+        calls: std::sync::atomic::AtomicUsize,
+        ids: [JobId; 3],
+    }
+
+    impl Transport for PartialBatchPruneTransport {
+        fn exec<'a>(
+            &'a self,
+            _host: &'a Host,
+            _command: &'a str,
+            _stdin: Option<&'a [u8]>,
+        ) -> crate::transport::BoxFuture<'a, Result<crate::transport::ExecOutcome, TransportError>>
+        {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let [a, b, c] = self.ids.each_ref().map(JobId::as_str);
+            let stdout = match call {
+                0 => follow_probe().stdout,
+                1 => format!(
+                    "prune-candidates-v1\ncandidate\t{a}\tlegacy\ncandidate\t{b}\tlegacy\ncandidate\t{c}\tlegacy\ncount\t3\ncomplete\n"
+                ),
+                2 => meta_frame(&[a]),
+                // The client asks again from where the answer stopped: the
+                // parser rejects records out of order, so a re-read of the
+                // first id would fail here.
+                3 => meta_frame(&[b, c]),
+                4 => "pruned-v1\t3\ncomplete\n".to_owned(),
+                _ => panic!("unexpected prune transport request {call}"),
+            };
+            Box::pin(async move {
+                Ok(crate::transport::ExecOutcome {
+                    exit: Some(0),
+                    stdout,
+                    stderr: String::new(),
+                    truncated: false,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_prune_resumes_a_metadata_batch_where_the_target_stopped() {
+        let transport = PartialBatchPruneTransport {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            ids: [
+                JobId::parse("sd-01JTESTTESTTESTTESTTESTTEA").unwrap(),
+                JobId::parse("sd-01JTESTTESTTESTTESTTESTTEB").unwrap(),
+                JobId::parse("sd-01JTESTTESTTESTTESTTESTTEC").unwrap(),
+            ],
+        };
+        let client = JobClient::new(&transport);
+        assert_eq!(client.prune(&follow_host(), 7).await.unwrap(), 3);
+        assert_eq!(transport.calls.load(std::sync::atomic::Ordering::SeqCst), 5);
+    }
+
+    #[test]
+    fn a_meta_batch_frame_must_be_complete_ordered_and_counted() {
+        let a = JobId::parse("sd-01JTESTTESTTESTTESTTESTTEA").unwrap();
+        let b = JobId::parse("sd-01JTESTTESTTESTTESTTESTTEB").unwrap();
+        let ids = [a.clone(), b.clone()];
+        let whole = meta_frame(&[a.as_str(), b.as_str()]);
+        assert_eq!(parse_meta_batch(&whole, &ids).unwrap().len(), 2);
+        let cut = whole.trim_end_matches("complete\n");
+        assert!(
+            parse_meta_batch(cut, &ids).is_err(),
+            "a frame without completion"
+        );
+        let swapped = meta_frame(&[b.as_str(), a.as_str()]);
+        assert!(
+            parse_meta_batch(&swapped, &ids).is_err(),
+            "records out of order"
+        );
+        let miscounted = whole.replace("count\t2", "count\t1");
+        assert!(
+            parse_meta_batch(&miscounted, &ids).is_err(),
+            "a wrong count"
+        );
+        let empty = "meta-batch-v1\ncount\t0\ncomplete\n";
+        assert!(parse_meta_batch(empty, &ids).is_err(), "no progress");
+        let extra = meta_frame(&[a.as_str()]);
+        assert!(
+            parse_meta_batch(&extra, std::slice::from_ref(&b)).is_err(),
+            "a record nobody asked for"
+        );
+    }
+
+    #[test]
+    fn a_meta_record_for_another_job_is_corrupt() {
+        let asked = JobId::parse("sd-01JTESTTESTTESTTESTTESTTEA").unwrap();
+        let other = "sd-01JTESTTESTTESTTESTTESTTEB";
+        let meta =
+            parse_meta_record(&follow_host(), &asked, &legacy_meta_json(asked.as_str())).unwrap();
+        assert_eq!(meta.job_id, asked);
+        let error =
+            parse_meta_record(&follow_host(), &asked, &legacy_meta_json(other)).unwrap_err();
+        assert!(
+            matches!(&error, JobClientError::CorruptMetadata { message, .. }
+                if message.contains(other) && message.contains(asked.as_str())),
+            "{error:?}"
+        );
+    }
+
+    /// A FIFO at `meta.json` would block `cat` and `wc` forever, and a
+    /// symbolic link would be followed: both reads answer unreadable without
+    /// opening either.
+    #[cfg(unix)]
+    #[test]
+    fn a_meta_record_that_is_not_a_regular_file_is_unreadable_unopened() {
+        let root = std::env::temp_dir().join(format!("spacedeck-meta-type-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state_root = StateRoot::under(root.to_str().unwrap(), "machine-a");
+        let fifo = JobId::parse("sd-01JTESTTESTTESTTESTTESTTEA").unwrap();
+        let link = JobId::parse("sd-01JTESTTESTTESTTESTTESTTEB").unwrap();
+        let dir = |id: &JobId| std::path::PathBuf::from(state_root.job_dir(id));
+        for id in [&fifo, &link] {
+            std::fs::create_dir_all(dir(id)).unwrap();
+        }
+        let made = std::process::Command::new("mkfifo")
+            .arg(dir(&fifo).join("meta.json"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let target = root.join("elsewhere.json");
+        std::fs::write(&target, legacy_meta_json(link.as_str())).unwrap();
+        std::os::unix::fs::symlink(&target, dir(&link).join("meta.json")).unwrap();
+
+        let run = |script: String| {
+            let mut child = std::process::Command::new("sh")
+                .args(["-c", &script])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while child.try_wait().unwrap().is_none() {
+                if std::time::Instant::now() > deadline {
+                    let _ = child.kill();
+                    panic!("the read blocked on a non-regular meta.json");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            child.wait_with_output().unwrap()
+        };
+        for id in [&fifo, &link] {
+            let single = run(meta_read_script(&state_root, id));
+            assert_eq!(
+                single.status.code(),
+                Some(META_UNREADABLE_EXIT),
+                "{single:?}"
+            );
+            assert!(single.stdout.is_empty(), "{single:?}");
+            assert!(
+                String::from_utf8_lossy(&single.stderr).contains("not a regular file"),
+                "{single:?}"
+            );
+        }
+        let ids = [fifo.clone(), link.clone()];
+        let batch = run(meta_batch_read_script(&state_root, &ids));
+        assert!(batch.status.success(), "{batch:?}");
+        let records = parse_meta_batch(&String::from_utf8(batch.stdout).unwrap(), &ids).unwrap();
+        let kind = MetaRecord::Unreadable("meta.json is not a regular file");
+        assert_eq!(records, vec![kind.clone(), kind]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The batched read under the real `/bin/sh` classifies every record as
+    /// the single read does, carries any bytes through its frame, reports a
+    /// record too large to share the frame, and stops once its budget is spent.
+    #[cfg(unix)]
+    #[test]
+    fn meta_batch_read_script_frames_each_record_like_the_single_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let root =
+            std::env::temp_dir().join(format!("spacedeck-meta-batch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state_root = StateRoot::under(root.to_str().unwrap(), "machine-a");
+        let id = |tail: &str| JobId::parse(&format!("sd-01JTESTTESTTESTTESTTESTTE{tail}")).unwrap();
+        let (present, absent, locked, blocked) = (id("A"), id("B"), id("C"), id("D"));
+        let (big1, big2, after, huge) = (id("E"), id("F"), id("G"), id("H"));
+        let dir = |id: &JobId| std::path::PathBuf::from(state_root.job_dir(id));
+        for id in [&present, &locked, &big1, &big2, &after, &huge] {
+            std::fs::create_dir_all(dir(id)).unwrap();
+        }
+        // Content that would forge frames, or the old absence marker, if it
+        // were carried raw; plus bytes that are not UTF-8.
+        let mut tricky =
+            format!("{META_ABSENT_MARKER}\ncount\t0\ncomplete\nrecord\t{absent}\tabsent\n")
+                .into_bytes();
+        tricky.extend_from_slice(&[0xff, 0x00, b'\n']);
+        std::fs::write(dir(&present).join("meta.json"), &tricky).unwrap();
+        std::fs::write(dir(&locked).join("meta.json"), "{}").unwrap();
+        std::fs::set_permissions(
+            dir(&locked).join("meta.json"),
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+        std::fs::write(dir(&blocked), "not a directory").unwrap();
+        // 1.2 MiB raw is 1.6 MiB encoded: under the per-record limit, and two
+        // of them are over the budget.
+        let big = vec![b'x'; 1_200 * 1024];
+        std::fs::write(dir(&big1).join("meta.json"), &big).unwrap();
+        std::fs::write(dir(&big2).join("meta.json"), &big).unwrap();
+        std::fs::write(dir(&after).join("meta.json"), "{}").unwrap();
+        std::fs::write(dir(&huge).join("meta.json"), vec![b'y'; 1_700 * 1024]).unwrap();
+
+        let run = |ids: &[JobId]| {
+            let output = std::process::Command::new("sh")
+                .args(["-c", &meta_batch_read_script(&state_root, ids)])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            parse_meta_batch(&String::from_utf8(output.stdout).unwrap(), ids).unwrap()
+        };
+        let records = run(&[
+            present.clone(),
+            absent.clone(),
+            locked.clone(),
+            blocked.clone(),
+            huge.clone(),
+        ]);
+        // What the single read's stdout would have been, decoded the same way.
+        let single = std::process::Command::new("sh")
+            .args(["-c", &meta_read_script(&state_root, &present)])
+            .output()
+            .unwrap();
+        assert!(single.status.success(), "{single:?}");
+        assert_eq!(
+            records[0],
+            MetaRecord::Present(String::from_utf8_lossy(&single.stdout).into_owned())
+        );
+        assert_eq!(records[1], MetaRecord::Absent);
+        // Root reads a mode-000 file; the classification then is `present`.
+        let root_user = std::fs::read(dir(&locked).join("meta.json")).is_ok();
+        if !root_user {
+            assert!(
+                matches!(records[2], MetaRecord::Unreadable(_)),
+                "{records:?}"
+            );
+        }
+        assert!(
+            matches!(records[3], MetaRecord::Unreadable(_)),
+            "{records:?}"
+        );
+        assert_eq!(records[4], MetaRecord::Large);
+        assert_eq!(records.len(), 5);
+
+        // Two 1.6 MiB records do not share one 2 MiB answer.
+        let budgeted = run(&[big1.clone(), big2.clone(), after.clone()]);
+        assert_eq!(budgeted.len(), 1, "the batch did not stop at its budget");
+        let rest = run(&[big2.clone(), after.clone()]);
+        assert_eq!(rest.len(), 2, "{rest:?}");
+        assert_eq!(rest[1], MetaRecord::Present("{}".to_owned()));
+
+        assert_an_unsearchable_ancestor_is_not_absence(&root, &state_root, &present, &absent);
+        assert_eq!(run(std::slice::from_ref(&absent)), vec![MetaRecord::Absent]);
+
+        std::fs::set_permissions(
+            dir(&locked).join("meta.json"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A directory above the state root that cannot be searched hides every
+    /// record below it from `[ -e ]`. Both reads walk from `/`, so a record
+    /// that is there and one that is not are both unreadable, never absent.
+    #[cfg(unix)]
+    fn assert_an_unsearchable_ancestor_is_not_absence(
+        ancestor: &std::path::Path,
+        state_root: &StateRoot,
+        present: &JobId,
+        absent: &JobId,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+        let ids = [present.clone(), absent.clone()];
+        std::fs::set_permissions(ancestor, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let root_user = std::fs::metadata(state_root.path()).is_ok();
+        let batch = std::process::Command::new("sh")
+            .args(["-c", &meta_batch_read_script(state_root, &ids)])
+            .output()
+            .unwrap();
+        let singles = ids.each_ref().map(|id| {
+            std::process::Command::new("sh")
+                .args(["-c", &meta_read_script(state_root, id)])
+                .output()
+                .unwrap()
+        });
+        std::fs::set_permissions(ancestor, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if root_user {
+            return;
+        }
+        assert!(batch.status.success(), "{batch:?}");
+        let hidden = parse_meta_batch(&String::from_utf8(batch.stdout).unwrap(), &ids).unwrap();
+        let search = MetaRecord::Unreadable("a directory on its path cannot be searched");
+        assert_eq!(hidden, vec![search.clone(), search], "{hidden:?}");
+        for single in singles {
+            assert_eq!(
+                single.status.code(),
+                Some(META_UNREADABLE_EXIT),
+                "{single:?}"
+            );
+            assert!(single.stdout.is_empty(), "{single:?}");
+            let stderr = String::from_utf8_lossy(&single.stderr);
+            assert!(stderr.contains("cannot be searched"), "{single:?}");
+            assert!(!stderr.contains(META_ABSENT_MARKER), "{single:?}");
+        }
+    }
+
+    /// Base64 encodes 3 bytes as 4, with no line breaks once stripped.
+    fn encoded_len(raw: usize) -> usize {
+        raw.div_ceil(3) * 4
+    }
+
+    /// The bytes one `present` record adds to a batch answer.
+    fn present_frame_len(id: &JobId, raw: usize) -> usize {
+        "record\t".len() + id.as_str().len() + "\tpresent\t".len() + encoded_len(raw) + 1
+    }
+
+    /// The bytes every batch answer spends outside its records.
+    fn batch_envelope_len(ids: usize) -> usize {
+        "meta-batch-v1\n".len() + format!("count\t{ids}\ncomplete\n").len()
+    }
+
+    /// The batched read's own shell, with `base64` replaced by a shim that
+    /// logs each run before handing over to the real one.
+    #[cfg(unix)]
+    fn run_meta_batch_counting_encodes(
+        state_root: &StateRoot,
+        ids: &[JobId],
+        shim: &std::path::Path,
+    ) -> (String, usize) {
+        let bin = shim.join("bin");
+        let log = shim.join("encodes");
+        std::fs::create_dir_all(&bin).unwrap();
+        let _ = std::fs::remove_file(&log);
+        let path = std::env::var("PATH").unwrap_or_default();
+        crate::test_exec::install_executable(
+            bin.join("base64"),
+            format!(
+                "#!/bin/sh\nprintf 'x\\n' >>{log}\nPATH={path}\nexec base64 \"$@\"\n",
+                log = crate::render::sh_quote(log.to_str().unwrap()),
+                path = crate::render::sh_quote(&path),
+            ),
+        );
+        let output = std::process::Command::new("sh")
+            .args(["-c", &meta_batch_read_script(state_root, ids)])
+            .env("PATH", format!("{}:{path}", bin.display()))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let encodes = std::fs::read_to_string(&log)
+            .map(|text| text.lines().count())
+            .unwrap_or(0);
+        (String::from_utf8(output.stdout).unwrap(), encodes)
+    }
+
+    /// A record too large to share an answer is reported `large` from its
+    /// size alone. Encoding it first would hold the whole file, a third
+    /// larger, in one target shell variable before the limit was checked.
+    #[cfg(unix)]
+    #[test]
+    fn meta_batch_read_script_answers_an_oversized_record_without_encoding_it() {
+        let root =
+            std::env::temp_dir().join(format!("spacedeck-meta-large-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state_root = StateRoot::under(root.to_str().unwrap(), "machine-a");
+        let id = |tail: &str| JobId::parse(&format!("sd-01JTESTTESTTESTTESTTESTTE{tail}")).unwrap();
+        let (small, huge) = (id("A"), id("B"));
+        for id in [&small, &huge] {
+            std::fs::create_dir_all(state_root.job_dir(id)).unwrap();
+        }
+        std::fs::write(format!("{}/meta.json", state_root.job_dir(&small)), "{}").unwrap();
+        // Sparse: 64 MiB on paper, nothing on disk.
+        std::fs::File::create(format!("{}/meta.json", state_root.job_dir(&huge)))
+            .unwrap()
+            .set_len(64 << 20)
+            .unwrap();
+        let shim = root.join("shim");
+
+        let ids = [huge.clone()];
+        let (out, encodes) = run_meta_batch_counting_encodes(&state_root, &ids, &shim);
+        assert_eq!(
+            parse_meta_batch(&out, &ids).unwrap(),
+            vec![MetaRecord::Large]
+        );
+        assert_eq!(
+            encodes, 0,
+            "an oversized record was encoded before its check"
+        );
+
+        let ids = [small.clone(), huge.clone()];
+        let (out, encodes) = run_meta_batch_counting_encodes(&state_root, &ids, &shim);
+        assert_eq!(
+            parse_meta_batch(&out, &ids).unwrap(),
+            vec![MetaRecord::Present("{}".to_owned()), MetaRecord::Large]
+        );
+        assert_eq!(encodes, 1, "only the small record is encoded");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A record that grows between its size check and its encoding is read
+    /// only as far as its measured size allows: past that it is `large`, and
+    /// never a truncated copy passed off as the record.
+    #[cfg(unix)]
+    #[test]
+    fn meta_batch_read_script_answers_a_record_that_grew_after_its_size_check() {
+        let root = std::env::temp_dir().join(format!("spacedeck-meta-grew-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state_root = StateRoot::under(root.to_str().unwrap(), "machine-a");
+        let id = |tail: &str| JobId::parse(&format!("sd-01JTESTTESTTESTTESTTESTTE{tail}")).unwrap();
+        let (padded, grown) = (id("A"), id("B"));
+        for id in [&padded, &grown] {
+            std::fs::create_dir_all(state_root.job_dir(id)).unwrap();
+        }
+        // Both measured at 4 bytes, whose 8 encoded characters carry up to 6.
+        std::fs::write(
+            format!("{}/meta.json", state_root.job_dir(&padded)),
+            "[1,2]",
+        )
+        .unwrap();
+        std::fs::write(
+            format!("{}/meta.json", state_root.job_dir(&grown)),
+            "x".repeat(100),
+        )
+        .unwrap();
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        crate::test_exec::install_executable(
+            bin.join("wc"),
+            "#!/bin/sh\ncat >/dev/null\nprintf '4\\n'\n",
+        );
+        let path = std::env::var("PATH").unwrap_or_default();
+        let ids = [padded, grown];
+        let output = std::process::Command::new("sh")
+            .args(["-c", &meta_batch_read_script(&state_root, &ids)])
+            .env("PATH", format!("{}:{path}", bin.display()))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            parse_meta_batch(&String::from_utf8(output.stdout).unwrap(), &ids).unwrap(),
+            vec![MetaRecord::Present("[1,2]".to_owned()), MetaRecord::Large]
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The whole answer, frames and envelope, stays within
+    /// [`META_BATCH_BUDGET_BYTES`]: a record is carried when its frame fits
+    /// in what is left and left for the next exec when it does not, and one
+    /// that cannot fit even alone is `large`.
+    #[cfg(unix)]
+    #[test]
+    fn meta_batch_read_script_never_exceeds_its_budget() {
+        let root =
+            std::env::temp_dir().join(format!("spacedeck-meta-budget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state_root = StateRoot::under(root.to_str().unwrap(), "machine-a");
+        let id = |tail: &str| JobId::parse(&format!("sd-01JTESTTESTTESTTESTTESTTE{tail}")).unwrap();
+        let (first, second) = (id("A"), id("B"));
+        for id in [&first, &second] {
+            std::fs::create_dir_all(state_root.job_dir(id)).unwrap();
+        }
+        let write = |id: &JobId, raw: usize| {
+            std::fs::write(
+                format!("{}/meta.json", state_root.job_dir(id)),
+                vec![b'z'; raw],
+            )
+            .unwrap();
+        };
+        let run = |ids: &[JobId]| {
+            let output = std::process::Command::new("sh")
+                .args(["-c", &meta_batch_read_script(&state_root, ids)])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(
+                output.stdout.len() <= META_BATCH_BUDGET_BYTES,
+                "{} bytes over a {META_BATCH_BUDGET_BYTES}-byte budget",
+                output.stdout.len()
+            );
+            (
+                output.stdout.len(),
+                parse_meta_batch(&String::from_utf8(output.stdout).unwrap(), ids).unwrap(),
+            )
+        };
+        // The largest raw size whose frame fits in `room` bytes; one byte more
+        // adds four encoded bytes and does not fit.
+        let largest_fitting = |id: &JobId, room: usize| {
+            let overhead = present_frame_len(id, 0);
+            (room - overhead) / 4 * 3
+        };
+
+        // One record alone: present up to the last byte of the budget, then
+        // large.
+        let alone = [first.clone()];
+        let raw = largest_fitting(&first, META_BATCH_BUDGET_BYTES - batch_envelope_len(1));
+        write(&first, raw);
+        let (len, records) = run(&alone);
+        assert!(matches!(records[..], [MetaRecord::Present(_)]), "{len}");
+        assert_eq!(len, batch_envelope_len(1) + present_frame_len(&first, raw));
+        write(&first, raw + 1);
+        assert_eq!(run(&alone).1, vec![MetaRecord::Large]);
+
+        // Two records: the second is carried while its frame fits in what the
+        // first left, and stopped before when it does not.
+        let pair = [first.clone(), second.clone()];
+        let first_raw = 900 * 1024;
+        write(&first, first_raw);
+        let left =
+            META_BATCH_BUDGET_BYTES - batch_envelope_len(2) - present_frame_len(&first, first_raw);
+        let raw = largest_fitting(&second, left);
+        write(&second, raw);
+        let (len, records) = run(&pair);
+        assert_eq!(records.len(), 2, "a frame that fits was left out");
+        assert!(len > META_BATCH_BUDGET_BYTES - 4, "{len}");
+        write(&second, raw + 1);
+        let (_, records) = run(&pair);
+        assert_eq!(records.len(), 1, "a frame that does not fit was carried");
+        let (_, rest) = run(std::slice::from_ref(&second));
+        assert!(matches!(rest[..], [MetaRecord::Present(_)]), "{rest:?}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Answers the probe, then replays one fixed outcome for every request.
+    struct FixedMetaTransport {
+        calls: std::sync::atomic::AtomicUsize,
+        answer: crate::transport::ExecOutcome,
+    }
+
+    impl Transport for FixedMetaTransport {
+        fn exec<'a>(
+            &'a self,
+            _host: &'a Host,
+            _command: &'a str,
+            _stdin: Option<&'a [u8]>,
+        ) -> crate::transport::BoxFuture<'a, Result<crate::transport::ExecOutcome, TransportError>>
+        {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let outcome = if call == 0 {
+                follow_probe()
+            } else {
+                self.answer.clone()
+            };
+            Box::pin(async move { Ok(outcome) })
+        }
+    }
+
+    /// An empty answer is not an affirmative absence. A read that failed
+    /// (`cat` on a record it may not open exits 1 having written nothing), a
+    /// decoder that produced no script (`eval ""` exits 0 having done nothing)
+    /// and a channel that dropped all leave stdout empty; only the target
+    /// saying the record is not there may become `NoSuchJob`, because callers
+    /// skip, forget or stop reclaiming a job on that answer.
+    #[tokio::test]
+    async fn an_empty_meta_answer_is_not_a_missing_job() {
+        let id = JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap();
+        for (exit, stderr) in [
+            (Some(1), "cat: meta.json: Permission denied"),
+            (Some(0), ""),
+            (None, ""),
+        ] {
+            let transport = FixedMetaTransport {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                answer: crate::transport::ExecOutcome {
+                    exit,
+                    stdout: String::new(),
+                    stderr: stderr.to_owned(),
+                    truncated: false,
+                },
+            };
+            let client = JobClient::new(&transport);
+            let error = client.meta(&follow_host(), &id).await.unwrap_err();
+            assert!(
+                !matches!(error, JobClientError::NoSuchJob { .. }),
+                "exit {exit:?} with empty stdout became `NoSuchJob`"
+            );
+            let reclaim = client.reclaim_lost(&follow_host(), &id).await;
+            assert!(
+                reclaim.is_err(),
+                "exit {exit:?} with empty stdout became a successful reclaim: {reclaim:?}"
+            );
+        }
+    }
+
+    /// Absence is the exit status and the stderr marker together. The marker
+    /// on stdout with exit 0 is what `cat` of a record holding that line
+    /// prints, and a bare exit 72 is not the read script speaking; neither
+    /// may become `NoSuchJob`. Login-shell noise ahead of the marker does not
+    /// hide a real absence.
+    #[tokio::test]
+    async fn meta_absence_is_out_of_band_and_needs_both_halves() {
+        let id = JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap();
+        let read = |exit: i32, stdout: String, stderr: String| {
+            let transport = FixedMetaTransport {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                answer: crate::transport::ExecOutcome {
+                    exit: Some(exit),
+                    stdout,
+                    stderr,
+                    truncated: false,
+                },
+            };
+            let id = id.clone();
+            async move { JobClient::new(&transport).meta(&follow_host(), &id).await }
+        };
+
+        let in_band = read(0, format!("{META_ABSENT_MARKER}\n"), String::new()).await;
+        assert!(
+            matches!(in_band, Err(JobClientError::CorruptMetadata { .. })),
+            "a record reading as the marker became {in_band:?}"
+        );
+        let bare = read(META_ABSENT_EXIT, String::new(), String::new()).await;
+        assert!(
+            matches!(bare, Err(JobClientError::RemoteFailed { exit: 72, .. })),
+            "an exit 72 without the marker became {bare:?}"
+        );
+        let absent = read(
+            META_ABSENT_EXIT,
+            String::new(),
+            format!("stty: not a tty\n{META_ABSENT_MARKER}\n"),
+        )
+        .await;
+        assert!(
+            matches!(absent, Err(JobClientError::NoSuchJob { .. })),
+            "a reported absence became {absent:?}"
+        );
     }
 
     fn follow_probe() -> crate::transport::ExecOutcome {

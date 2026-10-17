@@ -228,7 +228,7 @@ fn state_check_for(stores: &LocalStores) -> Check {
             "no state directory: $HOME and $XDG_STATE_HOME are both unset",
         );
     };
-    let writable = crate::statedir::create_private_dir(&dir).is_ok();
+    let writable = crate::statedir::create_private_dir(&dir).is_ok() && can_write_into(&dir);
     let mut detail = dir.display().to_string();
     if !writable {
         detail.push_str(": cannot be created or written");
@@ -249,6 +249,45 @@ fn state_check_for(stores: &LocalStores) -> Check {
     } else {
         Check::fail("state", detail)
     }
+}
+
+/// Whether a file can be created in, and removed from, `dir`.
+///
+/// Creating a directory that already exists succeeds whatever its mode, so
+/// `create_private_dir` alone would call a read-only state directory
+/// writable. The probe is one uniquely named owner-only file, created with
+/// `create_new` so it can never clobber or follow an existing name, and
+/// removed again; the directory is writable only if both steps succeed. A
+/// name that happens to exist is retried a bounded number of times.
+fn can_write_into(dir: &std::path::Path) -> bool {
+    /// So two probes in one process cannot pick the same name.
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    const ATTEMPTS: usize = 4;
+
+    for _ in 0..ATTEMPTS {
+        let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let probe = dir.join(format!(
+            ".spacedeck-doctor-probe.{}.{unique}",
+            std::process::id()
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+
+            options.mode(0o600);
+        }
+        match options.open(&probe) {
+            Ok(file) => {
+                drop(file);
+                return std::fs::remove_file(&probe).is_ok();
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 /// The trail, the counter, the ring, the ledger, the plans.
@@ -852,6 +891,43 @@ mod tests {
         assert_eq!(check.verdict, Verdict::Warn);
         assert_eq!(check.detail, "connection refused");
         assert_eq!(check.name, "host nova");
+    }
+
+    /// An existing directory the process cannot write into is not a usable
+    /// state directory, even though "creating" it succeeds.
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_read_only_state_directory_is_not_writable() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if rustix::process::geteuid().is_root() {
+            eprintln!(
+                "skipped: running as root, which writes through mode 0500, so a read-only \
+                 directory cannot be observed"
+            );
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("spacedeck-doctor-readonly-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let stores = LocalStores {
+            plans: Some(crate::plan::PlanStore::at(&dir)),
+            ..LocalStores::default()
+        };
+        let check = super::state_check_for(&stores);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(check.verdict, Verdict::Fail, "{check:?}");
+        assert!(
+            check.detail.contains("cannot be created or written"),
+            "{check:?}"
+        );
+        // The probe leaves nothing behind in a directory it could write.
+        let check = super::state_check_for(&stores);
+        assert_eq!(check.verdict, Verdict::Ok, "{check:?}");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

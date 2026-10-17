@@ -7,7 +7,7 @@ use crate::answers;
 use crate::requests::{
     ConfigCheckArgs, CopyArgs, DoctorArgs, FetchArgs, FreeSlotsArgs, GpusIdleArgs, HistoryArgs,
     JobCancelArgs, JobStatusArgs, LedgerArgs, LedgerBy, ListSessionsArgs, NoArgs, PeekBackend,
-    PeekSessionArgs, PlansRevokeArgs, ResumeArgs, SubmitArgs, SyncArgs, WakeArgs,
+    PeekSessionArgs, PlansRevokeArgs, ReplayArgs, ResumeArgs, SubmitArgs, SyncArgs, WakeArgs,
 };
 use crate::state::{FaceError, Spacedeck};
 use serde_json::{Value, json};
@@ -92,6 +92,25 @@ struct MatrixResumeExecution<'a, 'client> {
     expression: &'a str,
     names: Vec<String>,
     resume_options: schedule::SubmitOptions,
+}
+
+struct ReplayRunRequest<'a> {
+    args: &'a ReplayArgs,
+    entry: &'a AuditEntry,
+    expression: &'a str,
+    command: &'a [String],
+    cwd: Option<String>,
+    env: &'a [String],
+    script: Option<std::path::PathBuf>,
+}
+
+struct PreparedReplayRun {
+    hosts: Vec<spacedeck::Host>,
+    names: Vec<String>,
+    script_argv: Vec<String>,
+    script_body: Option<String>,
+    rendered: spacedeck::render::Script,
+    options: spacedeck::exec::RunOptions,
 }
 
 impl Spacedeck {
@@ -377,11 +396,14 @@ impl Spacedeck {
         // The sweep is the core's, fanned out there: asked one at a time, an
         // unreachable host put its whole `connect_timeout` in series with the
         // rest. What is left here is the filter this face offers and the
-        // envelope it answers in.
+        // envelope it answers in. Each host is bounded by the read-sweep
+        // deadline, so a wedged multiplexer is one unreachable host rather than
+        // a request that never answers.
         let sweep = spacedeck::ops::sessions(
             &client,
             &hosts,
             self.config().defaults.max_concurrent.max(1),
+            self.config().defaults.telemetry_timeout,
         )
         .await;
 
@@ -458,6 +480,7 @@ impl Spacedeck {
             &args.session,
             hint,
             args.lines.unwrap_or(spacedeck::ops::DEFAULT_PEEK_LINES),
+            self.config().defaults.telemetry_timeout,
         )
         .await
         .map_err(fleet_error)?;
@@ -496,7 +519,7 @@ impl Spacedeck {
         // returned them unsorted, where the CLI sorted by id. The retention
         // sweep travels with the listing, which is how an agent-only
         // operator collects finished job directories at all.
-        let listing = spacedeck::listing::list_jobs_with_run_authority(
+        let listing = spacedeck::listing::list_jobs_within(
             &client,
             &hosts,
             spacedeck::launch::PollScope::Active,
@@ -504,6 +527,7 @@ impl Spacedeck {
             spacedeck::listing::Retention::Days(self.config().defaults.job_retention_days),
             self.config().token_authority.as_ref(),
             self.inventory().hosts(),
+            self.config().defaults.telemetry_timeout,
         )
         .await;
         let active = listing
@@ -540,41 +564,36 @@ impl Spacedeck {
         // The MCP spec asks for this and for "the supervision state" beside it. Ranks
         // are matched on the gang id the launch recorded, falling back to
         // the manifest name for a gang launched before that was written.
-        let mut pending = Vec::with_capacity(hosts.len());
+        //
+        // Each host's poll and its ranks' metadata reads share one
+        // `telemetry_timeout`, so a host that stalls after the handshake is
+        // one unreachable host rather than a request held forever. A host
+        // past its deadline contributes no ranks: a partial rank list would
+        // read as the gang's whole share on it.
+        let deadline = self.config().defaults.telemetry_timeout;
+        let concurrency = self.config().defaults.max_concurrent.max(1);
+        let gang_label = spacedeck::job::poll_label(gang_id);
+        // Pushed in a loop, not mapped through a closure: a closure-built
+        // future is not provably `Send` for every lifetime the served tool
+        // router needs.
+        let mut reads = Vec::with_capacity(hosts.len());
         for host in hosts {
-            pending.push(client.poll_scoped(host, &[], spacedeck::launch::PollScope::All));
+            reads.push(spacedeck::transport::within(
+                &host.name,
+                deadline,
+                gang_ranks_on(client, host, gang_label.as_deref()),
+            ));
         }
-        let polled =
-            spacedeck::fanout::buffered(pending, self.config().defaults.max_concurrent.max(1))
-                .await;
+        let read = spacedeck::fanout::buffered(reads, concurrency).await;
 
         let mut ranks = Vec::new();
         let mut unreachable_hosts = Vec::new();
-        let gang_label = spacedeck::job::poll_label(gang_id);
-        for (host, result) in hosts.iter().zip(polled) {
+        for (host, result) in hosts.iter().zip(read) {
             // Counted, not skipped: a rank list with the down host's ranks
             // silently missing read as the whole gang.
-            let Ok(report) = result else {
-                unreachable_hosts.push(host.name.clone());
-                continue;
-            };
-            for observation in &report.jobs {
-                let matches = gang_label.as_deref().is_some_and(|gang| {
-                    observation.gang.as_deref() == Some(gang)
-                        || observation.manifest.as_deref() == Some(gang)
-                });
-                if !matches {
-                    continue;
-                }
-                let meta = client.meta(host, &observation.id).await.ok();
-                ranks.push(answers::RankRow {
-                    host: host.name.clone(),
-                    job_id: observation.id.clone(),
-                    rank: meta.as_ref().and_then(|m| m.rank),
-                    tag: observation.tag.clone(),
-                    status: observation.reconcile(&report.boot_id).to_string(),
-                    liveness_error: observation.liveness_error.clone(),
-                });
+            match result {
+                Ok(host_ranks) => ranks.extend(host_ranks),
+                Err(_) => unreachable_hosts.push(host.name.clone()),
             }
         }
         ranks.sort_by_key(|r| r.rank);
@@ -605,13 +624,40 @@ impl Spacedeck {
         // complete while the only host running the manifest was down.
         // Still an answer, not a refusal — this is a listing, and
         // the jobs that were read are worth having.
-        let read = client
-            .jobs_of_manifest_counted(
-                hosts,
-                manifest_id,
-                self.config().defaults.max_concurrent.max(1),
-            )
-            .await;
+        //
+        // Each host is read under its own `telemetry_timeout`. The core read
+        // is fleet-wide with no deadline, so it is asked one host at a time
+        // and the hosts are fanned out here: a host that stalls is named
+        // unreachable (`ReadTimedOut`) and every other host's jobs survive.
+        // Its read is a poll plus metadata reads, so abandoning it is safe.
+        let deadline = self.config().defaults.telemetry_timeout;
+        let concurrency = self.config().defaults.max_concurrent.max(1);
+        let mut reads = Vec::with_capacity(hosts.len());
+        for host in hosts {
+            reads.push(spacedeck::transport::within(
+                &host.name,
+                deadline,
+                manifest_jobs_on(client, host, manifest_id),
+            ));
+        }
+        let mut read = spacedeck::jobs::ManifestJobs::default();
+        // `buffered` keeps the hosts' order, which `jobs` promises.
+        let results = spacedeck::fanout::buffered(reads, concurrency).await;
+        for (host, result) in hosts.iter().zip(results) {
+            match result {
+                Ok(one) => {
+                    read.jobs.extend(one.jobs);
+                    read.unreachable.extend(one.unreachable);
+                    read.unreadable.extend(one.unreadable);
+                    read.liveness_errors.extend(one.liveness_errors);
+                }
+                Err(error) => read.unreachable.push((host.name.clone(), error)),
+            }
+        }
+        // The order the fleet-wide read sorts these into.
+        read.unreachable.sort_by(|a, b| a.0.cmp(&b.0));
+        read.unreadable
+            .sort_by(|a, b| (&a.host, &a.job_id).cmp(&(&b.host, &b.job_id)));
         let unreachable_hosts = read.unreachable_hosts();
         Ok(answers::JobStatus::Manifest(answers::ManifestStatus {
             schema: answers::schema(),
@@ -787,8 +833,10 @@ impl Spacedeck {
     /// Every target needs a `mac` in the inventory, and a set containing one
     /// without is refused whole rather than half done. The packet is UDP to
     /// the broadcast address and is harmless where it cannot reach, so the
-    /// local send is always attempted; `via` names peers to send it from as
-    /// well, for a fleet this machine has no broadcast route to.
+    /// local send is attempted whenever the wake goes ahead; `via` names peers
+    /// to send it from as well, for a fleet this machine has no broadcast
+    /// route to. Each relay is checked first, within the connect timeout, and
+    /// the first unusable one refuses the wake with nothing sent.
     pub(crate) async fn wake_operation(
         &self,
         args: WakeArgs,
@@ -838,16 +886,27 @@ impl Spacedeck {
             return Ok(answers::Gated::Plan(plan));
         }
 
-        let local = spacedeck::wake::send_locally(&packets);
-        let relayed = match &args.via {
-            Some(_via) => {
-                spacedeck::wake::through_relays(self.transport(), &relays, &packets, &relay_options)
+        // Every relay is asked what it can run before anything is sent, the
+        // local broadcast included: an unusable relay sends nothing at all.
+        let checked = match &args.via {
+            Some(_via) => Some(
+                spacedeck::wake::check_relays(self.transport(), &relays, &relay_options)
                     .await
-                    .map_err(|e| FaceError::refused_with_data(e.to_string(), None))?
-            }
-            None => Vec::new(),
+                    .map_err(|e| FaceError::refused_with_data(e.to_string(), None))?,
+            ),
+            None => None,
+        };
+        let local = spacedeck::wake::send_locally(&packets);
+        let relayed = match &checked {
+            Some(checked) => checked
+                .send(self.transport(), &packets, &relay_options)
+                .await
+                .map_err(|e| FaceError::refused_with_data(e.to_string(), None)),
+            None => Ok(Vec::new()),
         };
 
+        // Packets have left this machine whatever the relays did, so the
+        // trail records the wake before a relay failure is reported.
         self.record(
             &AuditEntry::new(self.face(), "wake")
                 .on(&args.hosts)
@@ -858,6 +917,7 @@ impl Spacedeck {
                         .flat_map(|v| ["--via".to_owned(), v.clone()]),
                 ),
         );
+        let relayed = relayed?;
         let relayed_summary = Summary::of(&relayed);
         Ok(answers::Gated::Done(answers::Wake {
             schema: answers::schema(),
@@ -1205,6 +1265,8 @@ impl Spacedeck {
     ) -> Result<answers::Gated<answers::Submit>, FaceError> {
         let drain_all = submit_options.drain_to_completion;
         let client = self.job_client();
+        let warnings = DrainWarnings::default();
+        let warn = |message: &str| warnings.report(message);
         let submitted = schedule::submit_prepared_with_run_authority(
             &client,
             prepared,
@@ -1213,7 +1275,8 @@ impl Spacedeck {
             self.inventory().hosts(),
             &schedule::Recorder::for_manifest(&prepared.manifest().manifest.name)
                 .with_ledger(self.ledger_store().cloned())
-                .with_job_done(self.config().hooks.job_done.clone()),
+                .with_job_done(self.config().hooks.job_done.clone())
+                .reporting_to(&warn),
         )
         .await
         .map_err(submit_error)?;
@@ -1300,7 +1363,7 @@ impl Spacedeck {
                 finished,
                 running,
                 unplaced,
-                note,
+                note: warnings.onto_note(note),
             },
         ))))
     }
@@ -1352,7 +1415,7 @@ impl Spacedeck {
         let actor = if args.all_actors.unwrap_or(false) {
             String::new()
         } else {
-            std::env::var("USER").unwrap_or_default()
+            spacedeck::audit::current_actor()
         };
         let action = args.action;
         let host = args.host;
@@ -1686,6 +1749,8 @@ impl Spacedeck {
         let inner = &found.inner;
         // Placed, not drained: an agent's call returns, and the queue is
         // picked up by the next `resume`.
+        let warnings = DrainWarnings::default();
+        let warn = |message: &str| warnings.report(message);
         let drained = schedule::resume_coordinated_manifest(
             client,
             &found,
@@ -1694,7 +1759,8 @@ impl Spacedeck {
             self.inventory().hosts(),
             &schedule::Recorder::for_manifest(&inner.manifest.manifest.name)
                 .with_ledger(self.ledger_store().cloned())
-                .with_job_done(self.config().hooks.job_done.clone()),
+                .with_job_done(self.config().hooks.job_done.clone())
+                .reporting_to(&warn),
         )
         .await
         .map_err(coordinated_resume_error)?;
@@ -1732,7 +1798,9 @@ impl Spacedeck {
                 remaining: inner.remaining.len(),
                 running: running_jobs(&report.running),
                 unplaced: unplaced_jobs(&report.unplaced),
-                note: "what fitted now was placed; call resume again for the rest".to_owned(),
+                note: warnings.onto_note(
+                    "what fitted now was placed; call resume again for the rest".to_owned(),
+                ),
                 unread_excluded: inner.unread_excluded.clone(),
                 liveness_errors: resume_liveness_errors(&inner.liveness_errors),
             }),
@@ -2333,6 +2401,363 @@ impl Spacedeck {
             results,
         }))
     }
+
+    /// Run an earlier record again, exactly as it ran.
+    ///
+    /// The record is the plan: its host set, its command or script path, its
+    /// working directory and its environment. Only `run` and `submit` records
+    /// replay, and a `run` whose script arrived as a body over a face that
+    /// does not keep bodies is refused by name rather than replayed as
+    /// something else.
+    pub(crate) async fn replay_operation(
+        &self,
+        args: ReplayArgs,
+    ) -> Result<answers::Gated<answers::Replay>, FaceError> {
+        let log = self
+            .audit_log()
+            .ok_or_else(|| {
+                FaceError::refused(
+                    "this server keeps no audit log, so there is no record to replay",
+                )
+            })?
+            .clone();
+        // Every actor's records: a server is driven by agents that do not
+        // share the operator's user name, and a record made through this face
+        // must be replayable through it.
+        let record_id = args.record_id.clone();
+        let entry = self
+            .run_blocking(move || spacedeck::audit::find_record(&log, &record_id, ""))
+            .await
+            .map_err(FaceError::internal)?
+            .map_err(|error| replay_lookup_error(&error))?;
+        let replay = spacedeck::audit::replay_of(&entry).map_err(FaceError::refused)?;
+
+        match replay {
+            spacedeck::audit::Replay::Run {
+                on,
+                argv,
+                cwd,
+                env,
+                script,
+            } => {
+                let expression = args.hosts.clone().unwrap_or(on);
+                let answer = self
+                    .replay_run(ReplayRunRequest {
+                        args: &args,
+                        entry: &entry,
+                        expression: &expression,
+                        command: &argv,
+                        cwd,
+                        env: &env,
+                        script,
+                    })
+                    .await?;
+                Ok(match answer {
+                    answers::Gated::Plan(plan) => answers::Gated::Plan(plan),
+                    answers::Gated::Done(run) => answers::Gated::Done(answers::Replay::Run(run)),
+                })
+            }
+            spacedeck::audit::Replay::Submit {
+                on,
+                manifest,
+                digest,
+            } => {
+                let token = args.idempotency_token.clone().ok_or_else(|| {
+                    FaceError::refused(format!(
+                        "record {} is a submit, and replaying it needs an \
+                             `idempotency_token`: without one a retry after a timeout places the \
+                             work twice",
+                        entry.id
+                    ))
+                })?;
+                let manifest_path = manifest.clone();
+                let text = self
+                    .run_blocking(move || {
+                        spacedeck::statedir::read_to_string_bounded(
+                            &manifest_path,
+                            spacedeck::statedir::MAX_STATE_READ_BYTES,
+                        )
+                    })
+                    .await
+                    .map_err(FaceError::internal)?
+                    .map_err(|error| {
+                        FaceError::refused(format!(
+                            "could not read {}: {error}",
+                            manifest.display()
+                        ))
+                    })?;
+                if spacedeck::token::digest(&text) != digest {
+                    return Err(FaceError::refused(format!(
+                        "{} has changed since record {} submitted it; submit it afresh \
+                             rather than replaying a record of a different file",
+                        manifest.display(),
+                        entry.id
+                    )));
+                }
+                let answer = self
+                    .submit_operation(SubmitArgs {
+                        manifest: text,
+                        drain: Some(false),
+                        idempotency_token: token,
+                        run_id: args.run_id.clone(),
+                        hosts: args.hosts.clone().or(on),
+                        plan: args.plan,
+                        plan_token: args.plan_token.clone(),
+                    })
+                    .await?;
+                Ok(match answer {
+                    answers::Gated::Plan(plan) => answers::Gated::Plan(plan),
+                    answers::Gated::Done(submitted) => {
+                        answers::Gated::Done(answers::Replay::Submit(Box::new(submitted)))
+                    }
+                })
+            }
+        }
+    }
+
+    async fn prepare_replay_run(
+        &self,
+        request: &ReplayRunRequest<'_>,
+    ) -> Result<PreparedReplayRun, FaceError> {
+        let hosts = self.exec_hosts(request.expression)?;
+        let names: Vec<String> = hosts.iter().map(|h| h.name.clone()).collect();
+        let script_argv;
+        let mut script_body = None;
+        let mut rendered = if let Some(path) = &request.script {
+            let display = path.display().to_string();
+            let read_path = path.clone();
+            let body = self
+                .run_blocking(move || {
+                    spacedeck::statedir::read_to_string_bounded(
+                        &read_path,
+                        spacedeck::statedir::MAX_STATE_READ_BYTES,
+                    )
+                })
+                .await
+                .map_err(FaceError::internal)?
+                .map_err(|error| {
+                    FaceError::refused(format!("could not read {display}: {error}"))
+                })?;
+            script_body = Some(body.clone());
+            script_argv = vec!["--script".to_owned(), display];
+            spacedeck::render::Script::from_body(body)
+        } else {
+            script_argv = request.command.to_vec();
+            spacedeck::render::Script::new(request.command.to_vec())
+        };
+        if let Some(cwd) = &request.cwd {
+            rendered = rendered.with_cwd(cwd);
+        }
+        // The record names the variables it carried, not their values: a
+        // secret travels on stdin and is never written to the trail.
+        // So a replay lifts them from *this* process's environment, and a name
+        // that is not set here is refused rather than sent empty — the failure
+        // a silently absent credential produces is minutes away from its cause.
+        let missing = spacedeck::env::missing(request.env);
+        if !missing.is_empty() {
+            return Err(FaceError::refused(format!(
+                "record {} carried {}, which {} not set for this server, so a replay would \
+                     run without {}",
+                request.entry.id,
+                missing.join(", "),
+                if missing.len() == 1 { "is" } else { "are" },
+                if missing.len() == 1 { "it" } else { "them" }
+            )));
+        }
+        for (name, value) in spacedeck::env::lift(request.env) {
+            rendered = rendered.with_secret_env(name, value);
+        }
+        let options = spacedeck::exec::RunOptions::for_commands(&self.config().defaults);
+        Ok(PreparedReplayRun {
+            hosts,
+            names,
+            script_argv,
+            script_body,
+            rendered,
+            options,
+        })
+    }
+
+    /// The `run` half of a replay: the gate, the run, and a record that says
+    /// which record it came from.
+    ///
+    /// Not `run`'s own body, because a replay carries a working directory and
+    /// an environment that a `run` call over this face cannot: they came from
+    /// wherever the original ran, and dropping them would replay something
+    /// else.
+    async fn replay_run(
+        &self,
+        request: ReplayRunRequest<'_>,
+    ) -> Result<answers::Gated<answers::ReplayRun>, FaceError> {
+        let PreparedReplayRun {
+            hosts,
+            names,
+            script_argv,
+            script_body,
+            rendered,
+            options,
+        } = self.prepare_replay_run(&request).await?;
+        let summary = format!(
+            "replay {} on {} host(s): {}",
+            request.entry.id,
+            names.len(),
+            names.join(", ")
+        );
+        if let Some(plan) = self.gate_with_plan(
+            &crate::state::Gate {
+                face: self.face(),
+                action: "replay",
+                token: request.args.plan_token.as_deref(),
+                summary: &summary,
+                on: request.expression,
+                argv: script_argv.clone(),
+                hosts: &names,
+                payload: json!({
+                    "record_id": request.entry.id,
+                    "hosts": request.expression,
+                    "argv": script_argv.clone(),
+                    "cwd": request.cwd.clone(),
+                    "env_names": request.env.to_vec(),
+                    "script": request.script.as_ref().map(|path| path.display().to_string()),
+                    "script_body": script_body,
+                    "timeout_secs": options.timeout.as_secs(),
+                    "max_concurrent": options.max_concurrent,
+                    "retries": options.retries,
+                    "retry_backoff_ms": options.retry_backoff.as_millis(),
+                    "aggregate_output_bytes": options.aggregate_output_bytes,
+                }),
+                plan_only: false,
+            },
+            request.args.plan.unwrap_or(false),
+        )? {
+            return Ok(answers::Gated::Plan(plan));
+        }
+
+        let wire = spacedeck::WireCommand::default();
+        let results = spacedeck::exec::run(self.transport(), &hosts, &rendered, &wire, &options)
+            .await
+            .map_err(|e| FaceError::internal(e.to_string()))?;
+        let summary_counts = Summary::of(&results);
+        self.record(
+            &AuditEntry::for_run(spacedeck::audit::RunRecord {
+                face: self.face(),
+                on: request.expression,
+                hosts: &names,
+                argv: &script_argv,
+                cwd: request.cwd.as_deref(),
+                env: request.env,
+                script: request
+                    .script
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+                    .as_deref(),
+                replay_of: Some(&request.entry.id),
+            })
+            .summary(summary_counts),
+        );
+        let folds = spacedeck::contract::fold_results(&results);
+        Ok(answers::Gated::Done(answers::ReplayRun {
+            schema: answers::schema(),
+            ok: summary_counts.failed == 0 && summary_counts.unreachable == 0,
+            replay_of: request.entry.id.clone(),
+            folded: folded(&results, folds),
+            summary: summary_counts,
+        }))
+    }
+}
+
+/// A replay whose record could not be picked, classified as the command line
+/// classifies it.
+///
+/// A missing record is `not_found`; an ambiguous prefix is
+/// `invalid_arguments`, because more of the id is the caller's fix; an
+/// unreadable log is `internal`. Classification never parses display text.
+pub(crate) fn replay_lookup_error(error: &spacedeck::audit::AuditLookupError) -> FaceError {
+    use spacedeck::audit::AuditLookupError;
+    let message = error.to_string();
+    let code = match error {
+        AuditLookupError::NotFound { .. } => spacedeck::contract::ErrorCode::NotFound,
+        AuditLookupError::Ambiguous { .. } => spacedeck::contract::ErrorCode::InvalidArguments,
+        AuditLookupError::Read { .. } => return FaceError::internal(message),
+    };
+    FaceError::coded(code, message)
+}
+
+/// The folded answers, as the answer type carries them.
+///
+/// `Fold` keeps the hosts as a list and renders them as a rangeset on demand;
+/// the answer carries the rendered form, because that is what a reader wants
+/// and what this face has always sent.
+///
+/// The core folds on output and exit code. Each of its folds is split again
+/// here by the class of the outcome: `status` and `retryable`, in
+/// first-seen order. Not by the error sentence: a transport error names its
+/// host ("could not reach a: ..."), so splitting on it gave every down host a
+/// row of its own and fifty down hosts fifty rows. The row carries the first
+/// host's `error`, and `errors` by host when the hosts' sentences differ, so
+/// no reason is lost. Status follows the exit code, so a core fold almost never
+/// splits; when it does, the shared text is cloned for the earlier splits and
+/// moved into the last, and for a fold that does not split nothing is cloned.
+pub(crate) fn folded(
+    results: &[spacedeck::contract::HostResult],
+    folds: Vec<spacedeck::contract::Fold>,
+) -> Vec<answers::Fold> {
+    let by_host: std::collections::HashMap<&str, &spacedeck::contract::HostResult> = results
+        .iter()
+        .map(|result| (result.host.as_str(), result))
+        .collect();
+    let mut rows = Vec::with_capacity(folds.len());
+    for fold in folds {
+        let mut splits: Vec<(&spacedeck::contract::HostResult, Vec<String>)> = Vec::new();
+        for host in &fold.hosts {
+            let Some(result) = by_host.get(host.as_str()).copied() else {
+                continue;
+            };
+            match splits.iter_mut().find(|(first, _)| {
+                first.status == result.status && first.retryable == result.retryable
+            }) {
+                Some((_, hosts)) => hosts.push(host.clone()),
+                None => splits.push((result, vec![host.clone()])),
+            }
+        }
+        let spacedeck::contract::Fold {
+            output,
+            stderr,
+            exit,
+            ..
+        } = fold;
+        let mut shared = Some((output, stderr));
+        let last = splits.len().saturating_sub(1);
+        for (index, (first, hosts)) in splits.into_iter().enumerate() {
+            let (stdout, stderr) = if index == last {
+                shared.take().unwrap_or_default()
+            } else {
+                shared.clone().unwrap_or_default()
+            };
+            let distinct = hosts
+                .iter()
+                .filter_map(|host| by_host.get(host.as_str()))
+                .any(|result| result.error != first.error);
+            let errors = distinct.then(|| {
+                hosts
+                    .iter()
+                    .filter_map(|host| by_host.get(host.as_str()))
+                    .filter_map(|result| Some((result.host.clone(), result.error.clone()?)))
+                    .collect()
+            });
+            rows.push(answers::Fold {
+                hosts: spacedeck::contract::fold_hosts(&hosts),
+                status: first.status,
+                exit,
+                stdout,
+                stderr,
+                error: first.error.clone(),
+                errors,
+                retryable: first.retryable,
+            });
+        }
+    }
+    rows
 }
 
 /// The `unreachable` refusal for a cancel that found nothing because some host
@@ -2834,10 +3259,178 @@ async fn cancel_targets(
     results
 }
 
+/// Where a served drain's non-fatal problems go: a failed ledger write or
+/// completion hook, or a lost job whose leases could not be reclaimed.
+///
+/// Dropping them would hide a slot that stays held. They go to the serving
+/// process's stderr beside its other operator diagnostics, and onto the
+/// answer's note so the client that asked — a browser cockpit, a remote TUI,
+/// an agent — hears too: the answers have no field for them.
+///
+/// Every warning reaches stderr; the note keeps the first
+/// [`DrainWarnings::MAX_ON_NOTE`] and counts the rest, since a failing ledger
+/// warns once per placed job and the answer would otherwise grow with the run.
+#[derive(Default)]
+struct DrainWarnings(std::sync::Mutex<(Vec<String>, usize)>);
+
+impl DrainWarnings {
+    /// What separates each warning on a note. The browser cockpit finds them
+    /// by this text: it is `spacedeck_tui::ops::NOTE_WARNING_SEPARATOR`.
+    const NOTE_SEPARATOR: &'static str = "; warning: ";
+
+    /// As `spacedeck_tui::ops::MAX_NOTE_WARNINGS`.
+    const MAX_ON_NOTE: usize = 8;
+
+    fn report(&self, message: &str) {
+        eprintln!("spacedeck: {message}");
+        let mut kept = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if kept.0.len() < Self::MAX_ON_NOTE {
+            kept.0.push(message.to_owned());
+        } else {
+            kept.1 += 1;
+        }
+    }
+
+    fn onto_note(&self, mut note: String) -> String {
+        use std::fmt::Write as _;
+        let (warnings, omitted) = std::mem::take(
+            &mut *self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for warning in warnings {
+            note.push_str(Self::NOTE_SEPARATOR);
+            note.push_str(&warning);
+        }
+        if omitted > 0 {
+            note.push_str(Self::NOTE_SEPARATOR);
+            let _ = write!(note, "{omitted} more not shown");
+        }
+        note
+    }
+}
+
+/// One host's ranks of a gang: a poll of every retained job, then the
+/// matching jobs' metadata for their rank, one read at a time.
+///
+/// One at a time because the caller already runs up to `max_concurrent`
+/// hosts at once, and that is the limit on in-flight SSH operations for the
+/// whole command: reading each host's ranks concurrently as well multiplied
+/// it, to 256 operations at the default 16. A rank whose metadata cannot be
+/// read keeps its row without a rank; only the poll failing fails the host.
+/// The caller bounds the whole read.
+async fn gang_ranks_on(
+    client: &spacedeck::jobs::JobClient<'_>,
+    host: &spacedeck::Host,
+    gang_label: Option<&str>,
+) -> Result<Vec<answers::RankRow>, spacedeck::jobs::JobClientError> {
+    let report = client
+        .poll_scoped(host, &[], spacedeck::launch::PollScope::All)
+        .await?;
+    let matching: Vec<_> = report
+        .jobs
+        .iter()
+        .filter(|observation| {
+            gang_label.is_some_and(|gang| {
+                observation.gang.as_deref() == Some(gang)
+                    || observation.manifest.as_deref() == Some(gang)
+            })
+        })
+        .collect();
+    let mut reads = Vec::with_capacity(matching.len());
+    for observation in &matching {
+        reads.push(client.meta(host, &observation.id));
+    }
+    let metas = spacedeck::fanout::buffered(reads, 1).await;
+    Ok(matching
+        .into_iter()
+        .zip(metas)
+        .map(|(observation, meta)| answers::RankRow {
+            host: host.name.clone(),
+            job_id: observation.id.clone(),
+            rank: meta.ok().and_then(|m| m.rank),
+            tag: observation.tag.clone(),
+            status: observation.reconcile(&report.boot_id).to_string(),
+            liveness_error: observation.liveness_error.clone(),
+        })
+        .collect())
+}
+
+/// One host's half of a manifest status: the core's counted read asked about
+/// this host alone, so the caller can bound it by the host's deadline.
+///
+/// Infallible in itself (the read reports its own failures in its answer);
+/// the `Result` is the shape `transport::within` adds its timeout to.
+async fn manifest_jobs_on(
+    client: &spacedeck::jobs::JobClient<'_>,
+    host: &spacedeck::Host,
+    manifest_id: &str,
+) -> Result<spacedeck::jobs::ManifestJobs, spacedeck::jobs::JobClientError> {
+    Ok(client
+        .jobs_of_manifest_counted(std::slice::from_ref(host), manifest_id, 1)
+        .await)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod coordinated_run_tests {
     use super::*;
+
+    #[test]
+    fn drain_warnings_ride_on_the_answer_note_once() {
+        use spacedeck::schedule::DrainObserver as _;
+
+        let warnings = DrainWarnings::default();
+        let warn = |message: &str| warnings.report(message);
+        let lost = schedule::JobOutcome {
+            index: 0,
+            id: spacedeck::job::JobId::mint(),
+            host: "edge".to_owned(),
+            tag: None,
+            status: spacedeck::job::JobStatus::Lost,
+            slots: 1,
+            placed_at_unix_ms: 0,
+        };
+        schedule::Recorder::for_manifest("reclaim")
+            .reporting_to(&warn)
+            .reclaim_failed(
+                &lost,
+                &spacedeck::jobs::JobClientError::Transport(
+                    spacedeck::transport::TransportError::ExecFailed {
+                        host: "edge".to_owned(),
+                        message: "injected reclaim failure".to_owned(),
+                    },
+                ),
+            );
+        let note = warnings.onto_note("placed".to_owned());
+        assert_eq!(
+            note,
+            format!(
+                "placed; warning: could not reclaim the leases of lost job {} on edge: \
+                 could not execute on edge: injected reclaim failure",
+                lost.id
+            )
+        );
+        assert_eq!(warnings.onto_note("again".to_owned()), "again");
+        // A ledger that fails once per job does not grow the answer with the run.
+        for index in 0..20 {
+            warnings.report(&format!("w{index}"));
+        }
+        let note = warnings.onto_note("placed".to_owned());
+        assert_eq!(
+            note.matches(DrainWarnings::NOTE_SEPARATOR).count(),
+            9,
+            "{note}"
+        );
+        assert!(
+            note.ends_with("; warning: w7; warning: 12 more not shown"),
+            "{note}"
+        );
+    }
 
     fn acknowledged_progress_error() -> spacedeck::jobs::JobClientError {
         spacedeck::jobs::JobClientError::AcknowledgedRunProgress {
@@ -3035,5 +3628,135 @@ mod coordinated_run_tests {
                 .contains("target worker.example acknowledged")
         );
         assert!(acknowledged.message.contains("reconcile before retrying"));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod filtered_job_status_deadline_tests {
+    use super::*;
+    use spacedeck::transport::{BoxFuture, ExecOutcome, LocalTransport, Transport, TransportError};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    /// Answers every host from this machine except `wedged`, whose exchanges
+    /// never finish: a host that accepted the connection and then stalled.
+    struct WedgedTransport {
+        local: LocalTransport,
+    }
+
+    impl Transport for WedgedTransport {
+        fn exec<'a>(
+            &'a self,
+            host: &'a spacedeck::Host,
+            command: &'a str,
+            stdin: Option<&'a [u8]>,
+        ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+            if host.name == "wedged" {
+                Box::pin(std::future::pending())
+            } else {
+                self.local.exec(host, command, stdin)
+            }
+        }
+    }
+
+    /// The filtered paths' deadline. Long enough that the answering host's
+    /// local poll finishes on a loaded machine, short against the guard.
+    const DEADLINE: Duration = Duration::from_secs(5);
+    /// How long a request may take before the test calls it held.
+    const GUARD: Duration = Duration::from_secs(60);
+    /// Scheduling allowance past the deadline on a loaded machine: a request
+    /// that answers later than this waited on something the deadline did not
+    /// bound.
+    const SLACK: Duration = Duration::from_secs(5);
+
+    fn deck(name: &str) -> (Spacedeck, std::path::PathBuf) {
+        let base = std::env::temp_dir().join(format!(
+            "spacedeck-job-status-deadline-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("near")).unwrap();
+        std::fs::create_dir_all(base.join("wedged")).unwrap();
+        let text = format!(
+            "[defaults]\nmax_concurrent = 4\ntelemetry_timeout = \"{}s\"\n\n\
+             [hosts.near]\naddr = \"near.example\"\nstate_root = {:?}\n\n\
+             [hosts.wedged]\naddr = \"wedged.example\"\nstate_root = {:?}\n",
+            DEADLINE.as_secs(),
+            base.join("near").to_string_lossy(),
+            base.join("wedged").to_string_lossy(),
+        );
+        let (config, inventory) = spacedeck::Inventory::from_toml(&text).unwrap();
+        let deck = Spacedeck::new_with_transport(
+            config,
+            inventory,
+            Arc::new(WedgedTransport {
+                local: LocalTransport::new(),
+            }),
+            spacedeck::plan::PlanStore::at(base.join("plans")),
+            None,
+            None,
+            None,
+        );
+        (deck, base)
+    }
+
+    async fn status(deck: &Spacedeck, args: JobStatusArgs) -> answers::JobStatus {
+        let started = Instant::now();
+        let answer = tokio::time::timeout(GUARD, deck.job_status_operation(args))
+            .await
+            .expect("a wedged host held the filtered job-status request past its deadline")
+            .expect("a filtered job status is an answer, not a refusal");
+        assert!(
+            started.elapsed() < DEADLINE + SLACK,
+            "answered after {:?}, past the {DEADLINE:?} deadline",
+            started.elapsed()
+        );
+        answer
+    }
+
+    #[tokio::test]
+    async fn gang_status_names_a_wedged_host_within_the_deadline() {
+        let (deck, base) = deck("gang");
+        let answer = status(
+            &deck,
+            JobStatusArgs {
+                job_id: None,
+                manifest_id: None,
+                gang_id: Some("trainers".to_owned()),
+                hosts: None,
+            },
+        )
+        .await;
+        let answers::JobStatus::Gang(gang) = answer else {
+            panic!("a gang id answers a gang status");
+        };
+        assert_eq!(gang.unreachable_hosts, vec!["wedged".to_owned()]);
+        assert_eq!(gang.unreachable, 1);
+        assert!(gang.ranks.is_empty());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn manifest_status_names_a_wedged_host_within_the_deadline() {
+        let (deck, base) = deck("manifest");
+        let answer = status(
+            &deck,
+            JobStatusArgs {
+                job_id: None,
+                manifest_id: Some("sweep".to_owned()),
+                gang_id: None,
+                hosts: None,
+            },
+        )
+        .await;
+        let answers::JobStatus::Manifest(manifest) = answer else {
+            panic!("a manifest id answers a manifest status");
+        };
+        assert_eq!(manifest.unreachable_hosts, vec!["wedged".to_owned()]);
+        assert_eq!(manifest.unreachable, 1);
+        assert!(manifest.jobs.is_empty());
+        assert_eq!(manifest.unreadable, 0);
+        let _ = std::fs::remove_dir_all(base);
     }
 }

@@ -420,49 +420,68 @@ impl PruneReport {
 /// and a record whose bytes changed is a record whose signature — or whose
 /// reader on a newer release — no longer sees what was written.
 ///
+/// The file is streamed rather than read whole, so a prune is not bound by
+/// [`MAX_STATE_READ_BYTES`]: it is the documented way back for a trail that
+/// grew past the read budget, and refusing it at that budget left an operator
+/// with nothing but a hand edit. Kept lines are staged in a private sibling
+/// file and published by rename; only one line is held at a time, and a line
+/// longer than the read budget is refused.
+///
 /// `dry_run` reads and counts and writes nothing, which is what a verb that
 /// deletes a trail owes its operator before it does it.
 ///
 /// # Errors
 ///
-/// The read or the replacement. A file that does not exist is an empty
-/// report rather than an error: nothing to prune is not a failure.
+/// The read or the replacement, invalid UTF-8, or an over-long line. A file
+/// that does not exist is an empty report rather than an error: nothing to
+/// prune is not a failure.
 pub fn prune_lines(
     path: &std::path::Path,
     keep: &dyn Fn(&str) -> Option<bool>,
     dry_run: bool,
 ) -> std::io::Result<PruneReport> {
     // The callback is caller-supplied, so it runs outside every lock. A
-    // bounded snapshot/recheck closes the gap this creates: if a cooperating
-    // writer appended between the read and the publish lock, retry against
+    // snapshot/recheck closes the gap this creates: the bytes classified are
+    // the snapshot's, and if a cooperating writer appended, or another prune
+    // replaced the file, before the publish lock, the prune retries against
     // the newer bytes instead of replacing them with the stale kept set.
     const MAX_RETRIES: usize = 4;
     for _ in 0..MAX_RETRIES {
-        let text = {
+        let before = {
             let _lock = StateLock::acquire(path)?;
-            match read_to_string_bounded(path, MAX_STATE_READ_BYTES) {
-                Ok(text) => text,
+            match snapshot_identity(path) {
+                Ok(identity) => identity,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     return Ok(PruneReport::default());
                 }
                 Err(e) => return Err(e),
             }
         };
-        let (report, kept) = classify_lines(&text, keep);
-        if dry_run || report.removed == 0 {
+        let mut staged = if dry_run {
+            None
+        } else {
+            Some(StagedReplacement::beside(path)?)
+        };
+        let Some((report, digest)) = classify_stream(path, &before, keep, staged.as_mut())? else {
+            continue;
+        };
+        let Some(staged) = staged else {
+            return Ok(report);
+        };
+        if report.removed == 0 {
             return Ok(report);
         }
 
         let _lock = StateLock::acquire(path)?;
-        let current = match read_to_string_bounded(path, MAX_STATE_READ_BYTES) {
-            Ok(current) => current,
+        let now = match snapshot_identity(path) {
+            Ok(identity) => identity,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
         };
-        if current != text {
+        if now != before || digest_prefix(path, &before)? != Some(digest) {
             continue;
         }
-        replace_atomically(path, kept.as_bytes(), None)?;
+        staged.publish(path)?;
         return Ok(report);
     }
     Err(std::io::Error::new(
@@ -474,14 +493,110 @@ pub fn prune_lines(
     ))
 }
 
-fn classify_lines(text: &str, keep: &dyn Fn(&str) -> Option<bool>) -> (PruneReport, String) {
+/// Which file a prune read, and how much of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SnapshotIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    len: u64,
+}
+
+impl SnapshotIdentity {
+    fn of(metadata: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+
+        Self {
+            #[cfg(unix)]
+            dev: metadata.dev(),
+            #[cfg(unix)]
+            ino: metadata.ino(),
+            len: metadata.len(),
+        }
+    }
+}
+
+fn snapshot_identity(path: &std::path::Path) -> std::io::Result<SnapshotIdentity> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("state path {} is not a regular file", path.display()),
+        ));
+    }
+    Ok(SnapshotIdentity::of(&metadata))
+}
+
+/// Opens the snapshot's file, or `None` when the name now holds another one.
+fn open_snapshot(
+    path: &std::path::Path,
+    snapshot: &SnapshotIdentity,
+) -> std::io::Result<Option<std::io::Take<std::fs::File>>> {
+    use std::io::Read as _;
+
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let metadata = file.metadata()?;
+    let mut opened = SnapshotIdentity::of(&metadata);
+    // Appends only lengthen the file; the snapshot's bytes are its prefix.
+    if opened.len < snapshot.len {
+        return Ok(None);
+    }
+    opened.len = snapshot.len;
+    if opened != *snapshot {
+        return Ok(None);
+    }
+    Ok(Some(file.take(snapshot.len)))
+}
+
+/// Classifies the snapshot's lines, staging the kept ones when asked.
+///
+/// `None` when the file was replaced or shortened since the snapshot.
+fn classify_stream(
+    path: &std::path::Path,
+    snapshot: &SnapshotIdentity,
+    keep: &dyn Fn(&str) -> Option<bool>,
+    mut staged: Option<&mut StagedReplacement>,
+) -> std::io::Result<Option<(PruneReport, [u8; 32])>> {
+    use sha2::Digest as _;
+    use std::io::BufRead as _;
+
+    let Some(file) = open_snapshot(path, snapshot)? else {
+        return Ok(None);
+    };
+    let mut reader = std::io::BufReader::new(file);
     let mut report = PruneReport {
-        bytes_before: text.len() as u64,
+        bytes_before: snapshot.len,
         ..PruneReport::default()
     };
-    let mut kept = String::with_capacity(text.len());
-    for segment in text.split_inclusive('\n') {
-        let without_newline = segment.strip_suffix('\n').unwrap_or(segment);
+    let mut digest = sha2::Sha256::new();
+    let mut segment = Vec::new();
+    loop {
+        segment.clear();
+        let read = std::io::Read::take(&mut reader, MAX_STATE_READ_BYTES.saturating_add(1))
+            .read_until(b'\n', &mut segment)?;
+        if read == 0 {
+            break;
+        }
+        if segment.len() as u64 > MAX_STATE_READ_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "state file {} has a line longer than the {MAX_STATE_READ_BYTES} byte read \
+                     budget",
+                    path.display()
+                ),
+            ));
+        }
+        digest.update(&segment);
+        let text = std::str::from_utf8(&segment)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        let without_newline = text.strip_suffix('\n').unwrap_or(text);
         let line = without_newline
             .strip_suffix('\r')
             .unwrap_or(without_newline);
@@ -499,9 +614,93 @@ fn classify_lines(text: &str, keep: &dyn Fn(&str) -> Option<bool>) -> (PruneRepo
                 report.kept += 1;
             }
         }
-        kept.push_str(segment);
+        if let Some(staged) = staged.as_mut() {
+            staged.write(&segment)?;
+        }
     }
-    (report, kept)
+    Ok(Some((report, digest.finalize().into())))
+}
+
+/// The digest of the snapshot's bytes as the file holds them now.
+fn digest_prefix(
+    path: &std::path::Path,
+    snapshot: &SnapshotIdentity,
+) -> std::io::Result<Option<[u8; 32]>> {
+    use sha2::Digest as _;
+    use std::io::Read as _;
+
+    let Some(mut file) = open_snapshot(path, snapshot)? else {
+        return Ok(None);
+    };
+    let mut digest = sha2::Sha256::new();
+    let mut buffer = vec![0_u8; 64 << 10];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        digest.update(&buffer[..read]);
+    }
+    Ok(Some(digest.finalize().into()))
+}
+
+/// A private sibling that becomes `path` only when published.
+///
+/// Dropped unpublished, it removes itself: a prune that retried or failed
+/// leaves no temporary behind.
+struct StagedReplacement {
+    temp: std::path::PathBuf,
+    file: std::io::BufWriter<std::fs::File>,
+}
+
+impl StagedReplacement {
+    fn beside(path: &std::path::Path) -> std::io::Result<Self> {
+        let temp = temporary_path(path);
+        #[cfg_attr(not(unix), allow(unused_variables))]
+        let bits = existing_mode(path)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+
+            options.mode(bits);
+        }
+        let file = options.open(&temp)?;
+        Ok(Self {
+            temp,
+            file: std::io::BufWriter::new(file),
+        })
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        use std::io::Write as _;
+
+        self.file.write_all(bytes)
+    }
+
+    /// Syncs the staged bytes and renames them over `path`.
+    ///
+    /// The caller holds `path`'s [`StateLock`], as [`replace_atomically`]'s
+    /// callers do; the durability order is the same.
+    fn publish(mut self, path: &std::path::Path) -> std::io::Result<()> {
+        use std::io::Write as _;
+
+        self.file.flush()?;
+        self.file.get_ref().sync_all()?;
+        std::fs::rename(&self.temp, path)?;
+        // Renamed: nothing left for `Drop` to remove.
+        self.temp = std::path::PathBuf::new();
+        sync_parent_dir(path.parent().unwrap_or_else(|| std::path::Path::new(".")))
+    }
+}
+
+impl Drop for StagedReplacement {
+    fn drop(&mut self) {
+        if !self.temp.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.temp);
+        }
+    }
 }
 
 /// Replaces `path`'s whole contents through a temporary file and a rename.

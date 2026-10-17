@@ -877,7 +877,9 @@ impl From<crate::session::SessionError> for FleetError {
         use crate::session::SessionError as E;
 
         match error {
-            E::MalformedTarget { .. } | E::MalformedName { .. } => Self::refused(error.to_string()),
+            E::MalformedTarget { .. }
+            | E::MalformedName { .. }
+            | E::ZellijOptionLikeName { .. } => Self::refused(error.to_string()),
             #[cfg(feature = "system")]
             E::NotLocal { .. } => Self::refused(error.to_string()),
             E::NoSuchSession { ref host, .. } => {
@@ -1008,15 +1010,32 @@ pub struct SessionSweep {
 ///
 /// Nothing is filtered here. A face that hides exited sessions does so while
 /// rendering, because the count of what it hid is part of what it renders.
+///
+/// Each host's read is bounded by `deadline`, covering its connection, a cold
+/// capability probe and the listing itself. The transport waits for a
+/// channel to close and has no bound of its own, so one host whose SSH
+/// connects but whose multiplexer never answers — a wedged tmux server — held
+/// the whole sweep, and every face behind it, forever. A host that runs out of
+/// time is counted in `unreachable`, as any other host that did not answer.
+/// Every face passes the configured `telemetry_timeout`: the read-sweep bound
+/// that already covers a cold connection's dial and key exchange (and that
+/// `config check` measures against them), rather than `connect_timeout`, which
+/// bounds the dial alone. `Duration::ZERO` means no bound. Listing is
+/// read-only, so abandoning it leaves nothing half-done.
 #[cfg(feature = "system")]
 pub async fn sessions(
     client: &crate::jobs::JobClient<'_>,
     hosts: &[crate::Host],
     concurrency: usize,
+    deadline: std::time::Duration,
 ) -> SessionSweep {
     let mut pending = Vec::with_capacity(hosts.len());
     for host in hosts {
-        pending.push(client.sessions(host));
+        pending.push(crate::transport::within(
+            &host.name,
+            deadline,
+            client.sessions(host),
+        ));
     }
     let answers = crate::fanout::buffered(pending, concurrency).await;
     let mut sweep = SessionSweep::default();
@@ -1045,11 +1064,20 @@ pub async fn sessions(
 /// tool that reported it also reported which multiplexer it was. A `hint`
 /// narrows the search when the caller does know.
 ///
+/// Without a hint, a name that both multiplexers hold on the same host is
+/// refused rather than resolved: listing order would otherwise decide, and a
+/// peek or attach would silently reach the session the caller did not mean.
+///
+/// Unbounded on its own: it is one step of a larger read, and the bound
+/// belongs to the whole of it. [`peek_session`] applies one, and a face that
+/// calls this directly wraps it in [`crate::transport::within`].
+///
 /// # Errors
 ///
-/// [`FleetErrorKind::Refused`] when the session name is invalid,
-/// [`FleetErrorKind::NotFound`] when the host is not in the set or holds no
-/// session by that name, and a transport failure when it could not be asked.
+/// [`FleetErrorKind::Refused`] when the session name is invalid or, without a
+/// hint, is held by both backends; [`FleetErrorKind::NotFound`] when the host
+/// is not in the set or holds no session by that name; and a transport failure
+/// when it could not be asked.
 #[cfg(feature = "system")]
 pub async fn locate_session(
     client: &crate::jobs::JobClient<'_>,
@@ -1059,21 +1087,41 @@ pub async fn locate_session(
 ) -> Result<crate::session::Backend, FleetError> {
     crate::session::check_name(session)?;
     let found = client.sessions(host).await?;
-    found
+    let mut backends = found
         .iter()
-        .filter(|s| s.name == session)
-        .find(|s| hint.is_none_or(|want| s.backend == want))
+        .filter(|s| s.name == session && hint.is_none_or(|want| s.backend == want))
         .map(|s| s.backend)
-        .ok_or_else(|| {
-            FleetError::not_found(
-                crate::session::SessionError::NoSuchSession {
-                    name: session.to_owned(),
-                    host: host.name.clone(),
-                }
-                .to_string(),
-            )
-            .on_host(&host.name)
-        })
+        .collect::<Vec<_>>();
+    backends.sort_by_key(|backend| backend.as_str());
+    backends.dedup();
+    if backends.len() > 1 {
+        let named = backends
+            .iter()
+            .map(|backend| backend.as_str())
+            .collect::<Vec<_>>()
+            .join(" and ");
+        return Err(FleetError::refused(format!(
+            "session {session:?} on {} is held by both {named}; \
+             pass the backend ({}) to choose one",
+            host.name,
+            backends
+                .iter()
+                .map(|backend| backend.as_str())
+                .collect::<Vec<_>>()
+                .join(" or "),
+        ))
+        .on_host(&host.name));
+    }
+    backends.first().copied().ok_or_else(|| {
+        FleetError::not_found(
+            crate::session::SessionError::NoSuchSession {
+                name: session.to_owned(),
+                host: host.name.clone(),
+            }
+            .to_string(),
+        )
+        .on_host(&host.name)
+    })
 }
 
 /// What one session is showing right now.
@@ -1099,11 +1147,20 @@ pub struct Peek {
 /// with no plan-then-confirm rail: it cannot move the focus of whoever is
 /// sitting at that machine, and it cannot send it a key.
 ///
+/// One `deadline` bounds the whole read — the lookup listing and the pane
+/// dump together, a cold host's connection and capability probe included —
+/// for the reason and with the value [`sessions`] gives. `Duration::ZERO`
+/// means no bound.
+///
 /// # Errors
 ///
 /// As [`locate_session`], plus an answered malformed pane or failed dump
 /// command classified as [`FleetErrorKind::Other`] with its host, or an
-/// unanswered transport failure retaining its host and retryability.
+/// unanswered transport failure retaining its host and retryability. A read
+/// that outlives `deadline` is the transport's typed
+/// [`crate::transport::TransportError::ReadTimedOut`]: a
+/// [`FleetErrorKind::Transport`] failure with its host, retryable because
+/// both steps are idempotent reads.
 #[cfg(feature = "system")]
 pub async fn peek_session(
     client: &crate::jobs::JobClient<'_>,
@@ -1111,9 +1168,14 @@ pub async fn peek_session(
     session: &str,
     hint: Option<crate::session::Backend>,
     lines: u32,
+    deadline: std::time::Duration,
 ) -> Result<Peek, FleetError> {
-    let backend = locate_session(client, host, session, hint).await?;
-    let pane = client.peek(host, backend, session, lines).await?;
+    let (backend, pane) = crate::transport::within(&host.name, deadline, async {
+        let backend = locate_session(client, host, session, hint).await?;
+        let pane = client.peek(host, backend, session, lines).await?;
+        Ok::<_, FleetError>((backend, pane))
+    })
+    .await?;
     Ok(Peek {
         host: host.name.clone(),
         session: session.to_owned(),
@@ -1526,15 +1588,26 @@ mod tests {
 
     struct PeekTransport {
         answer: PeekAnswer,
-        include_session: bool,
+        listing: &'static str,
         calls: AtomicUsize,
     }
 
     impl PeekTransport {
         fn new(answer: PeekAnswer, include_session: bool) -> Self {
+            Self::with_listing(
+                answer,
+                if include_session {
+                    "tmux\t1\t0\t1\tpane\n"
+                } else {
+                    "now\t1\n"
+                },
+            )
+        }
+
+        fn with_listing(answer: PeekAnswer, listing: &'static str) -> Self {
             Self {
                 answer,
-                include_session,
+                listing,
                 calls: AtomicUsize::new(0),
             }
         }
@@ -1552,7 +1625,7 @@ mod tests {
         > {
             let call = self.calls.fetch_add(1, Ordering::SeqCst);
             let answer = self.answer;
-            let include_session = self.include_session;
+            let listing = self.listing;
             let host_name = host.name.clone();
             let result = if call == 0 {
                 Ok(crate::transport::ExecOutcome {
@@ -1568,11 +1641,7 @@ mod tests {
             } else if call == 1 {
                 Ok(crate::transport::ExecOutcome {
                     exit: Some(0),
-                    stdout: if include_session {
-                        "tmux\t1\t0\t1\tpane\n".to_owned()
-                    } else {
-                        "now\t1\n".to_owned()
-                    },
+                    stdout: listing.to_owned(),
                     stderr: String::new(),
                     truncated: false,
                 })
@@ -1954,10 +2023,121 @@ mod tests {
         // different answers, and every face renders the difference.
         let transport = LocalTransport::new().with_unreachable("ghost");
         let client = crate::jobs::JobClient::new(&transport);
-        let sweep = sessions(&client, &[host("ghost", 1)], 4).await;
+        let sweep = sessions(&client, &[host("ghost", 1)], 4, Duration::ZERO).await;
         assert!(sweep.sightings.is_empty());
         assert_eq!(sweep.unreachable, 1);
         assert_eq!(sweep.exited, 0);
+    }
+
+    /// A transport whose hosts answer the capability probe, and whose
+    /// `wedged*` hosts then never finish their `hang_from`th exec onwards: an
+    /// SSH session that connected to a machine whose multiplexer is stuck.
+    /// Every other host lists one tmux session, `pane`, and dumps it empty.
+    struct Wedged {
+        hang_from: usize,
+        calls: Mutex<HashMap<String, usize>>,
+    }
+
+    impl Wedged {
+        fn new(hang_from: usize) -> Self {
+            Self {
+                hang_from,
+                calls: Mutex::new(HashMap::new()),
+            }
+        }
+    }
+
+    impl crate::transport::Transport for Wedged {
+        fn exec<'a>(
+            &'a self,
+            host: &'a crate::Host,
+            _command: &'a str,
+            _stdin: Option<&'a [u8]>,
+        ) -> crate::transport::BoxFuture<
+            'a,
+            Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
+        > {
+            let call = {
+                let mut calls = self.calls.lock().unwrap();
+                let count = calls.entry(host.name.clone()).or_default();
+                let call = *count;
+                *count += 1;
+                call
+            };
+            if host.name.starts_with("wedged") && call >= self.hang_from {
+                return Box::pin(std::future::pending());
+            }
+            let name = &host.name;
+            let stdout = match call {
+                0 => format!(
+                    "uname=Linux x86_64\nhost={name}\nsh=yes\nsetsid=yes\n\
+                     setsid_wait=yes\nbase64=-d\nproc=yes\nmachine_id=machine-{name}\n\
+                     boot_id=boot-{name}\npath=/usr/bin:/bin\nhome=/tmp\n"
+                ),
+                1 => "tmux\t1\t0\t1\tpane\n".to_owned(),
+                _ => "data=\n".to_owned(),
+            };
+            Box::pin(async move {
+                Ok(crate::transport::ExecOutcome {
+                    exit: Some(0),
+                    stdout,
+                    stderr: String::new(),
+                    truncated: false,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wedged_host_is_counted_unreachable_at_the_deadline_not_waited_for() {
+        // The transport waits for the channel to close, and a host whose SSH
+        // connects but whose tmux never answers never closes it: the sweep —
+        // and the CLI, cockpit and server behind it — hung on that one host.
+        let transport = Wedged::new(1);
+        let client = crate::jobs::JobClient::new(&transport);
+        let hosts = [host("fine", 1), host("wedged", 1)];
+        let started = std::time::Instant::now();
+        let sweep = tokio::time::timeout(
+            Duration::from_secs(5),
+            sessions(&client, &hosts, 2, Duration::from_millis(50)),
+        )
+        .await
+        .expect("a 50 ms per-host deadline must end the sweep");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(sweep.unreachable, 1, "{sweep:?}");
+        assert_eq!(sweep.sightings.len(), 1, "{sweep:?}");
+        assert_eq!(sweep.sightings[0].host, "fine");
+        assert_eq!(sweep.sightings[0].session.name, "pane");
+    }
+
+    #[tokio::test]
+    async fn a_wedged_pane_read_is_a_typed_timeout_with_its_host() {
+        // The listing answers and the pane dump never does: the deadline
+        // covers the whole peek, not only the lookup in front of it.
+        let transport = Wedged::new(2);
+        let client = crate::jobs::JobClient::new(&transport);
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            peek_session(
+                &client,
+                &host("wedged", 1),
+                "pane",
+                None,
+                20,
+                Duration::from_millis(50),
+            ),
+        )
+        .await
+        .expect("a 50 ms deadline must end the peek")
+        .expect_err("a pane read that never finishes is not a pane");
+
+        assert_eq!(error.kind, FleetErrorKind::Transport, "{error:?}");
+        assert_eq!(error.host.as_deref(), Some("wedged"));
+        // A read deadline, not a command timeout: the lookup and the dump are
+        // idempotent reads, so asking again cannot repeat anything and the
+        // face may offer a retry.
+        assert!(error.retryable, "{error:?}");
+        assert!(error.message.contains("50 ms"), "{error:?}");
     }
 
     #[tokio::test]
@@ -1990,6 +2170,7 @@ mod tests {
             "bad\nname",
             Some(crate::session::Backend::Tmux),
             20,
+            Duration::ZERO,
         )
         .await
         .expect_err("control characters must be refused before listing");
@@ -2009,6 +2190,7 @@ mod tests {
             "pane",
             Some(crate::session::Backend::Tmux),
             20,
+            Duration::ZERO,
         )
         .await
         .expect_err("malformed pane data must fail");
@@ -2030,6 +2212,7 @@ mod tests {
             "pane",
             Some(crate::session::Backend::Tmux),
             20,
+            Duration::ZERO,
         )
         .await
         .expect_err("a nonzero pane dump must fail");
@@ -2051,6 +2234,7 @@ mod tests {
             "pane",
             Some(crate::session::Backend::Tmux),
             20,
+            Duration::ZERO,
         )
         .await
         .expect_err("an unanswered pane read must fail");
@@ -2071,6 +2255,7 @@ mod tests {
             "pane",
             Some(crate::session::Backend::Tmux),
             20,
+            Duration::ZERO,
         )
         .await
         .expect("an explicitly empty pane is valid");
@@ -2092,6 +2277,7 @@ mod tests {
             "missing",
             Some(crate::session::Backend::Tmux),
             20,
+            Duration::ZERO,
         )
         .await
         .expect_err("a session absent from the listing must be missing");
@@ -2100,6 +2286,46 @@ mod tests {
         assert_eq!(error.host.as_deref(), Some("edge"));
         assert!(!error.retryable);
         assert_eq!(transport.calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// One name held by both multiplexers on one host.
+    const AMBIGUOUS_LISTING: &str =
+        "now\t100\ntmux\t1\t0\t1\tpane\nzellij\tpane [Created 5s ago]\n";
+
+    #[tokio::test]
+    async fn an_unhinted_name_held_by_both_backends_is_refused_not_guessed() {
+        // Listing order used to decide: tmux is listed first, so an unhinted
+        // peek read the tmux pane even when the caller meant the zellij one.
+        let transport = PeekTransport::with_listing(PeekAnswer::Empty, AMBIGUOUS_LISTING);
+        let client = crate::jobs::JobClient::new(&transport);
+        let error = locate_session(&client, &host("edge", 1), "pane", None)
+            .await
+            .expect_err("an ambiguous name must not resolve to either backend");
+
+        assert_eq!(error.kind, FleetErrorKind::Refused);
+        assert_eq!(error.host.as_deref(), Some("edge"));
+        assert!(!error.retryable);
+        assert!(error.message.contains("pane"), "{error:?}");
+        assert!(error.message.contains("tmux"), "{error:?}");
+        assert!(error.message.contains("zellij"), "{error:?}");
+        assert!(error.message.contains("backend"), "{error:?}");
+        // Context and listing only: the refusal reaches no pane.
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_backend_hint_resolves_a_name_held_by_both_backends() {
+        for want in [
+            crate::session::Backend::Tmux,
+            crate::session::Backend::Zellij,
+        ] {
+            let transport = PeekTransport::with_listing(PeekAnswer::Empty, AMBIGUOUS_LISTING);
+            let client = crate::jobs::JobClient::new(&transport);
+            let found = locate_session(&client, &host("edge", 1), "pane", Some(want))
+                .await
+                .expect("a hint selects exactly one backend");
+            assert_eq!(found, want);
+        }
     }
 
     #[test]

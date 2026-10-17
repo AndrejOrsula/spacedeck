@@ -1121,6 +1121,7 @@ fn stored_job_with_journal(name: &str) -> (Spacedeck, String) {
     let _ = std::fs::remove_dir_all(&dir);
     let target = dir.join("target");
     std::fs::create_dir_all(&target).unwrap();
+    restrict_tree(&dir, &target);
     let text = format!(
         "[hosts.target]\naddr = \"target\"\nstate_root = {:?}\n",
         target.display().to_string()
@@ -1130,6 +1131,7 @@ fn stored_job_with_journal(name: &str) -> (Spacedeck, String) {
     let root = spacedeck::job::StateRoot::under(target.to_str().unwrap(), &local_machine_id());
     let job_dir = std::path::PathBuf::from(root.job_dir(&id));
     std::fs::create_dir_all(&job_dir).unwrap();
+    restrict_tree(&dir, &job_dir);
     std::fs::write(
         job_dir.join("meta.json"),
         serde_json::json!({
@@ -1866,4 +1868,14 @@ async fn a_plan_says_what_it_approved_and_what_a_changed_call_changed() {
     assert!(refused.contains("run true"), "{refused}");
     assert!(refused.contains("run false"), "{refused}");
     client.cancel().await.unwrap();
+}
+
+/// Restricts every directory from `leaf` up to `root` to 0700, so the fixture
+/// does not depend on the process umask: target state refuses group-writable
+/// path components.
+fn restrict_tree(root: &std::path::Path, leaf: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    for dir in leaf.ancestors().take_while(|dir| dir.starts_with(root)) {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
 }

@@ -1513,13 +1513,37 @@ fn bounded_command_timeout_kills_and_reaps_the_child() {
             .parse()
             .expect("grandchild pid is numeric");
         let _ = std::fs::remove_file(pid_path);
-        let state = std::fs::read_to_string(format!("/proc/{pid}/stat"))
-            .ok()
-            .and_then(|stat| stat.split_whitespace().nth(2).map(str::to_owned));
+        let state = settled_process_state(pid);
         assert!(
             state.is_none() || state.as_deref() == Some("Z"),
             "timed-out child left live grandchild {pid} in state {state:?}"
         );
+    }
+}
+
+/// The `/proc` state of `pid` once a delivered SIGKILL has had time to land.
+///
+/// A group kill is asynchronous: straight after `killpg` returns, a grandchild
+/// the fixture parked in `sleep` can still read `R` while the kernel tears it
+/// down, which made a single immediate sample fail about half the time on an
+/// unchanged tree. Polling for up to two seconds keeps the check honest — a
+/// grandchild the kill missed sleeps on in `S` for its full thirty seconds and
+/// still fails — without racing the kernel's own exit path.
+#[cfg(target_os = "linux")]
+fn settled_process_state(pid: u32) -> Option<String> {
+    let read = || {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| stat.split_whitespace().nth(2).map(str::to_owned))
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let state = read();
+        if state.is_none() || state.as_deref() == Some("Z") || std::time::Instant::now() >= deadline
+        {
+            return state;
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -1560,9 +1584,7 @@ fn bounded_output_overflow_kills_and_reaps_the_owned_group() {
         .parse()
         .expect("grandchild pid is numeric");
     let _ = std::fs::remove_file(pid_path);
-    let state = std::fs::read_to_string(format!("/proc/{pid}/stat"))
-        .ok()
-        .and_then(|stat| stat.split_whitespace().nth(2).map(str::to_owned));
+    let state = settled_process_state(pid);
     assert!(
         state.is_none() || state.as_deref() == Some("Z"),
         "output overflow left live grandchild {pid} in state {state:?}"

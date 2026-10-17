@@ -6,3 +6,6 @@ Cargo.lock.orig
 # CI writes its own under RUNNER_TEMP; this is for the local copy, whose path
 # is the machine's and nobody else's.
 webdriver.json
+
+# Python bytecode caches, written when the workflow target script is tested.
+__pycache__/

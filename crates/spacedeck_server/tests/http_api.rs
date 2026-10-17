@@ -164,6 +164,7 @@ fn stored_job_with_journal(name: &str) -> (Spacedeck, String) {
     let _ = std::fs::remove_dir_all(&dir);
     let target = dir.join("target");
     std::fs::create_dir_all(&target).unwrap();
+    restrict_tree(&dir, &target);
     let text = format!(
         "[hosts.target]\naddr = \"target\"\nstate_root = {:?}\n",
         target.display().to_string()
@@ -173,6 +174,7 @@ fn stored_job_with_journal(name: &str) -> (Spacedeck, String) {
     let root = spacedeck::job::StateRoot::under(target.to_str().unwrap(), &local_machine_id());
     let job_dir = std::path::PathBuf::from(root.job_dir(&id));
     std::fs::create_dir_all(&job_dir).unwrap();
+    restrict_tree(&dir, &job_dir);
     std::fs::write(
         job_dir.join("meta.json"),
         serde_json::json!({
@@ -387,6 +389,7 @@ async fn every_route_the_cockpit_asks_for_answers_through_the_same_rails() {
         "/api/v1/free?hosts=%25nosuchtag",
         "/api/v1/ping/nosuchhost",
         "/api/v1/hosts/nosuchhost",
+        "/api/v1/config/check?hosts=%25nosuchtag",
         "/api/v1/sessions?hosts=%25nosuchtag",
     ] {
         let (status, body) = call(deck("f2-read"), get(path, Some(TOKEN))).await;
@@ -543,6 +546,168 @@ async fn a_route_records_itself_under_the_server_face() {
     assert_eq!(records[0]["plan_only"], true, "{}", records[0]);
 }
 
+/// A six-host counting fleet with an audit trail of its own, so a record
+/// made through one route can be replayed through another.
+fn recording_counting_deck(name: &str) -> (Spacedeck, std::path::PathBuf, Arc<AtomicUsize>) {
+    let (config, inventory) = Inventory::from_toml(
+        "[hosts.\"h[1-6]\"]\naddr = \"h[1-6].example\"\n\n[groups]\nwork = [\"h[1-6]\"]\n",
+    )
+    .unwrap();
+    let dir = private_fixture_dir(name);
+    let audit = dir.join("audit.jsonl");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let deck = Spacedeck::new_with_transport(
+        config,
+        inventory,
+        Arc::new(CountingTransport {
+            calls: Arc::clone(&calls),
+        }),
+        PlanStore::at(dir.clone()),
+        Some(AuditLog::at(audit.clone())),
+        None,
+        None,
+    );
+    (deck, audit, calls)
+}
+
+/// `POST /api/v1/replay` is the MCP `replay` tool over this face: a run made
+/// here is replayed from its record, on the record's hosts or a narrowed set,
+/// behind the same plan gate, and the new record names the one it repeats.
+/// The read-only token may not replay, and an unknown record is `not_found`.
+#[tokio::test]
+async fn a_recorded_run_replays_over_http_behind_the_plan_gate() {
+    let (deck, audit, calls) = recording_counting_deck("replay");
+    let records = || -> Vec<serde_json::Value> {
+        std::fs::read_to_string(&audit)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+
+    let (status, body) = call(
+        deck.clone(),
+        post(
+            "/api/v1/run",
+            &serde_json::json!({"hosts": "h1", "command": ["echo", "hi"]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let original = records()[0]["id"].as_str().unwrap().to_owned();
+    let asked = calls.load(Ordering::SeqCst);
+
+    let (status, body) = call(
+        deck.clone(),
+        post(
+            "/api/v1/replay",
+            &serde_json::json!({"record_id": original}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["replay_of"], original.as_str(), "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    assert!(
+        calls.load(Ordering::SeqCst) > asked,
+        "the replay ran nothing"
+    );
+    let replayed = records();
+    assert_eq!(replayed.len(), 2, "{replayed:?}");
+    assert_eq!(
+        replayed[1]["replay_of"],
+        original.as_str(),
+        "{}",
+        replayed[1]
+    );
+    assert_eq!(replayed[1]["face"], "server", "{}", replayed[1]);
+    assert_eq!(replayed[1]["argv"], replayed[0]["argv"], "{}", replayed[1]);
+
+    // Six hosts against an autoconfirm limit of two: a plan, and nothing run.
+    let asked = calls.load(Ordering::SeqCst);
+    let (status, body) = call(
+        deck.clone(),
+        post(
+            "/api/v1/replay",
+            &serde_json::json!({"record_id": original, "hosts": "@work"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["confirmation_required"], true, "{body}");
+    assert!(body["plan_token"].as_str().is_some(), "{body}");
+    assert_eq!(calls.load(Ordering::SeqCst), asked, "a plan asked a host");
+
+    let request = Request::builder()
+        .uri("/api/v1/replay")
+        .method("POST")
+        .header("Authorization", format!("Bearer {READONLY}"))
+        .header("Content-Type", "application/json")
+        .body(Body::from(
+            serde_json::json!({"record_id": original}).to_string(),
+        ))
+        .unwrap();
+    let (status, body) = call_two_token(deck.clone(), request).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        asked,
+        "the read-only token ran"
+    );
+
+    let (status, body) = call(
+        deck,
+        post(
+            "/api/v1/replay",
+            &serde_json::json!({"record_id": "0000nosuch"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["code"], "not_found", "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("0000nosuch")),
+        "{body}"
+    );
+}
+
+/// `GET /api/v1/config/check` is the MCP `config_check` tool over this face:
+/// one capability report per host of the set, and for a single host exactly
+/// what `/api/v1/hosts/{host}` answers. It is a read, so the read-only token
+/// reaches the operation rather than a 403.
+#[tokio::test]
+async fn config_check_reports_every_host_of_a_set_and_matches_host_detail() {
+    let (whole, calls) = counting_deck("config-check-set");
+    let (status, set) = call(whole, get("/api/v1/config/check?on=%40work", Some(TOKEN))).await;
+    assert_eq!(status, StatusCode::OK, "{set}");
+    let names: Vec<&str> = set["hosts"]
+        .as_array()
+        .expect("a hosts array")
+        .iter()
+        .filter_map(|row| row["host"].as_str())
+        .collect();
+    assert_eq!(names, ["h1", "h2", "h3", "h4", "h5", "h6"], "{set}");
+    assert!(calls.load(Ordering::SeqCst) > 0, "no host was probed");
+
+    let (one, _) = counting_deck("config-check-one");
+    let (status, one) = call(one, get("/api/v1/config/check?hosts=h1", Some(TOKEN))).await;
+    assert_eq!(status, StatusCode::OK, "{one}");
+    let (detail, _) = counting_deck("config-check-detail");
+    let (status, detail) = call(detail, get("/api/v1/hosts/h1", Some(TOKEN))).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(one, detail);
+
+    let (status, body) = call_two_token(
+        deck("config-check-readonly"),
+        get("/api/v1/config/check?hosts=%25nosuchtag", Some(READONLY)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "matched_nothing", "{body}");
+}
+
 #[tokio::test]
 async fn health_is_the_one_endpoint_that_needs_no_token() {
     // It reveals nothing but the fact that something is listening, which
@@ -564,6 +729,7 @@ async fn every_other_endpoint_refuses_without_a_token() {
         "/api/v1/free",
         "/api/v1/ping/h1",
         "/api/v1/hosts/h1",
+        "/api/v1/config/check",
         "/api/v1/sessions",
         "/api/v1/sessions/h1/main",
         "/api/v1/sessions/peek?host=h1&session=main",
@@ -1650,6 +1816,12 @@ async fn the_service_worker_never_caches_fleet_state() {
         "{source}"
     );
     assert!(!source.contains("spacedeck-shell-v1"), "{source}");
+    // One cache per registration scope: two cockpits under different paths
+    // of one origin share Cache Storage and must not evict each other.
+    assert!(
+        source.contains("const SHELL = SHELL_PREFIX + '"),
+        "the shell cache is not scoped: {source}"
+    );
 }
 
 #[tokio::test]
@@ -2744,6 +2916,7 @@ async fn every_get_route_refuses_an_unknown_query_key() {
         "/api/v1/free",
         "/api/v1/ping/h1",
         "/api/v1/hosts/h1",
+        "/api/v1/config/check",
         "/api/v1/sessions",
         "/api/v1/sessions/h1/main",
         "/api/v1/sessions/peek",
@@ -2829,5 +3002,15 @@ async fn a_wrong_method_is_405_before_its_query_is_read() {
             "{query}: {error}"
         );
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+/// Restricts every directory from `leaf` up to `root` to 0700, so the fixture
+/// does not depend on the process umask: target state refuses group-writable
+/// path components.
+fn restrict_tree(root: &std::path::Path, leaf: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    for dir in leaf.ancestors().take_while(|dir| dir.starts_with(root)) {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 }

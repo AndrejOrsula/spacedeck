@@ -1137,6 +1137,7 @@ fn api_routes(api: &Api) -> Router<Api> {
         .route("/api/v1/free", get(free))
         .route("/api/v1/ping/{host}", get(ping))
         .route("/api/v1/hosts/{host}", get(host_detail))
+        .route("/api/v1/config/check", get(config_check))
         .route("/api/v1/jobs/{id}", get(job_detail))
         .route("/api/v1/sessions", get(sessions))
         .route("/api/v1/sessions/peek", get(peek_alias))
@@ -1161,6 +1162,10 @@ fn api_routes(api: &Api) -> Router<Api> {
         .route(
             "/api/v1/resume",
             post(resume).route_layer(axum::middleware::from_fn(refuse_mutation_query)),
+        )
+        .route(
+            "/api/v1/replay",
+            post(replay).route_layer(axum::middleware::from_fn(refuse_mutation_query)),
         )
         .route(
             "/api/v1/wake",
@@ -1362,8 +1367,8 @@ async fn require_token(
 /// that polls the fleet, and its events exist only while it runs.
 #[cfg(feature = "mcp-http")]
 fn mount_mcp(router: Router, api: Api) -> (Router, ShutdownHook) {
+    use crate::mcp_sessions::{BoundedSessions, MAX_MCP_SESSIONS};
     use rmcp::transport::StreamableHttpService;
-    use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 
     // Marked as served over a listener, so a tool call that reaches the
     // handler without the grant this mount inserts is refused rather than run
@@ -1406,7 +1411,9 @@ fn mount_mcp(router: Router, api: Api) -> (Router, ShutdownHook) {
     let shutdown: ShutdownHook = Box::new(move || streams.cancel());
     let service = StreamableHttpService::new(
         move || Ok(deck.clone()),
-        std::sync::Arc::new(LocalSessionManager::default()),
+        // At most this many legacy sessions; see `guard_mcp` for the
+        // answer a refused `initialize` gets.
+        std::sync::Arc::new(BoundedSessions::new(MAX_MCP_SESSIONS)),
         config,
     );
     // The token check has to be *added* here rather than inherited. A nested
@@ -1436,7 +1443,29 @@ async fn guard_mcp(
     // to where the tool is refused.
     let mut request = request;
     request.extensions_mut().insert(grant);
-    crate::state::GRANT.scope(grant, next.run(request)).await
+    let (response, full) = crate::mcp_sessions::watching_admission(
+        crate::state::GRANT.scope(grant, next.run(request)),
+    )
+    .await;
+    if !full {
+        return response;
+    }
+    // The SDK answers any session-manager error with 500; a full table is
+    // neither the server's fault nor permanent, so say which.
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({
+            "schema": spacedeck::contract::SCHEMA,
+            "ok": false,
+            "code": "refused",
+            "error": format!(
+                "{} MCP sessions are open, the most this server holds; close one or wait \
+                 for an idle one to expire",
+                crate::mcp_sessions::MAX_MCP_SESSIONS
+            ),
+        })),
+    )
+        .into_response()
 }
 
 #[cfg(not(feature = "mcp-http"))]
@@ -1658,7 +1687,9 @@ async fn jobs(
     // an operator who drives the fleet from the cockpit collected nothing
     // before, and every job directory holds the mode-0600 `env` file the
     // retention window is what bounds.
-    let listing = spacedeck::listing::list_jobs_with_run_authority(
+    // Each host's poll is bounded like the other faces' (`telemetry_timeout`),
+    // so one wedged host reads as unreachable instead of holding the route.
+    let listing = spacedeck::listing::list_jobs_within(
         &client,
         &hosts,
         scope,
@@ -1666,6 +1697,7 @@ async fn jobs(
         spacedeck::listing::Retention::Days(api.deck.config().defaults.job_retention_days),
         api.deck.config().token_authority.as_ref(),
         api.deck.inventory().hosts(),
+        api.deck.config().defaults.telemetry_timeout,
     )
     .await;
     let unreachable = listing.unreachable;
@@ -2060,6 +2092,22 @@ async fn host_detail(
     served(&api, "host", api.deck.config_check_operation(args)).await
 }
 
+/// Whether each host can carry detached jobs, and what it is missing.
+///
+/// The `config check` verb and the MCP `config_check` tool over this face: the
+/// capability probe for a whole host set, before work is placed or pushed.
+async fn config_check(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Query(query): Query<FleetQuery>,
+) -> Response {
+    if let Err(response) = authorised(&headers, &api) {
+        return *response;
+    }
+    let args = crate::requests::ConfigCheckArgs { hosts: query.hosts };
+    served(&api, "config_check", api.deck.config_check_operation(args)).await
+}
+
 /// One job's record, wherever on the fleet it is.
 async fn job_detail(
     State(api): State<Api>,
@@ -2399,6 +2447,24 @@ async fn submit(
         plan_token: body.plan_token,
     };
     served(&api, "submit", Box::pin(api.deck.submit_operation(args))).await
+}
+
+/// Run an earlier record again, exactly as it ran.
+///
+/// The MCP `replay` tool over this face, behind the same plan gate: the
+/// record supplies the host set, command or script path, working directory
+/// and environment names. A submit record needs an `idempotency_token`, and a
+/// run whose script arrived as a body is refused rather than replayed as
+/// something else.
+async fn replay(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Json(args): Json<crate::requests::ReplayArgs>,
+) -> Response {
+    if let Err(response) = authorised_to_mutate(&headers, &api) {
+        return *response;
+    }
+    Box::pin(served(&api, "replay", api.deck.replay_operation(args))).await
 }
 
 /// Re-adopt a half-drained manifest and place what fits.

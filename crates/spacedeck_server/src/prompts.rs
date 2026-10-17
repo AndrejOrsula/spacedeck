@@ -72,12 +72,39 @@ pub fn prompt_manifest() -> Vec<Prompt> {
 ///
 /// # Errors
 ///
-/// [`ErrorData::invalid_params`] for a name this face does not publish, or a
-/// required argument that was not supplied.
+/// [`ErrorData::invalid_params`] for a name this face does not publish, an
+/// argument the prompt does not declare, or a required argument that was not
+/// supplied.
 pub fn render(
     name: &str,
     arguments: Option<&serde_json::Map<String, serde_json::Value>>,
 ) -> Result<GetPromptResult, ErrorData> {
+    // A misspelt optional argument would otherwise fall back to its default
+    // without a word, and the prompt would answer a question nobody asked.
+    if let (Some(arguments), Some(prompt)) = (
+        arguments,
+        prompt_manifest()
+            .into_iter()
+            .find(|prompt| prompt.name == name),
+    ) {
+        let declared: Vec<String> = prompt
+            .arguments
+            .unwrap_or_default()
+            .into_iter()
+            .map(|argument| argument.name)
+            .collect();
+        if let Some(unknown) = arguments.keys().find(|key| !declared.contains(key)) {
+            let accepted = if declared.is_empty() {
+                "none".to_owned()
+            } else {
+                declared.join(", ")
+            };
+            return Err(ErrorData::invalid_params(
+                format!("prompt {name:?} has no argument {unknown:?}; it accepts {accepted}"),
+                None,
+            ));
+        }
+    }
     let argument = |key: &str| -> Option<String> {
         arguments
             .and_then(|map| map.get(key))
@@ -147,33 +174,42 @@ Then `gpus_idle` for the cards that have been quiet for the whole window, and \
 `job_status` with no arguments for what is running. A card is only idle if \
 every sample in the window was under the threshold, and the `samples` count \
 is what says whether the verdict rests on anything: a host reached twice in \
-an hour has told you almost nothing.
+an hour has told you almost nothing. An idle card is not a free slot: whether \
+a host can take another job is what `free_slots` answers, from the capacity \
+slots it has free, so ask it before saying that a host could take work.
 
-Report three lists, in this order: what is unreachable, what is idle and \
-could take work, and what is running and for how long. For anything \
-unreachable, say whether `wake` could help — that needs a `mac` in the \
-inventory, and `doctor` will say if there is none. Do not start, stop or move \
-anything: this is a look, and every mutating verb here asks for confirmation \
-first for the same reason.";
+Report three lists, in this order: what is unreachable, which GPUs are idle \
+(and, from `free_slots`, which of their hosts have a slot free), and what is \
+running and for how long. For anything unreachable, say whether `wake` could \
+help — that needs a `mac` in the inventory, and `doctor` will say if there is \
+none. Do not start, stop or move anything: this is a look, so do not call a \
+mutating verb at all. On more hosts than the configured \
+`limits.autoconfirm_max_hosts` one answers with a plan to confirm, but on at \
+most that many it acts at once.";
 
 /// `drift`.
 const DRIFT: &str = "\
 Find out how the hosts matching `{hosts}` differ from one another.
 
-Run `{command}` across them with the `run` tool. The answers come back folded: \
-hosts that said exactly the same thing are one row, with the hosts named as a \
-rangeset. That folding is the whole answer — one row means no drift, and \
-several rows are the drift itself.
+First decide whether `{command}` reads rather than writes. If it could change \
+anything on a host, stop and say so instead of running it. Running it to find \
+out is not safe: on at most the configured `limits.autoconfirm_max_hosts` \
+hosts the `run` tool acts at once without asking, and only a larger set gets \
+a plan back first.
+
+If it only reads, run it across them with the `run` tool. The answers come \
+back folded: hosts that said exactly the same thing are one row, with the \
+hosts named as a rangeset. That folding is the whole answer — one row means \
+no drift, and several rows are the drift itself.
 
 Report the rows largest first, and for each of the smaller ones say which \
 hosts are in it and how their answer differs from the majority's. A host that \
 could not be reached is not a difference of opinion; count it separately and \
 say so.
 
-If the command reaches more hosts than the confirmation limit allows, you will \
-get a plan and a `plan_token` instead of an answer. Read the plan out, and \
-call `run` again with the token only if the command is one that reads rather \
-than writes. Do not fix anything you find; say what differs and where.";
+If the set is larger than the confirmation limit, you will get a plan and a \
+`plan_token` instead of an answer. Read the plan out and call `run` again \
+with the token. Do not fix anything you find; say what differs and where.";
 
 /// `drain-report`.
 const DRAIN_REPORT: &str = "\
@@ -188,9 +224,12 @@ non-empty line of its stdout, and for most payloads that is the answer the run \
 was for.
 
 Then `ledger` with `by: \"manifest\"` for what the sweep cost in slot-hours. \
-The ledger is written by whichever client watched a job to its end, so it is a \
-record of observed work rather than of every job ever placed; if the numbers \
-look too small, say that rather than inventing the difference.
+It totals every manifest in its window, not only this one: report only the \
+row for `{manifest_id}`, and if there is no row for it, say so rather than \
+borrowing another manifest's numbers. The ledger is written by whichever \
+client watched a job to its end, so it is a record of observed work rather \
+than of every job ever placed; if the numbers look too small, say that rather \
+than inventing the difference.
 
 Finish with three sentences: how many jobs ran and how many failed, what the \
 failures have in common if anything, and what a person would have to do next. \
@@ -277,10 +316,99 @@ mod tests {
         assert!(refused.message.contains("manifest_id"), "{refused:?}");
     }
 
+    fn text(name: &str, pairs: &[(&str, serde_json::Value)]) -> String {
+        let rendered = render(name, Some(&arguments(pairs))).unwrap();
+        rendered
+            .messages
+            .into_iter()
+            .map(|message| {
+                message
+                    .content
+                    .as_text()
+                    .unwrap_or_else(|| panic!("{name} renders text"))
+                    .text
+                    .clone()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn drift_decides_read_or_write_before_it_calls_run() {
+        // Within `limits.autoconfirm_max_hosts` a mutating `run` executes with
+        // no plan at all, so "check when a plan comes back" was a check a
+        // writing command on a small set never reached.
+        let text = text("drift", &[("command", serde_json::json!("rm -rf /x"))]);
+        let condition = text
+            .find("reads rather than writes")
+            .unwrap_or_else(|| panic!("drift states the read-only condition: {text}"));
+        let call = text
+            .find("`run`")
+            .unwrap_or_else(|| panic!("drift names the run tool: {text}"));
+        assert!(
+            condition < call,
+            "the condition must precede the call: {text}"
+        );
+        assert!(
+            text.contains("stop"),
+            "a writing command is refused: {text}"
+        );
+        assert!(text.contains("autoconfirm_max_hosts"), "{text}");
+    }
+
+    #[test]
+    fn triage_does_not_promise_a_confirmation_autoconfirm_skips() {
+        let text = text("triage", &[]);
+        assert!(
+            !text.contains("asks for confirmation first"),
+            "small host sets autoconfirm: {text}"
+        );
+        assert!(text.contains("autoconfirm_max_hosts"), "{text}");
+        // An idle card is not a free slot: placement decides from slots.
+        assert!(!text.contains("idle and could take work"), "{text}");
+        assert!(text.contains("`free_slots`"), "{text}");
+    }
+
+    #[test]
+    fn drain_report_reads_only_its_own_manifest_from_the_ledger() {
+        // `ledger` totals every manifest; the report is about one of them.
+        let text = text(
+            "drain-report",
+            &[("manifest_id", serde_json::json!("sweep-7"))],
+        );
+        let ledger = text.find("`ledger`").expect("drain-report calls ledger");
+        let after = &text[ledger..];
+        assert!(after.contains("only the row for `sweep-7`"), "{text}");
+        assert!(after.contains("no row"), "a missing row is said: {text}");
+    }
+
     #[test]
     fn a_prompt_this_face_does_not_publish_says_which_it_does() {
         let refusal = render("summon", None).expect_err("no such prompt");
         assert!(refusal.message.contains("summon"), "{refusal:?}");
         assert!(refusal.message.contains("triage"), "{refusal:?}");
+    }
+
+    #[test]
+    fn an_undeclared_argument_is_refused_by_name() {
+        let error = render(
+            "drift",
+            Some(&arguments(&[("host", serde_json::json!("@gpu"))])),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert!(error.message.contains("\"host\""), "{}", error.message);
+        assert!(
+            error.message.contains("hosts, command"),
+            "{}",
+            error.message
+        );
+        let error = render("triage", Some(&arguments(&[("x", serde_json::json!(1))]))).unwrap_err();
+        assert!(error.message.contains("accepts none"), "{}", error.message);
+        render(
+            "drift",
+            Some(&arguments(&[("hosts", serde_json::json!("@gpu"))])),
+        )
+        .unwrap();
+        render("triage", Some(&arguments(&[]))).unwrap();
     }
 }

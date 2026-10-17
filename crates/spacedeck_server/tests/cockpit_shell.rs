@@ -20,6 +20,7 @@ use spacedeck::plan::PlanStore;
 use spacedeck::ssh::SshTransport;
 use spacedeck_server::Spacedeck;
 use spacedeck_server::http::{router, router_with_cockpit};
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tower::ServiceExt as _;
 
@@ -251,7 +252,12 @@ async fn the_service_worker_cache_name_changes_with_the_build_and_pages_come_fro
     // A constant name meant the worker's bytes never changed when the page
     // did, so the browser never installed a new worker and kept serving the
     // cached page after an upgrade.
-    let prefix = format!("'spacedeck-shell-{}-", env!("CARGO_PKG_VERSION"));
+    // The build follows the scope's prefix (see
+    // `the_worker_keeps_another_scopes_shell_on_activate`).
+    let prefix = format!(
+        "const SHELL = SHELL_PREFIX + '{}-",
+        env!("CARGO_PKG_VERSION")
+    );
     let start = source
         .find(&prefix)
         .unwrap_or_else(|| panic!("no versioned cache name: {source}"));
@@ -426,6 +432,149 @@ async fn the_worker_keeps_the_bundle_from_install_and_rides_out_a_proxy_5xx() {
     // A reverse proxy answering 502/503/504 for a stopped spacedeck is
     // "offline" for the page, not an answer to show.
     assert!(source.contains("response.status >= 500"), "{source}");
+}
+
+#[tokio::test]
+async fn the_worker_clears_only_its_own_older_shells_on_activate() {
+    let (deck, dir) = deck("sw-activate");
+    let (_, _, body) = fetch(router(deck, TOKEN.to_owned()), "/sw.js").await;
+    let _ = std::fs::remove_dir_all(dir);
+    let source = String::from_utf8(body).unwrap();
+    // Cache Storage is per origin, not per worker: a cockpit behind a shared
+    // origin (`tailscale serve`, a reverse proxy path) that deleted every key
+    // but its own erased other applications' offline caches.
+    let activate = source
+        .split("addEventListener('activate'")
+        .nth(1)
+        .and_then(|rest| rest.split("addEventListener('fetch'").next())
+        .unwrap_or_else(|| panic!("no activate handler: {source}"));
+    assert!(
+        !activate.contains("keys.filter((key) => key !== SHELL)"),
+        "every other cache was deleted: {activate}"
+    );
+    assert!(
+        activate.contains("key.startsWith(SHELL_PREFIX) && key !== SHELL"),
+        "only this scope's older shells are dropped: {activate}"
+    );
+    // Pre-scope shells are matched by their exact historical names; a bare
+    // prefix test would drop another cockpit's scoped shell, or another
+    // application's cache that shares the prefix.
+    assert!(
+        activate.contains("LEGACY_SHELL.test(key)"),
+        "pre-scope shells are not dropped by exact name: {activate}"
+    );
+    assert!(
+        !activate.contains("'spacedeck-shell-'"),
+        "an origin-wide prefix drops another cockpit's shell: {activate}"
+    );
+    assert!(
+        source.contains(
+            r"const LEGACY_SHELL = /^spacedeck-shell-(v1|\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?-[0-9a-f]{16})$/;"
+        ),
+        "{source}"
+    );
+}
+
+/// `encodeURIComponent`, as the worker applies it to its registration scope.
+fn encode_uri_component(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            write!(out, "%{byte:02X}").unwrap();
+        }
+    }
+    out
+}
+
+/// The worker's `LEGACY_SHELL` pattern: `spacedeck-shell-v1`, or
+/// `spacedeck-shell-<semver>-<16 lowercase hex>`.
+fn legacy_shell(key: &str) -> bool {
+    let Some(rest) = key.strip_prefix("spacedeck-shell-") else {
+        return false;
+    };
+    if rest == "v1" {
+        return true;
+    }
+    let Some((version, digest)) = rest.rsplit_once('-') else {
+        return false;
+    };
+    let semver_char = |c: char| c.is_ascii_alphanumeric() || ".-+".contains(c);
+    let core = version.split(['-', '+']).next().unwrap_or_default();
+    digest.len() == 16
+        && digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && core.split('.').count() == 3
+        && core
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        && version.chars().all(semver_char)
+}
+
+/// The cache-name prefix the worker derives for one registration scope.
+fn shell_prefix(scope: &str) -> String {
+    format!(
+        "spacedeck-shell-{}-",
+        encode_uri_component(scope).replace('-', "%2D")
+    )
+}
+
+#[tokio::test]
+async fn the_worker_keeps_another_scopes_shell_on_activate() {
+    let (deck, dir) = deck("sw-scope");
+    let (_, _, body) = fetch(router(deck, TOKEN.to_owned()), "/sw.js").await;
+    let _ = std::fs::remove_dir_all(dir);
+    let source = String::from_utf8(body).unwrap();
+    // Two cockpits under different paths of one origin (`/deck/` and `/ops/`
+    // behind one `tailscale serve`) share Cache Storage. With one origin-wide
+    // `spacedeck-shell-` prefix, each activation deleted the other's shell and
+    // the other cockpit no longer opened offline. The name is scoped to the
+    // worker's registration, and activation drops only that scope's keys.
+    assert!(
+        source.contains(
+            "const SHELL_SCOPE = encodeURIComponent(self.registration.scope).replace(/-/g, '%2D');"
+        ),
+        "the cache name is not derived from the registration scope: {source}"
+    );
+    assert!(
+        source.contains("const SHELL_PREFIX = `spacedeck-shell-${SHELL_SCOPE}-`;"),
+        "{source}"
+    );
+    // The scope's encoding carries no `-`, so the `-` after it ends the scope:
+    // one scope's prefix never begins another scope's key, even when one path
+    // is a prefix of the other or starts with a `-`.
+    let build = format!("{}-0123456789abcdef", env!("CARGO_PKG_VERSION"));
+    let scopes = [
+        "https://h.example/",
+        "https://h.example/deck/",
+        "https://h.example/deck/-x/",
+        "https://h.example/deck-x/",
+        "https://h.example/ops/",
+        "http://h.example/deck/",
+    ];
+    for own in scopes {
+        let prefix = shell_prefix(own);
+        let shell = format!("{prefix}{build}");
+        let stale = format!("{prefix}0.0.0-fedcba9876543210");
+        // What the activate filter drops: this scope's older shell, and any
+        // shell named before scoping.
+        let dropped = |key: &str| (key.starts_with(&prefix) && key != shell) || legacy_shell(key);
+        assert!(dropped(&stale), "{own}: an older own shell is kept");
+        assert!(!dropped(&shell), "{own}: the current shell is dropped");
+        for other in scopes.iter().filter(|other| **other != own) {
+            let theirs = format!("{}{build}", shell_prefix(other));
+            assert!(!dropped(&theirs), "{own} drops {other}'s shell");
+        }
+        // Another application's cache is never this worker's to delete. A
+        // pre-scope shell has no current owner, and would otherwise stay on
+        // every device that ever installed the cockpit.
+        assert!(!dropped("other-app-cache"));
+        assert!(!dropped("spacedeck-shell-of-another-app"), "{own}");
+        assert!(dropped(&format!("spacedeck-shell-{build}")), "{own}");
+        assert!(dropped("spacedeck-shell-v1"), "{own}");
+    }
 }
 
 #[tokio::test]

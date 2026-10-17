@@ -1839,6 +1839,36 @@ impl FleetOps for HttpOps {
         })
     }
 
+    fn peek_for_backend<'a>(
+        &'a self,
+        host: &'a str,
+        session: &'a str,
+        backend: spacedeck::session::Backend,
+    ) -> OpsFuture<'a, Result<String, OpsError>> {
+        Box::pin(async move {
+            let mut url = self.session_url(host, session)?;
+            url.query_pairs_mut()
+                .append_pair("backend", backend.as_str());
+            let envelope: PeekEnvelope = Self::decode(self.get_url(url).await?, "session peek")?;
+            if envelope.host != host
+                || envelope.session != session
+                || envelope.backend != backend.as_str()
+            {
+                return Err(OpsError::transport(
+                    format!(
+                        "session peek response named {}/{} ({:?}); expected {host}/{session} ({})",
+                        envelope.host,
+                        envelope.session,
+                        envelope.backend,
+                        backend.as_str()
+                    ),
+                    false,
+                ));
+            }
+            Ok(envelope.text)
+        })
+    }
+
     fn history(&self) -> OpsFuture<'_, Result<Counted<HistoryRow>, OpsError>> {
         Box::pin(async move {
             let envelope: HistoryEnvelope =
@@ -3061,6 +3091,25 @@ mod tests {
         }
         assert!(server.requests.lock().unwrap().is_empty());
         server.stop().await;
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn http_peek_for_backend_sends_and_checks_selected_backend() {
+        let server = EchoServer::start().await;
+        let ops = HttpOps::new(&server.base, "test-token").unwrap();
+
+        let text = ops
+            .peek_for_backend("edge", "main", spacedeck::session::Backend::Tmux)
+            .await
+            .expect("selected-backend peek");
+        assert_eq!(text, "echo");
+        let requests = server.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1, "unexpected requests: {requests:?}");
+        let parsed = reqwest::Url::parse(&format!("http://fixture{}", requests[0])).unwrap();
+        let query: std::collections::BTreeMap<_, _> = parsed.query_pairs().into_owned().collect();
+        assert_eq!(query.get("backend").map(String::as_str), Some("tmux"));
+        assert_eq!(query.get("lines").map(String::as_str), None);
     }
 
     #[test]

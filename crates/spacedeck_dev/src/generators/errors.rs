@@ -215,6 +215,11 @@ const ERROR_ENUMS: &[(&str, &str, &str)] = &[
         "ServeError",
         "spacedeck_server::http",
     ),
+    (
+        "crates/spacedeck_server/src/mcp_sessions.rs",
+        "BoundedSessionError",
+        "spacedeck_server::mcp_sessions",
+    ),
 ];
 
 /// Where an error enum can live, for the completeness check below.
@@ -369,7 +374,9 @@ fn render_exit_codes(out: &mut String) -> Result<()> {
         out,
         "The exit code classifies the *fan-out*, never a remote command's own \
          status: a remote exit code is per-host data in the results. A query \
-         that succeeded exits 0 whatever it found.\n"
+         that succeeded exits 0 whatever it found. `jobs` and `sessions` listings \
+         succeed when at least one host answered; unreachable hosts remain counted \
+         in the summary. They exit 3 only when no host answered.\n"
     );
     let _ = writeln!(out, "| Code | Name | Meaning |");
     let _ = writeln!(out, "|------|------|---------|");
@@ -433,6 +440,24 @@ fn render_error_codes(out: &mut String) -> Result<()> {
                 format!("{name}::{} has no doc comment", variant.ident),
             )
         })?;
+        // The source comment gives exit 1 when some hosts answered. Listing
+        // commands are the intentional exception: their query succeeded and
+        // preserve unreachable hosts in the answer's summary instead.
+        let meaning = if variant.ident == "Unreachable" {
+            let clarified = meaning.replace(
+                "command-line exit 3 (or 1 when some hosts answered).",
+                "command-line exit 3 when no host answered (or 1 for a partial failure in other fan-outs). `jobs` and `sessions` listings exit 0 when any host answers; remaining unreachable hosts stay in `summary.unreachable`.",
+            );
+            if clarified == meaning {
+                return Err(Error::unclassifiable(
+                    GENERATOR,
+                    "ErrorCode::Unreachable exit wording changed without a matching documentation update",
+                ));
+            }
+            clarified
+        } else {
+            meaning
+        };
         let _ = writeln!(
             out,
             "| `{}` | {} |",
@@ -696,6 +721,24 @@ mod tests {
         for code in ["| `0` |", "| `1` |", "| `2` |", "| `3` |", "| `4` |"] {
             assert!(rendered.contains(code), "{code} is missing: {rendered}");
         }
+    }
+
+    #[test]
+    fn exit_codes_explain_partial_listing_success() {
+        let rendered = page();
+        assert!(rendered.contains(
+            "`jobs` and `sessions` listings succeed when at least one host answered; unreachable hosts remain counted in the summary. They exit 3 only when no host answered."
+        ));
+        let unreachable = rendered
+            .lines()
+            .find(|line| line.starts_with("| `unreachable` |"))
+            .expect("unreachable refusal code is listed");
+        assert!(
+            unreachable.contains(
+                "`jobs` and `sessions` listings exit 0 when any host answers; remaining unreachable hosts stay in `summary.unreachable`."
+            ),
+            "unreachable row does not explain successful partial listings: {unreachable}"
+        );
     }
 
     #[test]

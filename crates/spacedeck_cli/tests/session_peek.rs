@@ -444,12 +444,12 @@ if [ "$1" = list-sessions ]; then
     printf '%s\n' 'peek-session [Created 1s ago]'
     exit 0
 fi
-if [ "$1" = --session ] && [ "$3" = action ] && [ "$4" = list-clients ]; then
+if [ "${{1%%=*}}" = --session ] && [ "$2" = action ] && [ "$3" = list-clients ]; then
     finish
     printf '%s\n' clients
     exit 0
 fi
-if [ "$1" = --session ] && [ "$3" = action ] && [ "$4" = dump-screen ]; then
+if [ "${{1%%=*}}" = --session ] && [ "$2" = action ] && [ "$3" = dump-screen ]; then
     dumps=$(grep -c 'dump-screen' {calls_q} 2>/dev/null || true)
     if [ "$mode" = slow-first-read ]; then
         printf 'ready %s slow-first-read\n' "$$" >> {helpers_q}
@@ -467,10 +467,10 @@ if [ "$1" = --session ] && [ "$3" = action ] && [ "$4" = dump-screen ]; then
         finish
         exit 42
     fi
-    if [ "$5" = --path ]; then
-        path=$6
-    else
+    if [ "$4" = --path ]; then
         path=$5
+    else
+        path=$4
     fi
     if [ "$mode" = empty ]; then
         : > "$path"
@@ -831,10 +831,30 @@ fn json_lines(output: &Output) -> Vec<Value> {
         .collect()
 }
 
+/// Installed by a child process so this process never holds a writable
+/// descriptor on the executable: another thread's `fork` could inherit it,
+/// `exec` of the shim would fail with `ETXTBSY`, and a PATH search would run
+/// the real tool instead.
 fn write_executable(path: &Path, text: &str) {
-    private_file(path, text.as_bytes());
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-        .expect("make fake tool executable");
+    let mut staging = path.as_os_str().to_owned();
+    staging.push(".src");
+    let staging = std::path::PathBuf::from(staging);
+    std::fs::write(&staging, text)
+        .unwrap_or_else(|error| panic!("write {}: {error}", staging.display()));
+    let installed = std::process::Command::new("/usr/bin/install")
+        .args(["-m", "700"])
+        .arg(&staging)
+        .arg(path)
+        .output()
+        .unwrap_or_else(|error| panic!("install {}: {error}", path.display()));
+    assert!(
+        installed.status.success(),
+        "install {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    std::fs::remove_file(&staging)
+        .unwrap_or_else(|error| panic!("remove {}: {error}", staging.display()));
 }
 
 fn shell_quote(path: &Path) -> String {

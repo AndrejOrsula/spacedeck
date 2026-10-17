@@ -137,6 +137,19 @@ pub enum SessionError {
         /// The offending name.
         name: String,
     },
+    /// A zellij session whose name begins with `-` was asked to attach.
+    ///
+    /// `zellij attach` reads such a name as an option, and its `--` starts an
+    /// initial command rather than ending options, so no spelling attaches it.
+    /// Listing and peeking still work: they pass `--session=NAME`.
+    #[error(
+        "zellij cannot attach session {name:?} by name: a name that begins with `-` is read as \
+         an option; rename the session from inside zellij to attach it"
+    )]
+    ZellijOptionLikeName {
+        /// The name that zellij would interpret as an option.
+        name: String,
+    },
     /// The named session is not on that host.
     #[error("no session {name:?} on {host}; `spacedeck sessions --on {host}` lists what is there")]
     NoSuchSession {
@@ -204,6 +217,22 @@ pub fn check_name(name: &str) -> Result<(), SessionError> {
     Ok(())
 }
 
+/// Refuses names zellij would parse as attach options; other operations may use them.
+///
+/// # Errors
+///
+/// Returns [`SessionError::MalformedName`] for control characters, or
+/// [`SessionError::ZellijOptionLikeName`] for a leading-dash zellij name.
+pub fn check_attach_name(backend: Backend, name: &str) -> Result<(), SessionError> {
+    check_name(name)?;
+    if backend == Backend::Zellij && name.starts_with('-') {
+        return Err(SessionError::ZellijOptionLikeName {
+            name: name.to_owned(),
+        });
+    }
+    Ok(())
+}
+
 /// The script that lists every session on a host, from every backend it has.
 ///
 /// One exec, whatever is installed. A host with neither multiplexer answers
@@ -262,7 +291,7 @@ pub fn list_script() -> String {
     // the ordinary answer here, and one `set -e` would turn into a dead script.
     let _ = writeln!(
         s,
-        "    SD_C=$(zellij --session \"$SD_N\" action list-clients 2>/dev/null \
+        "    SD_C=$(zellij --session=\"$SD_N\" action list-clients 2>/dev/null \
          | tail -n +2 | wc -l)"
     );
     let _ = writeln!(
@@ -492,26 +521,52 @@ pub fn peek_script(backend: Backend, name: &str, lines: u32) -> String {
                     "test -n \"$SD_TMUX_SESSION_ID\" || printf '%s\\n' {missing} >&2"
                 );
                 let _ = writeln!(s, "test -n \"$SD_TMUX_SESSION_ID\" || exit 1");
-                let target = "\"=$SD_TMUX_SESSION_ID:\"";
-                let _ = writeln!(s, "printf 'data='");
-                let _ = writeln!(s, "tmux has-session -t {target} || exit 1");
-                let _ = writeln!(
-                    s,
-                    "tmux capture-pane -p -t {target} 2>/dev/null | tail -n {lines} | base64 | tr -d '\\n'"
-                );
+                tmux_capture_script(&mut s, name, "\"=$SD_TMUX_SESSION_ID:\"", lines);
             } else {
-                let target = sh_quote(&format!("={name}:"));
-                let _ = writeln!(s, "printf 'data='");
-                let _ = writeln!(
-                    s,
-                    "tmux capture-pane -p -t {target} 2>/dev/null | tail -n {lines} | base64 | tr -d '\\n'"
-                );
+                tmux_capture_script(&mut s, name, &sh_quote(&format!("={name}:")), lines);
             }
-            let _ = writeln!(s, "printf '\\n'");
         }
         Backend::Zellij => zellij_peek_script(&mut s, &quoted, lines),
     }
     s
+}
+
+/// Appends the failure-aware tmux pane read for one already-quoted target.
+///
+/// A failed read must not look like an empty pane. The obvious
+/// `capture-pane | tail | base64 | tr` reports only `tr`'s status, and `sh` has
+/// no `pipefail`, so a session that vanished between the listing and the read
+/// used to arrive as `data=` with nothing after it — a valid, empty pane. Each
+/// stage therefore runs as its own command substitution, whose status is that
+/// stage's own, and the `data=` record is printed only after all of them have
+/// succeeded.
+///
+/// A missing session or a failed capture exits 1 with tmux's own diagnostic on
+/// stderr, which the client already reports as a failed remote read with its
+/// host; an encoding stage that fails exits 70, as the zellij recipe does.
+///
+/// Command substitution strips trailing newlines, and blank lines at the bottom
+/// of a pane are part of what `tail` selects, so each captured value carries an
+/// `x` sentinel that is removed afterwards. The base64 stages need no sentinel:
+/// their newlines are line wrapping, not data, and `tr` removes them anyway.
+/// Shell variables cannot hold NUL bytes, which `capture-pane -p` does not
+/// emit.
+fn tmux_capture_script(s: &mut String, name: &str, target: &str, lines: u32) {
+    let failed = sh_quote(&format!("tmux could not read the pane of session {name}"));
+    let _ = writeln!(s, "tmux has-session -t {target} || exit 1");
+    let _ = writeln!(
+        s,
+        "SD_P=$(tmux capture-pane -p -t {target} && printf x) || {{ printf '%s\\n' {failed} >&2; exit 1; }}"
+    );
+    let _ = writeln!(s, "SD_P=${{SD_P%x}}");
+    let _ = writeln!(
+        s,
+        "SD_T=$(printf '%s' \"$SD_P\" | tail -n {lines} && printf x) || exit 70"
+    );
+    let _ = writeln!(s, "SD_T=${{SD_T%x}}");
+    let _ = writeln!(s, "SD_B=$(printf '%s' \"$SD_T\" | base64) || exit 70");
+    let _ = writeln!(s, "SD_B=$(printf '%s' \"$SD_B\" | tr -d '\\n') || exit 70");
+    let _ = writeln!(s, "printf 'data=%s\\n' \"$SD_B\"");
 }
 
 /// Appends the private, failure-aware zellij pane-read recipe.
@@ -585,12 +640,12 @@ fn zellij_peek_script(s: &mut String, quoted: &str, lines: u32) {
     // one that will disappear.
     let _ = writeln!(
         s,
-        "if zellij --session {quoted} action dump-screen --path \"$SD_T\" >/dev/null 2>&1; then :; else"
+        "if zellij --session={quoted} action dump-screen --path \"$SD_T\" >/dev/null 2>&1; then :; else"
     );
     let _ = writeln!(s, "  rm -f \"$SD_T\" 2>/dev/null || exit 70");
     let _ = writeln!(
         s,
-        "  zellij --session {quoted} action dump-screen \"$SD_T\" >/dev/null 2>&1 || exit 70"
+        "  zellij --session={quoted} action dump-screen \"$SD_T\" >/dev/null 2>&1 || exit 70"
     );
     let _ = writeln!(s, "fi");
     let _ = writeln!(s, "if [ ! -f \"$SD_T\" ] || [ -L \"$SD_T\" ]; then");
@@ -723,13 +778,19 @@ fn login_shell_word(word: &str) -> String {
 /// what `ssh` should receive when spawned without a local shell (`attach
 /// --exec`, the cockpit); a line printed for pasting additionally goes through
 /// [`attach_display`].
-#[must_use]
+///
+/// # Errors
+///
+/// Returns [`SessionError::MalformedName`] for control characters or
+/// [`SessionError::ZellijOptionLikeName`] when a zellij name begins with `-`.
+#[must_use = "the constructed command must be used"]
 pub fn attach_command(
     backend: Backend,
     addr: &str,
     session: &str,
     user: Option<&str>,
-) -> Vec<String> {
+) -> Result<Vec<String>, SessionError> {
+    check_attach_name(backend, session)?;
     let mut argv = vec!["ssh".to_owned(), "-t".to_owned()];
     if let Some(user) = user {
         argv.push("-l".to_owned());
@@ -771,10 +832,13 @@ pub fn attach_command(
             "tmux attach -t {}",
             login_shell_word(&format!("={session}"))
         ),
-        // zellij takes the name positionally.
+        // zellij takes the name positionally. Its `--` starts an initial
+        // command rather than ending options, so a name that begins with `-`
+        // cannot be attached by name at all; `check_attach_name` refused it
+        // above rather than letting zellij read it as an option.
         Backend::Zellij => format!("zellij attach {}", login_shell_word(session)),
     });
-    argv
+    Ok(argv)
 }
 
 /// Builds the argv for handing a local terminal to a multiplexer.
@@ -829,7 +893,7 @@ async fn local_attach_argv_with_timeout(
     session: &str,
     lookup_timeout: Duration,
 ) -> Result<Vec<String>, SessionError> {
-    check_name(session)?;
+    check_attach_name(backend, session)?;
     if !host.local {
         return Err(SessionError::NotLocal {
             host: host.name.clone(),
@@ -1094,6 +1158,21 @@ mod tests {
     }
 
     #[test]
+    fn a_dash_led_zellij_name_is_bound_to_its_option_in_a_peek() {
+        // Attach refuses such a name, since zellij reads a bare `-work` as an
+        // option. A peek can still read the session, because every use of the
+        // name is joined to `--session=` and so can only be that option's value.
+        let script = peek_script(Backend::Zellij, "-work", 10);
+        let uses = script.matches("'-work'").count();
+        assert!(uses > 0, "{script}");
+        assert_eq!(
+            script.matches("--session='-work'").count(),
+            uses,
+            "{script}"
+        );
+    }
+
+    #[test]
     fn a_session_name_is_quoted_and_never_interpolated() {
         // Names reach here from agents and from HTTP requests.
         let script = peek_script(Backend::Tmux, "work; rm -rf ~", 10);
@@ -1151,14 +1230,14 @@ mod tests {
         // the address with spaces and the login shell splits them again, so
         // only a single pre-quoted word says exactly what was meant.
         assert_eq!(
-            attach_command(Backend::Zellij, "edge", "work", None),
+            attach_command(Backend::Zellij, "edge", "work", None).unwrap(),
             vec!["ssh", "-t", "--", "edge", "zellij attach 'work'"]
         );
         // tmux spells its target with a flag; getting this wrong prints a line
         // that looks right and does not work. The `=` asks tmux for an exact
         // session name rather than a prefix or a pattern.
         assert_eq!(
-            attach_command(Backend::Tmux, "queue1", "run", None),
+            attach_command(Backend::Tmux, "queue1", "run", None).unwrap(),
             vec!["ssh", "-t", "--", "queue1", "tmux attach -t '=run'"]
         );
     }
@@ -1170,7 +1249,7 @@ mod tests {
         // where those differ is a different account — and the sessions just
         // listed live in the first one's $HOME.
         assert_eq!(
-            attach_command(Backend::Tmux, "queue1", "run", Some("alice")),
+            attach_command(Backend::Tmux, "queue1", "run", Some("alice")).unwrap(),
             vec![
                 "ssh",
                 "-t",
@@ -1209,6 +1288,8 @@ mod tests {
         "x|echo INJECTED&",
         "%self",
         "!!",
+        "-c",
+        "--help",
         "=ls",
     ];
 
@@ -1246,7 +1327,6 @@ mod tests {
     /// A private directory holding stub `tmux`, `zellij` and `ssh` programs
     /// that print their argv NUL-separated and nothing else.
     fn stub_bin() -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt as _;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -1259,8 +1339,7 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         for program in ["tmux", "zellij", "ssh"] {
             let path = dir.join(program);
-            std::fs::write(&path, "#!/bin/sh\nprintf '%s\\0' \"$@\"\n").unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_exec::install_executable(&path, "#!/bin/sh\nprintf '%s\\0' \"$@\"\n");
         }
         dir
     }
@@ -1389,7 +1468,10 @@ mod tests {
         for (shell, flags) in shells_under_test() {
             for &name in HOSTILE_NAMES {
                 for backend in [Backend::Tmux, Backend::Zellij] {
-                    let argv = attach_command(backend, "edge", name, Some("alice"));
+                    if backend == Backend::Zellij && name.starts_with('-') {
+                        continue;
+                    }
+                    let argv = attach_command(backend, "edge", name, Some("alice")).unwrap();
                     let address = argv.iter().position(|word| word == "--").unwrap() + 1;
                     assert_eq!(argv[address], "edge");
                     let remote = argv[address + 1..].join(" ");
@@ -1417,14 +1499,13 @@ mod tests {
         // tmux after matching the literal name.
         let bin = stub_bin();
         let tmux = bin.join("tmux");
-        std::fs::write(
+        crate::test_exec::install_executable(
             &tmux,
             "#!/bin/sh\nif [ \"$1\" = list-sessions ]; then printf '%s\\n' '$9|$0'; exit 0; fi\nif [ \"$1\" = attach ]; then printf '%s\\0' \"$@\"; exit 0; fi\nexit 97\n",
-        )
-        .unwrap();
+        );
 
         for (shell, flags) in shells_under_test() {
-            let argv = attach_command(Backend::Tmux, "edge", "$0", Some("alice"));
+            let argv = attach_command(Backend::Tmux, "edge", "$0", Some("alice")).unwrap();
             let address = argv.iter().position(|word| word == "--").unwrap() + 1;
             let remote = argv[address + 1..].join(" ");
             assert_eq!(
@@ -1455,15 +1536,14 @@ mod tests {
         let state = bin.join("lookup-used");
         let tmux = bin.join("tmux");
         let state = crate::render::sh_quote(&state.display().to_string());
-        std::fs::write(
+        crate::test_exec::install_executable(
             &tmux,
             format!(
                 "#!/bin/sh\nif [ \"$1\" = list-sessions ]; then if [ -e {state} ]; then exit 0; fi; : > {state}; printf '%s\\n' '$9|$0'; exit 0; fi\nif [ \"$1\" = attach ]; then printf '%s\\0' \"$@\"; exit 0; fi\nexit 97\n"
             ),
-        )
-        .unwrap();
+        );
 
-        let argv = attach_command(Backend::Tmux, "edge", "$0", None);
+        let argv = attach_command(Backend::Tmux, "edge", "$0", None).unwrap();
         let address = argv.iter().position(|word| word == "--").unwrap() + 1;
         let remote = argv[address + 1..].join(" ");
         assert_eq!(
@@ -1480,7 +1560,7 @@ mod tests {
         let bin = stub_bin();
         for (shell, flags) in shells_under_test() {
             for &name in HOSTILE_NAMES {
-                let argv = attach_command(Backend::Tmux, "edge", name, Some("alice"));
+                let argv = attach_command(Backend::Tmux, "edge", name, Some("alice")).unwrap();
                 let line = attach_display(&argv);
                 assert_eq!(
                     run_through(shell, flags, &line, &bin),
@@ -1499,8 +1579,6 @@ mod tests {
         // the attach line hands tmux has to be the exact-match form. Checked
         // against the real tmux on this machine, on a private socket in a
         // scratch directory so no server the operator runs is ever touched.
-        use std::os::unix::fs::PermissionsExt as _;
-
         let Ok(found) = std::process::Command::new("sh")
             .args(["-c", "command -v tmux"])
             .output()
@@ -1534,7 +1612,7 @@ mod tests {
         let bin = scratch.dir.join("bin");
         std::fs::create_dir(&bin).unwrap();
         let stub = bin.join("tmux");
-        std::fs::write(
+        crate::test_exec::install_executable(
             &stub,
             format!(
                 "#!/bin/sh\nif [ \"$1\" = attach ]; then shift; exec {} -S {} list-windows \"$@\" -F '#{{session_name}}'; fi\nexec {} -S {} \"$@\"\n",
@@ -1543,11 +1621,9 @@ mod tests {
                 crate::render::sh_quote(&tmux),
                 crate::render::sh_quote(&socket.display().to_string()),
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let resolve = |name: &str| {
-            let argv = attach_command(Backend::Tmux, "edge", name, None);
+            let argv = attach_command(Backend::Tmux, "edge", name, None).unwrap();
             let path = format!(
                 "{}:{}",
                 bin.display(),
@@ -1603,8 +1679,6 @@ mod tests {
         // active pane. Checked against the real tmux on a private socket in a
         // scratch directory, with no config file, so no server or setting the
         // operator has is touched.
-        use std::os::unix::fs::PermissionsExt as _;
-
         let Ok(found) = std::process::Command::new("sh")
             .args(["-c", "command -v tmux && command -v base64"])
             .output()
@@ -1650,16 +1724,14 @@ mod tests {
         let bin = scratch.dir.join("bin");
         std::fs::create_dir(&bin).unwrap();
         let stub = bin.join("tmux");
-        std::fs::write(
+        crate::test_exec::install_executable(
             &stub,
             format!(
                 "#!/bin/sh\nexec {} -f /dev/null -S {} \"$@\"\n",
                 crate::render::sh_quote(&tmux),
                 crate::render::sh_quote(&socket.display().to_string()),
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let peek = |name: &str| {
             let path = format!(
                 "{}:{}",
@@ -1673,7 +1745,7 @@ mod tests {
             scratch.private_env(&mut command);
             let out = command.output().unwrap();
             if !out.status.success() {
-                if name == "$999" {
+                if name == "$999" || name == "my" {
                     assert!(
                         String::from_utf8_lossy(&out.stderr).contains(name),
                         "missing peek target error omitted {name:?}: {}",
@@ -1698,7 +1770,9 @@ mod tests {
         assert_eq!(
             outcomes,
             [
-                ("my", Some(String::new())),
+                // No session is named exactly `my`. The read fails rather than
+                // passing off a failed capture as an empty pane.
+                ("my", None),
                 ("mysession", Some("MYSESSION".to_owned())),
                 ("=foo", Some("EQFOO".to_owned())),
                 ("foo", Some("FOO".to_owned())),
@@ -1711,8 +1785,6 @@ mod tests {
 
     #[test]
     fn a_tmux_listing_preserves_fields_under_a_non_utf8_locale() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let found = std::process::Command::new("sh")
             .args(["-c", "command -v tmux"])
             .output()
@@ -1738,19 +1810,16 @@ mod tests {
         let bin = scratch.dir.join("bin");
         std::fs::create_dir(&bin).unwrap();
         let tmux_stub = bin.join("tmux");
-        std::fs::write(
+        crate::test_exec::install_executable(
             &tmux_stub,
             format!(
                 "#!/bin/sh\nexec {} -f /dev/null -S {} \"$@\"\n",
                 crate::render::sh_quote(&tmux),
                 crate::render::sh_quote(&scratch.socket.display().to_string()),
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&tmux_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let zellij_stub = bin.join("zellij");
-        std::fs::write(&zellij_stub, "#!/bin/sh\nexit 127\n").unwrap();
-        std::fs::set_permissions(&zellij_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exec::install_executable(&zellij_stub, "#!/bin/sh\nexit 127\n");
 
         let path = format!(
             "{}:{}",
@@ -1795,6 +1864,18 @@ mod tests {
         assert!(check_name("work").is_ok());
         assert!(check_name("").is_err());
         assert!(check_name("a\nb").is_err());
+    }
+
+    #[test]
+    fn zellij_attach_refuses_option_like_names_but_tmux_accepts_them() {
+        for name in ["-c", "--help"] {
+            assert!(matches!(
+                attach_command(Backend::Zellij, "edge", name, None),
+                Err(SessionError::ZellijOptionLikeName { name: found }) if found == name
+            ));
+            assert!(attach_command(Backend::Tmux, "edge", name, None).is_ok());
+        }
+        assert!(check_name("-c").is_ok());
     }
 
     #[test]

@@ -184,7 +184,6 @@ fn run(program: &Path, args: &[&str], cwd: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
@@ -329,13 +328,30 @@ mod tests {
         }
     }
 
-    fn write_executable(path: &Path, contents: &str) {
-        fs::write(path, contents).expect("write subprocess fixture");
-        let mut permissions = fs::metadata(path)
-            .expect("read subprocess fixture metadata")
-            .permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(path, permissions).expect("make subprocess fixture executable");
+    /// Installed by a child process so this process never holds a writable
+    /// descriptor on the executable: another thread's `fork` could inherit it,
+    /// `exec` of the shim would fail with `ETXTBSY`, and a PATH search would run
+    /// the real tool instead.
+    fn write_executable(path: &Path, text: &str) {
+        let mut staging = path.as_os_str().to_owned();
+        staging.push(".src");
+        let staging = std::path::PathBuf::from(staging);
+        std::fs::write(&staging, text)
+            .unwrap_or_else(|error| panic!("write {}: {error}", staging.display()));
+        let installed = std::process::Command::new("/usr/bin/install")
+            .args(["-m", "700"])
+            .arg(&staging)
+            .arg(path)
+            .output()
+            .unwrap_or_else(|error| panic!("install {}: {error}", path.display()));
+        assert!(
+            installed.status.success(),
+            "install {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&installed.stderr)
+        );
+        std::fs::remove_file(&staging)
+            .unwrap_or_else(|error| panic!("remove {}: {error}", staging.display()));
     }
 
     fn sh_quote(value: impl AsRef<str>) -> String {

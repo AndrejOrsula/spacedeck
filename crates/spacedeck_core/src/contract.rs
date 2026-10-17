@@ -409,7 +409,9 @@ impl From<&crate::session::SessionError> for ErrorCode {
         use crate::session::SessionError as E;
 
         match error {
-            E::MalformedTarget { .. } | E::MalformedName { .. } => Self::InvalidArguments,
+            E::MalformedTarget { .. }
+            | E::MalformedName { .. }
+            | E::ZellijOptionLikeName { .. } => Self::InvalidArguments,
             #[cfg(feature = "system")]
             E::NotLocal { .. } => Self::InvalidArguments,
             E::NoSuchSession { .. } => Self::NotFound,

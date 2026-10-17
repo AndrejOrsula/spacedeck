@@ -384,14 +384,13 @@ impl Transport for UncertainGangCleanup {
                     host.state_root.as_deref().expect("test state root"),
                     "machine-a",
                 );
-                let metadata_command = spacedeck_core::render::WireCommand::default()
-                    .render_script(&spacedeck_core::render::Script::new([
-                        "cat",
-                        "--",
-                        &format!("{}/meta.json", state_root.job_dir(&id)),
-                    ]))
-                    .expect("metadata command");
-                if command == metadata_command {
+                // The metadata read: the one script that names this rank's
+                // `meta.json` and can answer that it is absent.
+                let metadata_path = format!("{}/meta.json", state_root.job_dir(&id));
+                let is_metadata_read = decoded_wire_script(command).is_some_and(|script| {
+                    script.contains(&metadata_path) && script.contains("spacedeck-meta=absent")
+                });
+                if is_metadata_read {
                     return Ok(ExecOutcome {
                         exit: Some(0),
                         stdout: serde_json::json!({
@@ -1127,9 +1126,11 @@ fn poll_identity_jobs(root: &Path, run_a: &str, run_b: &str) -> (StateRoot, Path
     let state_root = StateRoot::under(&state_base, "machine-a");
     let jobs = Path::new(state_root.path()).join("jobs");
     std::fs::create_dir_all(&jobs).expect("jobs directory");
+    restrict_tree(root, &jobs);
 
     let linked_job = jobs.join("sd-01ARZ3NDEKTSV4RRFFQ69G5FAV");
     std::fs::create_dir(&linked_job).expect("linked job directory");
+    restrict_tree(root, &linked_job);
     std::fs::write(
         linked_job.join("meta.json"),
         serde_json::json!({
@@ -1147,6 +1148,7 @@ fn poll_identity_jobs(root: &Path, run_a: &str, run_b: &str) -> (StateRoot, Path
 
     let valid_job = jobs.join("sd-01ARZ3NDEKTSV4RRFFQ69G5FAW");
     std::fs::create_dir(&valid_job).expect("valid job directory");
+    restrict_tree(root, &valid_job);
     std::fs::write(
         valid_job.join("meta.json"),
         serde_json::json!({
@@ -2085,4 +2087,14 @@ async fn concurrent_clients_racing_a_zero_slot_tenant_cap_admit_exactly_one() {
 
     let _ = client_a.cancel(&target, &winner, 2).await;
     cleanup.finish();
+}
+
+/// Restricts every directory from `leaf` up to `root` to 0700, so the fixture
+/// does not depend on the process umask: target state refuses group-writable
+/// path components.
+fn restrict_tree(root: &std::path::Path, leaf: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    for dir in leaf.ancestors().take_while(|dir| dir.starts_with(root)) {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
 }

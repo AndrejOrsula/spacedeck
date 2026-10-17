@@ -451,8 +451,9 @@ pub struct PlansRevokeArgs {
 pub struct ResumeArgs {
     /// The manifest's name, as its `[manifest] name` gives it.
     pub manifest_id: String,
-    /// Select one coordinated run when the manifest name has multiple runs.
-    /// Omit only when the authority catalog contains exactly one run.
+    /// The coordinated run to re-adopt: when given, it selects exactly that
+    /// run. Required only when the manifest name matches more than one run;
+    /// omit it only when the authority catalog contains exactly one.
     pub run_id: Option<String>,
     /// Host-set expression narrowing a matrix resume: the rest is placed only
     /// on hosts in both this set and each job's own `on`, never outside it.

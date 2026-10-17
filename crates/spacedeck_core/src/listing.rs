@@ -108,6 +108,9 @@ pub async fn list_jobs(
 /// retention sweep is best-effort and reports failures through
 /// [`JobListing::prune_failed`]. `Retention::Skip` and `Retention::Days(0)` do
 /// not contact the authority or sweep any host.
+///
+/// Each host's poll is unbounded here; a face uses [`list_jobs_within`] with
+/// its configured `telemetry_timeout`.
 pub async fn list_jobs_with_run_authority(
     client: &JobClient<'_>,
     hosts: &[Host],
@@ -117,6 +120,56 @@ pub async fn list_jobs_with_run_authority(
     authority: Option<&TokenAuthority>,
     inventory: &[Host],
 ) -> JobListing {
+    list_jobs_within(
+        client,
+        hosts,
+        scope,
+        concurrency,
+        retention,
+        authority,
+        inventory,
+        std::time::Duration::ZERO,
+    )
+    .await
+}
+
+/// [`list_jobs_with_run_authority`], with each host's poll bounded by
+/// `deadline`.
+///
+/// The transport waits for a channel to close and has no bound of its own, so
+/// one host whose SSH connects but whose shell never answers held the whole
+/// listing — and `jobs` on every face behind it — forever. The bound covers the
+/// poll's connection, a cold capability probe and the read itself, as it does
+/// for session listing ([`crate::ops::sessions`]); every face passes the
+/// configured `telemetry_timeout`. A host that runs out of time is counted in
+/// [`JobListing::unreachable`], exactly as a host whose poll failed.
+/// The poll is read-only, so abandoning it leaves nothing half-done.
+/// `Duration::ZERO` means no bound.
+///
+/// Each host's retention sweep is bounded by the same `deadline`, so a host
+/// whose prune wedges no longer holds every listing that asked for retention.
+/// Abandoning a sweep leaves no state the next sweep cannot finish: candidate
+/// scans, metadata reads and polls are reads; the sidecar CAS is a
+/// length-framed, locked, atomic replace that either lands or does not, and a
+/// permit already released is accepted again without a second transition;
+/// each deletion rechecks age, active index, ended marker and identity on the
+/// target, and runs only after its permit is durably released. The abandoned
+/// work may still finish on the target. A timed-out sweep is
+/// [`crate::transport::TransportError::TimedOut`], named in
+/// [`JobListing::prune_failed`] unless the host's poll fails too (it is then
+/// counted in [`JobListing::unreachable`] alone), and the listing proceeds to
+/// its poll.
+#[allow(clippy::too_many_arguments)]
+pub async fn list_jobs_within(
+    client: &JobClient<'_>,
+    hosts: &[Host],
+    scope: PollScope,
+    concurrency: usize,
+    retention: Retention,
+    authority: Option<&TokenAuthority>,
+    inventory: &[Host],
+    deadline: std::time::Duration,
+) -> JobListing {
     let mut listing = JobListing::default();
 
     if let Retention::Days(days) = retention
@@ -124,7 +177,11 @@ pub async fn list_jobs_with_run_authority(
     {
         let mut sweeps = Vec::with_capacity(hosts.len());
         for host in hosts {
-            sweeps.push(client.prune_with_run_authority(host, days, authority, inventory));
+            sweeps.push(sweep_within(
+                &host.name,
+                deadline,
+                client.prune_with_run_authority(host, days, authority, inventory),
+            ));
         }
         for (host, outcome) in hosts
             .iter()
@@ -140,10 +197,15 @@ pub async fn list_jobs_with_run_authority(
     // hosts paid nine connect timeouts in a row, one after another, on every
     // refresh. The futures are built in a loop rather than by `map` because a
     // closure borrowing `client` cannot satisfy the higher-ranked bound the
-    // by-host helper needs.
+    // by-host helper needs. Each poll is bounded on its own, so a wedged host
+    // costs one deadline rather than the whole answer.
     let mut polls = Vec::with_capacity(hosts.len());
     for host in hosts {
-        polls.push(client.poll_scoped(host, &[], scope));
+        polls.push(crate::transport::within(
+            &host.name,
+            deadline,
+            client.poll_scoped(host, &[], scope),
+        ));
     }
     let reports = crate::fanout::buffered(polls, concurrency).await;
 
@@ -188,10 +250,253 @@ pub async fn list_jobs_with_run_authority(
     listing
 }
 
+/// Awaits one host's retention sweep, abandoning it after `deadline`.
+///
+/// Not [`crate::transport::within`]: that bound reports a retryable
+/// `ReadTimedOut` and is reserved for reads. An abandoned sweep may still be
+/// running on the target, so the elapsed bound is the command timeout,
+/// [`crate::transport::TransportError::TimedOut`], which is not retryable.
+/// `Duration::ZERO` means no bound.
+async fn sweep_within(
+    host: &str,
+    deadline: std::time::Duration,
+    sweep: impl Future<Output = Result<usize, crate::jobs::JobClientError>>,
+) -> Result<usize, crate::jobs::JobClientError> {
+    if deadline.is_zero() {
+        return sweep.await;
+    }
+    match tokio::time::timeout(deadline, sweep).await {
+        Ok(outcome) => outcome,
+        Err(_) => Err(crate::jobs::JobClientError::Transport(
+            crate::transport::TransportError::TimedOut {
+                host: host.to_owned(),
+                timeout_ms: u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX),
+            },
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::JobRecord;
     use crate::job::{JobId, JobStatus};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    /// The real shell for every host but `wedged`, whose execs never finish: an
+    /// SSH session that connected to a machine whose shell never answers. The
+    /// wedged host's execs are counted, so a test can tell that it was asked
+    /// and abandoned rather than skipped.
+    struct Wedged {
+        inner: crate::transport::LocalTransport,
+        wedged_calls: AtomicUsize,
+    }
+
+    impl crate::transport::Transport for Wedged {
+        fn exec<'a>(
+            &'a self,
+            host: &'a crate::Host,
+            command: &'a str,
+            stdin: Option<&'a [u8]>,
+        ) -> crate::transport::BoxFuture<
+            'a,
+            Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
+        > {
+            if host.name == "wedged" {
+                self.wedged_calls.fetch_add(1, Ordering::SeqCst);
+                return Box::pin(std::future::pending());
+            }
+            self.inner.exec(host, command, stdin)
+        }
+    }
+
+    fn host(name: &str) -> crate::Host {
+        let root =
+            std::env::temp_dir().join(format!("spacedeck-listing-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        crate::Host {
+            name: name.to_owned(),
+            addr: name.to_owned(),
+            local: false,
+            peer_addr: None,
+            tags: Vec::new(),
+            gpus: 0,
+            slots: 1,
+            slots_explicit: true,
+            strict_gpu: false,
+            path: None,
+            state_root: Some(root.to_string_lossy().into_owned()),
+            mac: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wedged_host_is_counted_unreachable_at_the_deadline_not_waited_for() {
+        // Job listing had no per-host bound: one host whose SSH connects but
+        // whose shell never answers held `jobs` on the CLI, the server and the
+        // cockpit forever. With the bound it is the same unanswered host a
+        // failed poll produces, and the answering host's rows are kept.
+        let transport = Wedged {
+            inner: crate::transport::LocalTransport::new(),
+            wedged_calls: AtomicUsize::new(0),
+        };
+        let client = crate::jobs::JobClient::new(&transport);
+        let fine = host("fine");
+        let job = client
+            .submit(
+                &fine,
+                &crate::jobs::SubmitRequest {
+                    command: crate::manifest::RenderedCommand::Argv(vec![
+                        "sh".to_owned(),
+                        "-c".to_owned(),
+                        "exit 0".to_owned(),
+                    ]),
+                    log_cap_bytes: 0,
+                    ..crate::jobs::SubmitRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        let hosts = [fine.clone(), host("wedged")];
+
+        let listing = tokio::time::timeout(
+            Duration::from_secs(30),
+            super::list_jobs_within(
+                &client,
+                &hosts,
+                crate::launch::PollScope::All,
+                2,
+                super::Retention::Skip,
+                None,
+                &hosts,
+                // Wide enough for the answering host under a loaded parallel
+                // suite; the wedged host proves the bound either way.
+                Duration::from_secs(3),
+            ),
+        )
+        .await
+        .expect("a 3 s per-host deadline must end the listing");
+
+        assert!(transport.wedged_calls.load(Ordering::SeqCst) > 0);
+        assert_eq!(listing.unreachable, 1, "{listing:?}");
+        assert!(listing.prune_failed.is_empty(), "{listing:?}");
+        assert_eq!(listing.rows.len(), 1, "{listing:?}");
+        assert_eq!(listing.rows[0].host, "fine");
+        assert_eq!(listing.rows[0].job_id, job);
+    }
+
+    /// The real shell for every exec but `sweep`'s retention-candidate scan,
+    /// which never finishes: a host whose poll answers but whose prune wedges
+    /// (a hung `find` under a stale mount). Those scans are counted.
+    struct WedgedSweep {
+        inner: crate::transport::LocalTransport,
+        wedged_scans: AtomicUsize,
+    }
+
+    impl crate::transport::Transport for WedgedSweep {
+        fn exec<'a>(
+            &'a self,
+            host: &'a crate::Host,
+            command: &'a str,
+            stdin: Option<&'a [u8]>,
+        ) -> crate::transport::BoxFuture<
+            'a,
+            Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
+        > {
+            use base64::Engine as _;
+
+            let scan = command
+                .split_whitespace()
+                .find_map(|word| word.strip_prefix("SPACEDECK_SCRIPT_B64="))
+                .and_then(|encoded| {
+                    base64::engine::general_purpose::STANDARD
+                        .decode(encoded)
+                        .ok()
+                })
+                .is_some_and(|script| {
+                    String::from_utf8_lossy(&script).contains("prune-candidates-v1")
+                });
+            if host.name == "sweep" && scan {
+                self.wedged_scans.fetch_add(1, Ordering::SeqCst);
+                return Box::pin(std::future::pending());
+            }
+            self.inner.exec(host, command, stdin)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wedged_retention_sweep_is_reported_at_the_deadline_and_the_listing_proceeds() {
+        // The sweep ran unbounded before the bounded poll, so one host whose
+        // prune never answered held every face's `jobs` that asked for
+        // retention. With the bound the sweep is a named retention failure,
+        // the host still answers its poll, and the other host's rows stay.
+        let transport = WedgedSweep {
+            inner: crate::transport::LocalTransport::new(),
+            wedged_scans: AtomicUsize::new(0),
+        };
+        let client = crate::jobs::JobClient::new(&transport);
+        let fine = host("sweep-fine");
+        let job = client
+            .submit(
+                &fine,
+                &crate::jobs::SubmitRequest {
+                    command: crate::manifest::RenderedCommand::Argv(vec![
+                        "sh".to_owned(),
+                        "-c".to_owned(),
+                        "exit 0".to_owned(),
+                    ]),
+                    log_cap_bytes: 0,
+                    ..crate::jobs::SubmitRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        let hosts = [fine.clone(), host("sweep")];
+
+        let listing = tokio::time::timeout(
+            Duration::from_secs(30),
+            super::list_jobs_within(
+                &client,
+                &hosts,
+                crate::launch::PollScope::All,
+                2,
+                super::Retention::Days(7),
+                None,
+                &hosts,
+                // Wide enough for the answering host's sweep and poll under a
+                // loaded parallel suite; the wedged sweep proves the bound.
+                Duration::from_secs(3),
+            ),
+        )
+        .await
+        .expect("a 3 s per-host deadline must end a wedged retention sweep");
+
+        assert!(transport.wedged_scans.load(Ordering::SeqCst) > 0);
+        assert_eq!(listing.prune_failed, ["sweep"], "{listing:?}");
+        assert_eq!(listing.unreachable, 0, "{listing:?}");
+        assert_eq!(listing.rows.len(), 1, "{listing:?}");
+        assert_eq!(listing.rows[0].host, "sweep-fine");
+        assert_eq!(listing.rows[0].job_id, job);
+
+        // The elapsed bound is a command timeout, never a retryable read
+        // deadline: the abandoned sweep may still be mutating the target.
+        let elapsed = super::sweep_within(
+            "sweep",
+            Duration::from_millis(1),
+            std::future::pending::<Result<usize, crate::jobs::JobClientError>>(),
+        )
+        .await;
+        assert!(
+            matches!(
+                elapsed,
+                Err(crate::jobs::JobClientError::Transport(
+                    crate::transport::TransportError::TimedOut { ref host, timeout_ms: 1 }
+                )) if host == "sweep"
+            ),
+            "{elapsed:?}"
+        );
+    }
 
     #[test]
     fn legacy_job_record_serialization_omits_run_identity_fields() {

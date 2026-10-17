@@ -221,8 +221,7 @@ fn unknown_probe_path(sandbox: &Sandbox) -> PathBuf {
     // This stands in for Python raising PermissionError from os.killpg: the
     // generated shell must classify the helper result as unknown and refuse
     // to reclaim, rather than treating the helper failure as absence.
-    std::fs::write(&python, "#!/bin/sh\nprintf 'unknown\\n'\n").unwrap();
-    std::fs::set_permissions(&python, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    install_executable(&python, "#!/bin/sh\nprintf 'unknown\\n'\n");
     bin
 }
 
@@ -1312,7 +1311,7 @@ fn an_environment_value_survives_whatever_its_base64_padding_is() {
     let bin = sandbox.home.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let shim = bin.join("base64");
-    std::fs::write(
+    install_executable(
         &shim,
         "#!/bin/sh\n\
          # Strict base64: refuse input whose length is not a multiple of four,\n\
@@ -1327,9 +1326,7 @@ fn an_environment_value_survives_whatever_its_base64_padding_is() {
          else\n\
          \x20 exec /usr/bin/base64 \"$@\"\n\
          fi\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&shim, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    );
 
     let rendered = launch(&spec).unwrap();
     let (stdout, code) = run_wire_with_path(&rendered.script, &rendered.stdin, Some(&bin));
@@ -1422,14 +1419,12 @@ fn the_result_line_and_the_payload_path_both_reach_the_client() {
     let bin = sandbox.home.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let tool = bin.join("only-on-this-path");
-    std::fs::write(
+    install_executable(
         &tool,
         "#!/bin/sh
 echo tool-ran
 ",
-    )
-    .unwrap();
-    std::fs::set_permissions(&tool, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    );
 
     let mut spec = LaunchSpec::new(
         root.clone(),
@@ -1831,4 +1826,31 @@ fn group_alive(pgid: u32) -> bool {
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|s| s.success())
+}
+
+/// Installed by a child process so this process never holds a writable
+/// descriptor on the executable: another thread's `fork` could inherit it,
+/// `exec` of the shim would fail with `ETXTBSY`, and a PATH search would run
+/// the real tool instead.
+fn install_executable(path: impl AsRef<std::path::Path>, text: impl AsRef<[u8]>) {
+    let path = path.as_ref();
+    let mut staging = path.as_os_str().to_owned();
+    staging.push(".src");
+    let staging = std::path::PathBuf::from(staging);
+    std::fs::write(&staging, text)
+        .unwrap_or_else(|error| panic!("write {}: {error}", staging.display()));
+    let installed = std::process::Command::new("/usr/bin/install")
+        .args(["-m", "700"])
+        .arg(&staging)
+        .arg(path)
+        .output()
+        .unwrap_or_else(|error| panic!("install {}: {error}", path.display()));
+    assert!(
+        installed.status.success(),
+        "install {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    std::fs::remove_file(&staging)
+        .unwrap_or_else(|error| panic!("remove {}: {error}", staging.display()));
 }

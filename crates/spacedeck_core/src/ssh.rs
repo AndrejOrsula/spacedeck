@@ -9,7 +9,10 @@
 //! `direct-tcpip` channel, and the target's SSH handshake happens inside it, so
 //! the bastion never sees the credentials used on the far side. One bastion
 //! connection serves every host behind it. Chained jumps are refused rather
-//! than half-implemented.
+//! than half-implemented. `ProxyCommand` is not honoured: russh cannot use a
+//! local command as its transport, so an alias whose first obtained proxy
+//! setting is a command other than `none` is unresolved and refused, never
+//! connected to directly around the tunnel it names.
 //!
 //! Two honest limits, stated here rather than discovered later:
 //!
@@ -179,11 +182,27 @@ struct Source {
     line: usize,
 }
 
+/// A `ProxyCommand` obtained by one block or the top-level section.
+///
+/// russh cannot run a local command as its transport, so a command that wins
+/// the first-obtained-value contest makes the alias unresolved rather than
+/// becoming a direct connection that bypasses the operator's tunnel. It is
+/// kept even when the value is `none`, because OpenSSH treats `ProxyJump` and
+/// `ProxyCommand` as one slot: whichever is obtained first makes the other
+/// inert, and a `ProxyCommand none` therefore cancels a later `ProxyJump` too.
+/// The command text itself is not retained or echoed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProxyCommand {
+    none: bool,
+    source: Source,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HostBlock {
     entry: SshConfigEntry,
     _source: Source,
     unresolved: Vec<String>,
+    proxy_command: Option<ProxyCommand>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,6 +221,7 @@ struct MatchBlock {
     entry: SshConfigEntry,
     affects_connection: bool,
     unresolved: Vec<String>,
+    proxy_command: Option<ProxyCommand>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -225,6 +245,7 @@ pub struct SshConfigFile {
     global: SshConfigEntry,
     blocks: Vec<ConfigBlock>,
     global_unresolved: Vec<String>,
+    global_proxy_command: Option<ProxyCommand>,
 }
 
 /// Everything needed to open a connection to one host.
@@ -564,6 +585,7 @@ impl SshConfigFile {
         let mut user = None;
         let mut port = None;
         let mut proxy_jump: Option<String> = None;
+        let mut proxy_command: Option<&ProxyCommand> = None;
         let mut identity_files: Vec<String> = Vec::new();
         let mut unresolved: Vec<String> = self.global_unresolved.clone();
         unresolved.extend(
@@ -579,10 +601,12 @@ impl SshConfigFile {
 
         apply_entry(
             &self.global,
+            self.global_proxy_command.as_ref(),
             &mut hostname,
             &mut user,
             &mut port,
             &mut proxy_jump,
+            &mut proxy_command,
             &mut identity_files,
         );
         for block in &self.blocks {
@@ -591,10 +615,12 @@ impl SshConfigFile {
                     unresolved.extend(block.unresolved.iter().cloned());
                     apply_entry(
                         &block.entry,
+                        block.proxy_command.as_ref(),
                         &mut hostname,
                         &mut user,
                         &mut port,
                         &mut proxy_jump,
+                        &mut proxy_command,
                         &mut identity_files,
                     );
                 }
@@ -619,16 +645,29 @@ impl SshConfigFile {
                         unresolved.extend(block.unresolved.iter().cloned());
                         apply_entry(
                             &block.entry,
+                            block.proxy_command.as_ref(),
                             &mut hostname,
                             &mut user,
                             &mut port,
                             &mut proxy_jump,
+                            &mut proxy_command,
                             &mut identity_files,
                         );
                     }
                 }
                 ConfigBlock::Host(_) => {}
             }
+        }
+        // Connecting directly would silently bypass whatever the command
+        // tunnels through (a Cloudflare Access or IAP proxy, a SOCKS hop).
+        // `ssh` and rsync would still honour it; control traffic cannot.
+        if let Some(command) = proxy_command.filter(|command| !command.none) {
+            unresolved.push(format!(
+                "ProxyCommand at {}:{} is not supported for spacedeck control traffic; \
+                 use ProxyJump for this host instead",
+                command.source.path.display(),
+                command.source.line
+            ));
         }
 
         ResolvedTarget {
@@ -684,6 +723,7 @@ struct ConfigParser {
     blocks: Vec<ConfigBlock>,
     diagnostics: Vec<SshConfigDiagnostic>,
     global_unresolved: Vec<String>,
+    global_proxy_command: Option<ProxyCommand>,
     active: Option<usize>,
     active_invalid: bool,
     stack: Vec<PathBuf>,
@@ -701,6 +741,7 @@ impl ConfigParser {
             blocks: Vec::new(),
             diagnostics: Vec::new(),
             global_unresolved: Vec::new(),
+            global_proxy_command: None,
             active: None,
             active_invalid: false,
             stack: Vec::new(),
@@ -890,6 +931,7 @@ impl ConfigParser {
             },
             _source: source,
             unresolved: Vec::new(),
+            proxy_command: None,
         }));
         self.active = Some(index);
         self.active_invalid = false;
@@ -917,6 +959,7 @@ impl ConfigParser {
             entry: SshConfigEntry::default(),
             affects_connection: false,
             unresolved: Vec::new(),
+            proxy_command: None,
         }));
         self.active = Some(index);
         self.active_invalid = false;
@@ -979,7 +1022,7 @@ impl ConfigParser {
         }
         let target = match active {
             Some(index) => self.blocks.get_mut(index).map(|block| match block {
-                ConfigBlock::Host(block) => (&mut block.entry, None),
+                ConfigBlock::Host(block) => (&mut block.entry, &mut block.proxy_command),
                 ConfigBlock::Match(block) => {
                     // An unsupported predicate leaves the meaning of every
                     // option in its block unknown. Treat an option we do not
@@ -989,12 +1032,12 @@ impl ConfigParser {
                     if block.unsupported.is_some() || is_connection_setting(keyword) {
                         block.affects_connection = true;
                     }
-                    (&mut block.entry, block.unsupported.as_ref())
+                    (&mut block.entry, &mut block.proxy_command)
                 }
             }),
-            None => Some((&mut self.global, None)),
+            None => Some((&mut self.global, &mut self.global_proxy_command)),
         };
-        let Some((entry, _unsupported)) = target else {
+        let Some((entry, proxy_command)) = target else {
             return;
         };
         match keyword {
@@ -1018,9 +1061,19 @@ impl ConfigParser {
             "identityfile" => {
                 entry.identity_files.extend(values.iter().cloned());
             }
+            // OpenSSH keeps whichever of `ProxyJump` and `ProxyCommand` it
+            // obtains first and ignores the other, `none` included.
             "proxyjump" => {
-                if entry.proxy_jump.is_none() {
+                if entry.proxy_jump.is_none() && proxy_command.is_none() {
                     entry.proxy_jump = Some(value.clone());
+                }
+            }
+            "proxycommand" => {
+                if entry.proxy_jump.is_none() && proxy_command.is_none() {
+                    *proxy_command = Some(ProxyCommand {
+                        none: values.len() == 1 && value.eq_ignore_ascii_case("none"),
+                        source: source.clone(),
+                    });
                 }
             }
             _ => {}
@@ -1042,6 +1095,7 @@ impl ConfigParser {
             global: self.global,
             blocks: self.blocks,
             global_unresolved: self.global_unresolved,
+            global_proxy_command: self.global_proxy_command,
         }
     }
 }
@@ -1344,12 +1398,15 @@ fn host_patterns_match(patterns: &[String], alias: &str) -> bool {
     positive
 }
 
-fn apply_entry(
+#[allow(clippy::too_many_arguments)]
+fn apply_entry<'a>(
     entry: &SshConfigEntry,
+    entry_proxy_command: Option<&'a ProxyCommand>,
     hostname: &mut Option<String>,
     user: &mut Option<String>,
     port: &mut Option<u16>,
     proxy_jump: &mut Option<String>,
+    proxy_command: &mut Option<&'a ProxyCommand>,
     identity_files: &mut Vec<String>,
 ) {
     if hostname.is_none() {
@@ -1361,8 +1418,11 @@ fn apply_entry(
     if port.is_none() {
         *port = entry.port;
     }
-    if proxy_jump.is_none() {
+    // One slot for both: a block obtains at most one of them, and the first
+    // block to obtain either decides the route.
+    if proxy_jump.is_none() && proxy_command.is_none() {
         proxy_jump.clone_from(&entry.proxy_jump);
+        *proxy_command = entry_proxy_command;
     }
     identity_files.extend(entry.identity_files.iter().cloned());
 }
@@ -2974,8 +3034,8 @@ impl SshTransport {
         }
         Ok(ExecOutcome {
             exit,
-            stdout: String::from_utf8_lossy(&stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            stdout: crate::transport::utf8_lossy_owned(stdout),
+            stderr: crate::transport::utf8_lossy_owned(stderr),
             truncated,
         })
     }
@@ -3103,6 +3163,9 @@ async fn authenticate(
 ) -> Result<(), TransportError> {
     let mut attempts: Vec<String> = Vec::new();
 
+    // `SSH_AUTH_SOCK` is a Unix socket; elsewhere (a compile surface only,
+    // native Windows being a non-goal) authentication goes to key files.
+    #[cfg(unix)]
     if let Ok(mut agent) = russh::keys::agent::client::AgentClient::connect_env().await
         && let Ok(identities) = agent.request_identities().await
     {
@@ -4626,6 +4689,85 @@ Host *
                 .map(|j| j.host),
             Some("bastion".to_owned())
         );
+    }
+
+    /// A `ProxyCommand` russh cannot run must not become a direct connection:
+    /// a Cloudflare Access or other tunnel would be silently bypassed.
+    #[test]
+    fn a_matching_proxy_command_is_refused_with_its_source() {
+        let cfg = SshConfigFile::parse(
+            "Host tunnelled\n  HostName tunnelled.example\n  ProxyCommand cloudflared access ssh --hostname %h\nHost plain\n  HostName plain.example\n",
+        );
+        let error = cfg
+            .resolve_checked("tunnelled", "me")
+            .expect_err("a ProxyCommand host must not connect directly")
+            .to_string();
+        assert!(error.contains("ProxyCommand"), "{error}");
+        assert!(error.contains("ProxyJump"), "{error}");
+        assert!(error.contains(":3"), "{error}");
+        // A block that does not match the alias leaves it untouched.
+        assert_eq!(
+            cfg.resolve_checked("plain", "me")
+                .expect("an unrelated host remains usable")
+                .hostname,
+            "plain.example"
+        );
+    }
+
+    #[test]
+    fn a_top_level_proxy_command_is_refused_for_every_alias() {
+        let cfg = SshConfigFile::parse("ProxyCommand nc %h %p\nHost a\n  HostName a.example\n");
+        let error = cfg
+            .resolve_checked("a", "me")
+            .expect_err("a global ProxyCommand applies to every alias")
+            .to_string();
+        assert!(error.contains("ProxyCommand"), "{error}");
+    }
+
+    #[test]
+    fn proxy_command_none_is_a_direct_connection() {
+        let cfg = SshConfigFile::parse(
+            "Host direct\n  ProxyCommand none\nHost *\n  ProxyCommand nc %h %p\n",
+        );
+        let target = cfg
+            .resolve_checked("direct", "me")
+            .expect("ProxyCommand none disables the inherited command");
+        assert!(target.proxy_jump.is_none());
+        assert!(cfg.resolve_checked("other", "me").is_err());
+    }
+
+    /// OpenSSH keeps the first `ProxyJump` or `ProxyCommand` it obtains, across
+    /// blocks and within one, and ignores the other.
+    #[test]
+    fn the_first_of_proxy_jump_and_proxy_command_wins() {
+        let cfg = SshConfigFile::parse(
+            "Host jumped\n  ProxyJump bastion\nHost same-block\n  ProxyJump bastion\n  ProxyCommand nc %h %p\nHost commanded\n  ProxyCommand nc %h %p\n  ProxyJump bastion\nHost *\n  ProxyCommand nc %h %p\n  ProxyJump fallback\n",
+        );
+        for alias in ["jumped", "same-block"] {
+            let target = cfg
+                .resolve_checked(alias, "me")
+                .expect("an earlier ProxyJump makes a later ProxyCommand inert");
+            assert_eq!(
+                target.proxy_jump.map(|jump| jump.host),
+                Some("bastion".to_owned())
+            );
+        }
+        let error = cfg
+            .resolve_checked("commanded", "me")
+            .expect_err("an earlier ProxyCommand makes a later ProxyJump inert")
+            .to_string();
+        assert!(error.contains("ProxyCommand"), "{error}");
+        let target = cfg.resolve("commanded", "me");
+        assert!(target.proxy_jump.is_none(), "{target:?}");
+        // The wildcard's ProxyCommand is first for every other alias, so its
+        // later ProxyJump is ignored rather than used.
+        let target = cfg.resolve("other", "me");
+        assert!(target.proxy_jump.is_none(), "{target:?}");
+        assert!(!target.unresolved.is_empty());
+        // `ProxyJump none` is also an obtained value.
+        let cfg =
+            SshConfigFile::parse("Host free\n  ProxyJump none\nHost *\n  ProxyCommand nc %h %p\n");
+        assert!(cfg.resolve_checked("free", "me").is_ok());
     }
 
     #[tokio::test]

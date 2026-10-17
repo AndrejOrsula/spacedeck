@@ -82,8 +82,17 @@ pub fn propose_from_config(parsed: &SshConfigFile) -> Proposal {
     }
 
     let jumps = jump_hosts(parsed);
+    // One table per alias. OpenSSH takes each setting from the first block
+    // that names it, and `propose_host_from` renders that first block too; a
+    // repeated `Host build` used to emit a second `[hosts."build"]`, which
+    // TOML refuses, so `config init --write` produced an inventory its own
+    // parser rejected. Skipped entries are deduplicated the same way.
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
     for entry in &parsed.entries {
         for pattern in &entry.patterns {
+            if !seen.insert(pattern.as_str()) {
+                continue;
+            }
             render_host(
                 &mut out,
                 pattern,
@@ -571,6 +580,35 @@ Host queue1
                 .rendered
                 .contains("max_hosts_per_op")
         );
+    }
+
+    /// OpenSSH uses the first block for an alias, and a TOML table may appear
+    /// only once: a repeated `Host` must not make `config init --write`
+    /// produce an inventory its own parser refuses.
+    #[test]
+    fn a_repeated_alias_is_proposed_once() {
+        let proposal = propose_inventory(
+            "Host build\n  HostName first.example\nHost build\n  HostName second.example\n\
+             Host gh\n  HostName github.com\nHost gh\n  HostName github.com\n",
+        );
+        assert_eq!(
+            proposal.rendered.matches("[hosts.\"build\"]").count(),
+            1,
+            "{}",
+            proposal.rendered
+        );
+        assert_eq!(
+            proposal.rendered.matches("[hosts.\"gh\"]").count(),
+            1,
+            "{}",
+            proposal.rendered
+        );
+        assert!(proposal.rendered.contains("first.example"));
+        assert!(!proposal.rendered.contains("second.example"));
+        assert_eq!((proposal.accepted, proposal.skipped), (1, 1));
+        let (_, inventory) = crate::inventory::Inventory::from_toml(&proposal.rendered)
+            .expect("the proposal parses as an inventory");
+        assert_eq!(inventory.hosts().len(), 1);
     }
 
     /// The cockpit's preview and `config init --write` are the same renderer,

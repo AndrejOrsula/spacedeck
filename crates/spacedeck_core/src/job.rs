@@ -122,14 +122,18 @@ impl LifecycleJournal {
     /// [`Self::skipped`] and is otherwise ignored.
     #[must_use]
     pub fn parse(text: &str, id: &JobId) -> Self {
-        let lines: Vec<&str> = text
+        // The window is taken from the end, so neither the scan nor the
+        // collected slices grow past the cap however long the journal is.
+        let mut lines: Vec<&str> = text
             .lines()
+            .rev()
             .map(str::trim)
             .filter(|line| !line.is_empty())
+            .take(LIFECYCLE_EVENT_CAP_LINES)
             .collect();
-        let window = lines.len().saturating_sub(LIFECYCLE_EVENT_CAP_LINES);
+        lines.reverse();
         let mut journal = Self::default();
-        for line in &lines[window..] {
+        for line in lines {
             match parse_lifecycle_line(line, id) {
                 Some(event) => journal.events.push(event),
                 None => journal.skipped += 1,
@@ -2058,6 +2062,65 @@ mod tests {
             journal.events.last().unwrap().event,
             format!("e{}", LIFECYCLE_EVENT_CAP_LINES + 9)
         );
+    }
+
+    #[test]
+    fn lifecycle_journal_window_matches_a_whole_file_scan() {
+        // The window is taken from the end of the text; it must keep exactly
+        // what the earlier collect-everything-then-slice reading kept,
+        // including blank, padded, CRLF, garbage and foreign lines.
+        fn whole_file_scan(text: &str, id: &JobId) -> LifecycleJournal {
+            let lines: Vec<&str> = text
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect();
+            let window = lines.len().saturating_sub(LIFECYCLE_EVENT_CAP_LINES);
+            let mut journal = LifecycleJournal::default();
+            for line in &lines[window..] {
+                match parse_lifecycle_line(line, id) {
+                    Some(event) => journal.events.push(event),
+                    None => journal.skipped += 1,
+                }
+            }
+            journal
+        }
+        let id = journal_id();
+        for count in [
+            0,
+            1,
+            LIFECYCLE_EVENT_CAP_LINES - 1,
+            LIFECYCLE_EVENT_CAP_LINES,
+            700,
+        ] {
+            let mut text = String::new();
+            for n in 0..count {
+                let own = journal_line(&format!("e{n}"), id.as_str());
+                match n % 7 {
+                    0 => text.push_str("\n   \n"),
+                    1 => text.push_str("not json\n"),
+                    2 => {
+                        let foreign =
+                            journal_line(&format!("x{n}"), "sd-01JTESTTESTTESTTESTTESTTZA");
+                        text.push_str(&foreign);
+                        text.push('\n');
+                    }
+                    3 => {
+                        text.push_str("  ");
+                        text.push_str(&own);
+                        text.push_str("\r\n");
+                    }
+                    _ => {
+                        text.push_str(&own);
+                        text.push('\n');
+                    }
+                }
+            }
+            text.push_str("  \n");
+            let journal = LifecycleJournal::parse(&text, &id);
+            assert_eq!(journal, whole_file_scan(&text, &id), "{count} lines");
+            assert!(journal.events.len() + journal.skipped <= LIFECYCLE_EVENT_CAP_LINES);
+        }
     }
 
     #[test]

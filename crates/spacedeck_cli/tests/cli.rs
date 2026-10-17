@@ -569,6 +569,34 @@ fn the_json_error_shape_is_still_json_when_the_command_fails() {
 }
 
 #[test]
+fn every_key_of_a_json_failure_is_in_the_published_error_shape() {
+    // `schema` documents the failure object an agent validates against; a
+    // key the envelope carries and the shape does not name is a contract the
+    // document did not state.
+    let out = Command::new(env!("CARGO_BIN_EXE_spacedeck"))
+        .env("SPACEDECK_CONFIG", "/nonexistent/config.toml")
+        .env("XDG_STATE_HOME", state_dir())
+        .arg("schema")
+        .output()
+        .unwrap();
+    let schema: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let properties = schema["shapes"]["error"]["properties"].as_object().unwrap();
+
+    let out = spacedeck(&["--json", "run", "--on", "stranger", "--", "true"]);
+    let body: serde_json::Value = serde_json::from_str(stdout(&out).trim()).unwrap();
+    assert!(
+        body.get("code").is_some() && body.get("host").is_some(),
+        "{body}"
+    );
+    for key in body.as_object().unwrap().keys() {
+        assert!(
+            properties.contains_key(key),
+            "the error shape does not name `{key}`: {body}"
+        );
+    }
+}
+
+#[test]
 fn a_json_failure_carries_its_class_beside_the_sentence() {
     // The envelope says what kind of refusal this was, not only how
     // to phrase it. An unknown host is `unknown_host`, and nothing ran: 2.
@@ -1574,7 +1602,6 @@ fn a_one_off_copy_plans_the_transfer_a_written_profile_would_have_made() {
 #[cfg(unix)]
 #[test]
 fn sync_watch_plan_does_not_start_rsync_or_a_watcher() {
-    use std::os::unix::fs::PermissionsExt as _;
     use std::time::{Duration, Instant};
 
     let dir = std::env::temp_dir().join(format!(
@@ -1590,12 +1617,10 @@ fn sync_watch_plan_does_not_start_rsync_or_a_watcher() {
     // exits successfully, so the test can distinguish one dry run from a
     // watcher that keeps invoking the callback or never exits.
     let rsync = bin.join("rsync");
-    std::fs::write(
+    install_executable(
         &rsync,
         "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$SPACEDECK_TEST_RSYNC_LOG\"\nexit 0\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&rsync, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let config = dir.join("config.toml");
     std::fs::write(
@@ -1661,8 +1686,6 @@ fn sync_watch_plan_does_not_start_rsync_or_a_watcher() {
 #[cfg(unix)]
 #[test]
 fn sync_plan_intersects_the_profile_hosts_and_does_not_execute() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let dir = std::env::temp_dir().join(format!(
         "spacedeck-sync-plan-narrow-{}-{:?}",
         std::process::id(),
@@ -1674,12 +1697,10 @@ fn sync_plan_intersects_the_profile_hosts_and_does_not_execute() {
 
     let log = dir.join("rsync.log");
     let rsync = bin.join("rsync");
-    std::fs::write(
+    install_executable(
         &rsync,
         "#!/bin/sh\nprintf '%s\\n' called >> \"$SPACEDECK_TEST_RSYNC_LOG\"\nexit 0\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&rsync, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let config = dir.join("config.toml");
     std::fs::write(
@@ -2291,6 +2312,67 @@ fn a_prune_without_yes_leaves_every_file_exactly_as_it_was() {
     let after = std::fs::read_to_string(&trail).unwrap();
     assert!(!after.contains(&old.id), "{after}");
     assert!(after.contains(&kept), "{after}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A trail past the read budget is refused by `history`, which names the
+/// prune as the way back, and the prune itself brings it under the budget.
+#[test]
+fn an_oversized_trail_names_the_prune_and_the_prune_recovers_it() {
+    use std::io::Write as _;
+
+    let dir = std::env::temp_dir().join(format!(
+        "spacedeck-oversized-trail-cli-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let state = dir.join("spacedeck");
+    std::fs::create_dir_all(&state).unwrap();
+    let trail = state.join("audit.jsonl");
+    let now_ms = spacedeck::ring::now_unix_ms();
+    let mut old = spacedeck::audit::AuditEntry::new(spacedeck::audit::Face::Cli, "run")
+        .on("@work")
+        .argv(["true"]);
+    old.at_unix_ms = now_ms - 200 * 86_400_000;
+    let old_line = serde_json::to_string(&old).unwrap() + "\n";
+    let mut recent = spacedeck::audit::AuditEntry::new(spacedeck::audit::Face::Cli, "run")
+        .on("@work")
+        .argv(["false"]);
+    recent.at_unix_ms = now_ms - 86_400_000;
+    {
+        let mut file = std::io::BufWriter::new(std::fs::File::create(&trail).unwrap());
+        let budget = usize::try_from(spacedeck::statedir::MAX_STATE_READ_BYTES).unwrap();
+        for _ in 0..=budget / old_line.len() {
+            file.write_all(old_line.as_bytes()).unwrap();
+        }
+        writeln!(file, "{}", serde_json::to_string(&recent).unwrap()).unwrap();
+    }
+
+    let out = spacedeck_with_state(&dir, &["history", "--all-actors"]);
+    assert!(!out.status.success());
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("read budget"), "{said}");
+    assert!(said.contains("history --prune --older-than"), "{said}");
+
+    let out = spacedeck_with_state(
+        &dir,
+        &["history", "--prune", "--older-than", "90d", "--yes"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = spacedeck_with_state(&dir, &["--json", "history", "--all-actors"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let listed = stdout(&out);
+    assert!(listed.contains(&recent.id), "{listed}");
+    assert!(!listed.contains(&old.id), "{listed}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -3335,4 +3417,32 @@ fn an_unreadable_include_is_named_in_json_config_check_and_in_doctor() {
             .contains("will not connect")
     );
     let _ = std::fs::remove_dir_all(&home);
+}
+
+#[cfg(unix)]
+/// Installed by a child process so this process never holds a writable
+/// descriptor on the executable: another thread's `fork` could inherit it,
+/// `exec` of the shim would fail with `ETXTBSY`, and a PATH search would run
+/// the real tool instead.
+fn install_executable(path: impl AsRef<std::path::Path>, text: impl AsRef<[u8]>) {
+    let path = path.as_ref();
+    let mut staging = path.as_os_str().to_owned();
+    staging.push(".src");
+    let staging = std::path::PathBuf::from(staging);
+    std::fs::write(&staging, text)
+        .unwrap_or_else(|error| panic!("write {}: {error}", staging.display()));
+    let installed = std::process::Command::new("/usr/bin/install")
+        .args(["-m", "700"])
+        .arg(&staging)
+        .arg(path)
+        .output()
+        .unwrap_or_else(|error| panic!("install {}: {error}", path.display()));
+    assert!(
+        installed.status.success(),
+        "install {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    std::fs::remove_file(&staging)
+        .unwrap_or_else(|error| panic!("remove {}: {error}", staging.display()));
 }

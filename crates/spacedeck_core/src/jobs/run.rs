@@ -4,6 +4,7 @@
 //! the configured authority, stores an immutable manifest snapshot, and uses
 //! target-side `flock` plus compare-and-swap for every mutable sidecar update.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -613,6 +614,7 @@ impl JobClient<'_> {
                 run_id: &run_id,
                 target_identity,
             };
+            let mut staged = Vec::with_capacity(members.len());
             for candidate in members {
                 let observation = observations.jobs.get(&candidate.job_id).ok_or_else(|| {
                     prune_job_failure(
@@ -621,15 +623,15 @@ impl JobClient<'_> {
                         "validated candidate observation disappeared before reconciliation",
                     )
                 })?;
-                reconcile_prune_permit(
-                    &mut release,
-                    &candidate.job_id,
-                    &observations.boot_id,
-                    observation,
-                    &mut coordinated_run.record,
-                )
-                .await?;
+                staged.push((candidate.job_id.clone(), Ok(observation.clone())));
             }
+            release_prune_run_members(
+                &mut release,
+                &observations.boot_id,
+                staged,
+                &mut coordinated_run.record,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -639,23 +641,27 @@ impl JobClient<'_> {
         host: &Host,
         candidates: &[PruneCandidate],
     ) -> Result<(), JobClientError> {
-        for candidate in candidates {
-            if !matches!(candidate.identity, crate::launch::PruneIdentity::Legacy) {
-                continue;
-            }
-            let metadata = self.meta(host, &candidate.job_id).await?;
-            if metadata.job_id != candidate.job_id
+        // Batched like `JobClient::prune`: one exec per frame rather than per
+        // candidate, with the same first failure in candidate order.
+        let legacy: Vec<crate::job::JobId> = candidates
+            .iter()
+            .filter(|candidate| matches!(candidate.identity, crate::launch::PruneIdentity::Legacy))
+            .map(|candidate| candidate.job_id.clone())
+            .collect();
+        self.check_meta_records(host, &legacy, |id, metadata| {
+            if metadata.job_id != *id
                 || metadata.schema != crate::contract::SCHEMA
                 || metadata.run_id.is_some()
             {
                 return Err(prune_job_failure(
                     host,
-                    &candidate.job_id,
+                    id,
                     "full metadata parse does not match the exact legacy job identity",
                 ));
             }
-        }
-        Ok(())
+            Ok(())
+        })
+        .await
     }
 
     async fn measure_prune_target_identity(
@@ -727,37 +733,34 @@ impl JobClient<'_> {
         host: &Host,
         candidates: &[(crate::job::JobId, RunId)],
     ) -> Result<PrunePoll, JobClientError> {
+        let ids: Vec<_> = candidates
+            .iter()
+            .map(|(job_id, _)| job_id.clone())
+            .collect();
+        let (boot_id, polled) =
+            poll_prune_chunks(&ids, |chunk| async move { self.poll(host, &chunk).await })
+                .await
+                .map_err(|error| match error {
+                    PrunePollError::Poll(error) => error,
+                    PrunePollError::BootIdentity => prune_protocol(
+                        host,
+                        "candidate polls returned an invalid or changed boot identity",
+                    ),
+                })?;
         let mut observations = std::collections::BTreeMap::new();
-        let mut boot_id: Option<String> = None;
-        for batch in candidates.chunks(128) {
-            let ids: Vec<_> = batch.iter().map(|(job_id, _)| job_id.clone()).collect();
-            let report = self.poll(host, &ids).await?;
-            if !crate::job::valid_boot_id(&report.boot_id)
-                || boot_id
-                    .as_ref()
-                    .is_some_and(|previous| previous != &report.boot_id)
+        for observation in polled {
+            if observations
+                .insert(observation.id.clone(), observation)
+                .is_some()
             {
                 return Err(prune_protocol(
                     host,
-                    "candidate polls returned an invalid or changed boot identity",
+                    "batched poll returned a duplicate candidate observation",
                 ));
-            }
-            boot_id.get_or_insert(report.boot_id);
-            for observation in report.jobs {
-                if batch.iter().any(|(job_id, _)| *job_id == observation.id)
-                    && observations
-                        .insert(observation.id.clone(), observation)
-                        .is_some()
-                {
-                    return Err(prune_protocol(
-                        host,
-                        "batched poll returned a duplicate candidate observation",
-                    ));
-                }
             }
         }
         Ok(PrunePoll {
-            boot_id: boot_id.unwrap_or_default(),
+            boot_id,
             jobs: observations,
         })
     }
@@ -1066,38 +1069,54 @@ fn verify_prune_target_pin(
     }
 }
 
-async fn reconcile_prune_permit(
+/// One coordinated member awaiting release, with the observation that must
+/// prove its quiescence, or why that observation could not be had.
+type StagedPruneMember = (crate::job::JobId, Result<JobObservation, JobClientError>);
+
+/// Releases every held permit of one run's prune candidates in one sidecar
+/// CAS.
+///
+/// Each member is still checked on its own — exact observation identity, the
+/// target pin, a unique permit pinned to this host and member, and
+/// attributable quiescence evidence through [`RunReleaseEvidence`] — and each
+/// release is still applied through [`RunRecord::release_member`]. What
+/// changes is only how many round trips publish them: the transitions are
+/// staged on one copy of the record and persisted as a single revision, which
+/// [`RunRecord::validate_update_from`] and the target's revision check both
+/// accept because every staged transition is a legal forward step. A run with
+/// many expired members used to cost one authority CAS (plus its flock and
+/// fsyncs) per member.
+///
+/// The durable outcome of a failure matches the member-at-a-time loop it
+/// replaces: members are staged in candidate order, the first one that cannot
+/// be proven stops staging, the members before it are still released, and
+/// that member's error is returned so the sweep retains everything. A CAS
+/// conflict releases nothing; it rereads the record, re-polls every member of
+/// the run in the same bounded chunks as candidate polling (one boot ID across
+/// all chunks), and restages all of them from fresh evidence,
+/// within the same three-attempt bound — now per run rather than per member,
+/// so a run under contention gives up sooner and is retried by the next sweep.
+async fn release_prune_run_members(
     release: &mut PruneReleaseContext<'_, '_>,
-    job_id: &crate::job::JobId,
     initial_boot_id: &str,
-    initial_observation: &JobObservation,
+    mut members: Vec<StagedPruneMember>,
     record: &mut RunRecord,
 ) -> Result<(), JobClientError> {
     let host = release.host;
     let manifest_id = release.manifest_id;
     let run_id = release.run_id;
     let target_identity = release.target_identity;
+    let Some(first_job) = members.first().map(|(job_id, _)| job_id.clone()) else {
+        return Ok(());
+    };
     let mut boot_id = initial_boot_id.to_owned();
-    let mut observation = initial_observation.clone();
     for attempt in 0..3 {
-        validate_prune_observation(host, job_id, manifest_id, run_id, &observation)?;
         verify_prune_target_pin(host, target_identity, record)?;
-        let permit = unique_prune_permit(record, host, job_id)?;
-        let evidence = RunReleaseEvidence::from_observation(
-            record,
-            &permit.member_id,
-            &host.name,
-            &boot_id,
-            &observation,
-        )
-        .map_err(|error| prune_job_failure(host, job_id, error.to_string()))?;
-        if permit.state == RunPermitState::Released {
-            return Ok(());
-        }
-
-        let mut next = record.clone();
-        next.release_member(evidence)
-            .map_err(|error| prune_job_failure(host, job_id, error.to_string()))?;
+        let (next, stopped) =
+            stage_prune_batch(host, manifest_id, run_id, &boot_id, &members, record)?;
+        let Some(next) = next else {
+            return stopped.map_or(Ok(()), Err);
+        };
         match release
             .reader
             .client
@@ -1113,36 +1132,201 @@ async fn reconcile_prune_permit(
         {
             Ok(()) => {
                 *record = next;
-                return Ok(());
+                return stopped.map_or(Ok(()), Err);
             }
             Err(JobClientError::RunRecordConflict { .. }) if attempt < 2 => {
                 let refreshed =
-                    read_prune_run(&mut release.reader, manifest_id, run_id, job_id).await?;
+                    read_prune_run(&mut release.reader, manifest_id, run_id, &first_job).await?;
                 verify_prune_target_pin(host, target_identity, &refreshed.record)?;
                 *record = refreshed.record;
-                let report = release
-                    .reader
-                    .client
-                    .poll(host, std::slice::from_ref(job_id))
+                let ids: Vec<_> = members.iter().map(|(job_id, _)| job_id.clone()).collect();
+                let client = release.reader.client;
+                let (fresh_boot_id, observations) =
+                    repoll_prune_members(host, &first_job, &ids, move |chunk| async move {
+                        client.poll(host, &chunk).await
+                    })
                     .await?;
-                if !crate::job::valid_boot_id(&report.boot_id) {
-                    return Err(prune_job_failure(
-                        host,
-                        job_id,
-                        "retry poll returned an invalid boot identity",
-                    ));
+                boot_id = fresh_boot_id;
+                let observations = PruneObservations::new(&observations);
+                for (job_id, observation) in &mut members {
+                    *observation = observations.unique(host, job_id);
                 }
-                boot_id = report.boot_id;
-                observation = unique_prune_observation(host, job_id, &report.jobs)?;
             }
             Err(error) => return Err(error),
         }
     }
     Err(prune_job_failure(
         host,
-        job_id,
+        &first_job,
         "run permit changed concurrently through the bounded CAS retry limit",
     ))
+}
+
+/// Most job IDs one prune poll request names.
+///
+/// The poll command carries every requested ID and its response one line per
+/// job, so an unbounded request grows both without limit. Candidate polling and
+/// the CAS-conflict re-poll share this bound through [`poll_prune_chunks`].
+const PRUNE_POLL_CHUNK: usize = 128;
+
+/// Why [`poll_prune_chunks`] produced no merged observation set.
+enum PrunePollError {
+    /// One chunk's poll failed outright.
+    Poll(JobClientError),
+    /// A chunk reported an invalid boot ID, or one differing from an earlier
+    /// chunk's, so liveness from different boots must not be merged.
+    BootIdentity,
+}
+
+/// Polls `job_ids` in [`PRUNE_POLL_CHUNK`]-sized requests and merges them.
+///
+/// Every chunk must report the same valid boot ID. Only observations naming an
+/// ID the chunk requested are kept, so a stray row cannot shadow a member
+/// polled in another chunk; duplicates within a chunk are left for the caller
+/// to reject.
+async fn poll_prune_chunks<F, Fut>(
+    job_ids: &[crate::job::JobId],
+    mut poll: F,
+) -> Result<(String, Vec<JobObservation>), PrunePollError>
+where
+    F: FnMut(Vec<crate::job::JobId>) -> Fut,
+    Fut: std::future::Future<Output = Result<crate::job::PollReport, JobClientError>>,
+{
+    let mut boot_id: Option<String> = None;
+    let mut observations = Vec::with_capacity(job_ids.len());
+    for batch in job_ids.chunks(PRUNE_POLL_CHUNK) {
+        let report = poll(batch.to_vec()).await.map_err(PrunePollError::Poll)?;
+        if !crate::job::valid_boot_id(&report.boot_id)
+            || boot_id
+                .as_ref()
+                .is_some_and(|previous| previous != &report.boot_id)
+        {
+            return Err(PrunePollError::BootIdentity);
+        }
+        boot_id.get_or_insert(report.boot_id);
+        observations.extend(
+            report
+                .jobs
+                .into_iter()
+                .filter(|observation| batch.contains(&observation.id)),
+        );
+    }
+    Ok((boot_id.unwrap_or_default(), observations))
+}
+
+/// Re-polls a conflicted run's members through [`poll_prune_chunks`].
+async fn repoll_prune_members<F, Fut>(
+    host: &Host,
+    first_job: &crate::job::JobId,
+    job_ids: &[crate::job::JobId],
+    poll: F,
+) -> Result<(String, Vec<JobObservation>), JobClientError>
+where
+    F: FnMut(Vec<crate::job::JobId>) -> Fut,
+    Fut: std::future::Future<Output = Result<crate::job::PollReport, JobClientError>>,
+{
+    poll_prune_chunks(job_ids, poll)
+        .await
+        .map_err(|error| match error {
+            PrunePollError::Poll(error) => error,
+            PrunePollError::BootIdentity => prune_job_failure(
+                host,
+                first_job,
+                "retry polls returned an invalid or changed boot identity",
+            ),
+        })
+}
+
+/// Stages one run's prune members onto a copy of `record` for a single CAS.
+///
+/// Members are staged in order and staging stops at the first one that cannot
+/// be proven; its error is returned beside the staged record, which is `None`
+/// when no permit needs releasing. The staged record carries exactly one
+/// revision increment over `record`, however many permits it releases.
+fn stage_prune_batch(
+    host: &Host,
+    manifest_id: &str,
+    run_id: &RunId,
+    boot_id: &str,
+    members: &[StagedPruneMember],
+    record: &RunRecord,
+) -> Result<(Option<RunRecord>, Option<JobClientError>), JobClientError> {
+    let mut next = record.clone();
+    let mut staged = 0_usize;
+    let mut stopped = None;
+    let permits = PrunePermitIndex::new(record);
+    for (job_id, observation) in members {
+        let step = match observation {
+            Ok(observation) => stage_prune_release(
+                host,
+                manifest_id,
+                run_id,
+                job_id,
+                boot_id,
+                observation,
+                (record, &permits),
+                &mut next,
+            ),
+            Err(error) => Err(error.clone()),
+        };
+        match step {
+            Ok(true) => staged += 1,
+            Ok(false) => {}
+            Err(error) => {
+                stopped = Some(error);
+                break;
+            }
+        }
+    }
+    if staged == 0 {
+        return Ok((None, stopped));
+    }
+    // The sidecar records one persisted mutation, so it advances once.
+    next.revision = record
+        .revision
+        .checked_add(1)
+        .ok_or_else(|| prune_protocol(host, "run revision counter is exhausted"))?;
+    Ok((Some(next), stopped))
+}
+
+/// Validates one member against `record` and stages its release onto `next`.
+///
+/// `Ok(false)` is a permit that is already a released tombstone, which still
+/// had to pass every identity and evidence check to get here. The staged
+/// transition does not consume a revision of its own: `next` is rewound to
+/// `record`'s revision before [`RunRecord::release_member`] advances it, so
+/// only an exhausted `record` refuses, and the batch increments once.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one member's identity, evidence and staging target are distinct inputs"
+)]
+fn stage_prune_release(
+    host: &Host,
+    manifest_id: &str,
+    run_id: &RunId,
+    job_id: &crate::job::JobId,
+    boot_id: &str,
+    observation: &JobObservation,
+    (record, permits): (&RunRecord, &PrunePermitIndex<'_>),
+    next: &mut RunRecord,
+) -> Result<bool, JobClientError> {
+    validate_prune_observation(host, job_id, manifest_id, run_id, observation)?;
+    let permit = permits.unique(host, job_id)?;
+    let evidence = RunReleaseEvidence::from_observation(
+        record,
+        &permit.member_id,
+        &host.name,
+        boot_id,
+        observation,
+    )
+    .map_err(|error| prune_job_failure(host, job_id, error.to_string()))?;
+    if permit.state == RunPermitState::Released {
+        return Ok(false);
+    }
+    next.revision = record.revision;
+    next.release_member(evidence)
+        .map_err(|error| prune_job_failure(host, job_id, error.to_string()))?;
+    Ok(true)
 }
 
 fn validate_prune_observation(
@@ -1166,64 +1350,107 @@ fn validate_prune_observation(
     Ok(())
 }
 
-fn unique_prune_permit<'a>(
-    record: &'a RunRecord,
-    host: &Host,
-    job_id: &crate::job::JobId,
-) -> Result<&'a crate::run::RunPermit, JobClientError> {
-    let mut matching = record
-        .permits
-        .iter()
-        .filter(|permit| permit.job_id == job_id.as_str());
-    let Some(permit) = matching.next() else {
-        return Err(prune_job_failure(
-            host,
-            job_id,
-            "run sidecar has no exact permit for this job",
-        ));
-    };
-    if matching.next().is_some() || permit.host != host.name {
-        return Err(prune_job_failure(
-            host,
-            job_id,
-            "run sidecar permit is ambiguous or pins another host",
-        ));
-    }
-    let member = record
-        .members
-        .iter()
-        .find(|member| member.id == permit.member_id);
-    if member.is_none_or(|member| member.host.as_deref() != Some(host.name.as_str())) {
-        return Err(prune_job_failure(
-            host,
-            job_id,
-            "run member does not pin the permit to this host",
-        ));
-    }
-    Ok(permit)
+/// A run record's permits by job and members by id, built once per staged
+/// batch so that each member costs a lookup rather than a scan of both lists.
+struct PrunePermitIndex<'a> {
+    /// The first permit naming each job, and whether another one does too.
+    permits: BTreeMap<&'a str, (&'a crate::run::RunPermit, bool)>,
+    /// The first member with each id, as a scan would have found it.
+    members: BTreeMap<&'a str, &'a crate::token::SubmissionMember>,
 }
 
+impl<'a> PrunePermitIndex<'a> {
+    fn new(record: &'a RunRecord) -> Self {
+        let mut permits = BTreeMap::new();
+        for permit in &record.permits {
+            permits
+                .entry(permit.job_id.as_str())
+                .and_modify(|(_, duplicated)| *duplicated = true)
+                .or_insert((permit, false));
+        }
+        let mut members = BTreeMap::new();
+        for member in &record.members {
+            members.entry(member.id.as_str()).or_insert(member);
+        }
+        Self { permits, members }
+    }
+
+    /// The one permit for `job_id`, pinned with its member to `host`.
+    fn unique(
+        &self,
+        host: &Host,
+        job_id: &crate::job::JobId,
+    ) -> Result<&'a crate::run::RunPermit, JobClientError> {
+        let Some(&(permit, duplicated)) = self.permits.get(job_id.as_str()) else {
+            return Err(prune_job_failure(
+                host,
+                job_id,
+                "run sidecar has no exact permit for this job",
+            ));
+        };
+        if duplicated || permit.host != host.name {
+            return Err(prune_job_failure(
+                host,
+                job_id,
+                "run sidecar permit is ambiguous or pins another host",
+            ));
+        }
+        let member = self.members.get(permit.member_id.as_str());
+        if member.is_none_or(|member| member.host.as_deref() != Some(host.name.as_str())) {
+            return Err(prune_job_failure(
+                host,
+                job_id,
+                "run member does not pin the permit to this host",
+            ));
+        }
+        Ok(permit)
+    }
+}
+
+#[cfg(test)]
 fn unique_prune_observation(
     host: &Host,
     job_id: &crate::job::JobId,
     observations: &[JobObservation],
 ) -> Result<JobObservation, JobClientError> {
-    let mut matching = observations.iter().filter(|row| &row.id == job_id);
-    let Some(observation) = matching.next() else {
-        return Err(prune_job_failure(
-            host,
-            job_id,
-            "retry poll omitted the coordinated candidate",
-        ));
-    };
-    if matching.next().is_some() {
-        return Err(prune_job_failure(
-            host,
-            job_id,
-            "retry poll returned duplicate candidate observations",
-        ));
+    PruneObservations::new(observations).unique(host, job_id)
+}
+
+/// A re-poll's rows by job id, built once so that each member costs a lookup
+/// rather than a scan of every row.
+struct PruneObservations<'a>(BTreeMap<&'a crate::job::JobId, (&'a JobObservation, bool)>);
+
+impl<'a> PruneObservations<'a> {
+    fn new(observations: &'a [JobObservation]) -> Self {
+        let mut rows = BTreeMap::new();
+        for row in observations {
+            rows.entry(&row.id)
+                .and_modify(|(_, duplicated)| *duplicated = true)
+                .or_insert((row, false));
+        }
+        Self(rows)
     }
-    Ok(observation.clone())
+
+    /// The one row for `job_id`; an omitted or repeated row is a failure.
+    fn unique(
+        &self,
+        host: &Host,
+        job_id: &crate::job::JobId,
+    ) -> Result<JobObservation, JobClientError> {
+        match self.0.get(job_id) {
+            None => Err(prune_job_failure(
+                host,
+                job_id,
+                "retry poll omitted the coordinated candidate",
+            )),
+            Some((_, true)) => Err(prune_job_failure(
+                host,
+                job_id,
+                "retry poll returned duplicate candidate observations",
+            )),
+            Some((observation, false)) => Ok((*observation).clone()),
+        }
+    }
 }
 
 fn prune_job_failure(
@@ -2809,5 +3036,300 @@ safe_file=_reject_catalog_snapshot_read"#,
         assert!(rereads.charge(8 * 1024 * 1024, 16 * 1024 * 1024));
         assert!(!rereads.charge(8 * 1024 * 1024, 16 * 1024 * 1024));
         assert_eq!(rereads.consumed, one_response * 2);
+    }
+
+    fn polled_running(id: &crate::job::JobId) -> JobObservation {
+        JobObservation {
+            id: id.clone(),
+            status: crate::job::JobStatus::Running,
+            pgid: Some(4711),
+            group_alive: true,
+            supervisor_alive: true,
+            start_key: None,
+            run_id: None,
+            run_id_error: None,
+            tag: None,
+            manifest: None,
+            gang: None,
+            tenant: false,
+            liveness_error: None,
+        }
+    }
+
+    fn chunk_test_host() -> Host {
+        Host {
+            name: "edge".to_owned(),
+            addr: "edge".to_owned(),
+            local: false,
+            peer_addr: None,
+            tags: Vec::new(),
+            gpus: 4,
+            slots: 4,
+            slots_explicit: false,
+            strict_gpu: false,
+            path: None,
+            state_root: None,
+            mac: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn prune_conflict_repoll_uses_bounded_chunks_and_merges_observations() {
+        let host = chunk_test_host();
+        let ids: Vec<_> = (0..2 * PRUNE_POLL_CHUNK + 44)
+            .map(|_| crate::job::JobId::mint())
+            .collect();
+        let mut requests = Vec::new();
+        let (boot_id, observations) = repoll_prune_members(&host, &ids[0], &ids, |chunk| {
+            requests.push(chunk.clone());
+            std::future::ready(Ok(crate::job::PollReport {
+                boot_id: "boot-a".to_owned(),
+                jobs: chunk.iter().map(polled_running).collect(),
+            }))
+        })
+        .await
+        .expect("a consistent chunked re-poll must succeed");
+
+        assert_eq!(
+            requests.iter().map(Vec::len).collect::<Vec<_>>(),
+            [128, 128, 44],
+            "the conflict re-poll must chunk like candidate polling"
+        );
+        assert_eq!(
+            requests.concat(),
+            ids,
+            "every member is polled exactly once"
+        );
+        assert_eq!(boot_id, "boot-a");
+        let observed: Vec<_> = observations.iter().map(|row| row.id.clone()).collect();
+        assert_eq!(observed, ids, "chunk observations merge in member order");
+        for id in &ids {
+            unique_prune_observation(&host, id, &observations)
+                .expect("each member keeps exactly one observation");
+        }
+    }
+
+    #[tokio::test]
+    async fn prune_conflict_repoll_rejects_a_boot_identity_change_between_chunks() {
+        let host = chunk_test_host();
+        let ids: Vec<_> = (0..=PRUNE_POLL_CHUNK)
+            .map(|_| crate::job::JobId::mint())
+            .collect();
+        let mut calls = 0_usize;
+        let error = repoll_prune_members(&host, &ids[0], &ids, |chunk| {
+            calls += 1;
+            let boot_id = if calls == 1 { "boot-a" } else { "boot-b" };
+            std::future::ready(Ok(crate::job::PollReport {
+                boot_id: boot_id.to_owned(),
+                jobs: chunk.iter().map(polled_running).collect(),
+            }))
+        })
+        .await
+        .expect_err("a reboot between chunks must not merge observations");
+        assert!(
+            error.to_string().contains("boot identity"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn prune_conflict_repoll_drops_observations_outside_the_polled_chunk() {
+        let host = chunk_test_host();
+        let ids: Vec<_> = (0..PRUNE_POLL_CHUNK + 2)
+            .map(|_| crate::job::JobId::mint())
+            .collect();
+        let stray = ids[0].clone();
+        let (_, observations) = repoll_prune_members(&host, &ids[0], &ids, |chunk| {
+            let mut jobs: Vec<_> = chunk.iter().map(polled_running).collect();
+            // A target answering for a job it was not asked about in this
+            // request must not manufacture a duplicate for a member.
+            if !chunk.contains(&stray) {
+                jobs.push(polled_running(&stray));
+            }
+            std::future::ready(Ok(crate::job::PollReport {
+                boot_id: "boot-a".to_owned(),
+                jobs,
+            }))
+        })
+        .await
+        .expect("a consistent chunked re-poll must succeed");
+        unique_prune_observation(&host, &stray, &observations)
+            .expect("only the requesting chunk's observation is kept");
+    }
+
+    /// A valid run with two held permits pinned to `host` at `revision`, and
+    /// an exited observation proving each member quiescent.
+    fn releasable_prune_run(host: &Host, revision: u64) -> (RunRecord, Vec<StagedPruneMember>) {
+        let options = crate::token::SubmissionOptions {
+            allow_degraded: false,
+            drain_to_completion: true,
+            max_parallel: 2,
+            max_tenants: None,
+            retention_days: 7,
+            log_cap_bytes: 4096,
+            env_passthrough: Vec::new(),
+        };
+        let authority = RunAuthorityPin {
+            namespace: "fleet".to_owned(),
+            locator: "authority".to_owned(),
+            endpoint: "authority.example:22".to_owned(),
+            backend: RunBackend::Ssh,
+            machine_id: "authority-machine".to_owned(),
+            physical_state_root: "/var/lib/spacedeck".to_owned(),
+            execution_uid: 1000,
+            transport_identity_digest: "a".repeat(64),
+        };
+        let mut record = RunRecord::new(
+            RunId::parse("b".repeat(64)).unwrap(),
+            "sweep",
+            crate::manifest::ManifestKind::Matrix,
+            "c".repeat(64),
+            1,
+            options,
+            "d".repeat(64),
+            authority,
+            vec![
+                crate::token::SubmissionCandidateHost::new(
+                    &host.name,
+                    "edge:22",
+                    "machine-a",
+                    "/state/a",
+                )
+                .unwrap(),
+            ],
+            vec![
+                crate::token::SubmissionMember::new("member-0", 0),
+                crate::token::SubmissionMember::new("member-1", 1),
+            ],
+            None,
+        )
+        .unwrap();
+        let mut members = Vec::new();
+        for member in ["member-0", "member-1"] {
+            let job_id = crate::job::JobId::mint();
+            record
+                .reserve_member(member, job_id.as_str(), &host.name, 2)
+                .unwrap();
+            record.mark_submitted(member, job_id.as_str()).unwrap();
+            let observation = JobObservation {
+                status: crate::job::JobStatus::Exited(0),
+                pgid: None,
+                group_alive: false,
+                supervisor_alive: false,
+                run_id: Some(record.run_id.clone()),
+                manifest: Some(record.manifest_id.clone()),
+                ..polled_running(&job_id)
+            };
+            members.push((job_id, Ok(observation)));
+        }
+        record.revision = revision;
+        record.validate().unwrap();
+        (record, members)
+    }
+
+    /// The indexes keep the scans' refusals: a job with two permits, a job
+    /// with none, and a permit whose member is missing all stop staging, and
+    /// a re-poll that omits or repeats a member fails that member.
+    #[test]
+    fn prune_staging_still_refuses_missing_and_repeated_evidence() {
+        let host = chunk_test_host();
+        let stage = |record: &RunRecord, members: &[StagedPruneMember]| {
+            stage_prune_batch(
+                &host,
+                &record.manifest_id,
+                &record.run_id,
+                "boot-a",
+                members,
+                record,
+            )
+            .unwrap()
+            .1
+            .map(|error| error.to_string())
+        };
+        let (record, members) = releasable_prune_run(&host, 3);
+        assert_eq!(stage(&record, &members), None);
+
+        let mut doubled = record.clone();
+        doubled.permits.push(doubled.permits[0].clone());
+        let error = stage(&doubled, &members).expect("a doubled permit must stop staging");
+        assert!(error.contains("ambiguous"), "{error}");
+
+        let mut stray = members.clone();
+        let unknown = crate::job::JobId::mint();
+        stray[0].0 = unknown.clone();
+        if let Ok(observation) = &mut stray[0].1 {
+            observation.id = unknown;
+        }
+        let error = stage(&record, &stray).expect("a job with no permit must stop staging");
+        assert!(error.contains("no exact permit"), "{error}");
+
+        let mut orphan = record.clone();
+        orphan
+            .members
+            .retain(|member| member.id != orphan.permits[0].member_id);
+        let error = stage(&orphan, &members).expect("a permit with no member must stop staging");
+        assert!(error.contains("does not pin"), "{error}");
+
+        let rows: Vec<JobObservation> = members
+            .iter()
+            .map(|(_, observation)| observation.clone().unwrap())
+            .collect();
+        let first = &members[0].0;
+        let second = &members[1].0;
+        let index = PruneObservations::new(&rows);
+        assert_eq!(&index.unique(&host, first).unwrap().id, first);
+        let repeated = [rows[0].clone(), rows[0].clone(), rows[1].clone()];
+        let error = PruneObservations::new(&repeated)
+            .unique(&host, first)
+            .unwrap_err();
+        assert!(error.to_string().contains("duplicate"), "{error}");
+        let omitted = [rows[0].clone()];
+        let error = PruneObservations::new(&omitted)
+            .unique(&host, second)
+            .unwrap_err();
+        assert!(error.to_string().contains("omitted"), "{error}");
+    }
+
+    #[test]
+    fn prune_batch_staging_consumes_one_revision_for_all_released_permits() {
+        let host = chunk_test_host();
+        let (record, members) = releasable_prune_run(&host, u64::MAX - 1);
+        let (next, stopped) = stage_prune_batch(
+            &host,
+            &record.manifest_id,
+            &record.run_id,
+            "boot-a",
+            &members,
+            &record,
+        )
+        .expect("a record below the ceiling must stage");
+        assert!(stopped.is_none(), "unexpected stop: {stopped:?}");
+        let next = next.expect("both held permits must be staged");
+        assert_eq!(next.revision, u64::MAX, "the batch advances exactly once");
+        assert!(
+            next.permits
+                .iter()
+                .all(|permit| permit.state == RunPermitState::Released),
+            "every member's release is staged"
+        );
+        next.validate_update_from(&record)
+            .expect("the staged batch is one legal persisted update");
+
+        let (exhausted, members) = releasable_prune_run(&host, u64::MAX);
+        let (next, stopped) = stage_prune_batch(
+            &host,
+            &exhausted.manifest_id,
+            &exhausted.run_id,
+            "boot-a",
+            &members,
+            &exhausted,
+        )
+        .expect("an exhausted record stops staging rather than failing it");
+        assert!(next.is_none(), "an exhausted record stages nothing");
+        let error = stopped.expect("an exhausted record must be refused");
+        assert!(
+            error.to_string().contains("exhausted"),
+            "unexpected error: {error}"
+        );
     }
 }

@@ -4,7 +4,6 @@
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 use std::os::unix::fs::DirBuilderExt as _;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -167,12 +166,10 @@ async fn directory_copy_creates_parents_only_under_current_authority() {
     let bin = scratch.0.join("bin");
     std::fs::create_dir(&bin).unwrap();
     let rsync = bin.join("rsync");
-    std::fs::write(
+    install_executable(
         &rsync,
         "#!/usr/bin/env python3\nimport pathlib,sys\ndestination=pathlib.Path(sys.argv[1])\nassert destination.parent.is_dir()\nassert not destination.exists()\ndestination.mkdir()\nassert sys.argv[2:] == [\"space ' argument\"]\nprint(sys.stdin.buffer.read().hex())\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&rsync, std::fs::Permissions::from_mode(0o700)).unwrap();
+    );
     let home = scratch.0.join("home");
     let quoted = scratch.0.join("missing parent\n/literal '$()' directory");
     for (stage, destination, expected) in [
@@ -249,12 +246,10 @@ async fn guarded_local_directory_copy_creates_nested_tree_and_stale_copy_does_no
     let bin = scratch.0.join("bin");
     std::fs::create_dir(&bin).unwrap();
     let rsync = bin.join("rsync");
-    std::fs::write(
+    install_executable(
         &rsync,
         "#!/usr/bin/env python3\nimport pathlib,sys\ndestination=pathlib.Path(sys.argv[-1])\nassert destination.parent.is_dir()\ndestination.mkdir()\n(destination / 'payload.txt').write_text('nested-copy\\n')\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&rsync, std::fs::Permissions::from_mode(0o700)).unwrap();
+    );
 
     let destination = scratch.0.join("nested/target/tree");
     let argv = workflow::guarded_argv_for_directory(
@@ -311,4 +306,31 @@ async fn guarded_local_directory_copy_creates_nested_tree_and_stale_copy_does_no
     let output = transport.exec(&host, &command, None).await.unwrap();
     assert_ne!(output.exit, Some(0), "stale workflow copy ran");
     assert!(!stale.parent().unwrap().exists());
+}
+
+/// Installed by a child process so this process never holds a writable
+/// descriptor on the executable: another thread's `fork` could inherit it,
+/// `exec` of the shim would fail with `ETXTBSY`, and a PATH search would run
+/// the real tool instead.
+fn install_executable(path: impl AsRef<std::path::Path>, text: impl AsRef<[u8]>) {
+    let path = path.as_ref();
+    let mut staging = path.as_os_str().to_owned();
+    staging.push(".src");
+    let staging = std::path::PathBuf::from(staging);
+    std::fs::write(&staging, text)
+        .unwrap_or_else(|error| panic!("write {}: {error}", staging.display()));
+    let installed = std::process::Command::new("/usr/bin/install")
+        .args(["-m", "700"])
+        .arg(&staging)
+        .arg(path)
+        .output()
+        .unwrap_or_else(|error| panic!("install {}: {error}", path.display()));
+    assert!(
+        installed.status.success(),
+        "install {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    std::fs::remove_file(&staging)
+        .unwrap_or_else(|error| panic!("remove {}: {error}", staging.display()));
 }

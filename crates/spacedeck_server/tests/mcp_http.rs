@@ -670,6 +670,105 @@ async fn mcp_status_with_host(uri: &str, host: &str, token: Option<&str>) -> u16
     line[9..12].parse().unwrap()
 }
 
+/// Sends one raw request to `/mcp` and returns its status, its
+/// `Mcp-Session-Id` header if any, and the head and whatever of the body
+/// arrived with it.
+///
+/// Raw for the same reason as [`mcp_status_with_host`], and because a legacy
+/// session's answer is an event stream that stays open: only the head and the
+/// first read are taken.
+async fn mcp_raw(
+    uri: &str,
+    method: &str,
+    session: Option<&str>,
+    body: &str,
+) -> (u16, Option<String>, String) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let authority = uri
+        .strip_prefix("http://")
+        .and_then(|rest| rest.strip_suffix("/mcp"))
+        .expect("an http://<addr>/mcp uri");
+    let session = session
+        .map(|id| format!("Mcp-Session-Id: {id}\r\n"))
+        .unwrap_or_default();
+    let request = format!(
+        "{method} /mcp HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {TOKEN}\r\n{session}Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let mut stream = tokio::net::TcpStream::connect(authority).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut received = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    while !received.windows(4).any(|window| window == b"\r\n\r\n") {
+        let read = tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut chunk))
+            .await
+            .expect("the server answered in time")
+            .unwrap();
+        assert!(read > 0, "the connection closed before the head ended");
+        received.extend_from_slice(&chunk[..read]);
+    }
+    let text = String::from_utf8_lossy(&received).into_owned();
+    let status = text[9..12].parse().unwrap();
+    let session = text
+        .lines()
+        .take_while(|line| !line.is_empty())
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("mcp-session-id")
+                .then(|| value.trim().to_owned())
+        });
+    (status, session, text)
+}
+
+/// Rmcp keeps a legacy session until it is deleted or idles out for
+/// five minutes, with no count limit, so the mount bounds how many are open.
+/// The one past the bound is a 503 `refused`, not the SDK's 500, and opens
+/// nothing; a stateless client is not counted; deleting a session gives its
+/// place back.
+#[tokio::test]
+async fn the_mcp_mount_bounds_open_legacy_sessions_and_frees_a_closed_one() {
+    const MAX_MCP_SESSIONS: usize = 64;
+    let (uri, _audit, server) = served("session-bound").await;
+    let initialize = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "session-bound", "version": "0.0.1"}
+        }
+    })
+    .to_string();
+    let mut sessions = Vec::new();
+    for opened in 0..MAX_MCP_SESSIONS {
+        let (status, session, head) = mcp_raw(&uri, "POST", None, &initialize).await;
+        assert_eq!(status, 200, "session {opened}: {head}");
+        sessions.push(session.unwrap_or_else(|| panic!("session {opened} has no id: {head}")));
+    }
+
+    let (status, session, answer) = mcp_raw(&uri, "POST", None, &initialize).await;
+    assert_eq!(status, 503, "{answer}");
+    assert_eq!(session, None, "a refused initialize still opened a session");
+    assert!(answer.contains(r#""code":"refused""#), "{answer}");
+    assert!(answer.contains("64 MCP sessions are open"), "{answer}");
+    // A `2026-07-28` client opens no session, so a full table does not
+    // refuse it.
+    let client = connect(&uri, Some(TOKEN))
+        .await
+        .expect("a stateless handshake at the bound");
+    assert!(!client.list_all_tools().await.unwrap().is_empty());
+    client.cancel().await.ok();
+
+    let (status, _, head) = mcp_raw(&uri, "DELETE", Some(&sessions[0]), "").await;
+    assert!((200..300).contains(&status), "{head}");
+    let (status, session, head) = mcp_raw(&uri, "POST", None, &initialize).await;
+    assert_eq!(status, 200, "{head}");
+    assert!(session.is_some(), "{head}");
+    server.abort();
+}
+
 /// The documented deployment is a tailnet address or a `MagicDNS` name, and a
 /// client dialling either sends that as its `Host`. rmcp's default
 /// allowlist admits only loopback names, so `/mcp` answered 403 to exactly the

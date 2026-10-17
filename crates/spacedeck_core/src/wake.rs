@@ -212,51 +212,90 @@ pub fn send_locally(packets: &[Packet]) -> Vec<(String, Option<String>)> {
         .collect()
 }
 
-/// Sends every packet through every relay in `peers`.
+/// Relays that answered a capability probe with a sender for the packet.
 ///
-/// Each peer is asked what it can run before anything is sent, because a peer
-/// without `python3` cannot deliver the packet and saying so by name is worth
-/// more than a run that reports a failure per host.
+/// Only [`check_relays`] makes one, so a relay is never asked to send before
+/// every relay named has been asked what it can run.
+#[cfg(feature = "system")]
+#[derive(Debug)]
+pub struct CheckedRelays<'a> {
+    peers: &'a [crate::Host],
+}
+
+/// Asks every relay in `peers` what it can run, before anything is sent.
+///
+/// A peer without `python3` cannot deliver the packet, and saying so by name
+/// is worth more than a run that reports a failure per host. Callers
+/// check before their own broadcast as well, so an unusable relay means
+/// nothing was sent at all rather than half a wake. Each probe is bounded by
+/// `options.timeout` (zero leaves it unbounded, as [`crate::exec::run`]
+/// does): a relay that accepts the connection and then hangs in the probe is
+/// unreachable for this purpose.
 ///
 /// # Errors
 ///
-/// A peer that could not be probed, a peer without a sender, or a failure of
-/// the run itself.
+/// The first peer that could not be probed or has no sender.
 #[cfg(feature = "system")]
-pub async fn through_relays(
+pub async fn check_relays<'a>(
     transport: &dyn crate::transport::Transport,
-    peers: &[crate::Host],
-    packets: &[Packet],
+    peers: &'a [crate::Host],
     options: &crate::exec::RunOptions,
-) -> Result<Vec<crate::contract::HostResult>, WakeError> {
+) -> Result<CheckedRelays<'a>, WakeError> {
     for peer in peers {
-        let capabilities = crate::capability::probe(transport, peer)
-            .await
-            .map_err(|e| WakeError::Unreachable {
-                host: peer.name.clone(),
-                detail: e.to_string(),
-            })?;
+        let probe = crate::capability::probe(transport, peer);
+        let probed = if options.timeout.is_zero() {
+            probe.await.map_err(|e| e.to_string())
+        } else {
+            match tokio::time::timeout(options.timeout, probe).await {
+                Ok(probed) => probed.map_err(|e| e.to_string()),
+                Err(_) => Err(format!(
+                    "the capability probe did not finish within the {} ms run timeout",
+                    options.timeout.as_millis()
+                )),
+            }
+        };
+        let capabilities = probed.map_err(|detail| WakeError::Unreachable {
+            host: peer.name.clone(),
+            detail,
+        })?;
         if capabilities.lacks("python3") {
             return Err(WakeError::NoSender {
                 host: peer.name.clone(),
             });
         }
     }
-    let mut relayed = Vec::new();
-    for (_, packet) in packets {
-        let script = relay_script(packet);
-        let results = crate::exec::run(
-            transport,
-            peers,
-            &script,
-            &crate::render::WireCommand::default(),
-            options,
-        )
-        .await
-        .map_err(|e| WakeError::Relay(e.to_string()))?;
-        relayed.extend(results);
+    Ok(CheckedRelays { peers })
+}
+
+#[cfg(feature = "system")]
+impl CheckedRelays<'_> {
+    /// Sends every packet through every checked relay.
+    ///
+    /// # Errors
+    ///
+    /// A failure of the run itself; per-relay failures are in the results.
+    pub async fn send(
+        &self,
+        transport: &dyn crate::transport::Transport,
+        packets: &[Packet],
+        options: &crate::exec::RunOptions,
+    ) -> Result<Vec<crate::contract::HostResult>, WakeError> {
+        let mut relayed = Vec::new();
+        for (_, packet) in packets {
+            let script = relay_script(packet);
+            let results = crate::exec::run(
+                transport,
+                self.peers,
+                &script,
+                &crate::render::WireCommand::default(),
+                options,
+            )
+            .await
+            .map_err(|e| WakeError::Relay(e.to_string()))?;
+            relayed.extend(results);
+        }
+        Ok(relayed)
     }
-    Ok(relayed)
 }
 
 #[cfg(test)]
@@ -278,6 +317,51 @@ mod tests {
             path: None,
             state_root: None,
             mac: mac.map(str::to_owned),
+        }
+    }
+
+    /// A relay that accepted the connection and never answers its probe.
+    #[cfg(feature = "system")]
+    struct HangingRelay;
+
+    #[cfg(feature = "system")]
+    impl crate::transport::Transport for HangingRelay {
+        fn exec<'a>(
+            &'a self,
+            _host: &'a crate::Host,
+            _command: &'a str,
+            _stdin: Option<&'a [u8]>,
+        ) -> crate::transport::BoxFuture<
+            'a,
+            Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
+        > {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    /// The relay check is bounded by the run timeout: a relay hung in its
+    /// capability probe is unreachable rather than a wake that never returns,
+    /// and nothing is sent because the check fails before any send.
+    #[cfg(feature = "system")]
+    #[tokio::test]
+    async fn a_relay_hung_in_its_probe_is_unreachable_within_the_run_timeout() {
+        let relays = [host("relay", false, None)];
+        let options = crate::exec::RunOptions {
+            timeout: std::time::Duration::from_millis(50),
+            ..crate::exec::RunOptions::default()
+        };
+        let checked = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            check_relays(&HangingRelay, &relays, &options),
+        )
+        .await
+        .expect("the relay check must end on its own");
+        match checked {
+            Err(WakeError::Unreachable { host, detail }) => {
+                assert_eq!(host, "relay");
+                assert!(detail.contains("within the 50 ms run timeout"), "{detail}");
+            }
+            other => panic!("expected an unreachable relay, got {other:?}"),
         }
     }
 

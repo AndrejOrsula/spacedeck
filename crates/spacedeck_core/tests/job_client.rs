@@ -132,11 +132,16 @@ async fn submit_claims_a_slot_and_the_supervisor_gives_it_back() {
         await_terminal(&client, &fixture.host, &id).await,
         JobStatus::Exited(3)
     );
-    assert_eq!(
-        client.occupancy(&fixture.host).await.unwrap().free(),
-        2,
-        "the supervisor did not release the lease"
-    );
+    // The supervisor publishes the status before it releases the lease, so a
+    // loaded machine can show the job ended with its slot still held for a
+    // moment; the release is what is asserted, not its timing.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut free = client.occupancy(&fixture.host).await.unwrap().free();
+    while free != 2 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        free = client.occupancy(&fixture.host).await.unwrap().free();
+    }
+    assert_eq!(free, 2, "the supervisor did not release the lease");
 
     let meta = client.meta(&fixture.host, &id).await.unwrap();
     assert_eq!(meta.job_id, id);
@@ -281,12 +286,124 @@ async fn a_half_written_record_is_not_a_missing_job() {
         other => panic!("a record that exists and does not parse is not a missing job: {other:?}"),
     }
 
+    // A record whose damaged content happens to be the read script's own
+    // absence marker. Absence used to be that line on stdout with exit 0, so
+    // `cat` of this file was indistinguishable from "no meta.json" and a job
+    // that is there was reported gone. Absence is now an exit status that
+    // file contents cannot produce.
+    std::fs::write(&meta_path, "spacedeck-meta=absent\n").unwrap();
+    match client.meta(&fixture.host, &id).await {
+        Err(JobClientError::CorruptMetadata { id: reported, .. }) => {
+            assert_eq!(reported, id.to_string());
+        }
+        other => {
+            panic!("a record that reads as the absence marker is not a missing job: {other:?}")
+        }
+    }
+
     // And nothing there is still nothing there.
     std::fs::remove_file(&meta_path).unwrap();
     assert!(matches!(
         client.meta(&fixture.host, &id).await,
         Err(JobClientError::NoSuchJob { .. })
     ));
+}
+
+#[tokio::test]
+async fn an_unreadable_record_is_not_a_missing_job() {
+    // `cat` of a record it may not read writes nothing to stdout and exits 1,
+    // and an empty answer used to be all `meta` needed to say "no such job".
+    // Absence has to be affirmative: a record that is there and cannot be read
+    // -- the file itself, or the directory holding it -- is a job that may be
+    // running.
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fixture = Fixture::new("unreadable-meta", 1);
+    let transport = LocalTransport::new();
+    let client = JobClient::new(&transport);
+
+    let id = client
+        .submit(&fixture.host, &request(&["sh", "-c", "exit 0"]))
+        .await
+        .unwrap();
+    assert_eq!(
+        await_terminal(&client, &fixture.host, &id).await,
+        JobStatus::Exited(0)
+    );
+    let job_dir = fixture.job_dir(&id);
+    let meta_path = job_dir.join("meta.json");
+    let mode = |path: &std::path::Path, bits: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits)).unwrap();
+    };
+
+    mode(&meta_path, 0o000);
+    match client.meta(&fixture.host, &id).await {
+        Err(JobClientError::CorruptMetadata { id: reported, .. }) => {
+            assert_eq!(reported, id.to_string());
+        }
+        other => panic!("an unreadable meta.json is not a missing job: {other:?}"),
+    }
+    let reclaim = client.reclaim_lost(&fixture.host, &id).await;
+    assert!(
+        matches!(reclaim, Err(JobClientError::CorruptMetadata { .. })),
+        "an unreadable record became a successful zero-reclaim: {reclaim:?}"
+    );
+    mode(&meta_path, 0o600);
+
+    // The directory that holds it, unsearchable, hides the file from `[ -e ]`
+    // as completely as deleting it would.
+    mode(&job_dir, 0o600);
+    let hidden = client.meta(&fixture.host, &id).await;
+    mode(&job_dir, 0o700);
+    assert!(
+        matches!(hidden, Err(JobClientError::CorruptMetadata { .. })),
+        "a record behind an unsearchable directory is not a missing job: {hidden:?}"
+    );
+
+    // So does a directory above the state root: the configured base here.
+    // The walk starts at `/`, not at the state root, so this is a record that
+    // cannot be reached rather than a job that never existed, and a lost-job
+    // reclaim must not take it as nothing to do.
+    mode(&fixture.root, 0o600);
+    let root_user = std::fs::metadata(&meta_path).is_ok();
+    let above = client.meta(&fixture.host, &id).await;
+    let reclaim = client.reclaim_lost(&fixture.host, &id).await;
+    mode(&fixture.root, 0o700);
+    if !root_user {
+        assert!(
+            matches!(above, Err(JobClientError::CorruptMetadata { .. })),
+            "a record behind an unsearchable ancestor is not a missing job: {above:?}"
+        );
+        assert!(
+            matches!(reclaim, Err(JobClientError::CorruptMetadata { .. })),
+            "an unsearchable ancestor became a successful zero-reclaim: {reclaim:?}"
+        );
+    }
+
+    assert!(client.meta(&fixture.host, &id).await.is_ok());
+
+    // A job directory replaced by a regular file hides the record the same
+    // way; a path component that exists and is not a directory is damage to
+    // report, not absence.
+    let moved = job_dir.with_extension("moved");
+    std::fs::rename(&job_dir, &moved).unwrap();
+    std::fs::write(&job_dir, b"not a directory").unwrap();
+    let blocked = client.meta(&fixture.host, &id).await;
+    std::fs::remove_file(&job_dir).unwrap();
+    std::fs::rename(&moved, &job_dir).unwrap();
+    assert!(
+        matches!(blocked, Err(JobClientError::CorruptMetadata { .. })),
+        "a record behind a non-directory path component is not a missing job: {blocked:?}"
+    );
+
+    assert!(client.meta(&fixture.host, &id).await.is_ok());
+    std::fs::remove_file(&meta_path).unwrap();
+    assert!(matches!(
+        client.meta(&fixture.host, &id).await,
+        Err(JobClientError::NoSuchJob { .. })
+    ));
+    // A record that is affirmatively gone is still nothing to reclaim.
+    assert_eq!(client.reclaim_lost(&fixture.host, &id).await.unwrap(), 0);
 }
 
 #[tokio::test]
@@ -357,6 +474,197 @@ async fn the_listing_collects_what_the_retention_window_has_released() {
     let ids: Vec<String> = swept.rows.iter().map(|r| r.job_id.to_string()).collect();
     assert!(!ids.contains(&old.to_string()), "{ids:?}");
     assert!(ids.contains(&recent.to_string()), "{ids:?}");
+}
+
+/// Delegates to [`LocalTransport`] and counts every command it carries.
+struct CountingLocal {
+    inner: LocalTransport,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl spacedeck_core::transport::Transport for CountingLocal {
+    fn exec<'a>(
+        &'a self,
+        host: &'a Host,
+        command: &'a str,
+        stdin: Option<&'a [u8]>,
+    ) -> spacedeck_core::transport::BoxFuture<
+        'a,
+        Result<spacedeck_core::transport::ExecOutcome, spacedeck_core::transport::TransportError>,
+    > {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.exec(host, command, stdin)
+    }
+}
+
+/// Legacy prune checks every candidate's whole `meta.json` on the client
+/// before it deletes anything, and used to pay one round trip per candidate
+/// for it: a host with a thousand expired jobs cost a thousand execs. The
+/// records now come back in one framed read per bounded batch, so the cost is
+/// the probe, the candidate scan, one metadata read and one removal batch
+/// whatever the candidate count -- and the same jobs are removed.
+#[tokio::test]
+async fn legacy_prune_reads_candidate_metadata_in_one_batch() {
+    const JOBS: usize = 5;
+    let fixture = Fixture::new("prune-batched-meta", 5);
+    let setup = LocalTransport::new();
+    let submitter = JobClient::new(&setup);
+    let mut ids = Vec::new();
+    for _ in 0..JOBS {
+        let id = submitter
+            .submit(&fixture.host, &request(&["sh", "-c", "exit 0"]))
+            .await
+            .unwrap();
+        ids.push(id);
+    }
+    for id in &ids {
+        assert_eq!(
+            await_terminal(&submitter, &fixture.host, id).await,
+            JobStatus::Exited(0)
+        );
+        let aged = std::process::Command::new("touch")
+            .arg("-d")
+            .arg("10 days ago")
+            .arg(fixture.job_dir(id).join("ended"))
+            .status()
+            .unwrap();
+        assert!(aged.success(), "the fixture could not age the ended marker");
+    }
+
+    let transport = CountingLocal {
+        inner: LocalTransport::new(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let client = JobClient::new(&transport);
+    let removed = client.prune(&fixture.host, 1).await.unwrap();
+    assert_eq!(removed, JOBS);
+    for id in &ids {
+        assert!(!fixture.job_dir_exists(id), "{id} survived the sweep");
+    }
+    // Probe, candidate scan, one metadata batch, one removal batch.
+    assert_eq!(
+        transport.calls.load(std::sync::atomic::Ordering::SeqCst),
+        4,
+        "legacy prune read candidate metadata one exec at a time"
+    );
+}
+
+/// Resume reads every launched point's `meta.json` to learn which manifest it
+/// came from, and used to pay one exec per point: a sweep of hundreds of
+/// points was as many round trips per host before anything was placed. The
+/// records now come back in one framed read per bounded batch, so five points
+/// cost the probe, the poll and one metadata read -- and every point is still
+/// found.
+#[tokio::test]
+async fn resume_reads_launched_point_metadata_in_one_batch() {
+    const JOBS: usize = 5;
+    let fixture = Fixture::new("resume-batched-meta", 5);
+    let setup = LocalTransport::new();
+    let submitter = JobClient::new(&setup);
+    let mut ids = Vec::new();
+    for _ in 0..JOBS {
+        let id = submitter
+            .submit(
+                &fixture.host,
+                &SubmitRequest {
+                    command: RenderedCommand::Argv(vec![
+                        "sh".to_owned(),
+                        "-c".to_owned(),
+                        "exit 0".to_owned(),
+                    ]),
+                    manifest_id: Some("resume-batched".to_owned()),
+                    log_cap_bytes: 0,
+                    ..SubmitRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        ids.push(id);
+    }
+    for id in &ids {
+        assert_eq!(
+            await_terminal(&submitter, &fixture.host, id).await,
+            JobStatus::Exited(0)
+        );
+    }
+
+    let transport = CountingLocal {
+        inner: LocalTransport::new(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let client = JobClient::new(&transport);
+    let read = client
+        .jobs_of_manifest_counted(std::slice::from_ref(&fixture.host), "resume-batched", 1)
+        .await;
+    assert!(read.unreachable.is_empty(), "{:?}", read.unreachable);
+    assert!(read.unreadable.is_empty(), "{:?}", read.unreadable);
+    let mut found: Vec<String> = read
+        .jobs
+        .iter()
+        .map(|(_, meta, _)| meta.job_id.to_string())
+        .collect();
+    let mut expected: Vec<String> = ids.iter().map(ToString::to_string).collect();
+    found.sort();
+    expected.sort();
+    assert_eq!(found, expected);
+    // Probe, poll, one metadata batch.
+    assert_eq!(
+        transport.calls.load(std::sync::atomic::Ordering::SeqCst),
+        3,
+        "resume read launched-point metadata one exec at a time"
+    );
+}
+
+/// The run-authority sweep checks legacy candidates the same way, and paid
+/// the same round trip per candidate until it shared the batched read.
+#[tokio::test]
+async fn run_authority_prune_reads_legacy_metadata_in_one_batch() {
+    const JOBS: usize = 5;
+    let fixture = Fixture::new("prune-authority-batched-meta", 5);
+    let setup = LocalTransport::new();
+    let submitter = JobClient::new(&setup);
+    let mut ids = Vec::new();
+    for _ in 0..JOBS {
+        let id = submitter
+            .submit(&fixture.host, &request(&["sh", "-c", "exit 0"]))
+            .await
+            .unwrap();
+        ids.push(id);
+    }
+    for id in &ids {
+        assert_eq!(
+            await_terminal(&submitter, &fixture.host, id).await,
+            JobStatus::Exited(0)
+        );
+        let aged = std::process::Command::new("touch")
+            .arg("-d")
+            .arg("10 days ago")
+            .arg(fixture.job_dir(id).join("ended"))
+            .status()
+            .unwrap();
+        assert!(aged.success(), "the fixture could not age the ended marker");
+    }
+
+    let transport = CountingLocal {
+        inner: LocalTransport::new(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let client = JobClient::new(&transport);
+    let hosts = [fixture.host.clone()];
+    let removed = client
+        .prune_with_run_authority(&fixture.host, 1, None, &hosts)
+        .await
+        .unwrap();
+    assert_eq!(removed, JOBS);
+    for id in &ids {
+        assert!(!fixture.job_dir_exists(id), "{id} survived the sweep");
+    }
+    // Probe, candidate scan, one metadata batch, one removal batch.
+    assert_eq!(
+        transport.calls.load(std::sync::atomic::Ordering::SeqCst),
+        4,
+        "the run-authority sweep read legacy metadata one exec at a time"
+    );
 }
 
 /// A quiescent v2 job stays readable while its coordinated permit is held;
@@ -3990,7 +4298,12 @@ impl spacedeck_core::transport::Transport for PruneOnMetaRead {
                     .decode(encoded)
                     .ok()
                     .and_then(|bytes| String::from_utf8(bytes).ok())
-                    .is_some_and(|script| script.contains(&format!("{}/meta.json", self.marker)))
+                    .is_some_and(|script| {
+                        // A single read names the record's path; a batched
+                        // read names the job among the ids it frames.
+                        script.contains(&format!("{}/meta.json", self.marker))
+                            || (script.contains("meta-batch-v1") && script.contains(&self.marker))
+                    })
             });
         if reads_meta {
             let _ = std::fs::remove_dir_all(&self.job_dir);

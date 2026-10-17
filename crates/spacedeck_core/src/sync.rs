@@ -602,6 +602,23 @@ impl SyncProfile {
                 path: endpoint.path.clone(),
             });
         }
+        // `@h::module` splits into `@h` and `:module`, and the remote spec
+        // built from it is `addr::module` — rsync's daemon syntax, which is a
+        // TCP connection to port 873 (or, with `-e`, a daemon spawned over the
+        // remote shell), never the SSH path transfer the profile describes.
+        // The endpoint split stays on the first colon, which every timestamped
+        // path relies on; only the colon rsync itself reads as syntax is
+        // refused. Reported as an unsafe remote path because that is what it
+        // is to the operator: the far side reads the character as syntax
+        // rather than as part of a path. A local endpoint never reaches this
+        // spec — `local_path` already refuses a relative path with a colon.
+        if endpoint.path.starts_with(':') {
+            return Err(SyncError::UnsafeRemotePath {
+                name: name.to_owned(),
+                path: endpoint.path.clone(),
+                character: ':',
+            });
+        }
         if let Some(character) = unsafe_remote_character(&endpoint.path) {
             return Err(SyncError::UnsafeRemotePath {
                 name: name.to_owned(),
@@ -1461,6 +1478,84 @@ impl SyncCancellation {
     }
 }
 
+/// Whether every rsync diagnostic in `stderr` says only that a source is
+/// absent.
+///
+/// rsync reports an absent source root as `link_stat "<path>" failed` (a
+/// missing file or directory) or `change_dir "<path>" failed` (a missing
+/// directory with a trailing slash), and closes with its generic exit-23
+/// summary. Exit 23 is shared with every other partial failure, and one run
+/// can have both causes — a missing sibling *and* a file that could not be
+/// read — so finding the missing-source line is not enough: every line rsync
+/// itself wrote (`rsync:`, `rsync error:`, `rsync warning:`) has to be one of
+/// those two shapes, and at least one has to be the missing source. Anything
+/// unrecognised, a localized rsync included, keeps the transfer a failure.
+///
+/// Lines rsync did not write — ssh's known-hosts notices, a login banner — are
+/// the transport's, and say nothing about what the transfer found.
+#[cfg(any(test, feature = "system"))]
+fn only_missing_source_diagnostics(stderr: &str) -> bool {
+    let mut missing = false;
+    for line in stderr.lines().map(str::trim) {
+        match rsync_diagnostic(line) {
+            // Not rsync's line, or the summary that accompanies any 23.
+            None | Some(RsyncDiagnostic::PartialTransferSummary) => {}
+            Some(RsyncDiagnostic::MissingSource) => missing = true,
+            Some(RsyncDiagnostic::Other) => return false,
+        }
+    }
+    missing
+}
+
+/// What one line of rsync's stderr says, for [`only_missing_source_diagnostics`].
+#[cfg(any(test, feature = "system"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RsyncDiagnostic {
+    /// `rsync: [sender] link_stat|change_dir "<path>" failed: No such file or
+    /// directory (2)`.
+    MissingSource,
+    /// `rsync error: some files/attrs were not transferred ... (code 23) ...`.
+    PartialTransferSummary,
+    /// Any other rsync diagnostic.
+    Other,
+}
+
+/// Classifies one trimmed stderr line; `None` when rsync did not write it.
+#[cfg(any(test, feature = "system"))]
+fn rsync_diagnostic(line: &str) -> Option<RsyncDiagnostic> {
+    if let Some(message) = line.strip_prefix("rsync:") {
+        // rsync 3.2 tags the role (`[sender]`, `[receiver]`, `[generator]`);
+        // earlier releases do not.
+        let message = message.trim_start();
+        let message = match message.strip_prefix('[') {
+            Some(tagged) => tagged.split_once("] ").map_or(message, |(_, rest)| rest),
+            None => message,
+        };
+        // `change_dir#3` is the receiver failing to enter the *destination*,
+        // which is why the quote after the name is part of the match.
+        let missing = (message.starts_with("link_stat \"") || message.starts_with("change_dir \""))
+            && message.ends_with("\" failed: No such file or directory (2)");
+        return Some(if missing {
+            RsyncDiagnostic::MissingSource
+        } else {
+            RsyncDiagnostic::Other
+        });
+    }
+    if let Some(message) = line.strip_prefix("rsync error:") {
+        let summary = message
+            .trim_start()
+            .starts_with("some files/attrs were not transferred")
+            && message.contains("(code 23)");
+        return Some(if summary {
+            RsyncDiagnostic::PartialTransferSummary
+        } else {
+            RsyncDiagnostic::Other
+        });
+    }
+    line.starts_with("rsync warning:")
+        .then_some(RsyncDiagnostic::Other)
+}
+
 #[cfg(feature = "system")]
 mod run {
     use std::path::Path;
@@ -1469,7 +1564,10 @@ mod run {
 
     use futures::stream::StreamExt as _;
 
-    use super::{SyncCancellation, SyncError, Transfer, is_dry_run, validate_local_transfer};
+    use super::{
+        SyncCancellation, SyncError, Transfer, is_dry_run, only_missing_source_diagnostics,
+        validate_local_transfer,
+    };
 
     /// Maximum output retained for either stream of one local process.
     pub const OUTPUT_CEILING_BYTES: usize = crate::transport::OUTPUT_CEILING_BYTES;
@@ -1538,14 +1636,16 @@ mod run {
         /// worth avoiding.
         ///
         /// Deliberately narrow: exit 23 alone is not enough, because 23 also
-        /// covers a transfer that genuinely lost files. The message rsync
-        /// gives for an absent source root is what is matched, and anything
-        /// else stays a failure.
+        /// covers a transfer that genuinely lost files, and neither is the
+        /// missing-source message, because one run can report it beside a
+        /// real failure. Every rsync diagnostic has to be the missing source
+        /// or the exit-23 summary (`only_missing_source_diagnostics`), and
+        /// anything else stays a failure. That judgement needs every line, so
+        /// output cut at the retention cap is never classified absent: the
+        /// line it lost may be the real failure.
         #[must_use]
         pub fn source_absent(&self) -> bool {
-            self.exit == 23
-                && self.stderr.contains("No such file or directory")
-                && (self.stderr.contains("link_stat") || self.stderr.contains("change_dir"))
+            self.exit == 23 && !self.truncated && only_missing_source_diagnostics(&self.stderr)
         }
 
         /// Whether the transfer failed because the host could not be reached.
@@ -2748,6 +2848,110 @@ rsync error: unexplained error (code 255) at io.c(232) [sender=3.2.7]\n";
         assert!(!lost.source_absent());
     }
 
+    // rsync 3.2.7's exit-23 summary, which accompanies every missing-source
+    // report and every other partial failure alike.
+    #[cfg(feature = "system")]
+    const EXIT_23_SUMMARY: &str = "rsync error: some files/attrs were not transferred \
+        (see previous errors) (code 23) at main.c(1338) [generator=3.2.7]\n";
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn a_missing_source_beside_a_real_failure_is_still_a_failure() {
+        // The root's sibling is absent, and a file that *is* there could not
+        // be read. Calling this "not there yet" would drop a permission fault
+        // from the CLI's failure count.
+        let denied = outcome(
+            23,
+            &format!(
+                "rsync: [sender] link_stat \"/home/user/projects/project/logs\" failed: \
+                 No such file or directory (2)\n\
+                 rsync: [sender] send_files failed to open \"/home/user/projects/project/out/run.json\": \
+                 Permission denied (13)\n{EXIT_23_SUMMARY}"
+            ),
+        );
+        assert!(!denied.source_absent());
+
+        let receiver = outcome(
+            23,
+            &format!(
+                "rsync: [sender] change_dir \"/home/user/projects/project/logs\" failed: \
+                 No such file or directory (2)\n\
+                 rsync: [receiver] write failed on \"/data/out\": No space left on device (28)\n\
+                 {EXIT_23_SUMMARY}"
+            ),
+        );
+        assert!(!receiver.source_absent());
+
+        // The missing-source line survived the retention cap; whatever came
+        // after it did not, so it cannot be vouched for.
+        let mut clipped = outcome(
+            23,
+            "rsync: [sender] link_stat \"/home/user/projects/project/logs\" failed: \
+             No such file or directory (2)\n",
+        );
+        clipped.truncated = true;
+        assert!(!clipped.source_absent());
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn a_missing_source_is_recognised_from_either_rsync_message() {
+        for line in [
+            "rsync: [sender] link_stat \"/srv/logs\" failed: No such file or directory (2)",
+            "rsync: [sender] change_dir \"/srv/logs\" failed: No such file or directory (2)",
+            // rsync before 3.2 did not tag the role.
+            "rsync: link_stat \"/srv/logs\" failed: No such file or directory (2)",
+        ] {
+            // Remote-shell noise around the diagnostics is not rsync's verdict.
+            let stderr = format!(
+                "Warning: Permanently added 'relay01' (ED25519) to the list of known hosts.\n\
+                 {line}\n{EXIT_23_SUMMARY}"
+            );
+            assert!(outcome(23, &stderr).source_absent(), "{stderr}");
+            assert!(only_missing_source_diagnostics(&stderr), "{stderr}");
+            // Exit 23 is still required.
+            assert!(!outcome(24, &stderr).source_absent(), "{stderr}");
+        }
+    }
+
+    #[test]
+    fn the_missing_source_classifier_accepts_nothing_it_cannot_name() {
+        let missing =
+            "rsync: [sender] link_stat \"/srv/logs\" failed: No such file or directory (2)\n";
+        let summary = "rsync error: some files/attrs were not transferred (see previous errors) (code 23) at main.c(1338) [generator=3.2.7]\n";
+        assert!(only_missing_source_diagnostics(&format!(
+            "{missing}{summary}"
+        )));
+        assert!(only_missing_source_diagnostics(missing));
+
+        // A summary alone names no missing source.
+        assert!(!only_missing_source_diagnostics(summary));
+        assert!(!only_missing_source_diagnostics(""));
+        // An unrelated 23.
+        assert!(!only_missing_source_diagnostics(&format!(
+            "rsync: [receiver] mkstemp \"/data/.x.abc\" failed: Permission denied (13)\n{summary}"
+        )));
+        // A missing source beside a permission fault on another file.
+        assert!(!only_missing_source_diagnostics(&format!(
+            "{missing}rsync: [sender] send_files failed to open \"/srv/out\": Permission denied (13)\n{summary}"
+        )));
+        // A localized rsync, whose wording this cannot read.
+        assert!(!only_missing_source_diagnostics(&format!(
+            "rsync: [sender] link_stat \"/srv/logs\" a échoué: Aucun fichier ou dossier de ce nom (2)\n{summary}"
+        )));
+        // The words without the shape: a missing *destination* directory, and
+        // a different exit summary.
+        assert!(!only_missing_source_diagnostics(
+            "rsync: [Receiver] change_dir#3 \"/data/out\" failed: No such file or directory (2)\n"
+        ));
+        assert!(!only_missing_source_diagnostics(&format!(
+            "{missing}rsync error: error in file IO (code 11) at receiver.c(381) [receiver=3.2.7]\n"
+        )));
+        assert!(!only_missing_source_diagnostics(&format!(
+            "{missing}rsync warning: some files vanished before they could be transferred (code 24)\n"
+        )));
+    }
+
     /// A stand-in for `rsync`: `sh -c` with a body that exits with `code` and,
     /// when asked, writes a file into the directory it was pointed at.
     ///
@@ -3584,6 +3788,42 @@ to = "@all:/tmp/a$b"
             profile.transfer("mixed", "remote", "remote.example", true),
             Err(SyncError::UnsafeRemotePath { character: '$', .. })
         ));
+    }
+
+    #[test]
+    fn a_remote_path_rsync_would_send_to_a_daemon_is_refused() {
+        // `@h::module` splits into the host set `@h` and the path `:module`,
+        // and `addr` + `:` + `:module` is rsync's daemon syntax: a TCP
+        // connection to port 873, not a path over SSH.
+        for profile in [
+            "direction = \"push\"\nsources = [\"~/code\"]\nto = \"@h::module\"\n",
+            "direction = \"pull\"\nfrom = \"@h::module/logs\"\ninto = \"~/fleet/{host}\"\n",
+        ] {
+            let profile: SyncProfile = toml::from_str(profile).unwrap();
+            for addr in ["nova.example", "fe80::1"] {
+                let refused = profile.transfer("daemon", "nova", addr, true);
+                assert!(
+                    matches!(
+                        refused,
+                        Err(SyncError::UnsafeRemotePath { character: ':', ref path, .. })
+                            if path.starts_with(':')
+                    ),
+                    "{refused:?}"
+                );
+            }
+        }
+
+        // A colon after the first character stays a path: timestamped run
+        // directories are the reason the endpoint splits on the first colon.
+        let timestamped: SyncProfile = toml::from_str(
+            "direction = \"pull\"\nfrom = \"@h:~/runs/2026-01-01T00:00:00\"\ninto = \"~/fleet/{host}\"\n",
+        )
+        .unwrap();
+        assert!(
+            timestamped
+                .transfer("ts", "nova", "nova.example", true)
+                .is_ok()
+        );
     }
 
     #[test]

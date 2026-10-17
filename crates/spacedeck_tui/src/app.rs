@@ -317,6 +317,8 @@ pub enum Effect {
         host: String,
         /// Which session.
         session: String,
+        /// Which multiplexer the selected session row named.
+        backend: spacedeck::session::Backend,
     },
     /// Plan or run a sync profile.
     Sync {
@@ -493,10 +495,15 @@ impl Debug for Effect {
                 .field("job", job)
                 .finish(),
             Self::History => formatter.write_str("History"),
-            Self::Peek { host, session } => formatter
+            Self::Peek {
+                host,
+                session,
+                backend,
+            } => formatter
                 .debug_struct("Peek")
                 .field("host", host)
                 .field("session", session)
+                .field("backend", backend)
                 .finish(),
             Self::Sync { profile, on, plan } => formatter
                 .debug_struct("Sync")
@@ -1385,6 +1392,272 @@ pub const COMMAND_VERBS: [(&str, &str); 16] = [
 /// Parsed arguments for the command-line run escape hatch.
 type ParsedRun = (String, Vec<String>, Option<String>, Vec<String>);
 
+/// Bytes of a followed log the cockpit keeps in memory.
+///
+/// A job's log may be hundreds of MiB before its own cap trims it, and the
+/// line index costs a word per line on top. Past this, the oldest half goes;
+/// the whole log stays on the host for `spacedeck logs`.
+pub const LOG_RETAINED_BYTES: usize = 8 * 1024 * 1024;
+
+/// A job log's accumulated text, indexed by source line.
+///
+/// The log view is redrawn on every tick whether or not a byte arrived, and
+/// the buffer it draws grows while the job runs, up to [`LOG_RETAINED_BYTES`].
+/// Splitting the whole text into lines on each draw made an idle cockpit's
+/// cost proportional to the log's size: a multi-megabyte log was re-scanned every frame to show
+/// twenty lines of it. Here the line index is extended as bytes are appended,
+/// so a draw reads exactly the lines it shows, and search hits are cached
+/// against the text and the term they were computed for.
+///
+/// The text is private so that nothing can change it behind the index. Lines
+/// mean what [`str::lines`] means — split at `\n`, one `\r` before a `\n`
+/// dropped, no empty line after a final newline — because navigation and
+/// rendering count the same lines, and a test holds the two together.
+#[derive(Default)]
+pub struct LogBuffer {
+    /// The text itself.
+    text: String,
+    /// Byte offset of every `\n` in `text`, ascending.
+    newlines: Vec<usize>,
+    /// Bumped by every change other than an append.
+    ///
+    /// An append only adds lines (and may extend the last one), so cached
+    /// search hits stay valid for everything before it. Anything else —
+    /// clearing for another job or stream, starting over after a trim — makes
+    /// every cached line number meaningless.
+    epoch: u64,
+    /// Search hits, derived lazily by the first draw or navigation that needs
+    /// them. Behind a lock because drawing holds only `&App`; it is never
+    /// contended, and a poisoned lock still holds a cache that is checked
+    /// against the buffer before it is used.
+    search: std::sync::Mutex<SearchCache>,
+    /// Lines handed out, by index or by a search scan: the work a draw does.
+    #[cfg(test)]
+    touched: std::sync::atomic::AtomicUsize,
+}
+
+/// The source lines matching one search term, as of some prefix of the text.
+#[derive(Default)]
+struct SearchCache {
+    /// The buffer epoch the hits belong to.
+    epoch: u64,
+    /// The term as typed, compared to decide whether the hits still apply.
+    term: String,
+    /// The term lowercased once, as every line comparison wants it.
+    needle: String,
+    /// How many bytes of the text were scanned; equal to the text's length
+    /// means the hits are current and a draw does no scanning at all.
+    scanned: usize,
+    /// How many newline-terminated lines were scanned. Those never change
+    /// under an append; the unterminated last line can, so it is rescanned.
+    complete: usize,
+    /// Matching line indices, ascending.
+    hits: Vec<usize>,
+    /// Whether the last hit is the unterminated last line, which the next
+    /// append may change and which is therefore withdrawn before rescanning.
+    tail_hit: bool,
+}
+
+impl LogBuffer {
+    /// The text as one string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    /// Appends text, indexing only the bytes appended.
+    pub fn push_str(&mut self, more: &str) {
+        let base = self.text.len();
+        self.newlines.extend(
+            more.bytes()
+                .enumerate()
+                .filter(|(_, byte)| *byte == b'\n')
+                .map(|(offset, _)| base + offset),
+        );
+        self.text.push_str(more);
+    }
+
+    /// Once the text outgrows `limit` bytes, drops leading text so that about
+    /// half the limit remains, starting what is left with `marker`.
+    ///
+    /// The cut falls just after a newline when one is in the dropped half, so
+    /// whole lines go. Halving makes the copy amortised: the next trim waits
+    /// for another half-limit of appends. Returns how many source lines ended
+    /// in the dropped text, so a caller can move a line cursor to the line it
+    /// pointed at, or `None` when nothing changed. `marker` must be one line
+    /// ending in `\n`.
+    pub fn trim_front(&mut self, limit: usize, marker: &str) -> Option<usize> {
+        if self.text.len() <= limit {
+            return None;
+        }
+        let at_least = self.text.len() - limit / 2;
+        let first = self
+            .newlines
+            .partition_point(|&newline| newline + 1 < at_least);
+        let (cut, removed) = if let Some(&newline) = self.newlines.get(first) {
+            (newline + 1, first + 1)
+        } else {
+            let mut cut = at_least;
+            while !self.text.is_char_boundary(cut) {
+                cut += 1;
+            }
+            (cut, first)
+        };
+        let mut text = String::with_capacity(marker.len() + self.text.len() - cut);
+        text.push_str(marker);
+        text.push_str(&self.text[cut..]);
+        self.clear();
+        self.push_str(&text);
+        Some(removed)
+    }
+
+    /// Empties the buffer and invalidates every derived line number.
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.newlines.clear();
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    /// How many source lines the text holds.
+    #[must_use]
+    pub fn line_count(&self) -> usize {
+        let tail = self.newlines.last().map_or(0, |newline| newline + 1);
+        self.newlines.len() + usize::from(tail < self.text.len())
+    }
+
+    /// Source line `index`, zero based.
+    #[must_use]
+    pub fn line(&self, index: usize) -> Option<&str> {
+        let start = match index.checked_sub(1) {
+            None => 0,
+            Some(previous) => self.newlines.get(previous)? + 1,
+        };
+        let line = match self.newlines.get(index) {
+            Some(&newline) => {
+                let line = &self.text[start..newline];
+                line.strip_suffix('\r').unwrap_or(line)
+            }
+            None if start < self.text.len() => &self.text[start..],
+            None => return None,
+        };
+        #[cfg(test)]
+        self.touched
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(line)
+    }
+
+    /// Calls `with` on the ascending indices of the lines containing `term`,
+    /// case-insensitively.
+    ///
+    /// Only text appended since the last call is scanned, and nothing at all
+    /// when the text and term are unchanged, so an idle redraw of a searched
+    /// log costs what the visible lines cost.
+    pub fn with_matches<R>(&self, term: &str, with: impl FnOnce(&[usize]) -> R) -> R {
+        let mut cache = self
+            .search
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.epoch != self.epoch || cache.term != term {
+            *cache = SearchCache {
+                epoch: self.epoch,
+                term: term.to_owned(),
+                needle: term.to_lowercase(),
+                ..SearchCache::default()
+            };
+        }
+        if cache.scanned != self.text.len() {
+            if std::mem::take(&mut cache.tail_hit) {
+                cache.hits.pop();
+            }
+            for index in cache.complete..self.line_count() {
+                let matched = self
+                    .line(index)
+                    .is_some_and(|line| line.to_lowercase().contains(&cache.needle));
+                if matched {
+                    cache.hits.push(index);
+                }
+                if index < self.newlines.len() {
+                    cache.complete = index + 1;
+                } else {
+                    cache.tail_hit = matched;
+                }
+            }
+            cache.scanned = self.text.len();
+        }
+        with(&cache.hits)
+    }
+
+    /// Lines handed out so far, by index or by a search scan.
+    #[cfg(test)]
+    pub(crate) fn touched(&self) -> usize {
+        self.touched.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl std::ops::Deref for LogBuffer {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
+
+impl From<&str> for LogBuffer {
+    fn from(text: &str) -> Self {
+        let mut buffer = Self::default();
+        buffer.push_str(text);
+        buffer
+    }
+}
+
+impl From<String> for LogBuffer {
+    fn from(text: String) -> Self {
+        Self {
+            newlines: text
+                .bytes()
+                .enumerate()
+                .filter(|(_, byte)| *byte == b'\n')
+                .map(|(offset, _)| offset)
+                .collect(),
+            text,
+            ..Self::default()
+        }
+    }
+}
+
+impl PartialEq<&str> for LogBuffer {
+    fn eq(&self, other: &&str) -> bool {
+        self.text == *other
+    }
+}
+
+impl Debug for LogBuffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        Debug::fmt(&self.text, f)
+    }
+}
+
+/// The unified diff last drawn between two marked run result rows.
+///
+/// Drawing holds only `&App`, hence the mutex. The key is the whole input of
+/// [`spacedeck::diff::unified`], so any change to either row, however it was
+/// made, recomputes the diff; an unchanged pair is drawn again from here.
+#[derive(Debug)]
+pub(crate) struct DiffCache {
+    /// The host set label of the 'from' row.
+    from_hosts: String,
+    /// The host set label of the 'to' row.
+    to_hosts: String,
+    /// The output of the 'from' row.
+    from_output: String,
+    /// The output of the 'to' row.
+    to_output: String,
+    /// The formatted unified diff text.
+    text: String,
+    /// The number of hunks in the diff.
+    hunks: usize,
+}
+
 /// The whole cockpit.
 // Each flag is an independent thing an operator toggled — follow, stderr,
 // GPU-only, free-slots, group-by-manifest, all-jobs, busy, quit. Folding them
@@ -1486,6 +1759,11 @@ pub struct App {
     pub live_hosts: Option<usize>,
     /// Rows marked for the side-by-side diff.
     pub diff_marks: Vec<usize>,
+    /// The diff view's last computed diff, keyed by its two rows.
+    pub(crate) diff_cache: std::sync::Mutex<Option<DiffCache>>,
+    /// How many times the diff was computed; used by tests to verify caching.
+    #[cfg(test)]
+    pub(crate) diff_evaluations: std::sync::atomic::AtomicUsize,
     /// Selected row in the results table.
     pub result_cursor: usize,
     /// Previous commands, newest first, read from the audit log.
@@ -1529,8 +1807,8 @@ pub struct App {
     pub host_cursor: usize,
     /// The job whose log is showing.
     pub log_job: Option<String>,
-    /// That log's accumulated text.
-    pub log_text: String,
+    /// That log's accumulated text, indexed by line.
+    pub log_text: LogBuffer,
     /// Where to read the log from next.
     pub log_offset: u64,
     /// The generation the accumulated text belongs to.
@@ -1590,8 +1868,8 @@ pub struct App {
     /// session, which is the rail quietly removing itself after being used
     /// once. This is consumed by the effect it was set for and nothing else.
     pub confirmed: bool,
-    /// The session `enter` last peeked at, so `w` has something to re-peek.
-    pub last_peek: Option<(String, String)>,
+    /// The session and backend `enter` last peeked at, so `w` can re-peek it.
+    pub last_peek: Option<(String, String, spacedeck::session::Backend)>,
     /// Request fences shared by native and browser executors.
     pub request_state: RequestState,
     /// Unix milliseconds at which the next scheduled refresh is due.
@@ -2198,6 +2476,17 @@ impl App {
         self.submit_plan_expires_at = None;
     }
 
+    /// Takes the plan shown by the confirmation, including non-submit plans.
+    fn take_confirmation_plan_revoke(&mut self) -> Effect {
+        let token = self
+            .confirmation
+            .as_ref()
+            .and_then(|confirmation| confirmation.plan_token.clone())
+            .or_else(|| self.submit_plan_token.clone());
+        self.submit_plan_token = None;
+        token.map_or(Effect::None, |token| Effect::RevokePlan { token })
+    }
+
     /// Dismisses the modal while retaining its canonical request for the
     /// executor that is about to send the approved effect.
     fn dismiss_confirmation(&mut self) {
@@ -2708,14 +2997,14 @@ impl App {
             }
             Key::Char('G') => {
                 self.follow = false;
-                self.log_cursor = self.log_lines().len().saturating_sub(1);
+                self.log_cursor = self.log_text.line_count().saturating_sub(1);
                 "log end".clone_into(&mut self.status);
                 Effect::None
             }
             Key::Char('f') => {
                 self.follow = !self.follow;
                 if self.follow {
-                    self.log_cursor = self.log_lines().len().saturating_sub(1);
+                    self.log_cursor = self.log_text.line_count().saturating_sub(1);
                 }
                 if self.follow { "following" } else { "paused" }.clone_into(&mut self.status);
                 Effect::None
@@ -2735,7 +3024,7 @@ impl App {
                 Some(job) => Effect::Exec {
                     what: ExecTarget::EditLog {
                         job: job.clone(),
-                        text: self.log_text.clone(),
+                        text: self.log_text.as_str().to_owned(),
                     },
                     // An editor needs a return point, so it replaces the
                     // cockpit's pane rather than appearing beside it.
@@ -2757,11 +3046,6 @@ impl App {
         }
     }
 
-    /// The source lines currently held in the log buffer.
-    fn log_lines(&self) -> Vec<&str> {
-        self.log_text.lines().collect()
-    }
-
     /// Moves to the next or previous search hit, with a visible empty-search
     /// explanation instead of treating every line as a match.
     fn next_log_match(&mut self, direction: isize) -> Effect {
@@ -2769,46 +3053,37 @@ impl App {
             "search first with /".clone_into(&mut self.status);
             return Effect::None;
         }
-        let lines = self.log_lines();
-        let needle = self.log_search.to_lowercase();
-        let hits: Vec<usize> = lines
-            .iter()
-            .enumerate()
-            .filter(|(_, line)| line.to_lowercase().contains(&needle))
-            .map(|(index, _)| index)
-            .collect();
-        let Some(&first) = hits.first() else {
+        let current = self.log_cursor;
+        // Hits are ascending and unique, so the cursor's place among them is a
+        // binary search: `Ok` when it is a hit, `Err` at the first hit after
+        // it otherwise. Forward takes the first hit after the cursor, backward
+        // the last one before it, and either wraps.
+        let found = self.log_text.with_matches(&self.log_search, |hits| {
+            if hits.is_empty() {
+                return None;
+            }
+            let place = hits.binary_search(&current);
+            let position = if direction >= 0 {
+                match place {
+                    Ok(at) if at + 1 < hits.len() => at + 1,
+                    Err(at) if at < hits.len() => at,
+                    _ => 0,
+                }
+            } else {
+                match place {
+                    Ok(at) | Err(at) if at > 0 => at - 1,
+                    _ => hits.len() - 1,
+                }
+            };
+            Some((hits[position], position, hits.len()))
+        });
+        let Some((next, position, total)) = found else {
             self.status = format!("no line matches {:?}", self.log_search);
             return Effect::None;
         };
-        let current = self.log_cursor;
-        let next = if direction >= 0 {
-            hits.iter()
-                .copied()
-                .find(|index| *index > current)
-                // When the cursor is not itself a hit, begin at the first
-                // match at or after it. This makes `/needle` followed by `n`
-                // useful when the first matching line is the current line.
-                .or_else(|| {
-                    (!hits.contains(&current))
-                        .then(|| hits.iter().copied().find(|index| *index >= current))
-                        .flatten()
-                })
-                .unwrap_or(first)
-        } else {
-            hits.iter()
-                .rev()
-                .copied()
-                .find(|index| *index < current)
-                .unwrap_or_else(|| *hits.last().unwrap_or(&first))
-        };
         self.follow = false;
         self.log_cursor = next;
-        self.status = format!(
-            "match {} of {}",
-            hits.iter().position(|i| *i == next).unwrap_or(0) + 1,
-            hits.len()
-        );
+        self.status = format!("match {} of {}", position + 1, total);
         Effect::None
     }
 
@@ -3078,9 +3353,10 @@ impl App {
     /// A key while an overlay is up.
     fn overlay_key(&mut self, key: Key) -> Effect {
         if self.confirmation_expired() {
+            let revoke = self.take_confirmation_plan_revoke();
             self.clear_confirmation();
             "confirmation expired — request a fresh plan".clone_into(&mut self.status);
-            return Effect::None;
+            return revoke;
         }
         match &self.overlay {
             Overlay::Confirm { then, .. } => {
@@ -3117,10 +3393,19 @@ impl App {
                     // Anything that is not `y` or an explicit scroll command is
                     // a no. A modal where several keys mean yes is a modal
                     // that gets dismissed by accident.
+                    //
+                    // A no also revokes the plan on screen: its token would
+                    // otherwise stay spendable until it expired, an approval
+                    // the operator just declined. The token is the one shown
+                    // with this overlay, so no other plan can be revoked.
                     _ => {
+                        let token = self
+                            .confirmation
+                            .as_ref()
+                            .and_then(|confirmation| confirmation.plan_token.clone());
                         self.clear_confirmation();
                         "cancelled".clone_into(&mut self.status);
-                        Effect::None
+                        token.map_or(Effect::None, |token| Effect::RevokePlan { token })
                     }
                 }
             }
@@ -3168,8 +3453,9 @@ impl App {
                 // token that a previous preview retained. Keeping either one
                 // would let a later Enter consume approval for a manifest the
                 // operator no longer has on screen.
+                let revoke = self.take_submit_plan_revoke();
                 self.clear_confirmation();
-                Effect::None
+                revoke
             }
             Key::Down | Key::Char('j') => {
                 let len = self.manifests.len();
@@ -3177,7 +3463,7 @@ impl App {
                     let cursor = (self.manifest_cursor + 1).min(len - 1);
                     if cursor != self.manifest_cursor {
                         self.manifest_cursor = cursor;
-                        self.invalidate_submit_plan();
+                        return self.invalidate_submit_plan();
                     }
                 }
                 Effect::None
@@ -3186,7 +3472,7 @@ impl App {
                 let cursor = self.manifest_cursor.saturating_sub(1);
                 if cursor != self.manifest_cursor {
                     self.manifest_cursor = cursor;
-                    self.invalidate_submit_plan();
+                    return self.invalidate_submit_plan();
                 }
                 Effect::None
             }
@@ -3197,14 +3483,14 @@ impl App {
             Key::Char('m') => {
                 self.submit_text_mode = !self.submit_text_mode;
                 self.submit_token.clear();
-                self.invalidate_submit_plan();
+                let revoke = self.invalidate_submit_plan();
                 if self.submit_text_mode {
                     "inline manifest mode; i to edit TOML"
                 } else {
                     "file manifest mode; choose a configured file"
                 }
                 .clone_into(&mut self.status);
-                Effect::None
+                revoke
             }
             Key::Char('i') if self.submit_text_mode => {
                 self.open_field(InputKind::SubmitText);
@@ -3212,14 +3498,14 @@ impl App {
             }
             Key::Char('d') => {
                 self.submit_drain = !self.submit_drain;
-                self.invalidate_submit_plan();
+                let revoke = self.invalidate_submit_plan();
                 if self.submit_drain {
                     "submit drain enabled; backend must keep the operation attached"
                 } else {
                     "submit drain disabled"
                 }
                 .clone_into(&mut self.status);
-                Effect::None
+                revoke
             }
             Key::Char('e') => match self.manifests.get(self.manifest_cursor) {
                 Some(path) => Effect::Exec {
@@ -3285,12 +3571,19 @@ impl App {
     /// drain choice that produced it. Keeping a preview after a picker move or
     /// option edit would make the modal look current while `y` spent approval
     /// for a different request.
-    fn invalidate_submit_plan(&mut self) {
+    fn take_submit_plan_revoke(&mut self) -> Effect {
+        self.submit_plan_token
+            .take()
+            .map_or(Effect::None, |token| Effect::RevokePlan { token })
+    }
+
+    fn invalidate_submit_plan(&mut self) -> Effect {
+        let revoke = self.take_submit_plan_revoke();
         self.submit_plan_lines.clear();
-        self.submit_plan_token = None;
         self.submit_plan_expires_at = None;
         self.confirmation = None;
         self.pending_plan = None;
+        revoke
     }
 
     /// The token a submit gets unless it is edited.
@@ -3358,8 +3651,7 @@ impl App {
             if let Some(input) = self.input.as_mut() {
                 input.buffer.push('\n');
             }
-            self.commit_live();
-            return Effect::None;
+            return self.commit_live();
         }
         let Some(input) = self.input.as_mut() else {
             return Effect::None;
@@ -3377,13 +3669,11 @@ impl App {
                     input.buffer.clear();
                 }
                 input.buffer.push(c);
-                self.commit_live();
-                Effect::None
+                self.commit_live()
             }
             Key::Backspace => {
                 input.buffer.pop();
-                self.commit_live();
-                Effect::None
+                self.commit_live()
             }
             Key::Up => self.recall(-1),
             Key::Down => self.recall(1),
@@ -3477,8 +3767,10 @@ impl App {
     }
 
     /// Applies a filter or a log search while it is being typed.
-    fn commit_live(&mut self) {
-        let Some(input) = &self.input else { return };
+    fn commit_live(&mut self) -> Effect {
+        let Some(input) = &self.input else {
+            return Effect::None;
+        };
         match &input.kind {
             InputKind::Filter => {
                 self.filter.clone_from(&input.buffer);
@@ -3488,10 +3780,17 @@ impl App {
             InputKind::SubmitText => {
                 self.submit_text.clone_from(&input.buffer);
                 self.submit_token.clear();
-                self.invalidate_submit_plan();
+                return self.invalidate_submit_plan();
             }
-            _ => {}
+            InputKind::SubmitToken => {
+                if self.submit_token != input.buffer {
+                    self.submit_token.clone_from(&input.buffer);
+                    return self.invalidate_submit_plan();
+                }
+            }
+            _ => return Effect::None,
         }
+        Effect::None
     }
 
     /// Finishes editing a field and does whatever it was for.
@@ -3536,15 +3835,14 @@ impl App {
             InputKind::SubmitToken => {
                 if self.submit_token != input.buffer {
                     self.submit_token = input.buffer;
-                    self.invalidate_submit_plan();
+                    return self.invalidate_submit_plan();
                 }
                 Effect::None
             }
             InputKind::SubmitText => {
                 self.submit_text = input.buffer;
                 self.submit_token.clear();
-                self.invalidate_submit_plan();
-                Effect::None
+                self.invalidate_submit_plan()
             }
         }
     }
@@ -3638,6 +3936,7 @@ impl App {
     /// line accepts, and refuses anything else by name. A second copy of
     /// `clap` here would be a second opinion about what a verb means, which is
     /// the one thing `:` exists to avoid.
+    ///
     fn positional(argv: &[String]) -> Option<String> {
         let mut skip = false;
         for arg in argv.iter().skip(1) {
@@ -3653,6 +3952,34 @@ impl App {
                 continue;
             }
             return Some(arg.clone());
+        }
+        None
+    }
+
+    /// The first word beyond `allowed` positionals, if one was typed.
+    ///
+    /// Walks the same shapes as [`Self::positional`]: flags are skipped, and
+    /// `--on` and `--run-id` take their value with them. `--` is itself an
+    /// extra word, because no positional verb reads anything after it.
+    fn extra_positional(argv: &[String], allowed: usize) -> Option<&String> {
+        let mut skip = false;
+        let mut seen = 0;
+        for arg in argv.iter().skip(1) {
+            if skip {
+                skip = false;
+                continue;
+            }
+            if arg == "--" {
+                return Some(arg);
+            }
+            if arg.starts_with('-') {
+                skip = matches!(arg.as_str(), "--on" | "--run-id");
+                continue;
+            }
+            seen += 1;
+            if seen > allowed {
+                return Some(arg);
+            }
         }
         None
     }
@@ -3769,6 +4096,14 @@ impl App {
             return Effect::None;
         }
         if matches!(verb.as_str(), "help" | "?") {
+            // There is one list, so a topic would be ignored; say so, as the
+            // other no-argument verbs do.
+            if let Some(extra) = argv.get(1) {
+                self.status = format!(
+                    "{verb} takes no arguments; unexpected {extra}; :help lists every verb"
+                );
+                return Effect::None;
+            }
             self.overlay = Overlay::Detail {
                 title: ": verbs".to_owned(),
                 body: COMMAND_VERBS
@@ -3835,6 +4170,31 @@ impl App {
                 ));
             }
         }
+        if matches!(
+            verb,
+            "status" | "gpus" | "jobs" | "sessions" | "history" | "config" | "plans"
+        ) && let Some(extra) = argv.get(1)
+        {
+            return Err(format!(
+                "{verb} takes no arguments; unexpected {extra}; :help lists what is"
+            ));
+        }
+        // Each positional verb takes exactly the words `:help` documents.
+        // `:cancel <id> typo` used to confirm a cancel of `<id>` and drop the
+        // typo, which is the same silent acceptance the no-argument verbs
+        // refuse above.
+        let arity = match verb {
+            "ping" => Some("at most one argument"),
+            "job" | "cancel" | "sync" | "resume" | "shell" | "submit" => Some("one argument"),
+            _ => None,
+        };
+        if let Some(arity) = arity
+            && let Some(extra) = Self::extra_positional(argv, 1)
+        {
+            return Err(format!(
+                "{verb} takes {arity}; unexpected {extra}; :help lists what is"
+            ));
+        }
         let job_id = |text: String| {
             // A word that cannot be a job id is refused before a host
             // is asked, and before a confirmation offers to cancel it.
@@ -3852,12 +4212,13 @@ impl App {
                     env,
                 })
             }
-            "status" | "gpus" | "ping" if verb != "ping" || Self::positional(argv).is_none() => {
-                Ok(Effect::RefreshFleet)
+            "status" | "gpus" => Ok(Effect::RefreshFleet),
+            // `ping` alone re-reads the fleet, as `status` does; with a host
+            // it asks that one.
+            "ping" => {
+                Ok(Self::positional(argv)
+                    .map_or(Effect::RefreshFleet, |host| Effect::Ping { host }))
             }
-            "ping" => Ok(Effect::Ping {
-                host: Self::positional(argv).unwrap_or_default(),
-            }),
             "jobs" => Ok(Effect::RefreshJobs),
             "job" => Self::positional(argv).map_or_else(
                 || Err("job needs an id".to_owned()),
@@ -4051,10 +4412,21 @@ impl App {
                 None => Effect::None,
             },
             View::Sessions => match self.selected_session() {
-                Some(session) => Effect::Peek {
-                    host: session.host.clone(),
-                    session: session.name.clone(),
-                },
+                Some(session) => {
+                    if let Some(backend) = spacedeck::session::Backend::parse(&session.backend) {
+                        Effect::Peek {
+                            host: session.host.clone(),
+                            session: session.name.clone(),
+                            backend,
+                        }
+                    } else {
+                        self.status = format!(
+                            "{} has an unknown session backend {:?}",
+                            session.name, session.backend
+                        );
+                        Effect::None
+                    }
+                }
                 None => Effect::None,
             },
             View::Config => {
@@ -4141,7 +4513,7 @@ impl App {
                 // A log scrolls by source line, which pauses follow: reading
                 // back through output must not be yanked to the tail by the
                 // next chunk.
-                let last = self.log_lines().len().saturating_sub(1);
+                let last = self.log_text.line_count().saturating_sub(1);
                 let next = isize::try_from(self.log_cursor).unwrap_or(0) + delta;
                 self.log_cursor =
                     usize::try_from(next.clamp(0, isize::try_from(last).unwrap_or(0))).unwrap_or(0);
@@ -4399,8 +4771,21 @@ impl App {
         self.log_generation = chunk.generation;
         self.log_text.push_str(&chunk.text);
         self.log_offset = chunk.next_offset;
+        if let Some(removed) = self.log_text.trim_front(
+            LOG_RETAINED_BYTES,
+            "── earlier output is no longer kept here ──\n",
+        ) {
+            // The marker took the place of the dropped lines: a cursor on one
+            // of them lands on it, any other keeps its line.
+            self.log_cursor = self
+                .log_cursor
+                .checked_sub(removed)
+                .map_or(0, |line| line + 1);
+            "earlier log output was dropped to bound memory; `spacedeck logs` has it all"
+                .clone_into(&mut self.status);
+        }
         if self.follow {
-            self.log_cursor = self.log_lines().len().saturating_sub(1);
+            self.log_cursor = self.log_text.line_count().saturating_sub(1);
         }
     }
 
@@ -4423,6 +4808,10 @@ impl App {
     /// is: a cockpit that waits for the slowest host is one that has stopped
     /// drawing. A closed channel with no summary is a run that died with its
     /// task, and the rows stay as they were.
+    ///
+    /// All events drained in one call are absorbed first, then refolded once
+    /// at the end of the drain rather than per event, saving repeated
+    /// cloning and refolding of all accumulated host output.
     pub fn drain_live(&mut self) {
         let Some(events) = &self.live else {
             return;
@@ -4441,7 +4830,14 @@ impl App {
             }
         }
         for event in &batch {
-            done |= self.absorb_stream_event(event);
+            if self.record_stream_event(event) {
+                done = true;
+                break;
+            }
+        }
+        if !done && !batch.is_empty() {
+            self.refold_live();
+            self.update_live_running_status();
         }
         if done || closed {
             self.live = None;
@@ -4466,13 +4862,9 @@ impl App {
         }
     }
 
-    /// Folds one event of a live run into the partial answers, and says
-    /// whether it was the closing summary.
-    ///
-    /// The fold is the same one the finished view uses, applied to what each
-    /// host has said so far: hosts that agree so far share a row, and a host
-    /// still running keeps `exit` empty, which the table shows as `-`.
-    pub fn absorb_stream_event(&mut self, event: &spacedeck::contract::StreamEvent) -> bool {
+    /// Records one event into the live run accumulators without refolding
+    /// or status formatting. Returns `true` if this was the closing summary.
+    fn record_stream_event(&mut self, event: &spacedeck::contract::StreamEvent) -> bool {
         use spacedeck::contract::{HostResult, HostStatus, Stream, StreamEvent};
         match event {
             StreamEvent::Line {
@@ -4543,7 +4935,11 @@ impl App {
                 return true;
             }
         }
-        self.refold_live();
+        false
+    }
+
+    /// Updates the live running status line.
+    fn update_live_running_status(&mut self) {
         // Hosts without a `host_done`, not rows without an exit: a host that
         // finished unreachable has no exit and is done, and a host that has
         // sent nothing yet has no row and is not.
@@ -4563,7 +4959,21 @@ impl App {
             ),
             None => format!("running: {running} host(s) still answering"),
         };
-        false
+    }
+
+    /// Folds one event of a live run into the partial answers, and says
+    /// whether it was the closing summary.
+    ///
+    /// The fold is the same one the finished view uses, applied to what each
+    /// host has said so far: hosts that agree so far share a row, and a host
+    /// still running keeps `exit` empty, which the table shows as `-`.
+    pub fn absorb_stream_event(&mut self, event: &spacedeck::contract::StreamEvent) -> bool {
+        let done = self.record_stream_event(event);
+        if !done {
+            self.refold_live();
+            self.update_live_running_status();
+        }
+        done
     }
 
     /// The partial answers, folded as the finished view folds.
@@ -4647,6 +5057,56 @@ impl App {
         } else {
             self.status = line;
         }
+    }
+
+    /// Calls `with` on the unified diff text and hunk count of `from` and
+    /// `to`, computing them only when the pair differs from the last call's.
+    pub fn with_diff<R>(
+        &self,
+        from: &RunRow,
+        to: &RunRow,
+        with: impl FnOnce(&str, usize) -> R,
+    ) -> R {
+        let mut slot = self
+            .diff_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cache = match slot.take() {
+            Some(cache)
+                if cache.from_hosts == from.hosts
+                    && cache.to_hosts == to.hosts
+                    && cache.from_output == from.output
+                    && cache.to_output == to.output =>
+            {
+                cache
+            }
+            _ => {
+                #[cfg(test)]
+                self.diff_evaluations
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let (text, hunks) =
+                    spacedeck::diff::unified(&from.output, &to.output, &from.hosts, &to.hosts);
+                DiffCache {
+                    from_hosts: from.hosts.clone(),
+                    to_hosts: to.hosts.clone(),
+                    from_output: from.output.clone(),
+                    to_output: to.output.clone(),
+                    text,
+                    hunks,
+                }
+            }
+        };
+        let answer = with(&cache.text, cache.hunks);
+        *slot = Some(cache);
+        answer
+    }
+
+    /// How many times the unified diff was computed, for test verification.
+    #[cfg(test)]
+    #[must_use]
+    pub fn diff_evaluations(&self) -> usize {
+        self.diff_evaluations
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The failure every host of a run row shares, if they share one.
@@ -5453,6 +5913,70 @@ mod tests {
         assert_eq!(app.request_state.mutation_generation(), mutation_generation);
     }
 
+    /// Any declined plan is revoked, not only a wake: the token shown with the
+    /// overlay is the one revoked, and a confirmation without a token sends
+    /// nothing.
+    #[test]
+    fn declining_any_tokened_confirmation_revokes_exactly_its_plan() {
+        let mut app = App::new(Vec::new());
+        app.show_confirmation(
+            "cancel job sd-1".to_owned(),
+            Effect::Cancel {
+                job: "sd-1".to_owned(),
+            },
+            Some("plan-cancel".to_owned()),
+            None,
+            Some("cancel".to_owned()),
+        );
+        assert_eq!(
+            app.on_key(Key::Esc),
+            Effect::RevokePlan {
+                token: "plan-cancel".to_owned()
+            }
+        );
+        assert!(matches!(app.overlay, Overlay::None));
+        assert!(app.confirmation.is_none());
+
+        app.show_confirmation(
+            "cancel job sd-2".to_owned(),
+            Effect::Cancel {
+                job: "sd-2".to_owned(),
+            },
+            None,
+            None,
+            None,
+        );
+        assert_eq!(app.on_key(Key::Char('n')), Effect::None);
+        assert!(matches!(app.overlay, Overlay::None));
+    }
+
+    #[test]
+    fn expiring_any_tokened_confirmation_revokes_its_plan() {
+        let mut app = App::new(Vec::new());
+        app.show_confirmation(
+            "resume manifest.toml".to_owned(),
+            Effect::Resume {
+                manifest: "manifest.toml".to_owned(),
+                run_id: None,
+                on: None,
+            },
+            Some("plan-resume".to_owned()),
+            Some(10),
+            Some("resume".to_owned()),
+        );
+        app.now_ms = Some(10_000);
+
+        assert_eq!(
+            app.on_key(Key::Char('y')),
+            Effect::RevokePlan {
+                token: "plan-resume".to_owned()
+            }
+        );
+        assert!(matches!(app.overlay, Overlay::None));
+        assert!(app.confirmation.is_none());
+        assert!(app.pending_plan.is_none());
+    }
+
     /// `W` asks before it sends, whatever the host count.
     ///
     /// The key asks the backend for a plan (the executors send an unapproved
@@ -5481,10 +6005,16 @@ mod tests {
             None,
             Some("wake".to_owned()),
         );
-        // Declining sends nothing.
-        assert_eq!(app.on_key(Key::Char('n')), Effect::None);
+        // Declining sends no wake; it revokes the declined plan, and only it.
+        assert_eq!(
+            app.on_key(Key::Char('n')),
+            Effect::RevokePlan {
+                token: "plan-1".to_owned()
+            }
+        );
         assert!(matches!(app.overlay, Overlay::None));
         assert!(app.pending_plan.is_none());
+        assert!(app.confirmation.is_none());
         // Accepting is what raises it, with the plan retained for the executor.
         app.set_pending_plan(PendingPlan::Wake(WakeRequest::new("edge")));
         app.show_confirmation(
@@ -5681,6 +6211,65 @@ mod tests {
         assert!(app.pending_plan.is_none());
     }
 
+    #[test]
+    fn submit_preview_revokes_once_when_dismissed_or_edited() {
+        fn preview() -> App {
+            let mut app = app();
+            app.overlay = Overlay::Submit;
+            app.manifests = vec!["a.toml".to_owned(), "b.toml".to_owned()];
+            app.show_submit_plan(
+                vec!["preview".to_owned()],
+                Some("old-token".to_owned()),
+                Some(42),
+            );
+            app
+        }
+        let revoke = Effect::RevokePlan {
+            token: "old-token".to_owned(),
+        };
+
+        for key in [Key::Esc, Key::Char('q'), Key::Char('d'), Key::Down] {
+            let mut app = preview();
+            assert_eq!(app.on_key(key), revoke);
+            assert_eq!(app.on_key(Key::Char('d')), Effect::None);
+        }
+
+        let mut app = preview();
+        app.on_key(Key::Char('t'));
+        assert_eq!(app.on_key(Key::Char('x')), revoke);
+        assert_eq!(app.on_key(Key::Backspace), Effect::None);
+
+        let mut app = preview();
+        app.on_key(Key::Char('t'));
+        assert_eq!(app.on_key(Key::Esc), Effect::None);
+        assert_eq!(app.submit_plan_token.as_deref(), Some("old-token"));
+    }
+
+    #[test]
+    fn submit_preview_is_not_revoked_by_focus_or_consumed_submit() {
+        let mut app = app();
+        app.overlay = Overlay::Submit;
+        app.manifests = vec!["a.toml".to_owned()];
+        app.show_submit_plan(
+            vec!["preview".to_owned()],
+            Some("old-token".to_owned()),
+            Some(42),
+        );
+        app.on_key(Key::Char('t'));
+        assert_eq!(app.on_key(Key::Esc), Effect::None);
+        assert_eq!(app.submit_plan_token.as_deref(), Some("old-token"));
+
+        // Enter from the plan picker consumes the approval path without
+        // revoking the token while it moves into confirmation.
+        assert!(matches!(app.on_key(Key::Enter), Effect::None));
+        assert_eq!(app.submit_plan_token.as_deref(), Some("old-token"));
+        assert!(matches!(
+            app.on_key(Key::Char('y')),
+            Effect::Submit { plan: false, .. }
+        ));
+        assert_eq!(app.submit_plan_token.as_deref(), Some("old-token"));
+    }
+
     /// The exact keys a help row names, as the state machine spells them.
     ///
     /// Tokens rather than a substring over the joined key column: the old
@@ -5769,7 +6358,7 @@ mod tests {
         probe.run_command = "uptime".to_owned();
         probe.last_run = Some(("edge".to_owned(), vec!["uptime".to_owned()]));
         probe.log_job = Some("sd-g".to_owned());
-        probe.log_text = "one\ntwo\nthree\n".to_owned();
+        probe.log_text = "one\ntwo\nthree\n".into();
         probe.log_search = "t".to_owned();
         probe.log_remote_path = Some("/remote/log".to_owned());
         probe.config_plans = vec![PlanRow {
@@ -6304,6 +6893,15 @@ mod tests {
 
         let mut app = App::new(Vec::new());
         app.on_key(Key::Char(':'));
+        for key in "help submit".chars().map(Key::Char) {
+            app.on_key(key);
+        }
+        app.on_key(Key::Enter);
+        assert_eq!(app.overlay, Overlay::None, "a topic opened the list");
+        assert!(app.status.contains("unexpected submit"), "{}", app.status);
+
+        let mut app = App::new(Vec::new());
+        app.on_key(Key::Char(':'));
         app.on_key(Key::Char('s'));
         app.on_key(Key::Char('u'));
         app.on_key(Key::Tab);
@@ -6490,7 +7088,12 @@ mod tests {
             "submit",
         )));
 
-        assert_eq!(app.on_key(Key::Esc), Effect::None);
+        assert_eq!(
+            app.on_key(Key::Esc),
+            Effect::RevokePlan {
+                token: "token".to_owned()
+            }
+        );
         assert_eq!(app.overlay, Overlay::None);
         assert!(app.pending_plan.is_none());
         assert!(app.submit_plan_lines.is_empty());
@@ -6950,6 +7553,24 @@ mod tests {
     }
 
     #[test]
+    fn peeking_carries_the_backend_the_session_was_listed_under() {
+        let mut app = app();
+        app.view = View::Sessions;
+        app.absorb_sessions(vec![SessionRow {
+            host: "edge".to_owned(),
+            name: "run".to_owned(),
+            backend: "tmux".to_owned(),
+            exited: false,
+        }]);
+
+        let effect = app.on_enter();
+        assert_eq!(
+            format!("{effect:?}"),
+            "Peek { host: \"edge\", session: \"run\", backend: Tmux }"
+        );
+    }
+
+    #[test]
     fn enter_on_a_sync_profile_plans_before_it_transfers() {
         // A push profile with a typo in `exclude` is how a `.git/` lands on
         // five hosts, and the dry run is the only thing between the two.
@@ -7231,7 +7852,7 @@ mod tests {
         app.view = View::Jobs;
         app.job_cursor = 1;
         app.log_job = Some("sd-a".to_owned());
-        app.log_text = "old output".to_owned();
+        app.log_text = "old output".into();
         app.log_offset = 400;
 
         assert_eq!(app.on_key(Key::Enter), Effect::FetchLogs);
@@ -7246,7 +7867,7 @@ mod tests {
         let mut app = app();
         app.view = View::Jobs;
         app.log_job = Some("sd-a".to_owned());
-        app.log_text = "already here".to_owned();
+        app.log_text = "already here".into();
         app.log_offset = 12;
         app.on_key(Key::Enter);
         assert_eq!(app.log_text, "already here");
@@ -7261,7 +7882,7 @@ mod tests {
         let mut app = app();
         app.view = View::Logs;
         app.log_job = Some("sd-a".to_owned());
-        app.log_text = "stdout line\n".to_owned();
+        app.log_text = "stdout line\n".into();
         app.log_offset = 12;
         assert_eq!(app.on_key(Key::Char('e')), Effect::FetchLogs);
         assert!(app.log_stderr);
@@ -7287,6 +7908,106 @@ mod tests {
     }
 
     #[test]
+    fn a_followed_log_keeps_a_bounded_tail_and_its_cursor_line() {
+        const MIB: usize = 1024 * 1024;
+        // 1 KiB lines, numbered so a cursor's line can be told apart.
+        let lines = |from: usize, count: usize| {
+            use std::fmt::Write as _;
+            let mut text = String::new();
+            for n in from..from + count {
+                let _ = writeln!(text, "{n:07}{}", "x".repeat(1016));
+            }
+            text
+        };
+        let mut app = app();
+        app.follow = false;
+        let mut offset = 0;
+        let mut absorb = |app: &mut App, text: String| {
+            offset += u64::try_from(text.len()).unwrap();
+            app.absorb_logs(&LogChunk {
+                text,
+                next_offset: offset,
+                generation: 0,
+            });
+        };
+        let below = LOG_RETAINED_BYTES / 1024 - 1024;
+        absorb(&mut app, lines(0, below));
+        assert_eq!(app.log_text.line_count(), below, "nothing dropped yet");
+        // A line near the end survives the trim; line 0 does not.
+        app.log_cursor = below - 100;
+        let pointed = app.log_text.line(app.log_cursor).unwrap().to_owned();
+        absorb(&mut app, lines(below, 2 * 1024));
+        assert!(
+            app.log_text.len() <= LOG_RETAINED_BYTES,
+            "{}",
+            app.log_text.len()
+        );
+        assert!(
+            app.log_text.len() >= LOG_RETAINED_BYTES / 2,
+            "{}",
+            app.log_text.len()
+        );
+        assert!(
+            app.log_text
+                .starts_with("── earlier output is no longer kept here ──\n")
+        );
+        assert!(app.log_text.ends_with(&lines(below + 2 * 1024 - 1, 1)));
+        assert!(app.status.contains("dropped"), "{}", app.status);
+        assert_eq!(app.log_text.line(app.log_cursor).unwrap(), pointed);
+        // Retention never touches the remote offset.
+        assert_eq!(
+            app.log_offset,
+            u64::try_from((below + 2 * 1024) * 1024).unwrap()
+        );
+
+        // A cursor on a dropped line lands on the marker.
+        app.log_cursor = 1;
+        absorb(&mut app, lines(0, LOG_RETAINED_BYTES / 1024));
+        assert_eq!(app.log_cursor, 0);
+        assert!(
+            app.log_text.len() <= LOG_RETAINED_BYTES + MIB,
+            "{}",
+            app.log_text.len()
+        );
+    }
+
+    #[test]
+    fn a_cursor_on_one_unterminated_line_follows_it_past_the_marker() {
+        let mut app = app();
+        app.follow = false;
+        app.log_cursor = 0;
+        let text = "y".repeat(LOG_RETAINED_BYTES + 1);
+        app.absorb_logs(&LogChunk {
+            next_offset: u64::try_from(text.len()).unwrap(),
+            text,
+            generation: 0,
+        });
+        assert!(
+            app.log_text
+                .starts_with("── earlier output is no longer kept here ──\n")
+        );
+        assert_eq!(app.log_text.line_count(), 2);
+        assert_eq!(app.log_cursor, 1, "the cursor's line is the kept suffix");
+    }
+
+    #[test]
+    fn trimming_a_log_buffer_cuts_whole_lines_or_whole_characters() {
+        let mut buffer = LogBuffer::from("aa\nbb\ncc\ndd\n");
+        assert_eq!(buffer.trim_front(64, "M\n"), None);
+        assert_eq!(buffer, "aa\nbb\ncc\ndd\n");
+        // Twelve bytes over a limit of eight: keep at least four, at a line.
+        assert_eq!(buffer.trim_front(8, "M\n"), Some(3));
+        assert_eq!(buffer, "M\ndd\n");
+        assert_eq!(buffer.line_count(), 2);
+        assert_eq!(buffer.line(1), Some("dd"));
+        // One long line with no newline to cut at: cut at a character.
+        let mut long = LogBuffer::from("ééééééééééé");
+        assert_eq!(long.trim_front(20, "M\n"), Some(0));
+        assert_eq!(long, "M\nééééé");
+        assert_eq!(long.line_count(), 2);
+    }
+
+    #[test]
     fn a_rotated_log_draws_a_divider_rather_than_splicing() {
         // Splicing new bytes onto stale ones renders a log that never existed;
         // a silent reset hides that anything happened.
@@ -7306,12 +8027,82 @@ mod tests {
         assert!(app.status.contains("trimmed"), "{}", app.status);
     }
 
+    /// The line index and the cached search agree with recomputing from
+    /// scratch, however the text arrived.
+    ///
+    /// The index is built from appended chunks and the search hits are
+    /// extended from where the last scan stopped, so the cases that matter
+    /// are chunk boundaries: inside a `\r\n`, inside a multibyte character,
+    /// and an unterminated last line that a later chunk finishes (and that
+    /// may stop or start matching when it does).
+    #[test]
+    fn the_log_line_index_and_search_cache_match_a_full_rescan() {
+        let samples = [
+            "",
+            "\n",
+            "\n\n",
+            "a",
+            "a\r",
+            "a\r\n",
+            "\r\n\r\nb",
+            "one\ntwo\nthree\n",
+            "Match\r\nno\nmaTCH tail",
+            "épée ✓ match\n日本語\nmatch🚀",
+            "mat\nch\nmatch\r\n\rmatch\r",
+        ];
+        for text in samples {
+            for chunk in 1..=text.len().max(1) {
+                let mut buffer = LogBuffer::default();
+                let mut piece = String::new();
+                for character in text.chars() {
+                    piece.push(character);
+                    if piece.len() >= chunk {
+                        buffer.push_str(&piece);
+                        piece.clear();
+                        // Searching between appends is what exercises the
+                        // incremental path, including the withdrawn tail hit.
+                        let _ = buffer.with_matches("match", <[usize]>::len);
+                    }
+                }
+                buffer.push_str(&piece);
+
+                let expected: Vec<&str> = text.lines().collect();
+                let indexed: Vec<&str> = (0..buffer.line_count())
+                    .map(|index| buffer.line(index).unwrap())
+                    .collect();
+                assert_eq!(indexed, expected, "{text:?} in chunks of {chunk}");
+                assert_eq!(buffer.line(buffer.line_count()), None);
+                assert_eq!(buffer, text);
+
+                let hits: Vec<usize> = expected
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, line)| line.to_lowercase().contains("match"))
+                    .map(|(index, _)| index)
+                    .collect();
+                assert_eq!(
+                    buffer.with_matches("MATCH", <[usize]>::to_vec),
+                    hits,
+                    "{text:?} in chunks of {chunk}"
+                );
+            }
+        }
+
+        // A clear invalidates cached hits even when the same term returns.
+        let mut buffer = LogBuffer::from("match\nmatch\n");
+        assert_eq!(buffer.with_matches("match", <[usize]>::to_vec), [0, 1]);
+        buffer.clear();
+        buffer.push_str("no\nmatch\n");
+        assert_eq!(buffer.with_matches("match", <[usize]>::to_vec), [1]);
+        assert_eq!(LogBuffer::from("a\nb".to_owned()).line(1), Some("b"));
+    }
+
     #[test]
     fn log_search_navigation_wraps_and_follow_positions_new_chunks() {
         let mut app = app();
         app.view = View::Logs;
         app.log_job = Some("sd-a".to_owned());
-        app.log_text = "zero\nmatch one\ntwo\nmatch two\n".to_owned();
+        app.log_text = "zero\nmatch one\ntwo\nmatch two\n".into();
         app.log_search = "match".to_owned();
 
         assert_eq!(app.on_key(Key::Char('n')), Effect::None);
@@ -7434,7 +8225,12 @@ mod tests {
             Some("cancel".to_owned()),
         );
         app.now_ms = Some(10_000);
-        assert_eq!(app.on_key(Key::Char('y')), Effect::None);
+        assert_eq!(
+            app.on_key(Key::Char('y')),
+            Effect::RevokePlan {
+                token: "plan-1".to_owned()
+            }
+        );
         assert_eq!(app.overlay, Overlay::None);
         assert!(app.status.contains("expired"), "{}", app.status);
     }
@@ -7666,5 +8462,91 @@ mod tests {
         };
         assert!(body.iter().any(|line| line == "stderr tail"));
         assert!(body.iter().any(|line| line == "  (empty)"));
+    }
+
+    /// Draining a live run in batches folds results once per drain pass and
+    /// preserves observable state identically to absorbing each event individually.
+    #[test]
+    fn batched_live_drain_matches_sequential_event_absorption() {
+        use spacedeck::contract::{HostStatus, Stream, StreamEvent, Summary};
+        let events = vec![
+            StreamEvent::line("queue1", Stream::Stdout, "alpha"),
+            StreamEvent::line("queue2", Stream::Stdout, "alpha"),
+            StreamEvent::line("queue1", Stream::Stdout, "beta"),
+            StreamEvent::line("queue2", Stream::Stderr, "warning"),
+            StreamEvent::HostDone {
+                schema: "spacedeck/v1".to_owned(),
+                host: "queue1".to_owned(),
+                exit: Some(0),
+                status: HostStatus::Ok,
+                duration_ms: 12,
+                error: None,
+            },
+            StreamEvent::HostDone {
+                schema: "spacedeck/v1".to_owned(),
+                host: "queue3".to_owned(),
+                exit: None,
+                status: HostStatus::Unreachable,
+                duration_ms: 5,
+                error: Some("connection refused".to_owned()),
+            },
+            StreamEvent::summary(Summary {
+                total: 3,
+                ok: 1,
+                unreachable: 1,
+                ..Summary::default()
+            }),
+        ];
+
+        let mut seq_app = App::new(Vec::new());
+        for ev in &events {
+            seq_app.absorb_stream_event(ev);
+        }
+
+        let mut batch_app = App::new(Vec::new());
+        let (tx, rx) = std::sync::mpsc::channel();
+        batch_app.begin_live_run(rx);
+        for ev in events {
+            tx.send(ev).unwrap();
+        }
+        batch_app.drain_live();
+
+        assert_eq!(batch_app.run_results, seq_app.run_results);
+        assert_eq!(batch_app.live_partial, seq_app.live_partial);
+        assert_eq!(batch_app.live_done, seq_app.live_done);
+        assert_eq!(batch_app.run_outcomes, seq_app.run_outcomes);
+        assert_eq!(batch_app.status, seq_app.status);
+        assert_eq!(batch_app.failure, seq_app.failure);
+        assert_eq!(batch_app.alarm, seq_app.alarm);
+        assert_eq!(batch_app.result_cursor, seq_app.result_cursor);
+    }
+
+    /// Draining an in-flight batch before a closing summary refolds partial
+    /// answers once and updates the running status identically to sequential absorption.
+    #[test]
+    fn in_flight_live_drain_matches_sequential_event_absorption() {
+        use spacedeck::contract::{Stream, StreamEvent};
+        let events = vec![
+            StreamEvent::line("queue1", Stream::Stdout, "alpha"),
+            StreamEvent::line("queue2", Stream::Stdout, "alpha"),
+            StreamEvent::line("queue1", Stream::Stdout, "beta"),
+        ];
+
+        let mut seq_app = App::new(Vec::new());
+        for ev in &events {
+            seq_app.absorb_stream_event(ev);
+        }
+
+        let mut batch_app = App::new(Vec::new());
+        let (tx, rx) = std::sync::mpsc::channel();
+        batch_app.begin_live_run(rx);
+        for ev in events {
+            tx.send(ev).unwrap();
+        }
+        batch_app.drain_live();
+
+        assert_eq!(batch_app.run_results, seq_app.run_results);
+        assert_eq!(batch_app.live_partial, seq_app.live_partial);
+        assert_eq!(batch_app.status, seq_app.status);
     }
 }

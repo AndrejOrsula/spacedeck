@@ -200,9 +200,7 @@ impl AuditEntry {
             at_unix_ms,
             at: rfc3339_utc(at_unix_ms / 1000),
             face,
-            actor: std::env::var("USER")
-                .or_else(|_| std::env::var("LOGNAME"))
-                .unwrap_or_else(|_| "unknown".to_owned()),
+            actor: current_actor(),
             from: local_hostname(),
             action: action.into(),
             on: None,
@@ -659,6 +657,36 @@ pub fn stamped(entry: &AuditEntry) -> AuditEntry {
     stamped
 }
 
+/// Who is acting, as the `actor` field records it: `$USER`, else `$LOGNAME`,
+/// else `unknown`.
+///
+/// The one answer for both sides of the comparison. The writer stamps records
+/// with it and every face's own-actor filter (`history`, `history --replay`)
+/// compares against it. Each filter used to read `$USER` alone with an empty
+/// fallback, and an empty actor means "every actor" — so a service, cron job
+/// or container without `USER` showed other people's records by default and
+/// never matched its own, which were written as `LOGNAME` or `unknown`.
+/// Never empty, so it cannot switch a filter off by accident.
+#[cfg(feature = "system")]
+#[must_use]
+pub fn current_actor() -> String {
+    // Literal names, so the generated environment reference can name both.
+    actor_from([std::env::var("USER").ok(), std::env::var("LOGNAME").ok()])
+}
+
+/// [`current_actor`] over an injected `[$USER, $LOGNAME]`, so the fallback
+/// order is testable without mutating the process's own environment. An
+/// empty value counts as unset: it names nobody, and as a filter it would
+/// match everybody.
+#[cfg(feature = "system")]
+fn actor_from(candidates: [Option<String>; 2]) -> String {
+    candidates
+        .into_iter()
+        .flatten()
+        .find(|value| !value.is_empty())
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
 /// This machine's name, for the `from` field.
 ///
 /// Read from the kernel rather than from `$HOSTNAME`, which a shell may not
@@ -928,6 +956,23 @@ mod from_tests {
         // `unknown` rather than a guess is the failure mode: a wrong name in an
         // audit log is worse than an absent one.
         assert!(name == "unknown" || !name.contains(char::is_whitespace));
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn the_actor_falls_back_from_user_to_logname_to_unknown_and_is_never_empty() {
+        // The writer and every own-actor filter share this one answer. When
+        // they differed — the writer fell back to `LOGNAME`, the filters to
+        // an empty string that disables filtering — a service without `USER`
+        // showed every actor's records and never matched its own.
+        let some = |value: &str| Some(value.to_owned());
+        assert_eq!(actor_from([some("ana"), some("bo")]), "ana");
+        assert_eq!(actor_from([None, some("bo")]), "bo");
+        assert_eq!(actor_from([some(""), some("bo")]), "bo");
+        assert_eq!(actor_from([None, None]), "unknown");
+        assert_eq!(actor_from([some(""), some("")]), "unknown");
+        assert!(!current_actor().is_empty());
+        assert_eq!(AuditEntry::new(Face::Cli, "run").actor, current_actor());
     }
 
     #[test]

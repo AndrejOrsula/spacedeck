@@ -312,6 +312,7 @@ fn production_local_transport() -> Result<LocalTransport, String> {
 }
 
 impl LocalProcessContext {
+    #[cfg_attr(not(unix), allow(dead_code))] // local execution is Unix-only
     fn from_environment() -> Result<Self, String> {
         let home = std::env::var_os("HOME")
             .filter(|value| !value.is_empty())
@@ -348,10 +349,12 @@ impl LocalProcessContext {
 /// environment. The conservative grammar covers common names such as
 /// `xterm-256color`, while rejecting control characters, separators and
 /// unbounded values.
+#[cfg_attr(not(unix), allow(dead_code))] // local execution is Unix-only
 fn sanitized_term() -> Option<String> {
     std::env::var("TERM").ok().and_then(validate_term)
 }
 
+#[cfg_attr(not(unix), allow(dead_code))] // local execution is Unix-only
 fn validate_term(term: String) -> Option<String> {
     const MAX_TERM_BYTES: usize = 64;
 
@@ -381,6 +384,7 @@ fn context_path_for_identity(
         })
 }
 
+#[cfg_attr(not(unix), allow(dead_code))] // local execution is Unix-only
 fn absolute_process_path(
     name: &str,
     value: std::ffi::OsString,

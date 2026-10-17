@@ -148,11 +148,28 @@ pub enum TransportError {
         message: String,
     },
     /// The command exceeded its timeout and was abandoned.
+    ///
+    /// Not retryable: the command may still be running on the host.
     #[error("command on {host} exceeded its {timeout_ms} ms timeout")]
     TimedOut {
         /// The host.
         host: String,
         /// The timeout that elapsed.
+        timeout_ms: u64,
+    },
+    /// An idempotent read was abandoned at its deadline by [`within`].
+    ///
+    /// Distinct from [`Self::TimedOut`] because of what was abandoned: a
+    /// session listing, a pane dump or a cold host's capability probe in
+    /// front of one, never a command with an effect. The read may still be
+    /// running there too, but running it again changes nothing, so this one
+    /// is retryable. Folding it into `TimedOut` made every face refuse a
+    /// refresh of a listing as though it were a second `git pull`.
+    #[error("read on {host} did not finish within its {timeout_ms} ms deadline")]
+    ReadTimedOut {
+        /// The host.
+        host: String,
+        /// The deadline that elapsed.
         timeout_ms: u64,
     },
 }
@@ -167,14 +184,16 @@ impl TransportError {
             | Self::ChannelOpenFailed { host, .. }
             | Self::ExecFailed { host, .. }
             | Self::PostSpawnFailed { host, .. }
-            | Self::TimedOut { host, .. } => host,
+            | Self::TimedOut { host, .. }
+            | Self::ReadTimedOut { host, .. } => host,
         }
     }
 
     /// Whether retrying could plausibly succeed *and* could not repeat work.
     ///
-    /// Only `Unreachable`, which means no connection was established and so the
-    /// command demonstrably never ran.
+    /// `Unreachable`, which means no connection was established and so the
+    /// command demonstrably never ran; and `ReadTimedOut`, which only
+    /// [`within`] raises, over reads that are safe to repeat.
     ///
     /// **A timeout is deliberately not retryable**, and it used to be. The
     /// timeout wraps the whole exec — connection *and* execution — so a host
@@ -187,7 +206,10 @@ impl TransportError {
     /// The connection-phase timeout is genuinely safe to retry and is
     /// indistinguishable from the other kind at this level, so both are
     /// refused. Failing closed costs a retry that would have worked; failing
-    /// open costs a command that ran twice.
+    /// open costs a command that ran twice. A read deadline is the exception
+    /// that can be told apart: the caller declared the operation an
+    /// idempotent read by wrapping it in [`within`], so it is
+    /// [`Self::ReadTimedOut`] and is retryable.
     ///
     /// Authentication failures are not retryable either: repeating them
     /// achieves nothing and, on hosts with lockout policies, achieves something
@@ -197,7 +219,54 @@ impl TransportError {
     /// child exists, so a retry is a second copy.
     #[must_use]
     pub fn is_retryable(&self) -> bool {
-        matches!(self, Self::Unreachable { .. })
+        matches!(self, Self::Unreachable { .. } | Self::ReadTimedOut { .. })
+    }
+}
+
+/// Awaits a read-only exchange with `host`, abandoning it after `deadline`.
+///
+/// A host that completes the SSH handshake and then never finishes the
+/// command — a wedged tmux server, a hung filesystem under the probe — holds
+/// the native transport for as long as the channel stays open, which is
+/// forever: it waits for the channel to close and has no bound of its own.
+/// This is that bound for reads that are safe to abandon (session listing and
+/// pane reads), applied to the whole operation, so a cold host's capability
+/// probe and connection count against it too.
+///
+/// The elapsed bound is [`TransportError::ReadTimedOut`]: the host is
+/// classified unreachable, as on a command timeout, but retryable, because
+/// what was abandoned is a read and asking again cannot repeat an effect. It
+/// used to be [`TransportError::TimedOut`], whose refusal is right for a
+/// command that may be running and wrong for a listing a face wants to
+/// refresh. A failure of `operation` itself, a command timeout included,
+/// passes through with its own verdict. `Duration::ZERO` means no bound, as
+/// `RunOptions::timeout` reads it.
+///
+/// Mutating job-engine scripts must not be wrapped in this: abandoning one
+/// leaves an outcome nobody observed, and the retryable verdict this
+/// reports would then invite a second copy.
+///
+/// # Errors
+///
+/// Whatever `operation` fails with, or [`TransportError::ReadTimedOut`] when
+/// the bound elapses first.
+pub async fn within<T, E>(
+    host: &str,
+    deadline: std::time::Duration,
+    operation: impl Future<Output = Result<T, E>>,
+) -> Result<T, E>
+where
+    E: From<TransportError>,
+{
+    if deadline.is_zero() {
+        return operation.await;
+    }
+    match tokio::time::timeout(deadline, operation).await {
+        Ok(result) => result,
+        Err(_) => Err(E::from(TransportError::ReadTimedOut {
+            host: host.to_owned(),
+            timeout_ms: u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX),
+        })),
     }
 }
 
@@ -452,6 +521,17 @@ pub fn finalize_bounded_bytes(buffer: &mut Vec<u8>) -> bool {
     }
 }
 
+/// Decodes finished output as `from_utf8_lossy` does, without copying it.
+///
+/// Output is valid UTF-8 nearly always, and a stream holds up to
+/// [`OUTPUT_CEILING_BYTES`]: borrowing it for `from_utf8_lossy` and then
+/// owning the result copied every byte once more at the end of every command.
+/// The buffer becomes the string; only invalid bytes take the lossy path.
+pub(crate) fn utf8_lossy_owned(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
+}
+
 /// Reads a process stream while retaining at most `max_bytes`.
 pub(crate) async fn read_bounded<R>(
     mut reader: R,
@@ -602,6 +682,7 @@ impl ScratchTmp {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
@@ -682,6 +763,7 @@ impl LocalTransport {
     /// existing `LocalTransport::new()` behavior used by unit and protocol
     /// tests.
     #[must_use]
+    #[cfg_attr(not(unix), allow(dead_code))] // local execution is Unix-only
     pub(crate) fn with_process_context(mut self, context: LocalProcessContext) -> Self {
         self.process = Some(std::sync::Arc::new(context));
         self
@@ -911,8 +993,8 @@ impl LocalTransport {
             let status = child.wait().await.map_err(|e| failed(e.to_string()))?;
             Ok(ExecOutcome {
                 exit: status.code(),
-                stdout: String::from_utf8_lossy(&stdout.0).into_owned(),
-                stderr: String::from_utf8_lossy(&stderr.0).into_owned(),
+                stdout: utf8_lossy_owned(stdout.0),
+                stderr: utf8_lossy_owned(stderr.0),
                 truncated: stdout.1 || stderr.1,
             })
         })
@@ -1017,6 +1099,36 @@ mod retry_tests {
         );
     }
 
+    /// A read deadline is not a command timeout. `within` bounds only
+    /// idempotent reads — listings and pane dumps — so asking again cannot
+    /// repeat anything, and the timeout it reports is offered as a retry. The
+    /// command timeout above it stays refused: that command may be running.
+    #[tokio::test]
+    async fn a_read_deadline_is_retryable_where_a_command_timeout_is_not() {
+        let error = within(
+            "wedged",
+            std::time::Duration::from_millis(20),
+            std::future::pending::<Result<(), TransportError>>(),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.is_retryable(), "{error:?}");
+        assert_eq!(error.host(), "wedged");
+        assert!(error.to_string().contains("20 ms"), "{error}");
+
+        // Zero is no bound, and an operation's own failure passes through
+        // with its own verdict.
+        let passed = within("h", std::time::Duration::ZERO, async {
+            Err::<(), _>(TransportError::TimedOut {
+                host: "h".to_owned(),
+                timeout_ms: 5,
+            })
+        })
+        .await
+        .unwrap_err();
+        assert!(!passed.is_retryable(), "{passed:?}");
+    }
+
     /// A failure after the child exists says so, names its host and is
     /// never retried, because the command may be running right now.
     #[test]
@@ -1039,6 +1151,16 @@ mod retry_tests {
 mod tests {
     use super::*;
     use crate::render::{Script, WireCommand};
+
+    #[test]
+    fn finished_output_decodes_in_place_and_lossily_only_when_invalid() {
+        let valid = "naïve output\n".as_bytes().to_vec();
+        let address = valid.as_ptr();
+        let text = utf8_lossy_owned(valid);
+        assert_eq!(text, "naïve output\n");
+        assert_eq!(text.as_ptr(), address, "valid output was copied");
+        assert_eq!(utf8_lossy_owned(vec![b'a', 0xff, b'b']), "a\u{fffd}b");
+    }
 
     fn host(name: &str) -> Host {
         Host {

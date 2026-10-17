@@ -76,7 +76,7 @@ summary = "Terminal type retained only for foreground local attachment after len
 [vars.LOGNAME]
 scope = "user"
 origin = "read"
-summary = "The audit log's actor, when `$USER` is unset."
+summary = "The acting user recorded in the audit log and matched by own-actor history filters, when `$USER` is unset or empty; `unknown` when both are."
 
 [vars.SPACEDECK_SCRIPT_B64]
 scope = "user"

@@ -13,7 +13,21 @@
 // shell it serves. A browser installs a new worker only when this file's bytes
 // change, and a constant name here meant they never did: after an upgrade the
 // old worker kept answering with the old page, indefinitely.
-const SHELL = 'spacedeck-shell-__SPACEDECK_SHELL_BUILD__';
+//
+// The name is also scoped to this worker's registration. Cache Storage belongs
+// to the origin, not the worker, so two cockpits served under different paths
+// of one origin (`/deck/` and `/ops/` behind one `tailscale serve`) shared one
+// `spacedeck-shell-` prefix, and each activation deleted the other's shell.
+// `encodeURIComponent` leaves `-` as is; escaping it means the scope part of a
+// name never contains one, so the `-` after it ends the scope and one scope's
+// prefix can never begin another scope's name (`/deck/` against `/deck/-x/`).
+const SHELL_SCOPE = encodeURIComponent(self.registration.scope).replace(/-/g, '%2D');
+const SHELL_PREFIX = `spacedeck-shell-${SHELL_SCOPE}-`;
+const SHELL = SHELL_PREFIX + '__SPACEDECK_SHELL_BUILD__';
+// Exactly the names shells carried before they were scoped: the constant
+// `v1`, then `<crate version>-<16 hex digest>`. Nothing broader, so another
+// application's cache that merely shares the prefix is never matched.
+const LEGACY_SHELL = /^spacedeck-shell-(v1|\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?-[0-9a-f]{16})$/;
 const SHELL_FILES = ['./', './index.html', './manifest.webmanifest', './icon.svg'];
 // The bundle, kept at install beside the shell. Best effort: a server started
 // without `--cockpit` has no bundle, and its worker must still install. Without
@@ -33,10 +47,25 @@ self.addEventListener('install', (event) => {
 
 self.addEventListener('activate', (event) => {
   // Drop older shells, so a deployed update is not shadowed by a cache nobody
-  // knows how to clear from a phone.
+  // knows how to clear from a phone. Only this scope's own: Cache Storage is
+  // shared by the whole origin, and neither a cockpit served beside other apps
+  // (`tailscale serve`, a reverse proxy path) nor another cockpit under a
+  // different path may lose its cache. A shell named before scoping (the
+  // constant `v1` name, then `<version>-<digest>`, after the prefix) is dropped
+  // too, or it would stay on every device forever: no current worker owns it.
+  // `LEGACY_SHELL` never matches a scoped name, which carries `%3A` from its
+  // encoded scheme where a version must be. Only an unupgraded worker under another path
+  // still reads one, and that worker deleted every other key on the origin,
+  // this one's shell included, and refills its cache from the network.
   event.waitUntil(
     caches.keys().then((keys) =>
-      Promise.all(keys.filter((key) => key !== SHELL).map((key) => caches.delete(key)))
+      Promise.all(
+        keys
+          .filter((key) =>
+            (key.startsWith(SHELL_PREFIX) && key !== SHELL) ||
+            LEGACY_SHELL.test(key))
+          .map((key) => caches.delete(key))
+      )
     )
   );
   self.clients.claim();

@@ -782,7 +782,10 @@ struct WakeArgs {
     /// this machine is not on the targets' LAN.
     ///
     /// Each relay runs a `python3` one-liner that broadcasts the packet on
-    /// its own network; a relay without `python3` is refused by name.
+    /// its own network; a relay without `python3` is refused by name. Relays
+    /// are checked in order, each within the connect timeout, before any
+    /// packet is sent: the first unusable relay stops the wake with nothing
+    /// sent.
     #[arg(long, value_name = "SET")]
     via: Option<String>,
 }
@@ -2551,7 +2554,7 @@ async fn cmd_ledger(cli: &Cli, args: &LedgerArgs) -> Result<ExitCode, CliError> 
         .run(move || {
             let read = ledger
                 .read_counted(now, days)
-                .map_err(|e| format!("could not read {}: {e}", ledger.path().display()))?;
+                .map_err(|e| trail_read_error(ledger.path(), &e))?;
             Ok::<_, String>((ledger, read))
         })
         .await??;
@@ -2928,24 +2931,32 @@ async fn cmd_wake(cli: &Cli, args: &WakeArgs) -> Result<ExitCode, CliError> {
     // valid in the relay set because they are not included in `hosts`.
     let packets = spacedeck::wake::packets_for(&hosts)?;
 
+    // The relays are asked what they can run before anything is sent, the
+    // local broadcast included. Target validation and packet construction
+    // are complete, so a relay that cannot be used is a post-contact failure,
+    // never exit 2; `WakeError` classifies those variants.
+    let transport = peers.as_ref().map(|_| transport(&config, false));
+    let options = RunOptions::for_contact(&config.defaults);
+    let relays = match (&transport, &peers) {
+        (Some(transport), Some(peers)) => {
+            Some(spacedeck::wake::check_relays(transport, peers, &options).await?)
+        }
+        _ => None,
+    };
+
     // Keep the ordinary local broadcast in the report even when a relay is
     // also named. It is harmless when this machine is off the target LAN, and
     // preserves the direct attempt alongside the explicit relay route.
     let local = spacedeck::wake::send_locally(&packets);
 
     // And through the relays, when named.
-    let relayed = match peers {
-        Some(peers) => {
-            let transport = transport(&config, false);
-            let options = RunOptions::for_contact(&config.defaults);
-            // Target validation and packet construction are complete. A relay
-            // that cannot be used is a post-contact failure, never exit 2;
-            // `WakeError` classifies those variants.
-            spacedeck::wake::through_relays(&transport, &peers, &packets, &options).await?
-        }
-        None => Vec::new(),
+    let relayed = match (&transport, &relays) {
+        (Some(transport), Some(relays)) => relays.send(transport, &packets, &options).await,
+        _ => Ok(Vec::new()),
     };
 
+    // Packets have left this machine whatever the relays did, so the trail
+    // records the wake before a relay failure is reported.
     record(
         &AuditEntry::new(Face::Cli, "wake")
             .on(set)
@@ -2956,6 +2967,7 @@ async fn cmd_wake(cli: &Cli, args: &WakeArgs) -> Result<ExitCode, CliError> {
                     .flat_map(|v| ["--via".to_owned(), v.clone()]),
             ),
     );
+    let relayed = relayed?;
 
     // The relays are a fan-out and score like one: 3 when none could relay,
     // 1 when some could not, 0 otherwise. Without `--via` there is no fan-out
@@ -3438,6 +3450,17 @@ async fn cmd_prune(cli: &Cli, args: &HistoryArgs) -> Result<ExitCode, CliError> 
     Ok(ExitCode::Success)
 }
 
+/// Why the trail or the ledger could not be read, and the way back when it
+/// has outgrown the read budget: the prune streams, so it is not bound by it.
+fn trail_read_error(path: &std::path::Path, error: &std::io::Error) -> String {
+    let hint = if spacedeck::statedir::is_read_budget_error(error) {
+        "; `spacedeck history --prune --older-than SPAN --yes` removes older records"
+    } else {
+        ""
+    };
+    format!("could not read {}: {error}{hint}", path.display())
+}
+
 /// A prune window, which may be given in days.
 ///
 /// `parse_duration` knows `ms`, `s`, `m` and `h`, which are the units a
@@ -3473,7 +3496,7 @@ async fn cmd_replay(cli: &Cli, args: &HistoryArgs, id: &str) -> Result<ExitCode,
     let actor = if args.all_actors {
         String::new()
     } else {
-        std::env::var("USER").unwrap_or_default()
+        spacedeck::audit::current_actor()
     };
     let record_id = id.to_owned();
     let entry = &blocking_reads()
@@ -3566,7 +3589,7 @@ async fn cmd_history(cli: &Cli, args: &HistoryArgs) -> Result<ExitCode, CliError
             .to_owned()
             .into());
     };
-    let actor = std::env::var("USER").unwrap_or_default();
+    let actor = spacedeck::audit::current_actor();
     let limit = args.limit;
     let plans = args.plans;
     let all_actors = args.all_actors;
@@ -3594,7 +3617,7 @@ async fn cmd_history(cli: &Cli, args: &HistoryArgs) -> Result<ExitCode, CliError
                     }
                     true
                 })
-                .map_err(|e| format!("could not read {}: {e}", log.path().display()))?;
+                .map_err(|e| trail_read_error(log.path(), &e))?;
             Ok::<_, String>((log, read))
         })
         .await??;
