@@ -107,7 +107,11 @@ impl Fixture {
         write_executable(&bin.join("zellij"), "#!/bin/sh\nexit 127\n");
         write_executable(&bin.join("ssh"), "#!/bin/sh\nexit 97\n");
         let machine_id = local_machine_id();
-        let target_state_root = target_root.join(state_component(&machine_id));
+        // The production derivation, so the fixture's root is the one a job
+        // on this machine actually writes.
+        let target_state_root = PathBuf::from(
+            spacedeck::job::StateRoot::under(&target_root.to_string_lossy(), &machine_id).path(),
+        );
         let target_path = format!("{}:/usr/bin:/bin", bin.display());
 
         let config_text = format!(
@@ -295,24 +299,6 @@ fn directory_entries(path: &std::path::Path) -> Vec<PathBuf> {
 
 fn directory_has_entries(path: &std::path::Path) -> bool {
     !directory_entries(path).is_empty()
-}
-
-fn state_component(machine_id: &str) -> String {
-    let cleaned: String = machine_id
-        .chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.') {
-                character
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if cleaned.is_empty() || cleaned.chars().all(|character| character == '.') {
-        "unknown".to_owned()
-    } else {
-        cleaned
-    }
 }
 
 fn local_machine_id() -> String {

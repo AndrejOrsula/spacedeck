@@ -1411,6 +1411,8 @@ fn log_follow_script(
     let _ = writeln!(script, "SD_O={offset}");
     let _ = writeln!(script, "SD_MAX={max_bytes}");
     let _ = writeln!(script, "SD_LAST_G=");
+    let _ = writeln!(script, "SD_FIRST=1");
+    let _ = writeln!(script, "SD_WAIT=0");
     let _ = writeln!(script, "SD_TMP=\"$SD_D/.spacedeck-follow.$$\"");
     let _ = writeln!(script, "SD_ENC=\"$SD_D/.spacedeck-follow.$$.b64\"");
     let _ = writeln!(
@@ -1424,6 +1426,18 @@ fn log_follow_script(
         "  SD_G=$(cat \"$SD_D/log_generation\" 2>/dev/null || echo 0)"
     );
     let _ = writeln!(script, "  case \"$SD_G\" in *[!0-9]*|'') exit 70;; esac");
+    // The watcher holds `log_trimming` from before its generation bump until
+    // the trimmed bytes are in place; reading the old head there would label it
+    // with the new generation. A marker that outlives about two seconds was
+    // left by a killed watcher and is ignored until it next disappears.
+    let _ = writeln!(script, "  if [ -e \"$SD_D/log_trimming\" ]; then");
+    let _ = writeln!(
+        script,
+        "    if [ \"$SD_WAIT\" -lt 20 ]; then SD_WAIT=$((SD_WAIT + 1)); sleep 0.1 || exit 70; continue; fi"
+    );
+    let _ = writeln!(script, "  else SD_WAIT=0; fi");
+    let _ = writeln!(script, "  SD_PO=$SD_O");
+    let _ = writeln!(script, "  SD_PLG=$SD_LAST_G");
     let _ = writeln!(
         script,
         "  SD_S=$(wc -c <\"$SD_F\" 2>/dev/null | tr -d '[:space:]' || echo 0)"
@@ -1431,6 +1445,7 @@ fn log_follow_script(
     let _ = writeln!(script, "  case \"$SD_S\" in *[!0-9]*|'') SD_S=0;; esac");
     let _ = writeln!(script, "  case \"$SD_O\" in *[!0-9]*|'') exit 70;; esac");
     let _ = writeln!(script, "  SD_CHANGED=0");
+    let _ = writeln!(script, "  SD_CLAMPED=0");
     let _ = writeln!(
         script,
         "  if [ -n \"$SD_LAST_G\" ] && [ \"$SD_G\" != \"$SD_LAST_G\" ]; then SD_O=0; SD_CHANGED=1; fi"
@@ -1438,18 +1453,31 @@ fn log_follow_script(
     let _ = writeln!(script, "  SD_LAST_G=$SD_G");
     // Compare decimal strings before entering shell arithmetic. POSIX `test`
     // has no portable string-order operator, and a caller-supplied u64 offset
-    // must not wrap while it is being clamped to the file size.
+    // must not wrap while it is being clamped to the file size. A first-pass
+    // clamp is reported by an empty frame at the end: the decoder adopts only
+    // an empty first frame below its cursor, so bytes appended before the
+    // next sample would otherwise arrive at an offset it refuses.
     let _ = writeln!(
         script,
-        "  if [ \"${{#SD_O}}\" -gt \"${{#SD_S}}\" ] || {{ [ \"${{#SD_O}}\" -eq \"${{#SD_S}}\" ] && [ \"$SD_O\" != \"$SD_S\" ] && [ \"$(printf '%s\\n%s\\n' \"$SD_O\" \"$SD_S\" | LC_ALL=C sort | tail -n 1)\" = \"$SD_O\" ]; }}; then SD_O=$SD_S; fi"
+        "  if [ \"${{#SD_O}}\" -gt \"${{#SD_S}}\" ] || {{ [ \"${{#SD_O}}\" -eq \"${{#SD_S}}\" ] && [ \"$SD_O\" != \"$SD_S\" ] && [ \"$(printf '%s\\n%s\\n' \"$SD_O\" \"$SD_S\" | LC_ALL=C sort | tail -n 1)\" = \"$SD_O\" ]; }}; then SD_O=$SD_S; [ -n \"$SD_FIRST\" ] && SD_CLAMPED=1; fi"
     );
     let _ = writeln!(script, "  : >\"$SD_TMP\" 2>/dev/null || exit 70");
     let _ = writeln!(script, "  if [ \"$SD_O\" != \"$SD_S\" ]; then");
+    // Stop at the size sampled above: a running job appends in between, and
+    // bytes past it made the frame malformed and ended the follow.
+    let _ = writeln!(script, "    SD_R=$((SD_S - SD_O))");
+    let _ = writeln!(script, "    [ \"$SD_R\" -gt \"$SD_MAX\" ] && SD_R=$SD_MAX");
     let _ = writeln!(
         script,
-        "    tail -c +$((SD_O + 1)) \"$SD_F\" 2>/dev/null | head -c \"$SD_MAX\" >\"$SD_TMP\" || exit 70"
+        "    tail -c +$((SD_O + 1)) \"$SD_F\" 2>/dev/null | head -c \"$SD_R\" >\"$SD_TMP\" || exit 70"
     );
     let _ = writeln!(script, "  fi");
+    // A trim that began after the marker check moved the generation first, so
+    // a changed generation means these bytes may be either side of it.
+    let _ = writeln!(
+        script,
+        "  if [ \"$(cat \"$SD_D/log_generation\" 2>/dev/null || echo 0)\" != \"$SD_G\" ]; then SD_O=$SD_PO; SD_LAST_G=$SD_PLG; continue; fi"
+    );
     let _ = writeln!(
         script,
         "  SD_N=$(wc -c <\"$SD_TMP\" 2>/dev/null | tr -d '[:space:]' || echo 0)"
@@ -1474,9 +1502,10 @@ fn log_follow_script(
     );
     let _ = writeln!(
         script,
-        "  if [ \"$SD_N\" -gt 0 ] || [ \"$SD_CHANGED\" -eq 1 ] || [ \"$SD_TERM\" -eq 1 ]; then printf 'slice\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \"$SD_G\" \"$SD_S\" \"$SD_O\" \"$SD_ST\" \"$SD_DATA\"; fi"
+        "  if [ \"$SD_N\" -gt 0 ] || [ \"$SD_CHANGED\" -eq 1 ] || [ \"$SD_CLAMPED\" -eq 1 ] || [ \"$SD_TERM\" -eq 1 ]; then printf 'slice\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \"$SD_G\" \"$SD_S\" \"$SD_O\" \"$SD_ST\" \"$SD_DATA\"; fi"
     );
     let _ = writeln!(script, "  SD_O=$((SD_O + SD_N))");
+    let _ = writeln!(script, "  SD_FIRST=");
     let _ = writeln!(script, "  rm -f \"$SD_TMP\" \"$SD_ENC\"");
     let _ = writeln!(
         script,
@@ -4654,25 +4683,30 @@ impl<'a> JobClient<'a> {
             // that, including here.
             return None;
         }
-        let mut summary: Option<GangCleanupSummary> = None;
-        for (_, host_name, id) in launched {
-            let reason = if let Some(host) = hosts.iter().find(|h| &h.name == host_name) {
-                match self
-                    .cancel(host, id, crate::launch::DEFAULT_KILL_GRACE_SECS)
-                    .await
-                {
-                    Ok(
-                        CancelOutcome::Terminated
-                        | CancelOutcome::Killed
-                        | CancelOutcome::AlreadyGone
-                        | CancelOutcome::StaleBoot,
-                    ) => None,
-                    Ok(outcome) => Some(format!("cancellation returned {outcome:?}")),
-                    Err(error) => Some(format!("cancellation failed: {error}")),
+        // Every launched rank is asked at once, one host's after another: each
+        // cancel can wait out its grace, so unwinding a wide gang took the
+        // sum. The first unresolved rank in launch order names the summary.
+        let runs = crate::fanout::host_runs(
+            launched
+                .iter()
+                .map(|(_, host_name, id)| (host_name.as_str(), id.as_str())),
+        );
+        let mut asks = Vec::with_capacity(runs.len());
+        for run in runs {
+            asks.push(async move {
+                let mut answers = Vec::with_capacity(run.len());
+                for index in run {
+                    let (_, host_name, id) = &launched[index];
+                    answers.push((index, self.unwind_rank(hosts, host_name, id).await));
                 }
-            } else {
-                Some("the launch host is no longer available for cancellation".to_owned())
-            };
+                answers
+            });
+        }
+        let reasons = crate::fanout::in_given_order(
+            crate::fanout::buffered(asks, crate::fanout::DEFAULT_PROBE_CONCURRENCY).await,
+        );
+        let mut summary: Option<GangCleanupSummary> = None;
+        for ((_, _, id), reason) in launched.iter().zip(reasons) {
             if let Some(mut reason) = reason {
                 if let Some(summary) = summary.as_mut() {
                     summary.unresolved = summary.unresolved.saturating_add(1);
@@ -4694,6 +4728,26 @@ impl<'a> JobClient<'a> {
             }
         }
         summary
+    }
+
+    /// Why cancelling one launched rank left it unresolved, or `None`.
+    async fn unwind_rank(&self, hosts: &[Host], host_name: &str, id: &JobId) -> Option<String> {
+        let Some(host) = hosts.iter().find(|h| h.name == host_name) else {
+            return Some("the launch host is no longer available for cancellation".to_owned());
+        };
+        match self
+            .cancel(host, id, crate::launch::DEFAULT_KILL_GRACE_SECS)
+            .await
+        {
+            Ok(
+                CancelOutcome::Terminated
+                | CancelOutcome::Killed
+                | CancelOutcome::AlreadyGone
+                | CancelOutcome::StaleBoot,
+            ) => None,
+            Ok(outcome) => Some(format!("cancellation returned {outcome:?}")),
+            Err(error) => Some(format!("cancellation failed: {error}")),
+        }
     }
 
     /// Publishes rank 0's mpirun hostfile before any rank launch.
@@ -10903,13 +10957,196 @@ home=/home/user
         let script = log_follow_script(&root, &id, false, 0, LOG_FOLLOW_CHUNK_BYTES);
         assert!(script.contains("while :; do"), "{script}");
         assert!(script.contains("tail -c +$((SD_O + 1))"), "{script}");
-        assert!(script.contains("head -c \"$SD_MAX\""), "{script}");
+        assert!(script.contains("head -c \"$SD_R\""), "{script}");
         assert!(
             script.contains("slice\\t%s\\t%s\\t%s\\t%s\\t%s"),
             "{script}"
         );
         assert!(script.contains("LC_ALL=C sort"), "{script}");
         assert!(script.contains("trap 'rm -f"), "{script}");
+    }
+
+    /// A job that appends between the follow script's size sample and its
+    /// read must not put bytes past the frame's size into it, which the
+    /// decoder refuses, ending the follow.
+    #[cfg(unix)]
+    #[test]
+    fn log_follow_frames_stop_at_the_size_they_report() {
+        use std::process::Command;
+
+        let base =
+            std::env::temp_dir().join(format!("spacedeck-log-follow-grows-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = StateRoot::under(&base.join("state").to_string_lossy(), "machine-a");
+        let id = JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap();
+        let directory = std::path::PathBuf::from(root.job_dir(&id));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("stdout.log"), b"hello").unwrap();
+        std::fs::write(directory.join("log_generation"), b"3\n").unwrap();
+        std::fs::write(directory.join("status"), b"exited:0\n").unwrap();
+        let bin = base.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        crate::test_exec::install_wc_that_grows(&bin, &directory.join("stdout.log"), "EXTRA");
+
+        let script = log_follow_script(&root, &id, false, 0, LOG_FOLLOW_CHUNK_BYTES);
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+
+        assert!(output.status.success(), "{output:?}");
+        let stdout = std::str::from_utf8(&output.stdout).unwrap();
+        assert_eq!(
+            stdout.lines().next(),
+            Some("slice\t3\t5\t0\texited:0\taGVsbG8="),
+            "{stdout}"
+        );
+    }
+
+    /// The watcher bumps the generation, then trims. A frame read across the
+    /// trim must not reach the client: it would label bytes from either side
+    /// with one generation, and the cursor would resume inside the new file.
+    #[cfg(unix)]
+    #[test]
+    fn log_follow_frames_never_straddle_a_trim() {
+        use std::process::Command;
+
+        let base =
+            std::env::temp_dir().join(format!("spacedeck-log-follow-trim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = StateRoot::under(&base.join("state").to_string_lossy(), "machine-a");
+        let id = JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap();
+        let directory = std::path::PathBuf::from(root.job_dir(&id));
+        std::fs::create_dir_all(&directory).unwrap();
+        let log = directory.join("stdout.log");
+        let generation = directory.join("log_generation");
+        std::fs::write(directory.join("status"), b"exited:0\n").unwrap();
+        let script = log_follow_script(&root, &id, false, 0, LOG_FOLLOW_CHUNK_BYTES);
+
+        // A trim already in progress: marked, generation bumped, bytes not yet
+        // in place.
+        std::fs::write(&log, b"old-head|kept").unwrap();
+        std::fs::write(&generation, b"4\n").unwrap();
+        std::fs::write(directory.join("log_trimming"), b"").unwrap();
+        // The watcher finishes on the follower's first `sleep`, which it
+        // reaches only by seeing the marker.
+        let waiting = base.join("waiting");
+        std::fs::create_dir_all(&waiting).unwrap();
+        crate::test_exec::install_then_once(
+            &waiting,
+            "sleep",
+            &format!(
+                "printf kept >{}; rm -f {}",
+                crate::render::sh_quote(&log.to_string_lossy()),
+                crate::render::sh_quote(&directory.join("log_trimming").to_string_lossy()),
+            ),
+        );
+        let path = format!("{}:{}", waiting.display(), std::env::var("PATH").unwrap());
+        let waited = Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .env("PATH", path)
+            .output()
+            .unwrap();
+
+        // A trim that starts after the marker check, during the read.
+        std::fs::write(&log, b"old-head|kept").unwrap();
+        std::fs::write(&generation, b"3\n").unwrap();
+        let bin = base.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        crate::test_exec::install_then_once(
+            &bin,
+            "wc",
+            &format!(
+                "printf 4 >{}; printf kept >{}",
+                crate::render::sh_quote(&generation.to_string_lossy()),
+                crate::render::sh_quote(&log.to_string_lossy()),
+            ),
+        );
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        let moved = Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+
+        for output in [waited, moved] {
+            assert!(output.status.success(), "{output:?}");
+            let stdout = std::str::from_utf8(&output.stdout).unwrap();
+            assert_eq!(
+                stdout.lines().collect::<Vec<_>>(),
+                ["slice\t4\t4\t0\texited:0\ta2VwdA=="],
+                "{stdout}"
+            );
+        }
+    }
+
+    /// An offset past the end of a running job's log is clamped to the end.
+    /// The follow must report that clamp before any appended bytes, since the
+    /// decoder adopts a lower cursor only from an empty first frame.
+    #[cfg(unix)]
+    #[test]
+    fn a_follow_clamped_to_the_end_reports_it_before_new_bytes() {
+        use std::io::BufRead as _;
+        use std::process::{Command, Stdio};
+
+        // The follow never ends while the job runs; stop it however the
+        // assertions below leave.
+        struct Follow(std::process::Child, std::path::PathBuf);
+        impl Drop for Follow {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+                let _ = std::fs::remove_dir_all(&self.1);
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "spacedeck-log-follow-clamped-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = StateRoot::under(&base.join("state").to_string_lossy(), "machine-a");
+        let id = JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap();
+        let directory = std::path::PathBuf::from(root.job_dir(&id));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("stdout.log"), b"hello").unwrap();
+        std::fs::write(directory.join("log_generation"), b"3\n").unwrap();
+        std::fs::write(directory.join("status"), b"running\n").unwrap();
+        let bin = base.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        crate::test_exec::install_wc_that_grows(&bin, &directory.join("stdout.log"), "EXTRA");
+
+        let script = log_follow_script(&root, &id, false, 99, LOG_FOLLOW_CHUNK_BYTES);
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        let mut follow = Follow(
+            Command::new("sh")
+                .arg("-c")
+                .arg(&script)
+                .env("PATH", path)
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+            base,
+        );
+        let mut lines = std::io::BufReader::new(follow.0.stdout.take().unwrap()).lines();
+
+        let mut decoder =
+            LogFollowDecoder::new(99, usize::try_from(LOG_FOLLOW_CHUNK_BYTES).unwrap());
+        let first = lines.next().unwrap().unwrap();
+        let caught_up = decoder.parse_frame(&first).unwrap().unwrap();
+        assert!(caught_up.slice.data.is_empty(), "{first}");
+        assert_eq!(decoder.next_offset(), 5);
+        let second = lines.next().unwrap().unwrap();
+        let appended = decoder.parse_frame(&second).unwrap().unwrap();
+        assert_eq!(appended.slice.data, b"EXTRA", "{second}");
+        assert_eq!(decoder.next_offset(), 10);
     }
 
     #[test]

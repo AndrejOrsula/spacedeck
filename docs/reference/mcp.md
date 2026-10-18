@@ -169,7 +169,7 @@ Answers one of these shapes:
 | Field | Type | What it holds |
 |-------|------|---------------|
 | `direction` | `string` | `push` or `pull`. |
-| `ok` | `boolean` | Whether every host's transfer succeeded. |
+| `ok` | `boolean` | Whether every host's transfer succeeded, apart from a source missing on some hosts but not all. |
 | `schema` | `string` | The contract version. |
 | `transfers` | `array of object` | One row per host. |
 
@@ -232,7 +232,7 @@ Answers one of these shapes:
 | Field | Type | What it holds |
 |-------|------|---------------|
 | `direction` | `string` | `push` or `pull`. |
-| `ok` | `boolean` | Whether every host's transfer succeeded. |
+| `ok` | `boolean` | Whether every host's transfer succeeded, apart from a source missing on some hosts but not all. |
 | `schema` | `string` | The contract version. |
 | `transfers` | `array of object` | One row per host. |
 
@@ -772,7 +772,7 @@ Answers one of these shapes:
 |-------|------|---------------|
 | `direction` | `string` | `push` or `pull`. |
 | `hosts` | `array of string` | The resolved selected hosts used by this transfer. |
-| `ok` | `boolean` | Whether every host's transfer succeeded. |
+| `ok` | `boolean` | Whether every host's transfer succeeded, apart from a source missing on some hosts but not all. |
 | `profile` | `string` | The profile. |
 | `results` | `array of object` | One row per host. |
 | `schema` | `string` | The contract version. |

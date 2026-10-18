@@ -248,6 +248,29 @@ async fn the_gpu_tool_runs_under_plain_timeout_when_kill_grace_is_unsupported() 
     }
 }
 
+/// A compute-process query that fails is not an answer of "no processes":
+/// the host keeps its cards but is never judged free on that silence.
+#[tokio::test]
+async fn a_failed_gpu_process_query_does_not_make_the_host_look_free() {
+    let fixture = DecoderFixture::new();
+    install(
+        &fixture,
+        "nvidia-smi",
+        "#!/bin/sh\ncase \"$*\" in *--query-gpu=*) \
+         echo '0, NVIDIA GB10, 24564, 512, 3, 41, GPU-aaaa';; *) exit 9;; esac\n",
+    );
+    let sample = probe_with_deadline(&fixture).await;
+    assert_eq!(sample.gpus.len(), 1, "{sample:?}");
+    assert_eq!(sample.gpu_processes, 0);
+    assert!(sample.gpu_processes_error.is_some(), "{sample:?}");
+    assert!(!sample.looks_free(), "{sample:?}");
+
+    install(&fixture, "nvidia-smi", ONE_GPU_TOOL);
+    let idle = probe_with_deadline(&fixture).await;
+    assert_eq!(idle.gpu_processes_error, None, "{idle:?}");
+    assert!(idle.looks_free(), "{idle:?}");
+}
+
 /// Installed by a child process so this process never holds a writable
 /// descriptor on the executable: another thread's `fork` could inherit it,
 /// `exec` of the shim would fail with `ETXTBSY`, and a PATH search would run

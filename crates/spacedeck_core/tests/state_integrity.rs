@@ -393,6 +393,7 @@ fn existing_v1_ring_data_stays_readable_and_appendable() {
         mem_pct: None,
         gpus: Vec::new(),
         gpu_procs: 0,
+        gpu_procs_unknown: false,
         sampled_by: None,
         processes: None,
     };
@@ -481,6 +482,7 @@ fn legacy_ring_data_requires_an_explicit_owner_and_keeps_collision_evidence() {
         mem_pct: None,
         gpus: Vec::new(),
         gpu_procs: 0,
+        gpu_procs_unknown: false,
         sampled_by: None,
         processes: None,
     };
@@ -518,6 +520,7 @@ fn an_owned_legacy_file_does_not_block_a_v1_writer_after_migration() {
         mem_pct: None,
         gpus: Vec::new(),
         gpu_procs: 0,
+        gpu_procs_unknown: false,
         sampled_by: None,
         processes: None,
     };

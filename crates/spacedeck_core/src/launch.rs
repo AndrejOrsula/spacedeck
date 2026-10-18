@@ -40,7 +40,9 @@ use base64::Engine as _;
 
 use crate::job::{JobId, JobMeta, StateRoot};
 use crate::manifest::RenderedCommand;
-use crate::render::{RenderError, Script, append_process_group_probe, sh_quote};
+use crate::render::{
+    RenderError, Script, append_process_group_pair_probe, append_process_group_probe, sh_quote,
+};
 use crate::run::RunId;
 
 /// The workflow guard is normally an argv wrapper. Launch payloads are
@@ -115,7 +117,7 @@ pub const DEFAULT_KILL_GRACE_SECS: u32 = 10;
 pub const MANIFEST_FRAME_CEILING: usize = 16 * 1024 * 1024;
 
 /// Everything needed to render one job's launch.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LaunchSpec {
     /// Where the target keeps its state.
     pub state_root: StateRoot,
@@ -150,6 +152,25 @@ pub struct LaunchSpec {
     pub path: Option<String>,
 }
 
+/// Prints the environment's names only: its values take stdin because they
+/// may be secrets, and a `{:?}` must not undo that.
+impl std::fmt::Debug for LaunchSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaunchSpec")
+            .field("state_root", &self.state_root)
+            .field("job_id", &self.job_id)
+            .field("command", &self.command)
+            .field("cwd", &self.cwd)
+            .field("env", &self.env.keys().collect::<Vec<_>>())
+            .field("meta", &self.meta)
+            .field("setsid_wait", &self.setsid_wait)
+            .field("base64_decode_flag", &self.base64_decode_flag)
+            .field("log_cap_bytes", &self.log_cap_bytes)
+            .field("path", &self.path)
+            .finish()
+    }
+}
+
 impl LaunchSpec {
     /// A launch with the defaults, for a host that supports the full recipe.
     #[must_use]
@@ -182,7 +203,7 @@ impl LaunchSpec {
 }
 
 /// A rendered launch: the script to exec, and the bytes to write to its stdin.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Launch {
     /// The `sh` script. Hand this to [`crate::render::WireCommand`].
     pub script: String,
@@ -195,6 +216,16 @@ pub struct Launch {
     pub stdin: Vec<u8>,
 }
 
+/// Prints the stdin payload's length, not its bytes, which carry secrets.
+impl std::fmt::Debug for Launch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Launch")
+            .field("script", &self.script)
+            .field("stdin_bytes", &self.stdin.len())
+            .finish()
+    }
+}
+
 /// Errors produced while rendering the target-side scripts.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LaunchError {
@@ -203,7 +234,9 @@ pub enum LaunchError {
     EmptyCommand,
     /// The rendered script does not fit in one command-line argument.
     #[error(
-        "the rendered launch script encodes to {bytes} bytes and the most one command-line          argument carries is {ceiling}; move the payload with a `sync` profile and run it from          where it lands"
+        "the rendered launch script encodes to {bytes} bytes and the most one command-line \
+         argument carries is {ceiling}; move the payload with a `sync` profile and run it from \
+         where it lands"
     )]
     ScriptTooLarge {
         /// How long the base64 encoding of the rendered script is.
@@ -223,6 +256,12 @@ pub enum LaunchError {
         /// The offending variable name. The value is never included in errors.
         name: String,
     },
+    /// The command or its working directory contains a NUL byte.
+    ///
+    /// The target decodes the launch script in a command substitution, which
+    /// drops NUL, so the job would run different text than it was given.
+    #[error("the command contains a NUL byte, which the target shell would silently drop")]
+    ContainsNul,
     /// The job's own metadata could not be serialised.
     #[error("cannot serialise job metadata: {message}")]
     Metadata {
@@ -248,6 +287,7 @@ impl From<RenderError> for LaunchError {
             RenderError::EmptyArgv => Self::EmptyCommand,
             RenderError::InvalidEnvName { name } => Self::InvalidEnvName { name },
             RenderError::InvalidEnvValue { name } => Self::InvalidEnvValue { name },
+            RenderError::ContainsNul => Self::ContainsNul,
             RenderError::ScriptTooLarge { bytes, ceiling } => {
                 Self::ScriptTooLarge { bytes, ceiling }
             }
@@ -338,6 +378,9 @@ pub fn launch(spec: &LaunchSpec) -> Result<Launch, LaunchError> {
     ] {
         if text.lines().any(|line| line == terminator) {
             return Err(LaunchError::TerminatorCollision { terminator });
+        }
+        if text.contains('\0') {
+            return Err(LaunchError::ContainsNul);
         }
     }
 
@@ -1202,11 +1245,21 @@ fn write_supervisor_epilogue(s: &mut String, has_watcher: bool) {
     // asked it to. That is exactly what `lost` means.
     let _ = writeln!(s, "    else SD_ST=lost; fi ;;");
     let _ = writeln!(s, "esac");
+    // Everything below announces a final status. When it could not be
+    // published — a full disk, a quota — the job keeps its leases, its index
+    // entry and its claim: the record still reads non-terminal, the supervisor
+    // is about to be gone, so reconcile reports `lost` and the lost-job reclaim
+    // returns the slots after re-checking the group itself. Releasing
+    // here would drop the job from the active index with a status that never
+    // ends and a `status_written` event for a write that failed.
     let _ = writeln!(
         s,
-        "printf '%s\\n' \"$SD_ST\" >\"$SD_DIR/status.tmp\" \
-         && mv \"$SD_DIR/status.tmp\" \"$SD_DIR/status\""
+        "if ! {{ printf '%s\\n' \"$SD_ST\" >\"$SD_DIR/status.tmp\" \
+         && mv \"$SD_DIR/status.tmp\" \"$SD_DIR/status\"; }} 2>/dev/null; then"
     );
+    let _ = writeln!(s, "  rm -f \"$SD_DIR/status.tmp\" 2>/dev/null || true");
+    let _ = writeln!(s, "  exit 0");
+    let _ = writeln!(s, "fi");
     append_lifecycle_event(s, "status_written");
 
     // Release is the supervisor's job, not the client's. The supervisor
@@ -1272,7 +1325,7 @@ fn write_log_watcher(s: &mut String, cap_bytes: u64) {
     // trap. The supervisor ignores TERM until it has joined this watcher.
     let _ = writeln!(
         s,
-        "  trap 'trap \"\" TERM; kill -TERM 0 2>/dev/null || true; wait 2>/dev/null || true; exit 0' TERM"
+        "  trap 'trap \"\" TERM; kill -TERM 0 2>/dev/null || true; wait 2>/dev/null || true; rm -f \"$SD_DIR/log_trimming\"; exit 0' TERM"
     );
     let _ = writeln!(
         s,
@@ -1290,9 +1343,30 @@ fn write_log_watcher(s: &mut String, cap_bytes: u64) {
     // there was a window in which the file had already been rewritten and the
     // generation still said what it said before: a reader landing there got new
     // bytes at an old offset with nothing to tell it so, which is the exact
-    // failure the log generation exists to prevent. Bumping first turns that window into the
-    // harmless one: a generation that has moved ahead of a file that has not
-    // costs the follower one re-read.
+    // failure the log generation exists to prevent. Bumping first leaves the opposite window,
+    // a generation ahead of a file not yet trimmed, and a reader that took the
+    // old head there would label it with the new generation and then resume
+    // inside the trimmed file. `log_trimming` covers that window: it exists
+    // from before the bump until the bytes are in place, readers wait it out,
+    // and a reader whose generation moved during its read discards the read.
+    // The kept tail is copied out before the marker, so the marked window is
+    // the bump and the in-place rewrite only, short however large the log;
+    // readers bound their wait, and a read during the rewrite sees a prefix
+    // of the trimmed file, which the new generation describes correctly.
+    //
+    // Truncation is in place, with `cat >`, and never a rename: the payload
+    // holds an append descriptor on this inode, and moving the file aside would
+    // leave it writing to an unlinked one — the log would appear to stop dead
+    // while the disk kept filling. What that costs is bounded and worth stating:
+    // whatever the payload writes between `tail -c` and `cat >` is lost, which
+    // is at most one trim's worth of a log already past its cap. Reordering the
+    // generation does not fix that half and is not meant to.
+    let _ = writeln!(
+        s,
+        "      tail -c \"$((SD_CAP / 2))\" \"$SD_F\" >\"$SD_F.trim\" 2>/dev/null \\"
+    );
+    let _ = writeln!(s, "        || {{ rm -f \"$SD_F.trim\"; continue; }}");
+    let _ = writeln!(s, "      : >\"$SD_DIR/log_trimming\"");
     let _ = writeln!(
         s,
         "      SD_G=$(cat \"$SD_DIR/log_generation\" 2>/dev/null || echo 0)"
@@ -1305,21 +1379,11 @@ fn write_log_watcher(s: &mut String, cap_bytes: u64) {
         s,
         "        && mv \"$SD_DIR/log_generation.tmp\" \"$SD_DIR/log_generation\""
     );
-    // Truncation is in place, with `cat >`, and never a rename: the payload
-    // holds an append descriptor on this inode, and moving the file aside would
-    // leave it writing to an unlinked one — the log would appear to stop dead
-    // while the disk kept filling. What that costs is bounded and worth stating:
-    // whatever the payload writes between `tail -c` and `cat >` is lost, which
-    // is at most one trim's worth of a log already past its cap. Reordering the
-    // generation does not fix that half and is not meant to.
     let _ = writeln!(
         s,
-        "      tail -c \"$((SD_CAP / 2))\" \"$SD_F\" >\"$SD_F.trim\" 2>/dev/null \\"
+        "      cat \"$SD_F.trim\" >\"$SD_F\" && rm -f \"$SD_F.trim\""
     );
-    let _ = writeln!(
-        s,
-        "        && cat \"$SD_F.trim\" >\"$SD_F\" && rm -f \"$SD_F.trim\""
-    );
+    let _ = writeln!(s, "      rm -f \"$SD_DIR/log_trimming\"");
     let _ = writeln!(s, "    done");
     let _ = writeln!(s, "    sleep {LOG_CHECK_INTERVAL_SECS} &");
     let _ = writeln!(s, "    wait \"$!\"");
@@ -1454,6 +1518,9 @@ pub fn poll_script(state_root: &StateRoot, extra: &[JobId], scope: PollScope) ->
     // Keep the probe result separate from the wire booleans. The old shell
     // check made every malformed marker and every EPERM look like `no`, which
     // let reconcile call a live job lost and let the scheduler reclaim it.
+    // Both markers are validated here and probed together below: one
+    // interpreter start per row rather than two, which a poll over every
+    // retained job (`PollScope::All`) pays once per directory.
     let _ = writeln!(s, "  SD_PG=");
     let _ = writeln!(s, "  SD_PG_VALID=no");
     let _ = writeln!(s, "  SD_GROUP_RESULT=missing");
@@ -1469,12 +1536,10 @@ pub fn poll_script(state_root: &StateRoot, extra: &[JobId], scope: PollScope) ->
     );
     let _ = writeln!(s, "        *) : ;;");
     let _ = writeln!(s, "      esac");
-    let _ = writeln!(s, "      if [ \"$SD_PG_VALID\" = yes ]; then");
-    let _ = writeln!(s, "        SD_PG=\"$SD_PG_RAW\"");
-    append_process_group_probe(&mut s, "SD_GROUP_RESULT", "SD_PG", "        ");
-    let _ = writeln!(s, "      else");
-    let _ = writeln!(s, "        SD_GROUP_RESULT=malformed");
-    let _ = writeln!(s, "      fi");
+    let _ = writeln!(
+        s,
+        "      if [ \"$SD_PG_VALID\" = yes ]; then SD_PG=\"$SD_PG_RAW\"; else SD_GROUP_RESULT=malformed; fi"
+    );
     let _ = writeln!(s, "      ;;");
     let _ = writeln!(s, "  esac");
     let _ = writeln!(s, "  SD_SP=");
@@ -1492,14 +1557,18 @@ pub fn poll_script(state_root: &StateRoot, extra: &[JobId], scope: PollScope) ->
     );
     let _ = writeln!(s, "        *) : ;;");
     let _ = writeln!(s, "      esac");
-    let _ = writeln!(s, "      if [ \"$SD_SP_VALID\" = yes ]; then");
-    let _ = writeln!(s, "        SD_SP=\"$SD_SP_RAW\"");
-    append_process_group_probe(&mut s, "SD_SUPERVISOR_RESULT", "SD_SP", "        ");
-    let _ = writeln!(s, "      else");
-    let _ = writeln!(s, "        SD_SUPERVISOR_RESULT=malformed");
-    let _ = writeln!(s, "      fi");
+    let _ = writeln!(
+        s,
+        "      if [ \"$SD_SP_VALID\" = yes ]; then SD_SP=\"$SD_SP_RAW\"; else SD_SUPERVISOR_RESULT=malformed; fi"
+    );
     let _ = writeln!(s, "      ;;");
     let _ = writeln!(s, "  esac");
+    append_process_group_pair_probe(
+        &mut s,
+        ("SD_GROUP_RESULT", "SD_PG", "SD_PG_VALID"),
+        ("SD_SUPERVISOR_RESULT", "SD_SP", "SD_SP_VALID"),
+        "  ",
+    );
     // The status is read *last*, and the order is the whole point.
     //
     // Reading it first meant the two halves of the answer came from different
@@ -2858,17 +2927,28 @@ pub fn foreign_gpu_script(state_root: &StateRoot) -> String {
         s,
         "    SD_P=$(cat \"$SD_STATE/jobs/${{SD_F##*/}}/pgid\" 2>/dev/null || echo '')"
     );
-    let _ = writeln!(s, "    [ -n \"$SD_P\" ] && printf 'mine\\t%s\\n' \"$SD_P\"");
+    let _ = writeln!(
+        s,
+        "    if [ -n \"$SD_P\" ]; then printf 'mine\\t%s\\n' \"$SD_P\"; fi"
+    );
     let _ = writeln!(s, "  done");
     let _ = writeln!(s, "fi");
     // Every process with work on a card, and the group it belongs to. A host
     // with no nvidia-smi simply reports none, which is the same answer a host
-    // with an idle card gives.
+    // with an idle card gives. One whose nvidia-smi fails has not said that
+    // its cards are idle, so the probe fails rather than reporting none.
     let _ = writeln!(s, "if command -v nvidia-smi >/dev/null 2>&1; then");
     let _ = writeln!(
         s,
-        "  for SD_PID in $(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null); do"
+        "  if ! SD_PIDS=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null); then"
     );
+    let _ = writeln!(
+        s,
+        "    printf 'nvidia-smi could not list GPU compute processes\\n' >&2"
+    );
+    let _ = writeln!(s, "    exit 3");
+    let _ = writeln!(s, "  fi");
+    let _ = writeln!(s, "  for SD_PID in $SD_PIDS; do");
     let _ = writeln!(s, "    case \"$SD_PID\" in ''|*[!0-9]*) continue ;; esac");
     // `/proc/<pid>/stat` parsed from the LAST ')': `comm` may contain spaces
     // and parentheses, and a process that renamed itself moves the boundary.
@@ -2877,7 +2957,13 @@ pub fn foreign_gpu_script(state_root: &StateRoot) -> String {
         s,
         "    SD_G=$(sed 's/.*) //' \"/proc/$SD_PID/stat\" 2>/dev/null | cut -d' ' -f3)"
     );
-    let _ = writeln!(s, "    [ -n \"$SD_G\" ] && printf 'gpu\\t%s\\n' \"$SD_G\"");
+    // An `if`, not `[ … ] &&`: a process that ended after the listing leaves
+    // an empty group, and as the loop's last command a failed test would
+    // become the script's exit status.
+    let _ = writeln!(
+        s,
+        "    if [ -n \"$SD_G\" ]; then printf 'gpu\\t%s\\n' \"$SD_G\"; fi"
+    );
     let _ = writeln!(s, "  done");
     let _ = writeln!(s, "fi");
     s
@@ -3136,18 +3222,43 @@ pub fn log_script(
     max_bytes: u64,
 ) -> String {
     let file = if stderr { "stderr.log" } else { "stdout.log" };
+    // Shell arithmetic is signed; no face asks for more than the follow chunk.
+    let max_bytes = max_bytes.min(i64::MAX.unsigned_abs());
     let mut s = String::new();
     let _ = writeln!(s, "SD_D={}", sh_quote(&state_root.job_dir(id)));
     let _ = writeln!(s, "SD_F=\"$SD_D/{file}\"");
+    let _ = writeln!(s, "SD_O={offset}");
+    let _ = writeln!(s, "SD_WAIT=0");
+    // The same trim protocol as the follow script: wait out `log_trimming`
+    // (bounded, so a marker a killed watcher left only slows the read), and
+    // read again when the generation moved during the read. The slice is
+    // printed once, after a read the generation brackets; the caller's limit
+    // is at most the follow chunk, so holding it encoded is cheap.
+    let _ = writeln!(s, "while :; do");
     let _ = writeln!(
         s,
-        "printf 'generation=%s\\n' \"$(cat \"$SD_D/log_generation\" 2>/dev/null || echo 0)\""
+        "  SD_G=$(cat \"$SD_D/log_generation\" 2>/dev/null || echo 0)"
     );
     let _ = writeln!(
         s,
-        "printf 'size=%s\\n' \"$(wc -c <\"$SD_F\" 2>/dev/null || echo 0)\""
+        "  if [ -e \"$SD_D/log_trimming\" ] && [ \"$SD_WAIT\" -lt 20 ]; then SD_WAIT=$((SD_WAIT + 1)); sleep 0.1; continue; fi"
     );
-    let _ = writeln!(s, "printf 'data='");
+    let _ = writeln!(
+        s,
+        "  SD_S=$(wc -c <\"$SD_F\" 2>/dev/null | tr -d '[:space:]' || echo 0)"
+    );
+    let _ = writeln!(s, "  case \"$SD_S\" in *[!0-9]*|'') SD_S=0;; esac");
+    // The read stops at the size just reported. A running job appends between
+    // the two, and bytes past `size` made the slice malformed, so a reader
+    // polling a busy log failed intermittently. The offset is compared as a
+    // decimal string first, as the follow script does, because a
+    // caller-supplied u64 can overflow shell arithmetic.
+    let _ = writeln!(
+        s,
+        "  if [ \"${{#SD_O}}\" -gt \"${{#SD_S}}\" ] || {{ [ \"${{#SD_O}}\" -eq \"${{#SD_S}}\" ] && [ \"$(printf '%s\\n%s\\n' \"$SD_O\" \"$SD_S\" | LC_ALL=C sort | tail -n 1)\" = \"$SD_O\" ]; }}; then SD_R=0; else SD_R=$((SD_S - SD_O)); fi"
+    );
+    let _ = writeln!(s, "  [ \"$SD_R\" -gt {max_bytes} ] && SD_R={max_bytes}");
+    let _ = writeln!(s, "  SD_DATA=");
     // `tail -c +N` counts from byte N, one-based, so an offset of zero is `+1`.
     //
     // Saturating, because the offset is a number a caller supplies — every
@@ -3158,10 +3269,19 @@ pub fn log_script(
     // empty answer the caller should get.
     let _ = writeln!(
         s,
-        "tail -c +{} \"$SD_F\" 2>/dev/null | head -c {max_bytes} | base64 | tr -d '\\n'",
+        "  [ \"$SD_R\" -gt 0 ] && SD_DATA=$(tail -c +{} \"$SD_F\" 2>/dev/null | head -c \"$SD_R\" | base64 | tr -d '\\n')",
         offset.saturating_add(1)
     );
-    let _ = writeln!(s, "printf '\\n'");
+    let _ = writeln!(
+        s,
+        "  [ \"$(cat \"$SD_D/log_generation\" 2>/dev/null || echo 0)\" = \"$SD_G\" ] && break"
+    );
+    let _ = writeln!(s, "  [ \"$SD_WAIT\" -ge 20 ] && break");
+    let _ = writeln!(s, "  SD_WAIT=$((SD_WAIT + 1))");
+    let _ = writeln!(s, "done");
+    let _ = writeln!(s, "printf 'generation=%s\\n' \"$SD_G\"");
+    let _ = writeln!(s, "printf 'size=%s\\n' \"$SD_S\"");
+    let _ = writeln!(s, "printf 'data=%s\\n' \"$SD_DATA\"");
     s
 }
 
@@ -3506,6 +3626,130 @@ mod tests {
         JobId::parse("sd-01JTESTTESTTESTTESTTESTTES").unwrap()
     }
 
+    /// A job that appends between the script's size sample and its read must
+    /// not put bytes past the reported size into the slice, which the parser
+    /// rightly refuses: a reader polling a busy log failed intermittently.
+    #[cfg(unix)]
+    #[test]
+    fn a_log_read_stops_at_the_size_it_reports() {
+        let base =
+            std::env::temp_dir().join(format!("spacedeck-log-read-grows-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = StateRoot::under(&base.join("state").to_string_lossy(), "machine-a");
+        let directory = std::path::PathBuf::from(root.job_dir(&job_id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("stdout.log"), b"hello").unwrap();
+        let bin = base.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        crate::test_exec::install_wc_that_grows(&bin, &directory.join("stdout.log"), "EXTRA");
+
+        let script = log_script(&root, &job_id(), false, 0, 4096);
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        let grew = std::fs::read(directory.join("stdout.log")).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+
+        assert_eq!(grew, b"helloEXTRA", "the shim must have appended");
+        let slice = crate::job::LogSlice::parse(std::str::from_utf8(&output.stdout).unwrap(), 0)
+            .expect("a slice of a growing log is well formed");
+        assert_eq!(slice.size, 5);
+        assert_eq!(slice.data, b"hello");
+        assert_eq!(slice.next_offset, 5);
+    }
+
+    /// The watcher bumps the generation before it trims. A read in between
+    /// took the old head under the new generation, and the caller then resumed
+    /// at that length inside the trimmed file, skipping its start.
+    #[cfg(unix)]
+    #[test]
+    fn a_log_read_waits_out_a_trim_in_progress() {
+        let base =
+            std::env::temp_dir().join(format!("spacedeck-log-read-trim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = StateRoot::under(&base.join("state").to_string_lossy(), "machine-a");
+        let directory = std::path::PathBuf::from(root.job_dir(&job_id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("stdout.log"), b"old-head|kept").unwrap();
+        std::fs::write(directory.join("log_generation"), b"1\n").unwrap();
+        std::fs::write(directory.join("log_trimming"), b"").unwrap();
+        // The watcher finishes while the reader waits: on the reader's first
+        // `sleep`, which it reaches only by seeing the marker.
+        let bin = base.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        crate::test_exec::install_then_once(
+            &bin,
+            "sleep",
+            &format!(
+                "printf kept >{}; rm -f {}",
+                crate::render::sh_quote(&directory.join("stdout.log").to_string_lossy()),
+                crate::render::sh_quote(&directory.join("log_trimming").to_string_lossy()),
+            ),
+        );
+
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(log_script(&root, &job_id(), false, 0, 4096))
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+
+        let text = std::str::from_utf8(&output.stdout).unwrap();
+        assert!(text.starts_with("generation=1\n"), "{text}");
+        let slice = crate::job::LogSlice::parse(text, 0).unwrap();
+        assert_eq!(slice.data, b"kept", "{text}");
+    }
+
+    /// A trim that starts after the read's marker check moves the generation
+    /// first; the read sees that and reads again rather than labelling what it
+    /// took with the generation it started under.
+    #[cfg(unix)]
+    #[test]
+    fn a_log_read_the_generation_moved_under_is_read_again() {
+        let base =
+            std::env::temp_dir().join(format!("spacedeck-log-read-moved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = StateRoot::under(&base.join("state").to_string_lossy(), "machine-a");
+        let directory = std::path::PathBuf::from(root.job_dir(&job_id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let log = directory.join("stdout.log");
+        let generation = directory.join("log_generation");
+        std::fs::write(&log, b"old-head|kept").unwrap();
+        std::fs::write(&generation, b"1\n").unwrap();
+        let bin = base.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        crate::test_exec::install_then_once(
+            &bin,
+            "wc",
+            &format!(
+                "printf 2 >{}; printf kept >{}",
+                crate::render::sh_quote(&generation.to_string_lossy()),
+                crate::render::sh_quote(&log.to_string_lossy()),
+            ),
+        );
+
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(log_script(&root, &job_id(), false, 0, 4096))
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+
+        let text = std::str::from_utf8(&output.stdout).unwrap();
+        assert!(text.starts_with("generation=2\n"), "{text}");
+        let slice = crate::job::LogSlice::parse(text, 0).unwrap();
+        assert_eq!(slice.size, 4, "{text}");
+        assert_eq!(slice.data, b"kept", "{text}");
+    }
+
     #[test]
     fn a_log_read_at_the_top_of_the_offset_range_asks_for_the_end_and_not_the_start() {
         // `tail -c +N` is one-based, so the script adds one to the offset. In a
@@ -3652,12 +3896,22 @@ mod tests {
         let script = poll_script(&StateRoot::new("/h", "m"), &[], PollScope::Active);
 
         let status_read = script.find("SD_ST=$(cat").expect("the poll reads a status");
+        // One interpreter probes the group and then the supervisor, and the
+        // halves of its answer are assigned before the status is read.
+        let probe = script
+            .find("SD_PAIR=$(python3 -c")
+            .expect("the poll probes the group and the supervisor");
+        assert!(
+            script[probe..].contains("\"$SD_PG\" \"$SD_SP\""),
+            "the group is probed before the supervisor:\n{script}"
+        );
         let group_check = script
-            .find("SD_GROUP_RESULT=$(python3 -c")
+            .find("SD_GROUP_RESULT=${SD_PAIR%%,*}")
             .expect("the poll checks the process group");
         let supervisor_check = script
-            .find("SD_SUPERVISOR_RESULT=$(python3 -c")
+            .find("SD_SUPERVISOR_RESULT=${SD_PAIR#*,}")
             .expect("the poll checks the supervisor");
+        assert!(probe < group_check && probe < supervisor_check, "{script}");
 
         assert!(
             group_check < status_read,
@@ -3691,6 +3945,53 @@ mod tests {
         assert_eq!(parse_foreign_gpu(""), 0);
         // And a card busy with nothing of ours is entirely foreign.
         assert_eq!(parse_foreign_gpu("gpu\t7\ngpu\t8\n"), 2);
+    }
+
+    #[test]
+    fn the_foreign_gpu_probe_fails_when_nvidia_smi_does() {
+        // A failing nvidia-smi used to read as an idle card, so a strict host
+        // was scheduled onto blind. A listed process that ended before its
+        // group was read is simply gone, though, and must not fail the probe
+        // by being the loop's last test.
+        let base = std::env::temp_dir().join(format!("spacedeck-gpu-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = StateRoot::under(base.to_str().unwrap(), "machine");
+        let probe = |name: &str, nvidia_smi: &str| {
+            let bin = base.join(name);
+            std::fs::create_dir_all(&bin).unwrap();
+            crate::test_exec::install_executable(bin.join("nvidia-smi"), nvidia_smi);
+            Command::new("sh")
+                .arg("-c")
+                .arg(foreign_gpu_script(&root))
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .output()
+                .unwrap()
+        };
+
+        let failed = probe("failing", "#!/bin/sh\nexit 9\n");
+        assert_eq!(
+            failed.status.code(),
+            Some(3),
+            "{}",
+            String::from_utf8_lossy(&failed.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&failed.stderr).contains("could not list GPU compute"),
+            "{}",
+            String::from_utf8_lossy(&failed.stderr)
+        );
+
+        let vanished = probe("vanished", "#!/bin/sh\necho 4194304999\n");
+        assert!(
+            vanished.status.success(),
+            "{}",
+            String::from_utf8_lossy(&vanished.stderr)
+        );
+        assert_eq!(
+            parse_foreign_gpu(&String::from_utf8_lossy(&vanished.stdout)),
+            0
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -4378,6 +4679,15 @@ mod tests {
     }
 
     #[test]
+    fn a_command_carrying_nul_is_refused_rather_than_dropped_on_the_target() {
+        let mut spec = spec();
+        spec.command = RenderedCommand::Argv(vec!["printf".to_owned(), "a\0b".to_owned()]);
+        assert!(matches!(launch(&spec), Err(LaunchError::ContainsNul)));
+        spec.command = RenderedCommand::Shell("printf 'a\0b'".to_owned());
+        assert!(matches!(launch(&spec), Err(LaunchError::ContainsNul)));
+    }
+
+    #[test]
     fn a_command_carrying_the_here_document_terminator_is_refused() {
         let mut spec = spec();
         spec.command = RenderedCommand::Shell(format!(
@@ -4433,6 +4743,82 @@ mod tests {
     }
 
     #[test]
+    fn a_status_that_cannot_be_published_keeps_the_leases_and_the_index() {
+        // A failed status write used to announce `status_written`, release the
+        // slots and leave the active index anyway, so a job vanished from the
+        // cheap poll with a status that never became terminal. Run the
+        // epilogue against a real shell and filesystem, first with the write
+        // failing and then with it succeeding.
+        use std::path::PathBuf;
+
+        let base = std::env::temp_dir().join(format!(
+            "spacedeck-status-unpublished-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = StateRoot::under(base.to_str().unwrap(), "machine");
+        let id = job_id();
+        let dir = PathBuf::from(root.job_dir(&id));
+        let slot = PathBuf::from(root.path()).join("slots").join("0");
+        let owner = slot.join(id.as_str());
+        let active = PathBuf::from(root.active_entry(&id));
+        let claim = PathBuf::from(root.path()).join("claims").join(id.as_str());
+        std::fs::create_dir_all(&owner).unwrap();
+        std::fs::create_dir_all(&claim).unwrap();
+        std::fs::create_dir_all(active.parent().unwrap()).unwrap();
+        std::fs::write(&active, "").unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("status"), "running\n").unwrap();
+        std::fs::write(dir.join("slots"), format!("{}\n", slot.display())).unwrap();
+        std::fs::write(dir.join("payload_done"), "").unwrap();
+        // A directory where the temporary status goes fails the write the way
+        // a full disk does.
+        std::fs::create_dir(dir.join("status.tmp")).unwrap();
+
+        let mut script = "SD_DIR=\"$1\"\nSD_STATE=\"$2\"\nSD_JOB=\"$3\"\nSD_CODE=0\n".to_owned();
+        write_supervisor_epilogue(&mut script, false);
+        let run = || {
+            let out = Command::new("sh")
+                .arg("-c")
+                .arg(&script)
+                .arg("sh")
+                .arg(&dir)
+                .arg(root.path())
+                .arg(id.as_str())
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let events = || std::fs::read_to_string(dir.join("events.jsonl")).unwrap_or_default();
+
+        run();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("status")).unwrap(),
+            "running\n"
+        );
+        assert!(owner.exists(), "the lease was released");
+        assert!(active.exists(), "the job left the active index");
+        assert!(claim.exists(), "the claim was released");
+        assert!(!events().contains("status_written"), "{}", events());
+
+        std::fs::remove_dir(dir.join("status.tmp")).unwrap();
+        run();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("status")).unwrap(),
+            "exited:0\n"
+        );
+        assert!(!owner.exists() && !slot.exists());
+        assert!(!active.exists());
+        assert!(!claim.exists());
+        assert!(events().contains("status_written"), "{}", events());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn the_supervisor_drains_on_the_controller_and_never_on_a_bare_probe() {
         // Both branches end the wait on the controller's terminal
         // state or on a positive `absent`; neither branch asks `kill -0`.
@@ -4464,12 +4850,29 @@ mod tests {
         }
     }
 
+    // A poll over every retained job (`PollScope::All`) runs the row body once
+    // per directory, so each interpreter start in it is paid per job: the
+    // group and supervisor probes used to start two.
+    #[test]
+    fn the_poll_script_starts_one_interpreter_per_row() {
+        let script = poll_script(&StateRoot::new("/h", "m"), &[], PollScope::All);
+        let starts = script.matches("python3 -c").count();
+        // The row's pair probe, plus the start-key bound check, which only
+        // runs for a 20-digit key.
+        assert_eq!(starts, 2, "{script}");
+        assert_eq!(
+            script.matches("SD_PAIR=$(python3 -c").count(),
+            1,
+            "{script}"
+        );
+    }
+
     #[test]
     fn the_poll_script_checks_the_group_and_not_the_leader() {
         let script = poll_script(&StateRoot::new("/h", "m"), &[], PollScope::Active);
         assert!(
-            script.contains("SD_GROUP_RESULT=$(python3 -c")
-                && script.contains("os.killpg(int(sys.argv[1]), 0)"),
+            script.contains("SD_GROUP_RESULT=${SD_PAIR%%,*}")
+                && script.contains("os.killpg(int(arg), 0)"),
             "{script}"
         );
         assert!(script.contains("SD_D/run_identity"), "{script}");
@@ -4935,18 +5338,34 @@ mod tests {
         // had been rewritten and the generation had not moved: a reader landing
         // there took new bytes at an old offset and had nothing to tell it so,
         // which is precisely what the log generation exists to prevent. The other
-        // ordering is harmless — a generation ahead of the file costs one
-        // re-read — so the order is the fix and this test is what pins it.
+        // order leaves a generation ahead of the file, which `log_trimming`
+        // covers; this test pins both.
         let script = supervisor_script(&spec());
         let bump = script
             .find("log_generation.tmp")
             .expect("the watcher bumps the generation");
-        let trim = script
-            .find("tail -c \"$((SD_CAP / 2))\"")
-            .expect("the watcher trims the log");
+        let rewrite = script
+            .find("cat \"$SD_F.trim\" >\"$SD_F\"")
+            .expect("the watcher rewrites the log");
         assert!(
-            bump < trim,
+            bump < rewrite,
             "the generation is bumped after the truncation:\n{script}"
+        );
+        // Readers wait while `log_trimming` exists, so it has to span both,
+        // and only both: copying the kept tail can take long on a large log,
+        // and a reader's wait is bounded.
+        let copied = script
+            .find("tail -c \"$((SD_CAP / 2))\"")
+            .expect("the watcher copies the kept tail");
+        let marked = script
+            .find(": >\"$SD_DIR/log_trimming\"")
+            .expect("the watcher marks the trim");
+        let cleared = script
+            .rfind("rm -f \"$SD_DIR/log_trimming\"")
+            .expect("the watcher clears the mark");
+        assert!(
+            copied < marked && marked < bump && rewrite < cleared,
+            "{script}"
         );
     }
 }

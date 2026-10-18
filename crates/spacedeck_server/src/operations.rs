@@ -897,16 +897,10 @@ impl Spacedeck {
             None => None,
         };
         let local = spacedeck::wake::send_locally(&packets);
-        let relayed = match &checked {
-            Some(checked) => checked
-                .send(self.transport(), &packets, &relay_options)
-                .await
-                .map_err(|e| FaceError::refused_with_data(e.to_string(), None)),
-            None => Ok(Vec::new()),
-        };
 
-        // Packets have left this machine whatever the relays did, so the
-        // trail records the wake before a relay failure is reported.
+        // Packets have left this machine whatever the relays do, so the trail
+        // records the wake before the relays are asked: a request dropped
+        // while they answer, or a relay failure, cannot leave it unrecorded.
         self.record(
             &AuditEntry::new(self.face(), "wake")
                 .on(&args.hosts)
@@ -917,13 +911,24 @@ impl Spacedeck {
                         .flat_map(|v| ["--via".to_owned(), v.clone()]),
                 ),
         );
-        let relayed = relayed?;
+        let relayed = match &checked {
+            Some(checked) => checked
+                .send(self.transport(), &packets, &relay_options)
+                .await
+                .map_err(|e| FaceError::refused_with_data(e.to_string(), None))?,
+            None => Vec::new(),
+        };
         let relayed_summary = Summary::of(&relayed);
         Ok(answers::Gated::Done(answers::Wake {
             schema: answers::schema(),
             // A packet sent is not a host awake: the answer says what was sent
             // and from where, and `fleet_status` says who came back.
-            ok: args.via.is_none() || relayed.is_empty() || relayed_summary.ok > 0,
+            // Without a relay the local broadcast is the only route, and
+            // every packet must have left for the wake to have gone out.
+            ok: match &args.via {
+                None => spacedeck::wake::local_summary(&local).failed == 0,
+                Some(_) => relayed.is_empty() || relayed_summary.ok > 0,
+            },
             sent: local
                 .iter()
                 .map(|(host, error)| answers::WakeSent {
@@ -1031,8 +1036,8 @@ impl Spacedeck {
         .map_err(|e| FaceError::internal_with_data(e.to_string(), None))?;
 
         let mut results = Vec::with_capacity(outcomes.len());
-        for ((host, transfer), outcome) in hosts.iter().zip(&transfers).zip(outcomes) {
-            let (status, error, retryable) = transfer_verdict(&outcome);
+        for ((host, transfer), outcome) in hosts.iter().zip(&transfers).zip(&outcomes) {
+            let (status, error, retryable) = transfer_verdict(outcome);
             results.push(answers::TransferResult {
                 host: host.name.clone(),
                 ok: outcome.ok(),
@@ -1053,7 +1058,8 @@ impl Spacedeck {
         );
         Ok(answers::Gated::Done(answers::Transfers {
             schema: answers::schema(),
-            ok: results.iter().all(|row| row.ok),
+            // Scored as `sync` scores it: a source missing beside one that is not.
+            ok: sync_counts(&outcomes).failed == 0,
             direction: profile.direction.to_string(),
             transfers: results,
         }))
@@ -2269,7 +2275,13 @@ impl Spacedeck {
             return Ok(answers::Gated::Plan(plan));
         }
 
-        let results = cancel_targets(&client, &targets, grace).await;
+        let results = cancel_targets(
+            &client,
+            &targets,
+            grace,
+            self.config().defaults.max_concurrent.max(1),
+        )
+        .await;
         // Every host the call asked, the unanswered ones included, as the
         // command line records its whole resolved host set: a trail naming
         // only where jobs were found hid the hosts a cancel could not see
@@ -2366,6 +2378,7 @@ impl Spacedeck {
         .await
         .map_err(|e| FaceError::internal_with_data(e.to_string(), None))?;
 
+        let summary = sync_counts(&outcomes);
         let mut results = Vec::with_capacity(outcomes.len());
         for (host, outcome) in hosts.iter().zip(outcomes) {
             let (status, error, retryable) = transfer_verdict(&outcome);
@@ -2386,7 +2399,6 @@ impl Spacedeck {
                 .hosts(names.clone())
                 .argv([args.profile.clone()]),
         );
-        let summary = sync_counts(&results);
         Ok(answers::Gated::Done(answers::Sync {
             schema: answers::schema(),
             // The verdict, which this had only per host. An agent asking
@@ -2958,13 +2970,17 @@ fn coordinated_resume_error(error: schedule::CoordinatedResumeError) -> FaceErro
 
 /// Preserve the typed classification and diagnostic while exposing the
 /// failure-origin host and retryability when the job client knows them.
-fn coordinated_job_client_error(error: spacedeck::jobs::JobClientError) -> FaceError {
+pub(crate) fn coordinated_job_client_error(error: spacedeck::jobs::JobClientError) -> FaceError {
     let host = error.host().map(str::to_owned);
     let (source_code, retryable) = match &error {
         spacedeck::jobs::JobClientError::Transport(transport) => {
             (None, Some(transport.is_retryable()))
         }
-        spacedeck::jobs::JobClientError::AcknowledgedRunProgress { .. } => (None, Some(false)),
+        // Neither is worth a retry: acknowledged progress must be reconciled
+        // first, and a target that answered with a failed command will answer
+        // the same again (the CLI says so too).
+        spacedeck::jobs::JobClientError::AcknowledgedRunProgress { .. }
+        | spacedeck::jobs::JobClientError::RemoteFailed { .. } => (None, Some(false)),
         spacedeck::jobs::JobClientError::PartialGangLaunch { source, .. } => (
             Some(FaceError::from(source.as_ref().clone()).code),
             Some(false),
@@ -3015,7 +3031,28 @@ fn submit_error(error: schedule::SubmitError) -> FaceError {
         ),
         schedule::SubmitError::RunSelection(error) => coordinated_selection_error(&error),
         schedule::SubmitError::Client(error) => coordinated_job_client_error(error),
-        other => FaceError::internal_with_data(other.to_string(), None),
+        // The shared classification rather than a blanket `internal`, as the
+        // CLI reads it: a token that belongs to a different submission or a
+        // cap increase is the caller's to change, and a token another client
+        // is claiming right now is worth a retry.
+        other => {
+            let code = spacedeck::contract::ErrorCode::from(&other);
+            let mut data = json!({"code": code});
+            if matches!(
+                other,
+                schedule::SubmitError::TokenPending { .. }
+                    | schedule::SubmitError::GangReservationRefused
+            ) {
+                data["retryable"] = json!(true);
+            }
+            match code {
+                spacedeck::contract::ErrorCode::Internal
+                | spacedeck::contract::ErrorCode::Unreachable => {
+                    FaceError::internal_with_data(other.to_string(), Some(data))
+                }
+                _ => FaceError::refused_with_data(other.to_string(), Some(data)),
+            }
+        }
     }
 }
 
@@ -3123,18 +3160,28 @@ fn unplaced_jobs(unplaced: &[(usize, String)]) -> Vec<answers::UnplacedJob> {
         .collect()
 }
 
-/// A sync's counts from its rows. `failed` is every row that is not `ok`, as
-/// it always was; `unreachable` says how many of those never reached their
-/// host, as `run`'s summary does.
-pub(crate) fn sync_counts(results: &[answers::SyncResult]) -> answers::SyncCounts {
-    let failed = results.iter().filter(|row| !row.ok).count();
+/// A sync's counts, scored as the CLI scores them. `failed` is every transfer
+/// that counts against the fan-out: a source missing on some hosts but not all
+/// is an idle host, counted in `source_absent` and not in `failed`, though its
+/// row still says nothing was transferred. `unreachable` says how many of the
+/// failures never reached their host, as `run`'s summary does.
+pub(crate) fn sync_counts(outcomes: &[spacedeck::sync::TransferOutcome]) -> answers::SyncCounts {
+    let every_absent = spacedeck::sync::every_source_absent(outcomes);
+    let failed = outcomes
+        .iter()
+        .filter(|outcome| outcome.fails_fan_out(every_absent))
+        .count();
     answers::SyncCounts {
-        total: results.len(),
-        ok: results.len() - failed,
+        total: outcomes.len(),
+        ok: outcomes.len() - failed,
         failed,
-        unreachable: results
+        unreachable: outcomes
             .iter()
-            .filter(|row| row.status == spacedeck::contract::HostStatus::Unreachable)
+            .filter(|outcome| !outcome.ok() && outcome.unreachable())
+            .count(),
+        source_absent: outcomes
+            .iter()
+            .filter(|outcome| outcome.source_absent())
             .count(),
     }
 }
@@ -3226,37 +3273,62 @@ async fn cancel_targets(
     client: &spacedeck::jobs::JobClient<'_>,
     targets: &[(spacedeck::Host, JobId)],
     grace: u32,
+    concurrency: usize,
 ) -> Vec<answers::CancelledJob> {
     // Every target is asked, whatever the one before it answered: a failure
     // on the second host used to return an internal error and discard the
     // rows of jobs already stopped, so a caller could not tell what had
-    // happened.
-    let mut results = Vec::with_capacity(targets.len());
-    for (host, id) in targets {
-        let row = match client.cancel(host, id, grace).await {
-            Ok(outcome) => answers::CancelledJob {
+    // happened. Hosts are asked at once and one host's jobs
+    // one after another, as the command line does: each cancel can wait out
+    // its grace on the target, so a series over the fleet took the sum.
+    let runs = spacedeck::fanout::host_runs(
+        targets
+            .iter()
+            .map(|(host, id)| (host.name.as_str(), id.as_str())),
+    );
+    // Pushed in a loop, not mapped through a closure, for the same `Send`
+    // reason as the listings above.
+    let mut asks = Vec::with_capacity(runs.len());
+    for run in runs {
+        asks.push(async move {
+            let mut answers = Vec::with_capacity(run.len());
+            for index in run {
+                let (host, id) = &targets[index];
+                answers.push((index, cancel_one(client, host, id, grace).await));
+            }
+            answers
+        });
+    }
+    spacedeck::fanout::in_given_order(spacedeck::fanout::buffered(asks, concurrency).await)
+}
+
+async fn cancel_one(
+    client: &spacedeck::jobs::JobClient<'_>,
+    host: &spacedeck::Host,
+    id: &JobId,
+    grace: u32,
+) -> answers::CancelledJob {
+    match client.cancel(host, id, grace).await {
+        Ok(outcome) => answers::CancelledJob {
+            host: host.name.clone(),
+            job_id: id.clone(),
+            outcome: format!("{outcome:?}"),
+            stopped: cancel_stopped(outcome),
+            error: None,
+            retryable: None,
+        },
+        Err(error) => {
+            let error = spacedeck::ops::FleetError::from(error);
+            answers::CancelledJob {
                 host: host.name.clone(),
                 job_id: id.clone(),
-                outcome: format!("{outcome:?}"),
-                stopped: cancel_stopped(outcome),
-                error: None,
-                retryable: None,
-            },
-            Err(error) => {
-                let error = spacedeck::ops::FleetError::from(error);
-                answers::CancelledJob {
-                    host: host.name.clone(),
-                    job_id: id.clone(),
-                    outcome: "failed".to_owned(),
-                    stopped: false,
-                    error: Some(error.message),
-                    retryable: Some(error.retryable),
-                }
+                outcome: "failed".to_owned(),
+                stopped: false,
+                error: Some(error.message),
+                retryable: Some(error.retryable),
             }
-        };
-        results.push(row);
+        }
     }
-    results
 }
 
 /// Where a served drain's non-fatal problems go: a failed ledger write or
@@ -3628,6 +3700,46 @@ mod coordinated_run_tests {
                 .contains("target worker.example acknowledged")
         );
         assert!(acknowledged.message.contains("reconcile before retrying"));
+    }
+
+    /// The submit failures without a dedicated arm keep the shared code: a
+    /// token another client is claiming is retryable, and one that belongs to
+    /// a different submission is the caller's to change, not a server fault.
+    #[test]
+    fn other_submit_failures_keep_their_shared_code() {
+        let pending = submit_error(schedule::SubmitError::TokenPending {
+            token: "t".to_owned(),
+        });
+        assert_eq!(pending.code, spacedeck::contract::ErrorCode::Internal);
+        assert_eq!(pending.data.as_ref().unwrap()["retryable"], true);
+
+        let conflict = submit_error(schedule::SubmitError::TokenConflict {
+            token: "t".to_owned(),
+            owner: "o".to_owned(),
+        });
+        assert_eq!(
+            conflict.code,
+            spacedeck::contract::ErrorCode::InvalidArguments
+        );
+        assert_eq!(conflict.kind, crate::state::FaceErrorKind::Refused);
+        let rpc = rmcp::ErrorData::from(conflict);
+        assert_eq!(rpc.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert!(rpc.data.unwrap().get("retryable").is_none());
+    }
+
+    /// A target that answered with a failed command is not worth a retry, and
+    /// the projection says so, as the CLI does.
+    #[test]
+    fn a_remote_failure_is_not_retryable() {
+        let error = coordinated_job_client_error(spacedeck::jobs::JobClientError::RemoteFailed {
+            operation: "log read".to_owned(),
+            host: "worker.example".to_owned(),
+            exit: 1,
+            stderr: "denied".to_owned(),
+        });
+        let data = error.data.expect("remote failure details");
+        assert_eq!(data["host"], "worker.example");
+        assert_eq!(data["retryable"], false);
     }
 }
 

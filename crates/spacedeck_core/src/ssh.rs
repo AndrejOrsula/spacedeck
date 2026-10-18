@@ -280,18 +280,21 @@ pub struct JumpSpec {
 }
 
 impl JumpSpec {
-    /// Parses `[user@]host[:port]`.
+    /// Parses `[user@]host[:port]`, or OpenSSH's URI spelling of it,
+    /// `ssh://[user@]host[:port]`.
     ///
     /// Returns `None` for the literal `none`, which is how OpenSSH cancels a
-    /// `ProxyJump` inherited from a more general block.
+    /// `ProxyJump` inherited from a more general block. Of a chained spec
+    /// this parses the first hop only; resolution marks a chain unresolved,
+    /// so a connection never takes that hop alone.
     #[must_use]
     pub fn parse(spec: &str) -> Option<Self> {
         let spec = spec.trim();
         if spec.is_empty() || spec.eq_ignore_ascii_case("none") {
             return None;
         }
-        // Only the first hop is honoured; see the note on SshTransport.
         let first = spec.split(',').next()?.trim();
+        let first = first.strip_prefix("ssh://").unwrap_or(first);
         let (user, rest) = match first.split_once('@') {
             Some((u, r)) => (Some(u.to_owned()), r),
             None => (None, first),
@@ -667,6 +670,16 @@ impl SshConfigFile {
                  use ProxyJump for this host instead",
                 command.source.path.display(),
                 command.source.line
+            ));
+        }
+        // Only one bastion hop is supported. Taking the first hop of a chain
+        // alone would reach the target by a different route than the one the
+        // configuration names, or reach it from somewhere it was not meant to
+        // be reached from.
+        if let Some(spec) = proxy_jump.as_deref().filter(|spec| spec.contains(',')) {
+            unresolved.push(format!(
+                "chained ProxyJump {spec:?} is not supported for spacedeck control traffic; \
+                 only one bastion hop"
             ));
         }
 
@@ -1770,6 +1783,18 @@ type Session = Arc<client::Handle<KeyVerifier>>;
 /// handshake instead of racing to open two.
 type SessionCell = Arc<tokio::sync::Mutex<Option<Session>>>;
 
+/// Empties `cell` only while it still holds `failed`, so a late failure cannot
+/// evict the session a concurrent retry has just put there.
+async fn clear_if_current<T>(cell: &tokio::sync::Mutex<Option<Arc<T>>>, failed: &Arc<T>) {
+    let mut guard = cell.lock().await;
+    if guard
+        .as_ref()
+        .is_some_and(|current| Arc::ptr_eq(current, failed))
+    {
+        *guard = None;
+    }
+}
+
 /// One resolved target's capability probe, shared by concurrent operations.
 ///
 /// The cell makes first contact single-flight: a fan-out that starts several
@@ -2109,6 +2134,17 @@ impl SshTransport {
                 record(&self.unreachable, &host.name, began, &failure).await;
                 Err(failure.error)
             }
+        }
+    }
+
+    /// Drops a host's pooled session if it is still `failed`.
+    async fn forget_session(&self, host: &str, failed: &Session) {
+        let cell = {
+            let map = self.sessions.lock().await;
+            map.get(host).cloned()
+        };
+        if let Some(cell) = cell {
+            clear_if_current(&cell, failed).await;
         }
     }
 
@@ -2822,7 +2858,6 @@ impl Transport for SshTransport {
             // launch, a `kill` or an rsync twice.
             match self.exec_once(host, command, stdin, None, max_bytes).await {
                 Err(TransportError::ChannelOpenFailed { .. }) => {
-                    self.forget(&host.name).await;
                     self.exec_once(host, command, stdin, None, max_bytes).await
                 }
                 other => other,
@@ -2864,7 +2899,6 @@ impl Transport for SshTransport {
                 .await
             {
                 Err(TransportError::ChannelOpenFailed { .. }) => {
-                    self.forget(&host.name).await;
                     self.exec_once(host, command, stdin, Some(&chunks), max_bytes)
                         .await
                 }
@@ -2932,12 +2966,20 @@ impl SshTransport {
     ) -> Result<ExecOutcome, TransportError> {
         let session = self.session(host).await?;
 
-        let mut channel = session.channel_open_session().await.map_err(|e| {
-            TransportError::ChannelOpenFailed {
-                host: host.name.clone(),
-                message: e.to_string(),
+        let mut channel = match session.channel_open_session().await {
+            Ok(channel) => channel,
+            Err(e) => {
+                // Drop this session so the caller's one retry reconnects, but
+                // only while the pool still holds it: concurrent failures on
+                // one stale session must not each evict the session the first
+                // retry has just reconnected.
+                self.forget_session(&host.name, &session).await;
+                return Err(TransportError::ChannelOpenFailed {
+                    host: host.name.clone(),
+                    message: e.to_string(),
+                });
             }
-        })?;
+        };
         channel
             .exec(true, command)
             .await
@@ -4221,6 +4263,24 @@ Host *
         drop(a_listener);
     }
 
+    /// A late failure on a stale session must not evict the session a
+    /// concurrent retry has already reconnected.
+    #[tokio::test]
+    async fn a_late_failure_leaves_a_reconnected_session_pooled() {
+        let stale = Arc::new(1u8);
+        let fresh = Arc::new(2u8);
+        let cell = tokio::sync::Mutex::new(Some(Arc::clone(&fresh)));
+        clear_if_current(&cell, &stale).await;
+        assert!(
+            cell.lock()
+                .await
+                .as_ref()
+                .is_some_and(|s| Arc::ptr_eq(s, &fresh))
+        );
+        clear_if_current(&cell, &fresh).await;
+        assert!(cell.lock().await.is_none());
+    }
+
     #[tokio::test]
     async fn an_unsupported_cached_decoder_is_reported_before_rendering() {
         let transport = SshTransport::new(SshConfigFile::default(), "nobody".to_owned());
@@ -4612,9 +4672,34 @@ Host *
     }
 
     #[test]
-    fn only_the_first_hop_of_a_chained_proxy_jump_is_taken() {
+    fn only_the_first_hop_of_a_chained_proxy_jump_is_parsed() {
         let spec = JumpSpec::parse("first,second,third").unwrap();
         assert_eq!(spec.host, "first");
+    }
+
+    /// A chain is refused at resolution, so no connection takes its first
+    /// hop alone and skips the rest of the route.
+    #[test]
+    fn a_chained_proxy_jump_leaves_the_alias_unresolved() {
+        let cfg = SshConfigFile::parse(
+            "Host inner\n  HostName 192.0.2.1\n  ProxyJump first,second\nHost single\n  ProxyJump first\n",
+        );
+        let error = cfg
+            .resolve_checked("inner", "me")
+            .expect_err("a chained jump is not taken one hop short")
+            .to_string();
+        assert!(error.contains("chained ProxyJump"), "{error}");
+        assert!(cfg.resolve_checked("single", "me").is_ok());
+    }
+
+    /// `ssh://` is OpenSSH's URI spelling of a hop, not a host called `ssh`.
+    #[test]
+    fn a_uri_jump_parses_as_its_host() {
+        assert_eq!(
+            JumpSpec::parse("ssh://jump@bastion.example:2200"),
+            JumpSpec::parse("jump@bastion.example:2200")
+        );
+        assert_eq!(JumpSpec::parse("ssh://bastion").unwrap().host, "bastion");
     }
 
     #[test]

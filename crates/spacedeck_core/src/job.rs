@@ -624,7 +624,7 @@ impl StateRoot {
     #[must_use]
     pub fn under(base: &str, machine_id: &str) -> Self {
         let base = base.trim_end_matches('/');
-        let machine_id = sanitise_component(machine_id);
+        let machine_id = machine_component(machine_id);
         Self {
             base: format!("{base}/{machine_id}"),
         }
@@ -735,6 +735,28 @@ impl StateRoot {
     pub fn payload_done(&self, id: &JobId) -> String {
         format!("{}/payload_done", self.job_dir(id))
     }
+}
+
+/// The state-root component for a machine id.
+///
+/// An id that is already a safe component is used as is, so every existing
+/// root keeps its path. Sanitising is lossy (`node/a` and `node?a` both
+/// become `node_a`), and two machines must never share a root, so an
+/// id that sanitising changed also carries a digest of the original.
+fn machine_component(machine_id: &str) -> String {
+    use sha2::Digest as _;
+    use std::fmt::Write as _;
+    let cleaned = sanitise_component(machine_id);
+    if cleaned == machine_id {
+        return cleaned;
+    }
+    let digest = sha2::Sha256::digest(machine_id.as_bytes());
+    let mut component = cleaned;
+    component.push('-');
+    for byte in &digest[..6] {
+        let _ = write!(component, "{byte:02x}");
+    }
+    component
 }
 
 /// Reduces a string to something safe to use as one path component.
@@ -1599,10 +1621,33 @@ mod tests {
             .strip_prefix("/home/user/.local/state/spacedeck/")
             .expect("the root keeps its prefix");
         assert!(!component.contains('/'), "{component}");
-        assert_eq!(
-            StateRoot::new("/home/a", "..").path(),
-            "/home/a/.local/state/spacedeck/unknown"
+        assert!(
+            StateRoot::new("/home/a", "..")
+                .path()
+                .starts_with("/home/a/.local/state/spacedeck/unknown-"),
+            "{}",
+            StateRoot::new("/home/a", "..").path()
         );
+    }
+
+    /// Sanitising is lossy, so two ids it would merge keep separate roots;
+    /// an id it leaves alone keeps exactly the path it always had.
+    #[test]
+    fn machine_ids_that_sanitise_alike_keep_separate_roots() {
+        let slash = StateRoot::new("/home/a", "node/a");
+        let query = StateRoot::new("/home/a", "node?a");
+        let plain = StateRoot::new("/home/a", "node_a");
+        assert_ne!(slash.path(), query.path());
+        assert_ne!(slash.path(), plain.path());
+        assert_eq!(plain.path(), "/home/a/.local/state/spacedeck/node_a");
+        assert!(
+            slash
+                .path()
+                .starts_with("/home/a/.local/state/spacedeck/node_a-"),
+            "{}",
+            slash.path()
+        );
+        assert_eq!(slash.path(), StateRoot::new("/home/a", "node/a").path());
     }
 
     #[test]

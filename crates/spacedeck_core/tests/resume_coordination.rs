@@ -539,6 +539,9 @@ fn matrix_text_on(root: &Path, name: &str, on: &str, points: &[&str]) -> String 
         .map(|point| format!("\"{point}\""))
         .collect::<Vec<_>>()
         .join(", ");
+    // The trace line is appended before the `.started` marker is touched, so
+    // a test that sees the marker can count the line: in the other order a
+    // loaded runner read the trace between the two and counted no launch.
     format!(
         r#"
 [manifest]
@@ -550,7 +553,7 @@ max_parallel = 1
 seed = [{values}]
 
 [job]
-command = ["sh", "-c", "touch \"$1/$2.started\"; printf '%s\\n' \"$2\" >> \"$1/started-lines\"; i=0; while [ ! -e \"$1/$3\" ]; do [ \"$i\" -lt 1500 ] || exit 124; i=$((i + 1)); sleep 0.02; done", "sh", "{}", "{{seed}}", "{{seed}}.release"]
+command = ["sh", "-c", "printf '%s\\n' \"$2\" >> \"$1/started-lines\"; touch \"$1/$2.started\"; i=0; while [ ! -e \"$1/$3\" ]; do [ \"$i\" -lt 1500 ] || exit 124; i=$((i + 1)); sleep 0.02; done", "sh", "{}", "{{seed}}", "{{seed}}.release"]
 tag = "seed-{{seed}}"
 "#,
         root.display()
@@ -2160,16 +2163,41 @@ impl FailCoordinatedBetaGangLaunch {
         }
         let changed = match (fault, script) {
             (1, Some(script)) if script.contains("meta.json") => {
-                let Ok(mut metadata) = serde_json::from_str::<serde_json::Value>(&outcome.stdout)
-                else {
-                    return;
-                };
-                let Some(object) = metadata.as_object_mut() else {
-                    return;
-                };
-                object.insert("run_id".to_owned(), serde_json::json!("b".repeat(64)));
-                outcome.stdout = metadata.to_string();
-                true
+                // A single read answers the JSON itself; a batch read frames
+                // each record as `record\t<id>\tpresent\t<base64>`.
+                if outcome.stdout.starts_with("meta-batch-v1\n") {
+                    let mut changed = false;
+                    outcome.stdout = outcome
+                        .stdout
+                        .lines()
+                        .map(|line| {
+                            let fields: Vec<&str> = line.split('\t').collect();
+                            if let ["record", id, "present", data] = fields[..]
+                                && let Some(mismatched) = mismatched_run_metadata(data)
+                            {
+                                changed = true;
+                                format!("record\t{id}\tpresent\t{mismatched}")
+                            } else {
+                                line.to_owned()
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                        + "\n";
+                    changed
+                } else {
+                    let Ok(mut metadata) =
+                        serde_json::from_str::<serde_json::Value>(&outcome.stdout)
+                    else {
+                        return;
+                    };
+                    let Some(object) = metadata.as_object_mut() else {
+                        return;
+                    };
+                    object.insert("run_id".to_owned(), serde_json::json!("b".repeat(64)));
+                    outcome.stdout = metadata.to_string();
+                    true
+                }
             }
             (2, Some(script)) if script.contains("poll_complete") => {
                 let alpha_id = self
@@ -2213,6 +2241,18 @@ impl FailCoordinatedBetaGangLaunch {
                 .fetch_add(1, Ordering::AcqRel);
         }
     }
+}
+
+/// One batch-framed `meta.json`, decoded, given a foreign run id, re-encoded.
+fn mismatched_run_metadata(data: &str) -> Option<String> {
+    use base64::Engine as _;
+    let engine = base64::engine::general_purpose::STANDARD;
+    let raw = engine.decode(data).ok()?;
+    let mut metadata = serde_json::from_slice::<serde_json::Value>(&raw).ok()?;
+    metadata
+        .as_object_mut()?
+        .insert("run_id".to_owned(), serde_json::json!("b".repeat(64)));
+    Some(engine.encode(metadata.to_string()))
 }
 
 fn is_managed_launch(command: &str) -> bool {

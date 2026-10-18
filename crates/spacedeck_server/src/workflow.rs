@@ -344,7 +344,8 @@ pub async fn control(
 ///
 /// # Errors
 /// Returns an MCP refusal for invalid context, stage, or private inputs;
-/// transport and target launch failures are returned as MCP internal errors.
+/// transport and target launch failures keep their typed code, and their host
+/// and retryability when the job client knows them.
 pub async fn submit(
     deck: &Spacedeck,
     args: SubmitArgs,
@@ -423,7 +424,7 @@ pub async fn submit(
         .job_client()
         .submit(&host, &request)
         .await
-        .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        .map_err(|error| ErrorData::from(crate::operations::coordinated_job_client_error(error)))?;
     deck.record(
         &AuditEntry::new(deck.face(), "workflow_submit")
             .on(&host.name)
@@ -1028,6 +1029,15 @@ mod tests {
     }
 
     fn deck(output: &str) -> (Spacedeck, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let transport = Arc::new(RecordingTransport {
+            calls: Arc::clone(&calls),
+            output: output.to_owned(),
+        });
+        (deck_over(transport), calls)
+    }
+
+    fn deck_over(transport: Arc<dyn Transport>) -> Spacedeck {
         let (config, inventory) = Inventory::from_toml(
             r#"
 [hosts.h1]
@@ -1035,11 +1045,6 @@ addr = "h1.example"
 "#,
         )
         .expect("workflow fixture inventory");
-        let calls = Arc::new(AtomicUsize::new(0));
-        let transport = Arc::new(RecordingTransport {
-            calls: Arc::clone(&calls),
-            output: output.to_owned(),
-        });
         let serial = FIXTURE_SERIAL.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "spacedeck-workflow-mcp-{}-{}",
@@ -1047,17 +1052,14 @@ addr = "h1.example"
             serial
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        (
-            Spacedeck::new_with_transport(
-                config,
-                inventory,
-                transport,
-                PlanStore::at(dir),
-                None,
-                None,
-                None,
-            ),
-            calls,
+        Spacedeck::new_with_transport(
+            config,
+            inventory,
+            transport,
+            PlanStore::at(dir),
+            None,
+            None,
+            None,
         )
     }
 
@@ -1368,6 +1370,54 @@ addr = "h1.example"
             .expect("workflow control plan");
         assert!(matches!(answer, answers::Gated::Plan(_)));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    struct Unreachable;
+
+    impl Transport for Unreachable {
+        fn exec<'a>(
+            &'a self,
+            host: &'a spacedeck::Host,
+            _command: &'a str,
+            _stdin: Option<&'a [u8]>,
+        ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+            Box::pin(async move {
+                Err(TransportError::Unreachable {
+                    host: host.name.clone(),
+                    message: "fixture offline".to_owned(),
+                })
+            })
+        }
+    }
+
+    /// A submit whose host could not be reached says which host and that a
+    /// retry may help, as the CLI does, rather than a bare internal error.
+    #[tokio::test]
+    async fn an_unreachable_submit_keeps_its_host_and_retryability() {
+        let deck = deck_over(Arc::new(Unreachable));
+        let args = |plan: Option<bool>, plan_token: Option<String>| SubmitArgs {
+            context: context("h1"),
+            stage: "bootstrap".to_owned(),
+            job_id: None,
+            argv: vec!["true".to_owned()],
+            external_work: false,
+            env: spacedeck::env::SecretEnvironment::default(),
+            plan,
+            plan_token,
+        };
+        let Json(answer) = submit(&deck, args(Some(true), None))
+            .await
+            .expect("workflow submit plan");
+        let answers::Gated::Plan(plan) = answer else {
+            panic!("plan-only submit returned an execution answer");
+        };
+        let Err(error) = submit(&deck, args(None, Some(plan.plan_token))).await else {
+            panic!("a submit to an unreachable host succeeded");
+        };
+        let data = error.data.expect("structured submit failure");
+        assert_eq!(data["code"], "unreachable", "{data}");
+        assert_eq!(data["host"], "h1", "{data}");
+        assert_eq!(data["retryable"], true, "{data}");
     }
 
     #[tokio::test]

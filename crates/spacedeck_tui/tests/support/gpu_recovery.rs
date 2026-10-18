@@ -173,7 +173,9 @@ pub fn host_detail() -> App {
             memory_used_mb: Some(4096),
             memory: None,
             utilization_pct: 0,
+            utilization_unknown: false,
             temperature_c: 40,
+            temperature_unknown: false,
             uuid: None,
         })
         .collect();

@@ -57,6 +57,48 @@ const PRIOR_OBSERVATION_ROUNDS_BEFORE_GIVING_UP: u32 = 10;
 /// Consecutive rounds on a reachable but immovable fleet before giving up.
 const BARREN_ROUNDS_BEFORE_GIVING_UP: u32 = 60;
 
+/// Polls a finished job may spend in its supervisor's epilogue before what it
+/// holds is treated as a static hold. The epilogue is a few file operations,
+/// so only a lost probe (a recycled supervisor group reads alive) gets here.
+const RELEASE_POLLS_BEFORE_HOLDING: u32 = 60;
+
+/// What a finished job still holds, as its polls show it.
+///
+/// The supervisor writes the outcome before it releases the slot lease and
+/// exits, and a coordinated run permit is released only on quiescence, so a
+/// reported exit is not yet room for the next job.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Release {
+    /// Nothing: the supervisor is gone and no run permit is held.
+    #[default]
+    Done,
+    /// About to release: the supervisor was alive, the observation was a
+    /// diagnostic, or the permit release could not be written. Polled while
+    /// queued work waits, for at most `RELEASE_POLLS_BEFORE_HOLDING` polls.
+    Watching(u32),
+    /// Still held with nothing about to release it (a permit whose member's
+    /// group outlived its supervisor, or a probe that never settled): counted
+    /// like `unkillable`, so a drain the hold blocks ends with that reason.
+    Held,
+}
+
+impl Release {
+    fn next(self, watching: bool, held: bool) -> Self {
+        match (self, watching) {
+            (Self::Held, true) => Self::Held,
+            (Self::Watching(polls), true) if polls >= RELEASE_POLLS_BEFORE_HOLDING => Self::Held,
+            (Self::Watching(polls), true) => Self::Watching(polls + 1),
+            (Self::Done, true) => Self::Watching(1),
+            (_, false) if held => Self::Held,
+            (_, false) => Self::Done,
+        }
+    }
+
+    fn is_watching(self) -> bool {
+        matches!(self, Self::Watching(_))
+    }
+}
+
 /// One host's state during a placement round.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Candidate<'a> {
@@ -80,10 +122,17 @@ impl<'a> Candidate<'a> {
     }
 
     /// The hottest GPU's temperature, when any GPU reported one.
+    ///
+    /// A card that reported none is left out rather than read as 0 C, which
+    /// made a host of such cards the coolest.
     fn gpu_temp(&self) -> Option<u32> {
-        self.sample
-            .as_ref()
-            .and_then(|s| s.gpus.iter().map(|g| g.temperature_c).max())
+        self.sample.as_ref().and_then(|s| {
+            s.gpus
+                .iter()
+                .filter(|g| !g.temperature_unknown)
+                .map(|g| g.temperature_c)
+                .max()
+        })
     }
 
     /// The one-minute load average, when the host answered.
@@ -1049,6 +1098,14 @@ pub enum SubmitError {
     /// A gang could not be admitted under the configured constraints.
     #[error("gang admission failed: {0}")]
     GangAdmission(String),
+    /// The gang fitted, but its rank reservations lost to the run's other
+    /// members: the run-wide cap filled, or a rank's winning host changed.
+    /// Nothing the caller sent is wrong, and the same call can succeed once
+    /// the run is reconciled.
+    #[error(
+        "gang admission failed: coordinated run capacity is full or a rank's winning host changed; retry after reconciliation"
+    )]
+    GangReservationRefused,
     /// The effective manifest could not be fingerprinted for token replay.
     #[error("could not fingerprint effective submission: {0}")]
     Fingerprint(String),
@@ -1764,9 +1821,7 @@ where
                     reservations.push((member_id, job_id.to_string(), assignment.host.clone()));
                 }
                 if !run_admission.reserve_gang(&reservations).await? {
-                    return Err(SubmitError::GangAdmission(
-                    "coordinated run capacity is full or a rank's winning host changed; retry after reconciliation".to_owned(),
-                ));
+                    return Err(SubmitError::GangReservationRefused);
                 }
                 let launch_options = crate::jobs::GangLaunchOptions {
                     log_cap_bytes: gang
@@ -2966,27 +3021,58 @@ async fn validate_gang_retry_metadata(
     gang_id: &str,
     peers: &[AcknowledgedGangPeer<'_>],
 ) -> Result<(), String> {
+    // One framed metadata batch per host, as the liveness check polls once per
+    // host: a packed gang otherwise paid one exec per acknowledged rank.
+    let mut by_host: BTreeMap<&str, (&Host, Vec<&AcknowledgedGangPeer<'_>>)> = BTreeMap::new();
     for peer in peers {
-        let meta = client
-            .meta(peer.host, &peer.job_id)
-            .await
-            .map_err(|error| {
-                format!(
-                    "cannot read acknowledged rank {} metadata on {:?}: {error}",
-                    peer.rank, peer.host.name
-                )
-            })?;
-        if !meta.is_supported_version()
-            || meta.job_id.as_str() != peer.job_id.as_str()
-            || meta.run_id.as_ref() != Some(run_id)
-            || meta.manifest_id.as_deref() != Some(run.manifest_id.as_str())
-            || meta.gang_id.as_deref() != Some(gang_id)
-            || meta.rank != Some(peer.rank)
-            || meta.host != peer.host.name
-        {
+        by_host
+            .entry(&peer.host.name)
+            .or_insert_with(|| (peer.host, Vec::new()))
+            .1
+            .push(peer);
+    }
+    for (host_name, (host, expected)) in by_host {
+        let ids: Vec<JobId> = expected.iter().map(|peer| peer.job_id.clone()).collect();
+        // `check` sees each judged record in `ids` order, so the number seen
+        // names the rank a read failure belongs to, and refusing a mismatch
+        // ends the walk where the per-rank loop stopped.
+        let mut seen = 0;
+        let mut mismatch = None;
+        let walked = client
+            .check_meta_records(host, &ids, |id, meta| {
+                let Some(peer) = expected.get(seen).copied() else {
+                    return Ok(());
+                };
+                seen += 1;
+                if !meta.is_supported_version()
+                    || meta.job_id.as_str() != peer.job_id.as_str()
+                    || meta.run_id.as_ref() != Some(run_id)
+                    || meta.manifest_id.as_deref() != Some(run.manifest_id.as_str())
+                    || meta.gang_id.as_deref() != Some(gang_id)
+                    || meta.rank != Some(peer.rank)
+                    || meta.host != peer.host.name
+                {
+                    mismatch = Some(peer.rank);
+                    return Err(crate::jobs::JobClientError::CorruptMetadata {
+                        id: id.to_string(),
+                        host: host_name.to_owned(),
+                        message: "does not match its saved run".to_owned(),
+                    });
+                }
+                Ok(())
+            })
+            .await;
+        if let Some(rank) = mismatch {
             return Err(format!(
-                "acknowledged rank {} metadata does not match its saved run, member, rank, or host",
-                peer.rank
+                "acknowledged rank {rank} metadata does not match its saved run, member, rank, or host"
+            ));
+        }
+        if let Err(error) = walked {
+            let rank = expected
+                .get(seen)
+                .map_or_else(String::new, |peer| format!(" {}", peer.rank));
+            return Err(format!(
+                "cannot read acknowledged rank{rank} metadata on {host_name:?}: {error}"
             ));
         }
     }
@@ -4720,6 +4806,9 @@ struct DrainState<'a> {
     in_flight: BTreeMap<JobId, JobOutcome>,
     earlier: BTreeMap<(String, JobId), EarlierJob>,
     terminal_holds: BTreeMap<JobId, JobOutcome>,
+    /// This drain's finished jobs about to release what they held; one that
+    /// stops being about to moves to `terminal_holds` (see [`Release`]).
+    quiescing: BTreeMap<(String, JobId), u32>,
     observation_hosts: Vec<Host>,
     coordinated_admission: bool,
     report_earlier: bool,
@@ -4733,18 +4822,27 @@ struct DrainState<'a> {
 struct EarlierJob {
     outcome: JobOutcome,
     liveness_uncertain: bool,
+    /// What it still holds once finished; see [`Release`].
+    release: Release,
 }
 
 impl EarlierJob {
     fn holds_capacity(&self) -> bool {
-        self.outcome.status.holds_slots() || self.liveness_uncertain
+        self.outcome.status.holds_slots()
+            || self.liveness_uncertain
+            || self.release != Release::Done
     }
 
     fn needs_observation(&self) -> bool {
-        self.holds_capacity() && (self.liveness_uncertain || !self.outcome.status.is_terminal())
+        self.liveness_uncertain
+            || (self.outcome.status.holds_slots() && !self.outcome.status.is_terminal())
     }
 
-    fn update_observation(&mut self, observation: Option<(JobStatus, bool)>) -> EarlierUpdate {
+    fn update_observation(
+        &mut self,
+        observation: Option<(JobStatus, bool)>,
+        (watching, held): (bool, bool),
+    ) -> EarlierUpdate {
         let Some((status, liveness_uncertain)) = observation else {
             return EarlierUpdate {
                 released: false,
@@ -4756,6 +4854,12 @@ impl EarlierJob {
             self.outcome.status = status;
         }
         self.liveness_uncertain = liveness_uncertain;
+        // A slot-holding terminal status (`unkillable`) is a static hold.
+        self.release = if self.outcome.status.is_terminal() && !self.outcome.status.holds_slots() {
+            self.release.next(watching, held)
+        } else {
+            Release::Done
+        };
         EarlierUpdate {
             released: had_capacity && !self.holds_capacity(),
             unavailable: liveness_uncertain,
@@ -4810,6 +4914,7 @@ fn resumption_prior_jobs(
                     .liveness_errors
                     .contains_key(&(host.clone(), meta.job_id.clone()))
                     || unreleased.contains(meta.job_id.as_str()),
+                release: Release::Done,
             }
         })
         .collect()
@@ -4834,6 +4939,7 @@ impl DrainState<'_> {
     fn capacity_used(&self) -> usize {
         self.in_flight.len()
             + self.terminal_holds.len()
+            + self.quiescing.len()
             + self
                 .earlier
                 .values()
@@ -4842,16 +4948,25 @@ impl DrainState<'_> {
     }
 
     fn has_earlier_observation_work(&self) -> bool {
-        (self.coordinated_admission || !self.queue.is_empty())
-            && self.earlier.values().any(EarlierJob::needs_observation)
+        ((self.coordinated_admission || !self.queue.is_empty())
+            && self.earlier.values().any(EarlierJob::needs_observation))
+            || self.awaits_release()
+    }
+
+    /// A finished job is watched to quiescence only while queued work waits
+    /// on it: with nothing left to admit, the next drain or prune releases
+    /// its permit, and a drain that stayed would outlive every job it placed.
+    fn awaits_release(&self) -> bool {
+        !self.queue.is_empty()
+            && (!self.quiescing.is_empty()
+                || self.earlier.values().any(|job| job.release.is_watching()))
     }
 
     fn has_static_capacity_hold(&self) -> bool {
         !self.terminal_holds.is_empty()
-            || self
-                .earlier
-                .values()
-                .any(|job| job.holds_capacity() && !job.needs_observation())
+            || self.earlier.values().any(|job| {
+                job.holds_capacity() && !job.needs_observation() && !job.release.is_watching()
+            })
     }
 }
 
@@ -4887,6 +5002,11 @@ trait MatrixAdmission: Send {
         _observation: &'a crate::job::JobObservation,
     ) -> Pin<Box<dyn Future<Output = Result<(), JobClientError>> + Send + 'a>> {
         Box::pin(async { Ok(()) })
+    }
+
+    /// Whether this job's run permit still counts against the run's cap.
+    fn holds_permit(&self, _job_id: &str) -> bool {
+        false
     }
 }
 
@@ -5249,6 +5369,12 @@ impl RunMatrixAdmission<'_, '_, '_> {
 }
 
 impl MatrixAdmission for RunMatrixAdmission<'_, '_, '_> {
+    fn holds_permit(&self, job_id: &str) -> bool {
+        self.record.permits.iter().any(|permit| {
+            permit.job_id == job_id && permit.state != crate::run::RunPermitState::Released
+        })
+    }
+
     fn pinned_host(&self, member_id: &str) -> Option<String> {
         self.record
             .permits
@@ -5727,6 +5853,7 @@ async fn drain_with_clock_and_submission_id(
         in_flight: BTreeMap::new(),
         earlier,
         terminal_holds: BTreeMap::new(),
+        quiescing: BTreeMap::new(),
         observation_hosts: observation_hosts.to_vec(),
         coordinated_admission: admission.is_some(),
         report_earlier,
@@ -6124,6 +6251,7 @@ async fn place_round(
                         EarlierJob {
                             outcome,
                             liveness_uncertain: false,
+                            release: Release::Done,
                         },
                     );
                 }
@@ -6189,8 +6317,17 @@ async fn observe_round(
             .insert(outcome.id.clone());
     }
     if watch_earlier {
+        let permits = state.awaits_release();
         for ((host, id), earlier) in &state.earlier {
-            if earlier.needs_observation() {
+            if earlier.needs_observation() || (permits && earlier.release.is_watching()) {
+                ids_by_host
+                    .entry(host.clone())
+                    .or_default()
+                    .insert(id.clone());
+            }
+        }
+        if permits {
+            for (host, id) in state.quiescing.keys() {
                 ids_by_host
                     .entry(host.clone())
                     .or_default()
@@ -6237,23 +6374,62 @@ async fn observe_round(
                     .get(&observation.id)
                     .is_some_and(|outcome| outcome.host == host.name);
             let prior = state.earlier.contains_key(&key);
-            if !own && !prior {
+            let held = state.quiescing.contains_key(&key);
+            if !own && !prior && !held {
                 continue;
             }
             seen.insert(observation.id.clone());
+            let mut release_failed = false;
             if let Some(driver) = admission.as_deref_mut()
                 && let Err(error) = driver
                     .observed(&host.name, &poll.boot_id, observation)
                     .await
             {
                 unavailable = true;
+                release_failed = true;
                 let _ = error;
+            }
+            // Read after `observed`, which releases the permit on quiescence.
+            // The group is not consulted: after `killed` the supervisor
+            // releases the slot lease even if a member outlives the kill.
+            let release_evidence = (
+                observation.liveness_error.is_some()
+                    || observation.supervisor_alive
+                    || release_failed,
+                admission
+                    .as_deref()
+                    .is_some_and(|driver| driver.holds_permit(observation.id.as_str())),
+            );
+            if held && let Some(polls) = state.quiescing.get(&key).copied() {
+                let (watching, permit) = release_evidence;
+                match Release::Watching(polls).next(watching, permit) {
+                    Release::Watching(polls) => {
+                        state.quiescing.insert(key.clone(), polls);
+                    }
+                    Release::Held => {
+                        state.quiescing.remove(&key);
+                        if let Some(done) = state
+                            .report
+                            .finished
+                            .iter()
+                            .find(|outcome| outcome.id == observation.id)
+                        {
+                            state
+                                .terminal_holds
+                                .insert(observation.id.clone(), done.clone());
+                        }
+                    }
+                    Release::Done => {
+                        state.quiescing.remove(&key);
+                        finished += 1;
+                    }
+                }
             }
             if observation.liveness_error.is_some() {
                 unavailable = true;
                 if prior && let Some(earlier) = state.earlier.get_mut(&key) {
                     let status = observation.reconcile(&poll.boot_id);
-                    let update = earlier.update_observation(Some((status, true)));
+                    let update = earlier.update_observation(Some((status, true)), release_evidence);
                     unavailable |= update.unavailable;
                 }
                 // A diagnostic cannot replace the last attributable status or
@@ -6263,7 +6439,8 @@ async fn observe_round(
             }
             let status = observation.reconcile(&poll.boot_id);
             if prior && let Some(earlier) = state.earlier.get_mut(&key) {
-                let update = earlier.update_observation(Some((status.clone(), false)));
+                let update =
+                    earlier.update_observation(Some((status.clone(), false)), release_evidence);
                 // A failed reclaim is reported, never fatal and never dropped:
                 // the host keeps those slots until a later reclaim succeeds.
                 if status == JobStatus::Lost
@@ -6293,6 +6470,19 @@ async fn observe_round(
                         state
                             .terminal_holds
                             .insert(observation.id.clone(), done.clone());
+                    } else {
+                        let (watching, permit) = release_evidence;
+                        match Release::Done.next(watching, permit) {
+                            Release::Watching(polls) => {
+                                state.quiescing.insert(key.clone(), polls);
+                            }
+                            Release::Held => {
+                                state
+                                    .terminal_holds
+                                    .insert(observation.id.clone(), done.clone());
+                            }
+                            Release::Done => {}
+                        }
                     }
                     observer.finished(&done);
                     state.report.finished.push(done);
@@ -6363,13 +6553,15 @@ async fn read_capacity<'a>(client: &JobClient<'_>, hosts: &'a [Host]) -> Vec<Can
             // Only for hosts that asked. The default stays soft, and a host
             // that did not opt in is scheduled on its leases as before, so this
             // costs one extra round trip per opted-in host per round and none
-            // elsewhere.
-            if host.strict_gpu
-                && free > 0
-                && let Ok(foreign) = client.foreign_gpu_groups(host).await
-                && foreign > 0
-            {
-                free = 0;
+            // elsewhere. A probe that could not answer is not an idle card: the
+            // host sits this round out, as an unreachable one does, instead of
+            // receiving the work the opt-in exists to keep off it.
+            if host.strict_gpu && free > 0 {
+                match client.foreign_gpu_groups(host).await {
+                    Ok(0) => {}
+                    Ok(_) => free = 0,
+                    Err(_) => return None,
+                }
             }
             Some(free)
         });
@@ -6511,6 +6703,7 @@ mod tests {
                 placed_at_unix_ms: 1,
             },
             liveness_uncertain,
+            release: Release::Done,
         }
     }
 
@@ -6535,16 +6728,91 @@ mod tests {
     }
 
     #[test]
+    fn a_terminal_job_holds_capacity_until_it_releases_what_it_held() {
+        // Exit code seen while the supervisor and the run permit remain.
+        let mut quiescing = earlier_job(JobStatus::Running, false);
+        let exited =
+            quiescing.update_observation(Some((JobStatus::Exited(0), false)), (true, true));
+        assert!(!exited.released, "an exit code is not quiescence");
+        assert!(!exited.unavailable);
+        assert!(quiescing.holds_capacity());
+        assert!(!quiescing.needs_observation());
+        assert_eq!(quiescing.release, Release::Watching(1));
+
+        let queued = job(1, &[]);
+        let mut state = DrainState {
+            queue: std::collections::VecDeque::from([&queued]),
+            in_flight: BTreeMap::new(),
+            earlier: BTreeMap::from([(
+                ("prior".to_owned(), quiescing.outcome.id.clone()),
+                quiescing.clone(),
+            )]),
+            terminal_holds: BTreeMap::new(),
+            quiescing: BTreeMap::new(),
+            observation_hosts: Vec::new(),
+            coordinated_admission: true,
+            report_earlier: false,
+            unavailable_observation_rounds: 0,
+            cursor: 0,
+            placements: 0,
+            report: DrainReport::default(),
+        };
+        assert_eq!(state.capacity_used(), 1);
+        assert!(state.has_earlier_observation_work());
+        assert!(!state.has_static_capacity_hold());
+        // Nothing queued waits on the release, so the drain does not stay.
+        state.queue.clear();
+        assert!(!state.has_earlier_observation_work());
+
+        let released =
+            quiescing.update_observation(Some((JobStatus::Exited(0), false)), (false, false));
+        assert!(released.released);
+        assert!(!quiescing.holds_capacity());
+
+        // A permit outliving the supervisor (a killed member's group that
+        // survived the kill) is a static hold: counted, not waited on.
+        let mut lingering = earlier_job(JobStatus::Running, false);
+        lingering.update_observation(Some((JobStatus::Killed, false)), (false, true));
+        assert_eq!(lingering.release, Release::Held);
+        assert!(lingering.holds_capacity());
+        state.earlier = BTreeMap::from([(
+            ("prior".to_owned(), lingering.outcome.id.clone()),
+            lingering,
+        )]);
+        state.queue.push_back(&queued);
+        assert!(!state.has_earlier_observation_work());
+        assert!(state.has_static_capacity_hold());
+
+        // A supervisor probe that never settles is watched for a bounded time.
+        let mut watching = Release::Done;
+        for _ in 0..RELEASE_POLLS_BEFORE_HOLDING {
+            watching = watching.next(true, false);
+            assert!(watching.is_watching());
+        }
+        assert_eq!(watching.next(true, false), Release::Held);
+        assert_eq!(Release::Held.next(true, false), Release::Held);
+        assert_eq!(Release::Held.next(false, false), Release::Done);
+
+        // `unkillable` stays the static hold that ends a drain with a reason.
+        let mut unkillable = earlier_job(JobStatus::Running, false);
+        unkillable.update_observation(Some((JobStatus::Unkillable, false)), (true, true));
+        assert_eq!(unkillable.release, Release::Done);
+        assert!(unkillable.holds_capacity());
+        assert!(!unkillable.needs_observation());
+    }
+
+    #[test]
     fn unavailable_prior_observation_retains_capacity_and_diagnostic_terminal_does_not_release() {
         let mut running = earlier_job(JobStatus::Running, false);
-        let missing = running.update_observation(None);
+        let missing = running.update_observation(None, (false, false));
         assert!(missing.unavailable);
         assert!(!missing.released);
         assert!(running.holds_capacity());
         assert!(running.needs_observation());
 
         let mut terminal = earlier_job(JobStatus::Running, false);
-        let diagnostic_terminal = terminal.update_observation(Some((JobStatus::Exited(0), true)));
+        let diagnostic_terminal =
+            terminal.update_observation(Some((JobStatus::Exited(0), true)), (false, false));
         assert!(diagnostic_terminal.unavailable);
         assert!(!diagnostic_terminal.released);
         assert!(terminal.holds_capacity());
@@ -6555,7 +6823,8 @@ mod tests {
         assert!(diagnostic_report.finished.is_empty());
         assert_eq!(diagnostic_report.running[0].status, JobStatus::Running);
 
-        let safe_terminal = terminal.update_observation(Some((JobStatus::Exited(0), false)));
+        let safe_terminal =
+            terminal.update_observation(Some((JobStatus::Exited(0), false)), (false, false));
         assert!(!safe_terminal.unavailable);
         assert!(safe_terminal.released);
         assert!(!terminal.holds_capacity());
@@ -6563,7 +6832,7 @@ mod tests {
 
         let mut unkillable = earlier_job(JobStatus::Running, false);
         let unkillable_terminal =
-            unkillable.update_observation(Some((JobStatus::Unkillable, false)));
+            unkillable.update_observation(Some((JobStatus::Unkillable, false)), (false, false));
         assert!(!unkillable_terminal.unavailable);
         assert!(!unkillable_terminal.released);
         assert!(unkillable.holds_capacity());
@@ -6619,6 +6888,7 @@ mod tests {
                 placed_at_unix_ms: 0,
             },
             liveness_uncertain: true,
+            release: Release::Done,
         };
         let manifest = Manifest::from_toml(
             "[manifest]\nname = \"initial-terminal\"\non = \"@all\"\n\
@@ -6667,6 +6937,7 @@ mod tests {
             in_flight,
             earlier: BTreeMap::from([(earlier_key, earlier)]),
             terminal_holds: BTreeMap::from([(own_terminal.id.clone(), own_terminal)]),
+            quiescing: BTreeMap::new(),
             observation_hosts: Vec::new(),
             coordinated_admission: false,
             report_earlier: false,
@@ -6779,7 +7050,9 @@ mod tests {
                 memory_used_mb: None,
                 memory: None,
                 utilization_pct: 0,
+                utilization_unknown: false,
                 temperature_c: temp,
+                temperature_unknown: false,
                 uuid: None,
             });
         }
@@ -6854,6 +7127,43 @@ mod tests {
             .name,
             "c"
         );
+    }
+
+    /// A card that reports `[N/A]` for its temperature used to read 0 C, so a
+    /// host of such cards was always the coolest.
+    #[test]
+    fn a_card_without_a_temperature_is_never_the_coolest() {
+        let parsed = crate::telemetry::HostSample::parse(
+            &host("a", &["gpu"], 2),
+            "gpu=0, NVIDIA A100, 81920, 1024, 3, [N/A], GPU-a\ngpu_procs=0\n",
+        );
+        assert!(parsed.gpus[0].temperature_unknown, "{parsed:?}");
+        let unreported = host("a", &["gpu"], 2);
+        let warm = host("b", &["gpu"], 2);
+        let mut blind = sampled(&unreported, 2, 0.5, None);
+        blind.sample = Some(parsed);
+        let candidates = vec![blind, sampled(&warm, 2, 0.5, Some(60))];
+        let mut cursor = 0;
+        assert_eq!(
+            choose(
+                &job(1, &[]),
+                &candidates,
+                &mut cursor,
+                Some(Prefer::Coolest)
+            )
+            .unwrap()
+            .name,
+            "b"
+        );
+        // The flag is additive: a sample serialised without it reads as known.
+        let mut json =
+            serde_json::to_value(&candidates[1].sample.as_ref().unwrap().gpus[0]).unwrap();
+        assert!(json.get("temperature_unknown").is_none());
+        json.as_object_mut().unwrap().remove("temperature_unknown");
+        let decoded: crate::telemetry::GpuSample = serde_json::from_value(json).unwrap();
+        assert!(!decoded.temperature_unknown);
+        let point = crate::ring::Point::of(candidates[0].sample.as_ref().unwrap(), 1);
+        assert!(point.gpus[0].temp_unknown);
     }
 
     #[test]
@@ -7638,6 +7948,86 @@ seed = ["only"]
         );
     }
 
+    /// A local target whose GPU probe answers as configured, without running
+    /// the machine's real `nvidia-smi`.
+    struct GpuProbe {
+        inner: crate::transport::LocalTransport,
+        fails: bool,
+    }
+
+    impl crate::transport::Transport for GpuProbe {
+        fn exec<'a>(
+            &'a self,
+            host: &'a Host,
+            command: &'a str,
+            stdin: Option<&'a [u8]>,
+        ) -> crate::transport::BoxFuture<
+            'a,
+            Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
+        > {
+            Box::pin(async move {
+                use base64::Engine as _;
+
+                let probe = command
+                    .split_whitespace()
+                    .find_map(|word| word.strip_prefix("SPACEDECK_SCRIPT_B64="))
+                    .and_then(|encoded| {
+                        base64::engine::general_purpose::STANDARD
+                            .decode(encoded)
+                            .ok()
+                    })
+                    .is_some_and(|script| {
+                        String::from_utf8_lossy(&script).contains("--query-compute-apps")
+                    });
+                if !probe {
+                    return self.inner.exec(host, command, stdin).await;
+                }
+                Ok(crate::transport::ExecOutcome {
+                    exit: Some(if self.fails { 3 } else { 0 }),
+                    stderr: if self.fails {
+                        "nvidia-smi could not list GPU compute processes".to_owned()
+                    } else {
+                        String::new()
+                    },
+                    ..crate::transport::ExecOutcome::default()
+                })
+            })
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_strict_gpu_host_whose_probe_fails_is_not_a_candidate() {
+        // An inconclusive foreign-GPU probe used to leave the lease-based free
+        // count in place, so the host that opted into protection received work
+        // exactly when it could not be checked.
+        let root = std::env::temp_dir().join(format!(
+            "spacedeck-strict-gpu-probe-{}-{}",
+            std::process::id(),
+            JobId::mint().as_str()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let mut target = host("strict", &[], 1);
+        target.state_root = Some(root.to_string_lossy().into_owned());
+        target.strict_gpu = true;
+        let hosts = [target];
+
+        for (fails, expected) in [(true, None), (false, Some(1))] {
+            let transport = GpuProbe {
+                inner: crate::transport::LocalTransport::new(),
+                fails,
+            };
+            let client = JobClient::new(&transport);
+            let candidates = read_capacity(&client, &hosts).await;
+            assert_eq!(
+                candidates.first().map(|candidate| candidate.free),
+                expected,
+                "fails={fails}"
+            );
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[cfg(target_os = "linux")]
     #[allow(
         clippy::too_many_lines,
@@ -7971,6 +8361,7 @@ command = ["sh", "-c", "if [ \"{seed}\" = own ]; then : > __OWN_STARTED__; while
                 placed_at_unix_ms: 0,
             },
             liveness_uncertain: false,
+            release: Release::Done,
         };
         let queued = job(1, &[]);
         let mut state = DrainState {
@@ -7978,6 +8369,7 @@ command = ["sh", "-c", "if [ \"{seed}\" = own ]; then : > __OWN_STARTED__; while
             in_flight: BTreeMap::from([(owned_id, owned)]),
             earlier: BTreeMap::from([((target.name.clone(), earlier_id), earlier)]),
             terminal_holds: BTreeMap::new(),
+            quiescing: BTreeMap::new(),
             observation_hosts: vec![target],
             coordinated_admission: false,
             report_earlier: false,

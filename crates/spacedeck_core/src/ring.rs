@@ -37,10 +37,16 @@ pub const MAX_SAMPLED_BY_BYTES: usize = 32;
 pub struct GpuPoint {
     /// Index as the driver reports it.
     pub index: u32,
-    /// Utilisation percentage.
+    /// Utilisation percentage; zero when [`Self::util_unknown`].
     pub util: u32,
-    /// Temperature in degrees Celsius.
+    /// Temperature in degrees Celsius; zero when [`Self::temp_unknown`].
     pub temp: u32,
+    /// Whether the driver reported no utilisation figure (a MIG card).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub util_unknown: bool,
+    /// Whether the driver reported no temperature figure.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub temp_unknown: bool,
 }
 
 /// One host at one moment, as much as the ring keeps of it.
@@ -65,6 +71,13 @@ pub struct Point {
     /// GPU compute processes, spacedeck's or not.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub gpu_procs: usize,
+    /// Whether the compute-process query failed, so `gpu_procs` is zero for
+    /// want of an answer rather than because the cards were idle.
+    ///
+    /// Additive and optional: rows written before it, and rows whose query
+    /// answered, omit it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub gpu_procs_unknown: bool,
     /// The client that wrote this point, when a newer writer supplied one.
     ///
     /// Old rows omit the field and therefore have unknown provenance.
@@ -91,6 +104,11 @@ fn is_zero(n: &usize) -> bool {
     *n == 0
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 impl Point {
     /// Reduces a sample to a point, stamped `at`.
     #[must_use]
@@ -107,9 +125,12 @@ impl Point {
                     index: g.index,
                     util: g.utilization_pct,
                     temp: g.temperature_c,
+                    util_unknown: g.utilization_unknown,
+                    temp_unknown: g.temperature_unknown,
                 })
                 .collect(),
             gpu_procs: sample.gpu_processes,
+            gpu_procs_unknown: sample.gpu_processes_error.is_some(),
             sampled_by: None,
             processes: (sample.gpu_processes > 0 || !sample.processes.is_empty()).then(|| {
                 sample
@@ -122,10 +143,16 @@ impl Point {
         }
     }
 
-    /// The busiest GPU's utilisation, when there is one.
+    /// The busiest GPU's utilisation among the cards that report one, when
+    /// there is one. A card whose utilisation is unknown is left out rather
+    /// than read as 0 %.
     #[must_use]
     pub fn gpu_util(&self) -> Option<u64> {
-        self.gpus.iter().map(|g| u64::from(g.util)).max()
+        self.gpus
+            .iter()
+            .filter(|g| !g.util_unknown)
+            .map(|g| u64::from(g.util))
+            .max()
     }
 
     /// The figure a fleet table's trend column shows: the busiest GPU's
@@ -134,8 +161,13 @@ impl Point {
     #[must_use]
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     pub fn activity(&self) -> Option<u64> {
-        self.gpu_util()
-            .or_else(|| self.load.map(|l| (l.max(0.0) * 100.0).round() as u64))
+        if self.gpus.is_empty() {
+            self.load.map(|l| (l.max(0.0) * 100.0).round() as u64)
+        } else {
+            // A GPU host whose cards all withhold utilisation draws a gap, not
+            // its load on a GPU scale.
+            self.gpu_util()
+        }
     }
 }
 
@@ -220,19 +252,23 @@ pub struct IdleGpu {
 /// A GPU absent from any sample — a card that appeared mid-window, a host
 /// that was down for part of it — is judged on the samples that saw it; the
 /// count says how many. No sample at all means no verdict, and an empty list.
+/// A GPU whose utilisation went unreported in any sample is not idle: its zero
+/// is a placeholder, not a measurement.
 #[must_use]
 pub fn idle_gpus(points: &[Point], threshold: u32) -> Vec<IdleGpu> {
-    let mut seen: std::collections::BTreeMap<u32, (usize, u32)> = std::collections::BTreeMap::new();
+    let mut seen: std::collections::BTreeMap<u32, (usize, u32, bool)> =
+        std::collections::BTreeMap::new();
     for point in points.iter().filter(|p| p.reachable) {
         for gpu in &point.gpus {
-            let entry = seen.entry(gpu.index).or_insert((0, 0));
+            let entry = seen.entry(gpu.index).or_insert((0, 0, false));
             entry.0 += 1;
             entry.1 = entry.1.max(gpu.util);
+            entry.2 |= gpu.util_unknown;
         }
     }
     seen.into_iter()
-        .filter(|(_, (_, max_util))| *max_util <= threshold)
-        .map(|(index, (samples, max_util))| IdleGpu {
+        .filter(|(_, (_, max_util, unknown))| !unknown && *max_util <= threshold)
+        .map(|(index, (samples, max_util, _))| IdleGpu {
             index,
             samples,
             max_util,
@@ -297,6 +333,8 @@ pub struct SweepSummary {
     /// GPUs across the reachable hosts.
     pub gpus: usize,
     /// GPUs carrying at least one compute process, or over 5% utilised.
+    /// A host whose process query failed counts every card busy, as
+    /// `HostSample::looks_free` counts it not free.
     pub gpus_busy: usize,
 }
 
@@ -310,10 +348,16 @@ impl SweepSummary {
             .iter()
             .filter(|s| s.reachable)
             .map(|s| {
-                if s.gpu_processes > 0 {
+                if s.gpu_processes_error.is_some() {
+                    s.gpus.len()
+                } else if s.gpu_processes > 0 {
                     s.gpus.len().min(s.gpu_processes)
                 } else {
-                    s.gpus.iter().filter(|g| g.utilization_pct > 5).count()
+                    // A card that withholds its utilisation is not shown idle.
+                    s.gpus
+                        .iter()
+                        .filter(|g| g.utilization_unknown || g.utilization_pct > 5)
+                        .count()
                 }
             })
             .sum();
@@ -420,7 +464,13 @@ pub fn idle_over_result(
     for host in hosts {
         let read = ring.read_report(host)?;
         report.skipped += read.skipped;
-        let points: Vec<Point> = read.points.into_iter().filter(|p| p.at >= floor).collect();
+        // A point dated after `now` (a clock stepped back) is not inside the
+        // window that ends now, however recent its stamp claims to be.
+        let points: Vec<Point> = read
+            .points
+            .into_iter()
+            .filter(|p| (floor..=now_unix_ms).contains(&p.at))
+            .collect();
         report.hosts.push(IdleHost {
             host: host.clone(),
             samples: points.iter().filter(|p| p.reachable).count(),
@@ -1252,13 +1302,14 @@ impl Ring {
         Ok(diagnostics)
     }
 
-    /// The points for `host` no older than `window_ms` before `now`.
+    /// The points for `host` no older than `window_ms` before `now`, and none
+    /// dated after it.
     #[must_use]
     pub fn since(&self, host: &str, now: u64, window_ms: u64) -> Vec<Point> {
         let floor = now.saturating_sub(window_ms);
         self.read(host)
             .into_iter()
-            .filter(|p| p.at >= floor)
+            .filter(|p| (floor..=now).contains(&p.at))
             .collect()
     }
 
@@ -1630,7 +1681,9 @@ mod tests {
             memory_used_mb: None,
             memory: None,
             utilization_pct: util,
+            utilization_unknown: false,
             temperature_c: 40,
+            temperature_unknown: false,
             uuid: None,
         }
     }
@@ -1727,6 +1780,74 @@ mod tests {
         assert_eq!(summary.glyphs(), "▲2 ▼1 ●1");
         let quiet = SweepSummary::of(&samples[1..2], 5);
         assert_eq!(quiet.glyphs(), "▲1");
+    }
+
+    /// History keeps an unanswered process query apart from an idle card;
+    /// a row whose query answered is written exactly as before.
+    #[test]
+    fn a_point_records_an_unanswered_process_query() {
+        let mut unknown = sample("queue1", true, 0.1, vec![gpu(0, 0)]);
+        unknown.gpu_processes_error = Some("no answer".to_owned());
+        let point = Point::of(&unknown, 5);
+        assert!(point.gpu_procs_unknown);
+        let row = serde_json::to_string(&point).unwrap();
+        assert!(row.contains("\"gpu_procs_unknown\":true"), "{row}");
+        let back: Point = serde_json::from_str(&row).unwrap();
+        assert_eq!(back, point);
+
+        let answered = Point::of(&sample("queue1", true, 0.1, vec![gpu(0, 0)]), 5);
+        assert!(!answered.gpu_procs_unknown);
+        let row = serde_json::to_string(&answered).unwrap();
+        assert!(!row.contains("gpu_procs_unknown"), "{row}");
+    }
+
+    /// A card whose processes could not be listed is not counted idle on the
+    /// strength of low utilisation.
+    #[test]
+    fn a_failed_process_query_counts_its_cards_busy() {
+        let mut unknown = sample("queue1", true, 0.1, vec![gpu(0, 0), gpu(1, 3)]);
+        unknown.gpu_processes = 0;
+        unknown.gpu_processes_error = Some("no answer".to_owned());
+        let summary = SweepSummary::of(&[unknown], 5);
+        assert_eq!((summary.gpus, summary.gpus_busy), (2, 2));
+    }
+
+    /// A card that withholds its utilisation is neither idle nor at 0 %.
+    #[test]
+    fn a_card_without_utilisation_is_busy_and_draws_no_zero() {
+        let mut mig = gpu(0, 0);
+        mig.utilization_unknown = true;
+        let host = sample("queue1", true, 0.5, vec![mig.clone()]);
+        assert_eq!(
+            SweepSummary::of(std::slice::from_ref(&host), 5).gpus_busy,
+            1
+        );
+        let point = Point::of(&host, 5);
+        assert_eq!(point.gpu_util(), None);
+        assert_eq!(point.activity(), None, "a GPU host fell back to its load");
+        let mixed = Point::of(&sample("queue1", true, 0.5, vec![mig, gpu(1, 30)]), 5);
+        assert_eq!(mixed.gpu_util(), Some(30));
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn a_point_stamped_after_now_is_not_evidence_of_the_window() {
+        // A clock stepped back leaves points dated after the present. They are
+        // not inside the window ending now, and counting them kept an idle
+        // reading eligible until the clock caught up with it.
+        let dir =
+            std::env::temp_dir().join(format!("spacedeck-ring-future-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ring = Ring::at(&dir, 16);
+        ring.record_at(&sample("queue1", true, 0.1, vec![gpu(0, 0)]), 10_000)
+            .unwrap();
+        let report = idle_over_result(&ring, &["queue1".to_owned()], 100, 5, 1_000).unwrap();
+        assert_eq!(report.hosts[0].samples, 0, "{report:?}");
+        assert!(report.hosts[0].idle.is_empty(), "{report:?}");
+        assert!(ring.since("queue1", 1_000, 100).is_empty());
+        let at_now = idle_over_result(&ring, &["queue1".to_owned()], 100, 5, 10_000).unwrap();
+        assert_eq!(at_now.hosts[0].samples, 1, "{at_now:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(feature = "system")]

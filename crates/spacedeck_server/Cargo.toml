@@ -31,6 +31,7 @@ http = [
     "dep:tower",
     "dep:tower-http",
     "dep:rustix",
+    "dep:sha2",
 ]
 # MCP over streamable HTTP at `/mcp`, so a remote agent gets the same tool
 # catalog a local one gets over stdio.
@@ -49,6 +50,9 @@ rmcp = { workspace = true, optional = true, features = ["server", "transport-io"
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# Bearer tokens are compared as digests, so the comparison takes the same time
+# whatever the offered token's length.
+sha2 = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio.workspace = true
 tower = { workspace = true, optional = true }

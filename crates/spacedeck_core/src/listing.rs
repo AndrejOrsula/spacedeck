@@ -51,6 +51,40 @@ pub struct JobRecord {
     pub liveness_error: Option<String>,
 }
 
+impl JobRecord {
+    /// The row as `jobs --json` and `GET /api/v1/jobs` both send it.
+    ///
+    /// One builder for both faces: the HTTP route used to build its own and
+    /// had dropped `run_id_error`, which the CLI row carried. This shape is a
+    /// wire contract (the status as its display word, the optional
+    /// diagnostics omitted when absent), not the serde form of the struct.
+    #[must_use]
+    pub fn to_json(&self) -> serde_json::Value {
+        let mut body = serde_json::json!({
+            "job_id": self.job_id,
+            "host": self.host,
+            "tag": self.tag,
+            "manifest_id": self.manifest_id,
+            "gang_id": self.gang_id,
+            "status": self.status.to_string(),
+        });
+        // Liveness uncertainty is evidence about this row, not a host-wide
+        // failure. Keep it additive and omit it for old/healthy observations
+        // so readers that compare the historical shape still see the same
+        // object.
+        if let Some(error) = self.liveness_error.as_deref() {
+            body["liveness_error"] = serde_json::json!(error);
+        }
+        if let Some(run_id) = self.run_id.as_ref() {
+            body["run_id"] = serde_json::json!(run_id.as_str());
+        }
+        if let Some(error) = self.run_id_error.as_deref() {
+            body["run_id_error"] = serde_json::json!(error);
+        }
+        body
+    }
+}
+
 /// What one listing found.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct JobListing {

@@ -362,6 +362,21 @@ fn expand_range_item(item: &str, original: &str) -> Result<Vec<String>, HostSetE
     Ok((lo..=hi).map(|n| format!("{n:0width$}")).collect())
 }
 
+/// Refuses a host the inventory does not define, suggesting the nearest name.
+fn check_known<C: HostCatalog + ?Sized>(host: &str, catalog: &C) -> Result<(), HostSetError> {
+    if catalog.is_known(host) {
+        return Ok(());
+    }
+    let names = catalog.host_names();
+    let hint = did_you_mean(host, names.iter().map(String::as_str))
+        .map(|name| format!(" (did you mean {name:?}?)"))
+        .unwrap_or_default();
+    Err(HostSetError::UnknownHost {
+        host: host.to_owned(),
+        hint,
+    })
+}
+
 /// A resolved, ordered, de-duplicated set of host names.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HostSet {
@@ -379,9 +394,9 @@ impl HostSet {
     /// # Errors
     ///
     /// Returns [`HostSetError::UnknownGroup`] for an undefined `@group`,
-    /// [`HostSetError::UnknownHost`] when a resolved host is outside the
-    /// inventory and `allowlist` is [`Allowlist::Enforced`], plus any error
-    /// from [`expand_rangeset`].
+    /// [`HostSetError::UnknownHost`] when a resolved or excluded host is
+    /// outside the inventory and `allowlist` is [`Allowlist::Enforced`], plus
+    /// any error from [`expand_rangeset`].
     pub fn resolve<C: HostCatalog + ?Sized>(
         expr: &str,
         catalog: &C,
@@ -410,6 +425,14 @@ impl HostSet {
                     }
                 }
                 Op::Difference => {
+                    // A mistyped exclusion removes nothing, which leaves a
+                    // wider target set than the user asked for. Under the
+                    // allowlist it is refused like a mistyped target.
+                    if allowlist == Allowlist::Enforced {
+                        for host in &resolved {
+                            check_known(host, catalog)?;
+                        }
+                    }
                     let drop: HashSet<String> = resolved.into_iter().collect();
                     hosts.retain(|h| !drop.contains(h));
                     seen.retain(|h| !drop.contains(h));
@@ -419,16 +442,7 @@ impl HostSet {
 
         if allowlist == Allowlist::Enforced {
             for host in &hosts {
-                if !catalog.is_known(host) {
-                    let names = catalog.host_names();
-                    let hint = did_you_mean(host, names.iter().map(String::as_str))
-                        .map(|name| format!(" (did you mean {name:?}?)"))
-                        .unwrap_or_default();
-                    return Err(HostSetError::UnknownHost {
-                        host: host.clone(),
-                        hint,
-                    });
-                }
+                check_known(host, catalog)?;
             }
         }
 
@@ -583,6 +597,23 @@ impl IntoIterator for HostSet {
 enum Op {
     Union,
     Difference,
+}
+
+/// Whether `name`, written after `@` or `%`, reaches the resolver as exactly
+/// one term: no `,` or `!` outside brackets, and no bracket left open to
+/// swallow the terms after it.
+#[must_use]
+pub fn is_one_term(name: &str) -> bool {
+    let mut depth = 0usize;
+    for ch in name.chars() {
+        match ch {
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            ',' | '!' if depth == 0 => return false,
+            _ => {}
+        }
+    }
+    depth == 0
 }
 
 /// Splits an expression into `(operator, term)` pairs, left to right.
@@ -1028,6 +1059,24 @@ mod tests {
     #[test]
     fn an_exclusion_subtracts_from_what_came_before() {
         assert_eq!(resolve("@queues!queue2"), ["queue1", "queue3"]);
+    }
+
+    #[test]
+    fn a_mistyped_exclusion_is_refused_rather_than_ignored() {
+        // `@queues!sprak2` used to resolve to all three queues: the typo
+        // removed nothing, and the command reached the host it meant to spare.
+        assert!(matches!(
+            HostSet::resolve("@queues!sprak2", &FakeCatalog, Allowlist::Enforced),
+            Err(HostSetError::UnknownHost { host, .. })
+                if host == "sprak2"
+        ));
+        // Without the allowlist an ad-hoc name is allowed on either side.
+        assert_eq!(
+            HostSet::resolve("@queues!sprak2", &FakeCatalog, Allowlist::Bypassed)
+                .unwrap()
+                .into_hosts(),
+            ["queue1", "queue2", "queue3"]
+        );
     }
 
     #[test]

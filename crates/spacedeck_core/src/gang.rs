@@ -1999,6 +1999,53 @@ env = { TOKEN = "{super-secret-placeholder}" }
     }
 
     #[test]
+    fn a_template_only_a_rank_override_uses_is_checked_at_validation() {
+        for (command, needle) in [
+            (
+                r#"["python", "learner.py", "{bind_port}"]"#,
+                "needs worker_port_base",
+            ),
+            (r#"["python", "learner.py", "{nope}"]"#, "rank.0.command[2]"),
+            ("[]", "empty"),
+        ] {
+            let text = ACTOR_LEARNER.replace(r#"["python", "learner.py"]"#, command);
+            assert_ne!(text, ACTOR_LEARNER);
+            let message = Manifest::from_toml(&text)
+                .unwrap()
+                .validate()
+                .unwrap_err()
+                .to_string();
+            assert!(message.contains(needle), "{command}: {message}");
+        }
+        let env = format!("{ACTOR_LEARNER}\n[rank.0.env]\nSEED = \"{{nope}}\"\n");
+        assert!(Manifest::from_toml(&env).unwrap().validate().is_err());
+        Manifest::from_toml(ACTOR_LEARNER)
+            .unwrap()
+            .validate()
+            .unwrap();
+    }
+
+    #[test]
+    fn bind_port_without_a_worker_port_base_is_refused_when_validated() {
+        let text = ACTOR_LEARNER.replace(
+            r#""--rank", "{rank}"]"#,
+            r#""--rank", "{rank}", "--port", "{bind_port}"]"#,
+        );
+        assert_ne!(text, ACTOR_LEARNER);
+        let message = Manifest::from_toml(&text)
+            .unwrap()
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("needs worker_port_base"), "{message}");
+        let based = text.replace(
+            "coord_port = 5555",
+            "coord_port = 5555\nworker_port_base = 5600",
+        );
+        Manifest::from_toml(&based).unwrap().validate().unwrap();
+    }
+
+    #[test]
     fn packed_peers_are_distinguishable_when_workers_have_their_own_ports() {
         // Under `pack` every rank shares a host, so a peer list built from the
         // coordinator's port alone is the same address repeated — a peer list

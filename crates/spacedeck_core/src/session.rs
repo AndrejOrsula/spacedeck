@@ -287,17 +287,24 @@ pub fn list_script() -> String {
         "    SD_N=$(printf '%s\\n' \"$SD_S\" | sed 's/ \\[Created .*//')"
     );
     let _ = writeln!(s, "    [ -n \"$SD_N\" ] || continue");
-    // `wc -l` rather than `grep -c`, which exits non-zero on a count of zero —
-    // the ordinary answer here, and one `set -e` would turn into a dead script.
+    // Only an answer is a count: a zellij that lacks or refuses the action
+    // prints nothing, and counting that as zero clients overrode the
+    // listing's own attachment signal. `wc -l` rather than `grep -c`, which
+    // exits non-zero on a count of zero — the ordinary answer here, and one
+    // `set -e` would turn into a dead script.
     let _ = writeln!(
         s,
-        "    SD_C=$(zellij --session=\"$SD_N\" action list-clients 2>/dev/null \
-         | tail -n +2 | wc -l)"
+        "    if SD_CL=$(zellij --session=\"$SD_N\" action list-clients 2>/dev/null); then"
     );
     let _ = writeln!(
         s,
-        "    printf 'zellij-clients\\t%s\\t%s\\n' \"$SD_C\" \"$SD_N\""
+        "      SD_C=$(printf '%s\\n' \"$SD_CL\" | tail -n +2 | wc -l)"
     );
+    let _ = writeln!(
+        s,
+        "      printf 'zellij-clients\\t%s\\t%s\\n' \"$SD_C\" \"$SD_N\""
+    );
+    let _ = writeln!(s, "    fi");
     let _ = writeln!(s, "  done");
     let _ = writeln!(s, "fi");
     s
@@ -1062,6 +1069,45 @@ mod tests {
         let stdout = "now\t100\nzellij\there [Created 5s ago] (current)\n";
         let sessions = parse_list(stdout, 0);
         assert!(sessions[0].attached);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_client_query_keeps_what_the_zellij_listing_said() {
+        // A zellij without `action list-clients`, or one that refused it,
+        // printed nothing; `wc -l` still counted that as zero clients, which
+        // overrode the listing's `(current)` and reported the session detached.
+        let bin = std::env::temp_dir().join(format!(
+            "spacedeck-zellij-clients-fail-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&bin).unwrap();
+        crate::test_exec::install_executable(bin.join("tmux"), "#!/bin/sh\nexit 0\n");
+        crate::test_exec::install_executable(
+            bin.join("zellij"),
+            "#!/bin/sh\n\
+             if [ \"$1\" = list-sessions ]; then\n\
+               printf '%s\\n' 'here [Created 5s ago] (current)'\n\
+               exit 0\n\
+             fi\n\
+             exit 1\n",
+        );
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let out = std::process::Command::new("sh")
+            .args(["-c", &list_script()])
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(&bin).unwrap();
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(out.status.success(), "listing: {stdout:?}");
+        let sessions = parse_list(&stdout, 0);
+        assert_eq!(sessions.len(), 1, "listing: {stdout:?}");
+        assert!(sessions[0].attached, "listing: {stdout:?}");
     }
 
     #[test]

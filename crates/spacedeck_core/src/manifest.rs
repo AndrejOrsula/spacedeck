@@ -17,9 +17,11 @@
 //!
 //! **No logic in manifests.** Substitution is the whole language: no
 //! conditionals, no arithmetic, no nesting. Anything more belongs in the script
-//! the manifest invokes. That restraint is what makes a manifest safe to render
-//! from an untrusted axis value, and what makes `--plan` output exhaustive
-//! rather than indicative.
+//! the manifest invokes. That restraint, with the argv form, is what makes a
+//! manifest safe to render from an untrusted axis value, and what makes
+//! `--plan` output exhaustive rather than indicative. The string form
+//! substitutes values into shell text verbatim, so a value there is shell
+//! syntax; quoting it is the manifest author's job.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
@@ -438,7 +440,7 @@ pub struct PlannedJob {
 }
 
 /// A job with every template resolved: what actually gets launched.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RenderedJob {
     /// Working directory, if the manifest set one.
     pub cwd: Option<String>,
@@ -448,6 +450,18 @@ pub struct RenderedJob {
     pub env: BTreeMap<String, String>,
     /// The resolved job label.
     pub tag: Option<String>,
+}
+
+/// Prints the environment's names only; launch keeps its values private.
+impl fmt::Debug for RenderedJob {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RenderedJob")
+            .field("cwd", &self.cwd)
+            .field("command", &self.command)
+            .field("env", &self.env.keys().collect::<Vec<_>>())
+            .field("tag", &self.tag)
+            .finish()
+    }
 }
 
 /// A resolved command.
@@ -690,7 +704,10 @@ impl Manifest {
             }
         }
 
-        for name in self.job.env.keys() {
+        // Rank overrides merge into the base job, so their names reach the
+        // same `export` and must pass the same check before admission.
+        let rank_env = self.rank.values().flat_map(|spec| spec.env.keys());
+        for name in self.job.env.keys().chain(rank_env) {
             if !is_portable_env_name(name) {
                 return Err(ManifestError::InvalidEnvName { name: name.clone() });
             }
@@ -724,7 +741,51 @@ impl Manifest {
                 check_private_template(value, &format!("env.{key}"), &vocabulary)?;
             }
         }
+        self.validate_rank_templates(&vocabulary, validate_private_fields)
+    }
 
+    /// Checks the templates `[rank.*]` overrides carry.
+    ///
+    /// An override merges into the base job and renders with the same
+    /// variables, so a variable only a rank uses must fail here, before any
+    /// claim, rather than at launch.
+    fn validate_rank_templates(
+        &self,
+        vocabulary: &BTreeSet<String>,
+        validate_private_fields: bool,
+    ) -> Result<(), ManifestError> {
+        let name = &self.manifest.name;
+        for (key, spec) in &self.rank {
+            let context = |field: &str| format!("rank.{key}.{field}");
+            if let Some(tag) = &spec.tag {
+                if references(tag, "tag") {
+                    return Err(ManifestError::SelfReferentialTag { name: name.clone() });
+                }
+                check_template(tag, &context("tag"), &self.tag_vocabulary())?;
+            }
+            match &spec.command {
+                Some(Command::Argv(argv)) if argv.is_empty() => {
+                    return Err(ManifestError::EmptyCommand { name: name.clone() });
+                }
+                Some(Command::Argv(argv)) => {
+                    for (i, element) in argv.iter().enumerate() {
+                        check_template(element, &context(&format!("command[{i}]")), vocabulary)?;
+                    }
+                }
+                Some(Command::Shell(text)) => {
+                    check_template(text, &context("command"), vocabulary)?;
+                }
+                None => {}
+            }
+            if validate_private_fields {
+                if let Some(cwd) = &spec.cwd {
+                    check_template(cwd, &context("cwd"), vocabulary)?;
+                }
+                for (env_key, value) in &spec.env {
+                    check_private_template(value, &context(&format!("env.{env_key}")), vocabulary)?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -737,6 +798,11 @@ impl Manifest {
         // than the less useful "unknown variable".
         if self.manifest.kind == ManifestKind::Gang {
             set.extend(GANG_VARS.iter().map(|s| (*s).to_owned()));
+            // Launch supplies `{bind_port}` only from `worker_port_base`;
+            // accepting it without one deferred the refusal to launch.
+            if self.manifest.worker_port_base.is_none() {
+                set.remove("bind_port");
+            }
         }
         set
     }
@@ -1053,7 +1119,12 @@ fn check_template_with_redaction(
         },
     })?;
     if let Some(variable) = unknown {
-        let available = if GANG_VARS.contains(&variable.as_str()) {
+        let available = if variable == "bind_port" && vocabulary.contains("rank") {
+            format!(
+                "{} (note: {{bind_port}} needs worker_port_base)",
+                joined(vocabulary)
+            )
+        } else if GANG_VARS.contains(&variable.as_str()) {
             format!(
                 "{} (note: {{{variable}}} is a gang variable and needs kind = \"gang\")",
                 joined(vocabulary)
@@ -1610,6 +1681,31 @@ tag = "x-{tag}"
         let err = Manifest::from_toml(text).unwrap().validate().unwrap_err();
         assert!(
             matches!(err, ManifestError::SelfReferentialTag { .. }),
+            "{err}"
+        );
+    }
+
+    /// A rank override's environment reaches the same `export` as the base
+    /// job's, so a name the base job could not carry is refused for a rank
+    /// too, before any rank is placed.
+    #[test]
+    fn an_unexportable_rank_env_name_is_refused_at_validation() {
+        let text = r#"
+[manifest]
+name = "rl"
+kind = "gang"
+on = "edge"
+workers = 2
+coord_port = 5555
+[job]
+command = ["run"]
+env = { GOOD = "1" }
+[rank.1]
+env = { "BAD-NAME" = "1" }
+"#;
+        let err = Manifest::from_toml(text).unwrap().validate().unwrap_err();
+        assert!(
+            matches!(&err, ManifestError::InvalidEnvName { name } if name == "BAD-NAME"),
             "{err}"
         );
     }

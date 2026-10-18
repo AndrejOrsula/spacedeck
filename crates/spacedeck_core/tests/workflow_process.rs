@@ -16,12 +16,16 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new() -> Self {
+        // Tests run on parallel threads, and two can read the same clock
+        // value: the counter keeps their roots apart.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let path = std::env::temp_dir().join(format!(
-            "spacedeck-workflow-rust-{}-{nonce}",
+            "spacedeck-workflow-rust-{}-{nonce}-{sequence}",
             std::process::id()
         ));
         std::fs::DirBuilder::new()

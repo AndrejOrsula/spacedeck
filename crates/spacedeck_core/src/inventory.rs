@@ -34,6 +34,9 @@ pub struct Config {
     /// Named groups, each a list of host names or rangeset patterns.
     ///
     /// `all` is reserved: `@all` always means every host in the inventory.
+    /// A name must be selectable as `@name`: it cannot be empty, begin or end
+    /// with whitespace, contain `,` or `!` outside brackets, or leave a
+    /// bracket open.
     #[serde(default)]
     pub groups: BTreeMap<String, Vec<String>>,
     /// Named sync profiles, keyed by profile name.
@@ -323,8 +326,9 @@ pub struct Defaults {
     /// a placement preference's sample — appends one point per host, and the
     /// ring keeps the last this many. There is no daemon, so the window is
     /// as dense as those calls make it; `gpus --idle` says how many samples
-    /// it judged from. The default holds a day of five-minute samples. Zero
-    /// keeps nothing.
+    /// it judged from. The default of 288 spans a day only at one probe per
+    /// host every five minutes; frequent probing, such as an open cockpit,
+    /// spans far less. Zero keeps nothing.
     #[serde(default = "default_ring_samples")]
     pub ring_samples: u32,
     /// Environment variable names lifted from the client environment into job
@@ -500,6 +504,11 @@ pub struct HostSpec {
     #[serde(default)]
     pub peer_addr: Option<String>,
     /// Free-form labels, selectable as `%tag` and constrainable as `require`.
+    ///
+    /// A tag cannot be empty, begin or end with whitespace, contain `,` or `!`
+    /// outside brackets, or leave a bracket open: the host-set grammar splits
+    /// or trims there, so `tags = ["gpu,arm"]` could never be selected as one
+    /// tag and `%gpu,arm` would quietly mean two.
     #[serde(default)]
     pub tags: Vec<String>,
     /// Number of GPUs, used to derive the default slot count.
@@ -508,7 +517,8 @@ pub struct HostSpec {
     /// Schedulable capacity. Defaults to the GPU count where GPUs exist, else 1.
     #[serde(default)]
     pub slots: Option<u32>,
-    /// Refuse a slot when a foreign GPU process is present, rather than warning.
+    /// Refuse a slot when a foreign GPU process is present, rather than warning,
+    /// and while the GPU probe cannot tell.
     #[serde(default)]
     pub strict_gpu: bool,
     /// PATH for payloads, which run under `sh` and so source no rc file.
@@ -702,6 +712,29 @@ pub enum InventoryError {
         /// How many hosts it names.
         count: usize,
     },
+    /// A tag or group name the host-set grammar cannot select as one term.
+    #[error(
+        "{kind} {name:?} cannot be selected in a host set: a {kind} cannot be empty, begin or \
+         end with whitespace, contain ',' or '!' outside brackets, or leave a bracket open"
+    )]
+    UnselectableName {
+        /// `tag` or `group`.
+        kind: &'static str,
+        /// The name as configured.
+        name: String,
+    },
+    /// A host name the host-set grammar cannot select as itself.
+    #[error(
+        "[hosts.{pattern:?}] names host {name:?}, which a host set cannot select: a host name \
+         cannot be empty, begin or end with whitespace, begin with '@' or '%', or contain ',' \
+         or '!'"
+    )]
+    UnselectableHost {
+        /// The `[hosts.*]` key.
+        pattern: String,
+        /// The expanded host name.
+        name: String,
+    },
     /// An `addr` or `peer_addr` that an SSH client would read as an option.
     ///
     /// `addr = "-oProxyCommand=…"` is a host that runs a command on the
@@ -789,8 +822,10 @@ impl Inventory {
         let mut index: HashMap<String, usize> = HashMap::new();
         let mut origin: HashMap<String, String> = HashMap::new();
 
+        validate_tags(config)?;
         for (pattern, spec) in &config.hosts {
             let names = expand_rangeset(pattern)?;
+            validate_host_names(pattern, &names)?;
             if spec.local && spec.addr.is_some() {
                 return Err(InventoryError::LocalWithAddress {
                     pattern: pattern.clone(),
@@ -816,22 +851,7 @@ impl Inventory {
                     .collect(),
                 None => vec![None; names.len()],
             };
-            // At load, so that `config check` says it and every face inherits
-            // the refusal — the addresses reach `ssh` and `rsync` argv, where a
-            // leading dash is an option and not a host.
-            for (field, value) in addrs
-                .iter()
-                .map(|a| ("addr", a))
-                .chain(peers.iter().flatten().map(|p| ("peer_addr", p)))
-            {
-                if value.starts_with('-') {
-                    return Err(InventoryError::OptionLikeAddress {
-                        pattern: pattern.clone(),
-                        field,
-                        value: value.clone(),
-                    });
-                }
-            }
+            refuse_option_like_addresses(pattern, &addrs, &peers)?;
 
             for ((name, addr), peer) in names.into_iter().zip(addrs).zip(peers) {
                 if let Some(first) = origin.get(&name) {
@@ -918,6 +938,12 @@ impl Inventory {
                     name: group.clone(),
                 });
             }
+            if !selectable_name(group) {
+                return Err(InventoryError::UnselectableName {
+                    kind: "group",
+                    name: group.clone(),
+                });
+            }
             for member in members {
                 for host in expand_rangeset(member)? {
                     if !self.index.contains_key(&host) {
@@ -947,6 +973,68 @@ impl Inventory {
     /// The defined group names.
     pub fn group_names(&self) -> impl Iterator<Item = &str> {
         self.groups.keys().map(String::as_str)
+    }
+}
+
+/// Whether `@name` or `%name` reaches `name` as one host-set term.
+///
+/// The host-set parser trims each term and splits on `,` and `!` outside
+/// brackets.
+fn selectable_name(name: &str) -> bool {
+    !name.is_empty() && name.trim() == name && crate::hostset::is_one_term(name)
+}
+
+/// At load, so that `config check` says it and every face inherits the
+/// refusal — the addresses reach `ssh` and `rsync` argv, where a leading dash
+/// is an option and not a host.
+fn refuse_option_like_addresses(
+    pattern: &str,
+    addrs: &[String],
+    peers: &[Option<String>],
+) -> Result<(), InventoryError> {
+    for (field, value) in addrs
+        .iter()
+        .map(|a| ("addr", a))
+        .chain(peers.iter().flatten().map(|p| ("peer_addr", p)))
+    {
+        if value.starts_with('-') {
+            return Err(InventoryError::OptionLikeAddress {
+                pattern: pattern.to_owned(),
+                field,
+                value: value.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// A bare term is a host pattern unless it starts with `@` or `%`, so a host
+/// named `foo!bar` would select `foo` minus `bar`.
+fn validate_host_names(pattern: &str, names: &[String]) -> Result<(), InventoryError> {
+    match names
+        .iter()
+        .find(|name| !selectable_name(name) || name.starts_with(['@', '%']))
+    {
+        Some(name) => Err(InventoryError::UnselectableHost {
+            pattern: pattern.to_owned(),
+            name: name.clone(),
+        }),
+        None => Ok(()),
+    }
+}
+
+fn validate_tags(config: &Config) -> Result<(), InventoryError> {
+    match config
+        .hosts
+        .values()
+        .flat_map(|spec| &spec.tags)
+        .find(|tag| !selectable_name(tag))
+    {
+        Some(tag) => Err(InventoryError::UnselectableName {
+            kind: "tag",
+            name: tag.clone(),
+        }),
+        None => Ok(()),
     }
 }
 
@@ -1672,6 +1760,72 @@ addr = "queue1"
         let inv = sample();
         let set = HostSet::resolve("@queues!queue2,edge", &inv, Allowlist::Enforced).unwrap();
         assert_eq!(set.hosts(), ["queue1", "queue3", "edge"]);
+    }
+
+    #[test]
+    fn a_tag_or_group_the_host_set_grammar_would_split_is_refused() {
+        for (text, kind, name) in [
+            ("[hosts.a]\ntags = [\"gpu,arm\"]\n", "tag", "gpu,arm"),
+            ("[hosts.a]\ntags = [\"not!this\"]\n", "tag", "not!this"),
+            ("[hosts.a]\ntags = [\"\"]\n", "tag", ""),
+            ("[hosts.a]\ntags = [\" gpu\"]\n", "tag", " gpu"),
+            ("[hosts.a]\n[groups]\n\"g[1\" = [\"a\"]\n", "group", "g[1"),
+            ("[hosts.a]\n[groups]\n\"x,y\" = [\"a\"]\n", "group", "x,y"),
+        ] {
+            assert!(
+                matches!(
+                    Inventory::from_toml(text),
+                    Err(InventoryError::UnselectableName { kind: k, name: ref n })
+                        if k == kind && n == name
+                ),
+                "{text}: {:?}",
+                Inventory::from_toml(text).map(|_| ())
+            );
+        }
+        Inventory::from_toml(
+            "[hosts.a]\ntags = [\"gpu-arm\", \"x86_64\", \"r[1,2]\"]\n[groups]\nqueues = [\"a\"]\n\"g[1]\" = [\"a\"]\n",
+        )
+        .unwrap();
+        // Brackets that close stay one term, so these remain selectable.
+        let (_, inventory) = Inventory::from_toml(
+            "[hosts.a]\ntags = [\"r[1,2]\"]\n[hosts.b]\n[groups]\n\"g[1]\" = [\"a\"]\n",
+        )
+        .unwrap();
+        for expression in ["%r[1,2]", "@g[1]", "%r[1,2],@g[1]"] {
+            let set = HostSet::resolve(expression, &inventory, Allowlist::Enforced).unwrap();
+            assert_eq!(set.hosts(), ["a"], "{expression}");
+        }
+    }
+
+    #[test]
+    fn a_host_name_the_host_set_grammar_would_not_select_is_refused() {
+        for (text, name) in [
+            ("[hosts.\"foo!bar\"]\n", "foo!bar"),
+            ("[hosts.\"foo,bar\"]\n", "foo,bar"),
+            ("[hosts.\"n[1-2]!x\"]\n", "n1!x"),
+            ("[hosts.\"\"]\n", ""),
+            ("[hosts.\" a\"]\n", " a"),
+            ("[hosts.\"@a\"]\n", "@a"),
+            ("[hosts.\"%a\"]\n", "%a"),
+        ] {
+            assert!(
+                matches!(
+                    Inventory::from_toml(text),
+                    Err(InventoryError::UnselectableHost { name: ref n, .. }) if n == name
+                ),
+                "{text}: {:?}",
+                Inventory::from_toml(text).map(|_| ())
+            );
+        }
+        // Each expanded name is one term, so a bracketed pattern stays valid.
+        let (_, inventory) =
+            Inventory::from_toml("[hosts.\"n[1,2]\"]\n[hosts.\"a.b-c_d\"]\n").unwrap();
+        for (expression, hosts) in [("n1,a.b-c_d", ["a.b-c_d", "n1"]), ("n[1-2]", ["n1", "n2"])] {
+            let set = HostSet::resolve(expression, &inventory, Allowlist::Enforced).unwrap();
+            let mut selected = set.hosts().to_vec();
+            selected.sort();
+            assert_eq!(selected, hosts, "{expression}");
+        }
     }
 
     #[test]

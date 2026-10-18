@@ -497,7 +497,8 @@ impl From<&crate::schedule::SubmitError> for ErrorCode {
             E::RunProgressUnknown { .. }
             | E::TokenExecutionUnknown { .. }
             | E::PreLaunchHook { .. }
-            | E::TokenPending { .. } => Self::Internal,
+            | E::TokenPending { .. }
+            | E::GangReservationRefused => Self::Internal,
             E::TokenConflict { .. } | E::GangAdmission(_) => Self::InvalidArguments,
             E::Fingerprint(_) => Self::InvalidManifest,
             E::ManifestStore { source, .. } | E::ManifestStoreIndeterminate { source, .. } => {
@@ -519,7 +520,10 @@ impl From<&crate::jobs::JobClientError> for ErrorCode {
                 Self::from(source.as_ref())
             }
             E::NoSuchJob { .. } => Self::NotFound,
-            E::LogFollowZeroBytes => Self::InvalidArguments,
+            E::Launch(crate::launch::LaunchError::Metadata { .. }) => Self::Internal,
+            // Every launch refusal but metadata serialisation is about the
+            // command or environment the caller sent, and nothing was started.
+            E::LogFollowZeroBytes | E::Launch(_) => Self::InvalidArguments,
             _ => Self::Internal,
         }
     }
@@ -687,8 +691,8 @@ pub enum StreamEvent {
     Sample {
         /// Schema identifier.
         schema: String,
-        /// The measurement.
-        sample: crate::telemetry::HostSample,
+        /// The measurement, boxed so a sample does not size every event.
+        sample: Box<crate::telemetry::HostSample>,
     },
     /// The final object of every stream.
     Summary {
@@ -764,7 +768,7 @@ impl StreamEvent {
     pub fn sample(sample: crate::telemetry::HostSample) -> Self {
         Self::Sample {
             schema: SCHEMA.to_owned(),
-            sample,
+            sample: Box::new(sample),
         }
     }
 
@@ -1420,6 +1424,29 @@ mod tests {
         };
 
         assert_eq!(ErrorCode::from(&error), ErrorCode::Unreachable);
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn a_launch_the_caller_shaped_wrong_is_invalid_arguments() {
+        use crate::jobs::JobClientError as E;
+        use crate::launch::LaunchError as L;
+
+        for refusal in [L::ContainsNul, L::EmptyCommand] {
+            assert_eq!(
+                ErrorCode::from(&E::Launch(refusal)),
+                ErrorCode::InvalidArguments
+            );
+        }
+        let metadata = E::Launch(L::Metadata {
+            message: "x".to_owned(),
+        });
+        assert_eq!(ErrorCode::from(&metadata), ErrorCode::Internal);
+        // A gang that fitted but lost its reservations is not the caller's.
+        assert_eq!(
+            ErrorCode::from(&crate::schedule::SubmitError::GangReservationRefused),
+            ErrorCode::Internal
+        );
     }
 
     #[cfg(feature = "system")]

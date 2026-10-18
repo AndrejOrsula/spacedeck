@@ -122,9 +122,12 @@ pub fn is_private(addr: &SocketAddr) -> bool {
     }
 }
 
-/// Compares two secrets without leaking their common prefix through timing.
+/// Compares two secrets without leaking their common prefix or the expected
+/// secret's length through timing.
 #[must_use]
 pub fn secrets_match(offered: &str, expected: &str) -> bool {
+    use sha2::Digest as _;
+
     // An empty expectation is not a secret and cannot be matched. `serve`
     // refuses to start without a token, but `router` is public so a test — or
     // any other consumer of this crate — can build the API without one, and
@@ -134,14 +137,18 @@ pub fn secrets_match(offered: &str, expected: &str) -> bool {
     if expected.is_empty() {
         return false;
     }
-    if offered.len() != expected.len() {
-        return false;
-    }
+    // Compare digests, never the secrets themselves. An early return on a
+    // length mismatch let a caller find the operator-chosen token's length by
+    // timing. The digests are always 32 bytes; hashing costs time in each
+    // input's own length, the offered one the caller's and the expected one
+    // the same on every request, so no choice of input reveals it.
+    let offered = sha2::Sha256::digest(offered.as_bytes());
+    let expected = sha2::Sha256::digest(expected.as_bytes());
     // Fold every byte into one accumulator, so the loop runs the same number of
     // times whatever the input. An early `return false` on the first mismatch
     // turns the token into something guessable one byte at a time.
     let mut difference = 0u8;
-    for (a, b) in offered.bytes().zip(expected.bytes()) {
+    for (a, b) in offered.iter().zip(expected.iter()) {
         difference |= a ^ b;
     }
     difference == 0
@@ -1701,31 +1708,13 @@ async fn jobs(
     )
     .await;
     let unreachable = listing.unreachable;
+    // The CLI's row, so the two faces cannot drift again: this route once
+    // omitted the label and manifest that `HttpOps` reads (leaving the
+    // browser's Jobs columns empty), and later `run_id_error`.
     let rows: Vec<serde_json::Value> = listing
         .rows
         .iter()
-        .map(|row| {
-            let mut body = json!({
-                "job_id": row.job_id,
-                "host": row.host,
-                "status": row.status.to_string(),
-                // The label and the manifest, which `HttpOps` has always read
-                // from this response and which this response never sent — so
-                // the Jobs view showed them in the terminal build and left the
-                // columns empty in the browser. The poll carries both, so they
-                // cost nothing to include.
-                "tag": row.tag,
-                "manifest_id": row.manifest_id,
-                "gang_id": row.gang_id,
-            });
-            if let Some(error) = &row.liveness_error {
-                body["liveness_error"] = json!(error);
-            }
-            if let Some(run_id) = &row.run_id {
-                body["run_id"] = json!(run_id.as_str());
-            }
-            body
-        })
+        .map(spacedeck::listing::JobRecord::to_json)
         .collect();
     let body = json!({
         "schema": spacedeck::contract::SCHEMA,
@@ -1841,10 +1830,13 @@ async fn logs(
                 "host": host.name,
                 "text": slice.text(),
                 "next_offset": slice.next_offset,
+                "size": slice.size,
                 "generation": slice.generation,
             }))
             .into_response(),
-            Err(error) => FaceError::internal(error.to_string()).into_response(),
+            // Typed, like the lookup above: a read that timed out is a 503
+            // with its host and retryability, not a bare 500.
+            Err(error) => crate::operations::coordinated_job_client_error(error).into_response(),
         };
     }
     FaceError::coded(
@@ -3805,6 +3797,8 @@ mod tests {
         assert!(secrets_match("hunter2", "hunter2"));
         assert!(!secrets_match("hunter3", "hunter2"));
         assert!(!secrets_match("hunter", "hunter2"));
+        assert!(!secrets_match("hunter22", "hunter2"));
+        assert!(!secrets_match("hunter2\0", "hunter2"));
         assert!(!secrets_match("", "hunter2"));
         assert!(!secrets_match("hunter2", ""));
         // Not a match, and this is the whole of `router` takes a token by

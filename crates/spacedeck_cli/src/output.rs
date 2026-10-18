@@ -1645,12 +1645,29 @@ fn gpu_row(s: &HostSample, gpu: &GpuSample) -> String {
         gpu.index,
         truncate(&gpu.name, 26),
         gpu_memory_cell(gpu),
-        gpu.utilization_pct,
-        gpu.temperature_c,
+        if gpu.utilization_unknown {
+            "?".to_owned()
+        } else {
+            gpu.utilization_pct.to_string()
+        },
+        if gpu.temperature_unknown {
+            "?".to_owned()
+        } else {
+            gpu.temperature_c.to_string()
+        },
         capacity_slot_label(s),
         recovery_state_label(s),
-        s.gpu_processes
+        gpu_process_count(s)
     )
+}
+
+/// The compute-process count, or `?` when the host could not say.
+fn gpu_process_count(s: &HostSample) -> String {
+    if s.gpu_processes_error.is_some() {
+        "?".to_owned()
+    } else {
+        s.gpu_processes.to_string()
+    }
 }
 
 /// One host's row, in either view.
@@ -1692,14 +1709,16 @@ pub fn print_row(s: &HostSample, view: View) {
     let disk = s
         .disk_available_kb
         .map_or_else(|| "-".to_owned(), human_kib);
-    let gpu = if s.gpus.is_empty() {
+    let gpu = if s.gpus.is_empty() && s.gpu_processes_error.is_some() {
+        "? proc".to_owned()
+    } else if s.gpus.is_empty() {
         "-".to_owned()
     } else {
         format!(
             "{}x {} ({} proc)",
             s.gpus.len(),
             truncate(&s.gpus[0].name, 20),
-            s.gpu_processes
+            gpu_process_count(s)
         )
     };
     let age = if s.age_ms > 0 {
@@ -2101,6 +2120,17 @@ mod tests {
         assert!(!gb10_row.contains("[N/A]"), "{gb10_row}");
         let gb10_json = serde_json::to_value(&gb10).unwrap();
         assert_eq!(gb10_json["gpus"][0]["memory"], "unsupported");
+    }
+
+    #[test]
+    fn an_unreported_gpu_figure_prints_a_question_mark_not_zero() {
+        let blind = gpu_fixture("0, NVIDIA A100, 81920, 1024, [N/A], [N/A]");
+        let row = super::gpu_row(&blind, &blind.gpus[0]);
+        assert!(row.contains("    ?%    ?C"), "{row}");
+        let json = serde_json::to_value(&blind).unwrap();
+        assert_eq!(json["gpus"][0]["temperature_unknown"], true);
+        let known = gpu_fixture("0, NVIDIA RTX, 24564, 7242, 38, 52");
+        assert!(super::gpu_row(&known, &known.gpus[0]).contains("   38%   52C"));
     }
 
     #[test]

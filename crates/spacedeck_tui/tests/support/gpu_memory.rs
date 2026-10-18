@@ -25,7 +25,9 @@ fn card(
         memory_used_mb: used,
         memory,
         utilization_pct: index,
+        utilization_unknown: false,
         temperature_c: 40 + index,
+        temperature_unknown: false,
         uuid: None,
     }
 }

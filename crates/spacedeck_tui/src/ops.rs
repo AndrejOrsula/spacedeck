@@ -923,9 +923,9 @@ pub struct SyncResult {
 pub struct SyncSummary {
     /// Hosts attempted.
     pub total: usize,
-    /// Successful transfers.
+    /// Successful transfers, and sources missing while another host had one.
     pub ok: usize,
-    /// Failed transfers.
+    /// Transfers that count against the sync, as every face scores them.
     pub failed: usize,
 }
 
@@ -3264,10 +3264,17 @@ mod native {
                     truncated: outcome.truncated,
                 })
                 .collect();
-            let ok = results.iter().filter(|result| result.ok).count();
+            // A source missing on some hosts but not all is an idle host, as
+            // the CLI and the served faces count it.
+            let every_absent = spacedeck::sync::every_source_absent(&outcomes);
+            let failed = outcomes
+                .iter()
+                .filter(|outcome| outcome.fails_fan_out(every_absent))
+                .count();
+            let ok = outcomes.len() - failed;
             Ok(Gated::Completed(Synced {
                 schema: "spacedeck/v1".to_owned(),
-                ok: ok == results.len(),
+                ok: failed == 0,
                 profile: request.profile.clone(),
                 direction: prepared.profile.direction.to_string(),
                 hosts: prepared.names,
@@ -3275,7 +3282,7 @@ mod native {
                 summary: SyncSummary {
                     total: outcomes.len(),
                     ok,
-                    failed: outcomes.len() - ok,
+                    failed,
                 },
             }))
         }

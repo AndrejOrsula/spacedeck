@@ -877,16 +877,34 @@ async fn the_jobs_endpoint_sends_the_fields_its_own_client_reads() {
     assert_eq!(body["command"], "jobs");
     assert!(body["results"].is_array());
 
-    // The keys the client reads, asserted against the handler's own source of
-    // truth rather than against a live fleet: a row is built from the core
-    // listing's `JobRecord`, and every field below is one the poll carries.
+    // The rows, asserted against the builder the handler uses rather than
+    // against a live fleet: every key `HttpOps` reads is in a populated row.
     let source = include_str!("../src/http.rs");
-    for key in ["\"tag\": row.tag", "\"manifest_id\": row.manifest_id"] {
-        assert!(
-            source.contains(key),
-            "the jobs row no longer sends {key}, which HttpOps reads"
-        );
+    assert!(source.contains(".map(spacedeck::listing::JobRecord::to_json)"));
+    let row = spacedeck::listing::JobRecord {
+        host: "edge".to_owned(),
+        job_id: spacedeck::job::JobId::parse("sd-01M0Q9KG24AKFRJAP7M14T8P3F").expect("fixture id"),
+        run_id: Some(spacedeck::run::RunId::parse("c".repeat(64)).expect("fixture run id")),
+        run_id_error: Some("run_id_mismatch".to_owned()),
+        tag: Some("train".to_owned()),
+        manifest_id: Some("sweep".to_owned()),
+        gang_id: Some("g1".to_owned()),
+        status: spacedeck::job::JobStatus::Running,
+        liveness_error: Some("process_group_liveness_unknown".to_owned()),
     }
+    .to_json();
+    assert_eq!(row["host"], "edge", "{row}");
+    assert_eq!(row["job_id"], "sd-01M0Q9KG24AKFRJAP7M14T8P3F", "{row}");
+    assert_eq!(row["status"], "running", "{row}");
+    assert_eq!(row["tag"], "train", "{row}");
+    assert_eq!(row["manifest_id"], "sweep", "{row}");
+    assert_eq!(row["gang_id"], "g1", "{row}");
+    assert_eq!(row["run_id"], "c".repeat(64), "{row}");
+    assert_eq!(row["run_id_error"], "run_id_mismatch", "{row}");
+    assert_eq!(
+        row["liveness_error"], "process_group_liveness_unknown",
+        "{row}"
+    );
 }
 
 #[tokio::test]

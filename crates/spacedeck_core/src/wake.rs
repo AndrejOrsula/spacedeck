@@ -212,6 +212,22 @@ pub fn send_locally(packets: &[Packet]) -> Vec<(String, Option<String>)> {
         .collect()
 }
 
+/// Counts what [`send_locally`] reported, one host per packet.
+///
+/// Without a relay the local broadcast is the only route, so its counts are
+/// the wake's outcome: a face scores them as it would any fan-out rather than
+/// reporting success for packets that never left this machine.
+#[must_use]
+pub fn local_summary(sent: &[(String, Option<String>)]) -> crate::contract::Summary {
+    let failed = sent.iter().filter(|(_, error)| error.is_some()).count();
+    crate::contract::Summary {
+        total: sent.len(),
+        ok: sent.len() - failed,
+        failed,
+        ..crate::contract::Summary::default()
+    }
+}
+
 /// Relays that answered a capability probe with a sender for the packet.
 ///
 /// Only [`check_relays`] makes one, so a relay is never asked to send before
@@ -318,6 +334,30 @@ mod tests {
             state_root: None,
             mac: mac.map(str::to_owned),
         }
+    }
+
+    #[test]
+    fn a_local_broadcast_that_failed_counts_as_a_failure() {
+        use crate::contract::ExitCode;
+
+        let sent = |errors: &[Option<&str>]| -> Vec<(String, Option<String>)> {
+            errors
+                .iter()
+                .enumerate()
+                .map(|(i, error)| (format!("h{i}"), error.map(str::to_owned)))
+                .collect()
+        };
+        assert_eq!(
+            local_summary(&sent(&[None, None])).exit_code(),
+            ExitCode::Success
+        );
+        let partial = local_summary(&sent(&[None, Some("Network is unreachable")]));
+        assert_eq!((partial.total, partial.ok, partial.failed), (2, 1, 1));
+        assert_eq!(partial.exit_code(), ExitCode::PartialFailure);
+        assert_eq!(
+            local_summary(&sent(&[Some("Network is unreachable")])).exit_code(),
+            ExitCode::TotalFailure
+        );
     }
 
     /// A relay that accepted the connection and never answers its probe.

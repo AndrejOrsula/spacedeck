@@ -1658,6 +1658,13 @@ pub(crate) struct DiffCache {
     hunks: usize,
 }
 
+/// The fleet, job and session rows the cursors select, by identity.
+struct SelectedRows {
+    host: Option<String>,
+    job: Option<(String, String)>,
+    session: Option<(String, String)>,
+}
+
 /// The whole cockpit.
 // Each flag is an independent thing an operator toggled — follow, stderr,
 // GPU-only, free-slots, group-by-manifest, all-jobs, busy, quit. Folding them
@@ -3736,9 +3743,13 @@ impl App {
             return false;
         }
         let buffer = input.buffer.clone();
+        // Past the whole separator: Unicode whitespace such as an em space is
+        // more than one byte, and slicing one byte past its start panicked.
         let start = buffer
-            .rfind(|character: char| character.is_whitespace())
-            .map_or(0, |index| index + 1);
+            .char_indices()
+            .rev()
+            .find(|(_, character)| character.is_whitespace())
+            .map_or(0, |(index, character)| index + character.len_utf8());
         let token = &buffer[start..];
         if !matches!(token.as_bytes().first(), Some(b'@' | b'%')) {
             return false;
@@ -5123,21 +5134,73 @@ impl App {
             .then_some(first)
     }
 
-    /// Records a fleet snapshot, keeping the cursor inside the list.
-    pub fn absorb_fleet(&mut self, hosts: Vec<HostSample>) {
-        self.hosts = hosts;
-        self.fleet_loaded = true;
-        self.load_errors.remove(&View::Fleet);
+    /// What the fleet, job and session cursors select, by identity.
+    fn selected_rows(&self) -> SelectedRows {
+        SelectedRows {
+            host: self
+                .visible_hosts()
+                .get(self.host_cursor)
+                .map(|row| row.host.clone()),
+            job: self
+                .visible_jobs()
+                .get(self.job_cursor)
+                .map(|row| (row.host.clone(), row.id.clone())),
+            session: self
+                .visible_sessions()
+                .get(self.session_cursor)
+                .map(|row| (row.host.clone(), row.name.clone())),
+        }
+    }
+
+    /// Moves each cursor back onto the row it selected before a refresh, then
+    /// keeps every cursor inside its list.
+    ///
+    /// A refresh can reorder rows (the fleet sorted by load) or insert them
+    /// (a new job above the selected one), and a cursor that kept only its
+    /// index then selected a different row, which the next action targeted.
+    /// A row that has gone leaves its cursor where it was, clamped.
+    fn reselect(&mut self, selected: SelectedRows) {
+        if let Some(host) = selected.host
+            && let Some(index) = self.visible_hosts().iter().position(|row| row.host == host)
+        {
+            self.host_cursor = index;
+        }
+        if let Some((host, id)) = selected.job
+            && let Some(index) = self
+                .visible_jobs()
+                .iter()
+                .position(|row| row.host == host && row.id == id)
+        {
+            self.job_cursor = index;
+        }
+        if let Some((host, name)) = selected.session
+            && let Some(index) = self
+                .visible_sessions()
+                .iter()
+                .position(|row| row.host == host && row.name == name)
+        {
+            self.session_cursor = index;
+        }
         self.clamp_cursors();
     }
 
-    /// Records a job table, keeping the cursor inside the list.
+    /// Records a fleet snapshot, keeping the cursor on its row.
+    pub fn absorb_fleet(&mut self, hosts: Vec<HostSample>) {
+        let selected = self.selected_rows();
+        self.hosts = hosts;
+        self.fleet_loaded = true;
+        self.load_errors.remove(&View::Fleet);
+        self.reselect(selected);
+    }
+
+    /// Records a job table, keeping the cursor on its row.
     pub fn absorb_jobs(&mut self, jobs: Vec<JobRow>) {
+        let selected = self.selected_rows();
         self.jobs = jobs;
         self.jobs_retention_warnings.clear();
         self.jobs_loaded = true;
         self.load_errors.remove(&View::Jobs);
-        self.clamp_cursors();
+        self.reselect(selected);
     }
 
     /// Records a job listing with how many hosts it could not ask.
@@ -5154,20 +5217,22 @@ impl App {
     /// preserves this last successful result; its `View::Jobs` load error is
     /// the sole indication that the retained warnings are stale.
     pub fn absorb_jobs_with_diagnostics(&mut self, result: JobListing) {
+        let selected = self.selected_rows();
         self.jobs = result.listing.rows;
         self.jobs_unreachable = result.listing.unreachable;
         self.jobs_retention_warnings = result.retention_warnings;
         self.jobs_loaded = true;
         self.load_errors.remove(&View::Jobs);
-        self.clamp_cursors();
+        self.reselect(selected);
     }
 
-    /// Records a session list, keeping the cursor inside it.
+    /// Records a session list, keeping the cursor on its row.
     pub fn absorb_sessions(&mut self, sessions: Vec<SessionRow>) {
+        let selected = self.selected_rows();
         self.sessions = sessions;
         self.sessions_loaded = true;
         self.load_errors.remove(&View::Sessions);
-        self.clamp_cursors();
+        self.reselect(selected);
     }
 
     /// Records a session listing with how many hosts it could not ask.
@@ -5389,10 +5454,93 @@ pub enum Key {
     Down,
 }
 
+/// The waits before each retry of a plan revocation that failed retryably.
+///
+/// A revocation that fails is otherwise left to the plan's 900 s TTL. Retrying
+/// is safe because revoking is idempotent (a spent or unknown token is a
+/// no-op), and bounded because a server that stays down must not be hammered:
+/// three retries over about a minute and a quarter, then the TTL again.
+pub const REVOKE_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(10),
+    Duration::from_secs(60),
+];
+
+/// Failed attempts per plan token whose revocation is being retried.
+///
+/// Shared by both cockpits; each schedules the wait it is given with its own
+/// clock (an `Instant` in the terminal, a browser timer in the web cockpit).
+#[derive(Debug, Default, Clone)]
+pub struct RevokeRetries {
+    attempts: BTreeMap<String, usize>,
+}
+
+impl RevokeRetries {
+    /// Records a failed revocation of `token` and returns how long to wait
+    /// before trying again, or `None` when the failure is not retryable or
+    /// the retries are spent (the plan is then left to its TTL).
+    pub fn failed(&mut self, token: &str, retryable: bool) -> Option<Duration> {
+        let attempt = self.attempts.get(token).copied().unwrap_or(0);
+        match REVOKE_RETRY_DELAYS.get(attempt) {
+            Some(delay) if retryable => {
+                self.attempts.insert(token.to_owned(), attempt + 1);
+                Some(*delay)
+            }
+            _ => {
+                self.attempts.remove(token);
+                None
+            }
+        }
+    }
+
+    /// Forgets `token` once its revocation has succeeded.
+    pub fn settled(&mut self, token: &str) {
+        self.attempts.remove(token);
+    }
+
+    /// Whether `token` has a retry outstanding.
+    #[must_use]
+    pub fn waiting(&self, token: &str) -> bool {
+        self.attempts.contains_key(token)
+    }
+
+    /// Every token with a retry outstanding, forgotten: for a last attempt on
+    /// the way out, when no later retry can run.
+    pub fn take_all(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.attempts).into_keys().collect()
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_retryable_revocation_failure_is_retried_three_times_then_left_to_its_ttl() {
+        let mut retries = RevokeRetries::default();
+        let waits: Vec<_> = (0..4).map(|_| retries.failed("plan", true)).collect();
+        assert_eq!(
+            waits,
+            [
+                Some(REVOKE_RETRY_DELAYS[0]),
+                Some(REVOKE_RETRY_DELAYS[1]),
+                Some(REVOKE_RETRY_DELAYS[2]),
+                None
+            ]
+        );
+        assert!(!retries.waiting("plan"));
+        // A refusal (an expired credential, say) is not retried at all.
+        assert_eq!(retries.failed("refused", false), None);
+        assert!(!retries.waiting("refused"));
+        // Success forgets the count, so a later failure starts afresh.
+        assert_eq!(retries.failed("ok", true), Some(REVOKE_RETRY_DELAYS[0]));
+        retries.settled("ok");
+        assert!(!retries.waiting("ok"));
+        assert_eq!(retries.failed("ok", true), Some(REVOKE_RETRY_DELAYS[0]));
+        assert_eq!(retries.take_all(), ["ok"]);
+        assert!(!retries.waiting("ok"));
+    }
 
     fn job(id: &str) -> JobRow {
         JobRow {
@@ -8151,6 +8299,50 @@ mod tests {
                 env: vec!["TOKEN".to_owned(), "CARGO_HOME".to_owned()],
             }
         );
+    }
+
+    #[test]
+    fn host_set_completion_after_unicode_whitespace_does_not_panic() {
+        let mut app = app();
+        app.view = View::Run;
+        app.config_sets = vec![SetRow {
+            name: "@work".to_owned(),
+            kind: "group".to_owned(),
+            members: vec!["edge".to_owned()],
+        }];
+        app.run_field = RunField::Hosts;
+        app.on_key(Key::Char('i'));
+        for character in "edge\u{2003}@w".chars() {
+            app.on_key(Key::Char(character));
+        }
+        app.on_key(Key::Tab);
+        assert_eq!(
+            app.input.as_ref().map(|input| input.buffer.as_str()),
+            Some("edge\u{2003}@work")
+        );
+    }
+
+    #[test]
+    fn a_refresh_that_reorders_rows_keeps_the_selected_row() {
+        let mut app = App::new(Vec::new());
+        // Sorted by load: edge is second while idle, first once busy.
+        app.sort_by = 2;
+        app.absorb_fleet(vec![host("ares", true), host("edge", true)]);
+        app.host_cursor = 1;
+        assert_eq!(app.visible_hosts()[app.host_cursor].host, "edge");
+        let mut busy = host("edge", true);
+        busy.load = Some([9.0, 0.0, 0.0]);
+        app.absorb_fleet(vec![host("ares", true), busy]);
+        assert_eq!(app.visible_hosts()[app.host_cursor].host, "edge");
+
+        app.absorb_jobs(vec![job("sd-a"), job("sd-b")]);
+        app.job_cursor = 1;
+        app.absorb_jobs(vec![job("sd-new"), job("sd-a"), job("sd-b")]);
+        assert_eq!(app.visible_jobs()[app.job_cursor].id, "sd-b");
+
+        // A row that has gone leaves the cursor in place, inside the list.
+        app.absorb_jobs(vec![job("sd-new")]);
+        assert_eq!(app.job_cursor, 0);
     }
 
     #[test]

@@ -261,7 +261,9 @@ fn suspicious(pattern: &str, entry: &SshConfigEntry) -> Option<String> {
         ));
     }
     let host = entry.hostname.as_deref().unwrap_or(pattern);
-    if FORGES.iter().any(|f| host.contains(f)) {
+    // Host names are case-insensitive: `GITHUB.com` is still a forge.
+    let lowered = host.to_ascii_lowercase();
+    if FORGES.iter().any(|f| lowered.contains(f)) {
         return Some(format!(
             "skipped: {host:?} looks like a code forge rather than a machine you run commands on"
         ));
@@ -385,6 +387,22 @@ Host queue1
             proposal.rendered
         );
         assert_eq!(proposal.skipped, 2, "the wildcard and the forge");
+    }
+
+    /// Host names are case-insensitive, so an upper-case forge name is still
+    /// a forge and stays out of `@all`.
+    #[test]
+    fn a_forge_is_recognised_whatever_the_case_of_its_name() {
+        let proposal =
+            propose_inventory("Host gh\n  HostName GITHUB.com\nHost box\n  HostName 10.254.0.6\n");
+        assert!(
+            proposal
+                .rendered
+                .contains("looks like a code forge rather than a machine"),
+            "{}",
+            proposal.rendered
+        );
+        assert_eq!(proposal.skipped, 1, "{}", proposal.rendered);
     }
 
     /// A login node is *tagged*, not skipped: it is still a sync destination

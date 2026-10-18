@@ -30,7 +30,8 @@ set local variable as private channel data; the value stays out of argv and
 public plans. Do not put secrets in command arguments or script text.
 
 Host selectors: one alias, `queue[1-10]`, `@group`, `%tag`, comma union,
-`@group!host` exclusion. Inventory is the allowlist; `@all` excludes `no-exec`.
+`@group!host` exclusion. Inventory is the allowlist, for excluded names too;
+`@all` excludes `no-exec`.
 Manifest `require` uses bare tags. MCP/HTTP offer no `--unsafe-any-host` override.
 Caps cannot be raised by a call. A missing prerequisite is a refusal, not a
 reason to bypass the safety rail.

@@ -2004,6 +2004,7 @@ async fn event_loop(
     let mut sweep = start_sweep(app, ops, false);
     let mut action: Option<InFlight<'_>> = None;
     let mut revoke_queue = std::collections::VecDeque::new();
+    let mut retries = RevokeRetryClock::default();
     // Every way out, a failed draw or key read included, passes through
     // `leave`, so no approval in flight or revocation waiting is dropped
     // with the loop.
@@ -2014,10 +2015,74 @@ async fn event_loop(
         &mut action,
         &mut sweep,
         &mut revoke_queue,
+        &mut retries,
     )
     .await;
+    revoke_queue.extend(retries.take_all());
     leave(app, ops, &mut action, &mut sweep, &mut revoke_queue).await;
     outcome
+}
+
+#[cfg(feature = "native")]
+/// Revocations waiting out a retry delay, on the terminal's monotonic clock.
+#[derive(Default)]
+struct RevokeRetryClock {
+    retries: crate::app::RevokeRetries,
+    due: Vec<(Instant, String)>,
+}
+
+#[cfg(feature = "native")]
+impl RevokeRetryClock {
+    /// Notes how a revocation ended: a retryable failure is scheduled again
+    /// (and says so), anything else forgets the token.
+    fn record(&mut self, app: &mut App, outcome: Option<(String, Option<bool>)>, now: Instant) {
+        let Some((token, failure)) = outcome else {
+            return;
+        };
+        match failure {
+            None => self.retries.settled(&token),
+            Some(retryable) => {
+                if let Some(delay) = self.retries.failed(&token, retryable) {
+                    app.status =
+                        format!("plan revocation failed; retrying in {}s", delay.as_secs());
+                    self.due.push((now + delay, token));
+                } else {
+                    "plan revocation failed; the plan expires on its own"
+                        .clone_into(&mut app.status);
+                }
+            }
+        }
+    }
+
+    /// Moves every revocation whose wait is over into `queue`.
+    fn release_due(&mut self, now: Instant, queue: &mut std::collections::VecDeque<String>) {
+        self.due.retain(|(due, token)| {
+            if *due > now {
+                return true;
+            }
+            if !queue.contains(token) {
+                queue.push_back(token.clone());
+            }
+            false
+        });
+    }
+
+    /// Every revocation still waiting, for one last attempt on the way out.
+    fn take_all(&mut self) -> Vec<String> {
+        self.due.clear();
+        self.retries.take_all()
+    }
+}
+
+#[cfg(feature = "native")]
+/// The token a finished revocation was for, and how it failed (`Some` with
+/// whether a retry may help) or `None` when it succeeded.
+fn revocation_outcome(in_flight: &InFlight<'_>, answer: &Answer) -> Option<(String, Option<bool>)> {
+    let Answer::RevokePlan { result, .. } = answer else {
+        return None;
+    };
+    let token = in_flight.approved_plan_token.clone()?;
+    Some((token, result.as_ref().err().map(|error| error.retryable)))
 }
 
 #[cfg(feature = "native")]
@@ -2028,6 +2093,7 @@ async fn drive<'a>(
     action: &mut Option<InFlight<'a>>,
     sweep: &mut Option<InFlight<'a>>,
     revoke_queue: &mut std::collections::VecDeque<String>,
+    retries: &mut RevokeRetryClock,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut fresh = Freshness::default();
     let mut last_refresh = Instant::now();
@@ -2063,7 +2129,9 @@ async fn drive<'a>(
                 answer = poll_slot(action) => {
                     if let Some(in_flight) = action.take()
                     {
+                        let outcome = revocation_outcome(&in_flight, &answer);
                         revoke_queue.extend(finish_request(app, &mut fresh, ops, &in_flight, answer));
+                        retries.record(app, outcome, Instant::now());
                     }
                 }
                 answer = poll_slot(sweep) => {
@@ -2077,6 +2145,7 @@ async fn drive<'a>(
                 () = tokio::time::sleep(std::time::Duration::from_millis(30)) => {}
             }
         }
+        retries.release_due(Instant::now(), revoke_queue);
         if action.is_none()
             && let Some(token) = revoke_queue.pop_front()
         {
@@ -2336,8 +2405,8 @@ async fn poll_slot(slot: &mut Option<InFlight<'_>>) -> Answer {
 
 #[cfg(feature = "native")]
 /// The way out of the event loop: abandons both slots and sends every
-/// revocation still waiting, so no plan this cockpit dropped outlives it
-/// unrevoked unless its revocation fails.
+/// revocation still waiting, each token once, so no plan this cockpit dropped
+/// outlives it unrevoked unless its revocation fails.
 async fn leave(
     app: &mut App,
     ops: &dyn FleetOps,
@@ -2345,23 +2414,31 @@ async fn leave(
     sweep: &mut Option<InFlight<'_>>,
     revoke_queue: &mut std::collections::VecDeque<String>,
 ) {
-    abandon_inflight(app, ops, action).await;
-    abandon_inflight(app, ops, sweep).await;
+    let mut sent = Vec::new();
+    sent.extend(abandon_inflight(app, ops, action).await);
+    sent.extend(abandon_inflight(app, ops, sweep).await);
     for token in revoke_queue.drain(..) {
-        let _ = ops.revoke_plan(&token).await;
+        if !sent.contains(&token) {
+            let _ = ops.revoke_plan(&token).await;
+            sent.push(token);
+        }
     }
 }
 
 #[cfg(feature = "native")]
-async fn abandon_inflight(app: &mut App, ops: &dyn FleetOps, slot: &mut Option<InFlight<'_>>) {
-    if let Some(in_flight) = slot.take() {
-        app.finish_request(&in_flight.ticket, false);
-        if let Some(token) = in_flight.approved_plan_token {
-            // The request outcome is unknown after its channel is dropped.
-            // Revoke its still-live approval once before leaving.
-            let _ = ops.revoke_plan(&token).await;
-        }
-    }
+/// Returns the approval it revoked, if any.
+async fn abandon_inflight(
+    app: &mut App,
+    ops: &dyn FleetOps,
+    slot: &mut Option<InFlight<'_>>,
+) -> Option<String> {
+    let in_flight = slot.take()?;
+    app.finish_request(&in_flight.ticket, false);
+    // The request outcome is unknown after its channel is dropped. Revoke
+    // its still-live approval once before leaving.
+    let token = in_flight.approved_plan_token?;
+    let _ = ops.revoke_plan(&token).await;
+    Some(token)
 }
 
 /// Hands a terminal to a program, and takes it back afterwards.
@@ -3973,6 +4050,83 @@ mod sweep_tests {
         }
     }
 
+    /// A revocation that fails retryably is sent again after its wait, until
+    /// the retries run out; one that succeeds or is refused is not.
+    #[test]
+    fn a_failed_revocation_is_retried_after_its_wait_and_then_left_to_its_ttl() {
+        let mut app = App::new(Vec::new());
+        let withdraw = crate::Effect::RevokePlan {
+            token: "withdrawn".to_owned(),
+        };
+        let token = super::approved_plan_token(&app, &withdraw);
+        let busy: super::AnswerFuture<'_> = Box::pin(std::future::pending());
+        let in_flight = super::attach_ticket(&mut app, &withdraw, busy, token);
+        let failed = |retryable| super::Answer::RevokePlan {
+            result: Err(OpsError::transport("server gone", retryable)),
+            plans: None,
+        };
+        let succeeded = super::Answer::RevokePlan {
+            result: Ok("revoked".to_owned()),
+            plans: None,
+        };
+        assert_eq!(
+            super::revocation_outcome(&in_flight, &failed(true)),
+            Some(("withdrawn".to_owned(), Some(true)))
+        );
+        assert_eq!(
+            super::revocation_outcome(&in_flight, &succeeded),
+            Some(("withdrawn".to_owned(), None))
+        );
+        assert_eq!(
+            super::revocation_outcome(&in_flight, &super::Answer::Plans(Ok(Vec::new()))),
+            None
+        );
+
+        let start = std::time::Instant::now();
+        let mut clock = super::RevokeRetryClock::default();
+        let mut queue = std::collections::VecDeque::new();
+        let mut now = start;
+        for delay in crate::app::REVOKE_RETRY_DELAYS {
+            clock.record(
+                &mut app,
+                super::revocation_outcome(&in_flight, &failed(true)),
+                now,
+            );
+            assert!(
+                app.status
+                    .contains(&format!("retrying in {}s", delay.as_secs())),
+                "{}",
+                app.status
+            );
+            clock.release_due(
+                now + (delay - std::time::Duration::from_millis(1)),
+                &mut queue,
+            );
+            assert!(queue.is_empty(), "released before its wait: {queue:?}");
+            now += delay;
+            clock.release_due(now, &mut queue);
+            assert_eq!(queue, ["withdrawn"]);
+            queue.clear();
+        }
+        clock.record(
+            &mut app,
+            super::revocation_outcome(&in_flight, &failed(true)),
+            now,
+        );
+        assert!(app.status.contains("expires on its own"), "{}", app.status);
+        clock.release_due(now + std::time::Duration::from_secs(3_600), &mut queue);
+        assert!(queue.is_empty(), "retried past its bound: {queue:?}");
+
+        // Not retryable: left to the TTL at once. Success: forgotten.
+        clock.record(&mut app, Some(("refused".to_owned(), Some(false))), now);
+        clock.record(&mut app, Some(("retry".to_owned(), Some(true))), now);
+        clock.record(&mut app, Some(("ok".to_owned(), Some(true))), now);
+        clock.record(&mut app, Some(("ok".to_owned(), None)), now);
+        let mut left = clock.take_all();
+        left.sort();
+        assert_eq!(left, ["retry"]);
+    }
+
     /// Leaving the cockpit sends the revocation it was waiting on and every
     /// one still queued behind it, rather than dropping them with the loop.
     #[tokio::test]
@@ -4001,6 +4155,31 @@ mod sweep_tests {
             revoked.lock().unwrap().as_slice(),
             ["withdrawn", "queued-a", "queued-b"]
         );
+    }
+
+    /// A waiting retry that is also in flight or already queued is sent once
+    /// on the way out, not once per place it waits.
+    #[tokio::test]
+    async fn leaving_sends_each_waiting_revocation_once() {
+        let revoked = Arc::new(Mutex::new(Vec::new()));
+        let ops = RevokeRecordingOps {
+            canned: CannedOps::default(),
+            revoked: Arc::clone(&revoked),
+        };
+        let mut app = App::new(Vec::new());
+        let withdraw = crate::Effect::RevokePlan {
+            token: "withdrawn".to_owned(),
+        };
+        let token = super::approved_plan_token(&app, &withdraw);
+        let busy: super::AnswerFuture<'_> = Box::pin(std::future::pending());
+        let mut action = Some(super::attach_ticket(&mut app, &withdraw, busy, token));
+        let mut sweep = None;
+        let mut revoke_queue =
+            std::collections::VecDeque::from(["queued", "withdrawn", "queued"].map(str::to_owned));
+
+        super::leave(&mut app, &ops, &mut action, &mut sweep, &mut revoke_queue).await;
+
+        assert_eq!(revoked.lock().unwrap().as_slice(), ["withdrawn", "queued"]);
     }
 
     #[test]
@@ -4171,7 +4350,9 @@ mod sweep_tests {
             memory_used_mb: Some(4096),
             memory: None,
             utilization_pct: 0,
+            utilization_unknown: false,
             temperature_c: 40,
+            temperature_unknown: false,
             uuid: None,
         }];
         let mut app = App::new(Vec::new());

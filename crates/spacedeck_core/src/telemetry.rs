@@ -70,13 +70,26 @@ gpu_tool() {
   esac
 }
 if command -v nvidia-smi >/dev/null 2>&1; then
-  gpu_tool nvidia-smi --query-gpu=index,name,memory.total,memory.used,utilization.gpu,temperature.gpu,uuid --format=csv,noheader,nounits 2>/dev/null | sed 's/^/gpu=/'
+  # Captured before it is prefixed: piped straight into `sed`, a query that
+  # failed or timed out listed no cards and exited 0, which reads as a host
+  # without GPUs and so as free.
+  if cards=$(gpu_tool nvidia-smi --query-gpu=index,name,memory.total,memory.used,utilization.gpu,temperature.gpu,uuid --format=csv,noheader,nounits 2>/dev/null); then
+    [ -z "$cards" ] || printf '%s\n' "$cards" | sed 's/^/gpu=/'
+  else
+    echo "gpu_inventory=failed"
+  fi
   # The compute processes, and then one `ps` for every pid at once. Who holds a
   # card is the question `strict_gpu` answers mechanically and nobody could ask
   # by name; the driver knows the pid and the memory, and only the host
   # knows whose process it is.
-  apps=$(gpu_tool nvidia-smi --query-compute-apps=gpu_uuid,pid,used_gpu_memory,process_name --format=csv,noheader,nounits 2>/dev/null)
-  echo "gpu_procs=$(printf '%s' "$apps" | grep -c .)"
+  # A query that fails says nothing about the cards; an empty answer would
+  # read as idle ones.
+  if apps=$(gpu_tool nvidia-smi --query-compute-apps=gpu_uuid,pid,used_gpu_memory,process_name --format=csv,noheader,nounits 2>/dev/null); then
+    echo "gpu_procs=$(printf '%s' "$apps" | grep -c .)"
+  else
+    echo "gpu_procs=failed"
+    apps=
+  fi
   pids=$(printf '%s\n' "$apps" | awk -F, 'NF>1 {gsub(/ /,"",$2); if ($2 != "") print $2}' | tr '\n' ',' | sed 's/,$//')
   if [ -n "$pids" ]; then
     owners=$(ps -o pid=,user= -p "$pids" 2>/dev/null | awk '{print $1"="$2}')
@@ -220,10 +233,23 @@ pub struct GpuSample {
     /// Call [`Self::memory_status`] when consuming a sample.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<GpuMemoryStatus>,
-    /// Utilisation percentage.
+    /// Utilisation percentage; zero when [`Self::utilization_unknown`].
     pub utilization_pct: u32,
-    /// Temperature in degrees Celsius.
+    /// Whether the driver reported no utilisation figure.
+    ///
+    /// A MIG-enabled card answers `[N/A]`. Such a card is not idle for want of
+    /// a number, and the figure beside this flag is a placeholder.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub utilization_unknown: bool,
+    /// Temperature in degrees Celsius; zero when
+    /// [`Self::temperature_unknown`].
     pub temperature_c: u32,
+    /// Whether the driver reported no temperature figure.
+    ///
+    /// Such a card is not the coolest for want of a number, and the
+    /// figure beside this flag is a placeholder.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub temperature_unknown: bool,
     /// The driver's own identifier for this card.
     ///
     /// Carried because it is the only thing that ties a compute process to a
@@ -315,14 +341,18 @@ impl GpuSample {
             _ if cells[2] == "[N/A]" && cells[3] == "[N/A]" => GpuMemoryStatus::Unsupported,
             _ => GpuMemoryStatus::Unknown,
         });
+        let utilization = cells[4].parse().ok();
+        let temperature = cells[5].parse().ok();
         Some(Self {
             index: cells[0].parse().ok()?,
             name: cells[1].to_owned(),
             memory_total_mb,
             memory_used_mb,
             memory,
-            utilization_pct: cells[4].parse().unwrap_or(0),
-            temperature_c: cells[5].parse().unwrap_or(0),
+            utilization_pct: utilization.unwrap_or(0),
+            utilization_unknown: utilization.is_none(),
+            temperature_c: temperature.unwrap_or(0),
+            temperature_unknown: temperature.is_none(),
             uuid: cells
                 .get(6)
                 .filter(|uuid| !uuid.is_empty())
@@ -391,6 +421,13 @@ pub struct HostSample {
     /// scheduler reads, and it stays right on a host whose `ps` refused.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub processes: Vec<GpuProcess>,
+    /// Why the compute-process count is unknown, when the process query or
+    /// the GPU inventory query failed.
+    ///
+    /// `gpu_processes` is then zero for want of an answer, not because the
+    /// cards are idle, so such a host is never judged free.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_processes_error: Option<String>,
     /// Configured schedulable capacity, carried through for the table.
     pub slots: u32,
     /// Fresh GPU recovery policy for this sample, when one was observed.
@@ -474,7 +511,20 @@ impl HostSample {
                         sample.gpus.push(gpu);
                     }
                 }
-                "gpu_procs" => sample.gpu_processes = value.trim().parse().unwrap_or(0),
+                // No inventory says nothing about the cards, so the host is
+                // not judged GPU-less, and therefore free, for want of one.
+                "gpu_inventory" => {
+                    sample
+                        .gpu_processes_error
+                        .get_or_insert_with(|| "the GPU inventory query did not answer".to_owned());
+                }
+                "gpu_procs" => match value.trim().parse() {
+                    Ok(count) => sample.gpu_processes = count,
+                    Err(_) => {
+                        sample.gpu_processes_error =
+                            Some("the GPU compute-process query did not answer".to_owned());
+                    }
+                },
                 "gpu_proc" => {
                     if let Some((uuid, process)) = GpuProcess::parse(value) {
                         by_uuid.push((uuid, process));
@@ -532,7 +582,10 @@ impl HostSample {
     /// this is the human-facing "where is there room" view.
     #[must_use]
     pub fn looks_free(&self) -> bool {
-        if !self.reachable {
+        // An unanswered process query is checked before the GPU-less path:
+        // a host whose tool listed no cards and then failed is not known to
+        // be GPU-less.
+        if !self.reachable || self.gpu_processes_error.is_some() {
             return false;
         }
         if self.gpus.is_empty() {
@@ -1151,6 +1204,88 @@ gpu_procs=0
             "gpu=0, RTX 4090, 24564, 12, 0, 30\ngpu_procs=0\n",
         );
         assert!(idle.looks_free());
+    }
+
+    /// A tool that listed no cards and then failed its process query does
+    /// not make the host GPU-less and judged on load alone.
+    #[test]
+    fn a_failed_process_query_without_cards_does_not_look_free() {
+        let s = HostSample::parse(
+            &host("edge", 1, 1),
+            "load=0.01 0.01 0.01\ngpu_procs=failed\n",
+        );
+        assert!(s.gpus.is_empty());
+        assert!(s.gpu_processes_error.is_some());
+        assert!(!s.looks_free());
+    }
+
+    /// A MIG card answers `[N/A]` for utilisation. Read as 0 %, a busy card
+    /// was reported idle by `gpus_idle` and the window planner.
+    #[test]
+    fn an_unreported_utilization_is_unknown_and_never_idle() {
+        let mig = HostSample::parse(
+            &host("mig", 1, 1),
+            "gpu=0, NVIDIA A100, 81920, 1024, [N/A], 40, GPU-a\ngpu_procs=0\n",
+        );
+        assert!(mig.gpus[0].utilization_unknown);
+        assert!(crate::ring::idle_gpus(&[crate::ring::Point::of(&mig, 1)], 5).is_empty());
+
+        let known = HostSample::parse(
+            &host("edge", 1, 1),
+            "gpu=0, RTX 4090, 24564, 12, 0, 30, GPU-b\ngpu_procs=0\n",
+        );
+        assert!(!known.gpus[0].utilization_unknown);
+        assert_eq!(
+            crate::ring::idle_gpus(&[crate::ring::Point::of(&known, 1)], 5).len(),
+            1
+        );
+        // The flag is additive: a sample serialised without it reads as known.
+        let mut json = serde_json::to_value(&known.gpus[0]).unwrap();
+        assert!(json.get("utilization_unknown").is_none());
+        json.as_object_mut().unwrap().remove("utilization_unknown");
+        let decoded: GpuSample = serde_json::from_value(json).unwrap();
+        assert!(!decoded.utilization_unknown);
+    }
+
+    /// A GPU inventory that failed lists no cards, which used to read as a
+    /// GPU-less host judged on load alone.
+    #[test]
+    fn a_failed_gpu_inventory_does_not_look_free() {
+        let s = HostSample::parse(
+            &host("edge", 1, 1),
+            "load=0.01 0.01 0.01\ngpu_inventory=failed\ngpu_procs=0\n",
+        );
+        assert!(s.gpus.is_empty());
+        assert!(s.gpu_processes_error.is_some());
+        assert!(!s.looks_free());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_sweep_reports_a_gpu_inventory_that_failed() {
+        let base =
+            std::env::temp_dir().join(format!("spacedeck-gpu-inventory-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let bin = base.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        crate::test_exec::install_executable(
+            bin.join("nvidia-smi"),
+            "#!/bin/sh\ncase \"$1\" in --query-gpu=*) exit 9 ;; esac\nexit 0\n",
+        );
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("gpu_deadline=0{SAMPLE_SCRIPT}"))
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("HOME", &base)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.lines().any(|line| line == "gpu_inventory=failed"),
+            "{stdout}"
+        );
+        assert!(!HostSample::parse(&host("edge", 1, 1), &stdout).looks_free());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

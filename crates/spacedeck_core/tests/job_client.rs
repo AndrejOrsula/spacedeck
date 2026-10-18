@@ -1623,11 +1623,18 @@ async fn zero_slot_jobs_are_capped_because_nothing_else_counts_them() {
     let transport = LocalTransport::new();
     let client = JobClient::new(&transport);
 
+    // Held until released rather than for a fixed time: under a loaded host
+    // the three submits took longer than a `sleep 5`, the first tenant ended,
+    // and the third was admitted. The bound only stops a leak.
+    let release = fixture.root.join("tenants.release");
     let tenant = || SubmitRequest {
         command: RenderedCommand::Argv(vec![
             "sh".to_owned(),
             "-c".to_owned(),
-            "sleep 5".to_owned(),
+            "i=0; while [ ! -e \"$1\" ] && [ \"$i\" -lt 3000 ]; do sleep 0.02; i=$((i + 1)); done"
+                .to_owned(),
+            "sh".to_owned(),
+            release.display().to_string(),
         ]),
         slots: 0,
         log_cap_bytes: 0,
@@ -1683,6 +1690,7 @@ async fn zero_slot_jobs_are_capped_because_nothing_else_counts_them() {
         )
         .await
         .expect("no cap means no cap");
+    std::fs::write(&release, b"").unwrap();
 }
 
 #[tokio::test]
@@ -2994,10 +3002,27 @@ tag = "s{{seed}}"
     let resumed_result = if let Some(result) = completed_early {
         result
     } else {
-        tokio::time::timeout(Duration::from_secs(30), &mut resume)
-            .await
-            .expect("resume did not finish after releasing the bounded payload")
-            .map(|report| report.report)
+        let Ok(result) = tokio::time::timeout(Duration::from_secs(30), &mut resume).await else {
+            let first_now = client
+                .poll_scoped(
+                    &alpha.host,
+                    std::slice::from_ref(&first_id),
+                    spacedeck_core::launch::PollScope::All,
+                )
+                .await
+                .map(|report| report.jobs);
+            let later = tokio::time::timeout(Duration::from_secs(60), &mut resume)
+                .await
+                .map(|result| result.map(|report| report.report));
+            panic!(
+                "resume did not finish after releasing the bounded payload: first poll seen={}, active={poll_observation_is_active}; second poll seen={}, active={poll_observation_still_active}; first now={first_now:?}; pending started={}; placed={:?}; a minute later={later:?}",
+                first_alpha_poll.is_some(),
+                second_alpha_poll.is_some(),
+                pending_started.exists(),
+                observer.placed(),
+            );
+        };
+        result.map(|report| report.report)
     };
     let settled_first = await_resume_cap_settled(&client, &alpha.host, &first_id).await;
     let placed = observer.placed();
@@ -3019,9 +3044,13 @@ tag = "s{{seed}}"
         .iter()
         .any(|outcome| outcome.index == 1 && outcome.status == JobStatus::Exited(0));
     let no_earlier_placement_replay = placed.iter().all(|outcome| outcome.index != 0);
+    // Failed once on CI with nothing to tell which path skipped the launch, so
+    // the message carries what the test already observed.
     assert!(
         pending_started.exists(),
-        "pending point never reached its barrier"
+        "pending point never reached its barrier: first poll seen={}, active={poll_observation_is_active}; second poll seen={}, active={poll_observation_still_active}; first settled={settled_first:?}; placed={placed:?}; resumed={resumed:?}",
+        first_alpha_poll.is_some(),
+        second_alpha_poll.is_some(),
     );
 
     let alpha_root = alpha.root.clone();
@@ -5218,5 +5247,362 @@ async fn a_gang_watch_over_an_unreachable_fleet_retries_instead_of_calling_the_g
     assert!(
         kinds.iter().any(|kind| kind == "polling_error"),
         "{kinds:?}"
+    );
+}
+
+/// Reports each job's first terminal polls as still supervised: the window
+/// between the supervisor writing the outcome and exiting, which a loaded host
+/// widens and a fast one rarely shows. With `hold_slot`, occupancy reads in
+/// that window also show the job's slot lease, which the supervisor releases
+/// after writing the outcome. With `linger`, every terminal poll instead
+/// shows the group alive after the supervisor left, as a member that survived
+/// a kill would.
+struct EpilogueWindow {
+    inner: spacedeck_core::HostTransport,
+    hold_slot: bool,
+    linger: bool,
+    held: std::sync::Mutex<std::collections::BTreeMap<String, usize>>,
+    in_window: std::sync::atomic::AtomicBool,
+    rewritten: std::sync::atomic::AtomicUsize,
+}
+
+impl EpilogueWindow {
+    const POLLS_PER_JOB: usize = 2;
+
+    fn new(hold_slot: bool) -> Self {
+        Self {
+            inner: explicit_local_host_transport(),
+            hold_slot,
+            linger: false,
+            held: std::sync::Mutex::default(),
+            in_window: std::sync::atomic::AtomicBool::new(false),
+            rewritten: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn hold_terminal_lines(&self, stdout: &str) -> String {
+        let mut held = self.held.lock().unwrap();
+        let mut out = String::with_capacity(stdout.len());
+        for line in stdout.split_inclusive('\n') {
+            let mut fields: Vec<&str> = line.split('\t').collect();
+            if fields.len() > 4
+                && fields[0] == "job"
+                && fields[2].starts_with("exited")
+                && fields[4] == "no,no"
+            {
+                let seen = held.entry(fields[1].to_owned()).or_default();
+                if self.linger {
+                    fields[4] = "yes,no";
+                    self.rewritten
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                } else if *seen < Self::POLLS_PER_JOB {
+                    *seen += 1;
+                    fields[4] = "no,yes";
+                    self.rewritten
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    self.in_window
+                        .store(true, std::sync::atomic::Ordering::Release);
+                } else {
+                    self.in_window
+                        .store(false, std::sync::atomic::Ordering::Release);
+                }
+            }
+            out.push_str(&fields.join("\t"));
+        }
+        out
+    }
+}
+
+fn decoded_script(command: &str) -> Option<String> {
+    use base64::Engine as _;
+    command
+        .split_whitespace()
+        .filter_map(|word| word.strip_prefix("SPACEDECK_SCRIPT_B64="))
+        .find_map(|encoded| {
+            base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+        })
+}
+
+impl spacedeck_core::transport::Transport for EpilogueWindow {
+    fn approval_identity(
+        &self,
+        host: &Host,
+    ) -> Result<serde_json::Value, spacedeck_core::transport::TransportError> {
+        spacedeck_core::transport::Transport::approval_identity(&self.inner, host)
+    }
+
+    fn wire_command_for<'a>(
+        &'a self,
+        host: &'a Host,
+        wire: &'a spacedeck_core::render::WireCommand,
+    ) -> spacedeck_core::transport::BoxFuture<
+        'a,
+        Result<spacedeck_core::render::WireCommand, spacedeck_core::transport::TransportError>,
+    > {
+        spacedeck_core::transport::Transport::wire_command_for(&self.inner, host, wire)
+    }
+
+    fn exec<'a>(
+        &'a self,
+        host: &'a Host,
+        command: &'a str,
+        stdin: Option<&'a [u8]>,
+    ) -> spacedeck_core::transport::BoxFuture<
+        'a,
+        Result<spacedeck_core::transport::ExecOutcome, spacedeck_core::transport::TransportError>,
+    > {
+        Box::pin(async move {
+            let script = decoded_script(command).unwrap_or_default();
+            let is_poll =
+                script.contains("sd_report() {") && script.contains("SD_SUPERVISOR_RESULT");
+            let is_occupancy = script.contains("printf 'slot=%s\\n'");
+            let mut outcome = self.inner.exec(host, command, stdin).await?;
+            if is_poll {
+                outcome.stdout = self.hold_terminal_lines(&outcome.stdout);
+            } else if is_occupancy
+                && self.hold_slot
+                && self.in_window.load(std::sync::atomic::Ordering::Acquire)
+                && !outcome.stdout.lines().any(|line| line.trim() == "slot=0")
+            {
+                outcome.stdout.push_str("slot=0\n");
+            }
+            Ok(outcome)
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_coordinated_drain_waits_for_a_finished_member_to_quiesce_before_the_next() {
+    use spacedeck_core::schedule::{
+        SubmitOptions, SubmittedSubmission, prepare_submission, submit_prepared_with_run_authority,
+    };
+
+    let mut fixture_owner = ResumeCapFixture::new("coordinated-quiesce", 2);
+    fixture_owner.fixture_mut().host.local = true;
+    let fixture = fixture_owner.fixture();
+    let transport = EpilogueWindow::new(false);
+    let client = JobClient::new(&transport);
+    let hosts = vec![fixture.host.clone()];
+    let resolve = |_: &str| Ok(hosts.clone());
+    let limits = spacedeck_core::inventory::Limits::default();
+    let authority =
+        explicit_run_authority(&client, &fixture.host, "coordinated-quiesce-test").await;
+    // The target reports the first point's exit code while its supervisor is
+    // still alive, so the run permit cannot be released yet. The drain once
+    // freed the slot at the exit code, never looked at the point again, found
+    // admission full and gave the second point up as having no room.
+    let manifest_text = r#"
+[manifest]
+name = "coordinated-quiesce"
+on = "sandbox"
+max_parallel = 1
+
+[matrix]
+seed = ["first", "second"]
+
+[job]
+command = ["true"]
+"#;
+    let prepared = prepare_submission(manifest_text, None, None, &limits, &resolve).unwrap();
+    let options = SubmitOptions {
+        drain_to_completion: true,
+        ..SubmitOptions::default()
+    };
+    let submitted = submit_prepared_with_run_authority(
+        &client,
+        &prepared,
+        &options,
+        &authority,
+        &hosts,
+        &spacedeck_core::schedule::SilentObserver,
+    )
+    .await
+    .unwrap();
+    let SubmittedSubmission::Matrix(report) = submitted.outcome else {
+        panic!("expected a coordinated matrix submission");
+    };
+    assert!(
+        transport
+            .rewritten
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0,
+        "the drain never observed a member inside its epilogue window"
+    );
+    assert!(
+        report.report.unplaced.is_empty(),
+        "a member was given up while the earlier one was quiescing: {:?}",
+        report.report
+    );
+    assert_eq!(report.report.succeeded(), 2, "{:?}", report.report);
+    for outcome in &report.report.finished {
+        await_resume_cap_settled(&client, &fixture.host, &outcome.id).await;
+    }
+
+    let root = fixture.root.clone();
+    fixture_owner.cleanup_proven();
+    drop(fixture_owner);
+    assert!(
+        !root.exists(),
+        "coordinated quiescence fixture remained after clean jobs"
+    );
+}
+
+#[tokio::test]
+async fn a_drain_waits_for_a_finished_job_to_release_its_slot_before_the_next() {
+    use spacedeck_core::schedule::{DrainOptions, SilentObserver, drain};
+
+    let mut fixture_owner = ResumeCapFixture::new("slot-quiesce", 1);
+    fixture_owner.fixture_mut().host.local = true;
+    let fixture = fixture_owner.fixture();
+    let transport = EpilogueWindow::new(true);
+    let client = JobClient::new(&transport);
+    // The host has one slot, so the cap is its lease. The target reports the
+    // first point's exit code before its supervisor releases that lease. The
+    // drain once stopped watching at the exit code, read the lease as no room
+    // with nothing left to wait for, and gave the second point up unpaced.
+    let manifest = Manifest::from_toml(
+        r#"
+[manifest]
+name = "slot-quiesce"
+on = "sandbox"
+
+[matrix]
+seed = ["first", "second"]
+
+[job]
+command = ["true"]
+"#,
+    )
+    .unwrap();
+    let planned = manifest.expand(256).unwrap();
+    let options = DrainOptions {
+        max_parallel: 8,
+        log_cap_bytes: 0,
+        poll_interval: Duration::from_millis(100),
+        ..DrainOptions::default()
+    };
+    let hosts = vec![fixture.host.clone()];
+    let report = drain(
+        &client,
+        &hosts,
+        &manifest,
+        &planned,
+        &options,
+        &SilentObserver,
+    )
+    .await
+    .unwrap();
+    assert!(
+        transport
+            .rewritten
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0,
+        "the drain never observed a job inside its epilogue window"
+    );
+    assert!(
+        report.unplaced.is_empty(),
+        "a job was given up while the earlier one still held the slot: {report:?}"
+    );
+    assert_eq!(report.succeeded(), 2, "{report:?}");
+    for outcome in &report.finished {
+        await_resume_cap_settled(&client, &fixture.host, &outcome.id).await;
+    }
+
+    let root = fixture.root.clone();
+    fixture_owner.cleanup_proven();
+    drop(fixture_owner);
+    assert!(
+        !root.exists(),
+        "slot quiescence fixture remained after clean jobs"
+    );
+}
+
+#[tokio::test]
+async fn a_member_whose_group_outlives_its_supervisor_ends_the_drain_with_a_reason() {
+    use spacedeck_core::schedule::{
+        SubmitOptions, SubmittedSubmission, prepare_submission, submit_prepared_with_run_authority,
+    };
+
+    let mut fixture_owner = ResumeCapFixture::new("coordinated-linger", 2);
+    fixture_owner.fixture_mut().host.local = true;
+    let fixture = fixture_owner.fixture();
+    let transport = EpilogueWindow {
+        linger: true,
+        ..EpilogueWindow::new(false)
+    };
+    let client = JobClient::new(&transport);
+    let hosts = vec![fixture.host.clone()];
+    let resolve = |_: &str| Ok(hosts.clone());
+    let limits = spacedeck_core::inventory::Limits::default();
+    let authority = explicit_run_authority(&client, &fixture.host, "coordinated-linger-test").await;
+    // The first point's group reads alive after its supervisor left, so its
+    // run permit can never be released and fills the cap. That is a static
+    // hold, like `unkillable`: the drain says so instead of polling forever.
+    let manifest_text = r#"
+[manifest]
+name = "coordinated-linger"
+on = "sandbox"
+max_parallel = 1
+
+[matrix]
+seed = ["first", "second"]
+
+[job]
+command = ["true"]
+"#;
+    let prepared = prepare_submission(manifest_text, None, None, &limits, &resolve).unwrap();
+    let options = SubmitOptions {
+        drain_to_completion: true,
+        ..SubmitOptions::default()
+    };
+    let submitted = tokio::time::timeout(
+        Duration::from_secs(60),
+        submit_prepared_with_run_authority(
+            &client,
+            &prepared,
+            &options,
+            &authority,
+            &hosts,
+            &spacedeck_core::schedule::SilentObserver,
+        ),
+    )
+    .await
+    .expect("a lingering group kept the drain waiting")
+    .unwrap();
+    let SubmittedSubmission::Matrix(report) = submitted.outcome else {
+        panic!("expected a coordinated matrix submission");
+    };
+    assert!(
+        transport
+            .rewritten
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0,
+        "the drain never observed the lingering group"
+    );
+    assert_eq!(report.report.succeeded(), 1, "{:?}", report.report);
+    assert_eq!(
+        report.report.unplaced,
+        vec![(
+            1,
+            "a terminal job still holds the manifest max_parallel budget".to_owned()
+        )],
+        "{:?}",
+        report.report
+    );
+
+    let direct_transport = explicit_local_host_transport();
+    let direct = JobClient::new(&direct_transport);
+    for outcome in &report.report.finished {
+        await_resume_cap_settled(&direct, &fixture.host, &outcome.id).await;
+    }
+    let root = fixture.root.clone();
+    fixture_owner.cleanup_proven();
+    drop(fixture_owner);
+    assert!(
+        !root.exists(),
+        "coordinated linger fixture remained after clean jobs"
     );
 }

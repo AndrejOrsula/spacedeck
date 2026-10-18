@@ -571,8 +571,11 @@ mod tests {
                 index: 0,
                 util,
                 temp: 40,
+                util_unknown: false,
+                temp_unknown: false,
             }],
             gpu_procs: 0,
+            gpu_procs_unknown: false,
             sampled_by: Some("cli".to_owned()),
             processes: None,
         }
@@ -699,6 +702,7 @@ mod tests {
     fn point_process_omissions_survive_ring_serialization() {
         let sample = Point {
             gpu_procs: 12,
+            gpu_procs_unknown: false,
             processes: Some(
                 (0..12)
                     .map(|pid| GpuProcess {

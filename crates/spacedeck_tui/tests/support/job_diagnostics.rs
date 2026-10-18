@@ -77,9 +77,12 @@ fn context() -> spacedeck::job_diagnostics::TelemetryContext {
                     index,
                     util: (index * 7 + u32::try_from(second).expect("second fits")) % 101,
                     temp: 40,
+                    util_unknown: false,
+                    temp_unknown: false,
                 })
                 .collect(),
             gpu_procs: 8,
+            gpu_procs_unknown: false,
             sampled_by: Some(if second % 2 == 0 {
                 "native".to_owned()
             } else {

@@ -21,6 +21,9 @@ use tower::ServiceExt as _;
 mod schema;
 use schema::conforms;
 
+#[path = "support/log_bounds.rs"]
+mod log_bounds_fixture;
+
 struct Unavailable;
 
 impl Transport for Unavailable {
@@ -146,6 +149,107 @@ fn assert_evidence(body: &serde_json::Value) {
     assert_eq!(body["lookup"]["answered"], 0);
     assert_eq!(body["lookup"]["failed"], 1);
     assert_eq!(body["lookup"]["failures"][0]["host"], "offline");
+}
+
+/// The local transport, except that call number `fail_at` (one-based) is a
+/// retryable read timeout.
+struct FailNth {
+    inner: spacedeck::transport::LocalTransport,
+    calls: std::sync::atomic::AtomicUsize,
+    fail_at: usize,
+}
+
+impl FailNth {
+    fn new(fail_at: usize) -> Arc<Self> {
+        Arc::new(Self {
+            inner: spacedeck::transport::LocalTransport::new(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            fail_at,
+        })
+    }
+}
+
+impl Transport for FailNth {
+    fn exec<'a>(
+        &'a self,
+        host: &'a spacedeck::Host,
+        command: &'a str,
+        stdin: Option<&'a [u8]>,
+    ) -> BoxFuture<'a, Result<ExecOutcome, TransportError>> {
+        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        if call == self.fail_at {
+            return Box::pin(async move {
+                Err(TransportError::ReadTimedOut {
+                    host: host.name.clone(),
+                    timeout_ms: 1,
+                })
+            });
+        }
+        self.inner.exec(host, command, stdin)
+    }
+}
+
+/// A log read that fails after the lookup found the job keeps the failure's
+/// host and retryability on both served faces, as the CLI does, instead of a
+/// bare internal error; and the REST slice carries `size`, as MCP's does.
+#[tokio::test]
+async fn a_log_read_that_fails_after_its_lookup_stays_typed() {
+    const TOKEN: &str = "log-read-test";
+    // The log read is the last call of a request on a fresh deck; count them.
+    let counting = FailNth::new(usize::MAX);
+    let fixture = log_bounds_fixture::stored_log_job_over("typed-count", counting.clone());
+    let job = fixture.job.clone();
+    let router = spacedeck_server::http::router(fixture.deck.clone(), TOKEN.to_owned());
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/jobs/{job}/logs"))
+                .header("Authorization", format!("Bearer {TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["size"], fixture.stdout_bytes, "{body}");
+    let log_read = counting.calls.load(std::sync::atomic::Ordering::SeqCst);
+    fixture.cleanup();
+
+    let fixture = log_bounds_fixture::stored_log_job_over("typed-rest", FailNth::new(log_read));
+    let router = spacedeck_server::http::router(fixture.deck.clone(), TOKEN.to_owned());
+    let body = rest_unavailable(&router, &format!("/api/v1/jobs/{job}/logs"), TOKEN).await;
+    assert_eq!(body["ok"], false, "{body}");
+    assert_eq!(body["code"], "unreachable", "{body}");
+    assert_eq!(body["host"], "target", "{body}");
+    assert_eq!(body["retryable"], true, "{body}");
+    fixture.cleanup();
+
+    let fixture = log_bounds_fixture::stored_log_job_over("typed-mcp", FailNth::new(log_read));
+    let router = spacedeck_server::http::router(fixture.deck.clone(), TOKEN.to_owned());
+    let (client, server) = mcp_client(router, TOKEN).await;
+    let error = client
+        .call_tool(
+            CallToolRequestParams::new("job_logs").with_arguments(
+                serde_json::json!({"job_id": job})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .await
+        .expect_err("a failed log read is not a log slice");
+    let rmcp::ServiceError::McpError(error) = error else {
+        panic!("expected typed MCP error: {error:?}");
+    };
+    let data = error.data.expect("structured log read failure");
+    assert_eq!(data["code"], "unreachable", "{data}");
+    assert_eq!(data["host"], "target", "{data}");
+    assert_eq!(data["retryable"], true, "{data}");
+    client.cancel().await.unwrap();
+    server.abort();
+    fixture.cleanup();
 }
 
 /// A cancel that could not ask the only host is `unreachable` over

@@ -1757,6 +1757,8 @@ struct EffectExecutor {
     /// The token of the revocation in flight, so a repeat neither queues
     /// behind it nor is lost when a source swap or logout cancels it.
     in_flight_revoke: Rc<RefCell<Option<(u64, String)>>>,
+    /// Revocations that failed retryably and wait on a browser timer.
+    revoke_retries: Rc<RefCell<spacedeck_tui::app::RevokeRetries>>,
     epoch: Rc<Cell<u64>>,
     /// A typed or URL token the server has not yet accepted.
     ///
@@ -1793,6 +1795,7 @@ impl EffectExecutor {
             queued_revokes: Rc::new(RefCell::new(VecDeque::new())),
             revoke_queue_dropped: Rc::new(Cell::new(false)),
             in_flight_revoke: Rc::new(RefCell::new(None)),
+            revoke_retries: Rc::new(RefCell::new(spacedeck_tui::app::RevokeRetries::default())),
             epoch: Rc::new(Cell::new(0)),
             unsaved_token: Rc::new(RefCell::new(None)),
             saved_token: Rc::new(RefCell::new(String::new())),
@@ -2028,6 +2031,35 @@ impl EffectExecutor {
         queue.push_back(token);
     }
 
+    /// Notes how a revocation ended. A retryable failure is queued again
+    /// after its wait (and says so); success, a refusal, or spent retries
+    /// forget the token, which then expires at its TTL if still live.
+    fn record_revocation(&self, token: String, failure: Option<bool>) {
+        let Some(retryable) = failure else {
+            self.revoke_retries.borrow_mut().settled(&token);
+            return;
+        };
+        let delay = self.revoke_retries.borrow_mut().failed(&token, retryable);
+        let Some(delay) = delay else {
+            "plan revocation failed; the plan expires on its own"
+                .clone_into(&mut self.app.borrow_mut().status);
+            return;
+        };
+        self.app.borrow_mut().status =
+            format!("plan revocation failed; retrying in {}s", delay.as_secs());
+        let runtime = self.clone();
+        let wait_ms = i32::try_from(delay.as_millis()).unwrap_or(i32::MAX);
+        wasm_bindgen_futures::spawn_local(async move {
+            let _ = browser_timeout(std::future::pending::<()>(), wait_ms).await;
+            // Logout takes every waiting retry for its own last attempt.
+            if runtime.revoke_retries.borrow().waiting(&token) {
+                runtime.mark_dirty();
+                runtime.queue_revoke(token);
+                runtime.pump_revokes();
+            }
+        });
+    }
+
     /// Sends the next queued revocation once the revoke slot is free and a
     /// source can carry it; with no source the queue waits for the next one.
     fn pump_revokes(&self) {
@@ -2086,6 +2118,7 @@ impl EffectExecutor {
                 .into_iter()
                 .filter(|token| !after.contains(token))
                 .collect(),
+            true,
         );
     }
 
@@ -2143,6 +2176,7 @@ impl EffectExecutor {
         let mut tokens = held_plan_tokens(&self.app.borrow(), &self.pending.borrow());
         tokens.append(&mut in_flight_approved);
         tokens.extend(self.queued_revokes.borrow_mut().drain(..));
+        tokens.extend(self.revoke_retries.borrow_mut().take_all());
         // Logout has already aborted it, and the server may never have seen it.
         tokens.extend(
             self.in_flight_revoke
@@ -2150,12 +2184,17 @@ impl EffectExecutor {
                 .take()
                 .map(|(_, token)| token),
         );
-        self.revoke_tokens(tokens);
+        // The source goes with the logout, so these are sent once.
+        self.revoke_tokens(tokens, false);
     }
 
     /// Revokes `tokens` directly through the source, outside the request book,
     /// so a wipe or logout that forgets the book still withdraws them.
-    fn revoke_tokens(&self, mut tokens: Vec<String>) {
+    ///
+    /// With `retry`, for a wipe that keeps its source, each outcome goes to
+    /// the shared retry policy as a revocation through the book would, so a
+    /// transient failure is sent again rather than left to the TTL.
+    fn revoke_tokens(&self, mut tokens: Vec<String>, retry: bool) {
         let Some(ops) = self.ops.borrow().as_ref().cloned() else {
             // No credential authority remains after logout or token refusal.
             return;
@@ -2169,7 +2208,17 @@ impl EffectExecutor {
         let epoch = self.epoch.get();
         wasm_bindgen_futures::spawn_local(async move {
             for token in tokens.drain(..) {
-                let _ = browser_timeout(ops.revoke_plan(&token), WATCH_CLEANUP_TIMEOUT_MS).await;
+                let answer =
+                    browser_timeout(ops.revoke_plan(&token), WATCH_CLEANUP_TIMEOUT_MS).await;
+                if retry && runtime.epoch.get() == epoch {
+                    // A timeout says nothing about the token; it may be retried.
+                    let failure = match answer {
+                        Some(Ok(_)) => None,
+                        Some(Err(error)) => Some(error.retryable),
+                        None => Some(true),
+                    };
+                    runtime.record_revocation(token, failure);
+                }
             }
             if runtime.epoch.get() == epoch {
                 runtime.mark_dirty();
@@ -2864,14 +2913,7 @@ impl EffectExecutor {
         // Every answer, from every request this executor starts, re-enters
         // here; even a fenced one finishes tickets and so changes `busy`.
         self.mark_dirty();
-        // Only this ticket's own revocation: a cancelled one finishing late
-        // must not clear the one re-sent in its place.
-        if ticket.slot == RequestSlot::RevokePlan {
-            let mut in_flight = self.in_flight_revoke.borrow_mut();
-            if in_flight.as_ref().is_some_and(|(id, _)| *id == ticket.id) {
-                *in_flight = None;
-            }
-        }
+        let revocation = self.take_revocation(ticket, &answer);
         // Before any fence: an answer for a row the operator has since left is
         // still the server accepting the token.
         self.settle_unsaved_token(&answer);
@@ -2928,6 +2970,9 @@ impl EffectExecutor {
         } else {
             false
         };
+        if let Some((token, failure)) = revocation {
+            self.record_revocation(token, failure);
+        }
         if ticket.slot == RequestSlot::RevokePlan && self.revoke_queue_dropped.replace(false) {
             REVOKE_QUEUE_DROPPED.clone_into(&mut self.app.borrow_mut().status);
         }
@@ -2976,6 +3021,29 @@ impl EffectExecutor {
         if let Some(sender) = self.test_completion.borrow_mut().take() {
             let _ = sender.send(());
         }
+    }
+
+    /// The token and outcome of this ticket's own revocation, if it is the
+    /// one in flight: a cancelled one finishing late must not clear the one
+    /// re-sent in its place. The outcome is `None` on success, else whether
+    /// the failure is retryable.
+    fn take_revocation(
+        &self,
+        ticket: &RequestTicket,
+        answer: &BrowserAnswer,
+    ) -> Option<(String, Option<bool>)> {
+        let BrowserAnswer::RevokePlan { result, .. } = answer else {
+            return None;
+        };
+        if ticket.slot != RequestSlot::RevokePlan {
+            return None;
+        }
+        let mut in_flight = self.in_flight_revoke.borrow_mut();
+        if in_flight.as_ref().is_none_or(|(id, _)| *id != ticket.id) {
+            return None;
+        }
+        let failure = result.as_ref().err().map(|error| error.retryable);
+        in_flight.take().map(|(_, token)| (token, failure))
     }
 
     fn plan_token_is_held(&self, token: &str) -> bool {
@@ -5312,6 +5380,7 @@ mod tests {
         start_release: Rc<RefCell<Option<futures::channel::oneshot::Receiver<()>>>>,
         resumes: Rc<RefCell<Vec<ResumeRequest>>>,
         resume_fails: Rc<Cell<bool>>,
+        revoke_transient_failures: Rc<Cell<usize>>,
         fleet_calls: Rc<Cell<usize>>,
         fleet_release: Rc<RefCell<Option<futures::channel::oneshot::Receiver<()>>>>,
         fleet_started: Rc<RefCell<Option<futures::channel::oneshot::Sender<()>>>>,
@@ -5343,6 +5412,7 @@ mod tests {
                     start_release: Rc::new(RefCell::new(None)),
                     resumes,
                     resume_fails: Rc::new(Cell::new(false)),
+                    revoke_transient_failures: Rc::new(Cell::new(0)),
                     fleet_calls: Rc::new(Cell::new(0)),
                     fleet_release: Rc::new(RefCell::new(None)),
                     fleet_started: Rc::new(RefCell::new(None)),
@@ -5540,8 +5610,16 @@ mod tests {
             let token = token.to_owned();
             let revoked = Rc::clone(&self.revoked);
             let error = self.revoke_error.clone();
+            let transient = Rc::clone(&self.revoke_transient_failures);
             Box::pin(async move {
                 revoked.borrow_mut().push(token.clone());
+                if transient.get() > 0 {
+                    transient.set(transient.get() - 1);
+                    return Err(spacedeck_tui::ops::OpsError::transport(
+                        "server unreachable",
+                        true,
+                    ));
+                }
                 match error {
                     Some(error) => Err(spacedeck_tui::ops::OpsError::refused(error)),
                     None => Ok(format!("revoked {token}")),
@@ -6283,6 +6361,66 @@ mod tests {
         assert_eq!(new_revoked.borrow().as_slice(), &tokens[1..]);
     }
 
+    async fn wait_ms(ms: i32) {
+        let promise = wasm_bindgen_futures::js_sys::Promise::new(&mut |resolve, _| {
+            web_sys::window()
+                .expect("a window")
+                .set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms)
+                .expect("a timer");
+        });
+        wasm_bindgen_futures::JsFuture::from(promise)
+            .await
+            .expect("the timer fires");
+    }
+
+    fn first_retry_ms() -> i32 {
+        i32::try_from(spacedeck_tui::app::REVOKE_RETRY_DELAYS[0].as_millis()).unwrap()
+    }
+
+    /// A revocation that fails retryably goes out again after its wait,
+    /// instead of leaving the plan live for its whole TTL.
+    #[wasm_bindgen_test]
+    async fn a_revocation_that_fails_retryably_is_sent_again_after_its_wait() {
+        let (source, revoked) = RecordingOps::new(None);
+        source.revoke_transient_failures.set(1);
+        let (app, runtime) = revoking_runtime(&source);
+        runtime.dispatch(Effect::RevokePlan {
+            token: "plan".to_owned(),
+        });
+        settle().await;
+        assert_eq!(revoked.borrow().as_slice(), ["plan"]);
+        assert!(
+            app.borrow().status.contains("retrying in 2s"),
+            "{}",
+            app.borrow().status
+        );
+        wait_ms(first_retry_ms() - 500).await;
+        assert_eq!(revoked.borrow().len(), 1, "retried before its wait");
+        wait_ms(700).await;
+        settle().await;
+        assert_eq!(revoked.borrow().as_slice(), ["plan", "plan"]);
+        assert!(!runtime.revoke_retries.borrow().waiting("plan"));
+    }
+
+    /// Logout sends a waiting retry once, and the timer it leaves behind does
+    /// not send it again.
+    #[wasm_bindgen_test]
+    async fn logout_sends_a_waiting_revocation_retry_once() {
+        let (source, revoked) = RecordingOps::new(None);
+        source.revoke_transient_failures.set(1);
+        let (_, runtime) = revoking_runtime(&source);
+        runtime.dispatch(Effect::RevokePlan {
+            token: "plan".to_owned(),
+        });
+        settle().await;
+        runtime.forget_token();
+        settle().await;
+        assert_eq!(revoked.borrow().as_slice(), ["plan", "plan"]);
+        wait_ms(first_retry_ms() + 200).await;
+        settle().await;
+        assert_eq!(revoked.borrow().as_slice(), ["plan", "plan"]);
+    }
+
     /// Logout aborts the revocation in flight; the last revocations it sends
     /// before dropping the source include that one.
     #[wasm_bindgen_test]
@@ -6335,6 +6473,48 @@ mod tests {
                 .and_then(|confirmation| confirmation.plan_token.as_deref()),
             Some("sync-plan")
         );
+    }
+
+    /// A wipe's revocation that fails transiently is sent again after its
+    /// wait, like one through the request book, and the kept plan is still
+    /// never revoked.
+    #[wasm_bindgen_test]
+    async fn a_wipe_revocation_that_fails_retryably_is_sent_again() {
+        let (source, revoked) = RecordingOps::new(None);
+        source.revoke_transient_failures.set(1);
+        let mut initial = App::new(Vec::new());
+        initial.face = spacedeck_tui::app::Face::Browser;
+        initial.confirmation = Some(spacedeck_tui::app::ConfirmationMeta {
+            plan_token: Some("sync-plan".to_owned()),
+            expires_at: Some(u64::MAX),
+            action: Some("sync".to_owned()),
+        });
+        initial.pending_plan = Some(spacedeck_tui::PendingPlan::Sync(
+            spacedeck_tui::ops::SyncRequest {
+                profile: "code".to_owned(),
+                on: None,
+                plan_only: false,
+                plan_token: Some("sync-plan".to_owned()),
+            },
+        ));
+        initial.submit_plan_token = Some("submit-plan".to_owned());
+        let app = Rc::new(RefCell::new(initial));
+        let ops: Rc<dyn FleetOps> = source.clone();
+        let runtime = super::EffectExecutor::new(Rc::clone(&app), Rc::new(RefCell::new(Some(ops))));
+
+        runtime.clear_private_state();
+        settle().await;
+        assert_eq!(revoked.borrow().as_slice(), ["submit-plan"]);
+        assert!(
+            app.borrow().status.contains("retrying in 2s"),
+            "{}",
+            app.borrow().status
+        );
+
+        wait_ms(first_retry_ms() + 200).await;
+        settle().await;
+        assert_eq!(revoked.borrow().as_slice(), ["submit-plan", "submit-plan"]);
+        assert!(!runtime.revoke_retries.borrow().waiting("submit-plan"));
     }
 
     fn test_plan<R>(
@@ -7986,7 +8166,9 @@ mod tests {
             memory_used_mb: Some(4096),
             memory: None,
             utilization_pct: 0,
+            utilization_unknown: false,
             temperature_c: 40,
+            temperature_unknown: false,
             uuid: None,
         }];
         let mut app = App::new(Vec::new());

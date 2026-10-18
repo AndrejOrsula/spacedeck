@@ -152,7 +152,15 @@ fn classify_submit(error: &spacedeck::schedule::SubmitError) -> CliError {
         // Another client holds the token right now; the same call later can
         // succeed and nothing was placed here.
         E::TokenPending { .. } => CliError::usage(message).with_retryable(true),
-        E::TokenConflict { .. } | E::Fingerprint(_) => CliError::usage(message),
+        // The gang fitted and lost its reservations to the run's other
+        // members; the claim and manifest store already ran.
+        E::GangReservationRefused => CliError::total_failure(message)
+            .with_code(ErrorCode::Internal)
+            .with_retryable(true),
+        // The shared code, which the served faces send too.
+        E::TokenConflict { .. } | E::Fingerprint(_) => {
+            CliError::usage(message).with_code(ErrorCode::from(error))
+        }
         // Admission is decided after the claim and the manifest store, so a
         // gang that does not fit has still executed something.
         E::GangAdmission(_)
@@ -1029,6 +1037,7 @@ fn submit_error_is_indeterminate(error: &spacedeck::schedule::SubmitError) -> bo
         | spacedeck::schedule::SubmitError::TokenPending { .. }
         | spacedeck::schedule::SubmitError::TokenConflict { .. }
         | spacedeck::schedule::SubmitError::GangAdmission(_)
+        | spacedeck::schedule::SubmitError::GangReservationRefused
         | spacedeck::schedule::SubmitError::Fingerprint(_) => false,
     }
 }
@@ -2456,35 +2465,6 @@ async fn foreign_rows(
     (foreign, denied)
 }
 
-/// The row as `jobs --json` sends it, and as `/api/v1/jobs` sends the same one.
-///
-/// The rows themselves are [`spacedeck::listing::JobRecord`], built by the core
-/// listing every face now calls; this is only the JSON shape the CLI publishes,
-/// which is a wire contract and stays where it is written down.
-fn row_as_json(row: &spacedeck::listing::JobRecord) -> serde_json::Value {
-    let mut body = serde_json::json!({
-        "job_id": row.job_id,
-        "host": row.host,
-        "tag": row.tag,
-        "manifest_id": row.manifest_id,
-        "gang_id": row.gang_id,
-        "status": row.status.to_string(),
-    });
-    // Liveness uncertainty is evidence about this row, not a host-wide
-    // failure. Keep it additive and omit it for old/healthy observations so
-    // readers that compare the historical shape still see the same object.
-    if let Some(error) = row.liveness_error.as_deref() {
-        body["liveness_error"] = serde_json::json!(error);
-    }
-    if let Some(run_id) = row.run_id.as_ref() {
-        body["run_id"] = serde_json::json!(run_id.as_str());
-    }
-    if let Some(error) = row.run_id_error.as_deref() {
-        body["run_id_error"] = serde_json::json!(error);
-    }
-    body
-}
-
 pub async fn list(
     cli: &crate::Cli,
     args: &JobsArgs,
@@ -2611,7 +2591,10 @@ async fn list_once(
     };
 
     if cli.json {
-        let jobs: Vec<_> = rows.iter().map(row_as_json).collect();
+        let jobs: Vec<_> = rows
+            .iter()
+            .map(spacedeck::listing::JobRecord::to_json)
+            .collect();
         println!(
             "{}",
             serde_json::json!({
@@ -3632,7 +3615,7 @@ pub async fn cancel(
         });
     }
 
-    let results = cancel_targets(&client, &targets, args.grace).await?;
+    let results = cancel_targets(&client, &targets, args.grace, concurrency).await?;
     print_cancel_results(cli, &results, &unanswered);
     Ok(cancel_exit_code(&results, unanswered.len()))
 }
@@ -3813,31 +3796,52 @@ async fn cancel_targets(
     client: &JobClient<'_>,
     targets: &[(&Host, JobId)],
     grace: u32,
+    concurrency: usize,
 ) -> Result<Vec<CancelResult>, CliError> {
     // Every target is asked, whatever the one before it answered: a row per
     // job is what the caller reads, and a failure on the second host must not
-    // discard what the first one already did.
-    let mut results = Vec::with_capacity(targets.len());
-    for (host, id) in targets {
-        let (outcome, error) = match client.cancel(host, id, grace).await {
-            Ok(outcome) => (Some(outcome), None),
-            Err(error) if cancel_error_is_indeterminate(&error) => {
-                // Keep the typed error long enough to classify it. A timeout
-                // or target-side cancel failure may have arrived after SIGTERM
-                // was accepted, so converting it to the generic dispatch error
-                // would incorrectly return usage code 2.
-                (Some(CancelOutcome::Indeterminate), Some(error.into()))
+    // discard what the first one already did. Hosts are asked at
+    // once and one host's jobs one after another: each cancel can wait out
+    // its grace on the target, so a series over the fleet took the sum.
+    let runs = spacedeck::fanout::host_runs(
+        targets
+            .iter()
+            .map(|(host, id)| (host.name.as_str(), id.as_str())),
+    );
+    let mut asks = Vec::with_capacity(runs.len());
+    for run in runs {
+        asks.push(async move {
+            let mut answers = Vec::with_capacity(run.len());
+            for index in run {
+                let (host, id) = &targets[index];
+                answers.push((index, cancel_one(client, host, id, grace).await));
             }
-            Err(error) => (None, Some(error.into())),
-        };
-        results.push(CancelResult {
-            host: host.name.clone(),
-            id: id.clone(),
-            outcome,
-            error,
+            answers
         });
     }
-    Ok(results)
+    Ok(spacedeck::fanout::in_given_order(
+        spacedeck::fanout::buffered(asks, concurrency).await,
+    ))
+}
+
+async fn cancel_one(client: &JobClient<'_>, host: &Host, id: &JobId, grace: u32) -> CancelResult {
+    let (outcome, error) = match client.cancel(host, id, grace).await {
+        Ok(outcome) => (Some(outcome), None),
+        Err(error) if cancel_error_is_indeterminate(&error) => {
+            // Keep the typed error long enough to classify it. A timeout
+            // or target-side cancel failure may have arrived after SIGTERM
+            // was accepted, so converting it to the generic dispatch error
+            // would incorrectly return usage code 2.
+            (Some(CancelOutcome::Indeterminate), Some(error.into()))
+        }
+        Err(error) => (None, Some(error.into())),
+    };
+    CancelResult {
+        host: host.name.clone(),
+        id: id.clone(),
+        outcome,
+        error,
+    }
 }
 
 /// The `--json` row for one asked target.
@@ -4824,10 +4828,10 @@ async fn run_profile_with_cancel(
     // path in the profile looks like and what a fleet that has simply not run
     // the workload yet does not.
     let absent = outcomes.iter().filter(|o| o.source_absent()).count();
-    let all_absent = absent > 0 && absent == outcomes.len();
+    let all_absent = spacedeck::sync::every_source_absent(&outcomes);
     let failed = outcomes
         .iter()
-        .filter(|o| !o.ok() && (all_absent || !o.source_absent()))
+        .filter(|o| o.fails_fan_out(all_absent))
         .count();
     if cli.json {
         println!(
@@ -6460,6 +6464,27 @@ mod tests {
         assert_eq!(error.code, Some(spacedeck::contract::ErrorCode::NotFound));
     }
 
+    /// A token owned by a different submission carries the shared code the
+    /// served faces send; one another client is claiming stays retryable.
+    #[test]
+    fn submit_token_errors_carry_the_shared_classification() {
+        let conflict = classify_submit(&spacedeck::schedule::SubmitError::TokenConflict {
+            token: "t".to_owned(),
+            owner: "o".to_owned(),
+        });
+        assert_eq!(conflict.exit, spacedeck::contract::ExitCode::Usage);
+        assert_eq!(
+            conflict.code,
+            Some(spacedeck::contract::ErrorCode::InvalidArguments)
+        );
+
+        let pending = classify_submit(&spacedeck::schedule::SubmitError::TokenPending {
+            token: "t".to_owned(),
+        });
+        assert_eq!(pending.exit, spacedeck::contract::ExitCode::Usage);
+        assert_eq!(pending.retryable, Some(true));
+    }
+
     #[test]
     fn resume_run_id_is_optional_and_requires_canonical_lowercase_hex() {
         let omitted = crate::Cli::try_parse_from(["spacedeck", "resume", "sweep"])
@@ -7418,14 +7443,14 @@ mod tests {
             status: spacedeck::job::JobStatus::Running,
             liveness_error: None,
         };
-        let body = super::row_as_json(&healthy);
+        let body = healthy.to_json();
         assert!(body.get("liveness_error").is_none(), "{body}");
 
         let uncertain = spacedeck::listing::JobRecord {
             liveness_error: Some("process_group_liveness_unknown".to_owned()),
             ..healthy
         };
-        let body = super::row_as_json(&uncertain);
+        let body = uncertain.to_json();
         assert_eq!(body["liveness_error"], "process_group_liveness_unknown");
         assert_eq!(body["status"], "running");
 
@@ -7434,7 +7459,7 @@ mod tests {
             run_id_error: Some("run_id_mismatch".to_owned()),
             ..uncertain
         };
-        let body = super::row_as_json(&coordinated);
+        let body = coordinated.to_json();
         assert_eq!(body["run_id"], "c".repeat(64));
         assert_eq!(body["run_id_error"], "run_id_mismatch");
     }
@@ -8890,7 +8915,7 @@ command = ["true"]
         let host = test_host("edge");
         let id = JobId::parse(FOLLOW_JOB_ID).expect("test job id");
 
-        let results = cancel_targets(&client, &[(&host, id)], 5)
+        let results = cancel_targets(&client, &[(&host, id)], 5, 4)
             .await
             .expect("a failed target is a row, not the end of the loop");
         assert_eq!(results.len(), 1);
@@ -8994,9 +9019,11 @@ command = ["true"]
     }
 
     /// Answers `up` like an idle target whose job directory is gone, and
-    /// refuses every call for `down`.
+    /// refuses every call for `down`. With `meet`, each cancel waits there
+    /// until as many hosts have reached their own.
     struct SplitCancelTransport {
         calls: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+        meet: Option<tokio::sync::Barrier>,
     }
 
     impl spacedeck::transport::Transport for SplitCancelTransport {
@@ -9033,6 +9060,11 @@ command = ["true"]
                         truncated: false,
                     });
                 }
+                if call == 4
+                    && let Some(meet) = &self.meet
+                {
+                    meet.wait().await;
+                }
                 let stdout = match call {
                     1 => format!(
                         "uname=Linux x86_64\nhost={0}\nsetsid=yes\nsetsid_wait=yes\nbase64=-d\nmachine_id={0}\nboot_id=boot-{0}\nhome=/tmp\n",
@@ -9055,6 +9087,7 @@ command = ["true"]
     async fn a_cancel_that_fails_on_its_second_target_keeps_the_first_row_and_is_partial() {
         let transport = SplitCancelTransport {
             calls: std::sync::Mutex::new(std::collections::HashMap::new()),
+            meet: None,
         };
         let client = JobClient::new(&transport);
         let up = test_host("up");
@@ -9062,7 +9095,7 @@ command = ["true"]
         let first = JobId::parse(FOLLOW_JOB_ID).expect("test job id");
         let second = JobId::mint();
 
-        let results = cancel_targets(&client, &[(&up, first), (&down, second)], 5)
+        let results = cancel_targets(&client, &[(&up, first), (&down, second)], 5, 4)
             .await
             .expect("every target is asked and answered as a row");
 
@@ -9080,6 +9113,36 @@ command = ["true"]
         assert_eq!(error.host.as_deref(), Some("down"));
         assert_eq!(results[1].describe().0, "failed");
         assert_eq!(cancel_exit_code(&results, 0), ExitCode::PartialFailure);
+    }
+
+    // A cancel waits out its grace on the target, so a series over the fleet
+    // took the sum of every wait. Each host's cancel here waits until the
+    // other's has arrived too, which a serial loop never lets happen: it
+    // would hang, and the timeout turns that into a failure.
+    #[tokio::test]
+    async fn a_multi_host_cancel_asks_the_hosts_at_once_and_keeps_the_rows_in_order() {
+        let transport = SplitCancelTransport {
+            calls: std::sync::Mutex::new(std::collections::HashMap::new()),
+            meet: Some(tokio::sync::Barrier::new(2)),
+        };
+        let client = JobClient::new(&transport);
+        let first = test_host("first");
+        let second = test_host("second");
+        let a = JobId::parse(FOLLOW_JOB_ID).expect("test job id");
+        let b = JobId::mint();
+
+        let results = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            cancel_targets(&client, &[(&first, a.clone()), (&second, b.clone())], 5, 4),
+        )
+        .await
+        .expect("both hosts were asked at once")
+        .expect("every target is answered as a row");
+
+        let rows: Vec<_> = results.iter().map(|r| (r.host.as_str(), &r.id)).collect();
+        assert_eq!(rows, vec![("first", &a), ("second", &b)]);
+        let outcomes: Vec<_> = results.iter().map(|r| &r.outcome).collect();
+        assert!(results.iter().all(CancelResult::stopped), "{outcomes:?}");
     }
 
     #[test]
@@ -9497,13 +9560,14 @@ command = ["true"]
         // the cancel is partial and the host gets its own `unreachable` row.
         let transport = SplitCancelTransport {
             calls: std::sync::Mutex::new(std::collections::HashMap::new()),
+            meet: None,
         };
         let client = JobClient::new(&transport);
         let up = test_host("up");
         let down = test_host("down");
         let id = JobId::parse(FOLLOW_JOB_ID).expect("test job id");
 
-        let results = cancel_targets(&client, &[(&up, id)], 5)
+        let results = cancel_targets(&client, &[(&up, id)], 5, 4)
             .await
             .expect("the reached target answers");
         assert!(results[0].stopped(), "{:?}", results[0].outcome);

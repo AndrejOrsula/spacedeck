@@ -1611,6 +1611,12 @@ mod run {
         pub truncated: bool,
     }
 
+    /// Whether every transfer of a fan-out failed only for a missing source.
+    #[must_use]
+    pub fn every_source_absent(outcomes: &[TransferOutcome]) -> bool {
+        !outcomes.is_empty() && outcomes.iter().all(TransferOutcome::source_absent)
+    }
+
     impl TransferOutcome {
         /// Whether the transfer and its verification both succeeded.
         #[must_use]
@@ -1646,6 +1652,17 @@ mod run {
         #[must_use]
         pub fn source_absent(&self) -> bool {
             self.exit == 23 && !self.truncated && only_missing_source_diagnostics(&self.stderr)
+        }
+
+        /// Whether this transfer counts against the fan-out it belongs to.
+        ///
+        /// A missing source is an idle host unless every host reports it
+        /// ([`every_source_absent`]), which is what a mistyped path in the
+        /// profile looks like. Every face scores `sync`, `copy` and `fetch`
+        /// this way; the host's own row still says nothing was transferred.
+        #[must_use]
+        pub fn fails_fan_out(&self, every_source_absent: bool) -> bool {
+            !self.ok() && (every_source_absent || !self.source_absent())
         }
 
         /// Whether the transfer failed because the host could not be reached.
@@ -2298,7 +2315,9 @@ mod run {
 
 #[cfg(feature = "system")]
 mod watch {
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     use notify::{RecursiveMode, Watcher as _};
@@ -2349,6 +2368,125 @@ mod watch {
         if is_real_change(event) {
             let _ = tx.send(());
         }
+    }
+
+    /// The platform watcher over a sync's sources, kept armed.
+    ///
+    /// A backend watches an inode, not a name: inotify drops the watch when a
+    /// source is deleted, and `notify` never adds it back. A source directory
+    /// removed and recreated, or a source file replaced by an editor's
+    /// rename-on-save, therefore fired once and then never again, while the
+    /// watch went on looking healthy. Each source's parent is watched too, for
+    /// events naming the source itself; one that creates, removes or renames a
+    /// source, or a watcher error, re-establishes the source watches before the
+    /// next sync. Re-arming unwatches first: `FSEvents` appends a path to its
+    /// stream on every `watch` without checking for one already there.
+    struct SourceWatch {
+        watcher: notify::RecommendedWatcher,
+        sources: Arc<[PathBuf]>,
+        rearm: Arc<AtomicBool>,
+    }
+
+    impl SourceWatch {
+        fn new(paths: &[PathBuf], tx: tokio::sync::watch::Sender<()>) -> Result<Self, SyncError> {
+            // Absolute, so the parent's events and the source's own name the
+            // source the same way.
+            let sources: Arc<[PathBuf]> = paths
+                .iter()
+                .map(|path| std::path::absolute(path).unwrap_or_else(|_| path.clone()))
+                .collect();
+            // FSEvents reports canonical paths, so a source under a symbolic
+            // link (`/tmp` on macOS) is matched by its resolved name as well.
+            let mut names: Vec<PathBuf> = sources.to_vec();
+            for source in sources.iter() {
+                if let Ok(resolved) = std::fs::canonicalize(source)
+                    && !names.contains(&resolved)
+                {
+                    names.push(resolved);
+                }
+            }
+            let watched: Arc<[PathBuf]> = names.into();
+            let rearm = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&rearm);
+            let mut backend = notify::recommended_watcher(move |event| {
+                if !concerns_sources(&event, &watched) {
+                    return;
+                }
+                if names_a_source(&event, &watched) {
+                    flag.store(true, Ordering::Release);
+                }
+                // A send failure means the receiver is gone, i.e. the watch is
+                // over.
+                signal(&tx, &event);
+            })
+            .map_err(|e| SyncError::NotRunnable {
+                message: e.to_string(),
+            })?;
+            for (path, source) in paths.iter().zip(sources.iter()) {
+                backend
+                    .watch(source, RecursiveMode::Recursive)
+                    .map_err(|e| SyncError::NotRunnable {
+                        message: format!("cannot watch {}: {e}", path.display()),
+                    })?;
+                // Best effort: without it the source is watched as before,
+                // and only a replacement goes unseen.
+                if let Some(parent) = source.parent() {
+                    let _ = backend.watch(parent, RecursiveMode::NonRecursive);
+                }
+            }
+            Ok(Self {
+                watcher: backend,
+                sources,
+                rearm,
+            })
+        }
+
+        /// Watches again any source whose watch the backend may have dropped.
+        ///
+        /// A source that is still missing stays unwatched; its parent reports
+        /// the moment it returns, which asks for this again.
+        fn rearm(&mut self) {
+            if self.rearm.swap(false, Ordering::AcqRel) {
+                for source in self.sources.iter() {
+                    let _ = self.watcher.unwatch(source);
+                    let _ = self.watcher.watch(source, RecursiveMode::Recursive);
+                }
+            }
+        }
+    }
+
+    /// Whether an event can affect a source: a parent's other entries cannot.
+    fn concerns_sources(event: &notify::Result<notify::Event>, sources: &[PathBuf]) -> bool {
+        match event {
+            Ok(event) if !event.paths.is_empty() => event
+                .paths
+                .iter()
+                .any(|path| sources.iter().any(|source| path.starts_with(source))),
+            _ => true,
+        }
+    }
+
+    /// Whether an event may have replaced a source or lost its watch.
+    ///
+    /// Only a creation, removal or rename of the source itself, a rescan
+    /// request or an error qualifies; an ordinary edit of a source file names
+    /// the source too, and re-arming on every save would churn the backend.
+    fn names_a_source(event: &notify::Result<notify::Event>, sources: &[PathBuf]) -> bool {
+        use notify::event::{EventKind, ModifyKind};
+
+        let Ok(event) = event else {
+            return true;
+        };
+        if event.need_rescan() {
+            return true;
+        }
+        matches!(
+            event.kind,
+            EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
+        ) && event
+            .paths
+            .iter()
+            .any(|path| sources.iter().any(|source| path == source))
     }
 
     /// Runs the dirty loop behind [`watch`].
@@ -2423,19 +2561,7 @@ mod watch {
     {
         let cancellation = SyncCancellation::new();
         let (tx, mut rx) = tokio::sync::watch::channel(());
-        let mut watcher = notify::recommended_watcher(move |event| {
-            signal(&tx, &event);
-        })
-        .map_err(|e| SyncError::NotRunnable {
-            message: e.to_string(),
-        })?;
-        for path in paths {
-            watcher
-                .watch(Path::new(path), RecursiveMode::Recursive)
-                .map_err(|e| SyncError::NotRunnable {
-                    message: format!("cannot watch {}: {e}", path.display()),
-                })?;
-        }
+        let mut sources = SourceWatch::new(paths, tx)?;
         if cancellation.is_cancelled() {
             return Ok(());
         }
@@ -2455,6 +2581,7 @@ mod watch {
             if cancellation.is_cancelled() {
                 return Ok(());
             }
+            sources.rearm();
             on_change().await;
         }
         Ok(())
@@ -2485,23 +2612,12 @@ mod watch {
         // nonblocking, one-value dirty signal instead of retaining one heap
         // event for every write in a build or editor save storm.
         let (tx, mut rx) = tokio::sync::watch::channel(());
-        let mut watcher = notify::recommended_watcher(move |event| {
-            // A send failure means the receiver is gone, i.e. the watch is over.
-            signal(&tx, &event);
-        })
-        .map_err(|e| SyncError::NotRunnable {
-            message: e.to_string(),
-        })?;
-
-        for path in paths {
-            watcher
-                .watch(Path::new(path), RecursiveMode::Recursive)
-                .map_err(|e| SyncError::NotRunnable {
-                    message: format!("cannot watch {}: {e}", path.display()),
-                })?;
-        }
-
-        run_until_stopped(&mut rx, &mut on_change, cancellation, DEBOUNCE).await
+        let mut sources = SourceWatch::new(paths, tx)?;
+        let mut armed = || {
+            sources.rearm();
+            on_change()
+        };
+        run_until_stopped(&mut rx, &mut armed, cancellation, DEBOUNCE).await
     }
 
     #[cfg(test)]
@@ -2511,13 +2627,51 @@ mod watch {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::Duration;
 
-        use super::{run_until_stopped, signal};
+        use super::{names_a_source, run_until_stopped, signal};
 
         async fn wait_for(signal: tokio::sync::oneshot::Receiver<()>) {
             tokio::time::timeout(Duration::from_secs(1), signal)
                 .await
                 .unwrap()
                 .unwrap();
+        }
+
+        #[test]
+        fn only_a_replacement_or_a_lost_queue_rearms_the_source_watches() {
+            // FSEvents appends a stream path on every `watch`, so a re-arm on
+            // each edit of a watched file grew the stream without bound.
+            use notify::event::{
+                CreateKind, DataChange, EventKind, Flag, ModifyKind, RemoveKind, RenameMode,
+            };
+
+            let source = std::path::PathBuf::from("/w/src/file.txt");
+            let sources = [source.clone()];
+            let on = |kind: EventKind, path: &std::path::Path| {
+                Ok(notify::Event::new(kind).add_path(path.to_path_buf()))
+            };
+            let edit = on(
+                EventKind::Modify(ModifyKind::Data(DataChange::Content)),
+                &source,
+            );
+            assert!(!names_a_source(&edit, &sources));
+            let inner = on(
+                EventKind::Create(CreateKind::File),
+                std::path::Path::new("/w/src/other.txt"),
+            );
+            assert!(!names_a_source(&inner, &sources));
+            for kind in [
+                EventKind::Create(CreateKind::File),
+                EventKind::Remove(RemoveKind::File),
+                EventKind::Modify(ModifyKind::Name(RenameMode::To)),
+            ] {
+                assert!(names_a_source(&on(kind, &source), &sources), "{kind:?}");
+            }
+            let rescan = Ok(notify::Event::new(EventKind::Other).set_flag(Flag::Rescan));
+            assert!(names_a_source(&rescan, &sources));
+            assert!(names_a_source(
+                &Err(notify::Error::generic("event queue overflow")),
+                &sources
+            ));
         }
 
         #[test]
@@ -2716,8 +2870,8 @@ mod watch_tests {
 
 #[cfg(feature = "system")]
 pub use run::{
-    TransferOutcome, can_run_concurrently, execute, execute_all, execute_all_with_cancel,
-    execute_with_cancel,
+    TransferOutcome, can_run_concurrently, every_source_absent, execute, execute_all,
+    execute_all_with_cancel, execute_with_cancel,
 };
 #[cfg(feature = "system")]
 pub use watch::{DEBOUNCE, watch, watch_with_cancel};
@@ -2832,6 +2986,33 @@ rsync error: unexplained error (code 255) at io.c(232) [sender=3.2.7]\n";
         );
         assert!(absent.source_absent());
         assert!(!absent.ok());
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn a_missing_source_fails_a_fan_out_only_on_every_host() {
+        let absent = || {
+            outcome(
+                23,
+                "rsync: [sender] link_stat \"/home/user/projects/project/logs\" failed: \
+                 No such file or directory (2)\nrsync error: some files/attrs were not \
+                 transferred (see previous errors) (code 23)\n",
+            )
+        };
+        let mixed = [
+            outcome(0, ""),
+            absent(),
+            outcome(12, "rsync: protocol error\n"),
+        ];
+        let every = super::every_source_absent(&mixed);
+        assert!(!every);
+        let failing: Vec<bool> = mixed.iter().map(|o| o.fails_fan_out(every)).collect();
+        assert_eq!(failing, [false, false, true]);
+
+        let all = [absent(), absent()];
+        assert!(super::every_source_absent(&all));
+        assert!(all.iter().all(|o| o.fails_fan_out(true)));
+        assert!(!super::every_source_absent(&[]));
     }
 
     #[cfg(feature = "system")]

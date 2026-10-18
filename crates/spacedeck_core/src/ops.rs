@@ -3799,8 +3799,40 @@ where
         "policy",
         format!("worker exited; cancelling {} survivor(s)", alive.len()),
     )?;
-    for (member, host_name, job_id, _status) in alive {
-        let Some(host) = hosts.iter().find(|host| host.name == host_name.as_str()) else {
+    // Every survivor is asked at once, one host's after another, before any
+    // outcome is published: each cancel can wait out its grace, so a gang
+    // over many hosts took the sum, and an event that could not be published
+    // part way through used to leave the remaining survivors running. The
+    // events keep the order of `alive`.
+    let targets: Vec<Option<&crate::Host>> = alive
+        .iter()
+        .map(|(_, host_name, _, _)| hosts.iter().find(|host| host.name == host_name.as_str()))
+        .collect();
+    let runs = crate::fanout::host_runs(
+        alive
+            .iter()
+            .map(|(_, host_name, job_id, _)| (host_name.as_str(), job_id.as_str())),
+    );
+    let mut asks = Vec::with_capacity(runs.len());
+    for run in runs {
+        let (targets, alive) = (&targets, &alive);
+        asks.push(async move {
+            let mut answers = Vec::with_capacity(run.len());
+            for index in run {
+                let answer = match targets[index] {
+                    Some(host) => Some(client.cancel(host, &alive[index].2, grace_secs).await),
+                    None => None,
+                };
+                answers.push((index, answer));
+            }
+            answers
+        });
+    }
+    let answers = crate::fanout::in_given_order(
+        crate::fanout::buffered(asks, crate::fanout::DEFAULT_PROBE_CONCURRENCY).await,
+    );
+    for ((member, host_name, _job_id, _status), answer) in alive.iter().zip(answers) {
+        let Some(answer) = answer else {
             publish_gang_event(
                 history,
                 emit,
@@ -3812,7 +3844,7 @@ where
             )?;
             continue;
         };
-        match client.cancel(host, &job_id, grace_secs).await {
+        match answer {
             Ok(outcome) => {
                 let kind = match outcome {
                     crate::jobs::CancelOutcome::Terminated | crate::jobs::CancelOutcome::Killed => {
@@ -4641,6 +4673,135 @@ mod watch_tests {
         WATCH_EVENT_BYTES_CAP, WatchControlId, WatchEventLog, WatchSurvivorCancellation,
         WatchWorkerExit,
     };
+
+    /// Answers each host like an idle target whose job directory is gone, and
+    /// holds every cancel until as many hosts have reached their own.
+    #[cfg(feature = "system")]
+    struct MeetingCancelTransport {
+        calls: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+        meet: tokio::sync::Barrier,
+    }
+
+    #[cfg(feature = "system")]
+    impl crate::transport::Transport for MeetingCancelTransport {
+        fn exec<'a>(
+            &'a self,
+            host: &'a crate::Host,
+            _command: &'a str,
+            _stdin: Option<&'a [u8]>,
+        ) -> crate::transport::BoxFuture<
+            'a,
+            Result<crate::transport::ExecOutcome, crate::transport::TransportError>,
+        > {
+            let call = {
+                let mut calls = self.calls.lock().unwrap();
+                let count = calls.entry(host.name.clone()).or_default();
+                *count += 1;
+                *count
+            };
+            Box::pin(async move {
+                // Probe, then `meta.json` (absent: exit 72 with its marker),
+                // then the identity probe, then the cancel itself.
+                let (exit, stdout, stderr) = match call {
+                    1 => (
+                        0,
+                        format!(
+                            "uname=Linux x86_64\nhost={0}\nsetsid=yes\nsetsid_wait=yes\nbase64=-d\nmachine_id={0}\nboot_id=boot-{0}\nhome=/tmp\n",
+                            host.name
+                        ),
+                        String::new(),
+                    ),
+                    2 => (72, String::new(), "spacedeck-meta=absent\n".to_owned()),
+                    3 => (0, "result=absent\n".to_owned(), String::new()),
+                    _ => {
+                        self.meet.wait().await;
+                        (0, "result=already_gone\n".to_owned(), String::new())
+                    }
+                };
+                Ok(crate::transport::ExecOutcome {
+                    exit: Some(exit),
+                    stdout,
+                    stderr,
+                    truncated: false,
+                })
+            })
+        }
+    }
+
+    // Each survivor's cancel can wait out its grace, so a gang over many
+    // hosts took the sum. Each host's cancel here waits for the other's,
+    // which a serial loop never lets happen; the events keep the order of
+    // the survivors all the same.
+    #[cfg(feature = "system")]
+    #[tokio::test]
+    async fn gang_survivors_on_different_hosts_are_cancelled_at_once_and_reported_in_order() {
+        let transport = MeetingCancelTransport {
+            calls: std::sync::Mutex::new(std::collections::HashMap::new()),
+            meet: tokio::sync::Barrier::new(2),
+        };
+        let client = crate::jobs::JobClient::new(&transport);
+        let host = |name: &str| crate::Host {
+            name: name.to_owned(),
+            addr: name.to_owned(),
+            local: false,
+            peer_addr: None,
+            tags: Vec::new(),
+            gpus: 0,
+            slots: 1,
+            slots_explicit: false,
+            strict_gpu: false,
+            path: None,
+            state_root: None,
+            mac: None,
+        };
+        let alive: Vec<_> = ["first", "second"]
+            .into_iter()
+            .enumerate()
+            .map(|(rank, name)| {
+                let id = crate::job::JobId::mint();
+                let member = GangWatchMember {
+                    job_id: id.to_string(),
+                    host: name.to_owned(),
+                    rank: Some(u32::try_from(rank).unwrap()),
+                };
+                (member, name.to_owned(), id, crate::job::JobStatus::Running)
+            })
+            .collect();
+        let ids: Vec<String> = alive.iter().map(|(m, ..)| m.job_id.clone()).collect();
+        let mut history = WatchEventLog::default();
+        let mut events = Vec::new();
+        let mut emit = |event: super::WatchEvent| {
+            events.push(event);
+            Ok(())
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            super::cancel_surviving_gang_members(
+                &client,
+                vec![host("first"), host("second")],
+                alive,
+                5,
+                &mut history,
+                &mut emit,
+            ),
+        )
+        .await
+        .expect("both survivors' hosts were asked at once")
+        .expect("the survivors' outcomes were published");
+        let reported: Vec<_> = events
+            .iter()
+            .filter(|event| event.kind == "survivor_already_gone")
+            .map(|event| event.text.clone())
+            .collect();
+        assert_eq!(
+            reported,
+            vec![
+                format!("survivor {}: AlreadyGone", ids[0]),
+                format!("survivor {}: AlreadyGone", ids[1]),
+            ],
+            "events: {events:?}"
+        );
+    }
 
     #[cfg(feature = "system")]
     fn poll_observation(id: &str, status: &str, diagnostic: &str) -> crate::job::JobObservation {

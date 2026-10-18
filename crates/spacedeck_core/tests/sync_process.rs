@@ -401,6 +401,115 @@ async fn watch_returns_callback_errors_and_coalesces_changes() {
     std::fs::remove_dir_all(dir).ok();
 }
 
+/// Counts a watch's callbacks over the real notify backend.
+#[cfg(target_os = "linux")]
+struct CountedWatch {
+    calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    cancellation: SyncCancellation,
+    task: tokio::task::JoinHandle<Result<(), SyncError>>,
+}
+
+#[cfg(target_os = "linux")]
+impl CountedWatch {
+    fn over(source: &Path) -> Self {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cancellation = SyncCancellation::new();
+        let (counted, worker, watched) = (calls.clone(), cancellation.clone(), source.to_owned());
+        let task = tokio::spawn(async move {
+            watch_with_cancel(std::slice::from_ref(&watched), &worker, move || {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { Ok(()) }
+            })
+            .await
+        });
+        Self {
+            calls,
+            cancellation,
+            task,
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The count once no callback has run for well over a debounce period.
+    async fn settled(&self) -> usize {
+        let mut last = self.count();
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let now = self.count();
+            if now == last && now > 0 {
+                return now;
+            }
+            last = now;
+        }
+        panic!("the watch never settled: {last} callbacks");
+    }
+
+    /// Whether the count passes `count` within a generous bound.
+    async fn passes(&self, count: usize) -> bool {
+        for _ in 0..200 {
+            if self.count() > count {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
+    }
+
+    async fn stop(self) {
+        self.cancellation.cancel();
+        self.task.await.unwrap().unwrap();
+    }
+}
+
+/// inotify drops a watch whose directory is deleted, and notify never adds it
+/// back: a source removed and recreated used to sync once and then never again.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_recreated_source_directory_is_still_watched() {
+    let dir = scratch("watch-recreated-dir");
+    let source = dir.join("src");
+    std::fs::create_dir_all(&source).unwrap();
+    let watch = CountedWatch::over(&source);
+    watch.settled().await;
+
+    std::fs::remove_dir_all(&source).unwrap();
+    std::fs::create_dir(&source).unwrap();
+    let recreated = watch.settled().await;
+    std::fs::write(source.join("new"), b"x").unwrap();
+    let seen = watch.passes(recreated).await;
+    watch.stop().await;
+    std::fs::remove_dir_all(dir).ok();
+    assert!(seen, "a write into the recreated source must start a sync");
+}
+
+/// An editor that saves by renaming a temporary file over the source replaces
+/// the inode the watch was on; the second save used to go unseen.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_source_file_replaced_by_rename_is_still_watched() {
+    let dir = scratch("watch-replaced-file");
+    let source = dir.join("settings.toml");
+    std::fs::write(&source, b"a = 1\n").unwrap();
+    let watch = CountedWatch::over(&source);
+    watch.settled().await;
+
+    let replace = |content: &[u8]| {
+        let temporary = dir.join(".settings.toml.swp");
+        std::fs::write(&temporary, content).unwrap();
+        std::fs::rename(&temporary, &source).unwrap();
+    };
+    replace(b"a = 2\n");
+    let first = watch.settled().await;
+    replace(b"a = 3\n");
+    let seen = watch.passes(first).await;
+    watch.stop().await;
+    std::fs::remove_dir_all(dir).ok();
+    assert!(seen, "a second rename-on-save must start a sync");
+}
+
 /// Exercises the real notify backend while the first transfer owns a blocked
 /// child. Every source write must collapse into one follow-up transfer, and a
 /// source write racing the callback's return must remain part of that same

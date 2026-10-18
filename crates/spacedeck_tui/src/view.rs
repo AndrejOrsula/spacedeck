@@ -747,16 +747,21 @@ fn fleet_groups<'a>(
     }
 
     let job_counts = host_job_counts(app);
-    let mut groups: Vec<(String, Vec<&'a spacedeck::telemetry::HostSample>)> = Vec::new();
+    // Indexed by key, in first-seen order: a linear search per host made a
+    // fleet of distinct rows quadratic on every draw.
+    let mut groups: Vec<Vec<&'a spacedeck::telemetry::HostSample>> = Vec::new();
+    let mut by_key: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for sample in visible {
         let key = fleet_key_with_job_counts(app, sample, &job_counts);
-        if let Some((_, members)) = groups.iter_mut().find(|(member_key, _)| member_key == &key) {
-            members.push(*sample);
-        } else {
-            groups.push((key, vec![*sample]));
+        match by_key.entry(key) {
+            std::collections::hash_map::Entry::Occupied(slot) => groups[*slot.get()].push(*sample),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(groups.len());
+                groups.push(vec![*sample]);
+            }
         }
     }
-    groups.into_iter().map(|(_, members)| members).collect()
+    groups
 }
 
 /// The rendered cells that must match before two host rows can fold together.
@@ -1008,19 +1013,36 @@ fn disk(sample: &spacedeck::telemetry::HostSample) -> String {
 
 fn gpus(sample: &spacedeck::telemetry::HostSample) -> String {
     if sample.gpus.is_empty() {
-        // A GPU-less host is a first-class member of a fleet, not an error.
-        return "-".to_owned();
+        // A GPU-less host is a first-class member of a fleet, not an error;
+        // a host whose GPU query failed established neither.
+        return if sample.gpu_processes_error.is_some() {
+            "?".to_owned()
+        } else {
+            "-".to_owned()
+        };
     }
     let cards = sample
         .gpus
         .iter()
         .map(|gpu| {
             let memory = format_gpu_memory(gpu);
-            format!("{}% {memory} {}C", gpu.utilization_pct, gpu.temperature_c)
+            let utilization = if gpu.utilization_unknown {
+                "?".to_owned()
+            } else {
+                gpu.utilization_pct.to_string()
+            };
+            let temperature = if gpu.temperature_unknown {
+                "?".to_owned()
+            } else {
+                gpu.temperature_c.to_string()
+            };
+            format!("{utilization}% {memory} {temperature}C")
         })
         .collect::<Vec<_>>()
         .join(" ");
-    if sample.gpu_processes == 0 {
+    if sample.gpu_processes_error.is_some() {
+        format!("{cards} proc:?")
+    } else if sample.gpu_processes == 0 {
         cards
     } else {
         format!("{cards} proc:{}", sample.gpu_processes)
@@ -2682,6 +2704,36 @@ mod tests {
     }
 
     #[test]
+    fn a_host_whose_gpu_query_failed_is_not_shown_gpu_less() {
+        let mut failed = sample("node1", true);
+        failed.gpu_processes_error = Some("the GPU inventory query did not answer".to_owned());
+        assert_eq!(gpus(&failed), "?");
+        assert_eq!(gpus(&sample("node2", true)), "-");
+        let mut app = App::new(Vec::new());
+        app.absorb_fleet(vec![failed, sample("node2", true)]);
+        assert_eq!(fleet_groups(&app, &app.visible_hosts()).len(), 2);
+    }
+
+    #[test]
+    fn an_unreported_gpu_temperature_is_drawn_as_a_question_mark() {
+        let mut blind = sample("node1", true);
+        blind.gpus = vec![spacedeck::telemetry::GpuSample {
+            index: 0,
+            name: "NVIDIA A100".to_owned(),
+            memory_total_mb: Some(81920),
+            memory_used_mb: Some(1024),
+            memory: None,
+            utilization_pct: 0,
+            utilization_unknown: true,
+            temperature_c: 0,
+            temperature_unknown: true,
+            uuid: None,
+        }];
+        let cell = gpus(&blind);
+        assert!(cell.starts_with("?% ") && cell.ends_with(" ?C"), "{cell}");
+    }
+
+    #[test]
     fn fleet_rows_with_identical_telemetry_but_different_capacity_stay_distinct() {
         let mut second = sample("node2", true);
         second.slots = 2;
@@ -2923,7 +2975,9 @@ mod tests {
             memory_used_mb: Some(4096),
             memory: None,
             utilization_pct: 40,
+            utilization_unknown: false,
             temperature_c: 65,
+            temperature_unknown: false,
             uuid: None,
         }];
         host.gpu_processes = 2;
@@ -2950,7 +3004,9 @@ mod tests {
                 memory_used_mb: Some(4096),
                 memory: None,
                 utilization_pct: 40,
+                utilization_unknown: false,
                 temperature_c: 65,
+                temperature_unknown: false,
                 uuid: None,
             },
             GpuSample {
@@ -2960,7 +3016,9 @@ mod tests {
                 memory_used_mb: None,
                 memory: Some(GpuMemoryStatus::Unsupported),
                 utilization_pct: 0,
+                utilization_unknown: false,
                 temperature_c: 28,
+                temperature_unknown: false,
                 uuid: None,
             },
             GpuSample {
@@ -2970,7 +3028,9 @@ mod tests {
                 memory_used_mb: None,
                 memory: Some(GpuMemoryStatus::Unknown),
                 utilization_pct: 1,
+                utilization_unknown: false,
                 temperature_c: 29,
+                temperature_unknown: false,
                 uuid: None,
             },
             GpuSample {
@@ -2980,7 +3040,9 @@ mod tests {
                 memory_used_mb: None,
                 memory: Some(GpuMemoryStatus::Unknown),
                 utilization_pct: 2,
+                utilization_unknown: false,
                 temperature_c: 30,
+                temperature_unknown: false,
                 uuid: None,
             },
         ];

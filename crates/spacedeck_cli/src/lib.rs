@@ -1202,6 +1202,30 @@ fn run_flag_words(words: &[String]) -> Vec<FlagWords> {
     found
 }
 
+/// The `--json` failure envelope for `error` from `command`.
+fn json_failure(command: &str, error: &CliError) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "schema": spacedeck::contract::SCHEMA,
+        "ok": false,
+        // Named here as well as on the success envelope. An agent that
+        // switches on `command` had it whenever things went right and lost it
+        // exactly when they did not, which is the case worth being able to
+        // attribute.
+        "command": command,
+        "error": error.message,
+    });
+    if let Some(code) = error.code {
+        body["code"] = serde_json::json!(code);
+    }
+    if let Some(host) = &error.host {
+        body["host"] = serde_json::json!(host);
+    }
+    if let Some(retryable) = error.retryable {
+        body["retryable"] = serde_json::json!(retryable);
+    }
+    body
+}
+
 /// Runs the command and turns its failure into the process's answer.
 ///
 /// The exit code is the error's own class, and the `--json` envelope carries
@@ -1213,26 +1237,8 @@ async fn dispatch(cli: Cli) -> ExitCode {
         Ok(code) => code,
         Err(error) => {
             if cli.json {
-                let mut body = serde_json::json!({
-                    "schema": spacedeck::contract::SCHEMA,
-                    "ok": false,
-                    // Named here as well as on the success envelope. An agent
-                    // that switches on `command` had it whenever things went
-                    // right and lost it exactly when they did not, which is
-                    // the case worth being able to attribute.
-                    "command": cli.command.as_ref().map_or("spacedeck", Command::name),
-                    "error": error.message,
-                });
-                if let Some(code) = error.code {
-                    body["code"] = serde_json::json!(code);
-                }
-                if let Some(host) = error.host {
-                    body["host"] = serde_json::json!(host);
-                }
-                if let Some(retryable) = error.retryable {
-                    body["retryable"] = serde_json::json!(retryable);
-                }
-                println!("{body}");
+                let command = cli.command.as_ref().map_or("spacedeck", Command::name);
+                println!("{}", json_failure(command, &error));
             } else {
                 eprintln!("spacedeck: {}", error.message);
             }
@@ -2949,14 +2955,9 @@ async fn cmd_wake(cli: &Cli, args: &WakeArgs) -> Result<ExitCode, CliError> {
     // preserves the direct attempt alongside the explicit relay route.
     let local = spacedeck::wake::send_locally(&packets);
 
-    // And through the relays, when named.
-    let relayed = match (&transport, &relays) {
-        (Some(transport), Some(relays)) => relays.send(transport, &packets, &options).await,
-        _ => Ok(Vec::new()),
-    };
-
-    // Packets have left this machine whatever the relays did, so the trail
-    // records the wake before a relay failure is reported.
+    // Packets have left this machine whatever the relays do, so the trail
+    // records the wake before the relays are asked, and an interrupt or a
+    // relay failure cannot leave the sent packets unrecorded.
     record(
         &AuditEntry::new(Face::Cli, "wake")
             .on(set)
@@ -2967,13 +2968,19 @@ async fn cmd_wake(cli: &Cli, args: &WakeArgs) -> Result<ExitCode, CliError> {
                     .flat_map(|v| ["--via".to_owned(), v.clone()]),
             ),
     );
-    let relayed = relayed?;
+
+    // And through the relays, when named.
+    let relayed = match (&transport, &relays) {
+        (Some(transport), Some(relays)) => relays.send(transport, &packets, &options).await?,
+        _ => Vec::new(),
+    };
 
     // The relays are a fan-out and score like one: 3 when none could relay,
-    // 1 when some could not, 0 otherwise. Without `--via` there is no fan-out
-    // to score, and an empty summary would read as "matched nothing".
+    // 1 when some could not, 0 otherwise. Without `--via` the local broadcast
+    // is the only route, so it is scored instead: a packet that never left
+    // this machine is not a success.
     let code = if relayed.is_empty() {
-        ExitCode::Success
+        spacedeck::wake::local_summary(&local).exit_code()
     } else {
         Summary::of(&relayed).exit_code()
     };
@@ -3793,6 +3800,32 @@ fn report(cli: &Cli, command: &str, results: Vec<HostResult>, no_fold: bool) {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::{HostKeyPolicy, cancel_selector, parse_duration, parse_prune_window, transport};
+
+    /// The `--json` failure envelope carries `retryable` exactly as the error
+    /// recorded it, and omits the key when the failure did not say.
+    #[test]
+    fn the_json_failure_envelope_carries_retryability_as_recorded() {
+        use super::{error::CliError, json_failure};
+        use spacedeck::contract::ErrorCode;
+        let base = || {
+            CliError::total_failure("edge is down")
+                .with_code(ErrorCode::Unreachable)
+                .with_host("edge")
+        };
+
+        for retryable in [true, false] {
+            let body = json_failure("status", &base().with_retryable(retryable));
+            assert_eq!(body["ok"], false);
+            assert_eq!(body["command"], "status");
+            assert_eq!(body["error"], "edge is down");
+            assert_eq!(body["code"], "unreachable");
+            assert_eq!(body["host"], "edge");
+            assert_eq!(body["retryable"], retryable);
+        }
+
+        let body = json_failure("status", &base());
+        assert!(body.get("retryable").is_none(), "{body}");
+    }
 
     /// A secret given two ways is resolved only when both agree, and a
     /// refusal never repeats either value.

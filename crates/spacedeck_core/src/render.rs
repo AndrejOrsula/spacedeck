@@ -174,7 +174,7 @@ fn is_secret_env_name(name: &str) -> bool {
 /// Rendering produces a `sh` script rather than a bare command line because the
 /// working directory and the environment have to be established first, and
 /// because `set -e` should abort before the payload runs if any of that fails.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Script {
     /// Directory to enter before running the command.
     ///
@@ -234,6 +234,28 @@ pub struct Script {
     /// connection can find the group and kill it. The token is the client's;
     /// it is checked for a safe alphabet by [`supervision_path`].
     pub supervise: Option<String>,
+}
+
+/// Names the secret variables and never prints their values, so a `{:?}` in
+/// a log or a panic message cannot carry what the design keeps off every argv.
+impl std::fmt::Debug for Script {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Script")
+            .field("cwd", &self.cwd)
+            .field("env", &self.env)
+            .field("secret_env", &redacted_names(&self.secret_env))
+            .field("argv", &self.argv)
+            .field("body", &self.body)
+            .field("supervise", &self.supervise)
+            .finish()
+    }
+}
+
+fn redacted_names(pairs: &[(String, String)]) -> Vec<String> {
+    pairs
+        .iter()
+        .map(|(name, _)| format!("{name}=<redacted>"))
+        .collect()
 }
 
 /// The line that ends the stdin environment block.
@@ -390,6 +412,9 @@ impl Script {
             if !is_portable_env_name(key) {
                 return Err(RenderError::InvalidEnvName { name: key.clone() });
             }
+            if value.contains('\0') {
+                return Err(RenderError::InvalidEnvValue { name: key.clone() });
+            }
             let _ = writeln!(out, "export {}={}", key, sh_quote(value));
         }
         let payload = if let Some(body) = &self.body {
@@ -428,6 +453,12 @@ impl Script {
                 };
                 out.push_str(&wrapper);
             }
+        }
+        // The target decodes the script inside a command substitution, and
+        // every shell drops NUL there: dash silently, bash with a warning. An
+        // argument `a<NUL>b` would run as `ab`.
+        if out.contains('\0') {
+            return Err(RenderError::ContainsNul);
         }
         Ok(out)
     }
@@ -973,6 +1004,74 @@ pub(crate) fn append_process_group_probe(
         script,
         "{indent}case \"${result_var}\" in alive|absent) : ;; *) {result_var}=unknown ;; esac"
     );
+}
+
+/// Probe two process groups, in order, in one interpreter.
+///
+/// The same per-group answer as [`PROCESS_GROUP_PROBE_SOURCE`], for the first
+/// and then the second argument, printed as one `first,second` line. An empty
+/// argument is not probed and answers `-`.
+const PROCESS_GROUP_PAIR_PROBE_SOURCE: &str = r#"import os
+import sys
+
+
+def probe(arg):
+    if not arg:
+        return "-"
+    try:
+        os.killpg(int(arg), 0)
+    except ProcessLookupError:
+        return "absent"
+    except PermissionError:
+        return "unknown"
+    except (OSError, OverflowError, ValueError):
+        return "unknown"
+    return "alive"
+
+
+print(probe(sys.argv[1]) + "," + probe(sys.argv[2]))
+"#;
+
+/// Appends one target-side probe of two process groups to a generated script.
+///
+/// Each of `first` and `second` is `(result_var, pgid_var, valid_var)`. The
+/// groups are probed in that order, and only those whose `valid_var` is `yes`
+/// have their `result_var` set — to exactly one of `alive`, `absent` or
+/// `unknown`, the vocabulary of [`append_process_group_probe`]. An
+/// invalid one keeps whatever the caller had already set. A missing
+/// interpreter, a failed probe, or an answer that is not exactly one
+/// `first,second` pair makes both probed results `unknown`.
+pub(crate) fn append_process_group_pair_probe(
+    script: &mut String,
+    first: (&str, &str, &str),
+    second: (&str, &str, &str),
+    indent: &str,
+) {
+    let (first_result, first_id, first_valid) = first;
+    let (second_result, second_id, second_valid) = second;
+    let _ = writeln!(
+        script,
+        "{indent}if [ \"${first_valid}\" = yes ] || [ \"${second_valid}\" = yes ]; then"
+    );
+    let _ = writeln!(
+        script,
+        "{indent}  SD_PAIR=$(python3 -c {} \"${first_id}\" \"${second_id}\" 2>/dev/null) || SD_PAIR=unknown,unknown",
+        sh_quote(PROCESS_GROUP_PAIR_PROBE_SOURCE)
+    );
+    let _ = writeln!(
+        script,
+        "{indent}  case \"$SD_PAIR\" in *,*,*|*[!a-z,-]*) SD_PAIR=unknown,unknown ;; *,*) : ;; *) SD_PAIR=unknown,unknown ;; esac"
+    );
+    for (result, valid, half) in [
+        (first_result, first_valid, "${SD_PAIR%%,*}"),
+        (second_result, second_valid, "${SD_PAIR#*,}"),
+    ] {
+        let _ = writeln!(
+            script,
+            "{indent}  if [ \"${valid}\" = yes ]; then {result}={half}; case \"${result}\" in alive|absent) : ;; *) {result}=unknown ;; esac; fi"
+        );
+    }
+    let _ = writeln!(script, "{indent}fi");
 }
 
 /// Appends a target-side process probe to a generated shell script.
@@ -1836,7 +1935,7 @@ pub enum RenderError {
         /// The offending name.
         name: String,
     },
-    /// A secret environment value contains a NUL byte.
+    /// An environment value contains a NUL byte.
     ///
     /// Process environments use NUL as the entry terminator, so there is no
     /// representation that preserves this value after decoding on the target.
@@ -1845,6 +1944,13 @@ pub enum RenderError {
         /// The offending variable name. The value is never included in errors.
         name: String,
     },
+    /// An argument, the script body or the working directory contains a NUL
+    /// byte.
+    ///
+    /// The target decodes the script in a command substitution, which drops
+    /// NUL, so the command would run with different text than it was given.
+    #[error("the command contains a NUL byte, which the target shell would silently drop")]
+    ContainsNul,
     /// The rendered script does not fit in one command-line argument.
     ///
     /// [`body_refusal`] measures the body, which is what a caller writes; this
@@ -1853,7 +1959,9 @@ pub enum RenderError {
     /// ceiling with a large `--env` beside it used to pass that check and then
     /// fail on the target as an opaque `E2BIG` from the operating system.
     #[error(
-        "the rendered script encodes to {bytes} bytes and the most one command-line argument          carries is {ceiling} — the wire carries the whole script inside one. Move it with a          `sync` profile and `run` it from where it lands"
+        "the rendered script encodes to {bytes} bytes and the most one command-line argument \
+         carries is {ceiling} — the wire carries the whole script inside one. Move it with a \
+         `sync` profile and `run` it from where it lands"
     )]
     ScriptTooLarge {
         /// How long the base64 encoding of the rendered script is.
@@ -1944,6 +2052,39 @@ mod tests {
     use std::process::Command;
 
     use super::*;
+
+    /// A `{:?}` in a log or a panic message must not carry what the design keeps
+    /// off every argv: secret values, the launch's stdin, a job's environment.
+    #[test]
+    fn debug_forms_name_secrets_without_their_values() {
+        const SECRET: &str = "hunter2-do-not-print";
+        let script = Script {
+            secret_env: vec![("TOKEN".to_owned(), SECRET.to_owned())],
+            argv: vec!["true".to_owned()],
+            ..Script::default()
+        };
+        let launch = crate::launch::Launch {
+            script: "true".to_owned(),
+            stdin: SECRET.as_bytes().to_vec(),
+        };
+        let job = crate::manifest::RenderedJob {
+            cwd: None,
+            command: crate::manifest::RenderedCommand::Argv(vec!["true".to_owned()]),
+            env: [("TOKEN".to_owned(), SECRET.to_owned())].into(),
+            tag: None,
+        };
+        for shown in [
+            format!("{script:?}"),
+            format!("{launch:?}"),
+            format!("{job:?}"),
+        ] {
+            assert!(!shown.contains(SECRET), "{shown}");
+            assert!(!shown.contains("hunter2"), "{shown}");
+        }
+        assert!(format!("{script:?}").contains("TOKEN=<redacted>"));
+        assert!(format!("{launch:?}").contains(&format!("stdin_bytes: {}", SECRET.len())));
+        assert!(format!("{job:?}").contains("TOKEN"));
+    }
 
     #[test]
     fn a_script_that_would_not_fit_in_one_argument_is_refused_by_name() {
@@ -3222,6 +3363,80 @@ mod tests {
         assert!(!foreign_owned || foreign.exists());
     }
 
+    /// Runs the pair probe over `(first_id, first_ok, second_id, second_ok)`
+    /// and returns `first second`; an invalid side keeps `kept`.
+    fn pair_probe(args: [&str; 4], path: Option<&std::path::Path>) -> String {
+        let mut source = String::from(
+            "A=kept; A_ID=$1; A_OK=$2; B=kept; B_ID=$3; B_OK=$4\n\
+             case \"$A_ID\" in self) A_ID=$(ps -o pgid= -p $$ | tr -d ' ') ;; gone) true & A_ID=$!; wait ;; esac\n\
+             case \"$B_ID\" in self) B_ID=$(ps -o pgid= -p $$ | tr -d ' ') ;; gone) true & B_ID=$!; wait ;; esac\n",
+        );
+        append_process_group_pair_probe(
+            &mut source,
+            ("A", "A_ID", "A_OK"),
+            ("B", "B_ID", "B_OK"),
+            "",
+        );
+        source.push_str("printf '%s %s\\n' \"$A\" \"$B\"\n");
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(source).arg("sh").args(args);
+        if let Some(bin) = path {
+            command.env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    bin.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            );
+        }
+        let out = command.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    // The poll probes a job's group and its supervisor in one interpreter.
+    // Each valid side gets the single-probe vocabulary, in order; an invalid
+    // side keeps what validation said; and an answer that is not exactly one
+    // pair is no evidence for either side.
+    #[test]
+    fn the_pair_probe_answers_each_valid_group_and_only_those() {
+        assert_eq!(
+            pair_probe(["self", "yes", "gone", "yes"], None),
+            "alive absent"
+        );
+        assert_eq!(
+            pair_probe(["gone", "yes", "self", "yes"], None),
+            "absent alive"
+        );
+        assert_eq!(pair_probe(["self", "yes", "", "no"], None), "alive kept");
+        assert_eq!(pair_probe(["", "no", "gone", "yes"], None), "kept absent");
+        assert_eq!(pair_probe(["", "no", "", "no"], None), "kept kept");
+
+        let tmp = private_tmp("pair-probe-answers");
+        let bin = tmp.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let python = bin.join("python3");
+        for (answer, expected) in [
+            ("exit 127", "unknown unknown"),
+            ("echo alive", "unknown unknown"),
+            ("echo alive,alive,alive", "unknown unknown"),
+            ("echo 'alive,alive x'", "unknown unknown"),
+            ("echo alive,dead", "alive unknown"),
+            ("echo -,absent", "unknown absent"),
+        ] {
+            crate::test_exec::install_executable(&python, format!("#!/bin/sh\n{answer}\n"));
+            assert_eq!(
+                pair_probe(["1", "yes", "2", "yes"], Some(&bin)),
+                expected,
+                "python3 answering {answer:?}"
+            );
+        }
+        // A stub answering for a side that was not asked about changes nothing.
+        crate::test_exec::install_executable(&python, "#!/bin/sh\necho alive,alive\n");
+        assert_eq!(pair_probe(["1", "yes", "", "no"], Some(&bin)), "alive kept");
+    }
+
     #[test]
     fn fallback_collection_retains_when_python_is_unavailable() {
         let tmp = private_tmp("fallback-no-python");
@@ -3338,6 +3553,25 @@ mod tests {
             script.stdin_payload(),
             Err(RenderError::InvalidEnvValue { ref name }) if name == "TOKEN"
         ));
+    }
+
+    #[test]
+    fn a_nul_in_the_command_is_refused_rather_than_dropped_on_the_target() {
+        // The target decodes the script in a command substitution, and dash
+        // drops NUL there without a word: `a<NUL>b` ran as `ab`.
+        assert_eq!(
+            Script::new(["printf", "a\0b"]).render(),
+            Err(RenderError::ContainsNul)
+        );
+        assert_eq!(
+            Script::from_body("printf 'a\0b'").render(),
+            Err(RenderError::ContainsNul)
+        );
+        assert!(matches!(
+            Script::new(["true"]).with_env("PLAIN", "a\0b").render(),
+            Err(RenderError::InvalidEnvValue { ref name }) if name == "PLAIN"
+        ));
+        assert!(Script::new(["printf", "a b"]).render().is_ok());
     }
 
     /// A truncated environment block stops the payload instead of running it.

@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,6 +35,15 @@ impl StoredLogJob {
 }
 
 pub(crate) fn stored_log_job(name: &str) -> StoredLogJob {
+    stored_log_job_over(name, Arc::new(LocalTransport::new()))
+}
+
+/// As [`stored_log_job`], with the deck over `transport`, which should reach
+/// the fixture's local state root.
+pub(crate) fn stored_log_job_over(
+    name: &str,
+    transport: Arc<dyn spacedeck::transport::Transport>,
+) -> StoredLogJob {
     let root = loop {
         let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
         let candidate = std::env::temp_dir().join(format!(
@@ -90,7 +101,7 @@ pub(crate) fn stored_log_job(name: &str) -> StoredLogJob {
     let deck = Spacedeck::new_with_transport(
         config,
         inventory,
-        Arc::new(LocalTransport::new()),
+        transport,
         PlanStore::at(root.join("plans")),
         None,
         None,

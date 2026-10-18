@@ -851,7 +851,8 @@ pub struct TransferResult {
 pub struct Transfers {
     /// The contract version.
     pub schema: &'static str,
-    /// Whether every host's transfer succeeded.
+    /// Whether every host's transfer succeeded, apart from a source missing
+    /// on some hosts but not all.
     pub ok: bool,
     /// `push` or `pull`.
     pub direction: String,
@@ -891,12 +892,17 @@ pub struct SyncResult {
 pub struct SyncCounts {
     /// Hosts transferred to or from.
     pub total: usize,
-    /// Hosts whose transfer succeeded.
+    /// Hosts whose transfer succeeded, or whose source was missing while
+    /// another host's was not.
     pub ok: usize,
-    /// Hosts whose transfer did not.
+    /// Hosts whose transfer counts against the sync: every host that did not
+    /// succeed, except a missing source when some host had one.
     pub failed: usize,
     /// How many of the `failed` hosts could not be reached at all.
     pub unreachable: usize,
+    /// Hosts whose only failure was a missing source. They are in `failed`
+    /// only when every host's source was missing.
+    pub source_absent: usize,
 }
 
 /// `sync`.
@@ -905,7 +911,8 @@ pub struct SyncCounts {
 pub struct Sync {
     /// The contract version.
     pub schema: &'static str,
-    /// Whether every host's transfer succeeded.
+    /// Whether every host's transfer succeeded, apart from a source missing
+    /// on some hosts but not all.
     pub ok: bool,
     /// The profile.
     pub profile: String,

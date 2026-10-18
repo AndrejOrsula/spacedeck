@@ -527,13 +527,29 @@ mod tests {
         assert_eq!(e.code, Some(ErrorCode::InvalidHostSet));
     }
 
+    /// Every code, so moving one between the classes fails here: the exit
+    /// status is part of the CLI contract agents branch on.
     #[test]
     fn usage_codes_exit_two_and_the_rest_exit_three() {
-        assert_eq!(exit_for(ErrorCode::UnknownHost), ExitCode::Usage);
-        assert_eq!(exit_for(ErrorCode::PlanRefused), ExitCode::Usage);
-        assert_eq!(exit_for(ErrorCode::NotFound), ExitCode::Usage);
-        assert_eq!(exit_for(ErrorCode::Unreachable), ExitCode::TotalFailure);
-        assert_eq!(exit_for(ErrorCode::Internal), ExitCode::TotalFailure);
+        let usage = [
+            ErrorCode::InvalidArguments,
+            ErrorCode::InvalidManifest,
+            ErrorCode::InvalidHostSet,
+            ErrorCode::UnknownHost,
+            ErrorCode::UnknownGroup,
+            ErrorCode::MatchedNothing,
+            ErrorCode::TooManyHosts,
+            ErrorCode::NoExec,
+            ErrorCode::PlanRequired,
+            ErrorCode::PlanRefused,
+            ErrorCode::NotFound,
+        ];
+        for code in usage {
+            assert_eq!(exit_for(code), ExitCode::Usage, "{code:?}");
+        }
+        for code in [ErrorCode::Unreachable, ErrorCode::Internal] {
+            assert_eq!(exit_for(code), ExitCode::TotalFailure, "{code:?}");
+        }
     }
 
     #[test]

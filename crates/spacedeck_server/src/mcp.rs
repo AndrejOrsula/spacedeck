@@ -382,7 +382,9 @@ impl Spacedeck {
             let slice = client
                 .log(host, &id, args.stderr.unwrap_or(false), offset, max_bytes)
                 .await
-                .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+                // Typed, like the lookup above: a read that timed out keeps
+                // its host and retryability instead of a bare internal error.
+                .map_err(|e| ErrorData::from(crate::operations::coordinated_job_client_error(e)))?;
             return Ok(Json(answers::JobLogs {
                 schema: answers::schema(),
                 job_id: id,
@@ -1553,7 +1555,21 @@ fn declared_capabilities(capabilities: &rmcp::model::ClientCapabilities) -> Vec<
     declared
 }
 
+/// The longest line the stdio face reads before it ends the session.
+///
+/// rmcp reads a stdio message to its newline with no bound, so a client
+/// could make the server buffer one endless line. The largest request the
+/// core accepts is a `submit` carrying an inline manifest of up to
+/// [`spacedeck::launch::MANIFEST_FRAME_CEILING`] bytes, and JSON escaping at
+/// most triples TOML text (a non-ASCII character as a `\u` surrogate pair),
+/// so four times that ceiling leaves the envelope room and refuses nothing
+/// the core would take.
+const STDIO_LINE_BYTES: usize = 4 * spacedeck::launch::MANIFEST_FRAME_CEILING;
+
 /// Serves over stdio until the client disconnects.
+///
+/// A line longer than 64 MiB (four times the manifest ceiling) ends the
+/// session as a read error, which rmcp treats as the client going away.
 ///
 /// # Errors
 ///
@@ -1562,10 +1578,63 @@ pub async fn serve_stdio(server: Spacedeck) -> Result<(), Box<dyn std::error::Er
     use rmcp::ServiceExt;
 
     let service = server
-        .serve((tokio::io::stdin(), tokio::io::stdout()))
+        .serve((
+            BoundedLines::new(tokio::io::stdin(), STDIO_LINE_BYTES),
+            tokio::io::stdout(),
+        ))
         .await?;
     service.waiting().await?;
     Ok(())
+}
+
+/// A reader that fails once a line runs past `cap` bytes without a newline.
+///
+/// It counts what it passes on rather than buffering it, so the bound costs
+/// nothing on a well-formed stream.
+struct BoundedLines<R> {
+    inner: R,
+    cap: usize,
+    run: usize,
+}
+
+impl<R> BoundedLines<R> {
+    fn new(inner: R, cap: usize) -> Self {
+        Self { inner, cap, run: 0 }
+    }
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for BoundedLines<R> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        std::task::ready!(std::pin::Pin::new(&mut this.inner).poll_read(cx, buf))?;
+        let mut overlong = false;
+        for &byte in &buf.filled()[before..] {
+            if byte == b'\n' {
+                this.run = 0;
+            } else {
+                this.run += 1;
+                overlong |= this.run > this.cap;
+            }
+        }
+        if overlong {
+            // A read that fails hands nothing on (the `AsyncRead` contract),
+            // and the session ends here, so what this one read is dropped.
+            buf.set_filled(before);
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "an MCP message over stdio ran past {} bytes without a newline",
+                    this.cap
+                ),
+            )));
+        }
+        std::task::Poll::Ready(Ok(()))
+    }
 }
 
 #[cfg(test)]
@@ -2776,25 +2845,44 @@ on = "gone"
     /// REV2-S6: a sync summary counts its unreachable hosts, as `run`'s does.
     #[test]
     fn a_sync_summary_counts_the_hosts_it_could_not_reach() {
-        use spacedeck::contract::HostStatus;
-        let row = |status: HostStatus| crate::answers::SyncResult {
+        let outcome = |exit: i32, stderr: &str| spacedeck::sync::TransferOutcome {
             host: "h".to_owned(),
-            ok: status == HostStatus::Ok,
-            status,
-            error: None,
-            retryable: None,
-            exit: 0,
-            files: None,
+            exit,
+            stdout: String::new(),
+            stderr: stderr.to_owned(),
+            verify_exit: None,
             truncated: false,
         };
+        let absent = || {
+            outcome(
+                23,
+                "rsync: [sender] link_stat \"/srv/logs\" failed: No such file or directory (2)\n\
+                 rsync error: some files/attrs were not transferred (see previous errors) (code 23)\n",
+            )
+        };
         let counts = super::sync_counts(&[
-            row(HostStatus::Ok),
-            row(HostStatus::Failed),
-            row(HostStatus::Unreachable),
+            outcome(0, ""),
+            outcome(12, "rsync: protocol error\n"),
+            outcome(255, "ssh: connect to host h port 22: Connection refused\n"),
+            absent(),
         ]);
         assert_eq!(
-            (counts.total, counts.ok, counts.failed, counts.unreachable),
-            (3, 1, 2, 1)
+            (
+                counts.total,
+                counts.ok,
+                counts.failed,
+                counts.unreachable,
+                counts.source_absent
+            ),
+            (4, 2, 2, 1, 1),
+            "a source missing beside a host that had one is an idle host, as the CLI counts it"
+        );
+
+        let counts = super::sync_counts(&[absent(), absent()]);
+        assert_eq!(
+            (counts.ok, counts.failed, counts.source_absent),
+            (0, 2, 2),
+            "a source missing everywhere is a wrong path, not an idle fleet"
         );
     }
 
@@ -3497,6 +3585,51 @@ slots_per_job = 1
         }
         // The fixture's hosts refuse the connection, which is worth retrying.
         assert_eq!(data["retryable"], true, "{data}");
+    }
+
+    #[tokio::test]
+    async fn bounded_lines_pass_lines_up_to_the_cap_and_refuse_a_longer_one() {
+        use tokio::io::AsyncReadExt as _;
+        let mut fine = super::BoundedLines::new(&b"abcd\nefgh\n"[..], 4);
+        let mut read = Vec::new();
+        fine.read_to_end(&mut read).await.unwrap();
+        assert_eq!(read, b"abcd\nefgh\n");
+
+        let mut long = super::BoundedLines::new(&b"abcd\nefghi\n"[..], 4);
+        let error = long.read_to_end(&mut Vec::new()).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
+    }
+
+    // rmcp reads a stdio line with no bound: the session must end on an
+    // overlong line rather than buffer it, and a read error is how it ends.
+    #[tokio::test]
+    async fn an_overlong_stdio_line_ends_the_session_instead_of_growing_it() {
+        use rmcp::ServiceExt as _;
+        use tokio::io::AsyncWriteExt as _;
+        let base = scratch("stdio-overlong");
+        let deck = resume_deck(&base, ResumeTransport::new(&[]), &["h1"]);
+        let (mut client_side, server_side) = tokio::io::duplex(1 << 16);
+        let (server_read, server_write) = tokio::io::split(server_side);
+        let serving = tokio::spawn(async move {
+            if let Ok(running) = deck
+                .serve((super::BoundedLines::new(server_read, 1024), server_write))
+                .await
+            {
+                let _ = running.waiting().await;
+            }
+        });
+        // The client never sends the newline that would end this line. A
+        // reader without the bound would wait on it for ever.
+        let writing = tokio::spawn(async move {
+            let chunk = vec![b'x'; 4096];
+            while client_side.write_all(&chunk).await.is_ok() {}
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(30), serving)
+            .await
+            .expect("the session ended on the overlong line")
+            .unwrap();
+        writing.abort();
+        let _ = std::fs::remove_dir_all(base);
     }
 
     /// A manifest whose only host is down is `unreachable`, never
@@ -4884,7 +5017,7 @@ mod answer_schema_tests {
                 }
             })
             .collect();
-        let summary = super::sync_counts(&results);
+        let summary = super::sync_counts(&outcomes);
         let sync = crate::answers::Gated::Done(crate::answers::Sync {
             schema: crate::answers::schema(),
             ok: summary.failed == 0,
