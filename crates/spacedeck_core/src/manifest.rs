@@ -89,6 +89,8 @@ pub enum Prefer {
     LeastLoaded,
     /// The host running the fewest jobs, by leased slots.
     FewestJobs,
+    /// The host with the most available disk space.
+    MostDisk,
 }
 
 impl std::fmt::Display for Prefer {
@@ -97,8 +99,206 @@ impl std::fmt::Display for Prefer {
             Self::Coolest => "coolest",
             Self::LeastLoaded => "least-loaded",
             Self::FewestJobs => "fewest-jobs",
+            Self::MostDisk => "most-disk",
         })
     }
+}
+
+/// Daily local-time placement window; opening is inclusive, closing exclusive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Window {
+    /// IANA timezone name, independent of target clocks.
+    pub tz: String,
+    /// Opening wall-clock time, strictly HH:MM.
+    pub open: String,
+    /// Closing wall-clock time, strictly HH:MM; an earlier time wraps midnight.
+    pub close: String,
+}
+
+/// Invalid window configuration or unavailable timezone arithmetic.
+#[cfg(feature = "system")]
+#[derive(Debug, thiserror::Error)]
+#[error("window: {message}")]
+pub struct WindowError {
+    message: String,
+    #[source]
+    source: Option<jiff::Error>,
+}
+
+#[cfg(feature = "system")]
+impl WindowError {
+    fn invalid() -> Self {
+        Self {
+            message: "a timezone and distinct HH:MM open/close times are required".to_owned(),
+            source: None,
+        }
+    }
+}
+
+#[cfg(feature = "system")]
+impl From<jiff::Error> for WindowError {
+    fn from(error: jiff::Error) -> Self {
+        Self {
+            message: error.to_string(),
+            source: Some(error),
+        }
+    }
+}
+
+#[cfg(feature = "system")]
+impl Window {
+    fn timezone(&self) -> Result<jiff::tz::TimeZone, WindowError> {
+        if self.tz.trim().is_empty() {
+            return Err(WindowError::invalid());
+        }
+        Ok(jiff::tz::TimeZone::get(&self.tz)?)
+    }
+
+    fn edges(&self) -> Result<(u16, u16), WindowError> {
+        let open = wall_minutes(&self.open).ok_or_else(WindowError::invalid)?;
+        let close = wall_minutes(&self.close).ok_or_else(WindowError::invalid)?;
+        if open == close {
+            return Err(WindowError::invalid());
+        }
+        Ok((open, close))
+    }
+
+    /// Whether `now` lies inside this local window, including midnight wraps.
+    ///
+    /// # Errors
+    /// Returns an error for invalid times or an unknown timezone.
+    pub fn contains(&self, now: jiff::Timestamp) -> Result<bool, WindowError> {
+        let (open, close) = self.edges()?;
+        let local = now.to_zoned(self.timezone()?);
+        let minute = u16::try_from(local.hour()).map_err(|_| WindowError::invalid())? * 60
+            + u16::try_from(local.minute()).map_err(|_| WindowError::invalid())?;
+        Ok(if open < close {
+            minute >= open && minute < close
+        } else {
+            minute >= open || minute < close
+        })
+    }
+
+    /// Next opening at or after `now`, using civil days rather than 24-hour spans.
+    ///
+    /// Repeated openings use the next occurrence. A skipped opening starts at
+    /// the DST transition if the resulting wall time is inside the window;
+    /// a wholly skipped window waits until the next civil day.
+    ///
+    /// # Errors
+    /// Returns an error for invalid configuration or out-of-range date arithmetic.
+    pub fn next_open(&self, now: jiff::Timestamp) -> Result<jiff::Zoned, WindowError> {
+        let (open, _) = self.edges()?;
+        let tz = self.timezone()?;
+        let mut date = now.to_zoned(tz.clone()).date();
+        let hour = i8::try_from(open / 60).map_err(|_| WindowError::invalid())?;
+        let minute = i8::try_from(open % 60).map_err(|_| WindowError::invalid())?;
+        let mut best = loop {
+            let civil = date.at(hour, minute, 0, 0);
+            let ambiguous = tz.to_ambiguous_zoned(civil);
+            let candidate = [ambiguous.clone().earlier()?, ambiguous.later()?]
+                .into_iter()
+                .filter(|candidate| candidate.datetime() == civil && candidate.timestamp() >= now)
+                .min_by_key(jiff::Zoned::timestamp);
+            if let Some(candidate) = candidate {
+                break candidate;
+            }
+            date = date.tomorrow()?;
+        };
+        // A clock jump can enter a window even when its opening civil time
+        // does not exist, or can re-enter one during a repeated hour.
+        for transition in tz.following(now) {
+            let timestamp = transition.timestamp();
+            if timestamp >= best.timestamp() {
+                break;
+            }
+            if self.contains(timestamp)?
+                && !self.contains(timestamp.checked_sub(jiff::SignedDuration::from_nanos(1))?)?
+            {
+                best = timestamp.to_zoned(tz.clone());
+                break;
+            }
+        }
+        Ok(best)
+    }
+
+    /// Human-readable plan verdict using this window's timezone.
+    ///
+    /// # Errors
+    /// Returns an error for invalid configuration or date arithmetic.
+    pub fn verdict(&self, now: jiff::Timestamp) -> Result<String, WindowError> {
+        if self.contains(now)? {
+            return Ok(format!("open until {}", self.close));
+        }
+        let local = now.to_zoned(self.timezone()?);
+        let next = self.next_open(now)?;
+        Ok(format!(
+            "closed — {} {}, opens {} ({})",
+            self.tz,
+            local.strftime("%H:%M"),
+            self.open,
+            next.strftime("%Y-%m-%dT%H:%M%:z")
+        ))
+    }
+}
+
+/// Admission policy for foreign interactive sessions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Unattended {
+    /// Required idle age; zero excludes every foreign session.
+    pub idle_hours: u32,
+}
+
+/// Target telemetry requirements evaluated before selecting a matrix host.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlacementPolicy {
+    /// Minimum free space in kibibytes.
+    pub min_disk_kib: Option<u64>,
+    /// Foreign-session idle requirement.
+    pub unattended: Option<Unattended>,
+}
+
+impl PlacementPolicy {
+    /// Whether admission requires target telemetry.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.min_disk_kib.is_some() || self.unattended.is_some()
+    }
+}
+
+/// Parses integer bytes with an optional binary K/M/G/T suffix into KiB.
+///
+/// Rounds fractional KiB up so a disk floor never admits less than requested.
+/// Returns `None` for malformed input or byte-count overflow.
+#[must_use]
+pub fn parse_size_kib(raw: &str) -> Option<u64> {
+    let (digits, multiplier) = match raw.as_bytes().last()? {
+        b'K' => (raw.strip_suffix('K')?, 1024u64),
+        b'M' => (raw.strip_suffix('M')?, 1024u64.pow(2)),
+        b'G' => (raw.strip_suffix('G')?, 1024u64.pow(3)),
+        b'T' => (raw.strip_suffix('T')?, 1024u64.pow(4)),
+        b'0'..=b'9' => (raw, 1),
+        _ => return None,
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let bytes = digits.parse::<u64>().ok()?.checked_mul(multiplier)?;
+    Some(bytes / 1024 + u64::from(bytes % 1024 != 0))
+}
+
+fn wall_minutes(raw: &str) -> Option<u16> {
+    let [h1, h2, b':', m1, m2] = *raw.as_bytes() else {
+        return None;
+    };
+    if ![h1, h2, m1, m2].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let hour = u16::from(h1 - b'0') * 10 + u16::from(h2 - b'0');
+    let minute = u16::from(m1 - b'0') * 10 + u16::from(m2 - b'0');
+    (hour < 24 && minute < 60).then_some(hour * 60 + minute)
 }
 
 /// The `[manifest]` table.
@@ -168,6 +368,15 @@ pub struct ManifestMeta {
     /// on a GPU-less host it degrades to `least-loaded`, and `--plan` says so.
     #[serde(default)]
     pub prefer: Option<Prefer>,
+    /// Client-local wall-clock placement window in an explicit timezone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<Window>,
+    /// Minimum available HOME-filesystem space, in bytes with binary K/M/G/T suffixes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_disk_avail: Option<String>,
+    /// Foreign interactive-session admission policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unattended: Option<Unattended>,
     /// Gang worker count.
     #[serde(default)]
     pub workers: Option<u32>,
@@ -291,6 +500,61 @@ impl fmt::Display for AxisValue {
 
 fn one() -> u32 {
     1
+}
+
+impl ManifestMeta {
+    fn validate_policy(&self) -> Result<(), ManifestError> {
+        for (key, present) in [
+            ("window", self.window.is_some()),
+            ("min_disk_avail", self.min_disk_avail.is_some()),
+            ("unattended", self.unattended.is_some()),
+        ] {
+            if self.kind == ManifestKind::Gang && present {
+                return Err(ManifestError::UnimplementedKey {
+                    name: self.name.clone(),
+                    key,
+                    instead: "placement policies apply to matrix drains only",
+                });
+            }
+        }
+        if let Some(window) = &self.window {
+            let open = wall_minutes(&window.open);
+            let close = wall_minutes(&window.close);
+            if window.tz.trim().is_empty() || open.is_none() || close.is_none() || open == close {
+                return Err(ManifestError::Parse {
+                    message: "window needs a timezone and distinct HH:MM open/close times"
+                        .to_owned(),
+                });
+            }
+            #[cfg(feature = "system")]
+            window.timezone().map_err(|error| ManifestError::Parse {
+                message: error.to_string(),
+            })?;
+        }
+        if self.min_disk_avail.is_some() && self.min_disk_kib().is_none() {
+            return Err(ManifestError::Parse {
+                message: "min_disk_avail needs integer bytes with optional K/M/G/T suffix"
+                    .to_owned(),
+            });
+        }
+
+        Ok(())
+    }
+
+    /// Parsed minimum free disk space; validate the manifest before scheduling.
+    #[must_use]
+    pub fn min_disk_kib(&self) -> Option<u64> {
+        self.min_disk_avail.as_deref().and_then(parse_size_kib)
+    }
+
+    /// Telemetry admission requirements for this manifest.
+    #[must_use]
+    pub fn policy(&self) -> PlacementPolicy {
+        PlacementPolicy {
+            min_disk_kib: self.min_disk_kib(),
+            unattended: self.unattended.clone(),
+        }
+    }
 }
 
 /// Errors produced while parsing, validating or expanding a manifest.
@@ -671,6 +935,8 @@ impl Manifest {
                 instead: "gangs choose hosts by placement (spread or pack); prefer breaks ties between matrix jobs only",
             });
         }
+
+        self.manifest.validate_policy()?;
 
         // `sync_before` and `sync_after` are run by the submit path. This one
         // is not: "after each job" needs a hook inside the drain loop that does
@@ -1942,6 +2208,215 @@ command = "printf '%s' '{job_id}' | sed 's/{host}/x/'"
                 .unwrap()
                 .iter()
                 .any(|field| field == "brace_escapes")
+        );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod placement_policy_tests {
+    use super::*;
+
+    fn document(keys: &str, gang: bool) -> Manifest {
+        Manifest::from_toml(&format!(
+            "[manifest]\nname = 'policy'\non = '@all'\n{}\n{keys}\n[job]\ncommand = ['true']\n",
+            if gang {
+                "kind = 'gang'\nworkers = 1"
+            } else {
+                ""
+            }
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn size_units_and_invalid_sizes_are_checked() {
+        for (raw, kib) in [
+            ("0", 0),
+            ("1", 1),
+            ("1024", 1),
+            ("1025", 2),
+            ("1K", 1),
+            ("2M", 2048),
+            ("500G", 524_288_000),
+            ("1T", 1_073_741_824),
+            ("18446744073709551615", 18_014_398_509_481_984),
+        ] {
+            assert_eq!(parse_size_kib(raw), Some(kib), "{raw}");
+        }
+        for raw in [
+            "",
+            "G",
+            "-1",
+            "+1",
+            "1g",
+            "1GB",
+            "1.5G",
+            " 1K",
+            "1 K",
+            "18446744073709551616",
+            "18446744073709551615K",
+        ] {
+            assert_eq!(parse_size_kib(raw), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn policy_keys_parse_validate_and_gangs_refuse_each() {
+        let keys = [
+            (
+                "window",
+                "window = { tz = 'Europe/Paris', open = '22:00', close = '06:00' }",
+            ),
+            ("min_disk_avail", "min_disk_avail = '500G'"),
+            ("unattended", "unattended = { idle_hours = 24 }"),
+            ("prefer", "prefer = 'most-disk'"),
+        ];
+        let manifest = document(
+            &keys
+                .iter()
+                .map(|(_, key)| *key)
+                .collect::<Vec<_>>()
+                .join("\n"),
+            false,
+        );
+        manifest.validate().unwrap();
+        assert_eq!(manifest.manifest.min_disk_kib(), Some(524_288_000));
+        assert!(manifest.manifest.policy().is_active());
+        assert_eq!(manifest.manifest.prefer, Some(Prefer::MostDisk));
+        assert_eq!(Prefer::MostDisk.to_string(), "most-disk");
+        for (key, source) in keys {
+            assert!(
+                matches!(document(source, true).validate(), Err(ManifestError::UnimplementedKey { key: actual, .. }) if actual == key)
+            );
+        }
+        assert!(!document("", false).manifest.policy().is_active());
+    }
+
+    #[test]
+    fn policy_validation_refuses_bad_edges_sizes_and_timezones() {
+        for (open, close, tz) in [
+            ("22:00", "22:00", "UTC"),
+            ("24:00", "06:00", "UTC"),
+            ("2:00", "06:00", "UTC"),
+            ("22:60", "06:00", "UTC"),
+            ("22:00", "06:00", " "),
+        ] {
+            assert!(
+                document(
+                    &format!("window = {{ tz = '{tz}', open = '{open}', close = '{close}' }}"),
+                    false
+                )
+                .validate()
+                .is_err()
+            );
+        }
+        assert!(
+            document("min_disk_avail = 'bad'", false)
+                .validate()
+                .is_err()
+        );
+        #[cfg(feature = "system")]
+        assert!(
+            document(
+                "window = { tz = 'No/Such_Zone', open = '22:00', close = '06:00' }",
+                false
+            )
+            .validate()
+            .is_err()
+        );
+    }
+
+    #[cfg(feature = "system")]
+    fn window(open: &str, close: &str) -> Window {
+        Window {
+            tz: "Europe/Paris".to_owned(),
+            open: open.to_owned(),
+            close: close.to_owned(),
+        }
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn window_edges_midnight_and_both_dst_transitions() {
+        let night = window("22:00", "06:00");
+        for (timestamp, inside) in [
+            ("2026-10-18T19:59:59Z", false),
+            ("2026-10-18T20:00:00Z", true),
+            ("2026-10-19T00:00:00Z", true),
+            ("2026-10-19T03:59:59Z", true),
+            ("2026-10-19T04:00:00Z", false),
+            ("2026-10-25T00:59:59Z", true),
+            ("2026-10-25T01:00:00Z", true),
+            ("2026-10-25T04:59:59Z", true),
+            ("2026-10-25T05:00:00Z", false),
+            ("2026-03-29T00:59:59Z", true),
+            ("2026-03-29T01:00:00Z", true),
+            ("2026-03-29T03:59:59Z", true),
+            ("2026-03-29T04:00:00Z", false),
+        ] {
+            assert_eq!(
+                night.contains(timestamp.parse().unwrap()).unwrap(),
+                inside,
+                "{timestamp}"
+            );
+        }
+        let day = window("08:00", "17:00");
+        for (timestamp, inside) in [
+            ("2026-10-18T06:00Z", true),
+            ("2026-10-18T14:59:59Z", true),
+            ("2026-10-18T15:00Z", false),
+        ] {
+            assert_eq!(day.contains(timestamp.parse().unwrap()).unwrap(), inside);
+        }
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn next_open_uses_civil_days_and_dst_transitions() {
+        for (now, expected) in [
+            ("2026-10-18T12:00Z", "2026-10-18T20:00Z"),
+            ("2026-10-18T20:00Z", "2026-10-18T20:00Z"),
+            ("2026-10-18T21:00Z", "2026-10-19T20:00Z"),
+            ("2026-10-24T21:00Z", "2026-10-25T21:00Z"),
+            ("2026-03-28T22:00Z", "2026-03-29T20:00Z"),
+        ] {
+            assert_eq!(
+                window("22:00", "06:00")
+                    .next_open(now.parse().unwrap())
+                    .unwrap()
+                    .timestamp(),
+                expected.parse::<jiff::Timestamp>().unwrap()
+            );
+        }
+        let repeated = window("02:30", "02:45");
+        assert_eq!(
+            repeated
+                .next_open("2026-10-25T00:50Z".parse().unwrap())
+                .unwrap()
+                .timestamp(),
+            "2026-10-25T01:30Z".parse::<jiff::Timestamp>().unwrap()
+        );
+        let skipped = window("02:10", "02:50");
+        assert_eq!(
+            skipped
+                .next_open("2026-03-29T00:00Z".parse().unwrap())
+                .unwrap()
+                .timestamp(),
+            "2026-03-30T00:10Z".parse::<jiff::Timestamp>().unwrap()
+        );
+        let edge = window("02:30", "06:00");
+        assert_eq!(
+            edge.next_open("2026-10-25T00:00Z".parse().unwrap())
+                .unwrap()
+                .timestamp(),
+            "2026-10-25T00:30Z".parse::<jiff::Timestamp>().unwrap()
+        );
+        assert_eq!(
+            edge.next_open("2026-03-29T00:00Z".parse().unwrap())
+                .unwrap()
+                .timestamp(),
+            "2026-03-29T01:00Z".parse::<jiff::Timestamp>().unwrap()
         );
     }
 }

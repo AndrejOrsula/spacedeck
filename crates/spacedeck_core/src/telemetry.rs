@@ -37,6 +37,23 @@ pub const SAMPLE_SCRIPT: &str = r#"
 echo "uptime=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)"
 echo "load=$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null)"
 awk '/^MemTotal:/{print "mem_total="$2} /^MemAvailable:/{print "mem_avail="$2}' /proc/meminfo 2>/dev/null
+echo "probe_user=$(id -un 2>/dev/null)"
+if command -v who >/dev/null 2>&1; then
+  if sessions=$(LC_ALL=C who -u 2>/dev/null); then
+    # The idle column sits just before the PID, which is the last purely numeric
+    # field: `who -u` prints the login time as `Sep 16 10:02` under LC_ALL=C and
+    # as `2026-09-16 10:02` elsewhere, so a fixed column number reads the time.
+    printf '%s\n' "$sessions" | awk '
+      NF == 0 { next }
+      { p = 0; for (i = NF; i >= 4; i--) if ($i ~ /^[0-9]+$/) { p = i; break } }
+      p >= 5 { print "session=" $1 "," $2 "," $(p - 1); next }
+      { print "sessions_error=malformed who output" }'
+  else
+    echo "sessions_error=who failed"
+  fi
+else
+  echo "sessions_error=who unavailable"
+fi
 df -P -k "$HOME" 2>/dev/null | tail -1 | awk '{print "disk_total="$2; print "disk_avail="$4}'
 # One vendor per branch, and the branches are a table rather than a chain of
 # special cases: adding rocm-smi or xpu-smi is a `GPU_PROBES` entry plus its
@@ -380,6 +397,82 @@ impl GpuSample {
     }
 }
 
+/// Idle age reported by `who -u` for an interactive session.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SessionIdle {
+    /// Activity within the last minute.
+    Active,
+    /// Whole idle minutes.
+    Minutes(u32),
+    /// More than 24 hours idle.
+    Old,
+    /// Missing or unrecognized idle evidence.
+    Unknown,
+}
+
+impl SessionIdle {
+    /// Whether this evidence meets the idle threshold; `old` meets any threshold.
+    #[must_use]
+    pub fn at_least_hours(&self, hours: u32) -> bool {
+        match self {
+            Self::Old => true,
+            Self::Minutes(minutes) => u64::from(*minutes) >= u64::from(hours) * 60,
+            Self::Active | Self::Unknown => false,
+        }
+    }
+
+    fn parse(raw: &str) -> Self {
+        match raw {
+            "." => Self::Active,
+            "old" => Self::Old,
+            _ => raw
+                .split_once(':')
+                .and_then(|(hours, minutes)| {
+                    if hours.is_empty()
+                        || minutes.len() != 2
+                        || !hours
+                            .bytes()
+                            .chain(minutes.bytes())
+                            .all(|b| b.is_ascii_digit())
+                    {
+                        return None;
+                    }
+                    let minutes = minutes.parse::<u32>().ok().filter(|m| *m < 60)?;
+                    hours
+                        .parse::<u32>()
+                        .ok()?
+                        .checked_mul(60)?
+                        .checked_add(minutes)
+                })
+                .map_or(Self::Unknown, Self::Minutes),
+        }
+    }
+}
+
+impl std::fmt::Display for SessionIdle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Active => f.write_str("."),
+            Self::Minutes(minutes) => write!(f, "{:02}:{:02}", minutes / 60, minutes % 60),
+            Self::Old => f.write_str("old"),
+            Self::Unknown => f.write_str("unknown"),
+        }
+    }
+}
+
+/// One interactive session reported by the host.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSample {
+    /// Login user.
+    pub user: String,
+    /// Terminal line, such as pts/1.
+    pub line: String,
+    /// Reported idle age.
+    pub idle: SessionIdle,
+}
+
 /// One host's telemetry at one moment.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -406,6 +499,15 @@ pub struct HostSample {
     /// Free space on that filesystem, in kibibytes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disk_available_kb: Option<u64>,
+    /// Account executing the probe; absent in legacy samples.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_user: Option<String>,
+    /// Interactive login sessions observed by `who -u`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<SessionSample>,
+    /// Why session evidence is unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions_error: Option<String>,
     /// GPUs, empty on a host that has none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gpus: Vec<GpuSample>,
@@ -506,6 +608,26 @@ impl HostSample {
                 "mem_avail" => sample.mem_available_kb = value.trim().parse().ok(),
                 "disk_total" => sample.disk_total_kb = value.trim().parse().ok(),
                 "disk_avail" => sample.disk_available_kb = value.trim().parse().ok(),
+                "probe_user" => {
+                    sample.probe_user = (!value.trim().is_empty()).then(|| value.trim().to_owned());
+                }
+                "sessions_error" => sample.sessions_error = Some(value.trim().to_owned()),
+                "session" => {
+                    let fields: Vec<_> = value.split(',').map(str::trim).collect();
+                    if let [user, line, idle] = fields.as_slice() {
+                        if user.is_empty() || line.is_empty() {
+                            sample.sessions_error = Some("malformed session telemetry".to_owned());
+                        } else {
+                            sample.sessions.push(SessionSample {
+                                user: (*user).to_owned(),
+                                line: (*line).to_owned(),
+                                idle: SessionIdle::parse(idle),
+                            });
+                        }
+                    } else {
+                        sample.sessions_error = Some("malformed session telemetry".to_owned());
+                    }
+                }
                 "gpu" => {
                     if let Some(gpu) = GpuSample::parse(value) {
                         sample.gpus.push(gpu);
@@ -1738,5 +1860,129 @@ gpu_procs=0
         tokio::time::sleep(Duration::from_millis(20)).await;
         let again = sampler.sample(&transport, &hosts, 4).await;
         assert_eq!(again[0].age_ms, 0);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod session_policy_tests {
+    use super::*;
+
+    #[test]
+    fn sessions_parse_idle_forms_errors_and_legacy_samples() {
+        let host = Host {
+            name: "test".to_owned(),
+            addr: "test".to_owned(),
+            local: false,
+            peer_addr: None,
+            tags: Vec::new(),
+            gpus: 0,
+            slots: 1,
+            slots_explicit: true,
+            strict_gpu: false,
+            path: None,
+            state_root: None,
+            mac: None,
+        };
+        let sample = HostSample::parse(
+            &host,
+            "probe_user=owner\nsession=owner,pts/0,.\nsession=friend,pts/1,12:34\nsession=away,pts/2,old\nsession=odd,pts/3,broken\n",
+        );
+        assert_eq!(sample.probe_user.as_deref(), Some("owner"));
+        assert_eq!(
+            sample.sessions.iter().map(|s| &s.idle).collect::<Vec<_>>(),
+            vec![
+                &SessionIdle::Active,
+                &SessionIdle::Minutes(754),
+                &SessionIdle::Old,
+                &SessionIdle::Unknown
+            ]
+        );
+        assert!(SessionIdle::Old.at_least_hours(24));
+        assert!(SessionIdle::Old.at_least_hours(0));
+        assert!(SessionIdle::Minutes(1440).at_least_hours(24));
+        assert!(!SessionIdle::Minutes(1439).at_least_hours(24));
+        assert!(!SessionIdle::Active.at_least_hours(1));
+        assert!(!SessionIdle::Unknown.at_least_hours(1));
+        for idle in ["12:60", "-1:00", "99999999999999:00", "01:2"] {
+            assert_eq!(SessionIdle::parse(idle), SessionIdle::Unknown);
+        }
+        let failure = HostSample::parse(&host, "sessions_error=who unavailable\n");
+        assert_eq!(failure.sessions_error.as_deref(), Some("who unavailable"));
+        let old = HostSample::parse(&host, "disk_avail=123\ngpu_procs=0\n");
+        assert!(old.probe_user.is_none());
+        assert!(old.sessions.is_empty());
+        let decoded: HostSample =
+            serde_json::from_value(serde_json::json!({"host":"test", "reachable":true, "slots":1}))
+                .unwrap();
+        assert!(decoded.probe_user.is_none());
+        assert!(decoded.sessions.is_empty());
+        assert!(decoded.sessions_error.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_probe_reads_the_idle_column_in_both_who_date_formats() {
+        // GNU `who -u` uses locale month/day and numeric date forms.
+        // The idle age is the field before the PID in either form.
+        // Synthetic rows preserve both forms and the parser cases.
+        // reported the login time as a ten-hour idle.
+        let base = std::env::temp_dir().join(format!("spacedeck-who-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let bin = base.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        crate::test_exec::install_executable(
+            bin.join("who"),
+            "#!/bin/sh\ncat <<'EOF'\n\
+sample-a pts/4 Apr  7 08:14  old      31415 (tmux(31415).%0)\n\
+sample-b pts/1 2024-04-07 22:05   .     27182 (192.0.2.10)\n\
+sample-c pts/2 Feb  9 19:26  00:17    16180\n\
+sample-d pts/3\n\
+EOF\n",
+        );
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("gpu_deadline=0{SAMPLE_SCRIPT}"))
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("HOME", &base)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let host = Host {
+            name: "sample-host".to_owned(),
+            addr: "192.0.2.10".to_owned(),
+            local: false,
+            peer_addr: None,
+            tags: Vec::new(),
+            gpus: 0,
+            slots: 1,
+            slots_explicit: true,
+            strict_gpu: false,
+            path: None,
+            state_root: None,
+            mac: None,
+        };
+        let sample = HostSample::parse(&host, &stdout);
+        let parsed: Vec<(&str, &str, &SessionIdle)> = sample
+            .sessions
+            .iter()
+            .map(|s| (s.user.as_str(), s.line.as_str(), &s.idle))
+            .collect();
+        assert_eq!(
+            parsed,
+            vec![
+                ("sample-a", "pts/4", &SessionIdle::Old),
+                ("sample-b", "pts/1", &SessionIdle::Active),
+                ("sample-c", "pts/2", &SessionIdle::Minutes(17)),
+            ],
+            "{stdout}"
+        );
+        assert_eq!(
+            sample.sessions_error.as_deref(),
+            Some("malformed who output"),
+            "{stdout}"
+        );
+        assert!(sample.probe_user.is_some(), "{stdout}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

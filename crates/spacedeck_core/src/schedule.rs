@@ -29,7 +29,7 @@ use crate::jobs::{
     GangAcknowledgementSink, GangRankAcknowledgement, JobClient, JobClientError, SubmitOrigin,
     SubmitRequest,
 };
-use crate::manifest::{Manifest, PlannedJob, Prefer};
+use crate::manifest::{Manifest, PlacementPolicy, PlannedJob, Prefer};
 
 /// How often the poller runs while a manifest is draining.
 pub const ACTIVE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
@@ -106,8 +106,86 @@ pub struct Candidate<'a> {
     pub host: &'a Host,
     /// Slots free right now, as the host reports them.
     pub free: u32,
-    /// This round's telemetry, when the manifest asked for a preference.
+    /// This round's telemetry, when a preference or admission policy needs it.
     pub sample: Option<crate::telemetry::HostSample>,
+}
+
+/// A host refused by the manifest's placement policy for this round.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Exclusion {
+    /// Inventory host name.
+    pub host: String,
+    /// Human-readable admission failure.
+    pub reason: String,
+}
+
+/// Filters candidates by required disk and interactive-session evidence.
+///
+/// An inactive policy preserves every candidate, including missing telemetry.
+/// Required unknown evidence fails closed; probe and configured users are exempt.
+#[must_use]
+pub fn admit<'a>(
+    candidates: &[Candidate<'a>],
+    policy: &PlacementPolicy,
+    host_user: impl Fn(&Host) -> Option<&str>,
+) -> (Vec<Candidate<'a>>, Vec<Exclusion>) {
+    let mut admitted = Vec::new();
+    let mut excluded = Vec::new();
+    for candidate in candidates {
+        let reason = if policy.is_active() {
+            admission_reason(candidate, policy, host_user(candidate.host))
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            excluded.push(Exclusion {
+                host: candidate.host.name.clone(),
+                reason,
+            });
+        } else {
+            admitted.push(candidate.clone());
+        }
+    }
+    (admitted, excluded)
+}
+
+fn admission_reason(
+    candidate: &Candidate<'_>,
+    policy: &PlacementPolicy,
+    user: Option<&str>,
+) -> Option<String> {
+    let Some(sample) = candidate.sample.as_ref().filter(|s| s.reachable) else {
+        return Some("no telemetry sample".to_owned());
+    };
+    if let Some(floor) = policy.min_disk_kib {
+        let Some(avail) = sample.disk_available_kb else {
+            return Some("free disk unknown".to_owned());
+        };
+        if avail < floor {
+            return Some(format!("free disk {avail} KiB below {floor} KiB"));
+        }
+    }
+    if let Some(unattended) = &policy.unattended {
+        if let Some(error) = &sample.sessions_error {
+            return Some(error.clone());
+        }
+        if sample.probe_user.is_none() {
+            return Some("session telemetry unknown".to_owned());
+        }
+        for session in &sample.sessions {
+            if Some(session.user.as_str()) != sample.probe_user.as_deref()
+                && Some(session.user.as_str()) != user
+                && (unattended.idle_hours == 0
+                    || !session.idle.at_least_hours(unattended.idle_hours))
+            {
+                return Some(format!(
+                    "session {} on {} idle {}",
+                    session.user, session.line, session.idle
+                ));
+            }
+        }
+    }
+    None
 }
 
 impl<'a> Candidate<'a> {
@@ -162,7 +240,8 @@ impl<'a> Candidate<'a> {
 /// With a `prefer`, the tie among equally free hosts is broken by that
 /// preference first and the cursor second: `coolest` takes the host whose
 /// hottest GPU is coolest, `least-loaded` the lowest one-minute load,
-/// `fewest-jobs` the fewest leased slots. A host without the figure sorts
+/// `fewest-jobs` the fewest leased slots, and `most-disk` the most available
+/// disk space. A host without the figure sorts
 /// last; `coolest` among hosts with no GPU temperature at all is
 /// `least-loaded`.
 #[must_use]
@@ -236,6 +315,11 @@ fn preferred(candidates: &[Candidate<'_>], tied: &[usize], prefer: Prefer) -> Ve
                 .load()
                 .map_or((true, 0), |l| (false, load_key(l))),
             Prefer::FewestJobs => (false, u64::from(candidates[i].used())),
+            Prefer::MostDisk => candidates[i]
+                .sample
+                .as_ref()
+                .and_then(|s| s.disk_available_kb)
+                .map_or((true, 0), |disk| (false, u64::MAX - disk)),
         }
     };
     let best = tied.iter().map(|&i| key(i)).min();
@@ -301,12 +385,15 @@ pub struct DrainOptions {
     /// A manifest with `slots_per_job = 0` places jobs the slot mutex cannot
     /// see, so without this the cap the CLI spec documents applies to nothing.
     pub max_tenants: Option<usize>,
-    /// The sampler a manifest's `prefer` reads one fresh sample per round
-    /// from. Absent, a preference is named in the plan and breaks no tie.
+    /// Shared sampler for one fresh preference/admission sample per round.
+    /// Absent, a preference breaks no telemetry tie and active admission
+    /// policies exclude every host.
     ///
     /// Passed in rather than built here so that the face's ring — the one
     /// `status` appends to — is the one these samples land in too.
     pub sampler: Option<std::sync::Arc<crate::telemetry::Sampler>>,
+    /// Injected wall clock for window evaluation; absent uses the real clock.
+    pub wall_clock: Option<fn() -> jiff::Timestamp>,
     /// Maximum interval between capacity snapshots while work remains queued.
     ///
     /// This bounds how long an external lease release can remain invisible.
@@ -330,6 +417,7 @@ impl Default for DrainOptions {
             host_sets: BTreeMap::new(),
             max_tenants: None,
             sampler: None,
+            wall_clock: None,
             capacity_refresh_interval: EXTERNAL_CAPACITY_REFRESH_INTERVAL,
             run_id: None,
         }
@@ -2054,7 +2142,7 @@ async fn drain_prepared_with_earlier(
     observation_hosts: &[Host],
     report_earlier: bool,
 ) -> Result<DrainReport, JobClientError> {
-    drain_with_clock_and_submission_id(
+    Box::pin(drain_with_clock_and_submission_id(
         client,
         &prepared.hosts,
         &prepared.manifest,
@@ -2069,7 +2157,7 @@ async fn drain_prepared_with_earlier(
         observation_hosts,
         report_earlier,
         &std::time::Instant::now,
-    )
+    ))
     .await
 }
 
@@ -2131,6 +2219,7 @@ fn drain_options(prepared: &Prepared, options: &SubmitOptions) -> DrainOptions {
         env_passthrough: options.env_passthrough.clone(),
         max_tenants: options.max_tenants,
         sampler: options.sampler.clone(),
+        wall_clock: None,
         host_sets: prepared.host_sets.clone(),
         capacity_refresh_interval: EXTERNAL_CAPACITY_REFRESH_INTERVAL,
         run_id: options.run_id.clone(),
@@ -4626,6 +4715,8 @@ pub trait DrainObserver: Send + Sync {
     fn placed(&self, _outcome: &JobOutcome) {}
     /// A job reached a terminal state.
     fn finished(&self, _outcome: &JobOutcome) {}
+    /// Placement entered a held state, such as a closed night window.
+    fn held(&self, _reason: &str) {}
     /// A matrix point could not be placed on this round.
     fn waiting(&self, _index: usize, _reason: &str) {}
     /// A job this drain observed as `lost` kept its leases, because the
@@ -4741,6 +4832,12 @@ impl DrainObserver for Recorder<'_> {
     fn placed(&self, outcome: &JobOutcome) {
         if let Some(inner) = self.inner {
             inner.placed(outcome);
+        }
+    }
+
+    fn held(&self, reason: &str) {
+        if let Some(inner) = self.inner {
+            inner.held(reason);
         }
     }
 
@@ -5889,25 +5986,58 @@ async fn drain_with_clock_and_submission_id(
     // have changed.
     let mut worth_asking = true;
     let mut next_capacity_refresh = clock();
+    let mut held = false;
     while !state.queue.is_empty()
         || !state.in_flight.is_empty()
         || state.has_earlier_observation_work()
     {
+        let window_reason = if manifest.manifest.window.is_some() {
+            let now = options
+                .wall_clock
+                .map_or_else(jiff::Timestamp::now, |clock| clock());
+            manifest
+                .manifest
+                .window
+                .as_ref()
+                .and_then(|window| match window.contains(now) {
+                    Ok(true) => None,
+                    Ok(false) => Some(
+                        window
+                            .verdict(now)
+                            .unwrap_or_else(|error| error.to_string()),
+                    ),
+                    Err(error) => Some(format!("invalid window: {error}")),
+                })
+        } else {
+            None
+        };
+        let closed = window_reason.is_some();
+        if closed
+            && !held
+            && let Some(reason) = &window_reason
+        {
+            observer.held(reason);
+        }
+        held = closed;
         let refresh_due = clock() >= next_capacity_refresh;
-        let (placed, placement_contacts, capacity_read, admission_error) = place_round(
-            client,
-            hosts,
-            manifest,
-            options,
-            observer,
-            &mut state,
-            worth_asking || refresh_due,
-            submission_id,
-            created_at_ms,
-            effective_environment,
-            &mut admission,
-        )
-        .await;
+        let (placed, placement_contacts, capacity_read, admission_error) = if closed {
+            (0, None, false, None)
+        } else {
+            place_round(
+                client,
+                hosts,
+                manifest,
+                options,
+                observer,
+                &mut state,
+                worth_asking || refresh_due,
+                submission_id,
+                created_at_ms,
+                effective_environment,
+                &mut admission,
+            )
+            .await
+        };
         if let Some(error) = admission_error {
             return Err(error);
         }
@@ -5924,6 +6054,11 @@ async fn drain_with_clock_and_submission_id(
             break;
         }
         if !options.wait_for_completion {
+            if let Some(reason) = &window_reason {
+                for job in &state.queue {
+                    state.report.unplaced.push((job.index, reason.clone()));
+                }
+            }
             break;
         }
 
@@ -6003,7 +6138,8 @@ async fn drain_with_clock_and_submission_id(
             silent_rounds = 0;
         }
 
-        if placed == 0
+        if !closed
+            && placed == 0
             && finished == 0
             && answered > 0
             && state.in_flight.is_empty()
@@ -6031,6 +6167,14 @@ async fn drain_with_clock_and_submission_id(
             && state.in_flight.is_empty()
         {
             break;
+        }
+        if closed
+            && finished == 0
+            && !state.queue.is_empty()
+            && state.in_flight.is_empty()
+            && !state.has_earlier_observation_work()
+        {
+            tokio::time::sleep(IDLE_POLL_INTERVAL).await;
         }
     }
 
@@ -6090,8 +6234,39 @@ async fn place_round(
     let mut room = read_capacity(client, hosts).await;
     let seen = Some(room.len());
     let mut placed = 0usize;
-    if let (Some(_), Some(sampler)) = (manifest.manifest.prefer, &options.sampler) {
+    let policy = manifest.manifest.policy();
+    if (manifest.manifest.prefer.is_some() || policy.is_active())
+        && let Some(sampler) = &options.sampler
+    {
+        sampler.invalidate();
         sample_room(client, hosts, sampler, &mut room).await;
+    }
+    let mut exclusions = Vec::new();
+    if policy.is_active() {
+        if options.sampler.is_none() {
+            exclusions = hosts
+                .iter()
+                .map(|host| Exclusion {
+                    host: host.name.clone(),
+                    reason: "no sampler attached".to_owned(),
+                })
+                .collect();
+            room.clear();
+        } else {
+            for host in hosts {
+                if !room.iter().any(|c| c.host.name == host.name) {
+                    exclusions.push(Exclusion {
+                        host: host.name.clone(),
+                        reason: "no telemetry sample".to_owned(),
+                    });
+                }
+            }
+            // Host carries no separate user; probe_user is the resolved login
+            // account, including SSH configuration and deployment defaults.
+            let (admitted, rejected) = admit(&room, &policy, |_| None);
+            room = admitted;
+            exclusions.extend(rejected);
+        }
     }
 
     // `in_flight` already grows on each placement, so adding `placed` counts
@@ -6133,6 +6308,14 @@ async fn place_round(
                 .cloned()
                 .collect(),
         };
+        if !exclusions.is_empty() {
+            let reasons = exclusions
+                .iter()
+                .map(|e| format!("{}: {}", e.host, e.reason))
+                .collect::<Vec<_>>()
+                .join("\n");
+            observer.waiting(job.index, &reasons);
+        }
         let Some(host) = choose(job, &eligible, &mut state.cursor, manifest.manifest.prefer) else {
             observer.waiting(
                 job.index,
@@ -6501,7 +6684,7 @@ async fn observe_round(
 
 /// Attaches one fresh telemetry sample to every candidate.
 ///
-/// Only when a preference will read it: the same O(hosts) round trip occupancy
+/// Only when a preference or policy will read it: the same O(hosts) round trip occupancy
 /// already paid, and no ring needed. A host that did not answer keeps no
 /// sample and sorts last under the preference, without ceasing to be a
 /// candidate.
@@ -6533,7 +6716,7 @@ async fn sample_room(
 /// An unreachable host is simply not a candidate this round. Treating it as an
 /// error would abort a fleet-wide drain because one machine rebooted, which is
 /// the opposite of what a fleet tool is for.
-async fn read_capacity<'a>(client: &JobClient<'_>, hosts: &'a [Host]) -> Vec<Candidate<'a>> {
+pub async fn read_capacity<'a>(client: &JobClient<'_>, hosts: &'a [Host]) -> Vec<Candidate<'a>> {
     // In parallel with a bound, for the reason `observe_round` is: this is the
     // read that decides where the next job goes, and paying for it one host at
     // a time made placement the slowest step of a drain on a fleet of any size.
@@ -7061,6 +7244,345 @@ mod tests {
             free,
             sample: Some(sample),
         }
+    }
+
+    #[test]
+    fn policy_admission_fails_closed_and_exempts_login_users() {
+        use crate::telemetry::{HostSample, SessionIdle, SessionSample};
+        fn check<'a>(
+            candidate: &Candidate<'a>,
+            policy: &PlacementPolicy,
+        ) -> (Vec<Candidate<'a>>, Vec<Exclusion>) {
+            admit(std::slice::from_ref(candidate), policy, |_| {
+                Some("configured")
+            })
+        }
+        let host = host("policy", &[], 1);
+        let mut candidate = Candidate::new(&host, 1);
+        let mut policy = PlacementPolicy {
+            min_disk_kib: Some(500),
+            unattended: Some(crate::manifest::Unattended { idle_hours: 24 }),
+        };
+        assert_eq!(
+            check(&candidate, &policy).1[0].reason,
+            "no telemetry sample"
+        );
+        assert_eq!(
+            check(&candidate, &PlacementPolicy::default()).0,
+            vec![candidate.clone()]
+        );
+        candidate.sample = Some(HostSample {
+            reachable: false,
+            ..HostSample::default()
+        });
+        assert_eq!(
+            check(&candidate, &policy).1[0].reason,
+            "no telemetry sample"
+        );
+        candidate.sample = Some(HostSample {
+            reachable: true,
+            probe_user: Some("probe".to_owned()),
+            ..HostSample::default()
+        });
+        assert_eq!(check(&candidate, &policy).1[0].reason, "free disk unknown");
+        candidate.sample.as_mut().unwrap().disk_available_kb = Some(499);
+        assert_eq!(
+            check(&candidate, &policy).1[0].reason,
+            "free disk 499 KiB below 500 KiB"
+        );
+        candidate.sample.as_mut().unwrap().disk_available_kb = Some(500);
+        assert!(check(&candidate, &policy).1.is_empty());
+        candidate
+            .sample
+            .as_mut()
+            .unwrap()
+            .sessions
+            .push(SessionSample {
+                user: "foreign".to_owned(),
+                line: "pts/1".to_owned(),
+                idle: SessionIdle::Active,
+            });
+        assert_eq!(
+            check(&candidate, &policy).1[0].reason,
+            "session foreign on pts/1 idle ."
+        );
+        assert_eq!(candidate.sample.as_ref().unwrap().gpu_processes, 0);
+        candidate.sample.as_mut().unwrap().sessions[0].idle = SessionIdle::Old;
+        assert!(check(&candidate, &policy).1.is_empty());
+        policy.unattended.as_mut().unwrap().idle_hours = 0;
+        assert!(!check(&candidate, &policy).1.is_empty());
+        for user in ["probe", "configured"] {
+            candidate.sample.as_mut().unwrap().sessions[0].user = user.to_owned();
+            candidate.sample.as_mut().unwrap().sessions[0].idle = SessionIdle::Active;
+            assert!(check(&candidate, &policy).1.is_empty());
+        }
+        candidate.sample.as_mut().unwrap().sessions_error = Some("who unavailable".to_owned());
+        assert_eq!(check(&candidate, &policy).1[0].reason, "who unavailable");
+        candidate.sample.as_mut().unwrap().sessions_error = None;
+        candidate.sample.as_mut().unwrap().probe_user = None;
+        assert_eq!(
+            check(&candidate, &policy).1[0].reason,
+            "session telemetry unknown"
+        );
+    }
+
+    #[test]
+    fn most_disk_prefers_largest_known_figure_but_fill_first_wins() {
+        let a = host("a", &[], 2);
+        let b = host("b", &[], 2);
+        let c = host("c", &[], 2);
+        let mut room = vec![
+            sampled(&a, 2, 0.0, None),
+            sampled(&b, 2, 0.0, None),
+            Candidate::new(&c, 2),
+        ];
+        room[0].sample.as_mut().unwrap().disk_available_kb = Some(100);
+        room[1].sample.as_mut().unwrap().disk_available_kb = Some(200);
+        assert_eq!(
+            choose(&job(1, &[]), &room, &mut 0, Some(Prefer::MostDisk))
+                .unwrap()
+                .name,
+            "b"
+        );
+        room[0].sample.as_mut().unwrap().disk_available_kb = None;
+        assert_eq!(
+            choose(&job(1, &[]), &room, &mut 0, Some(Prefer::MostDisk))
+                .unwrap()
+                .name,
+            "b"
+        );
+        room[2].free = 1;
+        assert_eq!(
+            choose(&job(1, &[]), &room, &mut 0, Some(Prefer::MostDisk))
+                .unwrap()
+                .name,
+            "c"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn policy_round_requires_sampler_and_reports_each_exclusion() {
+        #[derive(Default)]
+        struct Waiting(std::sync::Mutex<Vec<String>>);
+        impl DrainObserver for Waiting {
+            fn waiting(&self, _index: usize, reason: &str) {
+                self.0.lock().unwrap().push(reason.to_owned());
+            }
+        }
+        let root = std::env::temp_dir().join(format!("spacedeck-policy-round-{}", JobId::mint()));
+        std::fs::create_dir(&root).unwrap();
+        let mut target = host("policy", &[], 1);
+        target.state_root = Some(root.to_string_lossy().into_owned());
+        let transport = crate::transport::LocalTransport::new();
+        let client = JobClient::new(&transport);
+        let manifest = Manifest::from_toml("[manifest]\nname = 'policy'\non = 'policy'\nmin_disk_avail = '18446744073709551615'\n[job]\ncommand = ['true']").unwrap();
+        let planned = manifest.expand(256).unwrap();
+        let mut options = DrainOptions {
+            wait_for_completion: false,
+            ..DrainOptions::default()
+        };
+        let events = Waiting::default();
+        let report = drain(
+            &client,
+            std::slice::from_ref(&target),
+            &manifest,
+            &planned,
+            &options,
+            &events,
+        )
+        .await
+        .unwrap();
+        assert!(report.running.is_empty());
+        assert!(
+            events
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|reason| reason == "policy: no sampler attached")
+        );
+        events.0.lock().unwrap().clear();
+        options.sampler = Some(std::sync::Arc::new(crate::telemetry::Sampler::new(
+            std::time::Duration::ZERO,
+        )));
+        let report = drain(
+            &client,
+            std::slice::from_ref(&target),
+            &manifest,
+            &planned,
+            &options,
+            &events,
+        )
+        .await
+        .unwrap();
+        assert!(report.running.is_empty());
+        assert!(
+            events
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|reason| reason.starts_with("policy: free disk ") && reason.contains("below")),
+            "{:?}",
+            events.0
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn window_holds_once_without_contact_and_open_window_places() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Held(AtomicUsize);
+        impl DrainObserver for Held {
+            fn held(&self, reason: &str) {
+                assert!(reason.contains("Europe/Paris"));
+                assert!(reason.contains("opens 22:00"));
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        fn outside() -> jiff::Timestamp {
+            "2026-10-18T12:00Z".parse().unwrap()
+        }
+        fn inside() -> jiff::Timestamp {
+            "2026-10-18T21:00Z".parse().unwrap()
+        }
+        let root = std::env::temp_dir().join(format!("spacedeck-window-{}", JobId::mint()));
+        std::fs::create_dir(&root).unwrap();
+        let mut target = host("window", &[], 1);
+        target.state_root = Some(root.to_string_lossy().into_owned());
+        let transport = crate::transport::LocalTransport::new();
+        let client = JobClient::new(&transport);
+        let manifest = Manifest::from_toml("[manifest]\nname = 'window'\non = 'window'\nwindow = { tz = 'Europe/Paris', open = '22:00', close = '06:00' }\n[job]\ncommand = ['true']").unwrap();
+        let planned = manifest.expand(256).unwrap();
+        let events = Held(AtomicUsize::new(0));
+        let mut options = DrainOptions {
+            wall_clock: Some(outside),
+            poll_interval: std::time::Duration::from_millis(5),
+            log_cap_bytes: 0,
+            ..DrainOptions::default()
+        };
+        // Advance over three idle polls while no target work is running.
+        tokio::time::pause();
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(46),
+                drain(
+                    &client,
+                    std::slice::from_ref(&target),
+                    &manifest,
+                    &planned,
+                    &options,
+                    &events
+                )
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(events.0.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            std::fs::read_dir(&root).unwrap().count(),
+            0,
+            "closed window contacted target state"
+        );
+        tokio::time::resume();
+        options.wall_clock = Some(inside);
+        let report = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            drain(
+                &client,
+                std::slice::from_ref(&target),
+                &manifest,
+                &planned,
+                &options,
+                &events,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(report.finished.len(), 1, "{report:?}");
+        assert!(report.unplaced.is_empty());
+        assert_eq!(events.0.load(Ordering::Relaxed), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn window_closing_keeps_observing_running_jobs_and_reopens_queue() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        static OPEN: AtomicBool = AtomicBool::new(true);
+        struct Events {
+            held: AtomicUsize,
+            release: std::path::PathBuf,
+        }
+        impl DrainObserver for Events {
+            fn placed(&self, outcome: &JobOutcome) {
+                if outcome.index == 0 {
+                    OPEN.store(false, Ordering::Relaxed);
+                }
+            }
+            fn held(&self, _reason: &str) {
+                self.held.fetch_add(1, Ordering::Relaxed);
+                std::fs::write(&self.release, "release").unwrap();
+            }
+            fn finished(&self, outcome: &JobOutcome) {
+                if outcome.index == 0 {
+                    OPEN.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+        fn wall_clock() -> jiff::Timestamp {
+            if OPEN.load(Ordering::Relaxed) {
+                "2026-10-18T21:00Z"
+            } else {
+                "2026-10-19T12:00Z"
+            }
+            .parse()
+            .unwrap()
+        }
+        let root = std::env::temp_dir().join(format!("spacedeck-window-observe-{}", JobId::mint()));
+        std::fs::create_dir(&root).unwrap();
+        let release = root.join("release");
+        let mut target = host("window", &[], 1);
+        target.state_root = Some(root.join("state").to_string_lossy().into_owned());
+        let command = format!(
+            "while [ ! -e {} ]; do sleep 0.01; done",
+            crate::render::sh_quote(&release.to_string_lossy())
+        );
+        let manifest = Manifest::from_toml(&format!("[manifest]\nname = 'window-observe'\non = 'window'\nwindow = {{ tz = 'Europe/Paris', open = '22:00', close = '06:00' }}\n[matrix]\nseed = [1, 2]\n[job]\ncommand = ['sh', '-c', {}]", serde_json::to_string(&command).unwrap())).unwrap();
+        let planned = manifest.expand(256).unwrap();
+        let events = Events {
+            held: AtomicUsize::new(0),
+            release: release.clone(),
+        };
+        let options = DrainOptions {
+            wall_clock: Some(wall_clock),
+            max_parallel: 1,
+            poll_interval: std::time::Duration::from_millis(5),
+            log_cap_bytes: 0,
+            ..DrainOptions::default()
+        };
+        let transport = crate::transport::LocalTransport::new();
+        let client = JobClient::new(&transport);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            drain(
+                &client,
+                std::slice::from_ref(&target),
+                &manifest,
+                &planned,
+                &options,
+                &events,
+            ),
+        )
+        .await;
+        std::fs::write(&release, "release").unwrap();
+        let report = result.unwrap().unwrap();
+        assert_eq!(report.finished.len(), 2, "{report:?}");
+        assert_eq!(events.held.load(Ordering::Relaxed), 1);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

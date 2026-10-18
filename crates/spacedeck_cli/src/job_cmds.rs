@@ -53,8 +53,9 @@ pub struct SubmitArgs {
 
     /// Print the placement plan and exit without launching anything.
     ///
-    /// A matrix manifest contacts no host: placement is recomputed at drain
-    /// time anyway, so the plan is what the inventory says. A **gang** does
+    /// A matrix manifest with a disk/session placement policy contacts its hosts
+    /// for current capacity and telemetry. Other matrix plans use only inventory.
+    /// A **gang** does
     /// contact them, because admission is all-or-nothing up front and the
     /// answer depends on how many slots are actually free — a plan drawn from
     /// declared capacity would promise an admission that then fails.
@@ -1150,6 +1151,26 @@ impl Printer {
 }
 
 impl DrainObserver for Printer {
+    fn held(&self, reason: &str) {
+        if self.json {
+            let mut body = serde_json::json!({"schema": spacedeck::contract::SCHEMA, "type": "held", "reason": reason});
+            attach_run_id(&mut body, self.run_id.as_deref());
+            println!("{body}");
+        } else {
+            eprintln!("held: {reason}");
+        }
+    }
+
+    fn waiting(&self, index: usize, reason: &str) {
+        if self.json {
+            let mut body = serde_json::json!({"schema": spacedeck::contract::SCHEMA, "type": "waiting", "index": index, "reason": reason});
+            attach_run_id(&mut body, self.run_id.as_deref());
+            println!("{body}");
+        } else {
+            eprintln!("waiting [{index}]: {reason}");
+        }
+    }
+
     fn placed(&self, outcome: &JobOutcome) {
         self.placed
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1320,7 +1341,8 @@ pub async fn submit(
 
 /// Plans either manifest kind through the same preparation seam as execution.
 ///
-/// Matrix planning is local. Gang planning asks current occupancy because a
+/// Ordinary matrix planning is local; disk/session policies sample current
+/// capacity and telemetry. Gang planning asks current occupancy because a
 /// declared slot count cannot prove an all-or-nothing admission.
 async fn plan_submission(
     cli: &crate::Cli,
@@ -1330,6 +1352,13 @@ async fn plan_submission(
 ) -> Result<(), CliError> {
     match prepared {
         spacedeck::schedule::PreparedSubmission::Matrix(prepared) => {
+            let policy_plan = if prepared.manifest.manifest.policy().is_active() {
+                let transport = crate::transport_for(cli)?;
+                let client = JobClient::new(&transport);
+                Some(matrix_policy_plan(&client, prepared, config).await)
+            } else {
+                None
+            };
             plan(
                 cli.json,
                 &prepared.manifest,
@@ -1338,6 +1367,7 @@ async fn plan_submission(
                 &prepared.expression,
                 config,
                 run_id.as_str(),
+                policy_plan.as_ref(),
             )?;
         }
         spacedeck::schedule::PreparedSubmission::Gang(prepared) => {
@@ -2028,10 +2058,123 @@ fn preview_json(preview: &spacedeck::manifest::JobPreview) -> serde_json::Value 
     serde_json::json!(preview)
 }
 
+/// Live evidence for a policy matrix plan. Rankings start at the initial cursor.
+struct MatrixPolicyPlan {
+    rankings: Vec<(usize, Vec<String>)>,
+    excluded: Vec<schedule::Exclusion>,
+}
+
+async fn matrix_policy_plan(
+    client: &JobClient<'_>,
+    prepared: &schedule::Prepared,
+    config: &spacedeck::Config,
+) -> MatrixPolicyPlan {
+    let options = submit_options(config, None, false, false);
+    let mut room = schedule::read_capacity(client, &prepared.hosts).await;
+    if let Some(sampler) = options.sampler {
+        let samples = sampler
+            .sample(
+                client.transport(),
+                &prepared.hosts,
+                config.defaults.max_concurrent,
+            )
+            .await;
+        for candidate in &mut room {
+            candidate.sample = samples
+                .iter()
+                .find(|sample| sample.host == candidate.host.name)
+                .cloned();
+        }
+    }
+    let (admitted, mut excluded) =
+        schedule::admit(&room, &prepared.manifest.manifest.policy(), |_| None);
+    for host in &prepared.hosts {
+        if !room
+            .iter()
+            .any(|candidate| candidate.host.name == host.name)
+        {
+            excluded.push(schedule::Exclusion {
+                host: host.name.clone(),
+                reason: "no telemetry sample".to_owned(),
+            });
+        }
+    }
+    let rankings = prepared
+        .planned
+        .iter()
+        .map(|job| {
+            let mut remaining: Vec<_> = admitted
+                .iter()
+                .filter(|candidate| {
+                    prepared
+                        .host_sets
+                        .get(&job.on)
+                        .is_none_or(|names| names.contains(&candidate.host.name))
+                })
+                .cloned()
+                .collect();
+            let mut names = Vec::new();
+            while let Some(host) =
+                schedule::choose(job, &remaining, &mut 0, prepared.manifest.manifest.prefer)
+            {
+                names.push(host.name.clone());
+                remaining.retain(|candidate| candidate.host.name != host.name);
+            }
+            (job.index, names)
+        })
+        .collect();
+    MatrixPolicyPlan { rankings, excluded }
+}
+
+fn policy_plan_json(manifest: &Manifest, evidence: Option<&MatrixPolicyPlan>) -> serde_json::Value {
+    let mut body = serde_json::Map::new();
+    if let Some(window) = &manifest.manifest.window {
+        let now = jiff::Timestamp::now();
+        body.insert(
+            "window".to_owned(),
+            serde_json::json!({
+                "tz": window.tz, "open": window.open, "close": window.close,
+                "is_open": window.contains(now).ok(),
+                "verdict": window.verdict(now).unwrap_or_else(|error| error.to_string()),
+            }),
+        );
+    }
+    if let Some(size) = &manifest.manifest.min_disk_avail {
+        body.insert("min_disk_avail".to_owned(), serde_json::json!(size));
+    }
+    if let Some(unattended) = &manifest.manifest.unattended {
+        body.insert("unattended".to_owned(), serde_json::json!(unattended));
+    }
+    if let Some(evidence) = evidence {
+        body.insert(
+            "excluded".to_owned(),
+            serde_json::json!(
+                evidence
+                    .excluded
+                    .iter()
+                    .map(|e| serde_json::json!({"host": e.host, "reason": e.reason}))
+                    .collect::<Vec<_>>()
+            ),
+        );
+        body.insert(
+            "ranked_candidates".to_owned(),
+            serde_json::json!(
+                evidence
+                    .rankings
+                    .iter()
+                    .map(|(index, hosts)| serde_json::json!({"index": index, "hosts": hosts}))
+                    .collect::<Vec<_>>()
+            ),
+        );
+    }
+    serde_json::Value::Object(body)
+}
+
 /// The `--plan` envelope for a matrix manifest.
 ///
 /// Split out from the prose form because the two say the same things in two
 /// languages and neither is short.
+#[allow(clippy::too_many_arguments)]
 fn plan_json(
     manifest: &Manifest,
     previews: &[spacedeck::manifest::JobPreview],
@@ -2040,32 +2183,38 @@ fn plan_json(
     shell_form: bool,
     unknown: &[&String],
     run_id: &str,
+    policy_plan: Option<&MatrixPolicyPlan>,
 ) {
     let jobs: Vec<_> = previews.iter().map(preview_json).collect();
-    println!(
-        "{}",
-        serde_json::json!({
-            "schema": spacedeck::contract::SCHEMA,
-            "ok": true,
-            "command": "submit",
-            "plan": true,
-            "manifest": manifest.manifest.name,
-            "run_id": run_id,
-            "run_id_status": "proposed",
-            "on": expression,
-            "shell_form": shell_form,
-            "candidates": hosts.iter().map(|h| &h.name).collect::<Vec<_>>(),
-            "prefer": manifest.manifest.prefer.map(|p| p.to_string()),
-            // The hooks move files before and after the jobs, so a plan
-            // that omits them is not "exactly what would happen".
-            "sync_before": manifest.manifest.sync_before,
-            "sync_after": manifest.manifest.sync_after,
-            "unknown_sync_profiles": unknown,
-            "jobs": jobs,
-        })
-    );
+    let mut body = serde_json::json!({
+        "schema": spacedeck::contract::SCHEMA,
+        "ok": true,
+        "command": "submit",
+        "plan": true,
+        "manifest": manifest.manifest.name,
+        "run_id": run_id,
+        "run_id_status": "proposed",
+        "on": expression,
+        "shell_form": shell_form,
+        "candidates": hosts.iter().map(|h| &h.name).collect::<Vec<_>>(),
+        "prefer": manifest.manifest.prefer.map(|p| p.to_string()),
+        // The hooks move files before and after the jobs, so a plan
+        // that omits them is not "exactly what would happen".
+        "sync_before": manifest.manifest.sync_before,
+        "sync_after": manifest.manifest.sync_after,
+        "unknown_sync_profiles": unknown,
+        "jobs": jobs,
+    });
+    if let (Some(body), Some(policy)) = (
+        body.as_object_mut(),
+        policy_plan_json(manifest, policy_plan).as_object(),
+    ) {
+        body.extend(policy.clone());
+    }
+    println!("{body}");
 }
 
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn plan(
     json: bool,
     manifest: &Manifest,
@@ -2074,6 +2223,7 @@ fn plan(
     expression: &str,
     config: &spacedeck::Config,
     run_id: &str,
+    policy_plan: Option<&MatrixPolicyPlan>,
 ) -> Result<(), CliError> {
     let previews = spacedeck::manifest::preview_matrix(manifest, planned)
         .map_err(|error| preview_error(&error))?;
@@ -2095,7 +2245,14 @@ fn plan(
         .collect();
     if json {
         plan_json(
-            manifest, &previews, hosts, expression, shell_form, &unknown, run_id,
+            manifest,
+            &previews,
+            hosts,
+            expression,
+            shell_form,
+            &unknown,
+            run_id,
+            policy_plan,
         );
         return Ok(());
     }
@@ -2170,6 +2327,28 @@ fn plan(
     println!("  candidates: {}", eligible.join(", "));
     if eligible.is_empty() {
         println!("  nothing matches the required tags, so nothing would be placed");
+    }
+    if let Some(window) = &manifest.manifest.window {
+        println!(
+            "  window: {}",
+            window
+                .verdict(jiff::Timestamp::now())
+                .unwrap_or_else(|error| error.to_string())
+        );
+    }
+    if let Some(size) = &manifest.manifest.min_disk_avail {
+        println!("  min_disk_avail: {size}");
+    }
+    if let Some(unattended) = &manifest.manifest.unattended {
+        println!("  unattended: idle_hours = {}", unattended.idle_hours);
+    }
+    if let Some(evidence) = policy_plan {
+        for excluded in &evidence.excluded {
+            println!("  excluded {}: {}", excluded.host, excluded.reason);
+        }
+        for (index, names) in &evidence.rankings {
+            println!("  ranked [{index}]: {}", names.join(", "));
+        }
     }
     match manifest.manifest.prefer {
         Some(spacedeck::Prefer::Coolest) => println!(

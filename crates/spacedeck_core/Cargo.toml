@@ -17,6 +17,7 @@ default = []
 # this feature, so the crate without it is wasm32-unknown-unknown-clean and can
 # still supply the model types a WASM frontend renders.
 system = [
+    "dep:jiff",
     "dep:tokio",
     "dep:russh",
     "dep:futures",
@@ -32,6 +33,7 @@ system = [
 schema = ["dep:schemars"]
 
 [dependencies]
+jiff = { version = "0.2", optional = true }
 base64.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -56,6 +58,9 @@ ulid = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

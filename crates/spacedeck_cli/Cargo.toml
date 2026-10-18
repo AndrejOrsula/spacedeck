@@ -27,6 +27,7 @@ path = "src/main.rs"
 doc = false
 
 [dependencies]
+jiff = "0.2"
 spacedeck = { workspace = true, features = ["system", "schema"] }
 spacedeck_server.workspace = true
 spacedeck_tui = { workspace = true, features = ["native", "http"] }

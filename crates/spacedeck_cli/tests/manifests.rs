@@ -1013,3 +1013,74 @@ fn install_executable(path: impl AsRef<std::path::Path>, text: impl AsRef<[u8]>)
     std::fs::remove_file(&staging)
         .unwrap_or_else(|error| panic!("remove {}: {error}", staging.display()));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn policy_plan_reads_private_local_hosts_and_reports_exclusions() {
+    let (dir, base) = private_cli_command("placement-policy");
+    let config = dir.join("policy-config.toml");
+    let source = dir.join("policy.toml");
+    let target_state = dir.join("target-state");
+    std::fs::create_dir(&target_state).unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "[hosts.fixture]\nlocal = true\nslots = 2\nstate_root = {:?}\n",
+            target_state.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    for (floor, rejected) in [("18446744073709551615", true), ("0", false)] {
+        std::fs::write(&source, format!("[manifest]\nname = 'policy-plan'\non = 'fixture'\nmin_disk_avail = '{floor}'\nprefer = 'most-disk'\nwindow = {{ tz = 'Europe/Paris', open = '22:00', close = '06:00' }}\n[job]\ncommand = ['true']\n")).unwrap();
+        let mut command = Command::new(base.get_program());
+        command
+            .env_clear()
+            .envs(
+                base.get_envs()
+                    .filter_map(|(key, value)| value.map(|value| (key, value))),
+            )
+            .env("SPACEDECK_CONFIG", &config)
+            .args(["--json", "submit", "--plan"])
+            .arg(&source);
+        let output = command.output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(body["min_disk_avail"], floor);
+        assert_eq!(body["prefer"], "most-disk");
+        assert_eq!(body["window"]["tz"], "Europe/Paris");
+        assert!(body["window"]["is_open"].is_boolean());
+        if rejected {
+            assert_eq!(body["excluded"][0]["host"], "fixture");
+            assert!(
+                body["excluded"][0]["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("below"),
+                "{body}"
+            );
+            assert_eq!(body["ranked_candidates"][0]["hosts"], serde_json::json!([]));
+        } else {
+            assert_eq!(body["excluded"], serde_json::json!([]));
+            assert_eq!(
+                body["ranked_candidates"][0]["hosts"],
+                serde_json::json!(["fixture"])
+            );
+        }
+    }
+    assert!(!contains_job_record(&target_state));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+fn contains_job_record(path: &Path) -> bool {
+    std::fs::read_dir(path).unwrap().any(|entry| {
+        let entry = entry.unwrap();
+        entry.file_name() == "meta.json"
+            || (entry.file_type().unwrap().is_dir() && contains_job_record(&entry.path()))
+    })
+}

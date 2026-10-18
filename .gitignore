@@ -9,3 +9,18 @@ webdriver.json
 
 # Python bytecode caches, written when the workflow target script is tested.
 __pycache__/
+
+# Unit-test scratch roots (`spacedeck-<module>-<pid>-…`) that land inside a
+# crate when TMPDIR points into the tree; 27 of them were committed once.
+# The fixtures belong under the gate's private TMPDIR only.
+crates/**/spacedeck-*-[0-9]*/
+
+# Local secrets never belong in the tree: spacedeck takes secrets on stdin
+# (managed secrets), so any of these is a mistake.
+.env
+.env.*
+*.pem
+
+# Editor swap and backup files.
+*.swp
+*~
