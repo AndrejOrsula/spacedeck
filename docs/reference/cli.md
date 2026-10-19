@@ -151,7 +151,7 @@ $ spacedeck run [OPTIONS] [ARGV]...
 | `--timeout <DURATION>` | Give up on a host after this long, e.g. `30s` |
 | `--retries <RETRIES>` | Retry a host that was unreachable this many times<br><br>Default: `0` |
 | `--max-concurrent <N>` | Most hosts to operate on at once |
-| `--plan` | Show what would run, and exit<br><br>Default: `false` |
+| `--plan` | Show what would run, and exit.<br><br>The plan prints the command's argv verbatim. Credentials included as command arguments are therefore visible in the plan and process list; carry them by name with `--env NAME` instead. That sends the value over stdin, keeps it out of argv, and records only the variable name.<br><br>Default: `false` |
 | `--plan-token <TOKEN>` | Spend a plan token minted by another face.<br><br>A plan is the confirmation rail the MCP and HTTP faces put in front of a wide call: the first call answers with a summary and a token, and the second executes it. The token names the hosts and the arguments it approved, so it authorises *that* call and no other, and it is spent whether or not it is accepted.<br><br>Not `--token`, which is taken: that is `submit`'s fleet-wide idempotency key, a different thing that must not be overloaded. |
 | `--cwd <DIR>` | Directory to enter on the target before running the command.<br><br>Manifests have had this since the job engine landed; `run` did not, so the everyday case needed an `sh -c 'cd … && …'` wrapper — which is the shell-string form the design exists to make unnecessary, reintroduced by hand.<br><br>The path is quoted, so a `~` is not expanded: an unexpanded tilde fails loudly, whereas an unquoted path containing a space fails silently and strangely. Write `$HOME/...` inside a payload, or an absolute path here. |
 | `--script <FILE>` | A local shell script to run on every host, in place of a command.<br><br>`-` reads it from standard input. The text is embedded in the rendered remote command, so the script body can appear in process arguments. Pass secrets with `--env` rather than embedding them in the script. The script runs under `set -e`, so its first failing line is its exit status. Nothing is copied to the target: a script that needs files there is a `sync` profile followed by a `run`. The same ceiling as a command applies, 64 KiB, because the wire carries the whole rendered script inside one argument.<br><br>With `--script` the line carries the host set and nothing after it. |
@@ -1377,6 +1377,19 @@ Human streams: stdout = `answer`; stderr = `narration`.
 ```console
 $ spacedeck completions fish
 ```
+
+## Output kinds
+
+`spacedeck schema` gives every verb one of these output kinds. A verb's `output.shape` names the key of its JSON Schema in that document's `shapes`, and is null where none is published.
+
+| Kind | Meaning |
+|------|---------|
+| `either` | A JSON result under `--json` whose verb-specific fields are not published as JSON Schema, or NDJSON `stream_event` objects when streaming; `run --stream` selects NDJSON without requiring `--json`. |
+| `envelope` | One result envelope under `--json`, matching the verb's `output.shape`; human-oriented output otherwise. |
+| `json` | A JSON object under `--json` carrying `schema`, `ok`, `command` and verb-specific fields, which are not published as JSON Schema. |
+| `ndjson` | One JSON object per line under `--json`, each matching the verb's `output.shape`; human-oriented output otherwise. |
+| `none` | No CLI JSON result mode; the command owns a terminal, protocol or listener. |
+| `text` | Text for a person or a shell; `--json` does not apply. |
 
 ## Submit and resume drain events
 

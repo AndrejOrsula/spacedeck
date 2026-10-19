@@ -150,6 +150,17 @@ pub enum HostSetError {
         /// ` (did you mean "fieldnode"?)`, or empty when nothing is close enough.
         hint: String,
     },
+    /// A host outside the inventory, named under `--unsafe-any-host`, that
+    /// a job path cannot hold as one component, as the inventory
+    /// refuses for its own entries.
+    #[error(
+        "host {host:?} cannot be used outside the inventory: a job path cannot hold it as one \
+         component, because a host name cannot contain '/' or be '.' or '..'"
+    )]
+    PathUnsafeHost {
+        /// The host as named.
+        host: String,
+    },
     /// The expression parsed but named nothing.
     ///
     /// A group with no members, a tag nothing carries, or a difference that
@@ -508,8 +519,15 @@ pub enum Usage {
 /// Reachable only from the CLI's `--unsafe-any-host`. The name is used as the
 /// address because there is nowhere else to learn one from, and every other
 /// field takes the value an inventory entry with nothing but a name would get.
-fn fabricated(name: &str) -> Host {
-    Host {
+/// A name the inventory would refuse as a path component is refused here
+/// too.
+fn fabricated(name: &str) -> Result<Host, HostSetError> {
+    if !crate::inventory::path_safe_host_name(name) {
+        return Err(HostSetError::PathUnsafeHost {
+            host: name.to_owned(),
+        });
+    }
+    Ok(Host {
         name: name.to_owned(),
         addr: name.to_owned(),
         local: false,
@@ -522,7 +540,7 @@ fn fabricated(name: &str) -> Host {
         path: None,
         state_root: None,
         mac: None,
-    }
+    })
 }
 
 /// Resolves an expression all the way to the hosts a verb will act on.
@@ -567,7 +585,7 @@ pub fn resolve_hosts(
             // Under `Allowlist::Enforced` this is unreachable, because the
             // resolution above already refused every unknown name; under
             // `Bypassed` it is the whole point.
-            None if allowlist == Allowlist::Bypassed => hosts.push(fabricated(name)),
+            None if allowlist == Allowlist::Bypassed => hosts.push(fabricated(name)?),
             None => {
                 return Err(HostSetError::UnknownHost {
                     host: name.clone(),
@@ -1375,6 +1393,24 @@ work = ["edge", "relay01"]
         assert_eq!(hosts[0].slots, 1);
         assert_eq!(hosts[0].gpus, 0);
         assert!(hosts[0].tags.is_empty());
+
+        // A name the inventory would refuse as a path component is refused
+        // here too.
+        for name in ["..", ".", "../x", "a/b"] {
+            assert_eq!(
+                resolve_hosts(name, &fleet(), Allowlist::Bypassed, &limits(8), Usage::Exec),
+                Err(HostSetError::PathUnsafeHost {
+                    host: name.to_owned()
+                }),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            crate::contract::ErrorCode::from(&HostSetError::PathUnsafeHost {
+                host: "..".to_owned()
+            }),
+            crate::contract::ErrorCode::InvalidHostSet
+        );
     }
 
     /// An empty expression is still the parser's error, so the caller that

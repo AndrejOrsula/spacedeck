@@ -298,7 +298,8 @@ pub enum ErrorCode {
     TooManyHosts,
     /// A host in the set is tagged `no-exec` and the verb runs something.
     NoExec,
-    /// The host-set expression does not parse.
+    /// The host-set expression does not parse, or names a host outside the
+    /// inventory that a job path cannot hold as one component.
     InvalidHostSet,
     /// The manifest does not parse, or does not expand.
     InvalidManifest,
@@ -392,9 +393,11 @@ impl From<&crate::hostset::HostSetError> for ErrorCode {
             E::MatchedNothing { .. } => Self::MatchedNothing,
             E::TooManyHosts { .. } => Self::TooManyHosts,
             E::NoExec { .. } => Self::NoExec,
-            E::Empty | E::UnclosedBracket { .. } | E::InvalidRange { .. } | E::TooLarge { .. } => {
-                Self::InvalidHostSet
-            }
+            E::Empty
+            | E::UnclosedBracket { .. }
+            | E::InvalidRange { .. }
+            | E::TooLarge { .. }
+            | E::PathUnsafeHost { .. } => Self::InvalidHostSet,
         }
     }
 }

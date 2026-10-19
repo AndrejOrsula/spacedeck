@@ -117,33 +117,9 @@ fn discover_read_sites() -> Result<BTreeMap<String, BTreeSet<String>>> {
             .to_string_lossy()
             .into_owned();
         let text = std::fs::read_to_string(&file).map_err(|io| Error::io(&relative, io))?;
-        let parsed = syn::parse_file(&text).map_err(|error| {
-            Error::unclassifiable(GENERATOR, format!("{relative} does not parse: {error}"))
-        })?;
+        let sites = read_sites_in(&text, &relative)?;
 
-        let mut visitor = ReadSites {
-            file: relative.clone(),
-            found: BTreeMap::new(),
-            unresolved: Vec::new(),
-        };
-        visitor.visit_file(&parsed);
-
-        // A file that says, in so many words, that its names come from the
-        // operator rather than from the interface.
-        let exempt = text.contains(DYNAMIC_MARKER);
-        if let (false, Some(line)) = (exempt, visitor.unresolved.first()) {
-            // Fail-closed: an `env::var(name_from_somewhere)` is a variable this
-            // page cannot name, and a page that silently omitted it would be
-            // wrong in the one way nobody would notice.
-            return Err(Error::unclassifiable(
-                GENERATOR,
-                format!(
-                    "{relative}: an `env::var` call takes {line}, not a string literal, \
-                     so the variable it reads cannot be determined"
-                ),
-            ));
-        }
-        for (name, files) in visitor.found {
+        for (name, files) in sites {
             found.entry(name).or_default().extend(files);
         }
     }
@@ -151,7 +127,7 @@ fn discover_read_sites() -> Result<BTreeMap<String, BTreeSet<String>>> {
     Ok(found)
 }
 
-/// The marker that exempts a file from the string-literal rule.
+/// The marker that exempts one function from the string-literal rule.
 ///
 /// The rule is fail-closed on purpose: an `env::var(name)` whose argument is
 /// computed names a variable this page cannot list, and a page that quietly
@@ -161,10 +137,37 @@ fn discover_read_sites() -> Result<BTreeMap<String, BTreeSet<String>>> {
 /// not a fixed part of the interface, so there is nothing for this page to say
 /// about them beyond the key that supplies them.
 ///
-/// A file opts out by carrying this marker, which is a sentence a reader can
-/// find rather than a flag in a build file. Adding one is a decision about the
-/// documented interface, so it should be visible where the code is.
+/// A function opts out by carrying this marker in its doc comment. The marker
+/// applies to that function's body and nested closures only; it does not apply
+/// to sibling functions or module-level expressions. Adding one is a decision
+/// about the documented interface, so it should be visible where the code is.
 const DYNAMIC_MARKER: &str = "env-catalog: names come from configuration";
+
+/// Collects read sites from Rust source text, refusing unmarked dynamic
+/// reads. A marker on a function scopes only its body; closures inherit that
+/// scope, while nested functions establish their own scope.
+fn read_sites_in(text: &str, relative: &str) -> Result<BTreeMap<String, BTreeSet<String>>> {
+    let source = syn::parse_file(text).map_err(|error| {
+        Error::unclassifiable(GENERATOR, format!("{relative} does not parse: {error}"))
+    })?;
+    let mut visitor = ReadSites {
+        file: relative.to_owned(),
+        found: BTreeMap::new(),
+        unresolved: Vec::new(),
+        dynamic_scope: false,
+    };
+    visitor.visit_file(&source);
+    if let Some(line) = visitor.unresolved.first() {
+        return Err(Error::unclassifiable(
+            GENERATOR,
+            format!(
+                "{relative}: an `env::var` call takes {line}, not a string literal, \
+                 so the variable it reads cannot be determined"
+            ),
+        ));
+    }
+    Ok(visitor.found)
+}
 
 /// Every `.rs` file under a workspace member's `src/` **and `tests/`**.
 ///
@@ -220,9 +223,32 @@ struct ReadSites {
     found: BTreeMap<String, BTreeSet<String>>,
     /// Calls whose argument is not a string literal, rendered for the message.
     unresolved: Vec<String>,
+    /// Whether the innermost function explicitly marks its names dynamic.
+    dynamic_scope: bool,
 }
 
 impl<'ast> Visit<'ast> for ReadSites {
+    fn visit_item_fn(&mut self, function: &'ast syn::ItemFn) {
+        let previous = self.dynamic_scope;
+        self.dynamic_scope = has_dynamic_marker(&function.attrs);
+        syn::visit::visit_item_fn(self, function);
+        self.dynamic_scope = previous;
+    }
+
+    fn visit_impl_item_fn(&mut self, function: &'ast syn::ImplItemFn) {
+        let previous = self.dynamic_scope;
+        self.dynamic_scope = has_dynamic_marker(&function.attrs);
+        syn::visit::visit_impl_item_fn(self, function);
+        self.dynamic_scope = previous;
+    }
+
+    fn visit_trait_item_fn(&mut self, function: &'ast syn::TraitItemFn) {
+        let previous = self.dynamic_scope;
+        self.dynamic_scope = has_dynamic_marker(&function.attrs);
+        syn::visit::visit_trait_item_fn(self, function);
+        self.dynamic_scope = previous;
+    }
+
     fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
         if let syn::Expr::Path(path) = &*call.func
             && is_env_read(&path.path)
@@ -237,15 +263,36 @@ impl<'ast> Visit<'ast> for ReadSites {
                         .or_default()
                         .insert(self.file.clone());
                 }
-                Some(other) => {
+                Some(other) if !self.dynamic_scope => {
                     self.unresolved
                         .push(format!("a {} expression", expression_kind(other)));
                 }
-                None => self.unresolved.push("no argument".to_owned()),
+                None if !self.dynamic_scope => {
+                    self.unresolved.push("no argument".to_owned());
+                }
+                Some(_) | None => {}
             }
         }
         syn::visit::visit_expr_call(self, call);
     }
+}
+
+/// Whether these attributes contain the exact dynamic-name marker.
+fn has_dynamic_marker(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attribute| {
+        attribute.path().is_ident("doc")
+            && matches!(
+                &attribute.meta,
+                syn::Meta::NameValue(value)
+                    if matches!(
+                        &value.value,
+                        syn::Expr::Lit(syn::ExprLit {
+                            lit: syn::Lit::Str(marker),
+                            ..
+                        }) if marker.value().trim() == DYNAMIC_MARKER
+                    )
+            )
+    })
 }
 
 /// Is this path `env::var` or `env::var_os`, however it is spelled?
@@ -507,18 +554,46 @@ mod tests {
 
     #[test]
     fn a_non_literal_variable_name_is_refused_rather_than_skipped() {
-        let source =
-            syn::parse_str::<syn::File>("fn f(k: &str) { let _ = std::env::var(k); }").unwrap();
-        let mut visitor = ReadSites {
-            file: "fake.rs".to_owned(),
-            found: BTreeMap::new(),
-            unresolved: Vec::new(),
-        };
-        visitor.visit_file(&source);
-        assert_eq!(
-            visitor.unresolved.len(),
-            1,
-            "a computed variable name must be reported, not quietly dropped"
+        let source = "fn f(k: &str) { let _ = std::env::var(k); }";
+        let error = read_sites_in(source, "fake.rs").unwrap_err();
+        assert!(
+            error.to_string().contains("a variable expression"),
+            "a computed variable name must be reported, not quietly dropped: {error}"
         );
+    }
+
+    #[test]
+    fn dynamic_marker_scopes_free_impl_trait_functions_and_closures() {
+        let source = r"
+            struct Example;
+            /// env-catalog: names come from configuration
+            fn free(k: &str) {
+                let _ = std::env::var(k);
+                let _ = || std::env::var(k);
+            }
+            impl Example {
+                /// env-catalog: names come from configuration
+                fn inherent(k: &str) { let _ = std::env::var(k); }
+            }
+            trait Reads {
+                /// env-catalog: names come from configuration
+                fn trait_read(k: &str) { let _ = std::env::var(k); }
+            }
+            ";
+        assert!(read_sites_in(source, "fake.rs").is_ok());
+    }
+
+    #[test]
+    fn module_and_parent_function_markers_do_not_exempt_sibling_or_nested_functions() {
+        for source in [
+            "//! env-catalog: names come from configuration\nfn f(k: &str) { let _ = std::env::var(k); }",
+            "/// env-catalog: names come from configuration\nfn outer(k: &str) { fn inner(k: &str) { let _ = std::env::var(k); } }",
+            "/// env-catalog: names come from configuration\nfn marked(k: &str) { let _ = std::env::var(k); }\nfn sibling(k: &str) { let _ = std::env::var(k); }",
+        ] {
+            assert!(
+                read_sites_in(source, "fake.rs").is_err(),
+                "unmarked function scope was exempted: {source}"
+            );
+        }
     }
 }

@@ -1,11 +1,14 @@
 //! The `--plan` preview: placement, command previews and policy evidence, before anything runs.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
 use super::submit::submit_options;
 use crate::error::CliError;
 use spacedeck::Host;
 use spacedeck::contract::ErrorCode;
 use spacedeck::jobs::JobClient;
-use spacedeck::manifest::{Command as ManifestCommand, Manifest};
+use spacedeck::manifest::{Command as ManifestCommand, Manifest, PlacementPolicy, Prefer};
 use spacedeck::schedule;
 
 /// Classifies a failed command-preview render as invalid manifest input.
@@ -22,8 +25,17 @@ pub(super) fn preview_json(preview: &spacedeck::manifest::JobPreview) -> serde_j
 
 /// Live evidence for a policy matrix plan. Rankings start at the initial cursor.
 pub(super) struct MatrixPolicyPlan {
-    rankings: Vec<(usize, Vec<String>)>,
+    rankings: Vec<JobRanking>,
     excluded: Vec<schedule::Exclusion>,
+}
+
+/// One job's ranking among the admitted hosts, and every admitted host in its
+/// host set that it cannot take now, with [`schedule::no_room`]'s reason: a
+/// busy host is not a policy exclusion, but it must not vanish from the plan.
+struct JobRanking {
+    index: usize,
+    hosts: Vec<String>,
+    no_room: Vec<schedule::Exclusion>,
 }
 
 pub(super) async fn matrix_policy_plan(
@@ -39,9 +51,30 @@ pub(super) async fn matrix_policy_plan(
         &prepared.manifest.placement_disk_paths(),
     )
     .await;
-    let (admitted, mut excluded) =
-        schedule::admit(&room, &prepared.manifest.manifest.policy(), |_| None);
-    for host in &prepared.hosts {
+    policy_evidence(
+        &room,
+        &prepared.manifest.manifest.policy(),
+        prepared.manifest.manifest.prefer,
+        &prepared.hosts,
+        &prepared.planned,
+        &prepared.host_sets,
+    )
+}
+
+/// The policy evidence one placement room supports: admission's exclusions,
+/// then each candidate host the room has no entry for, then every job's
+/// ranking among the admitted hosts and the admitted hosts it has no room on.
+/// Pure, so a recorded room exercises it without a transport.
+fn policy_evidence(
+    room: &[schedule::Candidate<'_>],
+    policy: &PlacementPolicy,
+    prefer: Option<Prefer>,
+    hosts: &[Host],
+    planned: &[spacedeck::PlannedJob],
+    host_sets: &BTreeMap<String, BTreeSet<String>>,
+) -> MatrixPolicyPlan {
+    let (admitted, mut excluded) = schedule::admit(room, policy, |_| None);
+    for host in hosts {
         if !room
             .iter()
             .any(|candidate| candidate.host.name == host.name)
@@ -52,37 +85,52 @@ pub(super) async fn matrix_policy_plan(
             });
         }
     }
-    let rankings = prepared
-        .planned
+    let rankings = planned
         .iter()
         .map(|job| {
             let mut remaining: Vec<_> = admitted
                 .iter()
                 .filter(|candidate| {
-                    prepared
-                        .host_sets
+                    host_sets
                         .get(&job.on)
                         .is_none_or(|names| names.contains(&candidate.host.name))
                 })
                 .cloned()
                 .collect();
             let mut names = Vec::new();
-            while let Some(host) =
-                schedule::choose(job, &remaining, &mut 0, prepared.manifest.manifest.prefer)
-            {
+            while let Some(host) = schedule::choose(job, &remaining, &mut 0, prefer) {
                 names.push(host.name.clone());
                 remaining.retain(|candidate| candidate.host.name != host.name);
             }
-            (job.index, names)
+            // `choose` stops only when no remaining host fits, so each one
+            // left has a reason.
+            let no_room = remaining
+                .iter()
+                .filter_map(|candidate| {
+                    schedule::no_room(job, candidate).map(|reason| schedule::Exclusion {
+                        host: candidate.host.name.clone(),
+                        reason,
+                    })
+                })
+                .collect();
+            JobRanking {
+                index: job.index,
+                hosts: names,
+                no_room,
+            }
         })
         .collect();
     MatrixPolicyPlan { rankings, excluded }
 }
 
-fn policy_plan_json(manifest: &Manifest, evidence: Option<&MatrixPolicyPlan>) -> serde_json::Value {
+/// The policy fields of the `--plan` envelope, with the window judged at `now`.
+fn policy_plan_json(
+    manifest: &Manifest,
+    evidence: Option<&MatrixPolicyPlan>,
+    now: jiff::Timestamp,
+) -> serde_json::Value {
     let mut body = serde_json::Map::new();
     if let Some(window) = &manifest.manifest.window {
-        let now = jiff::Timestamp::now();
         body.insert(
             "window".to_owned(),
             serde_json::json!({
@@ -118,12 +166,83 @@ fn policy_plan_json(manifest: &Manifest, evidence: Option<&MatrixPolicyPlan>) ->
                 evidence
                     .rankings
                     .iter()
-                    .map(|(index, hosts)| serde_json::json!({"index": index, "hosts": hosts}))
+                    .map(|ranking| serde_json::json!({
+                        "index": ranking.index,
+                        "hosts": ranking.hosts,
+                        "no_room": ranking
+                            .no_room
+                            .iter()
+                            .map(|e| serde_json::json!({"host": e.host, "reason": e.reason}))
+                            .collect::<Vec<_>>(),
+                    }))
                     .collect::<Vec<_>>()
             ),
         );
     }
     serde_json::Value::Object(body)
+}
+
+/// The policy lines of the prose `--plan`, one per line, with the window
+/// judged at `now`: the same evidence [`policy_plan_json`] carries.
+fn policy_plan_text(
+    manifest: &Manifest,
+    evidence: Option<&MatrixPolicyPlan>,
+    now: jiff::Timestamp,
+) -> String {
+    let mut text = String::new();
+    if let Some(window) = &manifest.manifest.window {
+        let _ = writeln!(
+            text,
+            "  window: {}",
+            window
+                .verdict(now)
+                .unwrap_or_else(|error| error.to_string())
+        );
+    }
+    if let Some(size) = &manifest.manifest.min_disk_avail {
+        let _ = writeln!(text, "  min_disk_avail: {size}");
+    }
+    if let Some(size) = &manifest.manifest.memory_max {
+        let _ = writeln!(text, "  memory_max: {size}");
+    }
+    if let Some(unattended) = &manifest.manifest.unattended {
+        let _ = writeln!(text, "  unattended: idle_hours = {}", unattended.idle_hours);
+    }
+    if let Some(evidence) = evidence {
+        for excluded in &evidence.excluded {
+            let _ = writeln!(text, "  excluded {}: {}", excluded.host, excluded.reason);
+        }
+        for ranking in &evidence.rankings {
+            let _ = writeln!(
+                text,
+                "  ranked [{}]: {}",
+                ranking.index,
+                ranking.hosts.join(", ")
+            );
+            if !ranking.no_room.is_empty() {
+                let hosts: Vec<String> = ranking
+                    .no_room
+                    .iter()
+                    .map(|e| format!("{} ({})", e.host, e.reason))
+                    .collect();
+                let _ = writeln!(text, "  no room [{}]: {}", ranking.index, hosts.join(", "));
+            }
+        }
+    }
+    match manifest.manifest.prefer {
+        Some(Prefer::Coolest) => {
+            let _ = writeln!(
+                text,
+                "  prefer: coolest — among equally free hosts, the one whose hottest GPU is \
+                 coolest; least-loaded where no GPU reports a temperature"
+            );
+        }
+        Some(prefer) => {
+            let _ = writeln!(text, "  prefer: {prefer} — among equally free hosts only");
+        }
+        None => {}
+    }
+    text
 }
 
 /// The `--plan` envelope for a matrix manifest.
@@ -163,7 +282,7 @@ fn plan_json(
     });
     if let (Some(body), Some(policy)) = (
         body.as_object_mut(),
-        policy_plan_json(manifest, policy_plan).as_object(),
+        policy_plan_json(manifest, policy_plan, jiff::Timestamp::now()).as_object(),
     ) {
         body.extend(policy.clone());
     }
@@ -284,39 +403,10 @@ pub(super) fn plan(
     if eligible.is_empty() {
         println!("  nothing matches the required tags, so nothing would be placed");
     }
-    if let Some(window) = &manifest.manifest.window {
-        println!(
-            "  window: {}",
-            window
-                .verdict(jiff::Timestamp::now())
-                .unwrap_or_else(|error| error.to_string())
-        );
-    }
-    if let Some(size) = &manifest.manifest.min_disk_avail {
-        println!("  min_disk_avail: {size}");
-    }
-    if let Some(size) = &manifest.manifest.memory_max {
-        println!("  memory_max: {size}");
-    }
-    if let Some(unattended) = &manifest.manifest.unattended {
-        println!("  unattended: idle_hours = {}", unattended.idle_hours);
-    }
-    if let Some(evidence) = policy_plan {
-        for excluded in &evidence.excluded {
-            println!("  excluded {}: {}", excluded.host, excluded.reason);
-        }
-        for (index, names) in &evidence.rankings {
-            println!("  ranked [{index}]: {}", names.join(", "));
-        }
-    }
-    match manifest.manifest.prefer {
-        Some(spacedeck::Prefer::Coolest) => println!(
-            "  prefer: coolest — among equally free hosts, the one whose hottest GPU is \
-             coolest; least-loaded where no GPU reports a temperature"
-        ),
-        Some(prefer) => println!("  prefer: {prefer} — among equally free hosts only"),
-        None => {}
-    }
+    print!(
+        "{}",
+        policy_plan_text(manifest, policy_plan, jiff::Timestamp::now())
+    );
     Ok(())
 }
 

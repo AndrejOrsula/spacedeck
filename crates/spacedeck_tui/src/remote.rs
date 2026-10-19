@@ -2717,6 +2717,66 @@ mod tests {
         responder.abort();
     }
 
+    /// A `Content-Length` far below what the responder sends does not
+    /// let the longer body through. The whole text would decode as a valid
+    /// fleet answer; the client frames the body by the declared 16 bytes,
+    /// which are not JSON, so the call fails as a body-less success instead
+    /// of returning hosts or trends from bytes past the declared length.
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn a_misleading_short_content_length_does_not_admit_a_longer_body() {
+        const CEILING: usize = 64 * 1024;
+        const DECLARED: usize = 16;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bound = listener.local_addr().unwrap();
+        let sample = HostSample {
+            host: "dgx-queue-01".to_owned(),
+            reachable: true,
+            slots: 4,
+            ..HostSample::default()
+        };
+        let body = serde_json::to_vec(&serde_json::json!({
+            "schema": spacedeck::contract::SCHEMA,
+            "ok": true,
+            "results": [sample],
+            "trends": Trends::from([("dgx-queue-01".to_owned(), vec![Some(1)])]),
+        }))
+        .unwrap();
+        let whole: FleetEnvelope = serde_json::from_slice(&body).unwrap();
+        assert_eq!(whole.results.len(), 1, "the whole body is a fleet answer");
+        assert!(body.len() > 4 * DECLARED, "{}", body.len());
+        let sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (release, withheld) = tokio::sync::oneshot::channel();
+        let responder = tokio::spawn(respond_and_withhold(
+            listener,
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                 content-length: {DECLARED}\r\n\r\n"
+            ),
+            vec![body],
+            sent,
+            withheld,
+        ));
+        let ops = HttpOps::new(&format!("http://{bound}"), "t")
+            .unwrap()
+            .with_response_ceiling(CEILING);
+
+        let error = tokio::time::timeout(std::time::Duration::from_secs(10), ops.fleet())
+            .await
+            .expect("the reader waited past the declared length")
+            .unwrap_err();
+
+        assert_eq!(error.kind, OpsErrorKind::Transport, "{error}");
+        assert!(!error.retryable, "{error}");
+        assert_eq!(error.message, "200 OK: the server sent no JSON body");
+        assert!(
+            ops.trends().await.unwrap().is_empty(),
+            "trends were admitted"
+        );
+        let _ = release.send(());
+        responder.abort();
+    }
+
     /// The production bound is the arithmetic: 6 × 64 MiB of escaped run
     /// output plus 16 MiB of envelope and per-host metadata, 400 MiB.
     #[test]

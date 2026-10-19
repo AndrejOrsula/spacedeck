@@ -37,7 +37,7 @@ mod run_admission;
 mod submit;
 
 pub use drain_loop::{drain, drain_with_clock};
-pub use placement::{admit, choose, read_capacity, read_placement, resolve_job_host_sets};
+pub use placement::{admit, choose, no_room, read_capacity, read_placement, resolve_job_host_sets};
 pub use prepare::{
     prepare_submission, prepare_submission_with, prepare_submit, prepare_submit_with,
 };

@@ -81,8 +81,27 @@ fn render_schema(schema: &Schema) -> Result<String> {
     for verb in &schema.verbs {
         render_verb(&mut out, verb);
     }
+    render_output_kinds(&mut out, schema);
     render_drain_events(&mut out);
     Ok(out.trim_end().to_owned())
+}
+
+/// The output kinds `spacedeck schema` gives each verb and what each means, so
+/// a JSON result without a published shape is visibly so rather than silently
+/// missing.
+fn render_output_kinds(out: &mut String, schema: &Schema) {
+    out.push_str("## Output kinds\n\n");
+    out.push_str("`spacedeck schema` gives every verb one of these output kinds. A verb's `output.shape` names the key of its JSON Schema in that document's `shapes`, and is null where none is published.\n\n");
+    out.push_str("| Kind | Meaning |\n|------|---------|\n");
+    for (kind, description) in &schema.output_kinds {
+        let _ = writeln!(
+            out,
+            "| `{}` | {} |",
+            escape(kind),
+            escape(&description.meaning)
+        );
+    }
+    out.push('\n');
 }
 
 /// Documents the JSON progress objects emitted by submit and resume drains.
@@ -468,8 +487,22 @@ mod tests {
         // A newline or an unescaped pipe in a help string breaks the row, and a
         // broken row renders as *something* — which is why this needs asserting
         // rather than eyeballing.
-        for line in page().lines().filter(|line| line.starts_with("| ")) {
-            assert_eq!(cells(line), 2, "a table row lost its shape: {line}");
+        // Each table's header row, the one above its `|---` rule, sets the
+        // count its body rows must keep.
+        let page = page();
+        let lines: Vec<&str> = page.lines().collect();
+        let mut expected = 0;
+        for (index, line) in lines.iter().enumerate() {
+            if !line.starts_with("| ") {
+                continue;
+            }
+            if lines
+                .get(index + 1)
+                .is_some_and(|next| next.starts_with("|-"))
+            {
+                expected = cells(line);
+            }
+            assert_eq!(cells(line), expected, "a table row lost its shape: {line}");
         }
     }
 

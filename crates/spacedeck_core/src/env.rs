@@ -16,15 +16,15 @@
 //! a forwarded secret is plaintext at rest in the job directory for the
 //! retention window.
 //!
-//! # Why this file is exempt from the environment catalog
+//! # Why the dynamic reads are exempt from the environment catalog
 //!
 //! `cargo dev generate-all` walks the workspace for `env::var("…")` calls and
 //! refuses any whose argument is not a literal, so `docs/reference/environment.md`
-//! cannot silently miss one. This file reads names the *operator* supplied, and
-//! those are configuration rather than part of the documented interface — the
-//! thing the page has to name is `defaults.env_passthrough`, which it does.
-//!
-//! env-catalog: names come from configuration
+//! cannot silently miss one. The functions here that read names the
+//! *operator* supplied carry its marker in their doc comments: those names are
+//! configuration rather than part of the documented interface — the thing the
+//! page has to name is `defaults.env_passthrough`, which it does. Any other
+//! read in this file is still held to the literal-name rule.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -56,6 +56,8 @@ impl fmt::Debug for CapturedEnvironment {
 
 impl CapturedEnvironment {
     /// Captures every requested name exactly once.
+    ///
+    /// env-catalog: names come from configuration
     #[must_use]
     pub fn capture(names: &[String]) -> Self {
         let values = names
@@ -115,6 +117,8 @@ impl CapturedEnvironment {
 
 /// Reads the named variables from this process's environment.
 ///
+/// env-catalog: names come from configuration
+///
 /// A name that is not set locally is **skipped**, not exported empty. The two
 /// are different to the program receiving them: an empty `WANDB_API_KEY` looks
 /// like a credential and fails somewhere deep inside a client library, while an
@@ -131,6 +135,8 @@ pub fn lift(names: &[String]) -> BTreeMap<String, String> {
 }
 
 /// The names that were asked for and are not set here.
+///
+/// env-catalog: names come from configuration
 ///
 /// For `config check`, which is where a passthrough that will silently do
 /// nothing should be visible — the alternative is discovering it from a job
@@ -192,7 +198,7 @@ mod tests {
 
         assert_eq!(
             lifted.get(PRESENT),
-            std::env::var(PRESENT).ok().as_ref(),
+            std::env::var("PATH").ok().as_ref(),
             "the lifted value is this process's own"
         );
         // Skipped rather than exported empty. An empty credential is not an

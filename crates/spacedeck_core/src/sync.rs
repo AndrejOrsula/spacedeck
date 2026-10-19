@@ -2872,12 +2872,32 @@ mod watch_tests {
             .await;
         });
 
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        // A sync arriving is polled for, so a loaded host only slows the
+        // test; staying quiet can only be watched for, over five debounce
+        // periods, in which the old loop synced about twice a second.
+        let reached = |want: usize| {
+            let calls = Arc::clone(&calls);
+            async move {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+                while calls.load(Ordering::SeqCst) < want {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "sync {want} did not run within 30 s"
+                    );
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        };
+        let quiet = 5 * super::DEBOUNCE;
+
+        reached(1).await;
+        tokio::time::sleep(quiet).await;
         let idle = calls.load(Ordering::SeqCst);
         assert_eq!(idle, 1, "the watcher retriggered itself {idle} times");
 
         std::fs::write(dir.join("d.txt"), "new").unwrap();
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        reached(2).await;
+        tokio::time::sleep(quiet).await;
         assert_eq!(
             calls.load(Ordering::SeqCst),
             2,

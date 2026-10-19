@@ -102,6 +102,27 @@ fn admission_reason(
     None
 }
 
+/// Why [`choose`] cannot place `job` on an admitted candidate right now, or
+/// `None` when it can: a required tag the host lacks, else too few free
+/// slots. `choose` filters on exactly this, so `--plan` can name the reason
+/// for every admitted host a job's ranking leaves out.
+#[must_use]
+pub fn no_room(job: &PlannedJob, candidate: &Candidate<'_>) -> Option<String> {
+    if let Some(tag) = job
+        .require
+        .iter()
+        .find(|tag| !candidate.host.tags.iter().any(|t| t == *tag))
+    {
+        return Some(format!("lacks required tag {tag:?}"));
+    }
+    (candidate.free < job.slots).then(|| {
+        format!(
+            "{} free slot(s), the job needs {}",
+            candidate.free, job.slots
+        )
+    })
+}
+
 /// Chooses a host for one job, or `None` when nothing fits.
 ///
 /// **Fill-first with a round-robin tiebreak.** Among the hosts that satisfy the
@@ -132,12 +153,7 @@ pub fn choose<'a>(
     let mut eligible: Vec<usize> = candidates
         .iter()
         .enumerate()
-        .filter(|(_, candidate)| {
-            job.require
-                .iter()
-                .all(|tag| candidate.host.tags.iter().any(|t| t == tag))
-                && candidate.free >= job.slots
-        })
+        .filter(|(_, candidate)| no_room(job, candidate).is_none())
         .map(|(index, _)| index)
         .collect();
 

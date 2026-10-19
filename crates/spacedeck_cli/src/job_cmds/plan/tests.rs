@@ -1,6 +1,8 @@
-//! Tests for the `--plan` command previews.
+//! Tests for the `--plan` command previews and policy evidence.
 
+use super::super::test_support::test_host;
 use super::*;
+use spacedeck::telemetry::{HostSample, SessionIdle, SessionSample};
 
 #[test]
 fn command_preview_json_resolves_axes_and_shell_form_without_private_fields() {
@@ -63,4 +65,221 @@ command = ["train", "{rank}", "{role}", "{host}", "{job_id}", "{coord}", "{{.ID}
     );
     assert_eq!(body["brace_escapes"], true);
     assert!(body.get("env").is_none(), "secret environment leaked");
+}
+
+/// Synthetic disk samples cover the placement policy boundary.
+const RECORDED_DISK_GIB: [(&str, u64); 10] = [
+    ("queue1", 2_500),
+    ("queue2", 3_300),
+    ("queue3", 3_200),
+    ("queue4", 3_300),
+    ("queue5", 198),
+    ("queue6", 3_000),
+    ("queue7", 564),
+    ("queue8", 645),
+    ("queue9", 3_200),
+    ("queue10", 3_300),
+];
+
+/// The fixture covers a missing host and stale sessions in placement results.
+fn recorded_room<'a>(hosts: &'a [Host], missing: &str) -> Vec<schedule::Candidate<'a>> {
+    let old = |user: &str, line: u32| SessionSample {
+        user: user.to_owned(),
+        line: format!("pts/{line}"),
+        idle: SessionIdle::Old,
+    };
+    hosts
+        .iter()
+        .zip(RECORDED_DISK_GIB)
+        .filter(|(host, _)| host.name != missing)
+        .map(|(host, (_, disk_gib))| {
+            let mut sample = HostSample {
+                host: host.name.clone(),
+                reachable: true,
+                slots: host.slots,
+                disk_available_kb: Some(disk_gib * 1024 * 1024),
+                probe_user: Some("probe".to_owned()),
+                ..HostSample::default()
+            };
+            match host.name.as_str() {
+                "queue1" => sample.sessions.push(old("ardan", 4)),
+                "queue5" => {
+                    sample
+                        .sessions
+                        .extend((1..=7).map(|line| old("aatiyaa", line)));
+                    sample.sessions.push(old("goodwin", 8));
+                }
+                "queue8" => sample.sessions.push(old("ardan", 2)),
+                _ => {}
+            }
+            schedule::Candidate {
+                host,
+                free: 1,
+                sample: Some(sample),
+            }
+        })
+        .collect()
+}
+
+/// The fixture covers a closed window, disk floor and idle policy. The plan lists excluded and eligible hosts.
+#[test]
+fn recorded_ten_host_plan_shows_each_exclusion() {
+    let hosts: Vec<_> = RECORDED_DISK_GIB
+        .iter()
+        .map(|(name, _)| test_host(name))
+        .collect();
+    let room = recorded_room(&hosts, "queue7");
+    let manifest = Manifest::from_toml(
+        r#"
+[manifest]
+name = "recorded"
+on = "@queues"
+window = { tz = "Europe/Paris", open = "22:00", close = "06:00" }
+min_disk_avail = "200G"
+unattended = { idle_hours = 0 }
+prefer = "most-disk"
+[job]
+command = ["true"]
+slots_per_job = 1
+"#,
+    )
+    .expect("policy manifest");
+    let planned = manifest.expand(8).expect("matrix expansion");
+    let evidence = policy_evidence(
+        &room,
+        &manifest.manifest.policy(),
+        manifest.manifest.prefer,
+        &hosts,
+        &planned,
+        &BTreeMap::new(),
+    );
+    let now: jiff::Timestamp = "2026-10-18T12:00Z".parse().unwrap();
+
+    let body = policy_plan_json(&manifest, Some(&evidence), now);
+    assert_eq!(body["window"]["is_open"], false);
+    let verdict = body["window"]["verdict"].as_str().unwrap();
+    assert!(verdict.contains("Europe/Paris"), "{verdict}");
+    assert!(verdict.contains("opens 22:00"), "{verdict}");
+    let excluded: Vec<(&str, &str)> = body["excluded"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| (e["host"].as_str().unwrap(), e["reason"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        excluded,
+        [
+            ("queue1", "session ardan on pts/4 idle old"),
+            ("queue5", "free disk 207618048 KiB below 209715200 KiB"),
+            ("queue8", "session ardan on pts/2 idle old"),
+            ("queue7", "no telemetry sample"),
+        ]
+    );
+    let ranked: Vec<&str> = body["ranked_candidates"][0]["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|host| host.as_str().unwrap())
+        .collect();
+    // The 3,300 GiB tie first, name-sorted, then 3,200 GiB, then 3,000 GiB.
+    assert_eq!(
+        ranked,
+        ["queue10", "queue2", "queue4", "queue3", "queue9", "queue6"]
+    );
+    assert!(
+        ranked
+            .iter()
+            .all(|host| excluded.iter().all(|(out, _)| out != host))
+    );
+
+    let text = policy_plan_text(&manifest, Some(&evidence), now);
+    assert!(
+        text.lines()
+            .any(|line| line == format!("  window: {verdict}")),
+        "{text}"
+    );
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| line.starts_with("  excluded "))
+        .collect();
+    let expected: Vec<String> = excluded
+        .iter()
+        .map(|(host, reason)| format!("  excluded {host}: {reason}"))
+        .collect();
+    assert_eq!(lines, expected, "{text}");
+}
+
+/// An admitted host without room appears with its exclusion reason in both
+/// the JSON envelope and the prose.
+#[test]
+fn an_admitted_host_without_room_is_named_with_its_reason() {
+    let mut hosts: Vec<_> = RECORDED_DISK_GIB
+        .iter()
+        .map(|(name, _)| test_host(name))
+        .collect();
+    for host in &mut hosts {
+        if host.name != "queue9" {
+            host.tags = vec!["aarch64".to_owned()];
+        }
+    }
+    let mut room = recorded_room(&hosts, "queue7");
+    for candidate in &mut room {
+        if candidate.host.name == "queue4" {
+            candidate.free = 0;
+        }
+    }
+    let manifest = Manifest::from_toml(
+        r#"
+[manifest]
+name = "recorded"
+on = "@queues"
+require = ["aarch64"]
+min_disk_avail = "200G"
+unattended = { idle_hours = 0 }
+prefer = "most-disk"
+[job]
+command = ["true"]
+slots_per_job = 1
+"#,
+    )
+    .expect("policy manifest");
+    let planned = manifest.expand(8).expect("matrix expansion");
+    let evidence = policy_evidence(
+        &room,
+        &manifest.manifest.policy(),
+        manifest.manifest.prefer,
+        &hosts,
+        &planned,
+        &BTreeMap::new(),
+    );
+    let now: jiff::Timestamp = "2026-10-18T12:00Z".parse().unwrap();
+
+    let body = policy_plan_json(&manifest, Some(&evidence), now);
+    let ranking = &body["ranked_candidates"][0];
+    assert_eq!(
+        ranking["hosts"],
+        serde_json::json!(["queue10", "queue2", "queue3", "queue6"])
+    );
+    assert_eq!(
+        ranking["no_room"],
+        serde_json::json!([
+            {"host": "queue4", "reason": "0 free slot(s), the job needs 1"},
+            {"host": "queue9", "reason": "lacks required tag \"aarch64\""},
+        ])
+    );
+    let excluded: Vec<&str> = body["excluded"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["host"].as_str().unwrap())
+        .collect();
+    assert_eq!(excluded, ["queue1", "queue5", "queue8", "queue7"]);
+
+    let text = policy_plan_text(&manifest, Some(&evidence), now);
+    assert!(
+        text.lines().any(|line| line
+            == "  no room [0]: queue4 (0 free slot(s), the job needs 1), queue9 (lacks required \
+                tag \"aarch64\")"),
+        "{text}"
+    );
 }

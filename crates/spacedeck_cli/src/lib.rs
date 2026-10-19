@@ -431,6 +431,11 @@ struct RunArgs {
     max_concurrent: Option<usize>,
 
     /// Show what would run, and exit.
+    ///
+    /// The plan prints the command's argv verbatim. Credentials included as
+    /// command arguments are therefore visible in the plan and process list;
+    /// carry them by name with `--env NAME` instead. That sends the value over
+    /// stdin, keeps it out of argv, and records only the variable name.
     #[arg(long)]
     plan: bool,
 

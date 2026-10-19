@@ -15,6 +15,11 @@ use crate::transport::{ExecOutcome, Transport};
 
 pub(crate) type Sections = BTreeMap<String, ExecOutcome>;
 
+/// The sections [`script`] can add at the transport's per-exec ceiling:
+/// occupancy, disk, foreign and sample. The exchange's output allowance
+/// counts each of them at that ceiling.
+const ORDINARY_SECTIONS: usize = 4;
+
 pub(crate) struct Read {
     pub free: Option<u32>,
     pub sample: Option<HostSample>,
@@ -424,10 +429,11 @@ pub(crate) async fn run(
     mut ordinary: impl FnMut(&Sections),
 ) -> Option<Sections> {
     let (send, mut receive) = tokio::sync::mpsc::channel(16);
-    // Three ordinary sections retain their existing per-exec ceiling. Five
-    // recovery sections retain OUTPUT_LIMIT. Account for base64 plus framing
-    // instead of accidentally shrinking any section's budget.
-    let output_limit = (3 * crate::transport::OUTPUT_CEILING_BYTES
+    // Four ordinary sections (occupancy, disk, foreign, sample) retain their
+    // existing per-exec ceiling. Five recovery sections retain OUTPUT_LIMIT.
+    // Account for base64 plus framing instead of accidentally shrinking any
+    // section's budget.
+    let output_limit = (ORDINARY_SECTIONS * crate::transport::OUTPUT_CEILING_BYTES
         + 5 * crate::recovery::OUTPUT_LIMIT)
         .div_ceil(3)
         * 4
@@ -495,6 +501,119 @@ mod tests {
         let cut_scalar = parse("SD_TEST help 0 1 /w==\nSD_TEST done\n", "SD_TEST").unwrap();
         assert!(cut_scalar["help"].truncated);
         assert_eq!(cut_scalar["help"].stdout, "\u{fffd}");
+    }
+
+    #[test]
+    fn the_output_allowance_counts_every_ordinary_section() {
+        use crate::job::StateRoot;
+        use crate::render::WireCommand;
+
+        let host = Host {
+            name: "every-section".to_owned(),
+            addr: "unused.invalid".to_owned(),
+            local: true,
+            peer_addr: None,
+            tags: Vec::new(),
+            gpus: 1,
+            slots: 1,
+            slots_explicit: true,
+            strict_gpu: true,
+            path: None,
+            state_root: None,
+            mac: None,
+        };
+        let context = HostContext {
+            capabilities: crate::capability::Capabilities::default(),
+            state_root: StateRoot::under("/unused/state", "machine"),
+            wire: WireCommand::default(),
+        };
+        let composed = script(
+            &host,
+            &context,
+            "SD_EVERY",
+            Some(Duration::from_secs(1)),
+            true,
+            &["~".to_owned()],
+        );
+        let at_ceiling = format!(" {} sd_", crate::transport::OUTPUT_CEILING_BYTES);
+        let ordinary = composed
+            .lines()
+            .filter(|line| line.starts_with("sd_capture ") && line.contains(&at_ceiling))
+            .count();
+        assert_eq!(ordinary, ORDINARY_SECTIONS, "{composed}");
+    }
+
+    #[test]
+    fn a_disk_path_costs_its_quoted_line_of_the_script() {
+        let paths = [
+            "~".to_owned(),
+            "/it's here".to_owned(),
+            String::new(),
+            "a b/c".to_owned(),
+        ];
+        let lines: usize = paths
+            .iter()
+            .map(|path| crate::manifest::disk_line_bytes(path))
+            .sum();
+        assert_eq!(disk_script(&paths).len(), disk_script(&[]).len() + lines);
+    }
+
+    #[test]
+    fn a_script_carrying_the_whole_disk_budget_fits_the_wire() {
+        use crate::job::StateRoot;
+        use crate::manifest::{DISK_PATHS_BUDGET, disk_line_bytes};
+        use crate::render::{WIRE_ARG_CEILING, WireCommand};
+
+        let host = Host {
+            name: "every-section".to_owned(),
+            addr: "unused.invalid".to_owned(),
+            local: true,
+            peer_addr: None,
+            tags: Vec::new(),
+            gpus: 1,
+            slots: 1,
+            slots_explicit: true,
+            strict_gpu: true,
+            path: None,
+            state_root: None,
+            mac: None,
+        };
+        // A state root at PATH_MAX, the one path the manifest does not pay for.
+        let context = HostContext {
+            capabilities: crate::capability::Capabilities::default(),
+            state_root: StateRoot::under(&format!("/{}", "s".repeat(4000)), "machine"),
+            wire: WireCommand::default(),
+        };
+        let mut paths = Vec::new();
+        let mut spent = 0;
+        loop {
+            let path = format!("/{:0>250}", paths.len());
+            spent += disk_line_bytes(&path);
+            if spent > DISK_PATHS_BUDGET {
+                break;
+            }
+            paths.push(path);
+        }
+        let marker = format!("SD_PLACEMENT_{}", ulid::Ulid::generate());
+        let measure = |disk: &[String]| {
+            script(
+                &host,
+                &context,
+                &marker,
+                Some(Duration::from_secs(1)),
+                true,
+                &measured_disk_paths(disk, &context),
+            )
+            .len()
+            .div_ceil(3)
+                * 4
+        };
+        let (bare, full) = (measure(&[]), measure(&paths));
+        assert!(
+            full <= WIRE_ARG_CEILING,
+            "{full} encoded bytes with {} disk paths, {bare} without; ceiling {WIRE_ARG_CEILING}",
+            paths.len()
+        );
     }
 
     #[test]

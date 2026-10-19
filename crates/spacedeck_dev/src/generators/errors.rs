@@ -22,7 +22,8 @@ use crate::error::{Error, Result};
 use crate::generated_doc::{GeneratedDoc, repo_root};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use syn::{Attribute, Expr, ExprLit, Fields, Item, ItemEnum, Lit, Meta, Variant};
+use syn::punctuated::Punctuated;
+use syn::{Attribute, Expr, ExprLit, Fields, Item, ItemEnum, Lit, Meta, Token, Variant};
 
 /// This generator's name, for fail-closed error messages.
 const GENERATOR: &str = "errors";
@@ -315,28 +316,68 @@ fn source_text(root: &Path, path: &Path) -> Result<String> {
     std::fs::read_to_string(path).map_err(|io| Error::io(relative, io))
 }
 
-/// Every enum deriving `thiserror::Error` in one file.
+/// Every enum deriving `thiserror::Error` in one file, inline modules included.
 fn error_enums_in(text: &str, path: &str) -> Result<Vec<String>> {
     let file = syn::parse_file(text).map_err(|error| {
         Error::unclassifiable(GENERATOR, format!("{path} does not parse: {error}"))
     })?;
-    Ok(file
-        .items
+    let mut declarations = Vec::new();
+    enums_in(file.items, &mut declarations);
+    Ok(declarations
         .into_iter()
-        .filter_map(|item| {
-            let syn::Item::Enum(item) = item else {
-                return None;
-            };
-            let derives_error = item.attrs.iter().any(|attr| {
+        .filter(|item| {
+            item.attrs.iter().any(|attr| {
                 attr.path().is_ident("derive")
                     && attr
                         .meta
                         .require_list()
                         .is_ok_and(|list| list.tokens.to_string().contains("Error"))
-            });
-            derives_error.then(|| item.ident.to_string())
+            })
         })
+        .map(|item| item.ident.to_string())
         .collect())
+}
+
+/// Every enum among `items`, descending into inline `mod` blocks.
+///
+/// The page says it lists every error enum, and an enum inside `mod inner {
+/// … }` is as reachable as its module makes it, so the discovery walk and the
+/// lookup that renders a listed enum both see it. An enum or module compiled
+/// only for tests is scaffolding rather than interface and is skipped.
+fn enums_in(items: Vec<Item>, out: &mut Vec<ItemEnum>) {
+    for item in items {
+        match item {
+            Item::Enum(declaration) if !is_test_only(&declaration.attrs) => out.push(declaration),
+            Item::Mod(module) if !is_test_only(&module.attrs) => {
+                if let Some((_, items)) = module.content {
+                    enums_in(items, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether an item is compiled only for tests: a `cfg` that requires `test`,
+/// alone or inside `all(…)`.
+fn is_test_only(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path().is_ident("cfg")
+            && attr
+                .parse_args::<Meta>()
+                .is_ok_and(|cfg| requires_test(&cfg))
+    })
+}
+
+/// Whether a `cfg` predicate can hold only under `test`.
+fn requires_test(cfg: &Meta) -> bool {
+    match cfg {
+        Meta::Path(path) => path.is_ident("test"),
+        Meta::List(list) if list.path.is_ident("all") => list
+            .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+            .is_ok_and(|predicates| predicates.iter().any(requires_test)),
+        _ => false,
+    }
 }
 
 /// Generates the error and exit-code reference page.
@@ -523,22 +564,34 @@ fn render_error_enum(out: &mut String, path: &str, name: &str, module: &str) -> 
 /// Parses `path` and returns the enum called `name`.
 fn find_enum(path: &str, name: &str) -> Result<ItemEnum> {
     let text = std::fs::read_to_string(repo_root().join(path)).map_err(|io| Error::io(path, io))?;
-    let parsed = syn::parse_file(&text).map_err(|error| {
+    find_enum_in(&text, path, name)
+}
+
+/// Parses source text and returns the named enum, including inline modules.
+fn find_enum_in(text: &str, path: &str, name: &str) -> Result<ItemEnum> {
+    let parsed = syn::parse_file(text).map_err(|error| {
         Error::unclassifiable(GENERATOR, format!("{path} does not parse: {error}"))
     })?;
-    parsed
-        .items
+    let mut declarations = Vec::new();
+    enums_in(parsed.items, &mut declarations);
+    let mut named = declarations
         .into_iter()
-        .find_map(|item| match item {
-            Item::Enum(declaration) if declaration.ident == name => Some(declaration),
-            _ => None,
-        })
-        .ok_or_else(|| {
-            Error::unclassifiable(
-                GENERATOR,
-                format!("{path} declares no enum called `{name}`; has it moved?"),
-            )
-        })
+        .filter(|declaration| declaration.ident == name);
+    let found = named.next();
+    if found.is_some() && named.next().is_some() {
+        // Two modules of one file each declare it: rendering whichever came
+        // first would document one under the other's name.
+        return Err(Error::unclassifiable(
+            GENERATOR,
+            format!("{path} declares more than one enum called `{name}`"),
+        ));
+    }
+    found.ok_or_else(|| {
+        Error::unclassifiable(
+            GENERATOR,
+            format!("{path} declares no enum called `{name}`; has it moved?"),
+        )
+    })
 }
 
 /// The `#[error(…)]` message template, rendered for a table cell.
@@ -826,6 +879,66 @@ mod tests {
                 .contains("crates/spacedeck_core/src/broken.rs does not parse"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn inline_error_enums_are_discovered_but_test_only_enums_are_not() {
+        let source = r#"
+            mod nested {
+                #[derive(thiserror::Error)]
+                enum NestedError {
+                    #[error("nested")]
+                    Variant,
+                }
+                #[cfg(test)]
+                mod tests {
+                    #[derive(thiserror::Error)]
+                    enum TestOnlyError {
+                        #[error("test only")]
+                        Variant,
+                    }
+                }
+                #[cfg(all(test, feature = "native"))]
+                mod native_tests {
+                    #[derive(thiserror::Error)]
+                    enum NativeTestError {
+                        #[error("native test only")]
+                        Variant,
+                    }
+                }
+            }
+            #[cfg(test)]
+            #[derive(thiserror::Error)]
+            enum FixtureError {
+                #[error("fixture")]
+                Variant,
+            }
+            #[cfg(not(test))]
+            #[derive(thiserror::Error)]
+            enum ShippedError {
+                #[error("shipped")]
+                Variant,
+            }
+        "#;
+
+        assert_eq!(
+            error_enums_in(source, "fixture.rs").unwrap(),
+            ["NestedError", "ShippedError"]
+        );
+        assert_eq!(
+            find_enum_in(source, "fixture.rs", "NestedError")
+                .unwrap()
+                .ident,
+            "NestedError"
+        );
+        assert!(find_enum_in(source, "fixture.rs", "TestOnlyError").is_err());
+        assert!(find_enum_in(source, "fixture.rs", "NativeTestError").is_err());
+
+        // One name in two modules is refused rather than rendered from the
+        // first declaration found.
+        let twice = "enum SameError { A } mod inner { enum SameError { B } }";
+        let error = find_enum_in(twice, "fixture.rs", "SameError").unwrap_err();
+        assert!(error.to_string().contains("more than one enum"), "{error}");
     }
 
     #[test]

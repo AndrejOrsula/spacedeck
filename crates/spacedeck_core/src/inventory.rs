@@ -735,6 +735,21 @@ pub enum InventoryError {
         /// The expanded host name.
         name: String,
     },
+    /// A host name a job path cannot hold as one component.
+    ///
+    /// `{host}` renders into a job's `cwd`, and placement measures disk on
+    /// the directory above it: a host named `..` would move every job past
+    /// the directory measured.
+    #[error(
+        "[hosts.{pattern:?}] names host {name:?}, which a job path cannot hold as one \
+         component: a host name cannot contain '/' or be '.' or '..'"
+    )]
+    PathUnsafeHost {
+        /// The `[hosts.*]` key.
+        pattern: String,
+        /// The expanded host name.
+        name: String,
+    },
     /// An `addr` or `peer_addr` that an SSH client would read as an option.
     ///
     /// `addr = "-oProxyCommand=…"` is a host that runs a command on the
@@ -1008,6 +1023,13 @@ fn refuse_option_like_addresses(
     Ok(())
 }
 
+/// Whether a job path can hold a host name as one component: `{host}`
+/// renders into a job's `cwd`, so a name with a `/`, `.` or `..` would move
+/// the job away from the directory placement measures.
+pub(crate) fn path_safe_host_name(name: &str) -> bool {
+    !name.contains('/') && name != "." && name != ".."
+}
+
 /// A bare term is a host pattern unless it starts with `@` or `%`, so a host
 /// named `foo!bar` would select `foo` minus `bar`.
 fn validate_host_names(pattern: &str, names: &[String]) -> Result<(), InventoryError> {
@@ -1019,7 +1041,13 @@ fn validate_host_names(pattern: &str, names: &[String]) -> Result<(), InventoryE
             pattern: pattern.to_owned(),
             name: name.clone(),
         }),
-        None => Ok(()),
+        None => match names.iter().find(|name| !path_safe_host_name(name)) {
+            Some(name) => Err(InventoryError::PathUnsafeHost {
+                pattern: pattern.to_owned(),
+                name: name.clone(),
+            }),
+            None => Ok(()),
+        },
     }
 }
 
@@ -1795,6 +1823,26 @@ addr = "queue1"
             let set = HostSet::resolve(expression, &inventory, Allowlist::Enforced).unwrap();
             assert_eq!(set.hosts(), ["a"], "{expression}");
         }
+    }
+
+    #[test]
+    fn a_host_name_that_is_not_one_path_component_is_refused() {
+        for (text, name) in [
+            ("[hosts.\"..\"]\n", ".."),
+            ("[hosts.\".\"]\n", "."),
+            ("[hosts.\"a/b\"]\n", "a/b"),
+            ("[hosts.\"n[1-2]/x\"]\n", "n1/x"),
+        ] {
+            assert!(
+                matches!(
+                    Inventory::from_toml(text),
+                    Err(InventoryError::PathUnsafeHost { name: ref n, .. }) if n == name
+                ),
+                "{text}: {:?}",
+                Inventory::from_toml(text).map(|_| ())
+            );
+        }
+        Inventory::from_toml("[hosts.\"...\"]\n[hosts.\"a..b\"]\n").unwrap();
     }
 
     #[test]

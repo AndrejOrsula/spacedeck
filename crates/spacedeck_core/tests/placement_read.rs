@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -13,7 +13,9 @@ use spacedeck_core::Host;
 use spacedeck_core::jobs::JobClient;
 use spacedeck_core::manifest::{Manifest, Prefer};
 use spacedeck_core::recovery::RecoveryState;
-use spacedeck_core::schedule::{admit, choose, read_capacity, read_placement};
+use spacedeck_core::schedule::{
+    DrainObserver, DrainOptions, admit, choose, drain, read_capacity, read_placement,
+};
 use spacedeck_core::telemetry::Sampler;
 use spacedeck_core::transport::{BoxFuture, ExecOutcome, Transport, TransportError};
 
@@ -270,7 +272,15 @@ async fn warm(client: &JobClient<'_>, hosts: &[Host], fleet: &Fleet) {
 }
 
 fn manifest(idle: u32) -> Manifest {
-    Manifest::from_toml(&format!("[manifest]\nname='synthetic'\non='@queues'\nmin_disk_avail='200G'\nunattended={{idle_hours={idle}}}\nprefer='most-disk'\n[job]\ncommand=['true']\nslots_per_job=1\n")).unwrap()
+    manifest_with(idle, "")
+}
+
+/// The overnight window an unattended policy run waits for.
+const WINDOW: &str = "window={tz='Europe/Paris',open='22:00',close='06:00'}\n";
+
+/// [`manifest`] with `extra` lines appended to its `[manifest]` table.
+fn manifest_with(idle: u32, extra: &str) -> Manifest {
+    Manifest::from_toml(&format!("[manifest]\nname='synthetic'\non='@queues'\nmin_disk_avail='200G'\nunattended={{idle_hours={idle}}}\nprefer='most-disk'\n{extra}[job]\ncommand=['true']\nslots_per_job=1\n")).unwrap()
 }
 
 #[tokio::test]
@@ -331,6 +341,61 @@ async fn synthetic_hosts_use_one_exec_per_round_and_keep_policy_placement() {
     assert!(room.iter().all(|c| c.host.name != "queue2"));
     let jobs = manifest(8).expand(100).unwrap();
     assert!(choose(&jobs[0], &room, &mut 0, Some(Prefer::MostDisk)).is_some());
+}
+
+/// Outside its window a policy drain over the ten synthetic hosts holds once
+/// and contacts none of them: the gate comes before any capacity, sample or
+/// placement read, so however long the window stays shut, no host sees an
+/// exec and nothing is placed outside the window.
+#[tokio::test]
+async fn synthetic_hosts_hold_outside_the_window_without_contacting_any_host() {
+    struct Held(Mutex<Vec<String>>);
+    impl DrainObserver for Held {
+        fn held(&self, reason: &str) {
+            self.0.lock().unwrap().push(reason.to_owned());
+        }
+    }
+    fn outside() -> jiff::Timestamp {
+        "2024-01-07T12:00Z".parse().unwrap()
+    }
+    let fleet = Fleet::default();
+    let client = JobClient::new(&fleet);
+    let hosts = hosts();
+    warm(&client, &hosts, &fleet).await;
+    let manifest = manifest_with(8, WINDOW);
+    let planned = manifest.expand(100).unwrap();
+    let events = Held(Mutex::new(Vec::new()));
+    let options = DrainOptions {
+        wall_clock: Some(outside),
+        poll_interval: Duration::from_millis(5),
+        log_cap_bytes: 0,
+        // The sampler a policy drain carries, so an open window would read.
+        sampler: Some(Arc::new(Sampler::new(Duration::ZERO))),
+        ..DrainOptions::default()
+    };
+    // Advance over three idle polls; a closed window never lets the drain
+    // finish, so the timeout elapsing is the expected outcome.
+    tokio::time::pause();
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(46),
+            drain(&client, &hosts, &manifest, &planned, &options, &events)
+        )
+        .await
+        .is_err(),
+        "the drain returned while its window was closed"
+    );
+    tokio::time::resume();
+    let reasons = events.0.lock().unwrap().clone();
+    assert_eq!(reasons.len(), 1, "{reasons:?}");
+    assert!(reasons[0].contains("Europe/Paris"), "{reasons:?}");
+    assert!(reasons[0].contains("opens 22:00"), "{reasons:?}");
+    assert!(
+        fleet.calls.lock().unwrap().is_empty(),
+        "a closed window contacted {:?}",
+        fleet.calls.lock().unwrap()
+    );
+    assert!(fleet.scripts.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

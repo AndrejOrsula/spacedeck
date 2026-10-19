@@ -11,7 +11,8 @@ the generator.
 ## Reaching it
 
 `spacedeck mcp --stdio` for an agent on this machine, or `/mcp` on a running
-`spacedeck serve` for one somewhere else. Same tools either way.
+`spacedeck serve` for one somewhere else. Stdio and full-grant HTTP expose
+the same tools; a read-only HTTP grant exposes only tools marked read-only.
 
 ## Shared controls
 

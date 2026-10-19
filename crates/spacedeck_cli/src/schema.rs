@@ -44,6 +44,11 @@ pub struct Schema {
     pub global_options: Vec<Argument>,
     /// Every top-level verb, in `--help` order.
     pub verbs: Vec<Verb>,
+    /// What each output kind a verb names means, and its shared shape where
+    /// one is published. Added after the first schema version, so a document
+    /// without it still reads.
+    #[serde(default)]
+    pub output_kinds: BTreeMap<String, OutputKindDescription>,
     /// The process exit codes, which classify spacedeck's outcome and never
     /// the payload's.
     pub exit_codes: Vec<ExitCodeEntry>,
@@ -220,6 +225,14 @@ pub enum OutputKind {
     /// No CLI JSON result mode: the verb owns a terminal, a protocol channel
     /// or a listener. Stream roles are described by [`Output::human`].
     None,
+}
+
+/// What an output kind means. The JSON Schema of one verb's output is
+/// its own [`Output::shape`], null where none is published.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputKindDescription {
+    /// The output contract in plain language.
+    pub meaning: String,
 }
 
 /// One process exit code.
@@ -538,6 +551,43 @@ const LEAVES: &[(&str, OutputKind, HumanStreams, &str)] = &[
 ];
 
 impl OutputKind {
+    /// Stable JSON key and meaning for this kind. The exhaustive match makes
+    /// every new output kind publish what it means.
+    fn description(self) -> (&'static str, OutputKindDescription) {
+        let (key, meaning) = match self {
+            Self::Envelope => (
+                "envelope",
+                "One result envelope under `--json`, matching the verb's `output.shape`; human-oriented output otherwise.",
+            ),
+            Self::Ndjson => (
+                "ndjson",
+                "One JSON object per line under `--json`, each matching the verb's `output.shape`; human-oriented output otherwise.",
+            ),
+            Self::Either => (
+                "either",
+                "A JSON result under `--json` whose verb-specific fields are not published as JSON Schema, or NDJSON `stream_event` objects when streaming; `run --stream` selects NDJSON without requiring `--json`.",
+            ),
+            Self::Json => (
+                "json",
+                "A JSON object under `--json` carrying `schema`, `ok`, `command` and verb-specific fields, which are not published as JSON Schema.",
+            ),
+            Self::Text => (
+                "text",
+                "Text for a person or a shell; `--json` does not apply.",
+            ),
+            Self::None => (
+                "none",
+                "No CLI JSON result mode; the command owns a terminal, protocol or listener.",
+            ),
+        };
+        (
+            key,
+            OutputKindDescription {
+                meaning: meaning.to_owned(),
+            },
+        )
+    }
+
     /// The key in [`Schema::shapes`] describing the whole of what is printed.
     fn shape(self) -> Option<String> {
         match self {
@@ -597,6 +647,7 @@ pub fn current() -> Schema {
         binary: "spacedeck".to_owned(),
         global_options,
         verbs,
+        output_kinds: output_kinds(),
         exit_codes: ExitCode::ALL
             .iter()
             .map(|code| ExitCodeEntry {
@@ -612,6 +663,15 @@ pub fn current() -> Schema {
         },
         shapes,
     }
+}
+
+/// [`Schema::output_kinds`]: one entry for each kind a leaf verb names.
+fn output_kinds() -> BTreeMap<String, OutputKindDescription> {
+    LEAVES
+        .iter()
+        .map(|(_, kind, _, _)| kind.description())
+        .map(|(kind, description)| (kind.to_owned(), description))
+        .collect()
 }
 
 /// The failure object, which every `--json` verb answers with in place of its
@@ -895,6 +955,79 @@ mod tests {
                 "`{name}` is in the table and not the tree"
             );
         }
+    }
+
+    #[test]
+    fn output_kind_table_is_exhaustive_and_agrees_with_each_verb() {
+        let schema = current();
+        let expected = ["either", "envelope", "json", "ndjson", "none", "text"];
+        assert_eq!(
+            schema
+                .output_kinds
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert!(
+            schema
+                .output_kinds
+                .values()
+                .all(|description| !description.meaning.is_empty())
+        );
+        let mut used = std::collections::BTreeSet::new();
+        for verb in schema.leaves() {
+            let output = verb.output.as_ref().unwrap();
+            used.insert(output.kind.description().0);
+            // What the table says about a kind holds for every verb of it:
+            // enveloped and NDJSON verbs name a published shape, the others
+            // publish none.
+            match output.kind {
+                OutputKind::Envelope | OutputKind::Ndjson => {
+                    let shape = output
+                        .shape
+                        .as_deref()
+                        .unwrap_or_else(|| panic!("{} publishes no shape", verb.name));
+                    assert!(schema.shapes.contains_key(shape), "{}: {shape}", verb.name);
+                }
+                OutputKind::Either | OutputKind::Json | OutputKind::Text | OutputKind::None => {
+                    assert_eq!(output.shape, None, "{}", verb.name);
+                }
+            }
+        }
+        assert_eq!(used.into_iter().collect::<Vec<_>>(), expected);
+        assert!(schema.shapes.contains_key("stream_event"));
+        for kind in ["either", "json"] {
+            assert!(
+                schema.output_kinds[kind]
+                    .meaning
+                    .contains("not published as JSON Schema"),
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_schema_document_without_the_output_kind_table_still_reads() {
+        let mut value = serde_json::to_value(current()).unwrap();
+        value.as_object_mut().unwrap().remove("output_kinds");
+        let old: Schema = serde_json::from_value(value).unwrap();
+        assert!(old.output_kinds.is_empty());
+    }
+
+    #[test]
+    fn run_plan_documents_visible_argv_and_env_names() {
+        let run = current()
+            .verbs
+            .into_iter()
+            .find(|verb| verb.name == "run")
+            .unwrap();
+        let plan = run.arguments.iter().find(|arg| arg.name == "plan").unwrap();
+        assert!(plan.help.contains("argv verbatim"));
+        assert!(plan.help.contains("visible in the plan and process list"));
+        assert!(plan.help.contains("--env NAME"));
+        let env = run.arguments.iter().find(|arg| arg.name == "env").unwrap();
+        assert_eq!(env.value_names, ["NAME"]);
     }
 
     #[test]

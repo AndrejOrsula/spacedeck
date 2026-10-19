@@ -35,6 +35,15 @@ use serde::{Deserialize, Serialize};
 /// three copies would drift.
 pub const BUILTIN_VARS: &[&str] = &["job_id", "tag", "host"];
 
+/// The most bytes the `cwd` directories of one manifest may add to a
+/// placement read's script, each as its quoted `sd_disk_path` line.
+/// The placement read is one command-line argument under
+/// [`crate::render::WIRE_ARG_CEILING`]; its tests check that a script carrying
+/// this budget, a long state root and every other section still fits.
+/// Validation refuses a manifest with a disk policy whose directories exceed
+/// it.
+pub const DISK_PATHS_BUDGET: usize = 16 * 1024;
+
 /// Additional template variables that only exist inside a gang.
 ///
 /// Declared here rather than in a gang module so that validating a matrix
@@ -379,9 +388,9 @@ pub struct ManifestMeta {
     /// Client-local wall-clock placement window in an explicit timezone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<Window>,
-    /// Minimum available space on every filesystem the job writes — its `cwd`
-    /// (HOME when unset) and the target state root — in bytes with binary
-    /// K/M/G/T suffixes.
+    /// Minimum available space at the job `cwd` (HOME when unset; a templated
+    /// `cwd` is measured as [`Manifest::placement_disk_paths`] describes) and
+    /// at the target state root, in bytes with binary K/M/G/T suffixes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_disk_avail: Option<String>,
     /// Per-payload memory limit, in bytes with binary K/M/G/T suffixes.
@@ -693,6 +702,26 @@ pub enum ManifestError {
         /// The configured cap.
         limit: usize,
     },
+    /// The directories a disk policy would measure for `cwd` do not fit the
+    /// placement read ([`DISK_PATHS_BUDGET`]).
+    #[error(
+        "manifest {name:?}: the cwd directories its disk policy measures exceed {limit} bytes; render fewer path-valued axes into cwd"
+    )]
+    DiskPathsTooLarge {
+        /// The manifest name.
+        name: String,
+        /// The budget, [`DISK_PATHS_BUDGET`].
+        limit: usize,
+    },
+    /// A disk policy cannot tell which filesystem a `cwd` lands on, because
+    /// it climbs out after a builtin.
+    #[error(
+        "manifest {name:?}: cwd climbs out of its directory after a builtin variable, whose value is not known before launch, so its disk policy cannot measure where the job runs"
+    )]
+    CwdClimbsPastBuiltin {
+        /// The manifest name.
+        name: String,
+    },
     /// A gang manifest reached the matrix expander.
     #[error("manifest {name:?} is a gang; gang manifests are not supported here")]
     GangNotSupported {
@@ -879,29 +908,164 @@ impl Manifest {
     /// The target paths a placement round measures for `min_disk_avail` and
     /// `prefer = "most-disk"`: the job working directory, or HOME
     /// (`~`) when `[job] cwd` is omitted. A templated `cwd` varies per job,
-    /// so the directory above its first template is measured instead
-    /// (`~/projects/{repo}` measures `~/src`). `{{` and `}}` are literal
-    /// braces, as when the `cwd` is rendered. The placement read adds each
-    /// host's state root. Empty when neither key is set, so other manifests
-    /// pay nothing.
+    /// so the directory above its first variable is measured instead
+    /// (`~/projects/{repo}` measures `~/src`, `{repo}/x` the login directory
+    /// `.`): a value that only descends is taken to stay on its filesystem,
+    /// so a mount point or symbolic link below it is not seen. A job whose
+    /// rendered `cwd` climbs out of that directory, through a `..`
+    /// component that a variable touches or follows or through a variable
+    /// that makes the path absolute or a home path, is measured up to the
+    /// first variable after its last such component instead. `{dest}/work`
+    /// with `dest = ["/scratch", "~/runs"]` measures `/scratch/work` and
+    /// `~/runs/work`; `/data/{dest}` with `dest = ["..", "x"]` measures
+    /// `/data/..` and `/data`. `[job] tag` stands in for `{tag}`, as it does
+    /// when the `cwd` is rendered, and `{{` and `}}` are literal braces. The
+    /// placement read adds each host's state root. Empty when neither key is
+    /// set, so other manifests pay nothing.
+    ///
+    /// Validation refuses a `cwd` that climbs out after a builtin, whose
+    /// value is not known before launch, and one whose directories exceed
+    /// [`DISK_PATHS_BUDGET`]. A manifest that skipped validation is measured
+    /// at the directory above its first variable instead.
     #[must_use]
     pub fn placement_disk_paths(&self) -> Vec<String> {
-        if self.manifest.min_disk_avail.is_none() && self.manifest.prefer != Some(Prefer::MostDisk)
-        {
+        if !self.measures_disk() {
             return Vec::new();
         }
-        let path = match self.job.cwd.as_deref() {
-            None => "~".to_owned(),
-            Some(cwd) => match literal_prefix(cwd) {
-                (literal, false) => literal,
-                (literal, true) => match literal.rfind('/') {
-                    Some(0) => "/".to_owned(),
-                    Some(slash) => literal[..slash].to_owned(),
-                    None => ".".to_owned(),
-                },
-            },
+        let Some(cwd) = self.job.cwd.as_deref() else {
+            return vec!["~".to_owned()];
         };
-        vec![path]
+        self.cwd_disk_paths(cwd)
+            .unwrap_or_else(|_| vec![self.cwd_template(cwd).base()])
+    }
+
+    /// Whether placement measures disk for this manifest: a floor or the
+    /// `most-disk` preference.
+    fn measures_disk(&self) -> bool {
+        self.manifest.min_disk_avail.is_some() || self.manifest.prefer == Some(Prefer::MostDisk)
+    }
+
+    /// [`Self::placement_disk_paths`] for a `cwd`. Only the axes before the
+    /// last point where the path can climb out are walked, and every
+    /// combination is charged its line of the placement read's script,
+    /// repeats too, so the walk ends within [`DISK_PATHS_BUDGET`] however
+    /// large the matrix.
+    fn cwd_disk_paths(&self, cwd: &str) -> Result<Vec<String>, DiskRefusal> {
+        let template = self.cwd_template(cwd);
+        if !template.complete {
+            return Ok(vec![template.base()]);
+        }
+        let walked = self.climbing_axes(&template);
+        if walked.iter().any(|(_, values)| values.is_empty()) {
+            return Ok(vec![template.base()]);
+        }
+        // Every combination of the walked axes, the last varying fastest;
+        // with none, the one empty combination.
+        let mut paths = BTreeSet::new();
+        let mut spent = 0_usize;
+        let mut position = vec![0_usize; walked.len()];
+        loop {
+            let point: BTreeMap<&str, &str> = walked
+                .iter()
+                .zip(&position)
+                .map(|((name, values), &at)| (*name, values[at].as_str()))
+                .collect();
+            let path = template.measured_directory(&point)?;
+            spent += disk_line_bytes(&path);
+            if spent > DISK_PATHS_BUDGET {
+                return Err(DiskRefusal::OverBudget);
+            }
+            paths.insert(path);
+            let mut digit = walked.len();
+            loop {
+                if digit == 0 {
+                    return Ok(paths.into_iter().collect());
+                }
+                digit -= 1;
+                position[digit] += 1;
+                if position[digit] < walked[digit].1.len() {
+                    break;
+                }
+                position[digit] = 0;
+            }
+        }
+    }
+
+    /// The `cwd` template split at its variables, with the `[job] tag`
+    /// template in place of `{tag}`: a job's tag is rendered from it, and
+    /// then substituted into the `cwd` like any other value.
+    fn cwd_template(&self, cwd: &str) -> CwdTemplate {
+        let (cwd_literals, cwd_names, mut complete) = split_template(cwd);
+        let tag = self.job.tag.as_deref().map(split_template);
+        let mut literals = vec![cwd_literals[0].clone()];
+        let mut names = Vec::new();
+        for (name, literal) in cwd_names.iter().zip(&cwd_literals[1..]) {
+            match &tag {
+                Some((tag_literals, tag_names, tag_complete)) if name == "tag" => {
+                    complete &= *tag_complete;
+                    if let Some(last) = literals.last_mut() {
+                        last.push_str(&tag_literals[0]);
+                    }
+                    for (tag_name, tag_literal) in tag_names.iter().zip(&tag_literals[1..]) {
+                        names.push(tag_name.clone());
+                        literals.push(tag_literal.clone());
+                    }
+                    if let Some(last) = literals.last_mut() {
+                        last.push_str(literal);
+                    }
+                }
+                _ => {
+                    names.push(name.clone());
+                    literals.push(literal.clone());
+                }
+            }
+        }
+        CwdTemplate {
+            literals,
+            names,
+            complete,
+        }
+    }
+
+    /// The matrix axes a placement round walks for a `cwd`'s disk paths:
+    /// every axis named before the last point where the path can climb out
+    /// of the directory above its first variable. That is the last variable
+    /// with a value that does not only descend ([`descends_only`]), the
+    /// first variable when the path opens with `~` and no `/` before it (it
+    /// names whose home the path starts in), or a literal `..` component
+    /// after a variable. A builtin descends only: `job_id` is `sd-` and a
+    /// ULID, the inventory refuses a `host` name that is not one plain path
+    /// component, and `tag` falls back to `job_id` when `[job] tag` is
+    /// unset.
+    fn climbing_axes(&self, template: &CwdTemplate) -> Vec<(&str, Vec<String>)> {
+        let names = &template.names;
+        let head = &template.literals[0];
+        let mut reach =
+            usize::from(!names.is_empty() && head.starts_with('~') && !head.contains('/'));
+        // Each axis is judged once however often the `cwd` names it.
+        let mut descending: BTreeMap<&str, bool> = BTreeMap::new();
+        for (at, name) in names.iter().enumerate() {
+            let descends = *descending.entry(name.as_str()).or_insert_with(|| {
+                self.matrix.get(name).is_none_or(|values| {
+                    values.iter().all(|value| descends_only(&value.to_string()))
+                })
+            });
+            if !descends || climbs(&template.literals[at + 1], at + 1 == names.len()) {
+                reach = at + 1;
+            }
+        }
+        let mut seen = BTreeSet::new();
+        names[..reach]
+            .iter()
+            .filter_map(|name| self.matrix.get_key_value(name))
+            .filter(|(name, _)| seen.insert(name.as_str()))
+            .map(|(name, values)| {
+                (
+                    name.as_str(),
+                    values.iter().map(ToString::to_string).collect(),
+                )
+            })
+            .collect()
     }
 
     /// Parses a manifest from TOML.
@@ -1055,6 +1219,20 @@ impl Manifest {
         if validate_private_fields {
             if let Some(cwd) = &self.job.cwd {
                 check_template(cwd, "cwd", &vocabulary)?;
+                if self.measures_disk() {
+                    match self.cwd_disk_paths(cwd) {
+                        Ok(_) => {}
+                        Err(DiskRefusal::OverBudget) => {
+                            return Err(ManifestError::DiskPathsTooLarge {
+                                name: name.clone(),
+                                limit: DISK_PATHS_BUDGET,
+                            });
+                        }
+                        Err(DiskRefusal::PastBuiltin) => {
+                            return Err(ManifestError::CwdClimbsPastBuiltin { name: name.clone() });
+                        }
+                    }
+                }
             }
             for (key, value) in &self.job.env {
                 check_private_template(value, &format!("env.{key}"), &vocabulary)?;
@@ -1472,23 +1650,162 @@ fn joined(vocabulary: &BTreeSet<String>) -> String {
         .join(", ")
 }
 
-/// The text of `template` before its first `{variable}`, with `{{` and `}}`
-/// read as the literal braces [`substitute`] renders them as, and whether a
-/// variable followed.
-fn literal_prefix(template: &str) -> (String, bool) {
-    let mut literal = String::with_capacity(template.len());
-    let mut chars = template.chars().peekable();
-    while let Some(c) = chars.next() {
-        match (c, chars.peek()) {
-            ('{', Some('{')) | ('}', Some('}')) => {
-                chars.next();
-                literal.push(c);
-            }
-            ('{', _) => return (literal, true),
-            _ => literal.push(c),
+/// Whether a matrix value only descends from the directory above the
+/// variable it fills, wherever it stands: not empty, not absolute or a home
+/// path, and with a character other than `.` in every component, so no
+/// component it touches can be `..`.
+fn descends_only(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with(['/', '~'])
+        && value.split('/').all(|part| part.chars().any(|c| c != '.'))
+}
+
+/// Whether literal text after a variable has a `..` component of its own:
+/// one after a `/`, ended by another `/` or by the end of the template
+/// (`ends`). Text before its first `/` joins the variable's value.
+fn climbs(literal: &str, ends: bool) -> bool {
+    let parts: Vec<&str> = literal.split('/').skip(1).collect();
+    parts
+        .iter()
+        .enumerate()
+        .any(|(at, part)| *part == ".." && (at + 1 < parts.len() || ends))
+}
+
+/// Why a manifest's disk paths cannot be measured.
+#[derive(Debug)]
+enum DiskRefusal {
+    /// The directories exceed [`DISK_PATHS_BUDGET`].
+    OverBudget,
+    /// The path climbs out after a builtin, whose value is not known before
+    /// launch.
+    PastBuiltin,
+}
+
+/// How many bytes a disk path adds to the placement read's script: its
+/// `sd_disk_path` line, quoted.
+pub(crate) fn disk_line_bytes(path: &str) -> usize {
+    "sd_disk_path ".len() + crate::render::sh_quote(path).len() + 1
+}
+
+/// A job `cwd` split at its variables for placement's disk paths.
+struct CwdTemplate {
+    /// The literal text before each variable and after the last.
+    literals: Vec<String>,
+    /// The variables, in order.
+    names: Vec<String>,
+    /// Whether the template parsed; validation refuses one that does not.
+    complete: bool,
+}
+
+impl CwdTemplate {
+    /// The directory above the first variable (`.`, the login directory,
+    /// when that is the first component), or the whole path when there is
+    /// none. A template that did not parse is cut at the fault.
+    fn base(&self) -> String {
+        let head = &self.literals[0];
+        if self.names.is_empty() && self.complete {
+            head.clone()
+        } else {
+            directory_before(head, head.len())
         }
     }
-    (literal, false)
+
+    /// The directory a placement round measures for one combination of the
+    /// walked axes: the `cwd` rendered with `point`, cut at the first
+    /// variable after the last component where it climbs out of the
+    /// directory above its first variable, or at the first variable when it
+    /// never does. A component climbs out when it is `..` and a variable
+    /// touches it or comes before it, and the first component does when a
+    /// variable touches it and the path is absolute or a home path.
+    /// Variables outside `point` render as a plain stand-in; a climb after a
+    /// builtin is refused, because its value is not known before launch.
+    fn measured_directory(&self, point: &BTreeMap<&str, &str>) -> Result<String, DiskRefusal> {
+        // The rendered path, and the byte span each variable fills with
+        // whether its value is known.
+        let mut out = String::new();
+        let mut spans = Vec::with_capacity(self.names.len());
+        for (name, literal) in self.names.iter().zip(&self.literals) {
+            out.push_str(literal);
+            let start = out.len();
+            let value = point.get(name.as_str()).copied();
+            out.push_str(value.unwrap_or("_"));
+            spans.push((start, out.len(), value.is_some()));
+        }
+        if let Some(tail) = self.literals.last() {
+            out.push_str(tail);
+        }
+        let first = spans.first().map(|&(start, _, _)| start);
+        // The end of the last component where the path climbs out. Spans and
+        // components both run left to right, so one cursor finds the first
+        // span that can still touch each component.
+        let mut climb = None;
+        let mut cursor = 0;
+        let mut start = 0;
+        for (index, part) in out.split('/').enumerate() {
+            let end = start + part.len();
+            while spans
+                .get(cursor)
+                .is_some_and(|&(_, span_end, _)| span_end < start)
+            {
+                cursor += 1;
+            }
+            let touched = spans
+                .get(cursor)
+                .is_some_and(|&(span_start, _, _)| span_start <= end);
+            let up = part == ".." && (touched || first.is_some_and(|first| start > first));
+            let rooted = index == 0 && touched && out.starts_with(['/', '~']);
+            if up || rooted {
+                climb = Some(end);
+            }
+            start = end + 1;
+        }
+        let cut = match climb {
+            None => first,
+            Some(climb) => {
+                if spans
+                    .iter()
+                    .any(|&(span_start, _, known)| !known && span_start <= climb)
+                {
+                    return Err(DiskRefusal::PastBuiltin);
+                }
+                spans
+                    .iter()
+                    .map(|&(span_start, _, _)| span_start)
+                    .find(|&span_start| span_start > climb)
+            }
+        };
+        Ok(match cut {
+            Some(cut) => directory_before(&out, cut),
+            None => out,
+        })
+    }
+}
+
+/// A template's literal text before each variable and after the last, its
+/// variables, and whether it parsed, read by [`render`], the one template
+/// parser.
+fn split_template(template: &str) -> (Vec<String>, Vec<String>, bool) {
+    let mut literals = Vec::new();
+    let mut names = Vec::new();
+    let mut sink = String::new();
+    let complete = render(template, &mut sink, |name, sink| {
+        literals.push(std::mem::take(sink));
+        names.push(name.to_owned());
+        Ok(())
+    })
+    .is_ok();
+    literals.push(sink);
+    (literals, names, complete)
+}
+
+/// The directory holding byte `cut` of `path`: `/` at the root, `.` (the
+/// login directory) in the first component.
+fn directory_before(path: &str, cut: usize) -> String {
+    match path[..cut].rfind('/') {
+        Some(0) => "/".to_owned(),
+        Some(slash) => path[..slash].to_owned(),
+        None => ".".to_owned(),
+    }
 }
 
 /// Replaces every `{variable}` in `text` with its value.
@@ -2387,6 +2704,173 @@ mod placement_policy_tests {
             ["/scratch/{literal}/run"]
         );
         assert_eq!(paths(floor, Some("/s/{{x}}/{repo}/y")), ["/s/{x}"]);
+    }
+
+    #[test]
+    fn a_cwd_axis_that_can_leave_its_directory_is_measured_at_each_value() {
+        let paths = |dest: &str, cwd: &str| {
+            Manifest::from_toml(&format!(
+                "[manifest]\nname = 'disk'\non = '@all'\nmin_disk_avail = '1G'\n\
+                 [matrix]\ndest = {dest}\nrepo = ['a', 'b']\n\
+                 [job]\ncwd = '{cwd}'\ncommand = ['true']\n"
+            ))
+            .unwrap()
+            .placement_disk_paths()
+        };
+        let mounts = "['/lowspace', '/bigdisk', '/lowspace']";
+        assert_eq!(
+            paths(mounts, "{dest}/work"),
+            ["/bigdisk/work", "/lowspace/work"]
+        );
+        // Each value is measured up to the next variable, as a literal
+        // prefix is.
+        assert_eq!(
+            paths(mounts, "{dest}/work/{repo}"),
+            ["/bigdisk/work", "/lowspace/work"]
+        );
+        assert_eq!(paths(mounts, "{dest}"), ["/bigdisk", "/lowspace"]);
+        // A job whose value only descends is measured above it.
+        assert_eq!(paths("['~/runs', 'local']", "{dest}"), [".", "~/runs"]);
+        // A value is not a template: its braces stay as written.
+        assert_eq!(paths("['/s/{x}']", "{dest}/w"), ["/s/{x}/w"]);
+        // An empty value roots the rest at `/`; `..` leaves the login
+        // directory upwards.
+        assert_eq!(paths("['', 'x']", "{dest}/work"), [".", "/work"]);
+        assert_eq!(paths("['..', 'x']", "{dest}/work"), [".", "../work"]);
+        // Plain names keep every job in one directory: the login directory.
+        assert_eq!(paths("['x', 'y', '.']", "{dest}/work"), ["."]);
+        assert_eq!(paths(mounts, "{repo}/work"), ["."]);
+        // A builtin's value is not known before launch.
+        assert_eq!(paths(mounts, "{host}/work"), ["."]);
+        // Past a literal directory, `..` still climbs out of it, while an
+        // absolute value only descends into it.
+        assert_eq!(
+            paths("['..', 'x']", "/data/{dest}/w"),
+            ["/data", "/data/../w"]
+        );
+        assert_eq!(
+            paths("['x/../..', 'y']", "/data/{dest}"),
+            ["/data", "/data/x/../.."]
+        );
+        assert_eq!(paths(mounts, "/data/{dest}"), ["/data"]);
+        // A relative path at the start only descends from the login
+        // directory.
+        assert_eq!(paths("['a/b', 'c']", "{dest}/w"), ["."]);
+        // Right after another variable an absolute value only descends.
+        assert_eq!(paths("['/abs']", "{repo}{dest}"), ["."]);
+        // An axis before the climb is rendered with it, at every
+        // combination.
+        assert_eq!(
+            paths("['..', 'x']", "/data/{repo}/{dest}"),
+            ["/data", "/data/a/..", "/data/b/.."]
+        );
+        // A literal `..` climbs too, so the axes before it are rendered.
+        assert_eq!(
+            paths(mounts, "/data/{repo}/../x"),
+            ["/data/a/../x", "/data/b/../x"]
+        );
+        assert_eq!(paths(mounts, "/data/{repo}/..x"), ["/data"]);
+        // A builtin after the last climb is cut, as an axis is.
+        assert_eq!(
+            paths("['..', 'x']", "/data/{dest}/{host}"),
+            ["/data", "/data/.."]
+        );
+        assert_eq!(paths("['x', 'y']", "/data/{dest}/w"), ["/data"]);
+        // A `..` can form where a value meets literal text or another value.
+        assert_eq!(paths("['.', 'y']", "/data/.{dest}"), ["/data", "/data/.."]);
+        assert_eq!(paths("['', 'y']", "/data/..{dest}"), ["/data", "/data/.."]);
+        assert_eq!(
+            paths("['.', 'y']", "/data/{dest}{dest}/w"),
+            ["/data", "/data/../w"]
+        );
+        // `~` and a value name another account's home.
+        assert_eq!(paths("['root']", "~{dest}/w"), ["~root/w"]);
+        // `[job] tag` stands in for `{tag}`, as rendering substitutes it;
+        // without one, `{tag}` is the job id.
+        let tagged = |tag: &str| {
+            Manifest::from_toml(&format!(
+                "[manifest]\nname = 'disk'\non = '@all'\nmin_disk_avail = '1G'\n\
+                 [matrix]\ndest = ['..', 'x']\n\
+                 [job]\n{tag}cwd = '/data/{{tag}}/w'\ncommand = ['true']\n"
+            ))
+            .unwrap()
+        };
+        let with_tag = tagged("tag = 'run-{dest}/{dest}'\n");
+        with_tag.validate().unwrap();
+        assert_eq!(
+            with_tag.placement_disk_paths(),
+            ["/data", "/data/run-../../w"]
+        );
+        assert_eq!(tagged("").placement_disk_paths(), ["/data"]);
+    }
+
+    #[test]
+    fn disk_paths_a_policy_cannot_measure_are_refused() {
+        let manifest = |keys: &str, count: usize| {
+            let values = (0..count)
+                .map(|i| format!("'/{i:0>200}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Manifest::from_toml(&format!(
+                "[manifest]\nname = 'disk'\non = '@all'\n{keys}\n\
+                 [matrix]\ndest = [{values}]\n[job]\ncwd = '{{dest}}'\ncommand = ['true']\n"
+            ))
+            .unwrap()
+        };
+        // Each directory's line costs 217 bytes: 64 fit in 16 KiB, 128 do not.
+        assert_eq!(super::disk_line_bytes(&format!("/{:0>200}", 0)), 217);
+        let fits = manifest("min_disk_avail = '1G'", 64);
+        fits.validate().unwrap();
+        assert_eq!(fits.placement_disk_paths().len(), 64);
+        let over = manifest("prefer = 'most-disk'", 128);
+        assert!(matches!(
+            over.validate(),
+            Err(ManifestError::DiskPathsTooLarge {
+                limit: DISK_PATHS_BUDGET,
+                ..
+            })
+        ));
+        // Unvalidated, it is measured above its first variable.
+        assert_eq!(over.placement_disk_paths(), ["."]);
+        // Without a disk policy nothing is measured, so nothing is refused.
+        manifest("", 128).validate().unwrap();
+        // A builtin's value is not known before launch, so a climb past one
+        // cannot be measured; unvalidated, the cwd is measured above its
+        // first variable.
+        let past = |cwd: &str| {
+            Manifest::from_toml(&format!(
+                "[manifest]\nname = 'disk'\non = '@all'\nmin_disk_avail = '1G'\n\
+                 [matrix]\ndest = ['..', 'x']\n[job]\ncwd = '{cwd}'\ncommand = ['true']\n"
+            ))
+            .unwrap()
+        };
+        for cwd in ["/data/{host}/{dest}", "/data/{job_id}/../x", "{tag}/{dest}"] {
+            assert!(
+                matches!(
+                    past(cwd).validate(),
+                    Err(ManifestError::CwdClimbsPastBuiltin { .. })
+                ),
+                "{cwd}"
+            );
+        }
+        assert_eq!(
+            past("/data/{host}/{dest}").placement_disk_paths(),
+            ["/data"]
+        );
+        past("/data/{dest}/{host}").validate().unwrap();
+        // Repeats are charged too, so a huge matrix of one directory stops
+        // the walk rather than running through every combination.
+        let repeated = Manifest::from_toml(&format!(
+            "[manifest]\nname = 'disk'\non = '@all'\nmin_disk_avail = '1G'\n\
+             [matrix]\na = [{list}]\nb = [{list}]\nc = ['..']\n\
+             [job]\ncwd = '{{a}}/{{b}}/{{c}}'\ncommand = ['true']\n",
+            list = vec!["'x'"; 1000].join(", ")
+        ))
+        .unwrap();
+        assert!(matches!(
+            repeated.validate(),
+            Err(ManifestError::DiskPathsTooLarge { .. })
+        ));
     }
 
     #[test]
